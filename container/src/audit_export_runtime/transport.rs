@@ -316,6 +316,7 @@ pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
 
     let verifier = TrustStoreVerifier::new(&trust, now_unix(), false);
     let client_config = ClientConfig {
+        require_alpn_h2: true,
         server_name: sni_for(host),
         require_pqc: config.require_pqc,
     };
@@ -1349,6 +1350,7 @@ mod tests {
             "127.0.0.1",
             addr.port(),
             ClientConfig {
+                require_alpn_h2: true,
                 server_name: None,
                 require_pqc: false,
             },
@@ -1395,6 +1397,7 @@ mod tests {
             "127.0.0.1",
             addr.port(),
             ClientConfig {
+                require_alpn_h2: true,
                 server_name: None,
                 require_pqc: false,
             },
@@ -1439,6 +1442,7 @@ mod tests {
             "127.0.0.1",
             addr.port(),
             ClientConfig {
+                require_alpn_h2: true,
                 server_name: None,
                 require_pqc: true,
             },
