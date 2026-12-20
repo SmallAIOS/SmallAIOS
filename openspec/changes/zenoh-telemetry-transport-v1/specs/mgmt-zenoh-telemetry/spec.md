@@ -50,8 +50,8 @@ authentication or configuration operations requiring durable acknowledgement
 SHALL complete their flush before claiming that acknowledgement. The transport
 SHALL preserve additive
 fields supplied by the source without interpreting them as independent proof of
-remote verification. The optional `immudb_state` schema and verified-state binding
-remain owned by `verifiable-audit-log-v1`; that binding SHALL NOT be considered
+remote verification. The optional `immudb_state` binding SHALL be published as
+specified by `audit-export-fingerprint-cross-binding` and SHALL NOT be considered
 complete until the combined production path is observed by an external subscriber.
 
 #### Scenario: Published fingerprint matches durable audit history

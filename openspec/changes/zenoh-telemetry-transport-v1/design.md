@@ -40,7 +40,9 @@ certificate authentication does not replace the mandatory hybrid key agreement.
   networking integration, or completing the inference-bus placeholder.
 - TLS PSK authentication, resumption, 0-RTT or post-handshake authentication in
   this management profile. Reject unsupported modes rather than ignore settings.
-- New admin verbs, new CPU/inference collectors, OTLP export or immudb binding.
+- New admin verbs, new CPU/inference collectors or OTLP export. The immudb
+  verified-state snapshot stays in `verifiable-audit-log-v1`; this change only
+  publishes it (D8).
   Existing admin verbs must work; registration alone is not completion.
 - Claiming cryptographic certification, post-quantum certificate authentication,
   exactly-once telemetry delivery, or subscriber acknowledgement from a socket
@@ -450,8 +452,19 @@ optional-remote-state lock order; never hold those locks during network I/O.
 Extend the production source interface to report availability instead of
 returning healthy-looking stub zeros. Supported JSON schemas and additive fields
 pass through unchanged. This change supplies the real audit source; other
-collectors remain explicitly unavailable until wired. The optional remote
-immudb binding remains a separate provider owned by audit task 9.2.
+collectors remain explicitly unavailable until wired. In builds with
+`audit-export`, the container also supplies the exporter's in-process
+verified-state snapshot as the optional `immudb_state` provider (moved from
+audit task 9.2 by audit design D25, 2026-12-20). The exporter changes that state
+after flushing its `immudb_state` audit record, while still holding the ring
+lock, so a `DurableSnapshot` captured at flush time pairs the new head with the
+old remote state. Either republish the snapshot with its remote state after the
+exporter's state update, or sample head and state together in
+local-ring-then-remote-state order; never pair a head with an older state, and
+let a remote-state change make the fingerprint due without another append. The
+provider must follow exporter restarts, because each start builds a new state
+holder and disabling seals the old one, and it is compiled only with
+`audit-export` so feature-off builds link none of it.
 
 Sampling/serialization runs off the audit producer path. The producer only
 updates bounded local durable state; no queue backpressure or socket wait reaches
@@ -538,6 +551,10 @@ Acceptance includes:
 - Independent routed subscriber receipt after a real audited management action,
   compared with the successfully flushed local head/count; optional additive
   payload fields preserved. No stub or merely captured local payload qualifies.
+- With `audit-export` built and enabled against a disposable pinned immudb
+  fixture: routed subscriber receipt of `immudb_state.tx_id` equal to the
+  exporter's saved verified state without another audit append; `null` with the
+  feature off, export disabled, and after disable despite a late reply.
 - Paused/failed audit flush, notify lag, two pending boot writes followed by a
   live write, reverted pending values, post-rename failure/restart adoption and
   same-path credential replacement without updated effective hashes.
@@ -591,7 +608,8 @@ wire compatibility, peer authentication or receipt by an independent subscriber.
    private signing. Preserve existing client/audit TLS regression coverage.
 3. Reconcile the shared management owner with the audit worktree, introduce typed
    Zenoh configuration and durability gates, then connect lifecycle/publishing.
-   Do not merge unrelated worktree changes or archive either change prematurely.
+   Do not merge unrelated worktree changes. `verifiable-audit-log-v1` archives
+   first (its D25); archive this change only after its own gates pass.
 4. Provide migration examples for explicit endpoints, public-material hashes,
    Ed25519 credentials and filesystem modes. Existing opaque/unsupported Zenoh
    settings must produce actionable validation errors, not silent acceptance.
@@ -603,6 +621,7 @@ wire compatibility, peer authentication or receipt by an independent subscriber.
    downgrade requires a compatible disabled configuration; preserve the audit
    log and report unsupported fields rather than discard them. Do not promise
    older binaries understand the new schema.
-7. Hand the real source/sink seam to audit task 9.2 and prove its persisted immudb
-   binding through an external subscriber in that change. Leave task 9.2 and
-   the separate OTLP-dependent test-count task open until their own gates pass.
+7. Wire the exporter's in-process verified-state snapshot into the real audit
+   source and prove the `immudb_state` binding through an external subscriber in
+   this change (moved from audit task 9.2 by audit design D25). Audit task 12.5
+   was dropped; nothing here depends on it.

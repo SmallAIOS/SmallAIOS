@@ -5,8 +5,9 @@
 The management telemetry publisher currently ends at a transport callback, and
 the container's Zenoh dataflow path is explicitly in-process; neither proves
 delivery to an external Zenoh subscriber. A real, authenticated transport is
-needed before `verifiable-audit-log-v1` can complete its audit-fingerprint
-publication task without mistaking an in-memory snapshot for network delivery.
+needed to publish the audit fingerprint, including the `immudb_state` binding
+moved here from `verifiable-audit-log-v1` task 9.2, without mistaking an
+in-memory snapshot for network delivery.
 
 ## What Changes
 
@@ -59,12 +60,14 @@ publication task without mistaking an in-memory snapshot for network delivery.
   disabled startup and orderly shutdown. A local capturing sink is unit-test
   evidence, not the interoperability acceptance test.
 
-This prerequisite supplies the network transport seam independently of immudb.
-The optional `immudb_state` schema remains owned by `verifiable-audit-log-v1`
-task 9.1; successful verified-state population and final network binding remain
-owned by task 9.2. Task 9.2 stays open until the prerequisite is implemented
-and the combined path is tested. This avoids making the transport depend on
-the audit-export crate or creating a circular change dependency.
+This change supplies the network transport seam independently of immudb. The
+optional `immudb_state` schema (audit task 9.1) and the in-process verified-state
+snapshot (audit task 9.2) are implemented in `verifiable-audit-log-v1`. On
+2026-12-20 the user approved moving their network publication here (audit design
+D25): this change publishes that snapshot and proves it with an external
+subscriber. `verifiable-audit-log-v1` archives first, so no change waits on the
+other. Generic management still does not depend on the audit-export crate; the
+container supplies the binding.
 
 ## Capabilities
 
@@ -89,6 +92,9 @@ None. Reuse the existing IPC and management telemetry capabilities.
 - `mgmt-zenoh-admin`: Scope the optional legacy Ed25519 feature's exclusion to
   management-token code without excluding independently required TLS certificate
   authentication.
+- `audit-export-fingerprint-cross-binding`: Add external publication of the
+  audit-fingerprint snapshot with its `immudb_state` binding. The capability is
+  created when `verifiable-audit-log-v1` archives, which is expected first.
 
 ## Impact
 
@@ -97,7 +103,11 @@ None. Reuse the existing IPC and management telemetry capabilities.
   `ipc/` transport boundary, and native TLS client/server authentication. Reuse
   existing networking/security components only after their missing authentication,
   certificate-validation and long-lived-session behavior is implemented and
-  verified; maintain the acyclic crate layering.
+  verified; maintain the acyclic crate layering. In builds with `audit-export`,
+  `container/src/audit_export_runtime/` also exposes the current exporter
+  generation's verified-state snapshot to the audit-fingerprint source, and the
+  `immudb_state` acceptance test needs a disposable pinned immudb `v1.11.0`
+  fixture alongside the Zenoh one.
 - Preserve the clean-room Rust and `no_std` core boundaries. The design must
   identify any required transport/library change explicitly rather than quietly
   adding a third-party production client or weakening cryptographic policy.
