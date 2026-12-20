@@ -1,6 +1,6 @@
 # Proposal
 
-> **Stage: proposal only.** Milestone M1 of the LLM roadmap. Design, specs and tasks are written when M0 (`granite-cpu-inference-v1` + `llm-api-translation-v1`) is demonstrated.
+> Milestone M1 of the LLM roadmap. M0 (`granite-cpu-inference-v1` + `llm-api-translation-v1`) was demonstrated on 2026-12-20; design, specs and tasks were written the same day.
 
 ## Why
 
@@ -32,4 +32,5 @@ Defining the kernel list once, with a CPU reference implementation, makes each a
 - **Code:** `compute/`, `onnx-rt/` (kernel dispatch, new SIMD modules), `arch/aarch64`, `arch/riscv64` (feature detection).
 - **Other changes:** `fpga-accelerator-hal-v1` (trait reconciliation), `fpga-custom-npu-v1` (the contract becomes its RTL specification; the CPU back end its golden model). `fpga-dpu-backend-v1` is unaffected and remains relevant to vision models only.
 - **Consumers:** `orin-baremetal-llm-cpu-v1` (NEON), `orin-ga10b-compute-v1`, and future Blackhole and custom-RISC-V back ends.
-- **Dependencies:** none new.
+- **Dependencies:** none new at run time. CI gains QEMU user-mode runs for AArch64 and RISC-V.
+- **Not in this change:** x86 SIMD kernels, the FPGA/GPU back ends themselves, and bare-metal bring-up (M2).
