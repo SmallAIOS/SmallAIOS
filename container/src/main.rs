@@ -242,10 +242,14 @@ fn load_sessions(
                 }
                 #[cfg(not(all(feature = "cuda", feature = "safetensors")))]
                 {
+                    // No tensor-level session without CUDA. With the
+                    // `safetensors` feature the chat registry loads the
+                    // directory on the CPU instead (`load_chat_registry`).
                     eprintln!(
-                        "  load_sessions: model '{}' is safetensors but this \
-                         container build lacks the `cuda,safetensors` features \
-                         — skipping.",
+                        "  load_sessions: model '{}' is safetensors: no \
+                         /v1/inference session without the `cuda,safetensors` \
+                         features; chat endpoints use the CPU decoder when \
+                         built with `safetensors`.",
                         info.name
                     );
                 }
@@ -266,9 +270,14 @@ fn load_chat_registry(
     let mut registry = chat_api::ChatRegistry::new();
     for info in manager.list_models() {
         if !sessions.contains_key(&info.name) {
+            // No tensor-level session. A safetensors directory can
+            // still serve chat through the CPU decoder.
+            if info.kind == model_manager::ModelKind::Safetensors {
+                load_cpu_chat_model(info, &mut registry);
+            }
             continue;
         }
-        match chat_api::load_text_side(std::path::Path::new(&info.file_path), &info.name) {
+        match chat_api::load_text_side(std::path::Path::new(&info.file_path), &info.name, None) {
             Ok(Some((tokenizer, template))) => {
                 println!(
                     "  Chat ready: {} [{:?} template, {} tokens]",
@@ -287,6 +296,36 @@ fn load_chat_registry(
         }
     }
     registry
+}
+
+/// Load a safetensors directory on the CPU and register it for chat.
+/// A directory that cannot be loaded is logged and skipped.
+fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api::ChatRegistry) {
+    #[cfg(feature = "safetensors")]
+    match chat_api::load_cpu_chat_model(std::path::Path::new(&info.file_path), &info.name) {
+        Ok(model) => {
+            println!(
+                "  Chat ready: {} [CPU/safetensors, {:?} template, {} tokens]",
+                info.name,
+                model.template.kind,
+                model.tokenizer.vocab_size()
+            );
+            registry.insert(info.name.clone(), model);
+        }
+        Err(reason) => eprintln!(
+            "  load_chat_registry: skipping safetensors model '{}': {}",
+            info.name, reason
+        ),
+    }
+    #[cfg(not(feature = "safetensors"))]
+    {
+        let _ = registry;
+        eprintln!(
+            "  load_chat_registry: model '{}' is safetensors but this container \
+             build lacks the `safetensors` feature — skipping.",
+            info.name
+        );
+    }
 }
 
 /// Load a single ONNX session from a `ModelInfo` of kind `Onnx`.
@@ -811,6 +850,86 @@ mod tests {
             !sessions.contains_key("gemma-fake"),
             "safetensors model must be skipped without a CudaRuntime"
         );
+    }
+
+    /// A Granite safetensors directory gets no tensor-level session
+    /// without CUDA, but with the `safetensors` feature it is loaded on
+    /// the CPU and registered for chat. A directory that cannot be
+    /// loaded is skipped, and the other models still load.
+    #[test]
+    fn safetensors_directories_serve_chat_on_cpu() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("relu.onnx"), minimal_relu_onnx_bytes())
+            .expect("write relu");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../onnx-rt/tests/fixtures/granite-tiny");
+        let granite = root.path().join("granite-tiny");
+        std::fs::create_dir_all(&granite).expect("mkdir");
+        for file in ["config.json", "model.safetensors", "tokenizer.json"] {
+            std::fs::copy(fixture.join(file), granite.join(file)).expect("copy fixture");
+        }
+
+        let broken = root.path().join("gemma-fake");
+        std::fs::create_dir_all(&broken).expect("mkdir");
+        std::fs::write(broken.join("config.json"), b"{}").expect("config");
+        std::fs::write(broken.join("model.safetensors"), b"hello").expect("weights");
+
+        let mut mgr = model_manager::ModelManager::new(root.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 3, "all three models are discovered");
+
+        let sessions = Arc::new(load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        ));
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), ["relu"]);
+
+        let registry = load_chat_registry(&mgr, &sessions);
+        // relu has no tokenizer and gemma-fake cannot be loaded.
+        assert!(!registry.contains_key("relu"));
+        assert!(!registry.contains_key("gemma-fake"));
+        #[cfg(feature = "safetensors")]
+        {
+            assert_eq!(registry.keys().collect::<Vec<_>>(), ["granite-tiny"]);
+            let req = server::HttpRequest {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                headers: vec![],
+                body: br#"{"model":"granite-tiny","temperature":0,"max_tokens":8,
+                    "messages":[{"role":"system","content":"be brief."},
+                                {"role":"user","content":"hi there"}]}"#
+                    .to_vec(),
+            };
+            let resp = handlers::handle_chat_completions(&req, &registry);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let body = json::JsonValue::parse(core::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let reference = json::JsonValue::parse(
+                &std::fs::read_to_string(fixture.join("reference.json")).unwrap(),
+            )
+            .unwrap();
+            let choice = &body.get("choices").unwrap().as_array().unwrap()[0];
+            assert_eq!(
+                choice
+                    .get("message")
+                    .unwrap()
+                    .get("content")
+                    .unwrap()
+                    .as_str(),
+                reference
+                    .get("chat")
+                    .unwrap()
+                    .get("generated_text")
+                    .unwrap()
+                    .as_str()
+            );
+            assert_eq!(
+                choice.get("finish_reason").unwrap().as_str(),
+                Some("length")
+            );
+        }
+        #[cfg(not(feature = "safetensors"))]
+        assert!(registry.is_empty());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use smallaios_onnx_rt::llm::{
     ChatMessage, ChatRole, DecoderError, FinishReason, GenerationConfig, GenerationLoop,
-    GenerationOutput, OnnxDecoder, PromptTemplate, SamplingParams, Tokenizer,
+    GenerationOutput, OnnxDecoder, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
 };
 use smallaios_onnx_rt::session::Session;
 
@@ -634,6 +634,81 @@ impl ChatModel {
     }
 }
 
+impl ChatModel {
+    /// Also end the turn on `id` (for example the end-of-sequence id
+    /// from a model's `config.json`).
+    pub fn with_eos_token(mut self, id: u32) -> Self {
+        if !self.eos_token_ids.contains(&id) {
+            self.eos_token_ids.push(id);
+        }
+        self
+    }
+}
+
+/// [`ChatBackend`] over a CPU safetensors decoder session.
+///
+/// The session owns its key/value cache, so requests take turns.
+#[cfg(feature = "safetensors")]
+pub struct CpuChatBackend {
+    session: std::sync::Mutex<smallaios_onnx_rt::model_loader::CpuDecoderSession>,
+}
+
+#[cfg(feature = "safetensors")]
+impl CpuChatBackend {
+    /// Wraps a loaded session.
+    pub fn new(session: smallaios_onnx_rt::model_loader::CpuDecoderSession) -> Self {
+        Self {
+            session: std::sync::Mutex::new(session),
+        }
+    }
+}
+
+#[cfg(feature = "safetensors")]
+impl ChatBackend for CpuChatBackend {
+    fn generate(
+        &self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        config: &GenerationConfig,
+    ) -> Result<GenerationOutput, DecoderError> {
+        // A request that panicked mid-generation leaves a cache the
+        // next prefill resets, so a poisoned lock is still usable.
+        let mut session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        GenerationLoop::new(&mut *session, tokenizer).generate(prompt_tokens, config, &mut |_| {})
+    }
+}
+
+/// Loads a safetensors model directory as a CPU chat model.
+///
+/// The directory must hold the weights, `config.json` and
+/// `tokenizer.json`. Returns the reason when any of them is missing or
+/// unsupported.
+#[cfg(feature = "safetensors")]
+pub fn load_cpu_chat_model(dir: &Path, model_name: &str) -> Result<ChatModel, String> {
+    use smallaios_onnx_rt::model_loader::CpuDecoderSession;
+
+    let session = CpuDecoderSession::open(dir).map_err(|e| e.to_string())?;
+    let eos = session.eos_token_id();
+    // Every architecture the CPU session supports is Granite today.
+    let (tokenizer, template) = load_text_side(dir, model_name, Some(TemplateKind::Granite))?
+        .ok_or_else(|| format!("{}: no tokenizer.json", dir.display()))?;
+    if tokenizer.vocab_size() > session.vocab_size() {
+        return Err(format!(
+            "tokenizer has {} tokens but the model's vocabulary is {}",
+            tokenizer.vocab_size(),
+            session.vocab_size()
+        ));
+    }
+    let model = ChatModel::new(tokenizer, template, Box::new(CpuChatBackend::new(session)));
+    Ok(match eos {
+        Some(id) => model.with_eos_token(id),
+        None => model,
+    })
+}
+
 /// Chat-capable models by name.
 pub type ChatRegistry = BTreeMap<String, ChatModel>;
 
@@ -740,11 +815,14 @@ fn read_first(paths: &[std::path::PathBuf]) -> Option<(std::path::PathBuf, Strin
 ///
 /// Returns `Ok(None)` when the model has no `tokenizer.json`: it is then
 /// a plain tensor model, served only by `/v1/inference`. A
-/// `prompt_template.json` overrides the template chosen from the model
-/// name. Files that exist but do not parse are errors.
+/// `prompt_template.json` overrides the built-in template, which is
+/// `architecture_template` when the caller knows the architecture and
+/// otherwise chosen from the model name. Files that exist but do not
+/// parse are errors.
 pub fn load_text_side(
     model_path: &Path,
     model_name: &str,
+    architecture_template: Option<TemplateKind>,
 ) -> Result<Option<(Tokenizer, PromptTemplate)>, String> {
     let Some((tokenizer_path, tokenizer_json)) =
         read_first(&candidate_paths(model_path, model_name, "tokenizer.json"))
@@ -762,7 +840,12 @@ pub fn load_text_side(
         Some((path, json)) => {
             PromptTemplate::from_json(&json).map_err(|e| format!("{}: {}", path.display(), e))?
         }
-        None => PromptTemplate::for_model(model_name),
+        // A template implied by the architecture is more reliable than
+        // one guessed from the directory name.
+        None => match architecture_template {
+            Some(kind) => PromptTemplate::builtin(kind),
+            None => PromptTemplate::for_model(model_name),
+        },
     };
     Ok(Some((tokenizer, template)))
 }
@@ -1351,6 +1434,117 @@ mod tests {
         assert!(overflow.message.contains("context window"));
     }
 
+    // ---- Safetensors models on CPU ----
+
+    #[cfg(feature = "safetensors")]
+    fn granite_fixture() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../onnx-rt/tests/fixtures/granite-tiny")
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn granite_directory_serves_chat_with_the_reference_output() {
+        let dir = granite_fixture();
+        let reference =
+            JsonValue::parse(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
+                .unwrap();
+        let chat = reference.get("chat").unwrap();
+        let expected_ids: Vec<u32> = chat
+            .get("generated_ids")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as u32)
+            .collect();
+
+        let model = load_cpu_chat_model(&dir, "granite-tiny").unwrap();
+        assert_eq!(model.template.kind, TemplateKind::Granite);
+        assert_eq!(model.eos_token_ids, vec![0]);
+        let expected_text = model.tokenizer.decode(&expected_ids, true);
+        let mut registry = ChatRegistry::new();
+        registry.insert("granite-tiny".to_string(), model);
+
+        let request = ChatRequest::from_openai_json(&format!(
+            r#"{{"model":"granite-tiny","temperature":0,"max_tokens":{},"messages":{}}}"#,
+            chat.get("max_tokens").unwrap().as_f64().unwrap(),
+            chat.get("messages").unwrap().serialize()
+        ))
+        .unwrap();
+        let response = run_chat(&request, &registry).unwrap();
+        assert_eq!(response.content, expected_text);
+        assert_eq!(
+            response.content,
+            chat.get("generated_text").unwrap().as_str().unwrap()
+        );
+        assert_eq!(
+            response.usage.prompt_tokens,
+            chat.get("prompt_ids").unwrap().as_array().unwrap().len()
+        );
+        assert_eq!(response.usage.completion_tokens, expected_ids.len());
+
+        // The session is reused: a second identical request agrees.
+        let again = run_chat(&request, &registry).unwrap();
+        assert_eq!(again.content, response.content);
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn prompt_longer_than_the_context_window_is_a_client_error() {
+        let model = load_cpu_chat_model(&granite_fixture(), "granite-tiny").unwrap();
+        let mut registry = ChatRegistry::new();
+        registry.insert("granite-tiny".to_string(), model);
+        let long = "a".repeat(200);
+        let request = ChatRequest::from_openai_json(&format!(
+            r#"{{"model":"granite-tiny","messages":[{{"role":"user","content":"{long}"}}]}}"#
+        ))
+        .unwrap();
+        let error = run_chat(&request, &registry).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert!(error.message.contains("context window"));
+    }
+
+    #[cfg(feature = "safetensors")]
+    #[test]
+    fn unloadable_safetensors_directories_report_why() {
+        let dir = temp_dir("st");
+        // Unsupported architecture.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures":["Gemma3ForCausalLM"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model.safetensors"), b"").unwrap();
+        let reason = load_cpu_chat_model(&dir, "m").err().unwrap();
+        assert!(
+            reason.contains("Gemma3") && reason.contains("Granite"),
+            "{reason}"
+        );
+
+        // Supported architecture, weights and config present, no tokenizer.
+        for file in ["config.json", "model.safetensors"] {
+            std::fs::copy(granite_fixture().join(file), dir.join(file)).unwrap();
+        }
+        let reason = load_cpu_chat_model(&dir, "m").err().unwrap();
+        assert!(reason.contains("no tokenizer.json"), "{reason}");
+
+        // A tokenizer larger than the model's vocabulary cannot be its tokenizer.
+        let mut vocab = String::new();
+        for i in 0..70 {
+            vocab.push_str(&format!(r#""t{i}":{i},"#));
+        }
+        vocab.pop();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            format!(r#"{{"model":{{"type":"BPE","vocab":{{{vocab}}},"merges":[]}}}}"#),
+        )
+        .unwrap();
+        let reason = load_cpu_chat_model(&dir, "m").err().unwrap();
+        assert!(reason.contains("70 tokens"), "{reason}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // ---- Text-side files ----
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1371,14 +1565,14 @@ mod tests {
         std::fs::write(&model, b"").unwrap();
 
         // No tokenizer: not a chat model.
-        assert!(load_text_side(&model, "tiny").unwrap().is_none());
+        assert!(load_text_side(&model, "tiny", None).unwrap().is_none());
 
         std::fs::write(
             dir.join("tiny.tokenizer.json"),
             test_support::TOKENIZER_JSON,
         )
         .unwrap();
-        let (tokenizer, template) = load_text_side(&model, "tiny").unwrap().unwrap();
+        let (tokenizer, template) = load_text_side(&model, "tiny", None).unwrap().unwrap();
         assert_eq!(tokenizer.token_to_id("<eos>"), Some(4));
         // No template file: chosen from the model name.
         assert_eq!(template, PromptTemplate::for_model("tiny"));
@@ -1388,7 +1582,7 @@ mod tests {
             test_support::TEMPLATE_JSON,
         )
         .unwrap();
-        let (_, template) = load_text_side(&model, "tiny").unwrap().unwrap();
+        let (_, template) = load_text_side(&model, "tiny", None).unwrap().unwrap();
         assert_eq!(template.stop_tokens, vec!["<eos>"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1404,9 +1598,11 @@ mod tests {
             test_support::TOKENIZER_JSON,
         )
         .unwrap();
-        assert!(load_text_side(&model, "tiny").unwrap().is_some());
+        assert!(load_text_side(&model, "tiny", None).unwrap().is_some());
         // A safetensors-style model directory holds the files itself.
-        assert!(load_text_side(&dir.join("tiny"), "tiny").unwrap().is_some());
+        assert!(load_text_side(&dir.join("tiny"), "tiny", None)
+            .unwrap()
+            .is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1416,7 +1612,7 @@ mod tests {
         let model = dir.join("tiny.onnx");
         std::fs::write(&model, b"").unwrap();
         std::fs::write(dir.join("tiny.tokenizer.json"), "{").unwrap();
-        let e = load_text_side(&model, "tiny").unwrap_err();
+        let e = load_text_side(&model, "tiny", None).unwrap_err();
         assert!(e.contains("tiny.tokenizer.json"), "{}", e);
 
         std::fs::write(
@@ -1425,7 +1621,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("tiny.prompt_template.json"), "[]").unwrap();
-        let e = load_text_side(&model, "tiny").unwrap_err();
+        let e = load_text_side(&model, "tiny", None).unwrap_err();
         assert!(e.contains("tiny.prompt_template.json"), "{}", e);
         std::fs::remove_dir_all(&dir).unwrap();
     }

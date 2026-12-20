@@ -212,8 +212,8 @@ Implementation in flight (per each change's `tasks.md`):
 | `verifiable-audit-log-v1` | 59/76 | immudb audit-export bridge — remaining: live-immudb proof fixtures, ALH recomputation, e2e + CI follow-ons |
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
 | `unikernel-orin-bringup-v1` | 30/38 | Jetson Orin bare-metal boot — remaining: AArch64 IRQ exception path + Generic Timer tick (on-hardware session), Phase 2 PR |
-| `granite-cpu-inference-v1` | 0/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring |
-| `llm-api-translation-v1` | 0/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints |
+| `granite-cpu-inference-v1` | 19/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring |
+| `llm-api-translation-v1` | 44/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints |
 
 ~33 further changes sit at proposal stage (DO-178C DAL A / confidential-AI-edge roadmap, PRs #200–#204): boot-root-of-trust, op-tee-bridge, remote-attestation, confidential-compute, tegra-smmu-isolation, aarch64-mte-pac-hardening, ecc-scrubbing, deterministic-scheduling, watchdog-lockstep, dynamic-batching, llm-api-translation, the fpga-* series, and more — many gated on hardware access or prerequisite changes. 60 changes are archived (most recently the 2026-07-16 batch: `security-ecdsa-p256-v1`, `security-rsa-pss-v1`, `session-config-eager-validation-v1`, `crypto-validation-strategy-v1`, `ci-test-gates-v1` — main specs now carry `security-ecdsa-p256-verify`, `security-rsa-pss-verify`, `crypto-validation-policy`, `ci-test-matrix`).
 
@@ -308,9 +308,9 @@ See `docs/can-inference.md` for the CAN bus inference bridge and
 
 - `kernel`: `verbose-boot`, `no-global-alloc`, `large-memory` (64 GiB page tracking; default 1 GiB), `verified-boot` (boot integrity verification + measurement log)
 - `security`: `pqc-hybrid` (default), `pqc-only`, `classical-only`, `formal-gate`, `verified-boot` (boot signature verification APIs)
-- `onnx-rt`: `cpu` (default), `cuda`, `formal-gate`, `verified-boot` (model signature verification at load time), `gpu-profile` (per-op timing + memcpy byte counters for the hybrid GPU executor; dumps a summary to stderr at `CudaRuntime::drop`; off by default — production builds pay zero overhead)
+- `onnx-rt`: `cpu` (default), `cuda`, `formal-gate`, `verified-boot` (model signature verification at load time), `gpu-profile` (per-op timing + memcpy byte counters for the hybrid GPU executor; dumps a summary to stderr at `CudaRuntime::drop`; off by default — production builds pay zero overhead); `safetensors` (HuggingFace model directories; with `cuda` the GPU-resident Gemma session, without it the CPU decoder session for IBM Granite — `model_loader::CpuDecoderSession`). The `llm` module (tokenizer, prompt templates, sampling, generation loop, ONNX decoder adapter) is always built and `no_std`
 - `net`: `ipv4`, `ipv6` (both default), `http2` (off; enables the HTTP/2 + gRPC subset used by `audit-export`)
-- `container`: `nvidia_gpu`, `formal-gate`, `bus-zenoh`, `bus-dds` (pub/sub dataflow runner placeholders — see `docs/inference-bus.md`)
+- `container`: `nvidia_gpu`, `formal-gate`, `bus-zenoh`, `bus-dds` (pub/sub dataflow runner placeholders — see `docs/inference-bus.md`); `safetensors` (serve Granite safetensors directories on CPU through the chat endpoints; add `cuda` for the GPU session)
 - `ipc`: `formal-gate`, `onnx` (opt-in ONNX runtime integration for the dataflow runner)
 - `audit-export`: `bearer` (default v1 auth), `mtls` (v2 stub — refused by config validator), `formal-gate`. Compile-time opt-in to immudb verifiable-audit-log export (`verifiable-audit-log-v1`); when off, zero code is linked.
 - `tls-client`: `std` (std-IO adapter `TcpTlsStream`; activated transitively by `container`'s `audit-export` feature), `mtls` (v2 stub), `formal-gate`, `test-harness` (mock TLS 1.3 server for downstream full-handshake tests — dev-dependencies only, never production). Core stays `#![no_std]` with no features.

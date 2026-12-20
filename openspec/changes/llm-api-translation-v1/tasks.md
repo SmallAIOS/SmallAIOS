@@ -92,5 +92,5 @@
 - [ ] 9.1 `just fmt` clean
 - [ ] 9.2 `just clippy --all-targets` clean
 - [ ] 9.3 `just test` all passing
-- [ ] 9.4 At least 40 new unit tests across tokenizer, sampling, generation, SSE, and API handlers
-- [ ] 9.5 Verify `/v1/inference` endpoint unchanged (regression test)
+- [x] 9.4 At least 40 new unit tests across tokenizer, sampling, generation, SSE, and API handlers
+- [x] 9.5 Verify `/v1/inference` endpoint unchanged (regression test)

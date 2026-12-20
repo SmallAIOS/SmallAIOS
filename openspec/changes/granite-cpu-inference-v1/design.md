@@ -35,6 +35,8 @@ The checkpoint is chosen by rule, not by name: **the smallest Granite instruct c
 
 *Alternative:* name a checkpoint now. Rejected: the model hub was not reachable when this was written, and guessing a name risks planning around a hybrid variant.
 
+**Status 2026-12-20.** The checkpoint is not pinned yet: the model hub is not reachable from the environment the implementation was written in, so task group 1 items 1.1–1.3 are open. The architecture facts D2 relies on were checked instead against the reference implementation's `GraniteForCausalLM` (transformers 5.27.1) through the reduced fixture of D6, which the CPU session reproduces to about 2e-6. Detection accepts exactly `GraniteForCausalLM` / `GraniteModel`; `GraniteMoe*` and `GraniteMoeHybrid*` are other architectures and stay unsupported.
+
 ### D2: New `granite.rs` template on the existing `GraphBuilder`
 
 One builder function, mirroring `build_gemma_graph`, differing in: no `1 + weight` RMSNorm transform, no sliding window, standard rotary embedding, and the four scalars applied as `Mul`/`Div` nodes (or folded into adjacent weights at load when that is exact). Rotary cos/sin tables are computed at build time as in Gemma.
@@ -43,25 +45,51 @@ One builder function, mirroring `build_gemma_graph`, differing in: no `1 + weigh
 
 ### D3: CPU safetensors sessions under `safetensors` alone
 
-Add a constructor compiled under `safetensors` without `cuda` that builds the graph and runs it on the existing CPU executor. Architecture dispatch: Granite → `granite.rs`; Gemma on CPU is not wired in this change and returns the "unsupported on CPU" error listing Granite.
+Revised 2026-12-20 during implementation.
 
-The CUDA constructor keeps its name and signature. The container chooses: CUDA runtime present → existing path; otherwise → CPU constructor.
+A new type, `model_loader::CpuDecoderSession`, compiled under `safetensors` without `cuda`, builds the graph and runs it on the CPU. Architecture dispatch: Granite → `granite.rs`; anything else returns the "no CPU decoder" error listing Granite.
+
+It is a separate type rather than a `Session` constructor because it does not run through `executor::execute_graph`. That executor copies every initializer into a fresh tensor on each run (`seed_value_map` → `tensor_from_proto`), which is fine for the small ONNX graphs it serves and would copy the whole checkpoint per generated token here. `CpuDecoderSession` walks the same `ExecutionGraph` in topological order and calls the same operator implementations (`dispatch_node_with_domain`) for every node except the two kinds that take a large weight, which it handles with kernels that read the memory mapping in place (D4).
+
+The CUDA constructor keeps its name and signature. The container chooses: a tensor-level `Session` when CUDA is present, as before; otherwise the directory is loaded as a `CpuDecoderSession` and registered for the chat endpoints only (there is no `/v1/inference` access to it).
+
+*Alternative considered:* teach `Tensor`/`TensorProto` to borrow their bytes so the general executor stops copying. Right in the long run and the natural home is `llm-operator-contract-v1`; too wide a change (every operator signature) for M0.
 
 ### D4: Weights stay memory-mapped in stored precision
 
-Granite checkpoints ship in BF16. Converting to f32 at load would double resident memory (roughly 4 bytes per parameter instead of 2). Initializers reference the mapped bytes; operators convert per element as they already do for Gemma. Task 3.1 audits every operator in the Granite graph for BF16 acceptance before the builder is finished, and adds BF16 support where a needed operator is f32-only.
+Revised 2026-12-20 during implementation.
 
-*Trade-off:* per-element conversion costs time on a scalar executor. Accepted for M0.
+Granite checkpoints ship in BF16. Converting to f32 at load would double resident memory (roughly 4 bytes per parameter instead of 2). The builder therefore declares the embedding and projection matrices as *external* initializers (`GraphBuilder::add_external_initializer`): name, dtype and shape, no bytes. `CpuDecoderSession` resolves them by name from the `WeightSource` when a node uses them.
+
+Activations are `f32` throughout, not BF16. The original plan — BF16 tensors flowing through every operator, converted per element — would have needed BF16 support added to `Gemm` and `GroupQueryAttention` and would have rounded every intermediate to 8 bits of mantissa for no memory benefit, since activations are small. Only weights are large, and only two operators read them.
+
+Operator audit (task 3.1). Every operator in the Granite graph, what it receives, and how it runs:
+
+| Operator | Large weight input | Runs as |
+|---|---|---|
+| `Gather` (embedding) | `[vocab, hidden]` BF16/F32, mapped | new kernel `gather_rows`: widens the selected rows to `f32` |
+| `Cast` | — | existing operator; marks the embedding output as `f32` |
+| `Gemm` (`transB`, 7 per layer + output head) | `[out, in]` BF16/F32, mapped | new kernel `linear`: one dot product per output against a contiguous weight row, read in place, no packing or transposition; threaded across cores above 2²⁰ multiply-adds |
+| `RMSNormalization` | norm weight, one row, owned `f32` | existing operator |
+| `GroupQueryAttention` (`do_rotary`, `scale`) | rotary tables, owned `f32` | existing operator; `scale` carries `attention_multiplier`, rotary positions follow the cache length |
+| `Swish` | — | existing operator (SiLU) |
+| `Mul`, `Add`, `Div` | scalars, owned `f32` | existing operators |
+
+The existing CPU `Gemm` is rank-2 and `f32`-only and is not changed; it is never reached for a mapped weight. No existing operator needed BF16 support added.
+
+*Trade-off:* per-element BF16 widening inside the dot product costs time on a scalar kernel. Accepted for M0.
 
 ### D5: Key/value cache as explicit graph inputs and outputs
 
-The graph is built in "step" form: per layer, optional `past_k`/`past_v` inputs and `present_k`/`present_v` outputs. The session owns one cache buffer per layer sized for the configured maximum positions and exposes `prefill`, `step` and `reset`, implementing `DecoderStep` from `llm-api-translation-v1` D11. Prefill runs the same graph with a multi-token input and an empty cache.
+The graph is built in "step" form: per layer, optional `past_k.<i>`/`past_v.<i>` inputs and `present_k.<i>`/`present_v.<i>` outputs. The session exposes `prefill`, `step` and `reset`, implementing `DecoderStep` from `llm-api-translation-v1` D11. Prefill runs the same graph with a multi-token input and no cache.
 
-*Alternative:* two graphs (prefill, step) as some exporters produce. Rejected: one graph with optional inputs is what `GraphBuilder::grouped_query_attention` already emits.
+As implemented (2026-12-20) the session keeps each layer's `present` tensors and passes them back as `past`; it does not preallocate a buffer for the maximum positions. The attention operator returns a new, longer tensor each call, so a step copies each layer's cache once. The bound is enforced before the graph runs: a call that would exceed `max_position_embeddings` returns the context-limit error, so no cache tensor ever holds more positions than that. Preallocated in-place caches belong with the operator boundary in `llm-operator-contract-v1`.
+
+*Alternative:* two graphs (prefill, step) as some exporters produce. Rejected: one graph with optional inputs is what the attention operator already supports.
 
 ### D6: Verification without the model hub
 
-- **Reduced fixture (runs in CI):** a two-layer Granite-shaped model with small dimensions and seeded random weights, generated by a script under `tools/`, with reference logits produced offline by the reference implementation and committed with a stated tolerance. Small enough to commit.
+- **Reduced fixture (runs in CI):** `onnx-rt/tests/fixtures/granite-tiny/` — a two-layer Granite-shaped model (vocabulary 64, hidden 32, 4 heads over 2 key/value heads, all four scaling values away from their defaults, tied output head, BF16 weights) with seeded random weights, generated by `tools/granite-fixture/generate.py`. `reference.json` holds the reference implementation's logits for a 12-token pass, its greedy continuation of a rendered chat prompt, the versions used (torch 2.16.0, transformers 5.27.1) and the tolerance (1e-3; observed 2e-6). The fixture also carries a small byte-level `tokenizer.json` so the container test can run a chat request end to end. `generate.py --check` regenerates and compares byte for byte.
 - **Tokenizer and template fixtures:** expected token IDs and the rendered chat prompt for a handful of strings, produced offline from the pinned checkpoint's tokenizer files and committed. Consumed by `llm-api-translation-v1` tasks 2.8 and 3.6a.
 - **Real checkpoint (manual / opt-in):** an ignored test that reads a model directory from an environment variable, runs greedy decoding on a fixed prompt and compares the first tokens to committed expected IDs.
 
