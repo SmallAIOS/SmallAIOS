@@ -164,7 +164,7 @@ version = "0.2.2"
 criteria = "safe-to-run"
 
 [[exemptions.ctutils]]
-version = "0.4.2"
+version = "0.4.9"
 criteria = "safe-to-run"
 
 [[exemptions.digest]]
@@ -416,7 +416,7 @@ version = "1.0.229"
 criteria = "safe-to-run"
 
 [[exemptions.serde_json]]
-version = "1.0.150"
+version = "1.0.157"
 criteria = "safe-to-run"
 
 [[exemptions.serde_spanned]]
