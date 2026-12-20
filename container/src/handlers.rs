@@ -7,13 +7,14 @@
 //! All handlers are standalone functions that accept an [`HttpRequest`] and
 //! optional [`ModelManager`] reference, returning an [`HttpResponse`].
 
-use crate::chat_api::{run_chat, ChatError, ChatRegistry, ChatRequest};
+use crate::chat_api::{run_chat, stream_chat, ChatError, ChatRegistry, WireFormat};
 use crate::json::JsonValue;
 use crate::model_manager::ModelManager;
 use crate::server::{HttpRequest, HttpResponse};
 use smallaios_onnx_rt::session::{InferenceInput, Session};
 use smallaios_onnx_rt::tensor::{DataType, Tensor, TensorShape};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// POST /v1/inference — run inference on a named model.
 ///
@@ -64,30 +65,43 @@ pub fn handle_inference(req: &HttpRequest, manager: &ModelManager) -> HttpRespon
 /// POST /v1/chat/completions — OpenAI Chat Completions.
 ///
 /// Translates the request into the internal chat form, generates with
-/// the named model, and answers in the OpenAI response schema. Errors
-/// use the OpenAI error envelope: 400 for a malformed request, 404 for
-/// an unknown model, 500 when generation fails.
-pub fn handle_chat_completions(req: &HttpRequest, registry: &ChatRegistry) -> HttpResponse {
-    let result = chat_body(req)
-        .and_then(ChatRequest::from_openai_json)
-        .and_then(|request| run_chat(&request, registry));
-    match result {
-        Ok(response) => HttpResponse::json(200, &response.to_openai_json()),
-        Err(e) => HttpResponse::json(e.status, &e.to_openai_json()),
-    }
+/// the named model, and answers in the OpenAI response schema — as one
+/// JSON body, or as `chat.completion.chunk` server-sent events when the
+/// request sets `"stream": true`. Errors use the OpenAI error envelope:
+/// 400 for a malformed request, 404 for an unknown model, 500 when
+/// generation fails.
+pub fn handle_chat_completions(req: &HttpRequest, registry: &Arc<ChatRegistry>) -> HttpResponse {
+    handle_chat(req, registry, WireFormat::OpenAi)
 }
 
 /// POST /v1/messages — Anthropic Messages.
 ///
 /// Same generation path as [`handle_chat_completions`], with the
-/// Anthropic request, response and error schemas.
-pub fn handle_messages(req: &HttpRequest, registry: &ChatRegistry) -> HttpResponse {
-    let result = chat_body(req)
-        .and_then(ChatRequest::from_anthropic_json)
-        .and_then(|request| run_chat(&request, registry));
-    match result {
-        Ok(response) => HttpResponse::json(200, &response.to_anthropic_json()),
-        Err(e) => HttpResponse::json(e.status, &e.to_anthropic_json()),
+/// Anthropic request, response, streaming-event and error schemas.
+pub fn handle_messages(req: &HttpRequest, registry: &Arc<ChatRegistry>) -> HttpResponse {
+    handle_chat(req, registry, WireFormat::Anthropic)
+}
+
+/// Serves a chat request in either wire format.
+fn handle_chat(
+    req: &HttpRequest,
+    registry: &Arc<ChatRegistry>,
+    format: WireFormat,
+) -> HttpResponse {
+    let error = |e: ChatError| HttpResponse::json(e.status, &format.error_json(&e));
+    let request = match chat_body(req).and_then(|body| format.parse_request(body)) {
+        Ok(request) => request,
+        Err(e) => return error(e),
+    };
+    if request.stream {
+        return match stream_chat(request, registry, format) {
+            Ok(body) => HttpResponse::event_stream(body),
+            Err(e) => error(e),
+        };
+    }
+    match run_chat(&request, registry) {
+        Ok(response) => HttpResponse::json(200, &format.response_json(&response)),
+        Err(e) => error(e),
     }
 }
 
@@ -777,13 +791,107 @@ mod tests {
         (head.to_string(), body.to_string())
     }
 
+    /// Streaming over a real socket: both endpoints answer a
+    /// `"stream": true` request with chunked server-sent events whose
+    /// text equals the non-streamed answer, and plain requests on the
+    /// same server are unaffected.
+    #[test]
+    fn chat_endpoints_stream_server_sent_events_over_http() {
+        use crate::server::HttpServer;
+        use crate::sse::decode_chunked;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let registry = test_support::registry();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server = HttpServer::bind("127.0.0.1:0", Arc::clone(&shutdown)).unwrap();
+        let chat = Arc::clone(&registry);
+        server.route_fn("POST", "/v1/chat/completions", move |req| {
+            handle_chat_completions(req, &chat)
+        });
+        let chat = Arc::clone(&registry);
+        server.route_fn("POST", "/v1/messages", move |req| {
+            handle_messages(req, &chat)
+        });
+        let addr = server.local_addr().unwrap();
+        let worker = std::thread::spawn(move || server.run());
+
+        let body = r#"{"model":"tiny","temperature":0,"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"a"}]}"#;
+        let events = |path: &str| {
+            let (head, payload) = http_post(addr, path, body);
+            assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
+            assert!(head.contains("Content-Type: text/event-stream"), "{}", head);
+            assert!(head.contains("Transfer-Encoding: chunked"), "{}", head);
+            assert!(!head.contains("Content-Length"), "{}", head);
+            let text = String::from_utf8(decode_chunked(payload.as_bytes()).unwrap()).unwrap();
+            test_support::parse_sse(&text)
+        };
+
+        let openai = events("/v1/chat/completions");
+        let text: String = openai
+            .iter()
+            .filter_map(|(_, e)| {
+                e.get("choices")?.as_array()?[0]
+                    .get("delta")?
+                    .get("content")?
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(text, "bcd");
+        assert_eq!(openai.last().unwrap().1, JsonValue::String("[DONE]".into()));
+
+        let anthropic = events("/v1/messages");
+        let text: String = anthropic
+            .iter()
+            .filter(|(name, _)| name.as_deref() == Some("content_block_delta"))
+            .map(|(_, e)| {
+                e.get("delta")
+                    .unwrap()
+                    .get("text")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(text, "bcd");
+        assert_eq!(anthropic.last().unwrap().0.as_deref(), Some("message_stop"));
+
+        // An error found before generation starts is a plain JSON error,
+        // and a non-streamed request still gets one JSON body.
+        let (head, payload) = http_post(
+            addr,
+            "/v1/chat/completions",
+            r#"{"model":"absent","stream":true,"messages":[{"role":"user","content":"a"}]}"#,
+        );
+        assert!(head.starts_with("HTTP/1.1 404"), "{}", head);
+        assert!(head.contains("Content-Type: application/json"));
+        assert!(JsonValue::parse(&payload).unwrap().get("error").is_some());
+
+        let (head, payload) = http_post(
+            addr,
+            "/v1/messages",
+            r#"{"model":"tiny","temperature":0,"max_tokens":8,"messages":[{"role":"user","content":"a"}]}"#,
+        );
+        assert!(head.contains("Content-Type: application/json"), "{}", head);
+        let json = JsonValue::parse(&payload).unwrap();
+        assert_eq!(
+            json.get("content").unwrap().as_array().unwrap()[0]
+                .get("text")
+                .unwrap()
+                .as_str(),
+            Some("bcd")
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn chat_endpoints_coexist_with_inference_over_http() {
         use crate::server::HttpServer;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        let registry = Arc::new(test_support::registry());
+        let registry = test_support::registry();
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut server = HttpServer::bind("127.0.0.1:0", Arc::clone(&shutdown)).unwrap();
         let (mgr, _dir) = empty_manager();

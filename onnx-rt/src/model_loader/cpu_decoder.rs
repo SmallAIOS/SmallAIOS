@@ -849,7 +849,7 @@ mod tests {
             sampling: SamplingParams::greedy(),
         };
         let output = GenerationLoop::new(&mut s, &tokenizer)
-            .generate(&prompt_ids, &config, &mut |_| {})
+            .generate(&prompt_ids, &config, &mut |_| true)
             .unwrap();
         assert_eq!(output.tokens, ids(chat.get("generated_ids").unwrap()));
         assert_eq!(

@@ -213,7 +213,7 @@ Implementation in flight (per each change's `tasks.md`):
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
 | `unikernel-orin-bringup-v1` | 30/38 | Jetson Orin bare-metal boot — remaining: AArch64 IRQ exception path + Generic Timer tick (on-hardware session), Phase 2 PR |
 | `granite-cpu-inference-v1` | 19/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring |
-| `llm-api-translation-v1` | 44/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints |
+| `llm-api-translation-v1` | 59/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints with SSE streaming; model memory budget. Remaining: real-tokenizer/real-model fixtures (need model files) |
 
 ~33 further changes sit at proposal stage (DO-178C DAL A / confidential-AI-edge roadmap, PRs #200–#204): boot-root-of-trust, op-tee-bridge, remote-attestation, confidential-compute, tegra-smmu-isolation, aarch64-mte-pac-hardening, ecc-scrubbing, deterministic-scheduling, watchdog-lockstep, dynamic-batching, llm-api-translation, the fpga-* series, and more — many gated on hardware access or prerequisite changes. 60 changes are archived (most recently the 2026-07-16 batch: `security-ecdsa-p256-v1`, `security-rsa-pss-v1`, `session-config-eager-validation-v1`, `crypto-validation-strategy-v1`, `ci-test-gates-v1` — main specs now carry `security-ecdsa-p256-verify`, `security-rsa-pss-verify`, `crypto-validation-policy`, `ci-test-matrix`).
 
@@ -297,6 +297,7 @@ from environment variables:
 | `SMALLAIOS_MODEL_DIR` | path | Directory of ONNX models to load at boot |
 | `SMALLAIOS_PORT` | port | HTTP listen port (default `8080`) |
 | `SMALLAIOS_GPU_BACKEND` | `cpu`, `cuda`, ... | Inference backend |
+| `SMALLAIOS_MAX_MODEL_MB` | megabytes | Largest model accepted at load (default: 80% of available memory; `0` = default) |
 | `SMALLAIOS_BUS_BACKEND` | `none`, `zenoh`, `dds`, `can` | Optional bus-backed dataflow runner |
 | `SMALLAIOS_CAN_DEVICE` | `loopback`, `mcp2515:<path>`, `axi:<addr>` | CAN controller for `bus_backend=can` |
 | `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference |

@@ -47,6 +47,15 @@ pub enum ContainerError {
     ShutdownFailed(String),
     /// OCI image manifest is invalid.
     InvalidManifest(String),
+    /// A model is larger than the memory budget allows. Sizes in bytes.
+    ModelTooLarge {
+        /// Size of the model's weights on disk.
+        model_size: u64,
+        /// Most a model may occupy.
+        budget: u64,
+        /// Memory the budget was derived from (`0` when unknown).
+        available_ram: u64,
+    },
 }
 
 impl fmt::Display for ContainerError {
@@ -60,6 +69,18 @@ impl fmt::Display for ContainerError {
             ContainerError::AlreadyInitiated => write!(f, "shutdown already initiated"),
             ContainerError::ShutdownFailed(msg) => write!(f, "shutdown failed: {}", msg),
             ContainerError::InvalidManifest(msg) => write!(f, "invalid manifest: {}", msg),
+            ContainerError::ModelTooLarge {
+                model_size,
+                budget,
+                available_ram,
+            } => write!(
+                f,
+                "model too large: {} MiB exceeds the {} MiB memory budget ({} MiB available); \
+                 raise SMALLAIOS_MAX_MODEL_MB to override",
+                model_size.div_ceil(1 << 20),
+                budget >> 20,
+                available_ram >> 20
+            ),
         }
     }
 }

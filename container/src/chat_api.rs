@@ -10,6 +10,10 @@
 //! loop) lives in `smallaios_onnx_rt::llm`; this module is only the HTTP
 //! and JSON side.
 //!
+//! A request with `"stream": true` is answered as server-sent events
+//! ([`stream_chat`]): the same generation path, with each piece of text
+//! sent as soon as the generation loop releases it.
+//!
 //! See `openspec/changes/llm-api-translation-v1/design.md`.
 
 use std::collections::BTreeMap;
@@ -24,6 +28,8 @@ use smallaios_onnx_rt::llm::{
 use smallaios_onnx_rt::session::Session;
 
 use crate::json::JsonValue;
+use crate::server::StreamBody;
+use crate::sse::{SseEvent, SseWriter};
 
 /// Tokens generated when an OpenAI request names no limit.
 pub const DEFAULT_MAX_TOKENS: usize = 256;
@@ -472,13 +478,28 @@ impl ChatRequest {
     }
 }
 
+/// OpenAI `finish_reason` for a finish reason. A cancelled generation
+/// is only ever reported to a client that has gone away.
+fn openai_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop | FinishReason::StopSequence | FinishReason::Cancelled => "stop",
+        FinishReason::MaxTokens => "length",
+    }
+}
+
+/// Anthropic `stop_reason` for a finish reason.
+fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop | FinishReason::Cancelled => "end_turn",
+        FinishReason::MaxTokens => "max_tokens",
+        FinishReason::StopSequence => "stop_sequence",
+    }
+}
+
 impl ChatResponse {
     /// Serialises to the OpenAI Chat Completions response format.
     pub fn to_openai_json(&self) -> String {
-        let finish_reason = match self.finish_reason {
-            FinishReason::Stop | FinishReason::StopSequence => "stop",
-            FinishReason::MaxTokens => "length",
-        };
+        let finish_reason = openai_finish_reason(self.finish_reason);
         object(vec![
             ("id", string(&format!("chatcmpl-{}", self.id))),
             ("object", string("chat.completion")),
@@ -515,11 +536,7 @@ impl ChatResponse {
 
     /// Serialises to the Anthropic Messages response format.
     pub fn to_anthropic_json(&self) -> String {
-        let stop_reason = match self.finish_reason {
-            FinishReason::Stop => "end_turn",
-            FinishReason::MaxTokens => "max_tokens",
-            FinishReason::StopSequence => "stop_sequence",
-        };
+        let stop_reason = anthropic_stop_reason(self.finish_reason);
         let stop_sequence = match &self.stop_sequence {
             Some(s) => string(s),
             None => JsonValue::Null,
@@ -559,12 +576,15 @@ impl ChatResponse {
 /// One implementation wraps an ONNX session; the CPU safetensors session
 /// from `granite-cpu-inference-v1` adds another.
 pub trait ChatBackend: Send + Sync {
-    /// Runs one generation request.
+    /// Runs one generation request. `on_text` receives each piece of
+    /// output text as it is produced and returns whether to keep going
+    /// (see [`GenerationLoop::generate`]).
     fn generate(
         &self,
         tokenizer: &Tokenizer,
         prompt_tokens: &[u32],
         config: &GenerationConfig,
+        on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutput, DecoderError>;
 }
 
@@ -590,12 +610,13 @@ impl ChatBackend for OnnxChatBackend {
         tokenizer: &Tokenizer,
         prompt_tokens: &[u32],
         config: &GenerationConfig,
+        on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutput, DecoderError> {
         let session = self.sessions.get(&self.name).ok_or_else(|| {
             DecoderError::Backend(format!("session '{}' is not loaded", self.name))
         })?;
         let mut decoder = OnnxDecoder::new(session)?;
-        GenerationLoop::new(&mut decoder, tokenizer).generate(prompt_tokens, config, &mut |_| {})
+        GenerationLoop::new(&mut decoder, tokenizer).generate(prompt_tokens, config, on_text)
     }
 }
 
@@ -670,6 +691,7 @@ impl ChatBackend for CpuChatBackend {
         tokenizer: &Tokenizer,
         prompt_tokens: &[u32],
         config: &GenerationConfig,
+        on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutput, DecoderError> {
         // A request that panicked mid-generation leaves a cache the
         // next prefill resets, so a poisoned lock is still usable.
@@ -677,7 +699,7 @@ impl ChatBackend for CpuChatBackend {
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        GenerationLoop::new(&mut *session, tokenizer).generate(prompt_tokens, config, &mut |_| {})
+        GenerationLoop::new(&mut *session, tokenizer).generate(prompt_tokens, config, on_text)
     }
 }
 
@@ -721,19 +743,25 @@ fn unix_time() -> (u64, u64) {
     (now.as_secs(), now.as_nanos() as u64)
 }
 
-/// Runs a chat request against the registry.
-pub fn run_chat(request: &ChatRequest, registry: &ChatRegistry) -> Result<ChatResponse, ChatError> {
+/// Everything a request needs before the model runs.
+struct Prepared {
+    id: u64,
+    created: u64,
+    prompt_tokens: Vec<u32>,
+    config: GenerationConfig,
+}
+
+/// Looks up the model and renders and tokenizes the prompt.
+fn prepare<'a>(
+    request: &ChatRequest,
+    registry: &'a ChatRegistry,
+) -> Result<(&'a ChatModel, Prepared), ChatError> {
     let model = registry.get(&request.model).ok_or_else(|| {
         ChatError::not_found(format!(
             "model '{}' not found or has no tokenizer",
             request.model
         ))
     })?;
-    if request.stream {
-        return Err(ChatError::bad_request(
-            "streaming is not supported yet; send 'stream': false",
-        ));
-    }
 
     let prompt = model.template.render(&request.messages);
     let prompt_tokens = model.tokenizer.encode(&prompt);
@@ -754,10 +782,32 @@ pub fn run_chat(request: &ChatRequest, registry: &ChatRegistry) -> Result<ChatRe
             seed: request.seed.unwrap_or(nanos),
         },
     };
+    Ok((
+        model,
+        Prepared {
+            id: NEXT_RESPONSE_ID.fetch_add(1, Ordering::Relaxed),
+            created,
+            prompt_tokens,
+            config,
+        },
+    ))
+}
 
+/// Runs the model for a prepared request.
+fn generate(
+    request: &ChatRequest,
+    model: &ChatModel,
+    prepared: &Prepared,
+    on_text: &mut dyn FnMut(&str) -> bool,
+) -> Result<ChatResponse, ChatError> {
     let output = model
         .backend
-        .generate(&model.tokenizer, &prompt_tokens, &config)
+        .generate(
+            &model.tokenizer,
+            &prepared.prompt_tokens,
+            &prepared.config,
+            on_text,
+        )
         .map_err(|e| match e {
             DecoderError::ContextOverflow => {
                 ChatError::bad_request("the prompt does not fit in the model's context window")
@@ -769,8 +819,8 @@ pub fn run_chat(request: &ChatRequest, registry: &ChatRegistry) -> Result<ChatRe
         })?;
 
     Ok(ChatResponse {
-        id: NEXT_RESPONSE_ID.fetch_add(1, Ordering::Relaxed),
-        created,
+        id: prepared.id,
+        created: prepared.created,
         model: request.model.clone(),
         content: output.text,
         finish_reason: output.finish_reason,
@@ -780,6 +830,283 @@ pub fn run_chat(request: &ChatRequest, registry: &ChatRegistry) -> Result<ChatRe
             completion_tokens: output.completion_tokens,
         },
     })
+}
+
+/// Runs a chat request against the registry and returns the whole
+/// response. The request's `stream` flag is not consulted; callers that
+/// honour it use [`stream_chat`].
+pub fn run_chat(request: &ChatRequest, registry: &ChatRegistry) -> Result<ChatResponse, ChatError> {
+    let (model, prepared) = prepare(request, registry)?;
+    generate(request, model, &prepared, &mut |_| true)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming
+// ---------------------------------------------------------------------------
+
+/// The two wire formats the chat endpoints speak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireFormat {
+    /// OpenAI Chat Completions.
+    OpenAi,
+    /// Anthropic Messages.
+    Anthropic,
+}
+
+impl WireFormat {
+    /// Parses a request body in this format.
+    pub fn parse_request(self, body: &str) -> Result<ChatRequest, ChatError> {
+        match self {
+            WireFormat::OpenAi => ChatRequest::from_openai_json(body),
+            WireFormat::Anthropic => ChatRequest::from_anthropic_json(body),
+        }
+    }
+
+    /// Serialises a complete response in this format.
+    pub fn response_json(self, response: &ChatResponse) -> String {
+        match self {
+            WireFormat::OpenAi => response.to_openai_json(),
+            WireFormat::Anthropic => response.to_anthropic_json(),
+        }
+    }
+
+    /// Serialises an error in this format.
+    pub fn error_json(self, error: &ChatError) -> String {
+        match self {
+            WireFormat::OpenAi => error.to_openai_json(),
+            WireFormat::Anthropic => error.to_anthropic_json(),
+        }
+    }
+}
+
+/// Builds the server-sent events of one streamed response.
+///
+/// OpenAI: `chat.completion.chunk` objects in `data:` fields — a first
+/// chunk carrying the assistant role, one per piece of text, a last one
+/// carrying `finish_reason` — then `data: [DONE]`.
+///
+/// Anthropic: named events — `message_start`, `content_block_start`,
+/// one `content_block_delta` per piece of text, `content_block_stop`,
+/// `message_delta` (stop reason and output token count), `message_stop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamEvents {
+    format: WireFormat,
+    id: u64,
+    created: u64,
+    model: String,
+}
+
+impl StreamEvents {
+    /// Events for the response with this id, creation time and model.
+    pub fn new(format: WireFormat, id: u64, created: u64, model: &str) -> Self {
+        Self {
+            format,
+            id,
+            created,
+            model: model.to_string(),
+        }
+    }
+
+    /// One OpenAI chunk with the given delta and finish reason.
+    fn openai_chunk(&self, delta: JsonValue, finish_reason: Option<&str>) -> SseEvent {
+        let finish_reason = finish_reason.map_or(JsonValue::Null, string);
+        SseEvent::data(
+            object(vec![
+                ("id", string(&format!("chatcmpl-{}", self.id))),
+                ("object", string("chat.completion.chunk")),
+                ("created", JsonValue::Number(self.created as f64)),
+                ("model", string(&self.model)),
+                (
+                    "choices",
+                    JsonValue::Array(vec![object(vec![
+                        ("index", number(0)),
+                        ("delta", delta),
+                        ("finish_reason", finish_reason),
+                    ])]),
+                ),
+            ])
+            .serialize(),
+        )
+    }
+
+    /// Events sent before any text.
+    pub fn start(&self, prompt_tokens: usize) -> Vec<SseEvent> {
+        match self.format {
+            WireFormat::OpenAi => vec![self.openai_chunk(
+                object(vec![("role", string("assistant")), ("content", string(""))]),
+                None,
+            )],
+            WireFormat::Anthropic => vec![
+                SseEvent::named(
+                    "message_start",
+                    object(vec![
+                        ("type", string("message_start")),
+                        (
+                            "message",
+                            object(vec![
+                                ("id", string(&format!("msg_{}", self.id))),
+                                ("type", string("message")),
+                                ("role", string("assistant")),
+                                ("model", string(&self.model)),
+                                ("content", JsonValue::Array(Vec::new())),
+                                ("stop_reason", JsonValue::Null),
+                                ("stop_sequence", JsonValue::Null),
+                                (
+                                    "usage",
+                                    object(vec![
+                                        ("input_tokens", number(prompt_tokens)),
+                                        ("output_tokens", number(0)),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ])
+                    .serialize(),
+                ),
+                SseEvent::named(
+                    "content_block_start",
+                    object(vec![
+                        ("type", string("content_block_start")),
+                        ("index", number(0)),
+                        (
+                            "content_block",
+                            object(vec![("type", string("text")), ("text", string(""))]),
+                        ),
+                    ])
+                    .serialize(),
+                ),
+            ],
+        }
+    }
+
+    /// The event carrying one piece of generated text.
+    pub fn delta(&self, text: &str) -> SseEvent {
+        match self.format {
+            WireFormat::OpenAi => self.openai_chunk(object(vec![("content", string(text))]), None),
+            WireFormat::Anthropic => SseEvent::named(
+                "content_block_delta",
+                object(vec![
+                    ("type", string("content_block_delta")),
+                    ("index", number(0)),
+                    (
+                        "delta",
+                        object(vec![("type", string("text_delta")), ("text", string(text))]),
+                    ),
+                ])
+                .serialize(),
+            ),
+        }
+    }
+
+    /// Events that close a response that generated to completion.
+    pub fn finish(&self, response: &ChatResponse) -> Vec<SseEvent> {
+        match self.format {
+            WireFormat::OpenAi => vec![
+                self.openai_chunk(
+                    object(Vec::new()),
+                    Some(openai_finish_reason(response.finish_reason)),
+                ),
+                SseEvent::data("[DONE]"),
+            ],
+            WireFormat::Anthropic => {
+                let stop_sequence = match &response.stop_sequence {
+                    Some(s) => string(s),
+                    None => JsonValue::Null,
+                };
+                vec![
+                    SseEvent::named(
+                        "content_block_stop",
+                        object(vec![
+                            ("type", string("content_block_stop")),
+                            ("index", number(0)),
+                        ])
+                        .serialize(),
+                    ),
+                    SseEvent::named(
+                        "message_delta",
+                        object(vec![
+                            ("type", string("message_delta")),
+                            (
+                                "delta",
+                                object(vec![
+                                    (
+                                        "stop_reason",
+                                        string(anthropic_stop_reason(response.finish_reason)),
+                                    ),
+                                    ("stop_sequence", stop_sequence),
+                                ]),
+                            ),
+                            (
+                                "usage",
+                                object(vec![(
+                                    "output_tokens",
+                                    number(response.usage.completion_tokens),
+                                )]),
+                            ),
+                        ])
+                        .serialize(),
+                    ),
+                    SseEvent::named(
+                        "message_stop",
+                        object(vec![("type", string("message_stop"))]).serialize(),
+                    ),
+                ]
+            }
+        }
+    }
+
+    /// The event that reports a failure after the stream has started.
+    /// It carries the same body a non-streamed error response would.
+    pub fn error(&self, error: &ChatError) -> SseEvent {
+        match self.format {
+            WireFormat::OpenAi => SseEvent::data(error.to_openai_json()),
+            WireFormat::Anthropic => SseEvent::named("error", error.to_anthropic_json()),
+        }
+    }
+}
+
+/// Prepares a streamed chat response.
+///
+/// Everything that can be checked before the model runs — the model
+/// name, the prompt — is checked here, so those failures are ordinary
+/// error responses. The returned function then generates and writes
+/// server-sent events in `format`; a failure at that stage (for example
+/// a prompt longer than the context window) is reported as an error
+/// event, because the response has already started. When the client
+/// stops reading, generation is cancelled.
+pub fn stream_chat(
+    request: ChatRequest,
+    registry: &Arc<ChatRegistry>,
+    format: WireFormat,
+) -> Result<StreamBody, ChatError> {
+    let (_, prepared) = prepare(&request, registry)?;
+    let registry = Arc::clone(registry);
+    Ok(Box::new(move |out: &mut dyn std::io::Write| {
+        let Some(model) = registry.get(&request.model) else {
+            return Ok(());
+        };
+        let events = StreamEvents::new(format, prepared.id, prepared.created, &request.model);
+        let mut sse = SseWriter::new(out);
+        sse.send_all(&events.start(prepared.prompt_tokens.len()))?;
+
+        let mut write_error = None;
+        let result = generate(&request, model, &prepared, &mut |piece| match sse
+            .send(&events.delta(piece))
+        {
+            Ok(()) => true,
+            Err(e) => {
+                write_error = Some(e);
+                false
+            }
+        });
+        if let Some(e) = write_error {
+            return Err(e);
+        }
+        match result {
+            Ok(response) => sse.send_all(&events.finish(&response)),
+            Err(e) => sse.send(&events.error(&e)),
+        }
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -917,8 +1244,38 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Splits a server-sent event stream into (event name, data) pairs.
+    /// Data is parsed as JSON; the OpenAI `[DONE]` marker becomes a
+    /// JSON string.
+    pub fn parse_sse(text: &str) -> Vec<(Option<String>, JsonValue)> {
+        assert!(text.ends_with("\n\n"), "stream ends mid-event: {:?}", text);
+        text.trim_end_matches('\n')
+            .split("\n\n")
+            .map(|event| {
+                let mut name = None;
+                let mut data = Vec::new();
+                for line in event.lines() {
+                    if let Some(v) = line.strip_prefix("event: ") {
+                        name = Some(v.to_string());
+                    } else if let Some(v) = line.strip_prefix("data: ") {
+                        data.push(v);
+                    } else {
+                        panic!("unexpected line in event stream: {:?}", line);
+                    }
+                }
+                let data = data.join("\n");
+                let json = if data == "[DONE]" {
+                    JsonValue::String(data)
+                } else {
+                    JsonValue::parse(&data).unwrap()
+                };
+                (name, json)
+            })
+            .collect()
+    }
+
     /// A registry with one model, `tiny`, backed by a real ONNX session.
-    pub fn registry() -> ChatRegistry {
+    pub fn registry() -> Arc<ChatRegistry> {
         let mut session = Session::new(SessionConfig::default()).unwrap();
         session.initialize(&successor_model()).unwrap();
         let mut sessions = BTreeMap::new();
@@ -934,7 +1291,7 @@ pub(crate) mod test_support {
                 Box::new(OnnxChatBackend::new(sessions, "tiny")),
             ),
         );
-        registry
+        Arc::new(registry)
     }
 }
 
@@ -1362,16 +1719,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(unknown.status, 404);
 
-        let streaming = run_chat(
-            &request(
-                r#"{"model":"tiny","stream":true,"messages":[{"role":"user","content":"a"}]}"#,
-            ),
-            &registry,
-        )
-        .unwrap_err();
-        assert_eq!(streaming.status, 400);
-        assert!(streaming.message.contains("streaming"));
-
         let empty = run_chat(
             &request(r#"{"model":"tiny","messages":[{"role":"user","content":""}]}"#),
             &registry,
@@ -1388,6 +1735,7 @@ mod tests {
                 _: &Tokenizer,
                 _: &[u32],
                 _: &GenerationConfig,
+                _: &mut dyn FnMut(&str) -> bool,
             ) -> Result<GenerationOutput, DecoderError> {
                 Err(DecoderError::Backend("gather out of range".into()))
             }
@@ -1399,6 +1747,7 @@ mod tests {
                 _: &Tokenizer,
                 _: &[u32],
                 _: &GenerationConfig,
+                _: &mut dyn FnMut(&str) -> bool,
             ) -> Result<GenerationOutput, DecoderError> {
                 Err(DecoderError::ContextOverflow)
             }
@@ -1432,6 +1781,392 @@ mod tests {
         .unwrap_err();
         assert_eq!(overflow.status, 400);
         assert!(overflow.message.contains("context window"));
+    }
+
+    // ---- Streaming ----
+
+    fn stream_events(format: WireFormat) -> StreamEvents {
+        StreamEvents::new(format, 7, 1700000000, "tiny")
+    }
+
+    #[test]
+    fn openai_stream_events_match_reference() {
+        let events = stream_events(WireFormat::OpenAi);
+        let head = r#"{"id":"chatcmpl-7","object":"chat.completion.chunk","created":1700000000,"model":"tiny","choices":[{"index":0,"#;
+        assert_eq!(
+            events.start(3),
+            [SseEvent::data(format!(
+                r#"{head}"delta":{{"role":"assistant","content":""}},"finish_reason":null}}]}}"#
+            ))]
+        );
+        assert_eq!(
+            events.delta("He said \"hi\"\n").to_wire(),
+            format!(
+                "data: {head}\"delta\":{{\"content\":\"He said \\\"hi\\\"\\n\"}},\"finish_reason\":null}}]}}\n\n"
+            )
+        );
+        for (reason, expected) in [
+            (FinishReason::Stop, "stop"),
+            (FinishReason::StopSequence, "stop"),
+            (FinishReason::MaxTokens, "length"),
+        ] {
+            assert_eq!(
+                events.finish(&response(reason, None)),
+                [
+                    SseEvent::data(format!(
+                        r#"{head}"delta":{{}},"finish_reason":"{expected}"}}]}}"#
+                    )),
+                    SseEvent::data("[DONE]"),
+                ]
+            );
+        }
+        assert_eq!(
+            events.finish(&response(FinishReason::Stop, None))[1].to_wire(),
+            "data: [DONE]\n\n"
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_events_match_reference() {
+        let events = stream_events(WireFormat::Anthropic);
+        assert_eq!(
+            events.start(3),
+            [
+                SseEvent::named(
+                    "message_start",
+                    r#"{"type":"message_start","message":{"id":"msg_7","type":"message","role":"assistant","model":"tiny","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":0}}}"#
+                ),
+                SseEvent::named(
+                    "content_block_start",
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+                ),
+            ]
+        );
+        assert_eq!(
+            events.delta("Hello").to_wire(),
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n"
+        );
+        let mut stopped = response(FinishReason::StopSequence, Some("Human:"));
+        stopped.usage.completion_tokens = 5;
+        assert_eq!(
+            events.finish(&stopped),
+            [
+                SseEvent::named(
+                    "content_block_stop",
+                    r#"{"type":"content_block_stop","index":0}"#
+                ),
+                SseEvent::named(
+                    "message_delta",
+                    r#"{"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"Human:"},"usage":{"output_tokens":5}}"#
+                ),
+                SseEvent::named("message_stop", r#"{"type":"message_stop"}"#),
+            ]
+        );
+        let ended = events.finish(&response(FinishReason::Stop, None));
+        assert!(ended[1]
+            .data
+            .contains(r#""delta":{"stop_reason":"end_turn","stop_sequence":null}"#));
+        assert_eq!(
+            ended[2].to_wire(),
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+    }
+
+    #[test]
+    fn stream_error_events_carry_the_error_body() {
+        let error = ChatError::bad_request("nope");
+        assert_eq!(
+            stream_events(WireFormat::OpenAi).error(&error),
+            SseEvent::data(error.to_openai_json())
+        );
+        assert_eq!(
+            stream_events(WireFormat::Anthropic).error(&error),
+            SseEvent::named("error", error.to_anthropic_json())
+        );
+    }
+
+    /// Runs a streamed request and returns the (event name, data) pairs.
+    fn streamed(
+        registry: &Arc<ChatRegistry>,
+        format: WireFormat,
+        body: &str,
+    ) -> Vec<(Option<String>, JsonValue)> {
+        let request = format.parse_request(body).unwrap();
+        assert!(request.stream);
+        let write = stream_chat(request, registry, format).unwrap();
+        let mut wire = Vec::new();
+        write(&mut wire).unwrap();
+        test_support::parse_sse(core::str::from_utf8(&wire).unwrap())
+    }
+
+    const STREAM_BODY: &str = r#"{"model":"tiny","temperature":0,"max_tokens":8,"stream":true,"messages":[{"role":"user","content":"a"}]}"#;
+
+    #[test]
+    fn openai_stream_sends_each_piece_then_done() {
+        let registry = test_support::registry();
+        let events = streamed(&registry, WireFormat::OpenAi, STREAM_BODY);
+        assert!(events.iter().all(|(name, _)| name.is_none()));
+        assert_eq!(events.len(), 6);
+
+        let choice = |e: &JsonValue| e.get("choices").unwrap().as_array().unwrap()[0].clone();
+        let delta = |e: &JsonValue, key: &str| {
+            choice(e)
+                .get("delta")
+                .unwrap()
+                .get(key)
+                .and_then(|v| v.as_str().map(str::to_string))
+        };
+        assert_eq!(delta(&events[0].1, "role").as_deref(), Some("assistant"));
+        let text: Vec<String> = events[1..4]
+            .iter()
+            .map(|(_, e)| delta(e, "content").unwrap())
+            .collect();
+        assert_eq!(text, ["b", "c", "d"]);
+        for (_, e) in &events[..4] {
+            assert_eq!(choice(e).get("finish_reason"), Some(&JsonValue::Null));
+            assert_eq!(
+                e.get("object").unwrap().as_str(),
+                Some("chat.completion.chunk")
+            );
+        }
+        assert_eq!(
+            choice(&events[4].1).get("finish_reason").unwrap().as_str(),
+            Some("stop")
+        );
+        assert_eq!(events[5].1, JsonValue::String("[DONE]".into()));
+
+        // Every chunk carries the same id, and the text equals what the
+        // non-streamed response holds.
+        let id = events[0].1.get("id").unwrap().as_str().unwrap().to_string();
+        assert!(id.starts_with("chatcmpl-"));
+        assert!(events[..5]
+            .iter()
+            .all(|(_, e)| e.get("id").unwrap().as_str() == Some(&id)));
+        let whole = run_chat(&request(STREAM_BODY), &registry).unwrap();
+        assert_eq!(text.concat(), whole.content);
+    }
+
+    #[test]
+    fn anthropic_stream_sends_the_message_event_sequence() {
+        let registry = test_support::registry();
+        let body = r#"{"model":"tiny","temperature":0,"max_tokens":2,"stream":true,"messages":[{"role":"user","content":"a"}]}"#;
+        let events = streamed(&registry, WireFormat::Anthropic, body);
+        let names: Vec<&str> = events.iter().map(|(n, _)| n.as_deref().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        // Each event's `type` repeats its name.
+        for (name, data) in &events {
+            assert_eq!(data.get("type").unwrap().as_str(), name.as_deref());
+        }
+        let text: String = events[2..4]
+            .iter()
+            .map(|(_, e)| {
+                e.get("delta")
+                    .unwrap()
+                    .get("text")
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(text, "bc");
+        let message_delta = &events[5].1;
+        assert_eq!(
+            message_delta
+                .get("delta")
+                .unwrap()
+                .get("stop_reason")
+                .unwrap()
+                .as_str(),
+            Some("max_tokens")
+        );
+        assert_eq!(
+            message_delta
+                .get("usage")
+                .unwrap()
+                .get("output_tokens")
+                .unwrap()
+                .as_f64(),
+            Some(2.0)
+        );
+    }
+
+    #[test]
+    fn stream_holds_back_text_that_may_begin_a_stop_sequence() {
+        let registry = test_support::registry();
+        let body = r#"{"model":"tiny","temperature":0,"max_tokens":8,"stream":true,"stop":["cd"],"messages":[{"role":"user","content":"a"}]}"#;
+        let events = streamed(&registry, WireFormat::OpenAi, body);
+        let text: String = events
+            .iter()
+            .filter_map(|(_, e)| {
+                e.get("choices")?.as_array()?[0]
+                    .get("delta")?
+                    .get("content")?
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(text, "b");
+    }
+
+    #[test]
+    fn stream_failures_before_the_first_event_are_plain_errors() {
+        let registry = test_support::registry();
+        for (body, status) in [
+            (
+                r#"{"model":"nope","stream":true,"messages":[{"role":"user","content":"a"}]}"#,
+                404,
+            ),
+            (
+                r#"{"model":"tiny","stream":true,"messages":[{"role":"user","content":""}]}"#,
+                400,
+            ),
+        ] {
+            let error = stream_chat(request(body), &registry, WireFormat::OpenAi)
+                .err()
+                .unwrap();
+            assert_eq!(error.status, status);
+        }
+    }
+
+    #[test]
+    fn stream_failures_during_generation_become_error_events() {
+        struct Failing;
+        impl ChatBackend for Failing {
+            fn generate(
+                &self,
+                _: &Tokenizer,
+                _: &[u32],
+                _: &GenerationConfig,
+                on_text: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<GenerationOutput, DecoderError> {
+                on_text("b");
+                Err(DecoderError::Backend("gather out of range".into()))
+            }
+        }
+        let mut registry = ChatRegistry::new();
+        registry.insert(
+            "failing".to_string(),
+            ChatModel::new(
+                Tokenizer::from_json(test_support::TOKENIZER_JSON).unwrap(),
+                PromptTemplate::from_json(test_support::TEMPLATE_JSON).unwrap(),
+                Box::new(Failing),
+            ),
+        );
+        let registry = Arc::new(registry);
+        let body = r#"{"model":"failing","stream":true,"max_tokens":4,"messages":[{"role":"user","content":"a"}]}"#;
+
+        let events = streamed(&registry, WireFormat::OpenAi, body);
+        let (name, last) = events.last().unwrap();
+        assert!(name.is_none());
+        assert!(last
+            .get("error")
+            .unwrap()
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("gather out of range"));
+
+        let events = streamed(&registry, WireFormat::Anthropic, body);
+        let (name, last) = events.last().unwrap();
+        assert_eq!(name.as_deref(), Some("error"));
+        assert_eq!(last.get("type").unwrap().as_str(), Some("error"));
+        assert_eq!(
+            last.get("error").unwrap().get("type").unwrap().as_str(),
+            Some("api_error")
+        );
+    }
+
+    #[test]
+    fn stream_stops_generating_when_the_client_is_gone() {
+        use std::sync::atomic::AtomicUsize;
+
+        /// Accepts `budget` writes, then fails like a closed socket.
+        struct Closing {
+            budget: usize,
+        }
+        impl std::io::Write for Closing {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.budget == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                self.budget -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// Offers pieces until told to stop, counting how many it offered.
+        struct Endless(Arc<AtomicUsize>);
+        impl ChatBackend for Endless {
+            fn generate(
+                &self,
+                _: &Tokenizer,
+                prompt: &[u32],
+                _: &GenerationConfig,
+                on_text: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<GenerationOutput, DecoderError> {
+                for _ in 0..100 {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    if !on_text("b") {
+                        break;
+                    }
+                }
+                Ok(GenerationOutput {
+                    tokens: Vec::new(),
+                    text: String::new(),
+                    finish_reason: FinishReason::Cancelled,
+                    stop_sequence: None,
+                    prompt_tokens: prompt.len(),
+                    completion_tokens: 0,
+                })
+            }
+        }
+
+        let offered = Arc::new(AtomicUsize::new(0));
+        let mut registry = ChatRegistry::new();
+        registry.insert(
+            "endless".to_string(),
+            ChatModel::new(
+                Tokenizer::from_json(test_support::TOKENIZER_JSON).unwrap(),
+                PromptTemplate::from_json(test_support::TEMPLATE_JSON).unwrap(),
+                Box::new(Endless(Arc::clone(&offered))),
+            ),
+        );
+        let body =
+            r#"{"model":"endless","stream":true,"messages":[{"role":"user","content":"a"}]}"#;
+        let write = stream_chat(request(body), &Arc::new(registry), WireFormat::OpenAi).unwrap();
+        // The start event and two deltas get through; the third fails.
+        let error = write(&mut Closing { budget: 3 }).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(offered.load(Ordering::Relaxed), 3);
+
+        // A real model stops the same way: one piece offered, then no more.
+        let write = stream_chat(
+            request(STREAM_BODY),
+            &test_support::registry(),
+            WireFormat::OpenAi,
+        )
+        .unwrap();
+        assert!(write(&mut Closing { budget: 1 }).is_err());
+    }
+
+    #[test]
+    fn cancelled_generation_maps_to_a_normal_stop() {
+        assert_eq!(openai_finish_reason(FinishReason::Cancelled), "stop");
+        assert_eq!(anthropic_stop_reason(FinishReason::Cancelled), "end_turn");
     }
 
     // ---- Safetensors models on CPU ----

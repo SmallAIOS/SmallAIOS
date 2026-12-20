@@ -623,7 +623,8 @@ mod tests {
         let mut streamed = String::new();
         let output = GenerationLoop::new(&mut decoder, &tokenizer)
             .generate(&tokenizer.encode("a"), &config, &mut |piece: &str| {
-                streamed.push_str(piece)
+                streamed.push_str(piece);
+                true
             })
             .unwrap();
 

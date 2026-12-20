@@ -36,6 +36,11 @@ const MAX_PAGES: usize = 256 * 1024;
 #[cfg(test)]
 const MAX_PAGES: usize = 1024;
 
+/// Most physical memory the buddy allocator can track, in bytes:
+/// 1 GiB by default, 64 GiB with the `large-memory` feature. This is
+/// the memory ceiling of a bare-metal build.
+pub const MAX_TRACKED_BYTES: u64 = MAX_PAGES as u64 * PAGE_SIZE_4K as u64;
+
 /// Bitmap word type.
 type BitmapWord = u64;
 const BITS_PER_WORD: usize = 64;

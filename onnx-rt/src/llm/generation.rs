@@ -59,6 +59,9 @@ pub enum FinishReason {
     MaxTokens,
     /// A caller-supplied stop sequence appeared in the output.
     StopSequence,
+    /// The text callback asked to stop (for example because the client
+    /// of a streamed response went away).
+    Cancelled,
 }
 
 /// Parameters for one generation request.
@@ -145,11 +148,16 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
     /// text, in order, as soon as it is known not to be part of a stop
     /// sequence and to end on a character boundary. The concatenation
     /// of all pieces equals [`GenerationOutput::text`].
+    ///
+    /// `on_text` returns whether to keep going. Returning `false` ends
+    /// generation before the next token is computed, with
+    /// [`FinishReason::Cancelled`]; the output holds what was produced
+    /// up to that point.
     pub fn generate(
         &mut self,
         prompt_tokens: &[u32],
         config: &GenerationConfig,
-        on_text: &mut dyn FnMut(&str),
+        on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutput, DecoderError> {
         if prompt_tokens.is_empty() {
             return Err(DecoderError::EmptyPrompt);
@@ -215,8 +223,12 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
                     }
                     if let Ok(piece) = core::str::from_utf8(&bytes[emitted..end]) {
                         if !piece.is_empty() {
-                            on_text(piece);
+                            let keep_going = on_text(piece);
                             emitted = end;
+                            if !keep_going {
+                                finish = FinishReason::Cancelled;
+                                break;
+                            }
                         }
                     }
                 }
@@ -356,11 +368,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn callback_can_cancel_generation() {
+        let tok = byte_tokenizer();
+        let mut model = Scripted::text("abcdef");
+        let mut pieces = Vec::new();
+        let out = GenerationLoop::new(&mut model, &tok)
+            .generate(&[1], &config(16, &[]), &mut |p| {
+                pieces.push(p.to_string());
+                pieces.len() < 2
+            })
+            .unwrap();
+        assert_eq!(out.finish_reason, FinishReason::Cancelled);
+        assert_eq!(out.text, "ab");
+        assert_eq!(pieces, ["a", "b"]);
+        // No token was computed after the callback declined.
+        assert_eq!(model.stepped, [u32::from(b'a')]);
+    }
+
     fn run(model: &mut Scripted, cfg: &GenerationConfig) -> (GenerationOutput, Vec<String>) {
         let tok = byte_tokenizer();
         let mut pieces = Vec::new();
         let out = GenerationLoop::new(model, &tok)
-            .generate(&[1, 2, 3], cfg, &mut |p| pieces.push(p.to_string()))
+            .generate(&[1, 2, 3], cfg, &mut |p| {
+                pieces.push(p.to_string());
+                true
+            })
             .unwrap();
         assert_eq!(
             pieces.concat(),
@@ -467,7 +500,7 @@ mod tests {
         let tok = byte_tokenizer();
         let mut m = Scripted::text("x");
         let err = GenerationLoop::new(&mut m, &tok)
-            .generate(&[], &config(4, &[]), &mut |_| {})
+            .generate(&[], &config(4, &[]), &mut |_| true)
             .unwrap_err();
         assert_eq!(err, DecoderError::EmptyPrompt);
     }
@@ -486,7 +519,7 @@ mod tests {
         }
         let tok = byte_tokenizer();
         let err = GenerationLoop::new(&mut Failing, &tok)
-            .generate(&[1], &config(4, &[]), &mut |_| {})
+            .generate(&[1], &config(4, &[]), &mut |_| true)
             .unwrap_err();
         assert_eq!(err, DecoderError::ContextOverflow);
     }
@@ -517,7 +550,7 @@ mod tests {
                 },
             };
             GenerationLoop::new(&mut Flat, &tok)
-                .generate(&[1], &cfg, &mut |_| {})
+                .generate(&[1], &cfg, &mut |_| true)
                 .unwrap()
                 .tokens
         };

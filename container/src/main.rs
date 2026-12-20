@@ -16,10 +16,12 @@ mod chat_api;
 mod handlers;
 #[allow(dead_code)]
 mod json;
+mod memory;
 #[allow(dead_code)]
 mod model_manager;
 #[allow(dead_code)]
 mod server;
+mod sse;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +90,17 @@ fn main() {
     // Boot phase: discover and validate models.
     println!("Loading models from '{}'...", model_dir);
     let mut manager = model_manager::ModelManager::new(&model_dir);
+    let budget = memory_budget_from_env(std::env::var("SMALLAIOS_MAX_MODEL_MB").ok().as_deref());
+    let available_ram = memory::available_ram_bytes().unwrap_or(0);
+    match budget.model_budget(available_ram) {
+        u64::MAX => println!("Model memory budget: none (available memory unknown)"),
+        limit => println!(
+            "Model memory budget: {} MiB ({} MiB available)",
+            limit >> 20,
+            available_ram >> 20
+        ),
+    }
+    manager.set_memory_budget(budget, available_ram);
     let count = manager.load_directory();
     println!("Loaded {} model(s)", count);
 
@@ -257,6 +270,26 @@ fn load_sessions(
         }
     }
     sessions
+}
+
+/// The model memory budget, from the value of `SMALLAIOS_MAX_MODEL_MB`
+/// (megabytes). Unset, empty or `0` keeps the default: 80% of available
+/// memory. A value that is not a number is reported and ignored.
+fn memory_budget_from_env(value: Option<&str>) -> smallaios_container::config::MemoryBudget {
+    let budget = smallaios_container::config::MemoryBudget::default();
+    match value.map(str::trim) {
+        None | Some("") => budget,
+        Some(text) => match text.parse::<u64>() {
+            Ok(mb) => budget.with_max_model_mb(mb),
+            Err(_) => {
+                eprintln!(
+                    "WARNING: ignoring SMALLAIOS_MAX_MODEL_MB='{}': not a number of megabytes",
+                    text
+                );
+                budget
+            }
+        },
+    }
 }
 
 /// Build the chat registry: every loaded session that also has a
@@ -854,6 +887,22 @@ mod tests {
 
     /// A Granite safetensors directory gets no tensor-level session
     /// without CUDA, but with the `safetensors` feature it is loaded on
+    #[test]
+    fn memory_budget_env_values() {
+        use smallaios_container::config::MemoryBudget;
+        assert_eq!(memory_budget_from_env(None), MemoryBudget::default());
+        assert_eq!(memory_budget_from_env(Some("")), MemoryBudget::default());
+        assert_eq!(memory_budget_from_env(Some("0")), MemoryBudget::default());
+        assert_eq!(
+            memory_budget_from_env(Some("lots")),
+            MemoryBudget::default()
+        );
+        assert_eq!(
+            memory_budget_from_env(Some(" 4096 ")).max_model_bytes as u64,
+            4 << 30
+        );
+    }
+
     /// the CPU and registered for chat. A directory that cannot be
     /// loaded is skipped, and the other models still load.
     #[test]
@@ -885,7 +934,7 @@ mod tests {
         ));
         assert_eq!(sessions.keys().collect::<Vec<_>>(), ["relu"]);
 
-        let registry = load_chat_registry(&mgr, &sessions);
+        let registry = Arc::new(load_chat_registry(&mgr, &sessions));
         // relu has no tokenizer and gemma-fake cannot be loaded.
         assert!(!registry.contains_key("relu"));
         assert!(!registry.contains_key("gemma-fake"));

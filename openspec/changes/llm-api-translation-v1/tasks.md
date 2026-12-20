@@ -63,11 +63,11 @@
 
 ## 6. SSE Streaming
 
-- [ ] 6.1 Create `container/src/sse.rs` with SSE writer supporting chunked transfer encoding
-- [ ] 6.2 Implement OpenAI-format SSE emission (`data: {...}\n\n` + `data: [DONE]\n\n`)
-- [ ] 6.3 Implement Anthropic-format SSE emission (`event: content_block_delta\ndata: {...}\n\n`)
-- [ ] 6.4 Extend the HTTP server to support `Content-Type: text/event-stream` responses
-- [ ] 6.5 Unit tests for SSE formatting
+- [x] 6.1 Create `container/src/sse.rs` with SSE writer supporting chunked transfer encoding
+- [x] 6.2 Implement OpenAI-format SSE emission (`data: {...}\n\n` + `data: [DONE]\n\n`)
+- [x] 6.3 Implement Anthropic-format SSE emission (`event: content_block_delta\ndata: {...}\n\n`)
+- [x] 6.4 Extend the HTTP server to support `Content-Type: text/event-stream` responses
+- [x] 6.5 Unit tests for SSE formatting
 
 ## 7. HTTP Endpoint Handlers
 
@@ -76,21 +76,21 @@
 - [x] 7.3 Route `/v1/chat/completions` and `/v1/messages` in the HTTP server's dispatch
 - [x] 7.4 Integration test: POST to `/v1/chat/completions` with a mock model, verify OpenAI response schema
 - [x] 7.5 Integration test: POST to `/v1/messages` with a mock model, verify Anthropic response schema
-- [ ] 7.6 Integration test: streaming response with SSE verification
+- [x] 7.6 Integration test: streaming response with SSE verification
 
 ## 8. Model Memory Budget
 
-- [ ] 8.1 Add `MemoryBudget` struct to `container/src/config.rs`
-- [ ] 8.2 Implement platform-specific available RAM detection (macOS `hw.memsize`, Linux `/proc/meminfo`, bare-metal page count)
-- [ ] 8.3 Add pre-load size check in `ModelManager::load_model()` — reject with `ModelTooLarge` if model exceeds budget
-- [ ] 8.4 Add KV cache size estimate warning (advisory, not hard-reject)
-- [ ] 8.5 Configure budget via environment variable `SMALLAIOS_MAX_MODEL_MB` (default: 80% of RAM)
-- [ ] 8.6 Unit tests: budget check rejects oversized model, allows within-budget model, warns on KV estimate
+- [x] 8.1 Add `MemoryBudget` struct to `container/src/config.rs`
+- [x] 8.2 Implement platform-specific available RAM detection (macOS `hw.memsize`, Linux `/proc/meminfo`, bare-metal page count)
+- [x] 8.3 Add pre-load size check in `ModelManager::load_directory()` (the manager has no `load_model()`) — reject with `ModelTooLarge` if model exceeds budget
+- [x] 8.4 Add KV cache size estimate warning (advisory, not hard-reject)
+- [x] 8.5 Configure budget via environment variable `SMALLAIOS_MAX_MODEL_MB` (default: 80% of RAM)
+- [x] 8.6 Unit tests: budget check rejects oversized model, allows within-budget model, warns on KV estimate
 
 ## 9. Validation
 
-- [ ] 9.1 `just fmt` clean
-- [ ] 9.2 `just clippy --all-targets` clean
-- [ ] 9.3 `just test` all passing
+- [x] 9.1 `just fmt` clean
+- [x] 9.2 `just clippy --all-targets` clean
+- [x] 9.3 `just test` all passing
 - [x] 9.4 At least 40 new unit tests across tokenizer, sampling, generation, SSE, and API handlers
 - [x] 9.5 Verify `/v1/inference` endpoint unchanged (regression test)

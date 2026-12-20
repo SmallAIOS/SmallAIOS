@@ -166,6 +166,34 @@ Both formats are emitted from the same generation loop; the
 translation adapter serializes each token into the appropriate
 SSE event shape.
 
+**As built (2026-12-20).** `container/src/sse.rs` holds the chunked
+writer and the event writer; `chat_api::StreamEvents` builds the
+payloads. A route handler returns `HttpResponse::event_stream(body)`
+and the server calls `body` with a chunk-framing writer after sending
+the response head, so each event is one flushed chunk.
+
+- The streams carry the full event sequence clients expect, not only
+  the two events shown above. OpenAI: a first chunk with
+  `delta.role`, one chunk per piece of text, a final chunk with an
+  empty delta and `finish_reason`, then `[DONE]`. Anthropic:
+  `message_start`, `content_block_start`, `content_block_delta`…,
+  `content_block_stop`, `message_delta` (stop reason, output tokens),
+  `message_stop`.
+- An event carries a *piece of text*, not always exactly one token:
+  the generation loop holds text back while it could be the start of a
+  stop sequence or the middle of a multi-byte character (D5).
+- Unknown model and empty prompt are detected before the response
+  starts and are ordinary JSON errors. A failure after that (context
+  overflow, back-end error) is an error event — OpenAI
+  `data: {"error":…}`, Anthropic `event: error` — because the status
+  line has already been sent.
+- The generation callback returns whether to continue. A failed write
+  (client gone) cancels generation before the next token
+  (`FinishReason::Cancelled`), so a dropped connection does not hold
+  the single-threaded server for the rest of `max_tokens`. The chunked
+  body is then left unterminated.
+- OpenAI `stream_options` / usage-in-stream is not implemented.
+
 ### D7: Model selection
 
 **Decision.** The `model` field in the request maps to a loaded model
@@ -256,6 +284,35 @@ gives a clear error before any allocation happens. The 80% default
 leaves room for the KV cache, the runtime's value maps, and the OS.
 The KV cache estimate is advisory (warns, doesn't reject) because
 the `kv-cache-quantization-v1` compression can reduce it 6x.
+
+**As built (2026-12-20).** `MemoryBudget` and the checks are in
+`container/src/config.rs` (`no_std`); host RAM detection is in
+`container/src/memory.rs` (binary side); `ModelManager::load_directory`
+applies the check at discovery, before any weight is read.
+
+- No `sysinfo` dependency: Linux reads `/proc/meminfo` directly, macOS
+  calls `sysctlbyname("hw.memsize")` through `libc`, and both fall back
+  to `sysconf` page counts.
+- On Linux the figure is also capped by the control-group memory limit
+  (`memory.max`, or v1 `memory.limit_in_bytes`). Inside Docker or
+  Kubernetes `/proc/meminfo` describes the host, so without the cap a
+  container limited to 2 GiB on a 64 GiB host would accept a 40 GiB
+  model.
+- Bare metal: `MemoryBudget::BARE_METAL_RAM_BYTES` re-exports the
+  kernel's page-tracker ceiling (`mem::buddy::MAX_TRACKED_BYTES`). There
+  is no `platform::available_memory_bytes()` yet; M2 wires the real
+  figure when the bare-metal serving path exists.
+- `SMALLAIOS_MAX_MODEL_MB` sets `max_model_bytes` explicitly and wins
+  over the 80% default in both directions.
+- A refused model is listed as failed with the `ModelTooLarge` text and
+  is not served. The ONNX header check now reads 8 bytes instead of the
+  whole file.
+- The KV estimate uses `config.json` (`num_hidden_layers`,
+  `num_key_value_heads`, `head_dim` or `hidden_size / heads`,
+  `max_position_embeddings`), so it exists for safetensors directories
+  only. It is the cache at a *full* context window; the CPU session
+  grows its cache with the conversation, so the warning is about long
+  conversations, not about load time.
 
 ### D10: Tokenizer, templates, sampling and generation live in `onnx-rt`, not `container`
 

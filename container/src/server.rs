@@ -22,12 +22,23 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+/// Writes the body of a streamed response.
+///
+/// Called once, after the response head has been sent, with a writer
+/// that frames each write as an HTTP chunk. Flushing the writer pushes
+/// what has been written so far to the client.
+pub type StreamBody = Box<dyn FnOnce(&mut dyn Write) -> std::io::Result<()> + Send>;
+
 /// An HTTP response to send.
 pub struct HttpResponse {
     pub status: u16,
     pub status_text: String,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// When set, the body is produced by this function while the
+    /// connection is open and sent with chunked transfer encoding;
+    /// `body` is ignored.
+    pub stream: Option<StreamBody>,
 }
 
 impl HttpResponse {
@@ -38,6 +49,7 @@ impl HttpResponse {
             status_text: status_text(status).into(),
             content_type: "application/json".into(),
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
@@ -48,11 +60,41 @@ impl HttpResponse {
             status_text: status_text(status).into(),
             content_type: "text/plain".into(),
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
-    /// Write the response to a TCP stream.
-    pub fn write_to(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+    /// Create a `text/event-stream` response whose events are written
+    /// by `stream` as they become available.
+    pub fn event_stream(stream: StreamBody) -> Self {
+        Self {
+            status: 200,
+            status_text: status_text(200).into(),
+            content_type: "text/event-stream".into(),
+            body: Vec::new(),
+            stream: Some(stream),
+        }
+    }
+
+    /// Write the response to a connection.
+    ///
+    /// A streamed response is sent with `Transfer-Encoding: chunked`
+    /// and ends with the terminating chunk. If the body function fails
+    /// part-way the terminating chunk is left out, so the client can
+    /// tell the response is incomplete.
+    pub fn write_to(self, stream: &mut dyn Write) -> std::io::Result<()> {
+        if let Some(body) = self.stream {
+            write!(
+                stream,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                self.status, self.status_text, self.content_type
+            )?;
+            stream.flush()?;
+            let mut chunked = crate::sse::ChunkedWriter::new(stream);
+            body(&mut chunked)?;
+            return chunked.finish();
+        }
         write!(
             stream,
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -367,6 +409,41 @@ mod tests {
         let resp = HttpResponse::text(404, "not found");
         assert_eq!(resp.content_type, "text/plain");
         assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn streamed_response_is_chunked() {
+        let resp = HttpResponse::event_stream(Box::new(|out: &mut dyn Write| {
+            out.write_all(b"data: one\n\n")?;
+            out.flush()?;
+            out.write_all(b"data: two\n\n")
+        }));
+        assert_eq!(resp.content_type, "text/event-stream");
+        let mut wire = Vec::new();
+        resp.write_to(&mut wire).unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.contains("Content-Type: text/event-stream"));
+        assert!(head.contains("Transfer-Encoding: chunked"));
+        assert!(head.contains("Cache-Control: no-cache"));
+        assert!(!head.contains("Content-Length"));
+        assert_eq!(
+            body,
+            "b\r\ndata: one\n\n\r\nb\r\ndata: two\n\n\r\n0\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn failed_stream_is_left_unterminated() {
+        let resp = HttpResponse::event_stream(Box::new(|out: &mut dyn Write| {
+            out.write_all(b"data: one\n\n")?;
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }));
+        let mut wire = Vec::new();
+        assert!(resp.write_to(&mut wire).is_err());
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.ends_with("b\r\ndata: one\n\n\r\n"));
     }
 
     #[test]
