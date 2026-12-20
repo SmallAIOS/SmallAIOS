@@ -41,6 +41,9 @@ pub enum ModelArchitecture {
     Gemma3,
     /// Gemma 4 (e.g. `Gemma4ForCausalLM`).
     Gemma4,
+    /// IBM Granite dense decoders (`GraniteForCausalLM`). Hybrid and
+    /// mixture-of-experts Granite classes are not this family.
+    Granite,
     /// Llama family (`LlamaForCausalLM`).
     Llama,
     /// Qwen family (`Qwen2ForCausalLM`, `Qwen3ForCausalLM`, ...).
@@ -93,6 +96,10 @@ impl ModelArchitecture {
             ModelArchitecture::Gemma3
         } else if name.starts_with("Gemma4") {
             ModelArchitecture::Gemma4
+        } else if name == "GraniteForCausalLM" || name == "GraniteModel" {
+            // Exact names only: `GraniteMoe*` and `GraniteMoeHybrid*`
+            // are different architectures.
+            ModelArchitecture::Granite
         } else if name.starts_with("Llama") {
             ModelArchitecture::Llama
         } else if name.starts_with("Qwen") {
@@ -251,6 +258,179 @@ impl GemmaConfig {
             return Err(LoaderError::InvalidConfig(
                 "rms_norm_eps must be > 0".to_string(),
             ));
+        }
+        Ok(())
+    }
+}
+
+/// Parsed IBM Granite decoder configuration (`GraniteForCausalLM`).
+///
+/// A Granite dense model is a pre-norm decoder with rotary position
+/// embeddings, grouped-query attention and a SwiGLU MLP, plus four
+/// scaling values that the reference applies at fixed points:
+///
+/// - `embedding_multiplier` multiplies the token embeddings;
+/// - `attention_multiplier` replaces the usual `1/sqrt(head_dim)`
+///   attention scale;
+/// - `residual_multiplier` multiplies each block's attention and MLP
+///   output before it is added back to the residual stream;
+/// - `logits_scaling` divides the output logits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraniteConfig {
+    pub num_hidden_layers: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub embedding_multiplier: f32,
+    pub attention_multiplier: f32,
+    pub residual_multiplier: f32,
+    pub logits_scaling: f32,
+    /// End-of-sequence token id, when the config declares one.
+    pub eos_token_id: Option<i64>,
+}
+
+impl GraniteConfig {
+    /// Parse and validate a Granite `config.json`.
+    ///
+    /// The four scaling values are required: a config without them is
+    /// not a Granite dense model, and defaulting them would silently
+    /// compute something else. Configs that declare layer types other
+    /// than attention (the hybrid state-space variants) or biased or
+    /// non-SiLU layers are rejected.
+    pub fn from_json(json: &str) -> Result<Self, LoaderError> {
+        let root = parse_config_object(json)?;
+
+        if let Some(JsonValue::Array(types)) = root.get("layer_types") {
+            for t in types {
+                match t {
+                    JsonValue::String(s) if s == "attention" => {}
+                    JsonValue::String(s) => {
+                        return Err(LoaderError::InvalidConfig(format!(
+                            "unsupported Granite variant: layer type '{s}' \
+                             (only attention layers are supported)"
+                        )))
+                    }
+                    _ => {
+                        return Err(LoaderError::InvalidConfig(
+                            "'layer_types' must be an array of strings".to_string(),
+                        ))
+                    }
+                }
+            }
+        }
+        if let Some(JsonValue::String(act)) = root.get("hidden_act") {
+            if act != "silu" {
+                return Err(LoaderError::InvalidConfig(format!(
+                    "unsupported 'hidden_act' '{act}' (only 'silu')"
+                )));
+            }
+        }
+        for key in ["attention_bias", "mlp_bias"] {
+            if let Some(JsonValue::Bool(true)) = root.get(key) {
+                return Err(LoaderError::InvalidConfig(format!(
+                    "'{key}' = true is not supported"
+                )));
+            }
+        }
+
+        let num_attention_heads = req_usize(&root, "num_attention_heads")?;
+        let hidden_size = req_usize(&root, "hidden_size")?;
+        if num_attention_heads == 0 {
+            return Err(LoaderError::InvalidConfig(
+                "num_attention_heads must be > 0".to_string(),
+            ));
+        }
+        // Absent means "same as the attention head count" in the reference.
+        let num_key_value_heads = match root.get("num_key_value_heads") {
+            Some(JsonValue::Null) | None => num_attention_heads,
+            Some(v) => json_value_to_usize(v, "num_key_value_heads")?,
+        };
+        let eos_token_id = match root.get("eos_token_id") {
+            Some(JsonValue::Null) | None => None,
+            Some(_) => Some(req_i64_or_first(&root, "eos_token_id")?),
+        };
+
+        let cfg = GraniteConfig {
+            num_hidden_layers: req_usize(&root, "num_hidden_layers")?,
+            hidden_size,
+            intermediate_size: req_usize(&root, "intermediate_size")?,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim: hidden_size / num_attention_heads,
+            vocab_size: req_usize(&root, "vocab_size")?,
+            max_position_embeddings: req_usize(&root, "max_position_embeddings")?,
+            rope_theta: req_f32(&root, "rope_theta")?,
+            rms_norm_eps: req_f32(&root, "rms_norm_eps")?,
+            embedding_multiplier: req_f32(&root, "embedding_multiplier")?,
+            attention_multiplier: req_f32(&root, "attention_multiplier")?,
+            residual_multiplier: req_f32(&root, "residual_multiplier")?,
+            logits_scaling: req_f32(&root, "logits_scaling")?,
+            eos_token_id,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Check structural invariants; each error names the field.
+    pub fn validate(&self) -> Result<(), LoaderError> {
+        let invalid = |msg: String| Err(LoaderError::InvalidConfig(msg));
+        for (name, value) in [
+            ("num_hidden_layers", self.num_hidden_layers),
+            ("hidden_size", self.hidden_size),
+            ("intermediate_size", self.intermediate_size),
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+            ("vocab_size", self.vocab_size),
+            ("max_position_embeddings", self.max_position_embeddings),
+        ] {
+            if value == 0 {
+                return invalid(format!("{name} must be > 0"));
+            }
+        }
+        if !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            return invalid(format!(
+                "hidden_size ({}) not divisible by num_attention_heads ({})",
+                self.hidden_size, self.num_attention_heads
+            ));
+        }
+        if !self
+            .num_attention_heads
+            .is_multiple_of(self.num_key_value_heads)
+        {
+            return invalid(format!(
+                "num_attention_heads ({}) not divisible by num_key_value_heads ({})",
+                self.num_attention_heads, self.num_key_value_heads
+            ));
+        }
+        if self.head_dim != self.hidden_size / self.num_attention_heads {
+            return invalid(format!(
+                "head_dim ({}) must equal hidden_size / num_attention_heads",
+                self.head_dim
+            ));
+        }
+        if !self.head_dim.is_multiple_of(2) {
+            return invalid(format!(
+                "head_dim ({}) must be even for rotary embeddings",
+                self.head_dim
+            ));
+        }
+        for (name, value) in [
+            ("rope_theta", self.rope_theta),
+            ("rms_norm_eps", self.rms_norm_eps),
+            ("embedding_multiplier", self.embedding_multiplier),
+            ("attention_multiplier", self.attention_multiplier),
+            ("residual_multiplier", self.residual_multiplier),
+            ("logits_scaling", self.logits_scaling),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return invalid(format!("{name} must be a finite number > 0"));
+            }
         }
         Ok(())
     }
@@ -1046,5 +1226,153 @@ mod tests {
         // guards against regressions in the nested-object path.
         let cfg = GemmaConfig::from_json(GEMMA3_4B).unwrap();
         assert_eq!(cfg.num_hidden_layers, 34);
+    }
+
+    // --- Granite ---
+
+    const GRANITE_FIXTURE: &str = include_str!("../../tests/fixtures/granite-tiny/config.json");
+
+    #[test]
+    fn detects_granite_architecture() {
+        assert_eq!(
+            ModelArchitecture::detect(GRANITE_FIXTURE).unwrap(),
+            ModelArchitecture::Granite
+        );
+        // Hybrid and mixture-of-experts classes are other architectures.
+        for name in ["GraniteMoeHybridForCausalLM", "GraniteMoeForCausalLM"] {
+            let json = format!(r#"{{"architectures":["{name}"]}}"#);
+            assert_eq!(
+                ModelArchitecture::detect(&json).unwrap(),
+                ModelArchitecture::Unknown(name.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn parses_granite_fixture_config() {
+        let cfg = GraniteConfig::from_json(GRANITE_FIXTURE).unwrap();
+        assert_eq!(cfg.num_hidden_layers, 2);
+        assert_eq!(cfg.hidden_size, 32);
+        assert_eq!(cfg.intermediate_size, 64);
+        assert_eq!(cfg.num_attention_heads, 4);
+        assert_eq!(cfg.num_key_value_heads, 2);
+        assert_eq!(cfg.head_dim, 8);
+        assert_eq!(cfg.vocab_size, 64);
+        assert_eq!(cfg.max_position_embeddings, 64);
+        assert_eq!(cfg.rope_theta, 10000.0);
+        assert_eq!(cfg.rms_norm_eps, 1e-5);
+        assert_eq!(cfg.embedding_multiplier, 12.0);
+        assert_eq!(cfg.attention_multiplier, 0.25);
+        assert_eq!(cfg.residual_multiplier, 0.22);
+        assert_eq!(cfg.logits_scaling, 8.0);
+        assert_eq!(cfg.eos_token_id, Some(0));
+    }
+
+    /// The fixture config with one top-level line removed or replaced.
+    fn granite_with(key: &str, replacement: Option<&str>) -> String {
+        let needle = format!("\"{key}\":");
+        let lines: Vec<String> = GRANITE_FIXTURE
+            .lines()
+            .filter_map(|line| {
+                if line.trim_start().starts_with(&needle) {
+                    let comma = if line.trim_end().ends_with(',') {
+                        ","
+                    } else {
+                        ""
+                    };
+                    replacement.map(|r| format!("  \"{key}\": {r}{comma}"))
+                } else {
+                    Some(line.to_string())
+                }
+            })
+            .collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn granite_missing_required_field_reports_name() {
+        for key in [
+            "num_hidden_layers",
+            "hidden_size",
+            "intermediate_size",
+            "num_attention_heads",
+            "max_position_embeddings",
+            "rope_theta",
+            "rms_norm_eps",
+            "embedding_multiplier",
+            "attention_multiplier",
+            "residual_multiplier",
+            "logits_scaling",
+        ] {
+            let err = GraniteConfig::from_json(&granite_with(key, None)).unwrap_err();
+            match err {
+                LoaderError::InvalidConfig(msg) => assert!(msg.contains(key), "{key}: {msg}"),
+                other => panic!("{key}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn granite_optional_fields_default() {
+        let cfg = GraniteConfig::from_json(&granite_with("num_key_value_heads", None)).unwrap();
+        assert_eq!(cfg.num_key_value_heads, cfg.num_attention_heads);
+        let cfg = GraniteConfig::from_json(&granite_with("eos_token_id", None)).unwrap();
+        assert_eq!(cfg.eos_token_id, None);
+    }
+
+    #[test]
+    fn granite_inconsistent_values_report_the_field() {
+        let cases = [
+            ("num_attention_heads", "5", "num_attention_heads"),
+            ("num_key_value_heads", "3", "num_key_value_heads"),
+            ("num_attention_heads", "0", "num_attention_heads"),
+            ("num_attention_heads", "32", "head_dim"),
+            ("hidden_size", "\"big\"", "hidden_size"),
+            ("logits_scaling", "0", "logits_scaling"),
+            ("attention_multiplier", "-1.0", "attention_multiplier"),
+            ("vocab_size", "0", "vocab_size"),
+        ];
+        for (key, value, expected) in cases {
+            let err = GraniteConfig::from_json(&granite_with(key, Some(value))).unwrap_err();
+            match err {
+                LoaderError::InvalidConfig(msg) => {
+                    assert!(msg.contains(expected), "{key}={value}: {msg}")
+                }
+                other => panic!("{key}={value}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn granite_rejects_non_attention_layers_and_unsupported_options() {
+        let hybrid = granite_with(
+            "hidden_act",
+            Some("\"silu\",\n  \"layer_types\": [\"mamba\", \"attention\"]"),
+        );
+        let err = GraniteConfig::from_json(&hybrid).unwrap_err();
+        assert!(
+            matches!(&err, LoaderError::InvalidConfig(m)
+                if m.contains("unsupported Granite variant") && m.contains("mamba")),
+            "{err:?}"
+        );
+
+        // All-attention layer lists are fine.
+        let plain = granite_with(
+            "hidden_act",
+            Some("\"silu\",\n  \"layer_types\": [\"attention\", \"attention\"]"),
+        );
+        assert!(GraniteConfig::from_json(&plain).is_ok());
+
+        for (key, value, expected) in [
+            ("hidden_act", "\"gelu\"", "hidden_act"),
+            ("attention_bias", "true", "attention_bias"),
+            ("mlp_bias", "true", "mlp_bias"),
+        ] {
+            let err = GraniteConfig::from_json(&granite_with(key, Some(value))).unwrap_err();
+            assert!(
+                matches!(&err, LoaderError::InvalidConfig(m) if m.contains(expected)),
+                "{key}: {err:?}"
+            );
+        }
     }
 }

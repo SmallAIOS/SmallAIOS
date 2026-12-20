@@ -16,13 +16,17 @@ use alloc::string::String;
 use core::fmt;
 
 pub mod config;
+pub mod cpu_decoder;
 pub mod gemma;
+pub mod granite;
 pub mod graph_builder;
 pub mod safetensors;
 pub mod sharded;
 
-pub use config::{GemmaConfig, ModelArchitecture};
+pub use config::{GemmaConfig, GraniteConfig, ModelArchitecture};
+pub use cpu_decoder::CpuDecoderSession;
 pub use gemma::build_gemma_graph;
+pub use granite::build_granite_graph;
 pub use graph_builder::{BuiltGraph, GraphBuilder};
 pub use safetensors::{SafetensorsFile, TensorEntry, TensorView};
 pub use sharded::MultiShardSafetensors;
