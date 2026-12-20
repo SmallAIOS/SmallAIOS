@@ -74,7 +74,7 @@ internal pipeline never sees API-specific field names.
 ### D3: BPE tokenizer from scratch
 
 **Decision.** Implement a minimal BPE tokenizer (~500 LOC) in
-`container/src/tokenizer.rs` that loads HuggingFace `tokenizer.json`
+`onnx-rt/src/llm/tokenizer.rs` (see D10) that loads HuggingFace `tokenizer.json`
 files. The format is well-documented: a JSON object containing
 `model.vocab` (token → ID mapping), `model.merges` (BPE merge rules),
 `added_tokens` (special tokens like `<|begin_of_text|>`), and
@@ -120,7 +120,7 @@ and model-specific avoids that trap.
 ### D5: Generation loop
 
 **Decision.** The generation loop is implemented in
-`container/src/generation.rs` as a host-side loop:
+`onnx-rt/src/llm/generation.rs` (see D10) as a host-side loop:
 
 ```
 1. Apply prompt template → token IDs
@@ -175,14 +175,19 @@ model's name or file stem, that model is used. If no match, return
 
 ### D8: File layout
 
+Revised 2026-12-20 by D10: everything that is not HTTP moves out of the
+`std`-only container crate.
+
 ```
+onnx-rt/src/llm/          (NEW module, #![no_std] + alloc)
+├── tokenizer.rs          (BPE tokenizer loading tokenizer.json)
+├── prompt_templates.rs   (model-specific prompt formatting)
+├── sampling.rs           (temperature, top-k, top-p sampling)
+└── generation.rs         (autoregressive loop over the DecoderStep trait)
+
 container/src/
 ├── handlers.rs           (modified: add chat_completions + messages handlers)
 ├── chat_api.rs           (NEW: ChatRequest/ChatResponse + translation adapters)
-├── tokenizer.rs          (NEW: BPE tokenizer loading tokenizer.json)
-├── generation.rs         (NEW: autoregressive generation loop)
-├── sampling.rs           (NEW: temperature, top-k, top-p sampling)
-├── prompt_templates.rs   (NEW: model-specific prompt formatting)
 ├── sse.rs                (NEW: Server-Sent Events chunked response writer)
 └── json.rs               (existing: may need extension for nested parsing)
 ```
@@ -251,6 +256,46 @@ gives a clear error before any allocation happens. The 80% default
 leaves room for the KV cache, the runtime's value maps, and the OS.
 The KV cache estimate is advisory (warns, doesn't reject) because
 the `kv-cache-quantization-v1` compression can reduce it 6x.
+
+### D10: Tokenizer, templates, sampling and generation live in `onnx-rt`, not `container`
+
+**Decision.** The four text-side modules are a `no_std` + `alloc` module
+`onnx-rt::llm`. The container keeps only the HTTP translation layer and
+SSE writer.
+
+**Rationale.** The roadmap after M0 runs the same model on bare-metal
+Orin (`orin-baremetal-llm-cpu-v1`), where the `container` crate does not
+exist. Putting the text side in `container` would mean writing it twice.
+`onnx-rt` is already `#![no_std]` and already holds the model loader the
+loop drives.
+
+**Alternative.** A new `smallaios-llm` crate. Rejected for now: it adds a
+workspace member, a test-matrix group and a layering decision for ~1,500
+lines; the module can be split out later without changing its API.
+
+### D11: The loop drives a `DecoderStep` trait, not `Session::run` directly
+
+**Decision.** `GenerationLoop` is generic over a small trait:
+`prefill(tokens) -> logits`, `step(token) -> logits`, `reset()`.
+ONNX sessions implement it by threading `present_*` outputs back into
+`past_*` inputs (the original D5 behaviour). Safetensors CPU sessions
+implement it in `granite-cpu-inference-v1` and own their KV cache.
+
+**Rationale.** The two model sources hold their cache differently, and
+later accelerator back ends (`llm-operator-contract-v1`) will hold it on
+the device. The loop should not know which.
+
+### D12: Granite prompt template and M0 ordering
+
+**Decision.** Add a built-in Granite template to D4's registry:
+`<|start_of_role|>system<|end_of_role|>{system}<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>{user}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>`.
+The exact string is pinned from the chosen checkpoint's
+`tokenizer_config.json` in `granite-cpu-inference-v1` task 1.3 and that
+fixture, not this document, is authoritative.
+
+For milestone M0 the OpenAI non-streaming endpoint ships first; the
+Anthropic endpoint, SSE streaming and the memory budget (D9) follow in
+the same change and do not block the M0 demonstration.
 
 ## Open questions
 

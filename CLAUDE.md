@@ -203,7 +203,7 @@ Each active branch gets its own worktree for parallel development. Worktrees liv
 
 ## OpenSpec Changes
 
-Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Reference specs in `openspec/smallaios-kernel/`. **`openspec/changes/` is the source of truth — this snapshot (2026-07-16) goes stale.**
+Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Reference specs in `openspec/smallaios-kernel/`. **`openspec/changes/` is the source of truth — this snapshot (2026-12-20) goes stale.**
 
 Implementation in flight (per each change's `tasks.md`):
 
@@ -212,13 +212,16 @@ Implementation in flight (per each change's `tasks.md`):
 | `verifiable-audit-log-v1` | 59/76 | immudb audit-export bridge — remaining: live-immudb proof fixtures, ALH recomputation, e2e + CI follow-ons |
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
 | `unikernel-orin-bringup-v1` | 30/38 | Jetson Orin bare-metal boot — remaining: AArch64 IRQ exception path + Generic Timer tick (on-hardware session), Phase 2 PR |
-| `tls-tcp-client-v1` | 42/66 | TLS 1.3-over-TCP client crate — real-CA ECDSA-P256/RSA-PSS chain + CertificateVerify verification landed (#231); remaining: 5.8 cross-vectors, 7.6 real-endpoint e2e (now unblocked), phases 8–11 |
+| `granite-cpu-inference-v1` | 0/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring |
+| `llm-api-translation-v1` | 0/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints |
 
 ~33 further changes sit at proposal stage (DO-178C DAL A / confidential-AI-edge roadmap, PRs #200–#204): boot-root-of-trust, op-tee-bridge, remote-attestation, confidential-compute, tegra-smmu-isolation, aarch64-mte-pac-hardening, ecc-scrubbing, deterministic-scheduling, watchdog-lockstep, dynamic-batching, llm-api-translation, the fpga-* series, and more — many gated on hardware access or prerequisite changes. 60 changes are archived (most recently the 2026-07-16 batch: `security-ecdsa-p256-v1`, `security-rsa-pss-v1`, `session-config-eager-validation-v1`, `crypto-validation-strategy-v1`, `ci-test-gates-v1` — main specs now carry `security-ecdsa-p256-verify`, `security-rsa-pss-verify`, `crypto-validation-policy`, `ci-test-matrix`).
 
-Use OpenSpec skills to manage changes. Start a change with `/opsx:propose` (scaffolds the change and generates every artifact in one step) or step through it with `/opsx:new` + `/opsx:continue`; then `/opsx:apply`, `/opsx:verify`, `/opsx:archive`. `/opsx:update` revises an in-flight change's artifacts and keeps them coherent; `/opsx:sync` syncs delta specs into main specs without archiving; `/opsx:bulk-archive` archives several completed changes at once. The workflow is: proposal → design → specs → tasks → implementation → verification → archive.
+**LLM roadmap (planned 2026-12-20):** M0 Granite answers a prompt on CPU in the container (the two changes above) → M1 `llm-operator-contract-v1` (one back-end boundary, NEON + RVV kernels, quantized weights) → M2 `orin-baremetal-llm-cpu-v1` (bare-metal Orin, CPU only) → M3 `orin-ga10b-compute-v1` (clean-room Orin GPU driver, no Linux CUDA stack) → later back ends (Tenstorrent Blackhole, FPGA NPU, custom RISC-V) behind the M1 boundary. M1–M3 are proposal-only.
 
-Generated skills come from the `openspec` CLI — regenerate them with `openspec update` after upgrading it (`npm install -g @fission-ai/openspec@latest`). The workflow set is a global CLI setting, not a repo one; this project expects the full 12-workflow profile.
+Use OpenSpec skills to manage changes. Start a change with the `openspec-propose` skill (scaffolds the change and generates every artifact in one step) or step through it with `openspec-new-change` + `openspec-continue-change`; then `openspec-apply-change`, `openspec-verify-change`, `openspec-archive-change`. `openspec-update-change` revises an in-flight change's artifacts and keeps them coherent; `openspec-sync-specs` syncs delta specs into main specs without archiving; `openspec-bulk-archive-change` archives several completed changes at once. The workflow is: proposal → design → specs → tasks → implementation → verification → archive. Planning skills stop after writing artifacts; implementation starts only on an explicit apply request.
+
+Generated skills come from the `openspec` CLI (2.4.1 as of 2026-12-20) — regenerate them with `openspec update` after upgrading it (`npm install -g @fission-ai/openspec@latest`). OpenSpec 2.x installs skills only: they live in `.agents/skills/` with symlinks from `.claude/skills/`, and the old `/opsx:*` command files are gone. The workflow set is a global CLI setting, not a repo one; this project expects the full 12-workflow profile.
 
 ## CI/CD
 
