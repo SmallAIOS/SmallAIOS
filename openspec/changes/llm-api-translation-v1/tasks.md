@@ -7,12 +7,12 @@
 
 ## 1. Shared Internal Representation
 
-- [ ] 1.1 Create `container/src/chat_api.rs` with `ChatRequest`, `ChatResponse`, `ChatMessage`, `ChatRole`, `FinishReason`, `TokenUsage` structs
-- [ ] 1.2 Implement `ChatRequest::from_openai_json(body: &str)` — parse OpenAI Chat Completions request
-- [ ] 1.3 Implement `ChatRequest::from_anthropic_json(body: &str)` — parse Anthropic Messages request
-- [ ] 1.4 Implement `ChatResponse::to_openai_json(&self)` — serialize to OpenAI response format
-- [ ] 1.5 Implement `ChatResponse::to_anthropic_json(&self)` — serialize to Anthropic response format
-- [ ] 1.6 Unit tests for both request parsers and response serializers with reference JSON fixtures
+- [x] 1.1 Create `container/src/chat_api.rs` with `ChatRequest`, `ChatResponse`, `ChatMessage`, `ChatRole`, `FinishReason`, `TokenUsage` structs
+- [x] 1.2 Implement `ChatRequest::from_openai_json(body: &str)` — parse OpenAI Chat Completions request
+- [x] 1.3 Implement `ChatRequest::from_anthropic_json(body: &str)` — parse Anthropic Messages request
+- [x] 1.4 Implement `ChatResponse::to_openai_json(&self)` — serialize to OpenAI response format
+- [x] 1.5 Implement `ChatResponse::to_anthropic_json(&self)` — serialize to Anthropic response format
+- [x] 1.6 Unit tests for both request parsers and response serializers with reference JSON fixtures
 
 ## 2. BPE Tokenizer
 
@@ -35,7 +35,7 @@
 - [x] 3.5 Implement generic ChatML fallback template
 - [x] 3.6 Implement GPT-2 plain concatenation template
 - [ ] 3.6a Implement the Granite template (`<|start_of_role|>…<|end_of_role|>…<|end_of_text|>` format); unit test compares the rendered prompt for a system+user conversation against the string committed in `granite-cpu-inference-v1` task 1.3
-- [ ] 3.7 Implement `PromptTemplate::from_json(path: &str)` for custom templates alongside model files
+- [x] 3.7 Implement `PromptTemplate::from_json(path: &str)` for custom templates alongside model files
 - [x] 3.8 Auto-detect template from model name or architecture metadata
 - [x] 3.9 Unit tests for each template with sample conversations
 
@@ -71,11 +71,11 @@
 
 ## 7. HTTP Endpoint Handlers
 
-- [ ] 7.1 Add `handle_chat_completions(req, manager, tokenizer_registry)` in `handlers.rs`
-- [ ] 7.2 Add `handle_messages(req, manager, tokenizer_registry)` in `handlers.rs`
-- [ ] 7.3 Route `/v1/chat/completions` and `/v1/messages` in the HTTP server's dispatch
-- [ ] 7.4 Integration test: POST to `/v1/chat/completions` with a mock model, verify OpenAI response schema
-- [ ] 7.5 Integration test: POST to `/v1/messages` with a mock model, verify Anthropic response schema
+- [x] 7.1 Add `handle_chat_completions(req, manager, tokenizer_registry)` in `handlers.rs`
+- [x] 7.2 Add `handle_messages(req, manager, tokenizer_registry)` in `handlers.rs`
+- [x] 7.3 Route `/v1/chat/completions` and `/v1/messages` in the HTTP server's dispatch
+- [x] 7.4 Integration test: POST to `/v1/chat/completions` with a mock model, verify OpenAI response schema
+- [x] 7.5 Integration test: POST to `/v1/messages` with a mock model, verify Anthropic response schema
 - [ ] 7.6 Integration test: streaming response with SSE verification
 
 ## 8. Model Memory Budget

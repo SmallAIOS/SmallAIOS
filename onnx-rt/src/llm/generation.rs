@@ -83,6 +83,9 @@ pub struct GenerationOutput {
     pub text: String,
     /// Why generation ended.
     pub finish_reason: FinishReason,
+    /// The stop sequence that ended generation, when
+    /// `finish_reason` is [`FinishReason::StopSequence`].
+    pub stop_sequence: Option<String>,
     /// Number of prompt tokens consumed.
     pub prompt_tokens: usize,
     /// Number of tokens the model produced (including a final
@@ -164,6 +167,7 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
         let mut emitted = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish = FinishReason::MaxTokens;
+        let mut stop_sequence: Option<String> = None;
 
         if config.max_tokens > 0 {
             let mut logits = self.decoder.prefill(prompt_tokens)?;
@@ -187,10 +191,13 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
                 let scan_from = emitted.saturating_sub(longest.saturating_sub(1));
                 let hit = stops
                     .iter()
-                    .filter_map(|s| find(&bytes[scan_from..], s.as_bytes()).map(|p| p + scan_from))
-                    .min();
-                if let Some(pos) = hit {
+                    .filter_map(|s| {
+                        find(&bytes[scan_from..], s.as_bytes()).map(|p| (p + scan_from, s))
+                    })
+                    .min_by_key(|&(pos, _)| pos);
+                if let Some((pos, matched)) = hit {
                     bytes.truncate(pos.max(emitted));
+                    stop_sequence = Some(matched.clone());
                     finish = FinishReason::StopSequence;
                     break;
                 }
@@ -242,6 +249,7 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
             tokens,
             text,
             finish_reason: finish,
+            stop_sequence,
             prompt_tokens: prompt_tokens.len(),
             completion_tokens,
         })
@@ -407,6 +415,7 @@ mod tests {
         let (out, pieces) = run(&mut m, &config(64, &["\n\nHuman:"]));
         assert_eq!(out.text, "Answer");
         assert_eq!(out.finish_reason, FinishReason::StopSequence);
+        assert_eq!(out.stop_sequence.as_deref(), Some("\n\nHuman:"));
         assert!(pieces.iter().all(|p| !p.contains('\n')));
     }
 

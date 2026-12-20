@@ -11,6 +11,8 @@
 #[allow(dead_code)]
 mod audit_export_runtime;
 #[allow(dead_code)]
+mod chat_api;
+#[allow(dead_code)]
 mod handlers;
 #[allow(dead_code)]
 mod json;
@@ -135,6 +137,20 @@ fn main() {
         });
     }
 
+    // Chat endpoints — OpenAI and Anthropic formats over the same
+    // generation path. Registered even with no chat-capable model so
+    // clients get a structured 404 rather than a bare "not found".
+    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
+    println!("Chat-capable models: {}", chat_registry.len());
+    let chat = Arc::clone(&chat_registry);
+    http.route_fn("POST", "/v1/chat/completions", move |req| {
+        handlers::handle_chat_completions(req, &chat)
+    });
+    let chat = Arc::clone(&chat_registry);
+    http.route_fn("POST", "/v1/messages", move |req| {
+        handlers::handle_messages(req, &chat)
+    });
+
     // Model registry — specific model must be registered before the list
     // route so the longer prefix matches first.
     let mgr = Arc::clone(&manager);
@@ -237,6 +253,40 @@ fn load_sessions(
         }
     }
     sessions
+}
+
+/// Build the chat registry: every loaded session that also has a
+/// `tokenizer.json` (see [`chat_api::load_text_side`] for where it is
+/// looked up). Models without one stay tensor-only; text-side files
+/// that fail to parse are logged and the model is skipped.
+fn load_chat_registry(
+    manager: &model_manager::ModelManager,
+    sessions: &Arc<BTreeMap<String, Session>>,
+) -> chat_api::ChatRegistry {
+    let mut registry = chat_api::ChatRegistry::new();
+    for info in manager.list_models() {
+        if !sessions.contains_key(&info.name) {
+            continue;
+        }
+        match chat_api::load_text_side(std::path::Path::new(&info.file_path), &info.name) {
+            Ok(Some((tokenizer, template))) => {
+                println!(
+                    "  Chat ready: {} [{:?} template, {} tokens]",
+                    info.name,
+                    template.kind,
+                    tokenizer.vocab_size()
+                );
+                let backend = chat_api::OnnxChatBackend::new(Arc::clone(sessions), &info.name);
+                registry.insert(
+                    info.name.clone(),
+                    chat_api::ChatModel::new(tokenizer, template, Box::new(backend)),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("  load_chat_registry: skipping '{}': {}", info.name, e),
+        }
+    }
+    registry
 }
 
 /// Load a single ONNX session from a `ModelInfo` of kind `Onnx`.
