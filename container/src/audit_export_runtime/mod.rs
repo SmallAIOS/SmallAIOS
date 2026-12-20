@@ -240,6 +240,9 @@ fn apply_kv(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
         "tls.require_pqc" => cfg.require_pqc = parse_bool(value)?,
         "tls.server_pubkey_fingerprint" => cfg.server_pubkey_fingerprint = parse_string(value)?,
         "tls.trust_store_path" => cfg.trust_store_path = parse_string(value)?,
+        "verification.state_signing_pubkey_fingerprint" => {
+            cfg.state_signing_pubkey_fingerprint = parse_string(value)?;
+        }
         "record_filter.include_actions" => cfg.include_actions = parse_string_array(value)?,
         "record_filter.exclude_actions" => cfg.exclude_actions = parse_string_array(value)?,
         other => return Err(format!("unknown key '{other}'")),
@@ -537,6 +540,9 @@ require_pqc    = false
 server_pubkey_fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 trust_store_path = "/data/audit_export/anchors.pem"
 
+[verification]
+state_signing_pubkey_fingerprint = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
 [record_filter]
 include_actions = []
 exclude_actions = ["audit_export_attempt", "immudb_state"]
@@ -545,6 +551,14 @@ exclude_actions = ["audit_export_attempt", "immudb_state"]
         assert!(c.enabled);
         assert_eq!(c.endpoint, "https://immudb.example.com:3322");
         assert_eq!(c.trust_store_path, "/data/audit_export/anchors.pem");
+        assert_eq!(
+            c.state_signing_pubkey_fingerprint,
+            "abcdef0123456789".repeat(4)
+        );
+        assert_ne!(
+            c.server_pubkey_fingerprint,
+            c.state_signing_pubkey_fingerprint
+        );
         assert_eq!(c.database, "smallaios_audit");
         assert_eq!(c.token_path, DEFAULT_TOKEN_PATH);
         assert_eq!(c.state_path, DEFAULT_STATE_PATH);

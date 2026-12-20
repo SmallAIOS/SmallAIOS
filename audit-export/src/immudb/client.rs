@@ -3,7 +3,7 @@
 
 //! Immudb gRPC client driver.
 //!
-//! Drives two unary RPCs on top of [`GrpcTransport`]:
+//! Drives three unary RPCs on top of [`GrpcTransport`]:
 //!
 //! - `currentState` — `/immudb.schema.ImmuService/CurrentState`,
 //!   empty request, returns [`schema::ImmutableState`].
@@ -11,15 +11,22 @@
 //!   carries a batch of [`schema::KeyValue`]s and the last-known
 //!   `txId` for the consistency proof, returns
 //!   [`schema::VerifiableTx`].
+//! - `verifiableTxById` — `/immudb.schema.ImmuService/VerifiableTxById`,
+//!   reads a historical transaction and proof without changing server state.
 //!
 //! Phase 4 wires the request / response shape and the
 //! status-code → retry-class mapping. Verification of the
 //! returned proof + signature is Phase 5 (`verify.rs`).
 //! State persistence is delegated to [`StateStore`].
 
-use super::schema::{ImmutableState, KeyValue, SetRequest, VerifiableSetRequest, VerifiableTx};
+use super::consistency::{verify_dual_proof, verify_dual_proof_with_linear_bridge};
+use super::schema::{
+    DualProof, ImmutableState, KeyValue, SetRequest, VerifiableSetRequest, VerifiableTx,
+};
 use super::state::{PersistedState, StateStore, StateStoreError};
 use super::transport::{GrpcTransport, Header, TransportError, UnaryResponse};
+use super::verify::VerifyError;
+use super::wire::{encode_key, encode_varint, WireType};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -60,11 +67,33 @@ pub enum RetryClass {
     HardFail,
 }
 
+/// Actual verification boundary, retained for precise local failure records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationStage {
+    Signature,
+    Inclusion,
+    Consistency,
+}
+
 /// Errors surfaced to the audit pipeline by the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
     Transport(TransportError),
     Wire(super::WireError),
+    /// Decoder failure at an exact byte offset within the protobuf response
+    /// body, excluding the five-byte gRPC prefix. Framing errors use Wire;
+    /// they do not have a meaningful protobuf-body position.
+    WireAt {
+        error: super::WireError,
+        byte_offset: usize,
+    },
+    Verification(VerifyError),
+    /// Origin recorded where the verification operation is invoked. Generic
+    /// Mismatch/Malformed errors cannot reconstruct this information later.
+    VerificationAt {
+        stage: VerificationStage,
+        error: VerifyError,
+    },
     Grpc {
         status: u32,
         class: RetryClass,
@@ -92,9 +121,24 @@ impl From<super::WireError> for ClientError {
     }
 }
 
+impl From<super::LocatedWireError> for ClientError {
+    fn from(error: super::LocatedWireError) -> Self {
+        Self::WireAt {
+            error: error.error,
+            byte_offset: error.byte_offset,
+        }
+    }
+}
+
 impl From<StateStoreError> for ClientError {
     fn from(e: StateStoreError) -> Self {
         Self::StatePersist(e)
+    }
+}
+
+impl From<VerifyError> for ClientError {
+    fn from(e: VerifyError) -> Self {
+        Self::Verification(e)
     }
 }
 
@@ -102,6 +146,7 @@ impl From<StateStoreError> for ClientError {
 pub mod method {
     pub const CURRENT_STATE: &str = "/immudb.schema.ImmuService/CurrentState";
     pub const VERIFIABLE_SET: &str = "/immudb.schema.ImmuService/VerifiableSet";
+    pub const VERIFIABLE_TX_BY_ID: &str = "/immudb.schema.ImmuService/VerifiableTxById";
 }
 
 /// `ImmudbClient` wraps a [`GrpcTransport`] with the
@@ -136,11 +181,11 @@ impl<'a, T: GrpcTransport, S: StateStore> ImmudbClient<'a, T, S> {
     /// Fetch the server's signed state. Does **not** verify the
     /// signature; the verifier in Phase 5 does that.
     pub fn current_state(&mut self) -> Result<ImmutableState, ClientError> {
-        let resp = self.unary_call(method::CURRENT_STATE, &[])?;
+        let resp = self.unary_call(method::CURRENT_STATE, &[0; 5])?;
         // gRPC frame: 5-byte prefix + body. Skip the prefix on
         // the response side (caller verified status == OK).
         let body = strip_grpc_prefix(&resp.body)?;
-        Ok(ImmutableState::decode(body)?)
+        Ok(ImmutableState::decode_located(body)?)
     }
 
     /// Send a batch of `KeyValue`s as a `verifiableSet` and
@@ -167,7 +212,94 @@ impl<'a, T: GrpcTransport, S: StateStore> ImmudbClient<'a, T, S> {
         framed.extend_from_slice(&body);
         let resp = self.unary_call(method::VERIFIABLE_SET, &framed)?;
         let inner = strip_grpc_prefix(&resp.body)?;
-        Ok(VerifiableTx::decode(inner)?)
+        Ok(VerifiableTx::decode_located(inner)?)
+    }
+
+    /// Read a historical transaction and its consistency proof. The request
+    /// uses the pinned schema's direct `uint64 tx = 1` and `proveSinceTx = 2`
+    /// fields. This only decodes the response; callers must authenticate any
+    /// transaction state they intend to trust. No local state is persisted.
+    pub fn verifiable_tx_by_id(
+        &mut self,
+        tx_id: u64,
+        prove_since_tx: u64,
+    ) -> Result<VerifiableTx, ClientError> {
+        let mut body = Vec::new();
+        encode_key(1, WireType::Varint, &mut body);
+        encode_varint(tx_id, &mut body);
+        encode_key(2, WireType::Varint, &mut body);
+        encode_varint(prove_since_tx, &mut body);
+        let mut framed = Vec::with_capacity(5 + body.len());
+        framed.push(0);
+        framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&body);
+        let response = self.unary_call(method::VERIFIABLE_TX_BY_ID, &framed)?;
+        Ok(VerifiableTx::decode_located(strip_grpc_prefix(
+            &response.body,
+        )?)?)
+    }
+
+    /// Verify consistency between caller-authenticated transaction endpoints.
+    ///
+    /// A proof with a partially indexed old linear tail may require one
+    /// supplemental historical read. That read is permitted only after the
+    /// verifier has authenticated both headers against the supplied IDs/ALHs
+    /// and validated every other proof section. Only the returned linear
+    /// proof is used, bound to the original verified tree endpoint and source
+    /// ALH by a complete recheck. This never retries recursively or accesses
+    /// the local state store; signature verification and persistence remain
+    /// the caller's responsibility.
+    pub fn verify_consistency(
+        &mut self,
+        proof: &DualProof,
+        source_tx_id: u64,
+        target_tx_id: u64,
+        source_alh: &[u8; 32],
+        target_alh: &[u8; 32],
+    ) -> Result<(), ClientError> {
+        self.verify_consistency_inner(proof, source_tx_id, target_tx_id, source_alh, target_alh)
+            .map_err(|error| match error {
+                ClientError::Verification(error) => ClientError::VerificationAt {
+                    stage: VerificationStage::Consistency,
+                    error,
+                },
+                other => other,
+            })
+    }
+
+    fn verify_consistency_inner(
+        &mut self,
+        proof: &DualProof,
+        source_tx_id: u64,
+        target_tx_id: u64,
+        source_alh: &[u8; 32],
+        target_alh: &[u8; 32],
+    ) -> Result<(), ClientError> {
+        match verify_dual_proof(proof, source_tx_id, target_tx_id, source_alh, target_alh) {
+            Ok(()) => return Ok(()),
+            Err(VerifyError::MissingLinearBridge) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // MissingLinearBridge is returned only after this header is verified.
+        let tree_tx_id = proof
+            .target_tx_header
+            .as_ref()
+            .ok_or(VerifyError::MissingField)?
+            .bl_tx_id;
+        let response = self.verifiable_tx_by_id(source_tx_id, tree_tx_id)?;
+        let bridge = response
+            .dual_proof
+            .and_then(|dual| dual.linear_proof)
+            .ok_or(VerifyError::MissingField)?;
+        verify_dual_proof_with_linear_bridge(
+            proof,
+            source_tx_id,
+            target_tx_id,
+            source_alh,
+            target_alh,
+            Some(&bridge),
+        )?;
+        Ok(())
     }
 
     /// Compare a freshly-fetched `currentState` against the
@@ -175,7 +307,7 @@ impl<'a, T: GrpcTransport, S: StateStore> ImmudbClient<'a, T, S> {
     /// server's `txId` is strictly less than the local one
     /// (D6); returns `Ok(())` otherwise.
     pub fn check_no_rollback(&self, current: &ImmutableState) -> Result<(), ClientError> {
-        if let Ok(Some(local)) = self.state_store.load() {
+        if let Some(local) = self.state_store.load()? {
             if current.tx_id < local.tx_id {
                 return Err(ClientError::RollbackSuspected {
                     local_tx_id: local.tx_id,
@@ -191,6 +323,14 @@ impl<'a, T: GrpcTransport, S: StateStore> ImmudbClient<'a, T, S> {
     pub fn persist_state(&mut self, state: &PersistedState) -> Result<(), ClientError> {
         self.state_store.save(state)?;
         Ok(())
+    }
+
+    pub(super) fn load_saved_state(&self) -> Result<Option<PersistedState>, ClientError> {
+        Ok(self.state_store.load()?)
+    }
+
+    pub(super) fn database(&self) -> &str {
+        &self.database
     }
 
     /// Common request setup: HTTP/2 pseudo-headers are added by
@@ -236,10 +376,14 @@ fn strip_grpc_prefix(body: &[u8]) -> Result<&[u8], super::WireError> {
         return Err(super::WireError::OversizedField);
     }
     let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-    if 5 + len > body.len() {
+    if len > body.len() - 5 {
         return Err(super::WireError::Truncated);
     }
-    Ok(&body[5..5 + len])
+    if len != body.len() - 5 {
+        // A unary response must contain exactly one complete message.
+        return Err(super::WireError::OversizedField);
+    }
+    Ok(&body[5..])
 }
 
 fn build_user_agent() -> String {
@@ -380,6 +524,90 @@ mod tests {
         assert_eq!(state.tx_id, 42);
         assert_eq!(state.db, "smallaios_audit");
         assert_eq!(transport.last_method, method::CURRENT_STATE);
+        assert_eq!(transport.last_body, [0; 5]);
+    }
+
+    #[test]
+    fn all_response_entrypoints_preserve_nested_protobuf_offsets_not_frame_offsets() {
+        for rpc in 0..3 {
+            // A truncated varint key inside a bounded child must point to the
+            // child EOF, not the later valid bytes in the enclosing message.
+            // Literal expectations are independent of the production decoder.
+            let (body, byte_offset) = if rpc == 0 {
+                (alloc::vec![0x22, 1, 0x80, 0x10, 1], 3) // State.signature.
+            } else {
+                (alloc::vec![0x0a, 3, 0x0a, 1, 0x80, 0x1a, 0], 5) // Tx.header.
+            };
+            let mut transport = MockTransport::ok(grpc_frame(body, 0));
+            let mut store = MockStore {
+                loaded: None,
+                saved: None,
+                save_fails: false,
+            };
+            let mut client =
+                ImmudbClient::new(&mut transport, &mut store, String::new(), "db".into());
+            let result = match rpc {
+                0 => client.current_state().map(|_| ()),
+                1 => client.verifiable_set(Vec::new(), 0).map(|_| ()),
+                _ => client.verifiable_tx_by_id(1, 0).map(|_| ()),
+            };
+            assert_eq!(
+                result,
+                Err(ClientError::WireAt {
+                    error: super::super::WireError::Truncated,
+                    byte_offset,
+                })
+            );
+            assert!(store.saved.is_none());
+        }
+    }
+
+    #[test]
+    fn grpc_framing_failures_do_not_claim_a_protobuf_offset() {
+        use super::super::WireError;
+        for (body, error) in [
+            (alloc::vec![0, 0], WireError::Truncated),
+            (alloc::vec![1, 0, 0, 0, 0], WireError::OversizedField),
+            (alloc::vec![0, 0, 0, 0, 2, 0], WireError::Truncated),
+            (alloc::vec![0, 0, 0, 0, 0, 0], WireError::OversizedField),
+        ] {
+            let mut transport = MockTransport::ok(UnaryResponse {
+                body,
+                ..UnaryResponse::default()
+            });
+            let mut store = MockStore {
+                loaded: None,
+                saved: None,
+                save_fails: false,
+            };
+            let mut client =
+                ImmudbClient::new(&mut transport, &mut store, String::new(), "db".into());
+            assert_eq!(client.current_state(), Err(ClientError::Wire(error)));
+            assert!(store.saved.is_none());
+        }
+    }
+
+    #[test]
+    fn unreadable_local_state_is_not_a_cold_start() {
+        struct UnreadableStore(StateStoreError);
+        impl StateStore for UnreadableStore {
+            fn load(&self) -> Result<Option<PersistedState>, StateStoreError> {
+                Err(self.0)
+            }
+            fn save(&mut self, _: &PersistedState) -> Result<(), StateStoreError> {
+                unreachable!()
+            }
+        }
+        for error in [StateStoreError::Io, StateStoreError::Corrupt] {
+            let mut transport = MockTransport::ok(grpc_frame(make_state_body(42), 0));
+            let mut store = UnreadableStore(error);
+            let client = ImmudbClient::new(&mut transport, &mut store, "tok".into(), "db".into());
+            let current = ImmutableState::decode(&make_state_body(42)).unwrap();
+            assert_eq!(
+                client.check_no_rollback(&current),
+                Err(ClientError::StatePersist(error))
+            );
+        }
     }
 
     #[test]

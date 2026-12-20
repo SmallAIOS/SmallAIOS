@@ -1,0 +1,329 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Verification of immudb's ECDSA-P256/SHA-256 signed states.
+//!
+//! Protocol encodings confirmed against immudb v1.11.0, commit
+//! `f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc`, `pkg/api/schema/state.go`
+//! and `pkg/signer/ecdsa.go`. This module uses SmallAIOS's own verifier;
+//! it contains no upstream implementation code.
+
+use super::schema::ImmutableState;
+use super::verify::VerifyError;
+use alloc::vec::Vec;
+use smallaios_security::crypto::ecdsa_p256::{
+    ecdsa_p256_verify, EcdsaP256Error, EcdsaP256PublicKey,
+};
+use smallaios_security::sha2::{sha256, DIGEST_LEN};
+
+/// Verify a signed state against a separately pinned immudb signing key.
+///
+/// `expected_fingerprint` is SHA-256 of the server's exact 65-byte SEC1
+/// uncompressed P-256 point (`0x04 || X || Y`). It is not the hash of a
+/// PEM/SPKI encoding or the TLS certificate. The server's DER signature
+/// covers the canonical state payload hashed once with SHA-256.
+///
+/// Rejects missing signatures, mismatched pins, malformed/off-curve keys,
+/// noncanonical DER, and transaction hashes of any length other than 32.
+pub fn verify_signed_state(
+    state: &ImmutableState,
+    expected_fingerprint: &[u8; DIGEST_LEN],
+) -> Result<(), VerifyError> {
+    let signature = state.signature.as_ref().ok_or(VerifyError::MissingField)?;
+    if signature.public_key.is_empty() || signature.signature.is_empty() {
+        return Err(VerifyError::MissingField);
+    }
+    if &sha256(&signature.public_key) != expected_fingerprint {
+        return Err(VerifyError::PubkeyFingerprintMismatch);
+    }
+    let encoded_key: &[u8; 65] = signature
+        .public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| VerifyError::BadSignatureFormat)?;
+    let public_key = EcdsaP256PublicKey::from_uncompressed(encoded_key)
+        .map_err(|_| VerifyError::BadSignatureFormat)?;
+    let payload = encode_signed_state_payload(state)?;
+    ecdsa_p256_verify(&public_key, &payload, &signature.signature).map_err(|error| match error {
+        EcdsaP256Error::InvalidSignature => VerifyError::BadSignature,
+        _ => VerifyError::BadSignatureFormat,
+    })
+}
+
+/// Encode `db_len_be32 || db_utf8 || tx_id_be64 || tx_hash`.
+///
+/// The database length counts bytes, not Unicode characters. A transaction
+/// hash must be exactly 32 bytes: no truncation or zero padding is allowed.
+/// Transaction zero is supported for an empty database's signed state.
+pub fn encode_signed_state_payload(state: &ImmutableState) -> Result<Vec<u8>, VerifyError> {
+    if state.tx_hash.len() != DIGEST_LEN {
+        return Err(VerifyError::Malformed);
+    }
+    let database_length = u32::try_from(state.db.len()).map_err(|_| VerifyError::Malformed)?;
+    let capacity = state
+        .db
+        .len()
+        .checked_add(4 + 8 + DIGEST_LEN)
+        .ok_or(VerifyError::Malformed)?;
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(&database_length.to_be_bytes());
+    payload.extend_from_slice(state.db.as_bytes());
+    payload.extend_from_slice(&state.tx_id.to_be_bytes());
+    payload.extend_from_slice(&state.tx_hash);
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::immudb::schema::Signature;
+
+    // Independent protocol-shaped vectors generated with LibreSSL 3.3.6's
+    // openssl CLI, not with SmallAIOS or a live immudb server. Private keys
+    // are ephemeral and intentionally not committed. Reproduction:
+    //   openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+    //   openssl ec -in key.pem -pubout -outform DER -out public.der
+    //   perl -e 'print pack("N",15),"smallaios_audit",
+    //     pack("H*","0102030405060708"),pack("C*",0..31)' |
+    //     openssl dgst -sha256 -sign key.pem -out signature.der
+    // Public point = final 65 bytes of the SPKI DER. The UTF-8 fixture uses
+    // pack("N",8),"audit-",pack("H*","ceb1"), followed by 8+32 zero bytes.
+    // Both signatures were independently accepted by openssl dgst -verify.
+    const PUBLIC_KEY: &str = concat!(
+        "04d4a5891dd7da9ee7e339822bdb062dda1359f99e735291ee67938b179869bd40fd",
+        "483d3682915707037de14cbcf88f26e94b2f700efadbf1989a688d7307f876"
+    );
+    const OTHER_PUBLIC_KEY: &str = concat!(
+        "04b5ab5b1158a07ca4f133546f7c1ee998e94c27dae13d268478d5a71f5213237e3c",
+        "92389d567400e89ddabc70358b224057ca4da57f46175bb3550d07d394d329"
+    );
+    const SIGNATURE: &str = concat!(
+        "3045022100bbed7a60234fd103a29eb2679749ca2a14afec075852b5f50ac7ae5597981df0",
+        "0220680596f0eff11804ea871ce4b7b92d1192b88640d331f49e45a876d76279617e"
+    );
+    const UTF8_SIGNATURE: &str = concat!(
+        "3046022100d2f38311fe9683f7f9cb98ac32013cbaacce3845bfda40c8e108fa22aa1f0f65",
+        "022100a42f60c7772c7766f547c8c11772e7d51b08613128b2f30e52082c523338287e"
+    );
+    // Generated by piping the binary SHA-256(payload) into dgst -sha256
+    // -sign. This signature must fail: immudb hashes the payload only once.
+    const DOUBLE_HASH_SIGNATURE: &str = concat!(
+        "3044022023b52b3e49116ed8fbf884a67672e9bebb0432346f92d76067c3cb2a271dbac9",
+        "02201c312aa679037fe92598defc251fa0c2130b9911e9746f614477f7620fc1bb81"
+    );
+
+    fn bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let digits = core::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(digits, 16).unwrap()
+            })
+            .collect()
+    }
+
+    fn state() -> ImmutableState {
+        ImmutableState {
+            db: "smallaios_audit".into(),
+            tx_id: 0x0102_0304_0506_0708,
+            tx_hash: (0..32).collect(),
+            signature: Some(Signature {
+                public_key: bytes(PUBLIC_KEY),
+                signature: bytes(SIGNATURE),
+            }),
+        }
+    }
+
+    fn fingerprint() -> [u8; DIGEST_LEN] {
+        sha256(&bytes(PUBLIC_KEY))
+    }
+
+    #[test]
+    fn openssl_signed_state_verifies() {
+        assert_eq!(verify_signed_state(&state(), &fingerprint()), Ok(()));
+    }
+
+    #[test]
+    fn utf8_database_byte_length_and_transaction_zero_verify() {
+        let mut state = state();
+        state.db = "audit-α".into();
+        state.tx_id = 0;
+        state.tx_hash.fill(0);
+        state.signature.as_mut().unwrap().signature = bytes(UTF8_SIGNATURE);
+        assert_eq!(verify_signed_state(&state, &fingerprint()), Ok(()));
+    }
+
+    #[test]
+    fn canonical_payload_matches_independent_literal() {
+        let expected = bytes(concat!(
+            "0000000f736d616c6c61696f735f61756469740102030405060708",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        ));
+        assert_eq!(encode_signed_state_payload(&state()), Ok(expected));
+    }
+
+    #[test]
+    fn wrong_fingerprint_rejected() {
+        let mut fingerprint = fingerprint();
+        fingerprint[0] ^= 1;
+        assert_eq!(
+            verify_signed_state(&state(), &fingerprint),
+            Err(VerifyError::PubkeyFingerprintMismatch)
+        );
+    }
+
+    #[test]
+    fn substituted_valid_public_key_rejected() {
+        let mut state = state();
+        let other_key = bytes(OTHER_PUBLIC_KEY);
+        state.signature.as_mut().unwrap().public_key = other_key.clone();
+        assert_eq!(
+            verify_signed_state(&state, &fingerprint()),
+            Err(VerifyError::PubkeyFingerprintMismatch)
+        );
+        assert_eq!(
+            verify_signed_state(&state, &sha256(&other_key)),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn every_signed_field_is_authenticated() {
+        let original = state();
+        let mut changed_db = original.clone();
+        changed_db.db.push('x');
+        let mut changed_tx_id = original.clone();
+        changed_tx_id.tx_id ^= 1;
+        let mut changed_hash = original;
+        changed_hash.tx_hash[31] ^= 1;
+        for state in [changed_db, changed_tx_id, changed_hash] {
+            assert_eq!(
+                verify_signed_state(&state, &fingerprint()),
+                Err(VerifyError::BadSignature)
+            );
+        }
+    }
+
+    #[test]
+    fn tampered_signature_rejected() {
+        let mut state = state();
+        let signature = &mut state.signature.as_mut().unwrap().signature;
+        *signature.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            verify_signed_state(&state, &fingerprint()),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn double_hashed_signature_rejected() {
+        let mut state = state();
+        state.signature.as_mut().unwrap().signature = bytes(DOUBLE_HASH_SIGNATURE);
+        assert_eq!(
+            verify_signed_state(&state, &fingerprint()),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn missing_signature_or_empty_fields_rejected() {
+        let original = state();
+        let mut no_signature = original.clone();
+        no_signature.signature = None;
+        let mut no_key = original.clone();
+        no_key.signature.as_mut().unwrap().public_key.clear();
+        let mut no_signature_bytes = original;
+        no_signature_bytes
+            .signature
+            .as_mut()
+            .unwrap()
+            .signature
+            .clear();
+        for state in [no_signature, no_key, no_signature_bytes] {
+            assert_eq!(
+                verify_signed_state(&state, &fingerprint()),
+                Err(VerifyError::MissingField)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_hash_lengths_rejected_without_padding_or_truncation() {
+        for length in [0, 1, 31, 33, 64] {
+            let mut state = state();
+            state.tx_hash.resize(length, 0);
+            assert_eq!(
+                encode_signed_state_payload(&state),
+                Err(VerifyError::Malformed)
+            );
+            assert_eq!(
+                verify_signed_state(&state, &fingerprint()),
+                Err(VerifyError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_public_key_encodings_rejected_even_when_pinned() {
+        let key = bytes(PUBLIC_KEY);
+        let mut compressed = alloc::vec![0x02 | (key[64] & 1)];
+        compressed.extend_from_slice(&key[1..33]);
+        let mut spki = bytes("3059301306072a8648ce3d020106082a8648ce3d030107034200");
+        spki.extend_from_slice(&key);
+        let mut trailing = key.clone();
+        trailing.push(0);
+        let mut wrong_prefix = key.clone();
+        wrong_prefix[0] = 0x06;
+        for public_key in [compressed, spki, trailing, wrong_prefix, key[..64].to_vec()] {
+            let mut state = state();
+            let fingerprint = sha256(&public_key);
+            state.signature.as_mut().unwrap().public_key = public_key;
+            assert_eq!(
+                verify_signed_state(&state, &fingerprint),
+                Err(VerifyError::BadSignatureFormat)
+            );
+        }
+    }
+
+    #[test]
+    fn off_curve_public_key_rejected_even_when_pinned() {
+        let mut state = state();
+        let key = &mut state.signature.as_mut().unwrap().public_key;
+        key[1..].fill(0);
+        let fingerprint = sha256(key);
+        assert_eq!(
+            verify_signed_state(&state, &fingerprint),
+            Err(VerifyError::BadSignatureFormat)
+        );
+    }
+
+    #[test]
+    fn malformed_der_rejected() {
+        let valid = bytes(SIGNATURE);
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        let mut wrong_tag = valid.clone();
+        wrong_tag[0] = 0x31;
+        // Valid DER shape but invalid scalar ranges, then redundant integer
+        // padding and a negative scalar. Parser rejects before curve work.
+        let zero_scalar = bytes("3006020100020101");
+        let padded_scalar = bytes("300702020001020101");
+        let negative_scalar = bytes("3006020180020101");
+        for signature in [
+            trailing,
+            wrong_tag,
+            valid[..valid.len() - 1].to_vec(),
+            zero_scalar,
+            padded_scalar,
+            negative_scalar,
+        ] {
+            let mut state = state();
+            state.signature.as_mut().unwrap().signature = signature;
+            assert_eq!(
+                verify_signed_state(&state, &fingerprint()),
+                Err(VerifyError::BadSignatureFormat)
+            );
+        }
+    }
+}

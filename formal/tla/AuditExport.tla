@@ -1,172 +1,267 @@
 ---- MODULE AuditExport ----
-\* SmallAIOS Audit Export Pipeline Model
-\* Models the producer / batcher / exporter handoff in
-\* audit-export/src/pipeline.rs and verifies that:
-\*   1. The producer never blocks.
-\*   2. No record is shipped twice.
-\*   3. No record is shipped if `enabled = false`.
-\*   4. A halted pipeline ships no further records.
+\* SmallAIOS resident SPSC audit-export handoff (design D16).
 \* SPDX-License-Identifier: Apache-2.0
+\*
+\* Resident records carry payload bytes plus framing cost. Dispatch copies a
+\* contiguous prefix without removing the originals; retry drops only that
+\* copy. Success acknowledges records only after abstract proof verification
+\* and durable-state persistence, then removes any surviving resident prefix.
+\*
+\* "shipped" records locally acknowledged verified exports, not every server
+\* execution. An ambiguous network failure may have executed remotely before
+\* retry: this model does NOT prove exactly-once server execution. Cryptographic
+\* verification and filesystem durability are abstract preconditions here.
+\* Produce is one atomic action. Its enabledness proves admission cannot wait
+\* for the consumer at this abstraction, not low-level SPSC atomic correctness,
+\* wait-free machine instructions, scheduler fairness, or a latency bound.
 
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    MaxRecords,    \* total records the producer will offer
-    BufferCap,     \* size cap of the in-memory ring buffer
-    BatchSize      \* records per batch when the size threshold fires
+    MaxRecords,
+    BufferCap,
+    BatchSize,
+    MaxPayloadBytes,
+    FrameBytes
+
+ASSUME /\ MaxRecords \in Nat \ {0}
+       /\ BatchSize \in Nat \ {0}
+       /\ FrameBytes \in Nat \ {0}
+       /\ MaxPayloadBytes \in Nat \ {0}
+       /\ BufferCap \in Nat \ {0}
+       /\ MaxPayloadBytes + FrameBytes <= BufferCap
 
 VARIABLES
-    enabled,       \* Layer-2 runtime opt-in flag
-    halted,        \* TRUE once a halt-class error has occurred
-    produced,      \* sequence of record ids the producer has offered
-    buffer,        \* sequence of record ids currently buffered
-    inFlight,      \* sequence of record ids currently in flight
-    shipped,       \* set of record ids the server has acknowledged
-    dropped        \* set of record ids evicted by drop-oldest
+    enabled,       \* tap attached; independent of worker/RPC progress
+    halted,
+    produced,      \* last monotonically offered record ID
+    accepted,      \* IDs admitted while the tap was enabled
+    skipped,       \* IDs offered while the tap was disabled
+    buffer,        \* resident record sequence, each with id and payload bytes
+    inFlight,      \* sole RPC's copied prefix; originals may since be evicted
+    rpcState,      \* idle -> issued -> verified -> persisted -> acknowledged
+    shipped,       \* SEQUENCE of locally acknowledged IDs, never a set
+    dropped        \* evicted/discarded originals; may later be acknowledged
 
-vars == <<enabled, halted, produced, buffer, inFlight, shipped, dropped>>
-
-\* --- Helpers ---
+vars == <<enabled, halted, produced, accepted, skipped, buffer, inFlight,
+          rpcState, shipped, dropped>>
 
 RecordIds == 1..MaxRecords
+RecordDomain == [id : RecordIds, bytes : 1..MaxPayloadBytes]
+Ids(sequence) == {sequence[i].id : i \in DOMAIN sequence}
+IdSequence(sequence) == [i \in DOMAIN sequence |-> sequence[i].id]
+SequenceSet(sequence) == {sequence[i] : i \in DOMAIN sequence}
+Increasing(sequence) ==
+    \A i, j \in DOMAIN sequence : i < j => sequence[i] < sequence[j]
 
-\* --- Initial State ---
+RECURSIVE ByteCost(_)
+ByteCost(sequence) ==
+    IF sequence = <<>> THEN 0
+    ELSE Head(sequence).bytes + FrameBytes + ByteCost(Tail(sequence))
+
+\* All admitted frames fit individually by the parameter assumptions. Evict
+\* as many oldest originals as necessary, regardless of an outstanding copy.
+RECURSIVE MakeRoom(_, _)
+MakeRoom(sequence, required) ==
+    IF ByteCost(sequence) + required <= BufferCap THEN sequence
+    ELSE MakeRoom(Tail(sequence), required)
 
 Init ==
     /\ enabled \in BOOLEAN
     /\ halted = FALSE
-    /\ produced = <<>>
+    /\ produced = 0
+    /\ accepted = {}
+    /\ skipped = {}
     /\ buffer = <<>>
     /\ inFlight = <<>>
-    /\ shipped = {}
+    /\ rpcState = "idle"
+    /\ shipped = <<>>
     /\ dropped = {}
 
-\* --- Actions ---
-
-\* Producer offers a new record id (monotonic). Never blocks:
-\* if the buffer is full, drop-oldest is applied.
+\* No consumer/halt/RPC guard: every offered record can complete atomically.
+\* Nondeterministic weights cover adjacent small frames and full-capacity ones.
 Produce ==
-    /\ Len(produced) < MaxRecords
-    /\ LET new == Len(produced) + 1 IN
-       /\ produced' = Append(produced, new)
-       /\ IF enabled /\ ~halted
-          THEN IF Len(buffer) < BufferCap
-               THEN /\ buffer' = Append(buffer, new)
-                    /\ dropped' = dropped
-               ELSE \* Drop-oldest then append.
-                    /\ buffer' = Append(Tail(buffer), new)
-                    /\ dropped' = dropped \cup {Head(buffer)}
-          ELSE /\ buffer' = buffer
-               /\ dropped' = dropped \cup {new}  \* not buffered when disabled
-    /\ UNCHANGED <<enabled, halted, inFlight, shipped>>
+    /\ produced < MaxRecords
+    /\ \E payload \in 1..MaxPayloadBytes :
+        LET item == [id |-> produced + 1, bytes |-> payload]
+            retained == MakeRoom(buffer, payload + FrameBytes)
+        IN
+        /\ produced' = produced + 1
+        /\ IF enabled
+           THEN /\ buffer' = Append(retained, item)
+                /\ accepted' = accepted \cup {item.id}
+                /\ dropped' = dropped \cup (Ids(buffer) \ Ids(retained))
+                /\ skipped' = skipped
+           ELSE /\ buffer' = buffer
+                /\ accepted' = accepted
+                /\ dropped' = dropped
+                /\ skipped' = skipped \cup {item.id}
+    /\ UNCHANGED <<enabled, halted, inFlight, rpcState, shipped>>
 
-\* Batcher cuts a batch from the buffer when at least one record
-\* is queued. (TLA+ model uses size-only threshold; the runtime
-\* also cuts on time, which is folded into "may fire now".)
+\* Batch size and timeout readiness are abstracted into "may dispatch now".
+\* One outstanding RPC only. Copy the current contiguous resident prefix;
+\* its originals remain charged to the resident budget while it is in flight.
 CutBatch ==
     /\ enabled
     /\ ~halted
     /\ inFlight = <<>>
-    /\ Len(buffer) >= 1
-    /\ LET take == IF Len(buffer) >= BatchSize THEN BatchSize ELSE Len(buffer) IN
-       LET batch == SubSeq(buffer, 1, take) IN
-       /\ inFlight' = batch
-       /\ buffer' = SubSeq(buffer, take + 1, Len(buffer))
-    /\ UNCHANGED <<enabled, halted, produced, shipped, dropped>>
+    /\ rpcState = "idle"
+    /\ buffer # <<>>
+    /\ LET take == IF Len(buffer) < BatchSize THEN Len(buffer) ELSE BatchSize
+       IN inFlight' = SubSeq(buffer, 1, take)
+    /\ rpcState' = "issued"
+    /\ UNCHANGED <<enabled, halted, produced, accepted, skipped, buffer,
+                   shipped, dropped>>
 
-\* Exporter reports OK. Every in-flight record is now shipped.
+\* These transitions represent the successful verifier and durable-state
+\* adapter outcomes; they do not model their cryptography or storage internals.
+VerifyProof ==
+    /\ inFlight # <<>>
+    /\ rpcState = "issued"
+    /\ rpcState' = "verified"
+    /\ UNCHANGED <<enabled, halted, produced, accepted, skipped, buffer,
+                   inFlight, shipped, dropped>>
+
+PersistState ==
+    /\ inFlight # <<>>
+    /\ rpcState = "verified"
+    /\ rpcState' = "persisted"
+    /\ UNCHANGED <<enabled, halted, produced, accepted, skipped, buffer,
+                   inFlight, shipped, dropped>>
+
+\* An RPC issued before Disable may finish while disabled. Its copied bytes
+\* are still available even if overflow/Disable evicted every original.
 SendSuccess ==
     /\ inFlight # <<>>
-    /\ shipped' = shipped \cup {inFlight[i] : i \in 1..Len(inFlight)}
+    /\ rpcState = "persisted"
+    /\ LET last == inFlight[Len(inFlight)].id
+       IN buffer' = SelectSeq(buffer, LAMBDA item : item.id > last)
+    /\ shipped' = shipped \o IdSequence(inFlight)
     /\ inFlight' = <<>>
-    /\ UNCHANGED <<enabled, halted, produced, buffer, dropped>>
+    /\ rpcState' = "idle"
+    /\ UNCHANGED <<enabled, halted, produced, accepted, skipped, dropped>>
 
-\* Exporter reports a retryable failure. Batch returns to the
-\* front of the buffer; no records are considered shipped.
+\* No reinsertion and no spare-capacity requirement. Evicted originals stay
+\* evicted; surviving originals can form a later batch with newer residents.
 SendRetry ==
     /\ inFlight # <<>>
-    /\ Len(buffer) + Len(inFlight) <= BufferCap
-    /\ buffer' = inFlight \o buffer
+    /\ rpcState \in {"issued", "verified"}
     /\ inFlight' = <<>>
-    /\ UNCHANGED <<enabled, halted, produced, shipped, dropped>>
+    /\ rpcState' = "idle"
+    /\ UNCHANGED <<enabled, halted, produced, accepted, skipped, buffer,
+                   shipped, dropped>>
 
-\* Exporter reports a halt-class failure (proof failure,
-\* unauthenticated, rollback suspected). Records stay in
-\* `inFlight` but `halted` becomes TRUE.
+\* A halt-class outcome resolves the outstanding copy. It never acknowledges
+\* it, and the halted worker cannot dispatch again. Admission remains live.
 SendHalt ==
     /\ inFlight # <<>>
-    /\ ~halted
+    /\ rpcState \in {"issued", "verified"}
     /\ halted' = TRUE
-    /\ UNCHANGED <<enabled, produced, buffer, inFlight, shipped, dropped>>
+    /\ inFlight' = <<>>
+    /\ rpcState' = "idle"
+    /\ UNCHANGED <<enabled, produced, accepted, skipped, buffer,
+                   shipped, dropped>>
 
-\* The Layer-2 enabled flag may toggle off at any time (operator
-\* writes `enabled = false` to immudb.toml).
 Disable ==
     /\ enabled
     /\ enabled' = FALSE
-    /\ UNCHANGED <<halted, produced, buffer, inFlight, shipped, dropped>>
+    /\ dropped' = dropped \cup Ids(buffer)
+    /\ buffer' = <<>>
+    /\ UNCHANGED <<halted, produced, accepted, skipped, inFlight,
+                   rpcState, shipped>>
+
+\* A new producer/consumer lifetime cannot overtake an unresolved old RPC.
+\* Re-enabling does not acknowledge or reset a verifier halt.
+Enable ==
+    /\ ~enabled
+    /\ inFlight = <<>>
+    /\ rpcState = "idle"
+    /\ enabled' = TRUE
+    /\ UNCHANGED <<halted, produced, accepted, skipped, buffer, inFlight,
+                   rpcState, shipped, dropped>>
 
 Next ==
     \/ Produce
     \/ CutBatch
+    \/ VerifyProof
+    \/ PersistState
     \/ SendSuccess
     \/ SendRetry
     \/ SendHalt
     \/ Disable
+    \/ Enable
 
 Spec == Init /\ [][Next]_vars
-
-\* --- Invariants ---
-
-\* (1) The producer never blocks: whenever `produced` grows, it
-\* grows by exactly one and the new id is in exactly one of
-\* `buffer`, `inFlight`, `shipped`, or `dropped`.
-ProducerNeverBlocks ==
-    \A id \in RecordIds :
-        (id <= Len(produced)) =>
-            \/ \E i \in 1..Len(buffer) : buffer[i] = id
-            \/ \E i \in 1..Len(inFlight) : inFlight[i] = id
-            \/ id \in shipped
-            \/ id \in dropped
-
-\* (2) No record is shipped twice. `shipped` is a set, so this
-\* is automatic. We additionally assert no id is both in
-\* `buffer` and `shipped`, which would imply a re-buffer of an
-\* already-acknowledged record (would break ordering across a
-\* retry that mis-classified the prior outcome).
-NoDoubleShipment ==
-    \A id \in shipped :
-        /\ \A i \in 1..Len(buffer) : buffer[i] # id
-        /\ \A i \in 1..Len(inFlight) : inFlight[i] # id
-
-\* (3) No record is shipped if `enabled = false`. We allow
-\* `shipped` to be non-empty only if the transition that put
-\* the record into `shipped` happened while `enabled = TRUE`;
-\* since `Disable` doesn't touch `shipped` and `SendSuccess`
-\* is the only mover, this is preserved as long as we never
-\* `SendSuccess` while disabled. We enforce that by structure
-\* (SendSuccess does not check `enabled`; we add the guard by
-\* asserting `inFlight = <<>>` whenever `~enabled`).
-ShipsOnlyWhenEnabled ==
-    (~enabled) => (inFlight = <<>>)
-
-\* (4) A halted pipeline does not advance shipped while halted.
-HaltStopsShipping ==
-    halted => inFlight = inFlight  \* trivially TRUE; behavioral check is
-                                   \* that CutBatch is guarded by ~halted.
 
 TypeInvariant ==
     /\ enabled \in BOOLEAN
     /\ halted \in BOOLEAN
-    /\ Len(produced) \in 0..MaxRecords
-    /\ Len(buffer) \in 0..BufferCap
-    /\ shipped \subseteq RecordIds
+    /\ produced \in 0..MaxRecords
+    /\ accepted \subseteq RecordIds
+    /\ skipped \subseteq RecordIds
     /\ dropped \subseteq RecordIds
+    /\ buffer \in Seq(RecordDomain)
+    /\ inFlight \in Seq(RecordDomain)
+    /\ shipped \in Seq(RecordIds)
+    /\ rpcState \in {"idle", "issued", "verified", "persisted"}
 
-THEOREM Safety == Spec => [](TypeInvariant /\
-                              ProducerNeverBlocks /\
-                              NoDoubleShipment /\
-                              ShipsOnlyWhenEnabled /\
-                              HaltStopsShipping)
+ProducerNeverBlocks ==
+    produced < MaxRecords => ENABLED Produce
+
+ResidentBudget ==
+    ByteCost(buffer) <= BufferCap
+
+\* A copied RPC payload is bounded scratch space, not a second pending queue.
+BoundedInFlightCopy ==
+    /\ ByteCost(inFlight) <= BufferCap
+    /\ Len(inFlight) <= BatchSize
+    /\ (inFlight = <<>> <=> rpcState = "idle")
+
+RecordAccounting ==
+    /\ accepted \cup skipped = 1..produced
+    /\ accepted \cap skipped = {}
+    /\ accepted = Ids(buffer) \cup Ids(inFlight) \cup SequenceSet(shipped) \cup dropped
+    /\ Ids(buffer) \cap dropped = {}
+    /\ Ids(buffer) \cap SequenceSet(shipped) = {}
+    /\ Ids(inFlight) \cap SequenceSet(shipped) = {}
+    \* Deliberately no dropped/shipped or dropped/inFlight disjointness:
+    \* overflow may remove an original that an already-issued RPC later commits.
+
+NoDoubleShipment ==
+    Len(shipped) = Cardinality(SequenceSet(shipped))
+
+ShipmentOrder == Increasing(shipped)
+PendingOrder == Increasing(IdSequence(buffer)) /\ Increasing(IdSequence(inFlight))
+ShipsOnlyAccepted == SequenceSet(shipped) \subseteq accepted
+
+DisabledStopsDispatch ==
+    ~enabled => (buffer = <<>> /\ ~ENABLED CutBatch)
+
+ReenableWaitsForOutstanding ==
+    (~enabled /\ inFlight # <<>>) => ~ENABLED Enable
+
+AcknowledgementRequiresVerifiedPersistence ==
+    rpcState # "persisted" => ~ENABLED SendSuccess
+
+HaltStopsShipping ==
+    halted => (inFlight = <<>> /\ rpcState = "idle" /\
+               ~ENABLED CutBatch /\ ~ENABLED SendSuccess)
+
+Safety ==
+    /\ TypeInvariant
+    /\ ProducerNeverBlocks
+    /\ ResidentBudget
+    /\ BoundedInFlightCopy
+    /\ RecordAccounting
+    /\ NoDoubleShipment
+    /\ ShipmentOrder
+    /\ PendingOrder
+    /\ ShipsOnlyAccepted
+    /\ DisabledStopsDispatch
+    /\ ReenableWaitsForOutstanding
+    /\ AcknowledgementRequiresVerifiedPersistence
+    /\ HaltStopsShipping
+
+THEOREM Spec => []Safety
 
 ====

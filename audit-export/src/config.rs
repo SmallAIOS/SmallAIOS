@@ -4,10 +4,10 @@
 //! Typed configuration model for `/data/audit_export/immudb.toml`.
 //!
 //! `audit-export` is `#![no_std]` — actual filesystem reads,
-//! mode-checks, and `mgmt::surface::ConfigSurface` wiring all
-//! live in `container/` (Phase 7's container-side glue lands in
-//! a follow-on alongside `audit-export status` / `audit-export
-//! config` shell command surfaces). This module provides:
+//! mode-checks, and authenticated `mgmt::surface::ConfigSurface`
+//! wiring live in `container::audit_export_runtime`, alongside the
+//! `audit-export status` / `audit-export config` console commands.
+//! This module provides:
 //!
 //! - [`Config`] — the typed struct that mirrors `immudb.toml`.
 //! - [`Config::validate`] — pure-function check enforcing every
@@ -85,7 +85,11 @@ pub struct Config {
     pub backoff_cap_ms: u64,
 
     pub require_pqc: bool,
+    /// SHA-256 of the TLS trust-anchor certificate DER (not the state signing key).
     pub server_pubkey_fingerprint: String,
+    /// SHA-256 of the immudb state-signing P-256 public key's uncompressed
+    /// SEC1 encoding. Configured independently under `[verification]`.
+    pub state_signing_pubkey_fingerprint: String,
     /// Path to a PEM bundle of trust anchors for the immudb server
     /// chain (`[tls] trust_store_path`). Mandatory when `enabled`:
     /// an empty trust store refuses every chain (design.md D5), so
@@ -114,6 +118,7 @@ impl Default for Config {
             backoff_cap_ms: 300_000,
             require_pqc: false,
             server_pubkey_fingerprint: String::new(),
+            state_signing_pubkey_fingerprint: String::new(),
             trust_store_path: String::new(),
             include_actions: Vec::new(),
             exclude_actions: alloc::vec![
@@ -139,6 +144,10 @@ pub enum ConfigError {
     EnabledRequiresPubkeyFingerprint,
     /// `server_pubkey_fingerprint` is not 64 hex chars.
     PubkeyFingerprintMalformed,
+    /// Enabled export requires an explicitly pinned state signing key; no TOFU.
+    EnabledRequiresStateSigningFingerprint,
+    /// The independently configured signing-key pin is not 64 hex characters.
+    StateSigningFingerprintMalformed,
     BatchSizeOutOfRange {
         value: u32,
     },
@@ -184,6 +193,14 @@ impl Config {
         }
         if self.enabled && self.trust_store_path.is_empty() {
             return Err(ConfigError::TrustStoreRequired);
+        }
+        if self.enabled && self.state_signing_pubkey_fingerprint.is_empty() {
+            return Err(ConfigError::EnabledRequiresStateSigningFingerprint);
+        }
+        if !self.state_signing_pubkey_fingerprint.is_empty()
+            && !is_hex_64(&self.state_signing_pubkey_fingerprint)
+        {
+            return Err(ConfigError::StateSigningFingerprintMalformed);
         }
         if self.batch_size < BATCH_SIZE_MIN || self.batch_size > BATCH_SIZE_MAX {
             return Err(ConfigError::BatchSizeOutOfRange {
@@ -296,6 +313,11 @@ impl Config {
             "trust_store_path = \"{}\"\n",
             escape_toml(&self.trust_store_path)
         ));
+        s.push_str("\n[verification]\n");
+        s.push_str(&format!(
+            "state_signing_pubkey_fingerprint = \"{}\"\n",
+            escape_toml(&self.state_signing_pubkey_fingerprint)
+        ));
         s.push_str("\n[record_filter]\n");
         s.push_str("include_actions = [");
         for (i, a) in self.include_actions.iter().enumerate() {
@@ -366,6 +388,7 @@ mod tests {
             enabled: true,
             endpoint: "https://immudb.example.com:3322".into(),
             server_pubkey_fingerprint: "a".repeat(64),
+            state_signing_pubkey_fingerprint: "b".repeat(64),
             trust_store_path: "/data/audit_export/anchors.pem".into(),
             ..Config::default()
         }
@@ -411,6 +434,43 @@ mod tests {
         let mut c = ok();
         c.trust_store_path = String::new();
         assert_eq!(c.validate().unwrap_err(), ConfigError::TrustStoreRequired);
+    }
+
+    #[test]
+    fn tls_pin_does_not_replace_state_signing_pin() {
+        let mut c = ok();
+        c.state_signing_pubkey_fingerprint.clear();
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::EnabledRequiresStateSigningFingerprint)
+        );
+    }
+
+    #[test]
+    fn state_signing_pin_must_be_sha256_hex() {
+        for pin in ["ab", "not-a-fingerprint", &"g".repeat(64)] {
+            let mut c = ok();
+            c.state_signing_pubkey_fingerprint = pin.into();
+            assert_eq!(
+                c.validate(),
+                Err(ConfigError::StateSigningFingerprintMalformed)
+            );
+        }
+    }
+
+    #[test]
+    fn independent_pins_are_serialized_in_separate_sections() {
+        let c = ok();
+        c.validate().unwrap();
+        let toml = c.to_toml_string();
+        assert!(toml.contains(&format!(
+            "server_pubkey_fingerprint = \"{}\"",
+            "a".repeat(64)
+        )));
+        assert!(toml.contains(&format!(
+            "[verification]\nstate_signing_pubkey_fingerprint = \"{}\"",
+            "b".repeat(64)
+        )));
     }
 
     #[test]

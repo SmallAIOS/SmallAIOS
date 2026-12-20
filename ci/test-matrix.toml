@@ -71,8 +71,8 @@ min_tests = 150
 name = "audit-export"
 crates = ["smallaios-audit-export", "smallaios-container"]
 features = ["smallaios-audit-export/bearer", "smallaios-container/audit-export"]
-# 468 observed 2026-08-10 (container joined the group)
-min_tests = 400
+# 625 observed 2026-12-20 (verified writer, consistency proofs, D16 handoff)
+min_tests = 530
 
 [[group]]
 name = "tools"
