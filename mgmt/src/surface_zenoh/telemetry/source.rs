@@ -19,7 +19,9 @@ use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use super::schema::{AuditFingerprint, CpuStat, InferenceStat, LogLevel, LogRecord, MemStat};
+use super::schema::{
+    AuditFingerprint, CpuStat, ImmudbState, InferenceStat, LogLevel, LogRecord, MemStat,
+};
 
 /// Source of metric samples. Each periodic key has a dedicated getter
 /// returning the **current** sample. Event-driven keys (`log`,
@@ -49,10 +51,11 @@ pub trait MetricsSource {
     /// alongside [`Self::audit_dirty`] to decide whether to publish.
     fn audit_fingerprint(&self) -> Option<AuditFingerprint>;
 
-    /// Has the audit fingerprint changed since the last call?
+    /// Has the audit fingerprint or its remote state changed since the last call?
     /// Implementations SHALL clear the dirty flag when this returns
     /// `true`. Used by the publisher's event-driven sweep so a flat
-    /// chain is not republished every tick.
+    /// chain is not republished every tick. A new persisted immudb state (or
+    /// clearing it when export is disabled) SHALL also mark this source dirty.
     fn audit_dirty(&mut self) -> bool;
 }
 
@@ -75,7 +78,7 @@ pub struct StubMetricsSource {
     pub logs: VecDeque<LogRecord>,
     /// Latest audit fingerprint. `None` means the chain is empty.
     pub audit: Option<AuditFingerprint>,
-    /// Set by [`Self::set_audit`] / [`Self::push_audit`]; cleared by
+    /// Set by audit update helpers; cleared by
     /// [`MetricsSource::audit_dirty`] when the publisher reads it.
     audit_dirty_flag: bool,
 }
@@ -128,11 +131,30 @@ impl StubMetricsSource {
     /// records.
     pub fn push_audit(&mut self, hex_fingerprint: &str, record_count: u64) {
         let ts = self.audit.as_ref().map(|a| a.ts_ns).unwrap_or(0);
+        let immudb_state = self.audit.as_ref().and_then(|a| a.immudb_state.clone());
         self.set_audit(AuditFingerprint {
             ts_ns: ts,
             hex_fingerprint: hex_fingerprint.to_string(),
             record_count,
+            immudb_state,
         });
+    }
+
+    /// Replace only the remote state and mark the fingerprint dirty on change.
+    /// Callers must verify and durably persist a state before passing `Some`;
+    /// use `None` when export is disabled. This projection is not a verifier.
+    /// Returns `false` without mutation if no local fingerprint exists, rather
+    /// than inventing a local chain head. Production sources should preserve
+    /// these dirty-event semantics when implementing [`MetricsSource`].
+    pub fn set_immudb_state(&mut self, state: Option<ImmudbState>) -> bool {
+        let Some(fp) = self.audit.as_mut() else {
+            return false;
+        };
+        if fp.immudb_state != state {
+            fp.immudb_state = state;
+            self.audit_dirty_flag = true;
+        }
+        true
     }
 
     /// Number of pending log records.
@@ -254,6 +276,35 @@ mod tests {
         let fp = s.audit_fingerprint().unwrap();
         assert_eq!(fp.hex_fingerprint, "bb");
         assert_eq!(fp.record_count, 2);
+    }
+
+    #[test]
+    fn remote_state_update_does_not_invent_a_local_fingerprint() {
+        let mut s = StubMetricsSource::new();
+        assert!(!s.set_immudb_state(None));
+        assert!(s.audit_fingerprint().is_none());
+        assert!(!s.audit_dirty());
+    }
+
+    #[test]
+    fn local_chain_update_retains_remote_state() {
+        let mut s = StubMetricsSource::new();
+        let remote = ImmudbState {
+            db: "audit".to_string(),
+            tx_id: 12,
+            tx_hash_hex: "ab".repeat(32),
+            signature_hex: "3044".to_string(),
+            observed_ts_ns: 7,
+        };
+        s.push_audit("aa", 1);
+        assert!(s.set_immudb_state(Some(remote.clone())));
+        assert!(s.audit_dirty());
+        s.push_audit("bb", 2);
+        let fp = s.audit_fingerprint().unwrap();
+        assert_eq!(fp.immudb_state, Some(remote));
+        assert_eq!(fp.hex_fingerprint, "bb");
+        assert_eq!(fp.record_count, 2);
+        assert!(s.audit_dirty());
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! | `smallaios/metrics/mem`              | 1 Hz    | `{ ts, heap_used_bytes, heap_cap_bytes, page_alloc_count, page_free_count }`         |
 //! | `smallaios/metrics/inference`        | 1 Hz    | `{ ts, per_model: [{ name, qps, p50_us, p99_us, error_count }] }`                    |
 //! | `smallaios/metrics/log`              | event   | `{ ts, level, target, msg, fields }`                                                 |
-//! | `smallaios/metrics/audit_fingerprint`| event   | `{ ts, hex_fingerprint, record_count }`                                              |
+//! | `smallaios/metrics/audit_fingerprint`| event   | `{ ts, hex_fingerprint, record_count, immudb_state }`                                |
 //!
 //! ## Module map
 //!
@@ -57,7 +57,7 @@ pub use publisher::{
     MetricKey, PublishRecord, PublishSink, TelemetryError, TelemetryPublisher, METRIC_KEYS,
 };
 pub use schema::{
-    AuditFingerprint, CpuStat, InferenceStat, LogLevel, LogRecord, MemStat, PerCpuUtil,
+    AuditFingerprint, CpuStat, ImmudbState, InferenceStat, LogLevel, LogRecord, MemStat, PerCpuUtil,
 };
 pub use source::{MetricsSource, StubMetricsSource};
 

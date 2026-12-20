@@ -21,9 +21,11 @@
 //!
 //! 1. Caller invokes [`Ring::append`] with a partially-populated
 //!    [`AuditRecord`] (`prev_hash` and `hash` are computed inside).
-//! 2. Ring: chains, hashes, places into the ring buffer.
-//! 3. Ring: tells the [`super::flusher::Flusher`] there's pending data
-//!    (immediate flush for auth events, otherwise marks dirty).
+//! 2. Ring: chains, hashes, and submits the JSONL to the
+//!    [`super::flusher::Flusher`] (immediate flush for auth events,
+//!    otherwise marks dirty).
+//! 3. After successful JSONL acceptance, the ring commits in memory and
+//!    notifies its optional [`CommittedRecordSubscriber`].
 //! 4. Caller may invoke [`Ring::tick`] periodically (e.g. once per
 //!    second from the kernel scheduler) to flush dirty data.
 //!
@@ -35,6 +37,7 @@
 //! The ring itself is volatile by design (see spec — the on-disk
 //! file is the durable record).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,6 +59,31 @@ pub const AUDIT_RING_RECORD_BUDGET_BYTES: usize = 4 * 1024;
 /// Total in-memory ring budget — 16 MiB.
 pub const AUDIT_RING_BYTES: usize = AUDIT_RING_CAPACITY * AUDIT_RING_RECORD_BUDGET_BYTES;
 
+/// Optional producer-side observer of newly committed audit records.
+///
+/// Implementations MUST use a nonblocking enqueue path: no waiting for space,
+/// locks, disk, network, or a consumer. A full or unavailable subscriber buffer
+/// must return promptly and account for its own dropped records. The callback
+/// must not append recursively to this ring.
+///
+/// The borrowed record already contains its final chain hashes and signature.
+/// `canonical_jsonl` borrows the exact serializer buffer accepted by the JSONL
+/// flusher, without its flusher-owned newline terminator. Neither argument may
+/// be retained past the callback; subscribers copy into their bounded buffer
+/// if they accept the record. The ring never renders a second subscriber copy.
+/// JSONL acceptance and the local in-memory commit precede this callback; a
+/// rejected enqueue cannot roll either back. Boot-history restoration never
+/// invokes subscribers. This hook does not itself provide a lock-free queue;
+/// the installed implementation is responsible for that guarantee.
+pub trait CommittedRecordSubscriber: Send + core::any::Any {
+    /// Attempt to enqueue a committed record, returning whether it was accepted.
+    /// The ring deliberately ignores `false`; subscriber failures must never
+    /// turn a successful local audit commit into an append error.
+    /// `ordinal` is the one-based, non-wrapping committed-record count. Boot
+    /// replay restores this count before any new subscriber is attached.
+    fn try_enqueue(&mut self, record: &AuditRecord, canonical_jsonl: &[u8], ordinal: u64) -> bool;
+}
+
 /// Ring-level errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RingError {
@@ -65,6 +93,10 @@ pub enum RingError {
     /// truncation. Indicates a programmer error — every spec-allowed
     /// `before` / `after` payload fits within 4 KiB.
     OverBudget,
+    /// A boot-time replay record did not continue the verified hash chain.
+    InvalidHistory,
+    /// No further unique u64 audit ordinal can be assigned.
+    CountExhausted,
 }
 
 impl fmt::Display for RingError {
@@ -72,6 +104,8 @@ impl fmt::Display for RingError {
         match self {
             Self::Flush(e) => write!(f, "audit flush failed: {}", e),
             Self::OverBudget => f.write_str("audit record exceeds 4 KiB budget"),
+            Self::InvalidHistory => f.write_str("audit history hash-chain mismatch"),
+            Self::CountExhausted => f.write_str("audit record ordinal exhausted"),
         }
     }
 }
@@ -92,8 +126,8 @@ where
     /// Latest chain head — SHA-3-256 of the most recently committed
     /// record. `EMPTY_CHAIN_HEAD` until the first `append`.
     chain_head: ChainHead,
-    /// Monotonic count of records committed since boot. Wraps at
-    /// `u64::MAX` (i.e. never in practice).
+    /// Monotonic count restored by complete boot-history replay. Further
+    /// commits fail closed at u64::MAX rather than reusing an ordinal.
     record_count: u64,
     /// Pending flush flag — set on every commit, cleared by `tick`.
     /// Auth events bypass the timer and flush immediately.
@@ -107,6 +141,9 @@ where
     /// Spec-controlled signed-checkpoint cadence. `0` disables
     /// signed checkpoints regardless of [`Self::signer`].
     checkpoint_interval: u32,
+    /// Absent unless an exporter explicitly registers. The disabled path does
+    /// not allocate a subscriber, clone records, or invoke a callback.
+    subscriber: Option<Box<dyn CommittedRecordSubscriber>>,
 }
 
 impl<F, S> fmt::Debug for Ring<F, S>
@@ -149,7 +186,31 @@ where
             flusher,
             signer,
             checkpoint_interval,
+            subscriber: None,
         }
+    }
+
+    /// Install an observer for future commits, returning any replaced observer.
+    /// Existing records are not replayed. Call only after the subscriber's
+    /// nonblocking buffer and consumer lifecycle have been initialized.
+    pub fn set_subscriber(
+        &mut self,
+        subscriber: Box<dyn CommittedRecordSubscriber>,
+    ) -> Option<Box<dyn CommittedRecordSubscriber>> {
+        self.subscriber.replace(subscriber)
+    }
+
+    /// Detach the observer, restoring the default path with no callback or
+    /// record copies. Ownership is returned for caller-controlled shutdown.
+    pub fn remove_subscriber(&mut self) -> Option<Box<dyn CommittedRecordSubscriber>> {
+        self.subscriber.take()
+    }
+
+    /// Mutably access the installed concrete observer during serialized
+    /// management updates. No downcast or extra work occurs on append.
+    pub fn subscriber_mut<T: CommittedRecordSubscriber>(&mut self) -> Option<&mut T> {
+        let subscriber: &mut dyn core::any::Any = self.subscriber.as_deref_mut()?;
+        subscriber.downcast_mut()
     }
 
     /// Number of records currently held in memory.
@@ -220,12 +281,26 @@ where
         }
         record.prev_hash = self.chain_head;
         record.hash = compute_hash(&record);
-        self.flush_record(&record)?;
+        let canonical_jsonl = self.flush_record(&record)?;
         let head = record.hash;
-        self.commit_in_memory(record);
+        self.commit_new_record(record, canonical_jsonl)?;
         // Optional signed checkpoint at the configured interval.
         self.maybe_emit_checkpoint()?;
         Ok(head)
+    }
+
+    /// Restore one already-persisted record during exclusive startup replay.
+    /// Verifies both links and contents, retains the bounded in-memory tail,
+    /// and does not write a duplicate JSONL entry, generate checkpoints, or
+    /// notify subscribers, even if an observer was already installed.
+    pub fn restore_record(&mut self, record: AuditRecord) -> Result<(), RingError> {
+        if record.to_jsonl().len() > AUDIT_RING_RECORD_BUDGET_BYTES {
+            return Err(RingError::OverBudget);
+        }
+        if record.prev_hash != self.chain_head || compute_hash(&record) != record.hash {
+            return Err(RingError::InvalidHistory);
+        }
+        self.commit_in_memory(record)
     }
 
     /// Append a denial record. Rate-limit governs whether to record
@@ -277,25 +352,51 @@ where
     fn append_uncoalesced(&mut self, mut record: AuditRecord) -> Result<ChainHead, RingError> {
         record.prev_hash = self.chain_head;
         record.hash = compute_hash(&record);
-        self.flush_record(&record)?;
+        let canonical_jsonl = self.flush_record(&record)?;
         let head = record.hash;
-        self.commit_in_memory(record);
+        self.commit_new_record(record, canonical_jsonl)?;
         self.maybe_emit_checkpoint()?;
         Ok(head)
     }
 
-    fn commit_in_memory(&mut self, record: AuditRecord) {
+    fn commit_in_memory(&mut self, record: AuditRecord) -> Result<(), RingError> {
+        let next = self
+            .record_count
+            .checked_add(1)
+            .ok_or(RingError::CountExhausted)?;
         self.chain_head = record.hash;
-        self.record_count = self.record_count.saturating_add(1);
+        self.record_count = next;
         if self.records.len() == AUDIT_RING_CAPACITY {
             // Drop oldest in-memory mirror. The on-disk JSONL still
             // holds it.
             let _ = self.records.pop_front();
         }
         self.records.push_back(record);
+        Ok(())
     }
 
-    fn flush_record(&mut self, record: &AuditRecord) -> Result<(), RingError> {
+    /// Complete a newly flushed record before publishing its immutable view.
+    /// Replay uses `commit_in_memory` directly and never enters this path.
+    fn commit_new_record(
+        &mut self,
+        record: AuditRecord,
+        canonical_jsonl: String,
+    ) -> Result<(), RingError> {
+        self.commit_in_memory(record)?;
+        if let Some(subscriber) = self.subscriber.as_mut() {
+            // commit_in_memory always retains the just-appended record.
+            if let Some(record) = self.records.back() {
+                let _ =
+                    subscriber.try_enqueue(record, canonical_jsonl.as_bytes(), self.record_count);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_record(&mut self, record: &AuditRecord) -> Result<String, RingError> {
+        if self.record_count == u64::MAX {
+            return Err(RingError::CountExhausted);
+        }
         let line = record.to_jsonl();
         if line.len() > AUDIT_RING_RECORD_BUDGET_BYTES {
             return Err(RingError::OverBudget);
@@ -310,7 +411,7 @@ where
             // Auth events flush synchronously — clear the dirty flag.
             self.dirty = false;
         }
-        Ok(())
+        Ok(line)
     }
 
     /// Cooperative tick — invoked by the scheduler ~once per second.
@@ -398,13 +499,8 @@ where
                 signature,
             };
             cp.hash = compute_hash(&cp);
-            self.flush_record(&cp)?;
-            self.chain_head = cp.hash;
-            self.record_count = self.record_count.saturating_add(1);
-            if self.records.len() == AUDIT_RING_CAPACITY {
-                let _ = self.records.pop_front();
-            }
-            self.records.push_back(cp);
+            let canonical_jsonl = self.flush_record(&cp)?;
+            self.commit_new_record(cp, canonical_jsonl)?;
         }
         Ok(())
     }
@@ -415,6 +511,336 @@ mod tests {
     use super::super::audit_test_vectors as fixtures;
     use super::super::record::{AuditAction, AuditSurface, JsonValue};
     use super::*;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ProbeSubscriber {
+        calls: Arc<AtomicUsize>,
+        expected_actions: Vec<AuditAction>,
+        expected_records: Option<Vec<AuditRecord>>,
+        previous_hash: ChainHead,
+        accepted: bool,
+        writes: Option<Arc<AcceptedLine>>,
+    }
+
+    impl CommittedRecordSubscriber for ProbeSubscriber {
+        fn try_enqueue(
+            &mut self,
+            record: &AuditRecord,
+            canonical_jsonl: &[u8],
+            ordinal: u64,
+        ) -> bool {
+            assert!(ordinal > 0);
+            let index = self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(record.action, self.expected_actions[index]);
+            assert_eq!(record.prev_hash, self.previous_hash);
+            assert_eq!(record.hash, compute_hash(record));
+            assert_ne!(record.hash, EMPTY_CHAIN_HEAD);
+            assert_eq!(canonical_jsonl, record.to_jsonl().as_bytes());
+            if let Some(records) = &self.expected_records {
+                assert_eq!(record, &records[index]);
+            }
+            if let Some(writes) = &self.writes {
+                // A callback must never precede its successful JSONL write.
+                assert_eq!(writes.count.load(Ordering::SeqCst), index + 1);
+                // The callback sees the same accepted buffer, not a second
+                // serializer result or a heap copy made for the subscriber.
+                assert_eq!(
+                    canonical_jsonl.as_ptr() as usize,
+                    writes.address.load(Ordering::SeqCst)
+                );
+                assert_eq!(canonical_jsonl.len(), writes.length.load(Ordering::SeqCst));
+            }
+            self.previous_hash = record.hash;
+            self.accepted
+        }
+    }
+
+    fn probe(actions: Vec<AuditAction>) -> (ProbeSubscriber, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            ProbeSubscriber {
+                calls: Arc::clone(&calls),
+                expected_actions: actions,
+                expected_records: None,
+                previous_hash: EMPTY_CHAIN_HEAD,
+                accepted: true,
+                writes: None,
+            },
+            calls,
+        )
+    }
+
+    #[derive(Default)]
+    struct AcceptedLine {
+        count: AtomicUsize,
+        address: AtomicUsize,
+        length: AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct OrderedFlusher {
+        inner: MemoryFlusher,
+        writes: Arc<AcceptedLine>,
+        fail_at: Option<usize>,
+    }
+
+    impl Flusher for OrderedFlusher {
+        fn write_line(&mut self, line: &str, immediate: bool) -> Result<(), FlusherError> {
+            let next = self.writes.count.load(Ordering::SeqCst) + 1;
+            if self.fail_at == Some(next) {
+                return Err(FlusherError::Io("injected write failure"));
+            }
+            self.inner.write_line(line, immediate)?;
+            self.writes
+                .address
+                .store(line.as_ptr() as usize, Ordering::SeqCst);
+            self.writes.length.store(line.len(), Ordering::SeqCst);
+            self.writes.count.store(next, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), FlusherError> {
+            self.inner.flush()
+        }
+    }
+
+    struct TestSigner;
+
+    impl CheckpointSigner for TestSigner {
+        fn sign(
+            &self,
+            _chain_head: &ChainHead,
+        ) -> Result<Vec<u8>, super::super::checkpoint::CheckpointError> {
+            Ok(vec![0xa5; 8])
+        }
+    }
+
+    #[test]
+    fn subscriber_disabled_by_default_and_removal_is_idempotent() {
+        let mut r = Ring::in_memory();
+        assert!(r.subscriber.is_none());
+        assert!(r.remove_subscriber().is_none());
+        r.append(fixtures::sample_login_record()).unwrap();
+        assert!(r.subscriber.is_none());
+        assert_eq!(r.flusher().written_lines().len(), 1);
+    }
+
+    #[test]
+    fn subscriber_receives_exact_hashed_records_after_jsonl_acceptance() {
+        let login = fixtures::sample_login_record();
+        let config = fixtures::sample_config_write_record();
+        let mut expected_login = login.clone();
+        expected_login.prev_hash = EMPTY_CHAIN_HEAD;
+        expected_login.hash = compute_hash(&expected_login);
+        let mut expected_config = config.clone();
+        expected_config.prev_hash = expected_login.hash;
+        expected_config.hash = compute_hash(&expected_config);
+        let flusher = OrderedFlusher::default();
+        let (mut observer, calls) = probe(vec![login.action.clone(), config.action.clone()]);
+        observer.expected_records = Some(vec![expected_login, expected_config]);
+        observer.writes = Some(Arc::clone(&flusher.writes));
+        let mut r = Ring::new(flusher, NoopSigner, 0);
+        assert!(r.set_subscriber(Box::new(observer)).is_none());
+        r.append(login).unwrap();
+        r.append(config).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r.record_count(), 2);
+        r.tick().unwrap();
+        r.flush_now().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "flushes do not republish");
+    }
+
+    #[test]
+    fn subscriber_preserves_accepted_jsonl_escaping_and_utf8_bytes() {
+        let mut record = fixtures::sample_config_write_record();
+        record.before = JsonValue::String("quoted \"value\"\\with\nnewlines\r\tand café".into());
+        record.after = JsonValue::Array(vec![
+            JsonValue::Null,
+            JsonValue::Bool(true),
+            JsonValue::UInt(u64::MAX),
+        ]);
+        let flusher = OrderedFlusher::default();
+        let (mut observer, calls) = probe(vec![record.action.clone()]);
+        observer.writes = Some(Arc::clone(&flusher.writes));
+        let mut r = Ring::new(flusher, NoopSigner, 0);
+        r.set_subscriber(Box::new(observer));
+        r.append(record).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            r.flusher().inner.written_lines()[0],
+            r.latest().unwrap().to_jsonl()
+        );
+    }
+
+    #[test]
+    fn subscriber_sees_denials_and_coalesced_bursts_exactly_once() {
+        let deny = AuditAction::Deny("system_power".into());
+        let mut actions = vec![deny.clone(); 10];
+        actions.extend([AuditAction::DenyBurst { count: 10 }, deny]);
+        actions.push(AuditAction::DenyBurst { count: 7 });
+        let (observer, calls) = probe(actions);
+        let mut r = Ring::in_memory();
+        r.set_subscriber(Box::new(observer));
+        for offset in 0..20 {
+            r.append_denial_event(
+                1_000_000_000 + offset,
+                "op:alice@zenoh".into(),
+                AuditSurface::Zenoh,
+                "system_power",
+            )
+            .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        r.append_denial_event(
+            2_000_000_000,
+            "op:alice@zenoh".into(),
+            AuditSurface::Zenoh,
+            "system_power",
+        )
+        .unwrap();
+        let mut explicit_burst = fixtures::sample_config_write_record();
+        explicit_burst.action = AuditAction::DenyBurst { count: 7 };
+        r.append(explicit_burst).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 13);
+        assert_eq!(r.record_count(), 13);
+        assert_eq!(r.flusher().written_lines().len(), 13);
+    }
+
+    #[test]
+    fn subscriber_rejection_does_not_rollback_records_or_checkpoints() {
+        let login = fixtures::sample_login_record();
+        let config = fixtures::sample_config_write_record();
+        let flusher = OrderedFlusher::default();
+        let (mut observer, calls) = probe(vec![
+            login.action.clone(),
+            AuditAction::Checkpoint,
+            config.action.clone(),
+            AuditAction::Checkpoint,
+        ]);
+        observer.accepted = false;
+        observer.writes = Some(Arc::clone(&flusher.writes));
+        let mut r = Ring::new(flusher, TestSigner, 1);
+        r.set_subscriber(Box::new(observer));
+        r.append(login).unwrap();
+        r.append(config).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(r.record_count(), 4);
+        assert_eq!(r.flusher().inner.written_lines().len(), 4);
+        assert_eq!(r.chain_head(), r.latest().unwrap().hash);
+        for record in r.snapshot() {
+            if record.action == AuditAction::Checkpoint {
+                assert_eq!(record.signature, vec![0xa5; 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_local_write_never_notifies_subscriber() {
+        let record = fixtures::sample_login_record();
+        let (observer, calls) = probe(vec![record.action.clone()]);
+        let mut r = Ring::in_memory();
+        r.set_subscriber(Box::new(observer));
+        r.flusher().set_next_error(FlusherError::Io("disk full"));
+        assert_eq!(
+            r.append(record.clone()),
+            Err(RingError::Flush(FlusherError::Io("disk full")))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(r.chain_head(), EMPTY_CHAIN_HEAD);
+        assert_eq!(r.record_count(), 0);
+        r.append(record).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let before = r.chain_head();
+        let mut over_budget = fixtures::sample_config_write_record();
+        over_budget.who = "x".repeat(AUDIT_RING_RECORD_BUDGET_BYTES);
+        assert_eq!(r.append(over_budget), Err(RingError::OverBudget));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r.chain_head(), before);
+    }
+
+    #[test]
+    fn failed_checkpoint_notifies_only_the_already_committed_record() {
+        let login = fixtures::sample_login_record();
+        let config = fixtures::sample_config_write_record();
+        let flusher = OrderedFlusher {
+            fail_at: Some(2),
+            ..OrderedFlusher::default()
+        };
+        let (mut observer, calls) = probe(vec![
+            login.action.clone(),
+            config.action.clone(),
+            AuditAction::Checkpoint,
+        ]);
+        observer.writes = Some(Arc::clone(&flusher.writes));
+        let mut r = Ring::new(flusher, TestSigner, 1);
+        r.set_subscriber(Box::new(observer));
+        assert_eq!(
+            r.append(login),
+            Err(RingError::Flush(FlusherError::Io("injected write failure")))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r.record_count(), 1);
+        assert_eq!(r.chain_head(), r.latest().unwrap().hash);
+        r.flusher_mut().fail_at = None;
+        r.append(config).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(r.record_count(), 3);
+    }
+
+    #[test]
+    fn subscribers_can_be_replaced_and_removed_without_replaying_history() {
+        let login = fixtures::sample_login_record();
+        let (first, first_calls) = probe(vec![login.action.clone()]);
+        let mut r = Ring::in_memory();
+        assert!(r.set_subscriber(Box::new(first)).is_none());
+        r.append(login.clone()).unwrap();
+        let (mut second, second_calls) = probe(vec![login.action.clone()]);
+        second.previous_hash = r.chain_head();
+        assert!(r.set_subscriber(Box::new(second)).is_some());
+        assert_eq!(second_calls.load(Ordering::SeqCst), 0);
+        r.append(login.clone()).unwrap();
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert!(r.remove_subscriber().is_some());
+        r.append(login).unwrap();
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+        assert!(r.remove_subscriber().is_none());
+        assert_eq!(r.record_count(), 3);
+    }
+
+    #[test]
+    fn restoration_never_notifies_even_with_subscriber_installed() {
+        let mut old = Ring::new(MemoryFlusher::new(), TestSigner, 1);
+        old.append(fixtures::sample_login_record()).unwrap();
+        assert_eq!(old.record_count(), 2);
+        let config = fixtures::sample_config_write_record();
+        let (mut observer, calls) = probe(vec![config.action.clone(), AuditAction::Checkpoint]);
+        observer.previous_hash = old.chain_head();
+        let mut restored = Ring::new(MemoryFlusher::new(), TestSigner, 1);
+        restored.set_subscriber(Box::new(observer));
+        for record in old.snapshot() {
+            restored.restore_record(record.clone()).unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(restored.record_count(), old.record_count());
+        assert_eq!(restored.chain_head(), old.chain_head());
+        assert!(restored.flusher().written_lines().is_empty());
+        let mut corrupt = config.clone();
+        corrupt.prev_hash = restored.chain_head();
+        corrupt.hash = compute_hash(&corrupt);
+        corrupt.who.push('x');
+        assert_eq!(
+            restored.restore_record(corrupt),
+            Err(RingError::InvalidHistory)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        restored.append(config).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(restored.record_count(), 4);
+        assert_eq!(restored.flusher().written_lines().len(), 2);
+    }
 
     #[test]
     fn capacity_and_budget_match_spec() {
@@ -429,6 +855,27 @@ mod tests {
         assert_eq!(r.chain_head(), EMPTY_CHAIN_HEAD);
         assert_eq!(r.record_count(), 0);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn exhausted_ordinal_never_flushes_or_reuses_a_committed_identity() {
+        let mut r = Ring::in_memory();
+        r.record_count = u64::MAX - 1;
+        r.append(fixtures::sample_login_record()).unwrap();
+        assert_eq!(r.record_count(), u64::MAX);
+        let head = r.chain_head();
+        assert_eq!(
+            r.append(fixtures::sample_login_record()),
+            Err(RingError::CountExhausted)
+        );
+        assert_eq!(r.chain_head(), head);
+        assert_eq!(r.record_count(), u64::MAX);
+        assert_eq!(r.flusher().written_lines().len(), 1);
+        let mut next = fixtures::sample_login_record();
+        next.prev_hash = head;
+        next.hash = compute_hash(&next);
+        assert_eq!(r.restore_record(next), Err(RingError::CountExhausted));
+        assert_eq!(r.chain_head(), head);
     }
 
     #[test]
