@@ -54,7 +54,9 @@ pub enum TemplateKind {
     ChatMl,
     /// GPT-2: plain concatenation, no chat markup.
     Gpt2,
-    /// IBM Granite: `<|start_of_role|>` / `<|end_of_role|>` / `<|end_of_text|>`.
+    /// IBM Granite: `<|start_of_role|>` / `<|end_of_role|>` /
+    /// `<|end_of_text|>`, with the Granite 4.0 default system message
+    /// when the conversation does not open with one.
     Granite,
     /// Loaded from a `prompt_template.json` file.
     Custom,
@@ -80,7 +82,15 @@ pub struct PromptTemplate {
     /// If set, there is no system role: system text is prepended to the
     /// first user message, separated by a blank line.
     pub system_in_first_user: bool,
+    /// System message used when the conversation does not start with
+    /// one. Empty means none is added.
+    pub default_system: String,
 }
+
+/// The system message the Granite 4.0 chat template inserts when the
+/// conversation has none.
+pub const GRANITE_DEFAULT_SYSTEM: &str =
+    "You are a helpful assistant. Please ensure responses are professional, accurate, and safe.";
 
 fn pair(a: &str, b: &str) -> (String, String) {
     (a.to_string(), b.to_string())
@@ -107,6 +117,7 @@ impl PromptTemplate {
                 generation_prompt: "<|start_header_id|>assistant<|end_header_id|>\n\n".to_string(),
                 stop_tokens: stops(&["<|eot_id|>", "<|end_of_text|>"]),
                 system_in_first_user: false,
+                default_system: String::new(),
             },
             TemplateKind::Gemma => PromptTemplate {
                 kind,
@@ -117,6 +128,7 @@ impl PromptTemplate {
                 generation_prompt: "<start_of_turn>model\n".to_string(),
                 stop_tokens: stops(&["<end_of_turn>", "<eos>"]),
                 system_in_first_user: true,
+                default_system: String::new(),
             },
             TemplateKind::ChatMl => PromptTemplate {
                 kind,
@@ -127,6 +139,7 @@ impl PromptTemplate {
                 generation_prompt: "<|im_start|>assistant\n".to_string(),
                 stop_tokens: stops(&["<|im_end|>", "<|endoftext|>"]),
                 system_in_first_user: false,
+                default_system: String::new(),
             },
             TemplateKind::Gpt2 => PromptTemplate {
                 kind,
@@ -137,6 +150,7 @@ impl PromptTemplate {
                 generation_prompt: String::new(),
                 stop_tokens: stops(&["<|endoftext|>"]),
                 system_in_first_user: false,
+                default_system: String::new(),
             },
             TemplateKind::Granite => PromptTemplate {
                 kind,
@@ -153,6 +167,7 @@ impl PromptTemplate {
                 generation_prompt: "<|start_of_role|>assistant<|end_of_role|>".to_string(),
                 stop_tokens: stops(&["<|end_of_text|>"]),
                 system_in_first_user: false,
+                default_system: GRANITE_DEFAULT_SYSTEM.to_string(),
             },
             TemplateKind::Custom => PromptTemplate {
                 kind,
@@ -163,6 +178,7 @@ impl PromptTemplate {
                 generation_prompt: String::new(),
                 stop_tokens: Vec::new(),
                 system_in_first_user: false,
+                default_system: String::new(),
             },
         }
     }
@@ -196,8 +212,8 @@ impl PromptTemplate {
     /// `prompt_template.json` file. All keys are optional strings:
     /// `bos`, `system_prefix`, `system_suffix`, `user_prefix`,
     /// `user_suffix`, `assistant_prefix`, `assistant_suffix`,
-    /// `generation_prompt`; plus `stop` (array of strings) and
-    /// `system_in_first_user` (boolean).
+    /// `generation_prompt`, `default_system`; plus `stop` (array of
+    /// strings) and `system_in_first_user` (boolean).
     pub fn from_json(data: &str) -> Result<Self, &'static str> {
         let root = Json::parse(data).map_err(|e| e.message)?;
         if root.as_object().is_none() {
@@ -236,6 +252,7 @@ impl PromptTemplate {
                     .as_bool()
                     .ok_or("'system_in_first_user' must be a boolean")?,
             },
+            default_system: text("default_system")?,
         })
     }
 
@@ -244,6 +261,16 @@ impl PromptTemplate {
     pub fn render(&self, messages: &[ChatMessage]) -> String {
         let mut out = self.bos.clone();
         let mut pending_system = String::new();
+        let opens_with_system = messages.first().is_some_and(|m| m.role == ChatRole::System);
+        if !self.default_system.is_empty() && !opens_with_system {
+            if self.system_in_first_user {
+                pending_system.push_str(&self.default_system);
+            } else {
+                out.push_str(&self.system.0);
+                out.push_str(&self.default_system);
+                out.push_str(&self.system.1);
+            }
+        }
         for m in messages {
             let (prefix, suffix) = match m.role {
                 ChatRole::System => {
@@ -353,6 +380,81 @@ mod tests {
              <|start_of_role|>assistant<|end_of_role|>"
         );
         assert!(p.ends_with("<|start_of_role|>assistant<|end_of_role|>"));
+    }
+
+    #[test]
+    fn granite_adds_its_default_system_message() {
+        let t = PromptTemplate::builtin(TemplateKind::Granite);
+        assert_eq!(
+            t.render(&convo()[1..2]),
+            "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please ensure \
+             responses are professional, accurate, and safe.<|end_of_text|>\n\
+             <|start_of_role|>user<|end_of_role|>Hi<|end_of_text|>\n\
+             <|start_of_role|>assistant<|end_of_role|>"
+        );
+        // A system message later in the conversation does not replace it.
+        let late = [
+            ChatMessage::new(ChatRole::User, "Hi"),
+            ChatMessage::new(ChatRole::System, "Be brief."),
+        ];
+        let p = t.render(&late);
+        assert!(p.starts_with("<|start_of_role|>system<|end_of_role|>You are a helpful assistant."));
+        assert!(p.contains("<|start_of_role|>system<|end_of_role|>Be brief.<|end_of_text|>\n"));
+    }
+
+    /// The built-in Granite template renders the same text as the
+    /// pinned checkpoint's own chat template (recorded from the
+    /// reference implementation by `tools/llm-fixtures/granite_reference.py`).
+    #[test]
+    fn granite_matches_the_pinned_checkpoint_template() {
+        let recorded = Json::parse(include_str!(
+            "../../tests/fixtures/granite-4.0-350m/tokenizer_cases.json"
+        ))
+        .unwrap();
+        let prompts = recorded.get("prompts").unwrap().as_object().unwrap();
+        assert_eq!(prompts.len(), 3);
+        let template = PromptTemplate::builtin(TemplateKind::Granite);
+        for (name, case) in prompts {
+            let messages: Vec<ChatMessage> = case
+                .get("messages")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| {
+                    let role = match m.get("role").unwrap().as_str().unwrap() {
+                        "system" => ChatRole::System,
+                        "user" => ChatRole::User,
+                        "assistant" => ChatRole::Assistant,
+                        other => panic!("unexpected role {other}"),
+                    };
+                    ChatMessage::new(role, m.get("content").unwrap().as_str().unwrap())
+                })
+                .collect();
+            assert_eq!(
+                template.render(&messages),
+                case.get("prompt").unwrap().as_str().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_system_in_custom_templates() {
+        let t = PromptTemplate::from_json(
+            r#"{"system_prefix":"[S]","system_suffix":"[/S]","user_prefix":"[U]",
+                "user_suffix":"[/U]","default_system":"Be kind."}"#,
+        )
+        .unwrap();
+        assert_eq!(t.render(&convo()[1..2]), "[S]Be kind.[/S][U]Hi[/U]");
+        assert_eq!(t.render(&convo()[..2]), "[S]Be brief.[/S][U]Hi[/U]");
+        let folded = PromptTemplate::from_json(
+            r#"{"user_prefix":"[U]","user_suffix":"[/U]","default_system":"Be kind.",
+                "system_in_first_user":true}"#,
+        )
+        .unwrap();
+        assert_eq!(folded.render(&convo()[1..2]), "[U]Be kind.\n\nHi[/U]");
+        assert!(PromptTemplate::from_json(r#"{"default_system":1}"#).is_err());
     }
 
     #[test]

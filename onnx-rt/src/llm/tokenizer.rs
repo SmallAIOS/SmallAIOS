@@ -23,12 +23,14 @@
 //! - Added-token flags `lstrip`, `rstrip`, `single_word` and
 //!   `normalized` are ignored; only `content`, `id` and `special` are
 //!   used.
-//! - A `Sequence` pre-tokenizer containing a custom `Split` regex
-//!   (Llama 3's tiktoken-style pattern) is approximated by the GPT-2
-//!   split rule. Outputs differ for inputs such as digit runs longer
-//!   than three characters.
-//! - `\p{L}` / `\p{N}` are approximated by `char::is_alphabetic` /
-//!   `char::is_numeric`.
+//! - A `Sequence` pre-tokenizer with a custom `Split` regex is
+//!   supported for one pattern: the tiktoken `cl100k_base` pattern
+//!   (IBM Granite 4, Llama 3), matched by a hand-written equivalent of
+//!   the regular expression. Any other `Split` pattern is approximated
+//!   by the GPT-2 split rule.
+//! - In the `cl100k_base` pattern the case-insensitive contraction
+//!   suffixes match ASCII letters only (the reference also matches
+//!   `ſ` for `s`).
 //! - Metaspace splitting is by leading `▁` only.
 //!
 //! Token-ID parity with the reference is therefore claimed only for
@@ -40,6 +42,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::json::Json;
+use super::unicode_letters::LETTER_RANGES;
 
 /// The SentencePiece word-boundary marker, U+2581.
 const METASPACE: char = '\u{2581}';
@@ -70,16 +73,31 @@ impl core::fmt::Display for TokenizerError {
     }
 }
 
+/// The rule that cuts text into pieces before byte-level BPE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitRule {
+    /// Each chunk is one piece.
+    None,
+    /// The GPT-2 pattern ([`gpt2_split`]).
+    Gpt2,
+    /// The tiktoken `cl100k_base` pattern ([`cl100k_split`]).
+    Cl100k,
+}
+
+/// The `cl100k_base` pre-tokenization pattern as it appears in a
+/// `tokenizer.json` `Split` pre-tokenizer.
+const CL100K_PATTERN: &str = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 /// How text is cut into pieces before BPE merging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreTokenizer {
-    /// GPT-2 byte-level: split by the GPT-2 rule, then map bytes to
-    /// the 256 byte-characters.
+    /// Byte-level: split by `split`, then map bytes to the 256
+    /// byte-characters.
     ByteLevel {
         /// Prepend a space to the input if it does not start with one.
         add_prefix_space: bool,
-        /// Apply the GPT-2 split rule (`false` treats each chunk whole).
-        split: bool,
+        /// How each chunk is cut into pieces.
+        split: SplitRule,
     },
     /// SentencePiece-style: spaces become `▁`.
     Metaspace {
@@ -150,39 +168,164 @@ fn char_to_byte(c: char) -> Option<u8> {
     (0..=255u8).find(|&b| byte_to_char(b) == c)
 }
 
+/// Whether `c` is in Unicode general category L (`\p{L}`).
+fn is_letter(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    let cp = c as u32;
+    LETTER_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                core::cmp::Ordering::Greater
+            } else if cp > hi {
+                core::cmp::Ordering::Less
+            } else {
+                core::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// The character classes the pre-tokenization patterns distinguish.
+#[derive(PartialEq, Clone, Copy)]
+enum Class {
+    /// `\p{L}`
+    Letter,
+    /// `\p{N}`
+    Number,
+    /// `\s`
+    Space,
+    /// `[^\s\p{L}\p{N}]`
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if is_letter(c) {
+        Class::Letter
+    } else if c.is_numeric() {
+        Class::Number
+    } else if c.is_whitespace() {
+        Class::Space
+    } else {
+        Class::Other
+    }
+}
+
+/// End of the run of `want`-class characters starting at `from`.
+fn run_end(text: &str, from: usize, want: Class) -> usize {
+    let mut end = from;
+    for (off, c) in text[from..].char_indices() {
+        if class(c) != want {
+            break;
+        }
+        end = from + off + c.len_utf8();
+    }
+    end
+}
+
+/// Split `text` by the tiktoken `cl100k_base` pattern
+/// ([`CL100K_PATTERN`]). Every character lands in exactly one piece.
+///
+/// The pattern is an ordered alternation; at each position the first
+/// alternative that matches wins, as in the reference's backtracking
+/// regular-expression engine:
+///
+/// 1. `(?i:'s|'t|'re|'ve|'m|'ll|'d)` — a contraction suffix;
+/// 2. `[^\r\n\p{L}\p{N}]?\p{L}+` — letters, with at most one leading
+///    character that is not a letter, digit or line break;
+/// 3. `\p{N}{1,3}` — up to three digits;
+/// 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*` — punctuation, with an optional
+///    leading space and any trailing line breaks;
+/// 5. `\s*[\r\n]+` — whitespace up to its last line break;
+/// 6. `\s+(?!\S)` — whitespace, leaving its last character for the
+///    next piece when something follows;
+/// 7. `\s+`.
+fn cl100k_split(text: &str) -> Vec<&str> {
+    const SUFFIXES: [&[u8]; 7] = [b"s", b"t", b"re", b"ve", b"m", b"ll", b"d"];
+
+    /// End of the piece that starts at `i` (`i < text.len()`).
+    fn piece_end(text: &str, i: usize) -> usize {
+        let rest = &text[i..];
+        let mut chars = rest.chars();
+        let Some(first) = chars.next() else {
+            return text.len();
+        };
+        let second = chars.next();
+        let after_first = i + first.len_utf8();
+        let first_class = class(first);
+
+        // 1.
+        if first == '\'' {
+            let tail = &rest.as_bytes()[1..];
+            let hit = SUFFIXES
+                .iter()
+                .find(|s| tail.len() >= s.len() && tail[..s.len()].eq_ignore_ascii_case(s));
+            if let Some(s) = hit {
+                return after_first + s.len();
+            }
+        }
+        // 2.
+        if first_class == Class::Letter {
+            return run_end(text, i, Class::Letter);
+        }
+        if first_class != Class::Number
+            && first != '\r'
+            && first != '\n'
+            && second.map(class) == Some(Class::Letter)
+        {
+            return run_end(text, after_first, Class::Letter);
+        }
+        // 3.
+        if first_class == Class::Number {
+            return rest
+                .char_indices()
+                .take(3)
+                .take_while(|&(_, c)| class(c) == Class::Number)
+                .last()
+                .map_or(after_first, |(off, c)| i + off + c.len_utf8());
+        }
+        // 4.
+        let body = if first == ' ' && second.map(class) == Some(Class::Other) {
+            after_first
+        } else {
+            i
+        };
+        if text[body..].chars().next().map(class) == Some(Class::Other) {
+            let mut end = run_end(text, body, Class::Other);
+            while matches!(text.as_bytes().get(end), Some(b'\r' | b'\n')) {
+                end += 1;
+            }
+            return end;
+        }
+        // 5–7: `first` is whitespace.
+        let run = run_end(text, i, Class::Space);
+        if let Some(pos) = text[i..run].rfind(['\r', '\n']) {
+            return i + pos + 1;
+        }
+        if run < text.len() {
+            let last_len = text[i..run].chars().next_back().map_or(0, char::len_utf8);
+            if run - last_len > i {
+                return run - last_len;
+            }
+        }
+        run
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let end = piece_end(text, i).max(i + 1);
+        out.push(&text[i..end]);
+        i = end;
+    }
+    out
+}
+
 /// Split `text` by the GPT-2 pre-tokenization rule:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 fn gpt2_split(text: &str) -> Vec<&str> {
     const CONTRACTIONS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
-    #[derive(PartialEq, Clone, Copy)]
-    enum Class {
-        Letter,
-        Number,
-        Space,
-        Other,
-    }
-    fn class(c: char) -> Class {
-        if c.is_alphabetic() {
-            Class::Letter
-        } else if c.is_numeric() {
-            Class::Number
-        } else if c.is_whitespace() {
-            Class::Space
-        } else {
-            Class::Other
-        }
-    }
-    /// End of the run of `want`-class characters starting at `from`.
-    fn run_end(text: &str, from: usize, want: Class) -> usize {
-        let mut end = from;
-        for (off, c) in text[from..].char_indices() {
-            if class(c) != want {
-                break;
-            }
-            end = from + off + c.len_utf8();
-        }
-        end
-    }
 
     let mut out = Vec::new();
     let mut i = 0;
@@ -382,15 +525,30 @@ impl Tokenizer {
             return PreTokenizer::Whitespace;
         };
         if let Some(bl) = find(pre, "ByteLevel") {
-            // With a sibling `Split` the declared regex is replaced by the
-            // GPT-2 rule (see the module docs), so always split.
+            let split = match find(pre, "Split") {
+                Some(split) => {
+                    let pattern = split
+                        .get("pattern")
+                        .and_then(|p| p.get("Regex"))
+                        .and_then(Json::as_str);
+                    if pattern == Some(CL100K_PATTERN) {
+                        SplitRule::Cl100k
+                    } else {
+                        // Any other pattern is approximated (module docs).
+                        SplitRule::Gpt2
+                    }
+                }
+                None if bl.get("use_regex").and_then(Json::as_bool).unwrap_or(true) => {
+                    SplitRule::Gpt2
+                }
+                None => SplitRule::None,
+            };
             return PreTokenizer::ByteLevel {
                 add_prefix_space: bl
                     .get("add_prefix_space")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
-                split: bl.get("use_regex").and_then(Json::as_bool).unwrap_or(true)
-                    || find(pre, "Split").is_some(),
+                split,
             };
         }
         if let Some(ms) = find(pre, "Metaspace") {
@@ -481,12 +639,13 @@ impl Tokenizer {
                 } else {
                     chunk
                 };
-                if split {
-                    for piece in gpt2_split(text) {
-                        self.encode_bytes(piece.as_bytes(), out);
-                    }
-                } else {
-                    self.encode_bytes(text.as_bytes(), out);
+                let pieces = match split {
+                    SplitRule::None => alloc::vec![text],
+                    SplitRule::Gpt2 => gpt2_split(text),
+                    SplitRule::Cl100k => cl100k_split(text),
+                };
+                for piece in pieces {
+                    self.encode_bytes(piece.as_bytes(), out);
                 }
             }
             PreTokenizer::Metaspace { prepend_first } => {
@@ -771,6 +930,94 @@ mod tests {
         for s in ["a \n\n b", "'ll 'x", " \t ", "1,234.5 ok"] {
             assert_eq!(gpt2_split(s).concat(), s);
         }
+    }
+
+    #[test]
+    fn letters_are_unicode_category_l() {
+        for c in ['a', 'Z', 'é', 'ß', '中', 'я', 'ا', 'あ', '한', '𝒜'] {
+            assert!(is_letter(c), "{c:?}");
+        }
+        // Digits, letter-numbers, marks, symbols and punctuation are not.
+        for c in [
+            '0', '٣', 'Ⅷ', '²', '\u{301}', '\u{93e}', 'Ⓐ', '_', ' ', '€', '😀',
+        ] {
+            assert!(!is_letter(c), "{c:?}");
+        }
+        assert!(LETTER_RANGES.windows(2).all(|w| w[0].1 < w[1].0));
+        assert!(LETTER_RANGES.iter().all(|&(lo, hi)| lo <= hi));
+    }
+
+    #[test]
+    fn cl100k_split_follows_the_pattern() {
+        let cases: [(&str, &[&str]); 16] = [
+            ("Hello world", &["Hello", " world"]),
+            (
+                "I'm here, they'LL go",
+                &["I", "'m", " here", ",", " they", "'LL", " go"],
+            ),
+            // One leading non-letter joins the letters that follow.
+            (
+                "(hello) \"quoted\"",
+                &["(hello", ")", " \"", "quoted", "\""],
+            ),
+            ("'tis", &["'t", "is"]),
+            ("'quote", &["'quote"]),
+            // Digits come in groups of at most three, with no leading space.
+            ("in 12345 BC", &["in", " ", "123", "45", " BC"]),
+            ("x=3.14", &["x", "=", "3", ".", "14"]),
+            // Punctuation takes one leading space and trailing line breaks.
+            ("wait ...\n\nnext", &["wait", " ...\n\n", "next"]),
+            ("a  !!", &["a", " ", " !!"]),
+            // Whitespace up to the last line break is one piece.
+            ("a \n \n  b", &["a", " \n \n", " ", " b"]),
+            ("a\r\nb", &["a", "\r\n", "b"]),
+            // Otherwise the last space is left for the next piece.
+            ("a   b", &["a", "  ", " b"]),
+            ("a\tb", &["a", "\tb"]),
+            ("trailing   ", &["trailing", "   "]),
+            (
+                "naïve café 中文 привет",
+                &["naïve", " café", " 中文", " привет"],
+            ),
+            ("", &[]),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(cl100k_split(text), expected, "{text:?}");
+            assert_eq!(cl100k_split(text).concat(), text);
+        }
+    }
+
+    #[test]
+    fn cl100k_split_never_loses_or_splits_characters() {
+        let text = "é'S \u{301}x١٢٣٤ 😀\u{2028}\n\r ' 'd'\u{a0}z'll";
+        let pieces = cl100k_split(text);
+        assert_eq!(pieces.concat(), text);
+        assert!(pieces.iter().all(|p| !p.is_empty()));
+    }
+
+    #[test]
+    fn split_pattern_selects_the_rule() {
+        let with_split = |pattern: &str| {
+            let json = format!(
+                "{{\"pre_tokenizer\":{{\"type\":\"Sequence\",\"pretokenizers\":[{{\"type\":\"Split\",\"pattern\":{{\"Regex\":\"{}\"}},\"behavior\":\"Removed\",\"invert\":true}},{{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}}]}},\"model\":{{\"type\":\"BPE\",\"vocab\":{{\"a\":0}},\"merges\":[]}}}}",
+                esc(pattern)
+            );
+            Tokenizer::from_json(&json).unwrap().pre
+        };
+        assert_eq!(
+            with_split(CL100K_PATTERN),
+            PreTokenizer::ByteLevel {
+                add_prefix_space: false,
+                split: SplitRule::Cl100k
+            }
+        );
+        assert_eq!(
+            with_split("\\s+"),
+            PreTokenizer::ByteLevel {
+                add_prefix_space: false,
+                split: SplitRule::Gpt2
+            }
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! IBM Granite decoder graph (`GraniteForCausalLM`, attention-only).
+//! IBM Granite decoder graph (`GraniteForCausalLM`, and dense
+//! attention-only `GraniteMoeHybridForCausalLM`).
 //!
 //! [`build_granite_graph`] turns a [`GraniteConfig`] and a
 //! [`WeightSource`] into a [`BuiltGraph`] in *step form*: every layer
@@ -29,6 +30,12 @@
 //!   -> logits                                [1, S, vocab]
 //! ```
 //!
+//! The Granite 4 class stores the MLP differently
+//! ([`GraniteMlp::Shared`]): one `shared_mlp.input_linear` matrix whose
+//! output is `Split` into the gate half and the up half, and
+//! `shared_mlp.output_linear` as the down projection. The arithmetic is
+//! the same.
+//!
 //! Differences from the Gemma template: no `1 + weight` norm transform,
 //! no sliding window, rotary embedding fused into the attention node,
 //! and Granite's four scaling values.
@@ -46,7 +53,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{BuiltGraph, GraniteConfig, GraphBuilder, LoaderError, WeightSource};
+use super::{BuiltGraph, GraniteConfig, GraniteMlp, GraphBuilder, LoaderError, WeightSource};
 use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
 use crate::tensor::{bf16_to_f32, DataType};
 
@@ -164,24 +171,42 @@ pub fn build_granite_graph(
             &name("post_attention_layernorm.weight"),
             hidden,
         )?;
-        external(
-            &mut b,
-            weights,
-            &name("mlp.gate_proj.weight"),
-            &[inter, hidden],
-        )?;
-        external(
-            &mut b,
-            weights,
-            &name("mlp.up_proj.weight"),
-            &[inter, hidden],
-        )?;
-        external(
-            &mut b,
-            weights,
-            &name("mlp.down_proj.weight"),
-            &[hidden, inter],
-        )?;
+        match config.mlp {
+            GraniteMlp::Separate => {
+                external(
+                    &mut b,
+                    weights,
+                    &name("mlp.gate_proj.weight"),
+                    &[inter, hidden],
+                )?;
+                external(
+                    &mut b,
+                    weights,
+                    &name("mlp.up_proj.weight"),
+                    &[inter, hidden],
+                )?;
+                external(
+                    &mut b,
+                    weights,
+                    &name("mlp.down_proj.weight"),
+                    &[hidden, inter],
+                )?;
+            }
+            GraniteMlp::Shared => {
+                external(
+                    &mut b,
+                    weights,
+                    &name("shared_mlp.input_linear.weight"),
+                    &[2 * inter, hidden],
+                )?;
+                external(
+                    &mut b,
+                    weights,
+                    &name("shared_mlp.output_linear.weight"),
+                    &[hidden, inter],
+                )?;
+            }
+        }
 
         // Attention.
         let n1 = b.rms_norm(&x, &name("input_layernorm.weight"), config.rms_norm_eps);
@@ -226,12 +251,31 @@ pub fn build_granite_graph(
             &name("post_attention_layernorm.weight"),
             config.rms_norm_eps,
         );
-        let gate = linear(&mut b, &n2, &name("mlp.gate_proj.weight"));
-        let up = linear(&mut b, &n2, &name("mlp.up_proj.weight"));
+        let (gate, up, down) = match config.mlp {
+            GraniteMlp::Separate => (
+                linear(&mut b, &n2, &name("mlp.gate_proj.weight")),
+                linear(&mut b, &n2, &name("mlp.up_proj.weight")),
+                name("mlp.down_proj.weight"),
+            ),
+            GraniteMlp::Shared => {
+                // One projection yields the gate half then the up half.
+                let both = linear(&mut b, &n2, &name("shared_mlp.input_linear.weight"));
+                let gate = b.fresh_tensor_name();
+                let up = b.fresh_tensor_name();
+                b.node_with_outputs(
+                    "Split",
+                    "",
+                    vec![both],
+                    vec![int_attr("axis", -1)],
+                    vec![gate.clone(), up.clone()],
+                );
+                (gate, up, name("shared_mlp.output_linear.weight"))
+            }
+        };
         // SiLU is Swish with alpha 1.
         let act = b.node("Swish", "", vec![gate], Vec::new());
         let mlp = b.mul(&act, &up);
-        let mlp = linear(&mut b, &mlp, &name("mlp.down_proj.weight"));
+        let mlp = linear(&mut b, &mlp, &down);
         let mlp = b.mul(&mlp, "granite.residual_multiplier");
         x = b.add(&r1, &mlp);
     }
@@ -420,6 +464,118 @@ pub(crate) mod tests {
 
     fn count(graph: &BuiltGraph, op: &str) -> usize {
         graph.graph.nodes.iter().filter(|n| n.op_type == op).count()
+    }
+
+    /// A weight source with the names, types and shapes of the pinned
+    /// checkpoint (`tests/fixtures/granite-4.0-350m/tensors.json`) and
+    /// no matrix data: one-dimensional tensors are zeros, the rest are
+    /// empty, which is all the graph builder looks at.
+    struct TensorTable {
+        entries: Vec<(String, DataType, Vec<i64>, Vec<u8>)>,
+    }
+
+    impl TensorTable {
+        fn pinned() -> Self {
+            use crate::llm::json::Json;
+            let text = include_str!("../../tests/fixtures/granite-4.0-350m/tensors.json");
+            let root = Json::parse(text).unwrap();
+            let tensors = root.get("tensors").unwrap().as_object().unwrap();
+            let entries = tensors
+                .iter()
+                .map(|(name, t)| {
+                    let dtype = match t.get("dtype").unwrap().as_str().unwrap() {
+                        "BF16" => DataType::BFloat16,
+                        other => panic!("unexpected dtype {other}"),
+                    };
+                    let shape: Vec<i64> = t
+                        .get("shape")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|d| d.as_f64().unwrap() as i64)
+                        .collect();
+                    let data = if shape.len() == 1 {
+                        vec![0u8; shape[0] as usize * 2]
+                    } else {
+                        Vec::new()
+                    };
+                    (name.clone(), dtype, shape, data)
+                })
+                .collect();
+            TensorTable { entries }
+        }
+    }
+
+    impl WeightSource for TensorTable {
+        fn tensor_view<'a>(&'a self, name: &str) -> Option<super::super::TensorView<'a>> {
+            self.entries
+                .iter()
+                .find(|e| e.0 == name)
+                .map(|(_, dtype, shape, data)| super::super::TensorView {
+                    dtype: *dtype,
+                    shape,
+                    data,
+                })
+        }
+    }
+
+    /// The real checkpoint's configuration and tensor table produce a
+    /// graph that uses every tensor in the file, with the combined MLP
+    /// input split into its two halves.
+    #[test]
+    fn pinned_checkpoint_layout_builds() {
+        let config = GraniteConfig::from_json(include_str!(
+            "../../tests/fixtures/granite-4.0-350m/config.json"
+        ))
+        .unwrap();
+        assert_eq!(config.mlp, GraniteMlp::Shared);
+        let table = TensorTable::pinned();
+        assert_eq!(table.entries.len(), 226);
+
+        let built = build_granite_graph(&config, &table).unwrap();
+        let layers = config.num_hidden_layers;
+        assert_eq!(count(&built, "Split"), layers);
+        assert_eq!(count(&built, "Swish"), layers);
+        assert_eq!(count(&built, "GroupQueryAttention"), layers);
+        // q, k, v, o, MLP in, MLP out per layer, plus the output head.
+        assert_eq!(count(&built, "Gemm"), layers * 6 + 1);
+
+        for (name, ..) in &table.entries {
+            assert!(
+                built.initializers.iter().any(|t| &t.name == name),
+                "tensor '{name}' is not used by the graph"
+            );
+        }
+        // No separate output head in the file: tied to the embedding.
+        assert!(table.tensor_view(LM_HEAD).is_none());
+    }
+
+    #[test]
+    fn shared_mlp_tensors_are_required_and_shape_checked() {
+        let config = GraniteConfig::from_json(include_str!(
+            "../../tests/fixtures/granite-4.0-350m/config.json"
+        ))
+        .unwrap();
+        let mut table = TensorTable::pinned();
+        let index = table
+            .entries
+            .iter()
+            .position(|e| e.0 == "model.layers.3.shared_mlp.input_linear.weight")
+            .unwrap();
+        table.entries[index].2 = vec![2048, 1024];
+        let err = build_granite_graph(&config, &table).unwrap_err();
+        assert!(
+            matches!(&err, LoaderError::InvalidConfig(m) if m.contains("input_linear")),
+            "{err:?}"
+        );
+        table.entries.remove(index);
+        assert_eq!(
+            build_granite_graph(&config, &table).unwrap_err(),
+            LoaderError::TensorNotFound(
+                "model.layers.3.shared_mlp.input_linear.weight".to_string()
+            )
+        );
     }
 
     #[test]

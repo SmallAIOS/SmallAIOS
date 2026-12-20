@@ -21,6 +21,7 @@ pub mod onnx_decoder;
 pub mod prompt_templates;
 pub mod sampling;
 pub mod tokenizer;
+mod unicode_letters;
 
 pub use generation::{
     DecoderError, DecoderStep, FinishReason, GenerationConfig, GenerationLoop, GenerationOutput,

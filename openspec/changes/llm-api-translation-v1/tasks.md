@@ -24,7 +24,7 @@
 - [x] 2.5 Handle special tokens (BOS, EOS, PAD, model-specific) per `added_tokens` config
 - [x] 2.6 Unit tests: encode/decode round-trip, special tokens, empty input, unicode, byte-fallback
 - [ ] 2.7 Reference comparison test: encode a known string with the Llama tokenizer and compare token IDs against a hand-verified expected output
-- [ ] 2.8 Reference comparison test for the Granite tokenizer: encode and decode the fixture strings from `granite-cpu-inference-v1` task 1.3 and compare token IDs against the committed expected IDs
+- [x] 2.8 Reference comparison test for the Granite tokenizer: encode and decode the fixture strings from `granite-cpu-inference-v1` task 1.3 and compare token IDs against the committed expected IDs
 
 ## 3. Prompt Templates
 
@@ -34,7 +34,7 @@
 - [x] 3.4 Implement DeepSeek/Qwen ChatML template (`<|im_start|>` format)
 - [x] 3.5 Implement generic ChatML fallback template
 - [x] 3.6 Implement GPT-2 plain concatenation template
-- [ ] 3.6a Implement the Granite template (`<|start_of_role|>…<|end_of_role|>…<|end_of_text|>` format); unit test compares the rendered prompt for a system+user conversation against the string committed in `granite-cpu-inference-v1` task 1.3
+- [x] 3.6a Implement the Granite template (`<|start_of_role|>…<|end_of_role|>…<|end_of_text|>` format); unit test compares the rendered prompt for a system+user conversation against the string committed in `granite-cpu-inference-v1` task 1.3
 - [x] 3.7 Implement `PromptTemplate::from_json(path: &str)` for custom templates alongside model files
 - [x] 3.8 Auto-detect template from model name or architecture metadata
 - [x] 3.9 Unit tests for each template with sample conversations

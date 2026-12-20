@@ -41,8 +41,11 @@ pub enum ModelArchitecture {
     Gemma3,
     /// Gemma 4 (e.g. `Gemma4ForCausalLM`).
     Gemma4,
-    /// IBM Granite dense decoders (`GraniteForCausalLM`). Hybrid and
-    /// mixture-of-experts Granite classes are not this family.
+    /// IBM Granite dense decoders: `GraniteForCausalLM` (Granite 3) and
+    /// `GraniteMoeHybridForCausalLM` (Granite 4). The second class also
+    /// covers state-space and mixture-of-experts models; those are
+    /// refused when the configuration is parsed
+    /// ([`GraniteConfig::from_json`]). `GraniteMoe*` is not this family.
     Granite,
     /// Llama family (`LlamaForCausalLM`).
     Llama,
@@ -96,9 +99,15 @@ impl ModelArchitecture {
             ModelArchitecture::Gemma3
         } else if name.starts_with("Gemma4") {
             ModelArchitecture::Gemma4
-        } else if name == "GraniteForCausalLM" || name == "GraniteModel" {
-            // Exact names only: `GraniteMoe*` and `GraniteMoeHybrid*`
-            // are different architectures.
+        } else if matches!(
+            name,
+            "GraniteForCausalLM"
+                | "GraniteModel"
+                | "GraniteMoeHybridForCausalLM"
+                | "GraniteMoeHybridModel"
+        ) {
+            // Exact names only: `GraniteMoe*` (mixture of experts
+            // without the hybrid class) is a different architecture.
             ModelArchitecture::Granite
         } else if name.starts_with("Llama") {
             ModelArchitecture::Llama
@@ -263,7 +272,20 @@ impl GemmaConfig {
     }
 }
 
-/// Parsed IBM Granite decoder configuration (`GraniteForCausalLM`).
+/// How a Granite block's MLP weights are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraniteMlp {
+    /// `GraniteForCausalLM`: `mlp.gate_proj`, `mlp.up_proj` and
+    /// `mlp.down_proj`.
+    Separate,
+    /// `GraniteMoeHybridForCausalLM`: `shared_mlp.input_linear` holds
+    /// the gate rows followed by the up rows, and
+    /// `shared_mlp.output_linear` is the down projection.
+    Shared,
+}
+
+/// Parsed IBM Granite decoder configuration (`GraniteForCausalLM`, or
+/// a dense attention-only `GraniteMoeHybridForCausalLM`).
 ///
 /// A Granite dense model is a pre-norm decoder with rotary position
 /// embeddings, grouped-query attention and a SwiGLU MLP, plus four
@@ -279,7 +301,11 @@ impl GemmaConfig {
 pub struct GraniteConfig {
     pub num_hidden_layers: usize,
     pub hidden_size: usize,
+    /// Width of the MLP's hidden layer (`shared_intermediate_size` for
+    /// the hybrid class).
     pub intermediate_size: usize,
+    /// Which tensors hold the MLP.
+    pub mlp: GraniteMlp,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
@@ -301,10 +327,50 @@ impl GraniteConfig {
     /// The four scaling values are required: a config without them is
     /// not a Granite dense model, and defaulting them would silently
     /// compute something else. Configs that declare layer types other
-    /// than attention (the hybrid state-space variants) or biased or
-    /// non-SiLU layers are rejected.
+    /// than attention (the hybrid state-space variants), expert layers,
+    /// a position scheme other than rotary, or biased or non-SiLU
+    /// layers are rejected.
     pub fn from_json(json: &str) -> Result<Self, LoaderError> {
         let root = parse_config_object(json)?;
+
+        let hybrid_class = match root.get("architectures") {
+            Some(JsonValue::Array(names)) => names
+                .iter()
+                .any(|n| matches!(n, JsonValue::String(s) if s.starts_with("GraniteMoeHybrid"))),
+            _ => false,
+        } || matches!(root.get("model_type"), Some(JsonValue::String(s)) if s == "granitemoehybrid");
+        if hybrid_class {
+            if let Some(v) = root.get("num_local_experts") {
+                if !matches!(v, JsonValue::Null) && json_value_to_usize(v, "num_local_experts")? > 0
+                {
+                    return Err(LoaderError::InvalidConfig(
+                        "unsupported Granite variant: mixture-of-experts layers \
+                         ('num_local_experts' > 0)"
+                            .to_string(),
+                    ));
+                }
+            }
+            for (key, expected) in [
+                ("position_embedding_type", "rope"),
+                ("normalization_function", "rmsnorm"),
+            ] {
+                match root.get(key) {
+                    None => {}
+                    Some(JsonValue::String(s)) if s == expected => {}
+                    Some(other) => {
+                        return Err(LoaderError::InvalidConfig(format!(
+                            "unsupported Granite variant: '{key}' is {other:?} \
+                             (only '{expected}')"
+                        )))
+                    }
+                }
+            }
+        }
+        let (mlp, intermediate_key) = if hybrid_class {
+            (GraniteMlp::Shared, "shared_intermediate_size")
+        } else {
+            (GraniteMlp::Separate, "intermediate_size")
+        };
 
         if let Some(JsonValue::Array(types)) = root.get("layer_types") {
             for t in types {
@@ -359,7 +425,8 @@ impl GraniteConfig {
         let cfg = GraniteConfig {
             num_hidden_layers: req_usize(&root, "num_hidden_layers")?,
             hidden_size,
-            intermediate_size: req_usize(&root, "intermediate_size")?,
+            intermediate_size: req_usize(&root, intermediate_key)?,
+            mlp,
             num_attention_heads,
             num_key_value_heads,
             head_dim: hidden_size / num_attention_heads,
@@ -1238,14 +1305,83 @@ mod tests {
             ModelArchitecture::detect(GRANITE_FIXTURE).unwrap(),
             ModelArchitecture::Granite
         );
-        // Hybrid and mixture-of-experts classes are other architectures.
-        for name in ["GraniteMoeHybridForCausalLM", "GraniteMoeForCausalLM"] {
-            let json = format!(r#"{{"architectures":["{name}"]}}"#);
-            assert_eq!(
-                ModelArchitecture::detect(&json).unwrap(),
-                ModelArchitecture::Unknown(name.to_string())
+        // The Granite 4 class is the same family; whether a particular
+        // model is supported is decided when its configuration is parsed.
+        assert_eq!(
+            ModelArchitecture::detect(GRANITE4_FIXTURE).unwrap(),
+            ModelArchitecture::Granite
+        );
+        // The mixture-of-experts class without "Hybrid" is not.
+        let json = r#"{"architectures":["GraniteMoeForCausalLM"]}"#;
+        assert_eq!(
+            ModelArchitecture::detect(json).unwrap(),
+            ModelArchitecture::Unknown("GraniteMoeForCausalLM".to_string())
+        );
+    }
+
+    /// The pinned checkpoint's real `config.json`
+    /// (`ibm-granite/granite-4.0-350m`).
+    const GRANITE4_FIXTURE: &str =
+        include_str!("../../tests/fixtures/granite-4.0-350m/config.json");
+
+    #[test]
+    fn parses_the_pinned_granite4_config() {
+        let cfg = GraniteConfig::from_json(GRANITE4_FIXTURE).unwrap();
+        assert_eq!(cfg.mlp, GraniteMlp::Shared);
+        assert_eq!(cfg.num_hidden_layers, 28);
+        assert_eq!(cfg.hidden_size, 1024);
+        assert_eq!(cfg.intermediate_size, 2048);
+        assert_eq!(cfg.num_attention_heads, 16);
+        assert_eq!(cfg.num_key_value_heads, 4);
+        assert_eq!(cfg.head_dim, 64);
+        assert_eq!(cfg.vocab_size, 100352);
+        assert_eq!(cfg.max_position_embeddings, 32768);
+        assert_eq!(cfg.rope_theta, 10_000_000.0);
+        assert_eq!(cfg.rms_norm_eps, 1e-5);
+        assert_eq!(cfg.embedding_multiplier, 12.0);
+        assert_eq!(cfg.attention_multiplier, 0.015625);
+        assert_eq!(cfg.residual_multiplier, 0.263);
+        assert_eq!(cfg.logits_scaling, 4.0);
+        assert_eq!(cfg.eos_token_id, Some(100257));
+    }
+
+    #[test]
+    fn granite4_variants_that_are_not_dense_attention_are_refused() {
+        let with = |from: &str, to: &str| {
+            assert!(GRANITE4_FIXTURE.contains(from), "{from}");
+            GRANITE4_FIXTURE.replacen(from, to, 1)
+        };
+        for (from, to, expected) in [
+            (
+                "\"num_local_experts\": 0",
+                "\"num_local_experts\": 32",
+                "mixture-of-experts",
+            ),
+            (
+                "\"position_embedding_type\": \"rope\"",
+                "\"position_embedding_type\": null",
+                "position_embedding_type",
+            ),
+            (
+                "\"normalization_function\": \"rmsnorm\"",
+                "\"normalization_function\": \"layernorm\"",
+                "normalization_function",
+            ),
+            ("\"attention\",", "\"mamba\",", "mamba"),
+        ] {
+            let err = GraniteConfig::from_json(&with(from, to)).unwrap_err();
+            assert!(
+                matches!(&err, LoaderError::InvalidConfig(m)
+                    if m.contains("unsupported Granite variant") && m.contains(expected)),
+                "{to}: {err:?}"
             );
         }
+        let err =
+            GraniteConfig::from_json(&with("\"shared_intermediate_size\"", "\"x\"")).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("shared_intermediate_size"),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1254,6 +1390,7 @@ mod tests {
         assert_eq!(cfg.num_hidden_layers, 2);
         assert_eq!(cfg.hidden_size, 32);
         assert_eq!(cfg.intermediate_size, 64);
+        assert_eq!(cfg.mlp, GraniteMlp::Separate);
         assert_eq!(cfg.num_attention_heads, 4);
         assert_eq!(cfg.num_key_value_heads, 2);
         assert_eq!(cfg.head_dim, 8);

@@ -49,7 +49,8 @@ use crate::llm::generation::{DecoderError, DecoderStep};
 use crate::tensor::{DataType, Tensor, TensorShape};
 
 /// Architectures [`CpuDecoderSession::open`] can run.
-pub const SUPPORTED_ARCHITECTURES: &str = "Granite (GraniteForCausalLM)";
+pub const SUPPORTED_ARCHITECTURES: &str =
+    "Granite (GraniteForCausalLM, dense GraniteMoeHybridForCausalLM)";
 
 /// Products below this size run on the calling thread.
 const PARALLEL_THRESHOLD: usize = 1 << 20;
@@ -704,7 +705,7 @@ mod tests {
             let err = CpuDecoderSession::open(&dir).err().unwrap();
             assert!(
                 matches!(&err, LoaderError::InvalidConfig(m)
-                    if m.contains(shown) && m.contains("Granite (GraniteForCausalLM)")),
+                    if m.contains(shown) && m.contains("Granite (GraniteForCausalLM")),
                 "{err:?}"
             );
         }

@@ -23,7 +23,7 @@ pub mod graph_builder;
 pub mod safetensors;
 pub mod sharded;
 
-pub use config::{GemmaConfig, GraniteConfig, ModelArchitecture};
+pub use config::{GemmaConfig, GraniteConfig, GraniteMlp, ModelArchitecture};
 pub use cpu_decoder::CpuDecoderSession;
 pub use gemma::build_gemma_graph;
 pub use granite::build_granite_graph;
