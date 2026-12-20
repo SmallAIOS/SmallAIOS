@@ -29,6 +29,7 @@ pub mod executor_hybrid;
 pub mod gemm;
 pub mod graph;
 pub mod kv_compression;
+pub mod llm;
 pub mod memory_planner;
 pub mod metal_dispatch;
 #[cfg(feature = "safetensors")]
