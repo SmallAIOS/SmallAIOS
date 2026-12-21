@@ -43,8 +43,13 @@ proof and authorization failures halt exporting.
 
 Console repair requires readable, syntactically valid TOML and a usable local
 audit log; repair those prerequisites offline if they prevent authentication.
-Only one process may own the local audit log. Stop the normal service before
-launching the standalone management-console mode on the same data volume.
+Only one process may own the local audit log: each runtime takes an exclusive,
+non-blocking `flock` on `/data/audit/log.jsonl` for its whole lifetime. While a
+normal container with an enabled exporter is running, `--management-console`
+on the same data volume exits with "another management runtime owns this audit
+log". While the console runs, an enabled normal container refuses to start
+before HTTP binds for the same reason. Stop the normal service before launching
+the console, and stop the console before restarting the service.
 
 Two integrity fingerprints are paired in one in-process snapshot on every box:
 
@@ -106,6 +111,13 @@ class and refuses to advance silently.
    not PEM, SPKI DER, or a TLS certificate. The signature uses
    SHA-256 and DER-encoded `(r, s)`. The TLS and signing keys
    are separate trust decisions; neither pin replaces the other.
+
+If you run immudb from the official image on Linux with bind-mounted keys and
+data, note that the image runs as uid 3322. Private keys (mode 0600) and a
+data directory (0700) owned by your account are unreadable to that uid on
+rootful Docker. Either give them to uid 3322 or run the container as their
+owner with `--user "$(id -u):$(id -g)"` and a writable working directory such as
+`-w /native`; the repository's fixture runners do the latter.
 
 ## TLS prerequisites
 
@@ -226,8 +238,15 @@ file. A successful transaction ID is reported only after verification and
 durable state save. Batch size, interval, backoff and filters update without
 replacing the pending reservoir. Credential/session reloads authenticate the
 saved anchor again and preserve the outgoing writer's freshness floor.
-`batch_size` is an upper record-count limit: large batches cut earlier at a
-conservative encoded-size bound so the complete request stays within 4 MiB.
+`batch_size` is an upper record-count limit (1–10,000): large batches cut
+earlier at a conservative encoded-size bound so the complete request stays
+within 4 MiB, and a request never carries more than 1,024 records. immudb
+v1.11.0 commits each request as one transaction and creates every database
+with a limit of 1,024 entries per transaction, fixed when the database is
+created; a larger request fails with gRPC status 2 and halts the exporter (see
+below). With `batch_size` above 1,024, a batch is sent as soon as 1,024 records
+are pending. If your database was created with a smaller limit, set
+`batch_size` at or below it.
 
 Accounts requiring TOTP fail closed because this console supports
 password authentication only. It provides no physical-presence recovery
@@ -246,17 +265,40 @@ After the separate console-monitor integration, the intended `top` header states
 
 ## Step 4 — Verify off-box with `immuclient`
 
-Once the production pipeline is connected, use immudb's own CLI for
-off-box verification:
+Use immudb's own CLI, built from the same v1.11.0 release, as an independent
+auditor. v1.11.0 provides `audit-mode`, not an `audit` subcommand. This is the
+form the soak runner (`container/tests/scripts/run_immudb_soak.sh`) uses:
 
-```
-immuclient -d smallaios_audit audit
+```sh
+read -r -p 'immudb audit user: ' IMMUCLIENT_AUDIT_USERNAME
+read -r -s -p 'immudb audit password: ' IMMUCLIENT_AUDIT_PASSWORD; echo
+export IMMUCLIENT_AUDIT_USERNAME IMMUCLIENT_AUDIT_PASSWORD
+immuclient audit-mode --immudb-address immudb.example.com --immudb-port 3322 \
+  --mtls --servername immudb.example.com \
+  --certificate client.pem --pkey client-key.pem --clientcas ca.pem \
+  --server-signing-pub-key signing-public.pem \
+  --audit-databases smallaios_audit \
+  --audit-monitoring-host 127.0.0.1 --audit-monitoring-port 0 \
+  --audit-notification-url '' --dir ./immuclient-audit
 ```
 
-If `immuclient audit` reports zero divergence, the chain is
-intact. If it reports tampering, both SmallAIOS's local
-audit ring AND the immudb tree disagree with each other —
-investigate immediately.
+- Credentials come from the environment, not argv or shell history.
+- The CLI uses TLS only through `--mtls`, so it needs its own client
+  certificate from a CA the server accepts (`--clientcas` on the server). The
+  SmallAIOS exporter itself sends no client certificate.
+- `--server-signing-pub-key` is the PEM public key of the server's state-signing
+  key, the same key whose SEC1 SHA-256 is pinned in the TOML.
+- `--audit-monitoring-host 127.0.0.1` keeps the auditor's monitoring endpoint
+  off the network; its default is `0.0.0.0:9477`.
+
+The auditor runs until stopped, re-checking the database at every interval and
+keeping its own last verified state under `--dir`. Each healthy cycle logs
+`db: smallaios_audit, consistent: true`; any error, warning, `consistent: false`
+or tampering report is a failure, and stopping it is not one. It checks that
+immudb's signed history stays consistent with the state it last verified. It
+does not read the SmallAIOS local audit ring; that chain is checked separately by
+the box (every enabled start replays and verifies it). Investigate any failure
+immediately.
 
 ## Halt-class failures: what they mean
 
@@ -265,13 +307,33 @@ investigate immediately.
 | `audit_export_attempt`      | gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16). Rotate the token.   |
 | `audit_export_proof_failure`| Verifier rejected the server's response. Investigate immediately.       |
 | `audit_export_rollback_suspected` | Server's `txId` regressed below our local value. Tampering signal.|
-| `audit_export_decode_failure` | Server response didn't decode as protobuf. Likely a version mismatch. |
+| `audit_export_decode_failure` | A server response, HTTP/2 frame or saved state failed to decode (likely a version mismatch); or the server returned a non-retryable gRPC status, recorded as `extra.grpc_status` (2, UNKNOWN, can mean a request exceeded the database's per-transaction entry limit); or a request could not be encoded within the wire budget; or the exporter could not be prepared (invalid configuration, endpoint, paths or ownership). The server's error message is never recorded. |
 
-Halt-class failures stop the exporter. To recover:
+Halt-class failures stop the exporter; inference and the local audit chain
+keep running, and records waiting for export stay in the in-memory reservoir
+(subject to its drop-oldest overflow). To recover:
 
-1. Investigate the underlying cause.
-2. Restart the SmallAIOS box (or, when implemented,
-   `audit-export reset` as Root from the TTY shell).
+1. Investigate the cause from the halt record's verb, `code` and `extra`.
+2. Fix it, then resume:
+   - **Token rejected** (`audit_export_attempt` with gRPC 7 or 16): replace the
+     token file (see "Rotating the token"). The exporter notices the new file
+     within about a second and reconnects; no restart is needed.
+   - **Any other halt:** as Root in the console, make an accepted
+     `audit-export config` write, normally the corrected setting (for an
+     entry-limit halt, `audit-export config exporter.batch_size 500` or another
+     value at or below the database's limit). While halted, every accepted write
+     rebuilds the exporter session: it re-reads the token and trust store,
+     authenticates the saved state against the server again and resumes from
+     the retained reservoir.
+   - Restarting the container also starts a new exporter session after the same
+     checks, but discards records still waiting in memory; they remain in the
+     local audit log only.
+3. If the server's history no longer extends the saved state, the rebuilt
+   session halts again (`audit_export_rollback_suspected` when the server is
+   behind it, `audit_export_proof_failure` when its proof does not verify).
+   Treat that as tampering or a database swap, not as a stale cache.
+
+There is no `audit-export reset` command.
 
 ## Rotating the token
 
@@ -307,6 +369,24 @@ Build the container or unikernel image without
 zero size delta versus a build that never knew the feature
 existed. See design.md D10 for the two-layer opt-in
 matrix.
+
+## Local live checks
+
+Three runners in `container/tests/scripts/` start their own pinned immudb
+v1.11.0 server on a loopback port with throwaway keys, and never touch an
+existing server or database (details in [the CI guide](audit-export-ci.md)):
+
+- `run_immudb_lifecycle.sh`: export, live reconfiguration and restarts, plus
+  the entry-limit checks (2,048 records as two 1,024-entry transactions; a
+  1,025-entry request rejected with gRPC status 2).
+- `run_immudb_soak.sh`: 10,000 records over five minutes with the upstream
+  `immuclient audit-mode` auditor.
+- `run_immudb_tamper.sh --authorized-disposable-fixture`: a deliberate
+  one-bit tree corruption that must halt export.
+
+On macOS, set `SMALLAIOS_SOAK_OPENSSL` to an OpenSSL 3 binary. The runners pass
+`--user "$(id -u):$(id -g)"` to every container so they also work on rootful
+Linux Docker.
 
 ## See also
 

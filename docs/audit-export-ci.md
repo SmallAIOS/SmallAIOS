@@ -4,45 +4,46 @@ This document describes how the `verifiable-audit-log-v1`
 test suite is staged across the existing SmallAIOS CI
 pipeline.
 
-The nightly immudb E2E workflow and its isolated runner are implemented and
+The nightly immudb E2E workflow and its isolated runners are implemented and
 locally qualified. Failures use native GitHub Actions notifications, as selected
 by the operator, without external delivery secrets. The schema pin-check,
-feature-off exclusion check and feature-on
-disabled-startup check are blocking jobs in this branch. The first two have
-offline regression tests; the former compares exact upstream bytes and the
-latter checks normal/build dependencies plus symbols in the built binary.
+feature-off exclusion check and feature-on disabled-startup check run on every
+PR; they are in change-gates, not required checks, so a failure fails the
+workflow run but cannot block a merge. The first two have offline regression
+tests; the former compares exact upstream bytes and the latter checks
+normal/build dependencies plus symbols in the built binary. The `audit-export`
+85% line-coverage floor is enforced by the required Code Coverage job.
 Other planned gates below are not evidence of execution.
-The audit-export crate's older ignored E2E test is a configuration contract.
-The container's ignored E2E target now exercises the live production pipeline;
-the short lifecycle test passes locally. See `tasks.md` for implementation status.
+`audit-export/tests/e2e_immudb.rs` is only an offline configuration check. The
+live tests are in `container/tests/e2e_immudb.rs` and run through the lifecycle,
+soak and tamper runners described below. See `tasks.md` for implementation
+status.
 
-## Per-PR jobs (blocking)
+## Per-PR jobs
 
-Run on every PR via `.github/workflows/ci.yml`:
+Run on every PR via `.github/workflows/ci.yml`. Only the checks that branch
+protection on `develop` lists as required can block a merge. The others fail the
+workflow run and, when listed in its `needs`, the `Change Gates` job, which is
+not itself a required check. Re-derive the required list with
+`gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_status_checks.contexts[]'`.
 
-| Job                              | What it does                                                                  |
-|----------------------------------|-------------------------------------------------------------------------------|
-| Format Check                     | `cargo fmt --check` over the workspace, including `audit-export/`.            |
-| Clippy Lint                      | `cargo clippy -- -D warnings` against `smallaios-audit-export`.               |
-| Unit Tests                       | `cargo test -p smallaios-audit-export` (unit and offline proof/codec replay). |
-| Fuzz Testing                     | 60 s each of `fuzz_audit_export_immudb_decode`, `fuzz_net_http2_frame`,       |
-|                                  | `fuzz_net_http2_hpack`, `fuzz_net_http2_grpc`.                                |
-| Cyclic Dependency Check          | `cargo-depgraph` rejects any cycle introduced via `audit-export`.             |
-| API Semver Check                 | `cargo-semver-checks` against `audit-export`.                                 |
-| Supply Chain Security            | `cargo-deny` advisory + license + ban over the new deps (none added).         |
-| Dependency Audit                 | `cargo-vet` audit trail.                                                      |
-| Audit-export coverage           | Dedicated package line-coverage floor of 85%; aggregate 93% unchanged.      |
-| **Container — feature OFF**      | Build with `--no-default-features`; check the normal/build dependency graph  |
-|                                  | and `nm` output for excluded exporter/HTTP2 code, then run boot tests (D10    |
-|                                  | Layer 1 zero-overhead invariant).                                             |
-| **Container — runtime OFF**      | Build with `--no-default-features --features audit-export`; exercise real   |
-|                                  | missing/disabled-config startup and lifecycle resource gates. Measure zero |
-|                                  | allocations/reallocations/frees after inputs exist; verify no tap and no   |
-|                                  | credential/state/trust/identity setup. The bounded config read is allowed |
-|                                  | (D10/D21). Separately verify the binary's health-check startup bypass.     |
-| **Schema pin-check**             | Verify `audit-export/vendor/schema.proto` matches the upstream content at    |
-|                                  | the SHA recorded in `audit-export/vendor/IMMUDB_SCHEMA_SHA`. Fails the build  |
-|                                  | on drift.                                                                     |
+| Job                              | Merge effect      | What it does                                                    |
+|----------------------------------|-------------------|-----------------------------------------------------------------|
+| Format Check                     | required          | `cargo fmt --check` over the workspace, including `audit-export/`. |
+| Clippy Lint                      | required          | `cargo clippy -- -D warnings` over the matrix-derived crates, including `smallaios-audit-export` (bearer) and the container with `audit-export`. |
+| Unit Tests                       | required          | The `default` test group, which excludes `audit-export`.        |
+| Code Coverage                    | required          | Per-crate `cargo llvm-cov`. The `audit-export` pass (unit and offline proof/codec replay) runs with `--fail-under-lines 85`; a miss fails the job after every report is uploaded (task 12.4). |
+| Unit Tests (audit-export)        | in change-gates, not a required check | The `audit-export` group: `smallaios-audit-export` (bearer) plus the container with `audit-export`, with a `min_tests` floor. |
+| Coverage Threshold (93%)         | in change-gates, not a required check | Aggregate workspace line floor; unchanged.     |
+| Fuzz Testing                     | not required      | 60 s each of `fuzz_audit_export_immudb_decode`, `fuzz_net_http2_frame`, `fuzz_net_http2_hpack`, `fuzz_net_http2_grpc`. |
+| Cyclic Dependency Check          | in change-gates, not a required check | `cargo-depgraph` rejects any cycle introduced via `audit-export`. |
+| Supply Chain Security            | in change-gates, not a required check | `cargo-deny` advisory + license + ban over the new deps (none added). |
+| Dependency Audit                 | advisory (`continue-on-error`) | `cargo-vet` audit trail.                          |
+| **Container Audit Export Feature Off** | in change-gates, not a required check | Build with `--no-default-features`; check the normal/build dependency graph and `nm` output for excluded exporter/HTTP2 code, then run the boot tests, failing below five passed (D10 Layer 1 zero-overhead invariant). |
+| **Container Audit Export Runtime Off** | in change-gates, not a required check | Build with `--no-default-features --features audit-export`; exercise real missing/disabled-config startup and lifecycle resource gates. Measure zero allocations/reallocations/frees after inputs exist; verify no tap and no credential/state/trust/identity setup. The bounded config read is allowed (D10/D21). Each `--exact` step fails unless it reports exactly `test result: ok. 1 passed`. Separately verify the binary's health-check startup bypass. |
+| **ImmuDB Schema Pin**            | in change-gates, not a required check | Verify `audit-export/vendor/schema.proto` matches the upstream content at the SHA recorded in `audit-export/vendor/IMMUDB_SCHEMA_SHA`; fails on drift. |
+
+API Semver Check does not cover `audit-export`, which is not in its package list.
 
 ## Nightly jobs (advisory, locally qualified)
 
@@ -51,11 +52,11 @@ manual dispatch. It is not part of the PR merge gate, but failures fail the
 workflow rather than being hidden with `continue-on-error`. No hosted nightly
 execution or notification delivery is claimed. The sidecar qualification is:
 
-| Job                  | What it does                                                                 |
+| Step                 | What it does                                                                 |
 |----------------------|------------------------------------------------------------------------------|
-| Immudb E2E sidecar   | Spins up `immudb:1.11.0` in a Docker sidecar, runs `tests/e2e_immudb.rs`,    |
-|                      | asserts that the local verifier accepts the real proof traffic and that     |
-|                      | `immuclient audit-mode --audit-databases smallaios_audit` verifies advancing states. |
+| Runner self-test     | `test_immudb_soak_runner.sh`: offline cleanup regressions, plus a static check that every `docker run` in the soak, tamper and lifecycle runners passes `--user`. |
+| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test and the two entry-limit tests. |
+| Soak runner          | `run_immudb_soak.sh`: 10,000 production records over five minutes, checked by the Rust test and by the pinned upstream `immuclient audit-mode --audit-databases smallaios_audit`, which must verify advancing states. |
 
 TLA+ verification and package coverage use their existing CI jobs; this workflow
 does not duplicate them. No Slack webhook or email-delivery secret is needed.
@@ -161,6 +162,35 @@ This is one short live test, not the five-minute soak or tamper test. Its
 test-only loopback endpoint and independent TLS/state-signing pins are supplied
 by the fixture; no production credentials or deployment are involved.
 
+### Lifecycle runner and the immudb entry limit
+
+```sh
+bash container/tests/scripts/run_immudb_lifecycle.sh
+```
+
+The runner follows the tamper runner's pattern: a private temporary directory,
+generated PKI, a new pinned-image container on a loopback-only port, verified
+TLS readiness, and cleanup traps that stop only its own process group and
+container. It runs three ignored tests, one exact test per Cargo invocation,
+and requires each to report exactly one passed test and its sanitized marker:
+
+- `production_lifecycle_exports_and_resumes` (in `defaultdb`, as above);
+- `production_batches_respect_server_entry_limit`: in a new database, with
+  `batch_size = 10000` and a 60 s interval, 2,048 records must commit as
+  exactly two verified 1,024-entry transactions in FIFO order, without a halt;
+- `immudb_default_entry_limit_controls`: in another new database, a
+  `VerifiableSet` of 1,024 entries commits and 1,025 entries fail with gRPC
+  status UNKNOWN (2), which the client classifies as a hard failure, without
+  committing anything or changing the saved anchor.
+
+immudb v1.11.0 creates each database with a 1,024-entry transaction limit,
+fixed at creation, and the exporter therefore never sends more than 1,024
+records per request (design D23 addendum). The entry-limit tests create
+databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
+without `ifNotExists`, so they always start empty. The runner is a nightly step
+before the soak; no local or hosted pass of these two entry-limit tests is
+claimed here.
+
 ## Five-minute production soak and independent auditor
 
 The separate ignored test `production_soak_10000_records_over_five_minutes`
@@ -210,6 +240,18 @@ installed executable using `SMALLAIOS_SOAK_OPENSSL`; unsupported system LibreSSL
 fails the capability preflight. The optional `SMALLAIOS_IMMUCLIENT_BUILD_CACHE`
 stores compiler/modules only: the pinned CLI is always rebuilt from the verified
 archive. Neither setting changes the production exporter configuration.
+
+On Linux, every runner container runs as the invoking user
+(`--user "$(id -u):$(id -g)"`). The runners create their keys and data under
+`umask 077`, so on rootful Docker the immudb image's own user (uid 3322) could
+not read the 0600 keys or write the 0700 data directory, and a root container
+would leave root-owned files behind. The server also runs with `-w /native`,
+a working directory that user can write. A build cache populated by an earlier
+root-run builder holds read-only, root-owned Go module files; clear it once,
+with `sudo` if needed, before reusing it. Docker Desktop on macOS maps
+bind-mount ownership, so a macOS pass does not prove the Linux behaviour; the
+hosted nightly is the Linux evidence. `test_immudb_soak_runner.sh` fails if any
+`docker run` in the soak, tamper or lifecycle runner lacks `--user`.
 
 ## Explicitly authorized disposable-tree corruption test
 
@@ -290,9 +332,10 @@ Production startup now connects the audit-ring tap, worker, verified writes
 and durable state, and feeds worker status into management commands. Disabled
 startup tests call the real gate with hostile credential/state/trust paths and
 malformed host identity, confirming that none is opened and no runtime is
-constructed after the permitted bounded config read. The dedicated blocking
-`container-audit-runtime-off` CI entry runs these startup/resource/allocation
-regressions and the feature-on health probe. The 10,000-record E2E and local
+constructed after the permitted bounded config read. The
+`container-audit-runtime-off` CI job (in change-gates, not a required check)
+runs these startup/resource/allocation regressions and the feature-on health
+probe. The 10,000-record E2E and local
 nightly-runner qualification and controlled disposable-tree corruption test pass
 locally. Production Zenoh publication belongs to `zenoh-telemetry-transport-v1`
 (not yet implemented).

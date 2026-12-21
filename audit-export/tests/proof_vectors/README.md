@@ -48,9 +48,12 @@ cargo run -p smallaios-container --features audit-export \
   --example gen-audit-fixtures -- localhost 43322 /path/to/ca.pem /path/to/output
 ```
 
-The default uses the repository TLS client. Its current policy rejects
-immudb's optional TLS CertificateRequest, and it does not offer ALPN `h2`.
-For this capture an explicitly selected development oracle supplied TLS:
+The default uses the repository's native TLS client. It offers and requires
+ALPN `h2` and answers immudb's optional TLS CertificateRequest with an empty
+Certificate, loading no client key and asserting no client identity, so it can
+regenerate these captures directly. The committed vectors were not regenerated
+that way: they keep their original provenance (`PROVENANCE.txt`), an explicitly
+selected development oracle that supplied TLS:
 
 ```sh
 IMMUDB_FIXTURE_OPENSSL=/path/to/openssl-3 \
