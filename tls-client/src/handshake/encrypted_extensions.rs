@@ -31,6 +31,9 @@ pub struct EncryptedExtensions {
     /// `true` when the server echoed an empty `server_name`
     /// extension, acknowledging the SNI we sent (task 4.5).
     pub sni_acked: bool,
+    /// Exactly one ALPN selection, `h2`; no other protocol is supported.
+    /// The driver additionally verifies that the client offered it.
+    pub alpn_h2: bool,
 }
 
 /// Parse an EncryptedExtensions message starting at its 4-byte
@@ -42,12 +45,13 @@ pub fn parse_encrypted_extensions(buf: &[u8]) -> Result<EncryptedExtensions> {
     }
     let body_start = HandshakeHeader::LEN;
     let body_end = body_start + header.length as usize;
-    if buf.len() < body_end {
+    if buf.len() != body_end {
         return Err(TlsClientError::BadHandshake);
     }
     let extensions = parse_extensions_block(&buf[body_start..body_end])?;
 
     let mut sni_acked = false;
+    let mut alpn_h2 = false;
     for ext in &extensions {
         if FORBIDDEN_IN_EE.contains(&ext.ext_type) {
             return Err(TlsClientError::BadHandshake);
@@ -59,10 +63,18 @@ pub fn parse_encrypted_extensions(buf: &[u8]) -> Result<EncryptedExtensions> {
             }
             sni_acked = true;
         }
-        // Other extensions (max_fragment_length, ALPN,
+        if ext.ext_type == ext_type::ALPN {
+            // Exact encoding rejects empty/multiple names, inconsistent
+            // lengths, unsupported protocols and trailing bytes.
+            if alpn_h2 || ext.data != [0, 3, 2, b'h', b'2'] {
+                return Err(TlsClientError::BadHandshake);
+            }
+            alpn_h2 = true;
+        }
+        // Other extensions (max_fragment_length,
         // supported_groups, ...) are tolerated and ignored in v1.
     }
-    Ok(EncryptedExtensions { sni_acked })
+    Ok(EncryptedExtensions { sni_acked, alpn_h2 })
 }
 
 #[cfg(test)]
@@ -103,10 +115,35 @@ mod tests {
 
     #[test]
     fn unknown_extensions_tolerated() {
-        // ALPN (16) and max_fragment_length (1) are fine.
-        let ee = parse_encrypted_extensions(&build_ee(&[(16, b"\x00\x05\x04h2-x"), (1, b"\x01")]))
-            .unwrap();
+        let ee = parse_encrypted_extensions(&build_ee(&[(0xfafa, b"unknown")])).unwrap();
         assert!(!ee.sni_acked);
+    }
+
+    #[test]
+    fn alpn_requires_exactly_one_h2_name() {
+        let good = [0, 3, 2, b'h', b'2'];
+        assert!(
+            parse_encrypted_extensions(&build_ee(&[(ext_type::ALPN, &good)]))
+                .unwrap()
+                .alpn_h2
+        );
+        for bad in [
+            &[][..],
+            &[0, 0],
+            &[0, 1, 0],
+            &[0, 2, 2, b'h', b'2'],
+            &[0, 3, 2, b'h'],
+            &[0, 3, 2, b'h', b'3'],
+            &[0, 6, 2, b'h', b'2', 2, b'h', b'2'],
+            &[0, 3, 2, b'h', b'2', 0],
+        ] {
+            assert!(parse_encrypted_extensions(&build_ee(&[(ext_type::ALPN, bad)])).is_err());
+        }
+        assert!(parse_encrypted_extensions(&build_ee(&[
+            (ext_type::ALPN, &good),
+            (ext_type::ALPN, &good)
+        ]))
+        .is_err());
     }
 
     #[test]

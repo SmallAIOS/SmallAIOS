@@ -61,6 +61,7 @@ fn real_endpoint_handshake_and_http_get() {
     let verifier = TrustStoreVerifier::new(&store, now, true);
 
     let config = ClientConfig {
+        require_alpn_h2: false,
         server_name: Some(&host),
         require_pqc: false,
     };
