@@ -61,6 +61,21 @@ Records SHALL be batched for transmission. A batch SHALL be cut and dispatched w
 - **THEN** no batch SHALL be dispatched
 - **AND** the connection SHALL remain idle
 
+### Requirement: Server per-transaction entry limit
+
+Each dispatched batch SHALL contain at most 1,024 records, immudb v1.11.0's default per-database transaction entry limit, even when `batch_size` is larger. When `batch_size` exceeds 1,024, a batch SHALL be dispatched as soon as 1,024 records are pending.
+
+#### Scenario: Batch size above the entry limit splits
+- **WHEN** `batch_size = 5000` and 3,000 small records are pending
+- **THEN** a 1,024-record prefix SHALL be dispatched immediately
+- **AND** acknowledgement SHALL remove only that prefix
+- **AND** no request SHALL carry more than 1,024 entries
+
+#### Scenario: Entry-limit rejection halts without acknowledgement
+- **WHEN** the server rejects a batch with gRPC status UNKNOWN (2)
+- **THEN** the exporter SHALL halt with `audit_export_decode_failure` recording `grpc_status`
+- **AND** SHALL NOT acknowledge any pending record
+
 ### Requirement: Bounded in-memory ring buffer with drop-oldest
 
 The exporter SHALL maintain a bounded in-memory ring buffer for batched records awaiting transmission. The buffer's byte capacity SHALL be configured via `buffer_bytes` (default 4,194,304 = 4 MiB, range 1 MiB – 64 MiB). When a new record cannot fit, the oldest record SHALL be evicted to make room; the producer SHALL NOT block.

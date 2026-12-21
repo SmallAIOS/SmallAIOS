@@ -62,6 +62,8 @@
 
 - [x] 6.9 Bound each encoded request to the 4 MiB wire limit per approved D23: cut exact queue prefixes before copying/encoding, preserve FIFO and retry identity, allow bounded aggregate response messages while retaining individual field caps, and test 10,000-record draining plus real codec sizes *(10,000 maximum-size records drain through fitting exact-prefix batches with retry identity preserved; actual protobuf sizes plus gRPC framing stay within 4 MiB. Large nested transactions decode with 64 KiB individual fields and one finite shared repeated-item budget; real error offsets and all existing proof fixtures pass. Current audit-export suite: 246 unit + 47 integration tests.)*
 
+- [ ] 6.10 Cap each `VerifiableSet` at 1,024 entries (immudb v1.11.0 `DefaultMaxTxEntries`) in addition to `batch_size` and the 4 MiB budget, per the D23 addendum: batcher, request-guard and worker tests, plus a live 2,048-record split and a 1,025-entry rejection control
+
 ## 7. Configuration surface
 
 - [x] 7.1 Add `audit-export/src/config.rs` implementing `ConfigSurface` for `/data/audit_export/immudb.toml` *(typed configuration is connected to the real container ConfigSurface and authenticated management runtime; durable Root writes trigger lifecycle reload, and live E2E verifies batch-size, interval and backoff changes without restarting; enabled capacity changes are rejected per D20)*
@@ -114,3 +116,6 @@
 - [x] 12.6 Add CI matrix entry `container --no-default-features` (audit-export cargo feature off) to prove zero-overhead-when-disabled per D10 Layer 1 *(blocking container-audit-feature-off job; six checker regressions; normal/build dependency and linked-symbol exclusion checks; isolated build, five feature-off boot tests and health probe pass locally)*
 - [x] 12.7 Add CI matrix entry `container --features audit-export` with default TOML (`enabled = false`) to prove zero-runtime-overhead per D10 Layer 2 *(blocking container-audit-runtime-off job runs real startup and lifecycle gates plus zero-allocation/resource regression with hostile credential/state/trust paths; feature-on build and health probe pass. D21 permits one bounded configuration read, then no exporter resources or per-record work.)*
 - [x] 12.8 Add pin-check job: verify `audit-export/vendor/schema.proto` content matches the SHA in `audit-export/vendor/IMMUDB_SCHEMA_SHA` from `codenotary/immudb` (fails the build on drift) *(complete byte-for-byte upstream snapshot, strict download/compare script, seven offline positive/failure tests, blocking CI job in change-gates; live upstream comparison passes)*
+- [ ] 12.9 Make each `container-audit-runtime-off` step fail unless exactly one test passes, and the feature-off `integration_boot` step fail below five passed tests
+- [ ] 12.10 Add a floor-enforced `net-http2` group to `ci/test-matrix.toml` so the HPACK/Huffman tests run in a named Unit Tests job
+- [ ] 12.11 After the runtime slice merges, dispatch `audit-export-nightly.yml` on `develop` once and record the run URL here; archive only after a green hosted run

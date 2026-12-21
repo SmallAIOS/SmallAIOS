@@ -379,18 +379,17 @@ audit-export/
 ├── Cargo.toml          # depends on: security (ECDSA-P256 + SHA-256)
 ├── src/
 │   ├── lib.rs          # public API surface
-│   ├── pipeline.rs     # batcher + ring buffer + retry loop
+│   ├── pipeline.rs     # shared policy/outcome types + reference model
+│   ├── handoff.rs      # single D16 reservoir shared by tap and batcher
 │   ├── config.rs       # TOML schema, ConfigSurface impl
-│   ├── cli.rs          # `audit-export status|config` shell commands
 │   └── immudb/
-│       ├── mod.rs
+│       ├── mod.rs      # wire budgets, incl. the 1,024-entry cap (D23)
 │       ├── schema.rs   # clean-room protobuf encoder/decoder
 │       ├── client.rs   # gRPC over HTTP/2 client
-│       ├── verify.rs   # inclusion + dual consistency + signed state
-│       └── keys.rs     # host_id / ts_ns / seq key formatting
+│       └── verify.rs   # inclusion + dual consistency + signed state
 └── tests/
     ├── proof_vectors/  # checked-in fixtures (binary blobs)
-    └── e2e_immudb.rs   # docker-sidecar end-to-end test
+    └── e2e_immudb.rs   # config smoke; live E2E is container/tests/e2e_immudb.rs
 ```
 
 ### `net/` additions
@@ -823,6 +822,15 @@ and acknowledge a smaller subset with the original ticket. This retains one
 pending-record reservoir. Aggregate protobuf messages may use the bounded
 4 MiB response limit, while individual byte/string fields keep their 64 KiB
 limit. Message and field error diagnostics retain real byte offsets.
+
+*Addendum (2026-12-20, gap fix):* immudb v1.11.0 also caps each transaction at
+1,024 entries by default (`store.DefaultMaxTxEntries`), fixed per database when
+it is created. A larger `VerifiableSet` fails with gRPC status UNKNOWN (2),
+which this client classifies as `audit_export_decode_failure` and halts on. The
+batcher therefore sends at most `min(batch_size, 1024)` records per request, and
+`request_fits` rejects any request with more than 1,024 entries. `batch_size`
+keeps its 1–10,000 range; for a database created with a smaller limit, set
+`batch_size` at or below that limit.
 
 The decoder also shares one 262,144-item budget across every nested repeated
 collection, charged before reserving a slot or decoding its item. This limits
