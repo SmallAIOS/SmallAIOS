@@ -65,11 +65,16 @@ test "$(sha256_file "$run_root/upstream.tar.gz")" = "$SOURCE_SHA256" || fail 'up
 tar -xzf "$run_root/upstream.tar.gz" --strip-components=1 -C "$run_root/source"
 # Optional compiler/module cache only; the CLI is always rebuilt from the
 # checked archive. Never accept an externally supplied executable.
+# Every container below runs as the invoking user (--user), so bind-mounted
+# private files stay readable, writable and owned by that user on rootful
+# Linux Docker. A cache populated by an older root-run builder holds
+# read-only, root-owned Go module files: clear it once (sudo may be needed).
 build_cache=${SMALLAIOS_IMMUCLIENT_BUILD_CACHE:-$run_root/build}
 mkdir -p "$build_cache"
 build_cache=$(cd "$build_cache" && pwd -P)
 builder_started=true
 docker run --name "$builder_name" --rm --cpus=4 --read-only --tmpfs /tmp \
+  --user "$(id -u):$(id -g)" -e HOME=/tmp \
   --mount "type=bind,src=$run_root/source,dst=/src,readonly" \
   --mount "type=bind,src=$build_cache,dst=/cache" \
   --mount "type=bind,src=$run_root/build,dst=/out" \
@@ -132,8 +137,11 @@ export SMALLAIOS_AUDIT_E2E_TLS_PIN SMALLAIOS_AUDIT_E2E_STATE_PIN
 printf 'TLS_CA_SHA256=%s\nSTATE_SEC1_SHA256=%s\n' "$SMALLAIOS_AUDIT_E2E_TLS_PIN" "$SMALLAIOS_AUDIT_E2E_STATE_PIN"
 
 server_started=true
+# The image runs as uid 3322 with WorkingDir /. Under umask 077 the keys are
+# 0600 and native/ is 0700, so on rootful Linux only the invoking user can
+# use them: run the server as that user, in a working directory it can write.
 docker run -d --name "$server_name" --platform linux/amd64 \
-  -p 127.0.0.1::3322 \
+  --user "$(id -u):$(id -g)" -w /native -p 127.0.0.1::3322 \
   --mount "type=bind,src=$run_root/pki/ca.pem,dst=/pki/ca.pem,readonly" \
   --mount "type=bind,src=$run_root/pki/server.pem,dst=/pki/server.pem,readonly" \
   --mount "type=bind,src=$run_root/pki/server-key.pem,dst=/pki/server-key.pem,readonly" \
@@ -175,6 +183,7 @@ IMMUCLIENT_AUDIT_PASSWORD=$IMMUCLIENT_AUDIT_USERNAME
 export IMMUCLIENT_AUDIT_USERNAME IMMUCLIENT_AUDIT_PASSWORD
 audit_started=true
 docker run -d --name "$audit_name" --init --read-only \
+  --user "$(id -u):$(id -g)" -e HOME=/audit/tmp \
   --network "container:$server_name" \
   --mount "type=bind,src=$run_root/build/immuclient,dst=/tools/immuclient,readonly" \
   --mount "type=bind,src=$run_root/cli,dst=/audit" \

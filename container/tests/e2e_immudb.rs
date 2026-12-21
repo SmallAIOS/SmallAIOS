@@ -6,11 +6,16 @@
 //! Run the ignored test with the pinned immudb v1.11.0 sidecar running:
 //! `cargo test -p smallaios-container --features audit-export --test e2e_immudb
 //! production_lifecycle_exports_and_resumes -- --ignored --exact --nocapture`.
+//! `container/tests/scripts/run_immudb_lifecycle.sh` provisions a disposable
+//! owned fixture and runs that test plus the two entry-limit tests
+//! (`production_batches_respect_server_entry_limit`,
+//! `immudb_default_entry_limit_controls`).
 //! Test-only inputs: SMALLAIOS_AUDIT_E2E_PORT (numeric loopback port),
 //! SMALLAIOS_AUDIT_E2E_CA_PEM (public CA), SMALLAIOS_AUDIT_E2E_TLS_PIN
 //! (CA DER SHA-256), SMALLAIOS_AUDIT_E2E_STATE_PIN (uncompressed signing-key
 //! SEC1 SHA-256). Supply independently retained pins, never peer-derived pins.
-//! The fixture uses default immudb login credentials and defaultdb; never point
+//! The fixture uses default immudb login credentials and defaultdb (each
+//! entry-limit test creates its own new, empty database instead); never point
 //! this harness at production data. No credential or Login body is printed.
 //!
 //! Only the data directory is injected. Management, Ring, tap, queue, worker,
@@ -32,7 +37,9 @@ mod management_console;
 use audit_export_runtime::transport::{connect_immudb, TlsGrpcTransport};
 use management_console::{authenticated_test_identity, CommandHandler, SessionEvent};
 use smallaios_audit_export::config::Config;
-use smallaios_audit_export::immudb::client::{ClientError, ImmudbClient, VerificationStage};
+use smallaios_audit_export::immudb::client::{
+    ClientError, GrpcStatus, ImmudbClient, RetryClass, VerificationStage,
+};
 use smallaios_audit_export::immudb::schema::{ImmutableState, KeyValue};
 use smallaios_audit_export::immudb::state::{PersistedState, StateStore, StateStoreError};
 use smallaios_audit_export::immudb::transport::{GrpcTransport, Header};
@@ -43,6 +50,7 @@ use smallaios_audit_export::immudb::verify::{
 use smallaios_audit_export::immudb::wire::{
     decode_key, decode_len_delim, encode_key, encode_len_delim, WireType,
 };
+use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
 use smallaios_auth::{ConsoleSink, Role};
 use smallaios_mgmt::audit::{
     fingerprint_hex, serialize_for_hash, AuditAction, AuditRecord, AuditSurface, JsonValue,
@@ -57,7 +65,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 const DISPOSABLE_IMAGE: &str =
@@ -824,12 +832,46 @@ fn production_lifecycle_exports_and_resumes() {
 /// Provision only the fixed fixture database, using the vendored v1.11.0
 /// CreateDatabaseV2 tags. No user-supplied database name or production endpoint.
 fn fixture_database(transport: &mut impl GrpcTransport, token: &str) -> String {
+    select_database(transport, token, "smallaios_audit", true)
+}
+
+/// Name for a database that one test run creates: a fixed prefix plus this
+/// run's clock suffix, never user-supplied. immudb accepts lowercase letters,
+/// digits and `_` (v1.11.0 `isValidDBName`), and `purpose` stays within them.
+fn fresh_database_name(purpose: &str) -> String {
+    assert!(purpose
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after the Unix epoch")
+        .as_nanos();
+    format!("smallaios_{purpose}_{nanos:x}")
+}
+
+/// Create `name` without `ifNotExists`, so the server refuses a name that
+/// already exists: the database is new, empty and created with immudb's
+/// default settings, including its 1,024-entry transaction limit. Returns
+/// the database-scoped token. Never used for `smallaios_audit` or `defaultdb`.
+fn create_fresh_database(transport: &mut impl GrpcTransport, token: &str, name: &str) -> String {
+    assert!(name.starts_with("smallaios_") && name != "smallaios_audit");
+    select_database(transport, token, name, false)
+}
+
+fn select_database(
+    transport: &mut impl GrpcTransport,
+    token: &str,
+    name: &str,
+    if_not_exists: bool,
+) -> String {
     let mut database = Vec::new();
     encode_key(1, WireType::Len, &mut database);
-    encode_len_delim(b"smallaios_audit", &mut database);
+    encode_len_delim(name.as_bytes(), &mut database);
     let mut create = database.clone();
-    encode_key(3, WireType::Varint, &mut create);
-    create.push(1); // ifNotExists
+    if if_not_exists {
+        encode_key(3, WireType::Varint, &mut create);
+        create.push(1); // ifNotExists
+    }
     let headers = [
         Header::new("content-type", "application/grpc"),
         Header::new("te", "trailers"),
@@ -871,6 +913,291 @@ fn fixture_database(transport: &mut impl GrpcTransport, token: &str) -> String {
         }
     }
     selected.expect("selected fixture database")
+}
+
+/// One production request is one immudb transaction, which by default holds
+/// at most 1,024 entries (D23 addendum). With `batch_size` far above that and
+/// an interval longer than the emission, only the cap can cut a batch, so
+/// 2,048 records must commit as exactly two verified 1,024-entry transactions
+/// in FIFO order, without a halt. A new database keeps the count exact.
+#[test]
+#[ignore = "requires explicitly provisioned pinned local immudb TLS fixture"]
+fn production_batches_respect_server_entry_limit() {
+    const RECORDS: usize = 2 * MAX_TX_ENTRIES_PER_REQUEST;
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
+    let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
+    let state_pin = input("SMALLAIOS_AUDIT_E2E_STATE_PIN");
+    let _ = digest(&tls_pin);
+    let signing_pin = digest(&state_pin);
+    let data = tempfile::TempDir::new().expect("isolated entry-limit data root");
+    audit_export_runtime::ensure_directory(data.path()).unwrap();
+    let exporter = data.path().join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(&trust, &ca);
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: fresh_database_name("entry_split"),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: tls_pin,
+        state_signing_pubkey_fingerprint: state_pin,
+        batch_size: 10_000,
+        batch_interval_ms: 60_000,
+        backoff_initial_ms: 100,
+        backoff_cap_ms: 1000,
+        include_actions: vec!["auth_login".into()],
+        ..Config::default()
+    };
+    config.validate().expect("valid real exporter config");
+    let stream = connect_immudb(&config).expect("pinned native TLS entry-limit fixture");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let token = create_fresh_database(&mut transport, &token, &config.database);
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+    let mut oracle_store = NoWrites;
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut oracle_store,
+        token.clone(),
+        config.database.clone(),
+    );
+    let initial = oracle
+        .current_state()
+        .expect_sanitized("new database initial signed state");
+    assert_eq!(initial.db, config.database);
+    assert_eq!(initial.tx_id, 0, "a new database has no transactions");
+    verify_signed_state(&initial, &signing_pin).expect("independent initial signing identity");
+
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    let host = host_id(data.path());
+    let started = Instant::now();
+    for index in 0..RECORDS {
+        emit_login(&mut runtime, &format!("split-{index:04}"));
+    }
+    let emitted_in = started.elapsed();
+    // Only a record that waited a whole interval could cut a short batch.
+    assert!(
+        emitted_in < Duration::from_millis(config.batch_interval_ms),
+        "emitting {RECORDS} records took {emitted_in:?}, longer than batch_interval_ms"
+    );
+    let drain_started = Instant::now();
+    let last = loop {
+        if Path::new(&config.state_path).exists() {
+            let candidate = saved(&config, &signing_pin);
+            if candidate.tx_id >= 2 {
+                break candidate;
+            }
+        }
+        let current = status(&mut runtime);
+        assert!(
+            !current.contains("HALT"),
+            "sanitized entry-limit status: {current}"
+        );
+        assert!(
+            drain_started.elapsed() < WAIT_LIMIT,
+            "two capped batches did not persist; sanitized status: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(runtime); // joins the sole writer; nothing remains pending
+    assert_eq!(
+        last.tx_id, 2,
+        "2,048 records commit as exactly two transactions"
+    );
+    assert_eq!(saved(&config, &signing_pin), last);
+    let current = oracle
+        .current_state()
+        .expect_sanitized("entry-limit final signed state");
+    verify_signed_state(&current, &signing_pin).expect("independent final signing identity");
+    assert_eq!(
+        current.tx_id, 2,
+        "no further transaction after the two batches"
+    );
+    assert_self_events(data.path(), &last, 2);
+
+    // Expected server entries, in local FIFO (ordinal) order.
+    let mut expected = Vec::with_capacity(RECORDS);
+    for (index, (line, object)) in records(data.path()).iter().enumerate() {
+        if action(object) != "auth_login" {
+            continue;
+        }
+        let who = object.get("who").and_then(Json::as_str).unwrap();
+        assert!(
+            who.contains(&format!(":split-{:04}@tty/session:", expected.len())),
+            "ordered unique source records"
+        );
+        let (key, value) = expected_login((index + 1) as u64, host, line, object);
+        let mut encoded_key = vec![0]; // pinned database plain-key domain
+        encoded_key.extend_from_slice(&key);
+        let mut encoded_value = vec![0]; // pinned database plain-value domain
+        encoded_value.extend_from_slice(&value);
+        expected.push((encoded_key, sha256(&encoded_value), encoded_value.len()));
+    }
+    assert_eq!(expected.len(), RECORDS);
+    let mut previous_alh = initial.tx_hash.clone();
+    for (tx_id, prefix) in (1..=2u64).zip(expected.chunks(MAX_TX_ENTRIES_PER_REQUEST)) {
+        let response = oracle
+            .verifiable_tx_by_id(tx_id, tx_id)
+            .expect_sanitized("read back a capped transaction");
+        let tx = response.tx.as_ref().unwrap();
+        let header = tx.header.as_ref().unwrap();
+        assert_eq!(header.id, tx_id);
+        assert_eq!(header.prev_alh, previous_alh, "read-back ALH chain");
+        let alh = verify_tx(tx).expect("capped transaction Eh and ALH");
+        previous_alh = alh.to_vec();
+        verify_signed_state(
+            &ImmutableState {
+                db: config.database.clone(),
+                tx_id,
+                tx_hash: alh.to_vec(),
+                signature: response.signature,
+            },
+            &signing_pin,
+        )
+        .expect("independent signature for each capped transaction");
+        assert_eq!(
+            tx.entries.len(),
+            MAX_TX_ENTRIES_PER_REQUEST,
+            "each transaction holds one full capped batch"
+        );
+        let mut wanted: BTreeMap<_, _> = prefix
+            .iter()
+            .map(|(key, hash, len)| (key.clone(), (*hash, *len)))
+            .collect();
+        for entry in &tx.entries {
+            let (value_hash, value_len) = wanted
+                .remove(&entry.key)
+                .expect("the next FIFO records, no unrelated write");
+            assert_eq!(entry.h_value, value_hash);
+            assert_eq!(entry.v_len as usize, value_len);
+        }
+        assert!(wanted.is_empty());
+    }
+    assert_eq!(
+        previous_alh, last.tx_hash,
+        "read-back chain reaches the saved authenticated anchor"
+    );
+    println!(
+        "ENTRY_SPLIT_VERIFIED database={} records={RECORDS} transactions=2 entries_per_transaction={MAX_TX_ENTRIES_PER_REQUEST} batch_size={} emitted_ms={}",
+        config.database,
+        config.batch_size,
+        emitted_in.as_millis()
+    );
+}
+
+/// Control for the cap itself, in a database this test creates (immudb's
+/// default per-database settings): the pinned server commits a VerifiableSet
+/// of exactly 1,024 entries and rejects 1,025 with gRPC status UNKNOWN (2),
+/// which the client classifies as a non-retryable failure, so the production
+/// worker halts with `audit_export_decode_failure` instead of retrying. The
+/// rejected request commits nothing and leaves the saved anchor unchanged.
+#[test]
+#[ignore = "requires explicitly provisioned pinned local immudb TLS fixture"]
+fn immudb_default_entry_limit_controls() {
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let signing_pin = digest(&input("SMALLAIOS_AUDIT_E2E_STATE_PIN"));
+    let local = tempfile::TempDir::new().expect("private entry-limit state");
+    audit_export_runtime::ensure_directory(local.path()).unwrap();
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: fresh_database_name("entry_limit"),
+        trust_store_path: input("SMALLAIOS_AUDIT_E2E_CA_PEM"),
+        server_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_TLS_PIN"),
+        state_signing_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_STATE_PIN"),
+        state_path: local
+            .path()
+            .join("entry-limit-anchor.bin")
+            .display()
+            .to_string(),
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let stream = connect_immudb(&config).expect("pinned native TLS entry-limit control");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let token = create_fresh_database(&mut transport, &token, &config.database);
+    let entries = |label: &str, count: usize| -> Vec<KeyValue> {
+        (0..count)
+            .map(|index| KeyValue {
+                key: format!("entry-limit/{label}/{index:05}").into_bytes(),
+                value: b"x".to_vec(),
+                metadata: None,
+            })
+            .collect()
+    };
+    let mut store = audit_export_runtime::FilesystemStateStore::new(&config.state_path);
+    let client = ImmudbClient::new(
+        &mut transport,
+        &mut store,
+        token.clone(),
+        config.database.clone(),
+    );
+    let mut writer = VerifiedWriter::open(client, signing_pin)
+        .expect_sanitized("authenticate the new entry-limit database");
+    assert_eq!(
+        writer.observed_tx_id(),
+        0,
+        "the control needs a new database"
+    );
+    let accepted = writer
+        .write(entries("accept", MAX_TX_ENTRIES_PER_REQUEST))
+        .expect_sanitized("a transaction of exactly 1,024 entries");
+    assert_eq!(accepted.tx_id, 1);
+    // Match without formatting the error: its server message is untrusted.
+    let status = match writer.write(entries("reject", MAX_TX_ENTRIES_PER_REQUEST + 1)) {
+        Ok(_) => panic!("the server committed 1,025 entries in one transaction"),
+        Err(ClientError::Grpc { status, class, .. }) => {
+            assert_eq!(status, 2, "1,025 entries must fail with gRPC UNKNOWN");
+            assert_eq!(class, RetryClass::HardFail);
+            status
+        }
+        Err(_) => panic!("1,025 entries failed without a gRPC status; client details withheld"),
+    };
+    assert_eq!(GrpcStatus(status).classify(), RetryClass::HardFail);
+    assert_eq!(
+        writer.state(),
+        Some(&accepted),
+        "rejection keeps the saved anchor"
+    );
+    assert_eq!(writer.observed_tx_id(), 1);
+    drop(writer);
+    let mut oracle_store = NoWrites;
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut oracle_store,
+        token,
+        config.database.clone(),
+    );
+    let current = oracle
+        .current_state()
+        .expect_sanitized("state after the rejected request");
+    verify_signed_state(&current, &signing_pin).expect("independent signing identity");
+    assert_eq!(current.tx_id, 1, "the rejected request committed nothing");
+    println!(
+        "ENTRY_LIMIT_VERIFIED database={} accepted_entries={MAX_TX_ENTRIES_PER_REQUEST} rejected_entries={} grpc_status={status} class=HardFail",
+        config.database,
+        MAX_TX_ENTRIES_PER_REQUEST + 1
+    );
 }
 
 /// Fixture setup only: give the official auditor a nonempty authenticated

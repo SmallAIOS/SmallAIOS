@@ -59,6 +59,48 @@ scenario() {
 
 if [[ "${1-}" = internal ]]; then scenario "$2"; exit; fi
 
+# Static check: every `docker run` in the fixture runners must pass --user.
+# The keys and data they bind-mount are 0600/0700 files of the invoking user,
+# which the image's own uid cannot open on rootful Linux Docker, and a root
+# container would leave root-owned files behind. Comments are ignored and
+# backslash-continued lines are joined into one command first.
+docker_runs() {
+  grep -v '^[[:space:]]*#' "$1" \
+    | awk '{ if (sub(/\\$/, "")) { printf "%s ", $0 } else { print } }' \
+    | grep -E '(^|[[:space:];&|(])docker[[:space:]]+run([[:space:]]|$)' || true
+}
+check_docker_user() {
+  local script=$1 runs count
+  runs=$(docker_runs "$script")
+  count=$(grep -c . <<<"$runs" || true)
+  if [[ "$count" = 0 ]]; then
+    printf 'FAIL no docker run found in %s\n' "$script" >&2
+    return 1
+  fi
+  # -v with -q succeeds as soon as one command lacks the option.
+  if grep -Evq -- '[[:space:]]--user[[:space:]=]' <<<"$runs"; then
+    printf 'FAIL docker run without --user in %s\n' "$script" >&2
+    return 1
+  fi
+  printf 'PASS docker --user: %s (%s docker run)\n' "$(basename "$script")" "$count"
+}
+# Self-test the checker on synthetic runners before trusting its verdicts.
+user_check_root="$test_root/user-check"
+mkdir -p "$user_check_root"
+printf '%s\n' 'docker run -d --name x \' '  --mount "type=bind,src=/a,dst=/b" image' \
+  >"$user_check_root/missing.sh"
+printf '%s\n' '# docker run in a comment is ignored' 'docker run -d --name x \' \
+  '  --user "$(id -u):$(id -g)" image' >"$user_check_root/present.sh"
+if check_docker_user "$user_check_root/missing.sh" 2>/dev/null; then
+  printf 'FAIL --user checker accepted a docker run without --user\n' >&2
+  exit 1
+fi
+check_docker_user "$user_check_root/present.sh" >/dev/null
+scripts_dir=$(dirname "$runner")
+for fixture_runner in run_immudb_soak.sh run_immudb_tamper.sh run_immudb_lifecycle.sh; do
+  check_docker_user "$scripts_dir/$fixture_runner"
+done
+
 # Unrelated background work must remain untouched by every cleanup scenario.
 sleep 60 &
 unrelated_pid=$!
