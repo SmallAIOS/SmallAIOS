@@ -5,6 +5,7 @@
 
 use super::envelope;
 use smallaios_audit_export::handoff::{BatchBudget, BatchTicket, Receiver, Record, SnapshotError};
+use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
 use smallaios_audit_export::pipeline::{HaltReason, PipelineConfig, SelfAudit, SendOutcome};
 
 const SNAPSHOT_ATTEMPTS: usize = 3;
@@ -101,8 +102,13 @@ impl Batcher {
             other => other?,
         };
         let wire_charge = envelope::pending_wire_charge(&info).ok_or(SnapshotError::Corrupt)?;
+        // One request is one immudb transaction, which by default holds at
+        // most 1,024 entries (D23 addendum). batch_size may be up to 10,000,
+        // so the count that cuts a batch is the smaller of the two: a full
+        // capped batch dispatches without waiting for batch_size or the timer.
+        let limit = (self.config.batch_size as usize).min(MAX_TX_ENTRIES_PER_REQUEST);
         if info.records == 0
-            || (info.records < u64::from(self.config.batch_size)
+            || (info.records < limit as u64
                 && wire_charge < envelope::RECORD_WIRE_BUDGET
                 && info
                     .oldest_age_ms(now_ms)
@@ -111,7 +117,7 @@ impl Batcher {
             return Ok(Action::Idle);
         }
         match self.receiver.begin_batch_bounded(
-            self.config.batch_size as usize,
+            limit,
             SNAPSHOT_ATTEMPTS,
             BatchBudget {
                 max_bytes: envelope::RECORD_WIRE_BUDGET,
@@ -290,6 +296,106 @@ mod tests {
             .resolve(100, SendOutcome::Success { new_tx_id: 2 })
             .unwrap();
         assert_eq!(batcher.receiver.pending_info(1).unwrap().records, 0);
+    }
+
+    /// Append one eight-byte record per ordinal; the payload is the ordinal.
+    fn append_ordinals(producer: &mut Producer, ordinals: std::ops::Range<u64>) {
+        for ordinal in ordinals {
+            producer.try_append(0, &ordinal.to_le_bytes());
+        }
+    }
+
+    fn ordinals(records: &[Record]) -> Vec<u64> {
+        records
+            .iter()
+            .map(|record| u64::from_le_bytes(record.payload[..8].try_into().unwrap()))
+            .collect()
+    }
+
+    fn pending(batcher: &Batcher) -> u64 {
+        batcher.receiver.pending_info(1).unwrap().records
+    }
+
+    #[test]
+    fn entry_cap_cuts_before_batch_size_and_acknowledges_only_the_capped_prefix() {
+        use smallaios_audit_export::handoff::FRAME_BYTES;
+        let total = 2_500u64;
+        let (mut producer, mut batcher) = setup(total as usize * (FRAME_BYTES + 8));
+        let mut cfg = batcher.config.clone();
+        cfg.batch_size = 10_000;
+        batcher.reconfigure(cfg).unwrap();
+        append_ordinals(&mut producer, 0..total);
+        assert_eq!(pending(&batcher), total);
+
+        // 2,500 pending is below batch_size, the timer has not fired and the
+        // wire charge is tiny, yet a full 1,024-record batch is due at once.
+        let first = dispatch(&mut batcher, 0);
+        assert_eq!(first.len(), MAX_TX_ENTRIES_PER_REQUEST);
+        assert_eq!(ordinals(&first), (0..1024).collect::<Vec<_>>());
+        assert_eq!(pending(&batcher), total);
+
+        // A retry resends the identical prefix, not a larger one.
+        batcher.resolve(0, SendOutcome::Retry { code: 14 }).unwrap();
+        assert!(matches!(batcher.poll(9).unwrap(), Action::Idle));
+        assert_eq!(dispatch(&mut batcher, 10), first);
+        batcher
+            .resolve(10, SendOutcome::Success { new_tx_id: 1 })
+            .unwrap();
+        assert_eq!(pending(&batcher), total - 1024);
+
+        let second = dispatch(&mut batcher, 10);
+        assert_eq!(ordinals(&second), (1024..2048).collect::<Vec<_>>());
+        batcher
+            .resolve(10, SendOutcome::Success { new_tx_id: 2 })
+            .unwrap();
+        assert_eq!(pending(&batcher), 452);
+
+        // The 452-record tail is below the cap, so only the timer sends it.
+        assert!(matches!(batcher.poll(99).unwrap(), Action::Idle));
+        let tail = dispatch(&mut batcher, 100);
+        assert_eq!(ordinals(&tail), (2048..total).collect::<Vec<_>>());
+        batcher
+            .resolve(100, SendOutcome::Success { new_tx_id: 3 })
+            .unwrap();
+        assert_eq!(pending(&batcher), 0);
+    }
+
+    #[test]
+    fn live_batch_size_change_across_the_entry_cap_keeps_queue_and_ticket() {
+        use smallaios_audit_export::handoff::FRAME_BYTES;
+        let total = 2_100u64;
+        let (mut producer, mut batcher) = setup(total as usize * (FRAME_BYTES + 8));
+        append_ordinals(&mut producer, 0..total);
+        let mut cfg = batcher.config.clone();
+        cfg.batch_size = 1_500;
+        batcher.reconfigure(cfg.clone()).unwrap();
+        let first = dispatch(&mut batcher, 0);
+        assert_eq!(first.len(), MAX_TX_ENTRIES_PER_REQUEST);
+
+        // Lowering batch_size below the cap while a batch is in flight
+        // neither replaces the queue nor drops the outstanding ticket.
+        cfg.batch_size = 1_000;
+        batcher.reconfigure(cfg.clone()).unwrap();
+        assert!(matches!(batcher.poll(0).unwrap(), Action::Idle));
+        assert_eq!(pending(&batcher), total);
+        batcher
+            .resolve(0, SendOutcome::Success { new_tx_id: 1 })
+            .unwrap();
+        let second = dispatch(&mut batcher, 0);
+        assert_eq!(ordinals(&second), (1024..2024).collect::<Vec<_>>());
+
+        // Raising it above the cap again keeps the cap as the limit.
+        cfg.batch_size = 10_000;
+        batcher.reconfigure(cfg).unwrap();
+        batcher
+            .resolve(0, SendOutcome::Success { new_tx_id: 2 })
+            .unwrap();
+        assert_eq!(pending(&batcher), 76);
+        assert!(matches!(batcher.poll(0).unwrap(), Action::Idle));
+        assert_eq!(
+            ordinals(&dispatch(&mut batcher, 100)),
+            (2024..total).collect::<Vec<_>>()
+        );
     }
 
     #[test]

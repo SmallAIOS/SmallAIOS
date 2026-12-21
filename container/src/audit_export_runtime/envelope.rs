@@ -5,6 +5,7 @@
 //! All parsing, hashing and owned wire construction happens on the worker.
 
 use super::local_audit;
+use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
 use smallaios_audit_export::{handoff::Record, immudb::schema::KeyValue};
 use smallaios_mgmt::audit::{fingerprint_hex, serialize_for_hash};
 use smallaios_mgmt::host_identity::HostId;
@@ -40,9 +41,14 @@ pub(super) fn pending_wire_charge(
 }
 
 /// Defense-in-depth after wrapping: verify the formed fields still satisfy
-/// the same wire cap without allocating another serialized request. Tests
-/// compare this conservative bound with the actual protobuf encoder.
+/// the same wire cap without allocating another serialized request, and that
+/// the request holds no more entries than immudb's default per-transaction
+/// limit ([`MAX_TX_ENTRIES_PER_REQUEST`], D23 addendum). Tests compare this
+/// conservative bound with the actual protobuf encoder.
 pub(super) fn request_fits(kvs: &[KeyValue]) -> bool {
+    if kvs.len() > MAX_TX_ENTRIES_PER_REQUEST {
+        return false;
+    }
     kvs.iter()
         .try_fold(REQUEST_HEADER_RESERVE, |total, kv| {
             if kv.metadata.is_some() {
@@ -294,5 +300,28 @@ mod tests {
         assert_eq!(pending_wire_charge(&info), None);
         info.records = u64::MAX;
         assert_eq!(pending_wire_charge(&info), None);
+    }
+
+    #[test]
+    fn formed_request_guard_rejects_more_entries_than_one_immudb_transaction() {
+        use smallaios_audit_export::immudb::MAX_GRPC_MESSAGE_BYTES;
+        let tiny = |index: usize| KeyValue {
+            key: format!("k{index}").into_bytes(),
+            value: Vec::new(),
+            metadata: None,
+        };
+        let at_cap: Vec<_> = (0..MAX_TX_ENTRIES_PER_REQUEST).map(tiny).collect();
+        assert_eq!(at_cap.len(), 1024);
+        assert!(request_fits(&at_cap));
+        let over_cap: Vec<_> = (0..=MAX_TX_ENTRIES_PER_REQUEST).map(tiny).collect();
+        assert_eq!(over_cap.len(), 1025);
+        // Far inside the byte budget, so only the entry count rejects it.
+        let bytes: usize = over_cap
+            .iter()
+            .map(|kv| kv.key.len() + KV_FRAMING_BYTES)
+            .sum();
+        assert!(REQUEST_HEADER_RESERVE + bytes < MAX_GRPC_MESSAGE_BYTES / 100);
+        assert!(!request_fits(&over_cap));
+        assert!(request_fits(&over_cap[1..]));
     }
 }

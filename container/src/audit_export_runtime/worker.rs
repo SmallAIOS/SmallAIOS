@@ -1675,4 +1675,69 @@ mod tests {
             Step::Idle
         );
     }
+
+    #[test]
+    fn ten_thousand_small_records_never_exceed_entry_cap() {
+        use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
+        let jsonl = committed().to_jsonl();
+        let total = 10_000;
+        let (mut producer, mut worker) =
+            setup(total * (FRAME_BYTES + 8 + jsonl.len()), total as u32);
+        for ordinal in 1..=total {
+            enqueue(&mut producer, 0, ordinal as u64, &jsonl);
+        }
+        // Small records stay far inside the 4 MiB wire budget, so neither
+        // the byte budget nor batch_size but the entry cap cuts each request.
+        assert!(
+            MAX_TX_ENTRIES_PER_REQUEST * (8 + jsonl.len() + envelope::RECORD_WIRE_OVERHEAD)
+                < envelope::RECORD_WIRE_BUDGET
+        );
+        let chunks = total.div_ceil(MAX_TX_ENTRIES_PER_REQUEST);
+        let mut replies = vec![Err(ClientError::Transport(TransportError::Timeout))];
+        replies.extend((1..=chunks).map(|index| Ok(state(index as u64))));
+        let mut writer = MockWriter::new(replies);
+        let mut events = Events::default();
+        assert_eq!(
+            worker
+                .drive_with_sink(0, 1, &mut writer, &mut events)
+                .unwrap(),
+            Step::Retry { code: -110 }
+        );
+        let mut sizes = Vec::new();
+        for index in 0..chunks {
+            // Every full request is due from the cap alone, before the
+            // interval timer; only the short tail waits for the timer.
+            let now = if index + 1 == chunks { 100 } else { 10 };
+            match worker
+                .drive_with_sink(now, 2, &mut writer, &mut events)
+                .unwrap()
+            {
+                Step::Sent { records, .. } => sizes.push(records),
+                other => panic!("unexpected capped result: {other:?}"),
+            }
+        }
+        let mut expected = vec![MAX_TX_ENTRIES_PER_REQUEST; chunks - 1];
+        expected.push(total - (chunks - 1) * MAX_TX_ENTRIES_PER_REQUEST);
+        assert_eq!(sizes, expected); // nine of 1,024, then 784
+        assert_eq!(writer.requests.len(), chunks + 1);
+        assert_eq!(writer.requests[0], writer.requests[1]); // retry identity
+        assert!(writer
+            .requests
+            .iter()
+            .all(|request| request.len() <= MAX_TX_ENTRIES_PER_REQUEST));
+        let mut next = 1;
+        for request in &writer.requests[1..] {
+            for kv in request {
+                assert!(kv.key.ends_with(format!("/{next:016x}").as_bytes()));
+                next += 1;
+            }
+        }
+        assert_eq!(next, total + 1);
+        assert_eq!(
+            worker
+                .drive_with_sink(100, 3, &mut writer, &mut events)
+                .unwrap(),
+            Step::Idle
+        );
+    }
 }
