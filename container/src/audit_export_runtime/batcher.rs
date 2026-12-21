@@ -4,11 +4,23 @@
 //! Worker-side scheduling over the SPSC reservoir, without a second queue.
 
 use super::envelope;
-use smallaios_audit_export::handoff::{BatchBudget, BatchTicket, Receiver, Record, SnapshotError};
+use smallaios_audit_export::handoff::{
+    BatchBudget, BatchTicket, Receiver, Record, SnapshotError, MAX_PAYLOAD_BYTES,
+};
 use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
 use smallaios_audit_export::pipeline::{HaltReason, PipelineConfig, SelfAudit, SendOutcome};
 
 const SNAPSHOT_ATTEMPTS: usize = 3;
+
+/// Whether a copied prefix could have been cut by the wire budget: one more
+/// record of the largest admissible size would no longer fit.
+fn budget_exhausted(records: &[Record]) -> bool {
+    let charged = records.iter().fold(0usize, |total, record| {
+        total.saturating_add(record.payload.len() + envelope::RECORD_WIRE_OVERHEAD)
+    });
+    charged.saturating_add(MAX_PAYLOAD_BYTES + envelope::RECORD_WIRE_OVERHEAD)
+        > envelope::RECORD_WIRE_BUDGET
+}
 
 #[derive(Debug)]
 pub(super) enum Action {
@@ -107,12 +119,13 @@ impl Batcher {
         // so the count that cuts a batch is the smaller of the two: a full
         // capped batch dispatches without waiting for batch_size or the timer.
         let limit = (self.config.batch_size as usize).min(MAX_TX_ENTRIES_PER_REQUEST);
+        let timer_due = info
+            .oldest_age_ms(now_ms)
+            .is_some_and(|age| age >= self.config.batch_interval_ms);
         if info.records == 0
             || (info.records < limit as u64
                 && wire_charge < envelope::RECORD_WIRE_BUDGET
-                && info
-                    .oldest_age_ms(now_ms)
-                    .is_none_or(|age| age < self.config.batch_interval_ms))
+                && !timer_due)
         {
             return Ok(Action::Idle);
         }
@@ -125,6 +138,24 @@ impl Batcher {
             },
         ) {
             Ok(Some(batch)) => {
+                // The reservoir is non-blocking: a copy that races a producer
+                // append or an eviction returns the prefix it already has,
+                // which can be far shorter than the records that made this
+                // batch due. Dispatching it would split one due batch into
+                // extra short transactions, so release it and copy again on
+                // the next poll. Once the timer is due a short batch is
+                // accepted, so a sustained producer delays a batch by at most
+                // `batch_interval_ms`.
+                let due = (limit as u64).min(info.records);
+                if !timer_due
+                    && (batch.records.len() as u64) < due
+                    && !budget_exhausted(&batch.records)
+                {
+                    self.receiver
+                        .release(batch.ticket)
+                        .map_err(|_| SnapshotError::Corrupt)?;
+                    return Ok(Action::Idle);
+                }
                 self.ticket = Some(batch.ticket);
                 Ok(Action::Dispatch(batch.records))
             }
@@ -358,6 +389,55 @@ mod tests {
             .resolve(100, SendOutcome::Success { new_tx_id: 3 })
             .unwrap();
         assert_eq!(pending(&batcher), 0);
+    }
+
+    /// Regression for the live 2,048-record split, whose first transaction
+    /// held 36 entries: a copy racing producer appends used to dispatch
+    /// whatever prefix it had. While the timer is not due, every dispatched
+    /// batch must be a full capped, contiguous FIFO prefix.
+    #[test]
+    fn concurrent_appends_never_dispatch_a_short_capped_batch() {
+        use smallaios_audit_export::handoff::{AppendOutcome, FRAME_BYTES};
+        const TOTAL: u64 = 6 * MAX_TX_ENTRIES_PER_REQUEST as u64 + 300;
+        let (mut producer, mut batcher) = setup(TOTAL as usize * (FRAME_BYTES + 8));
+        let mut cfg = batcher.config.clone();
+        cfg.batch_size = 10_000;
+        cfg.batch_interval_ms = 60_000;
+        batcher.reconfigure(cfg).unwrap();
+        let appender = std::thread::spawn(move || {
+            for ordinal in 0..TOTAL {
+                assert!(matches!(
+                    producer.try_append(0, &ordinal.to_le_bytes()),
+                    AppendOutcome::Accepted { evicted: 0, .. }
+                ));
+            }
+        });
+        let mut next = 0u64;
+        let mut tx_id = 0;
+        let mut polls = 0u64;
+        while next + (MAX_TX_ENTRIES_PER_REQUEST as u64) <= TOTAL {
+            polls += 1;
+            assert!(polls < 50_000_000, "capped batches never became due");
+            match batcher.poll(0).unwrap() {
+                Action::Idle => std::hint::spin_loop(),
+                Action::Dispatch(records) => {
+                    assert_eq!(records.len(), MAX_TX_ENTRIES_PER_REQUEST, "short batch");
+                    let want: Vec<u64> = (next..next + records.len() as u64).collect();
+                    assert_eq!(ordinals(&records), want);
+                    next += records.len() as u64;
+                    tx_id += 1;
+                    batcher
+                        .resolve(0, SendOutcome::Success { new_tx_id: tx_id })
+                        .unwrap();
+                }
+                Action::Halted(reason) => panic!("{reason:?}"),
+            }
+        }
+        appender.join().unwrap();
+        // The sub-cap tail goes only when the timer is due.
+        assert!(matches!(batcher.poll(59_999).unwrap(), Action::Idle));
+        let tail = dispatch(&mut batcher, 60_000);
+        assert_eq!(ordinals(&tail), (next..TOTAL).collect::<Vec<_>>());
     }
 
     #[test]

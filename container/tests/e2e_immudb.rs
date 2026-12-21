@@ -1074,7 +1074,7 @@ fn production_batches_respect_server_entry_limit() {
         assert_eq!(
             tx.entries.len(),
             MAX_TX_ENTRIES_PER_REQUEST,
-            "each transaction holds one full capped batch"
+            "transaction {tx_id} holds one full capped batch"
         );
         let mut wanted: BTreeMap<_, _> = prefix
             .iter()
