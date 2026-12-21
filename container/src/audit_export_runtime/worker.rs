@@ -997,6 +997,16 @@ mod tests {
                 },
                 HaltReason::DecodeFailure,
             ),
+            // immudb v1.11.0's answer to a 1,025-entry VerifiableSet (live
+            // `immudb_default_entry_limit_controls`): UNKNOWN, a hard failure.
+            (
+                ClientError::Grpc {
+                    status: 2,
+                    class: RetryClass::HardFail,
+                    message: None,
+                },
+                HaltReason::DecodeFailure,
+            ),
             (
                 ClientError::Wire(WireError::Truncated),
                 HaltReason::DecodeFailure,

@@ -577,6 +577,28 @@ mod tests {
         assert_eq!(text.lines().count(), 5);
     }
 
+    /// The entry-limit rejection (gRPC UNKNOWN, status 2, observed live
+    /// against immudb v1.11.0) is recorded as a decode failure that carries
+    /// `grpc_status`, as the pipeline spec's entry-limit scenario requires.
+    #[test]
+    fn entry_limit_rejection_records_decode_failure_with_grpc_status() {
+        use smallaios_audit_export::immudb::client::RetryClass;
+
+        let (_dir, ring, _remote, mut sink) = fixture();
+        sink.client_failure(&ClientError::Grpc {
+            status: 2,
+            class: RetryClass::HardFail,
+            message: Some("max number of entries per tx exceeded".into()),
+        })
+        .unwrap();
+        let ring = local_audit::lock(&ring).unwrap();
+        let event = ring.latest().unwrap();
+        assert_eq!(event.action.render(), verbs::AUDIT_EXPORT_DECODE_FAILURE);
+        assert_eq!(event.code, -74);
+        assert_eq!(metadata(event)["grpc_status"], JsonValue::UInt(2));
+        assert!(!event.to_jsonl().contains("max number of entries"));
+    }
+
     #[test]
     fn located_decode_failure_keeps_exact_body_offset_through_trait_dispatch() {
         let (_dir, ring, _remote, mut sink) = fixture();
