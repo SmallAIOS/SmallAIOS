@@ -18,7 +18,7 @@ The `immudb_state` object SHALL contain `{ db, tx_id, tx_hash_hex, signature_hex
 
 ### Requirement: Per-record dual digest
 
-Every record shipped via `VerifiableSet` SHALL embed both the local SHA-3-256 digest (the source audit record's existing `hash` field) and the SHA-256 digest used by immudb's Merkle tree. The shipped value SHALL be JSON of the form:
+Every record shipped via `VerifiableSet` SHALL embed both the local SHA-3-256 digest (the source audit record's existing `hash` field) and an SHA-256 audit-content digest. Both SHALL cover the existing canonical audit-chain byte serialization (`mgmt::audit::serialize_for_hash`), excluding the record's own `hash` and `signature` fields while including its previous chain hash and action-specific fields. They SHALL NOT hash the JSONL serialization or the envelope itself. The shipped value SHALL be JSON of the form:
 
 ```json
 {
@@ -28,7 +28,7 @@ Every record shipped via `VerifiableSet` SHALL embed both the local SHA-3-256 di
 }
 ```
 
-The 32-byte overhead per record (~32 B uncompressed) SHALL be considered acceptable in exchange for offline cross-verification: an auditor walking the immudb tree SHALL be able to recompute the on-box SHA-3 chain from the `local_sha3` values without contacting the box.
+The digest fields SHALL support offline cross-verification: an auditor walking the immudb tree SHALL be able to recompute the on-box SHA-3 chain from the records without contacting the box. The embedded `remote_sha256` SHALL NOT be described as immudb's entry or tree digest. Immudb independently commits the complete wrapped value, and the client SHALL verify the returned transaction against each exact requested key and value before acknowledging the batch.
 
 #### Scenario: Both digests present and self-consistent
 - **WHEN** any record is decoded from the immudb tree

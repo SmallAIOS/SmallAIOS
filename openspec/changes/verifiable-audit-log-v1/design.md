@@ -108,13 +108,13 @@ Open Question 1 from the proposal: **resolved A1**.
 
 Both algorithms run side-by-side. The on-box chain is
 unchanged (SHA-3-256, ML-DSA-65 checkpoints). The off-box
-chain follows immudb's wire requirement (SHA-256, Ed25519
+chain follows immudb's wire requirement (SHA-256, ECDSA-P256
 signed state). Records carry both digests when written
 into the export pipeline:
 - `local_sha3` — copied directly from the source audit
   record's existing `hash` field.
-- `remote_sha256` — computed by the batcher as it
-  serializes the record for the wire.
+- `remote_sha256` — computed by the worker over the same
+  canonical audit-chain bytes as the local digest (D18).
 
 Both digests appear in the immudb value (so an auditor
 walking the immudb log can later assert the local chain
@@ -122,8 +122,9 @@ head from the SHA-3 values), but the immudb tree itself
 is built over SHA-256 as the protocol requires.
 
 Open Question 2 from the proposal: **resolved option (b)**,
-dual-hash per record. The ~32 B / record overhead is
-trivial at 10 records/s (≈ 28 MiB / year per host).
+dual-hash per record. The JSON envelope carries two
+64-character hex digests plus field names and punctuation;
+its wire overhead is not merely a raw 32-byte digest.
 
 ### D3. Authentication is static token in v1, mTLS deferred
 
@@ -156,16 +157,17 @@ Open Question 4 from the proposal: **resolved static**.
 
 The TOML carries `database = "smallaios_audit"` (default).
 Per-record keys are
-`audit/{host_id}/{ts_ns:020}/{seq:08x}`, where:
+`audit/{host_id}/{ts_ns:020}/{ordinal:016x}`, where:
 - `host_id` is the per-host UUID established by
   `telemetry-otel-export-v1` (do not re-roll for this
   change).
 - `ts_ns` is the UNIX nanosecond timestamp from the
   source audit record, zero-padded to 20 digits so
   lexicographic ordering equals chronological ordering.
-- `seq` is an 8-hex-digit monotonic counter per
-  `(host_id, ts_ns)` pair to disambiguate co-timestamped
-  records.
+- `ordinal` is the 16-hex-digit, one-based u64 local audit
+  record count restored by complete verified log replay (D19).
+  It disambiguates co-timestamped records without retaining
+  an unbounded map of previously observed timestamps.
 
 A single database keeps admin objects bounded; the
 `host_id` prefix gives the operator per-host range scans
@@ -242,8 +244,8 @@ crate (`container/`) gains a non-default cargo feature
 
 - `audit-export/` is not in the dependency graph of the
   binary being built. No HTTP/2 code is linked, no
-  immudb protobuf code is linked, no Ed25519 verifier
-  code is linked.
+  immudb protobuf code or state-signature verification glue is
+  linked. Other features may independently use the crypto primitives.
 - `net::http2` is also unreachable (it's gated by its own
   `http2` feature, which is enabled transitively by
   `audit-export`).
@@ -258,11 +260,12 @@ ships `[exporter] enabled = false`. In that state:
 - The exporter never registers as a tap on the audit ring
   (per `audit-export-pipeline` spec, "exporter disabled =
   zero overhead" scenario).
-- No file under `/data/audit_export/` is read except for
-  the existence-check on the directory itself; the
-  keyfile and `last_state.bin` are not opened.
-- Zero CPU, zero allocations beyond static crate layout,
-  zero network sockets.
+- Startup may perform one bounded read and parse of `immudb.toml` to
+  discover whether exporting is enabled (approved D21). It does not open
+  the keyfile, saved state, trust store, or persistent host identity when
+  disabled.
+- After that configuration check, no exporter queue, worker, tap, timer,
+  or network socket is created. There is no per-record exporter cost.
 
 **Default posture.** Containers and unikernel images ship
 with the `audit-export` cargo feature **off** by default;
@@ -287,16 +290,18 @@ stay green.
 
 ### D11. Upstream proto vendoring + pin-check
 
-The vendored `audit-export/vendor/schema.proto` reproduces
-only the message subset that `audit-export/src/immudb/
-schema.rs` translates. The pin file
+The vendored `audit-export/vendor/schema.proto` is the complete,
+byte-for-byte upstream snapshot. It is provenance only and is never
+built or linked. `audit-export/src/immudb/schema.rs` independently
+implements the required message subset. The pin file
 `audit-export/vendor/IMMUDB_SCHEMA_SHA` is the single
 source of truth for the upstream commit; CI verifies that
 the vendored proto matches the SHA's content in
 `codenotary/immudb`. The hand-written Rust translation is
 the authority for what bytes go on the wire, but every
 field tag in `schema.rs` must match a tag in the
-vendored proto — a CI pin-check enforces this.
+vendored proto. The CI pin-check verifies the upstream snapshot;
+codec tests separately check the Rust field-tag mappings.
 
 The v0.2.1 vendoring is pinned at immudb **v1.11.0**
 (commit `f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc`).
@@ -370,7 +375,7 @@ Open Question 9 from the proposal: **resolved**.
 
 ```
 audit-export/
-├── Cargo.toml          # depends on: net, security (Ed25519+SHA-256), mgmt
+├── Cargo.toml          # depends on: security (ECDSA-P256 + SHA-256)
 ├── src/
 │   ├── lib.rs          # public API surface
 │   ├── pipeline.rs     # batcher + ring buffer + retry loop
@@ -409,7 +414,7 @@ requires (`:method POST`, `:path /immudb.schema.ImmuService/...`,
 ### Immudb protobuf subset
 
 We hand-write `audit-export/src/immudb/schema.rs` for
-exactly these messages (field tags pinned to immudb 1.9.x):
+exactly these messages (field tags pinned to immudb 1.11.0):
 
 - `KeyValue { key, value, metadata }`
 - `SetRequest { kvs[], preconditions[] }`
@@ -417,6 +422,7 @@ exactly these messages (field tags pinned to immudb 1.9.x):
 - `TxHeader { id, prevAlh, ts, eh, blTxId, blRoot, ... }`
 - `TxEntry { key, kvDigest, hValue, ... }`
 - `LinearProof { sourceTxId, targetTxId, terms[] }`
+- `LinearAdvanceProof { linearProofTerms[], inclusionProofs[] }`
 - `InclusionProof { leaf, width, terms[] }`
 - `DualProof { sourceTxHeader, targetTxHeader,
               inclusionProof, consistencyProof,
@@ -431,6 +437,173 @@ We pin to a specific commit SHA so unexpected
 field-tag drift is a CI failure, not a silent serialization
 break.
 
+### D12. Upstream signed states and separate trust pins (2026-09-20)
+
+Approved during implementation after checking the pinned server:
+immudb v1.11.0 uses ECDSA-P256, not Ed25519, for signed states.
+Protocol references at the pinned commit are
+[`pkg/api/schema/state.go`](https://github.com/codenotary/immudb/blob/f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc/pkg/api/schema/state.go)
+and [`pkg/signer/ecdsa.go`](https://github.com/codenotary/immudb/blob/f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc/pkg/signer/ecdsa.go).
+The implementation reuses the clean-room `security::crypto::ecdsa_p256`
+verifier; no upstream implementation code is incorporated.
+
+The payload is `u32_be(db_utf8_length) || db_utf8 || u64_be(txId)
+|| txHash`, where `txHash` must be exactly 32 bytes. It is hashed
+once with SHA-256. Signatures use strict DER `(r, s)`; public keys
+use exactly 65-byte uncompressed P-256 SEC1 (`04 || X || Y`).
+Malformed lengths, unsupported keys, invalid points/scalars,
+noncanonical DER and signature mismatches fail closed.
+
+`verification.state_signing_pubkey_fingerprint` pins SHA-256 of
+the SEC1 key, obtained out of band. `tls.server_pubkey_fingerprint`
+retains the TLS-client meaning: SHA-256 of the trust-anchor certificate
+DER. These pins are independent, required when enabled, and never
+TOFU-initialized or implicitly substituted for one another. Existing
+enabled configurations must explicitly add the state-signing pin.
+Disabled default configurations remain valid and network-free.
+
+### D13. Bind partially indexed history with a supplemental proof (2026-09-20)
+
+Approved during implementation after independent adversarial tests
+demonstrated that a dual proof can contain internally consistent Merkle
+and linear sections which do not establish the same history. Both
+expected transaction IDs and ALHs are supplied from authenticated states;
+they are never initialized from proof headers alone.
+
+Let `S` be the saved source transaction, `B_old` its binary-link ID,
+and `B_new` the target transaction's binary-link ID. Verify both header
+ALHs, tree consistency, source/last-leaf inclusion, the remaining linear
+chain, and every required linear-advance term. A linear step is
+`SHA256(u64_be(txId) || previousAlh || innerHash)`; its first proof term
+is the source ALH. Nested advance inclusion indices are derived from
+the authenticated context (the pinned server omits their metadata).
+
+When indexing advances into the saved state's old linear tail:
+
+- `B_new == S.id`: bind the last indexed ALH directly to `S.alh`.
+- `B_new == S.id - 1`: bind it to the authenticated `S.prevAlh`.
+- `B_old < B_new < S.id - 1`: require an additional linear proof
+  from `B_new` to `S.id`, with both endpoints checked independently.
+
+For the last case, after every other dual-proof check succeeds, request
+`VerifiableTxById(tx = S.id, proveSinceTx = B_new)` and verify its linear
+section against the newly indexed ALH and saved source ALH. Only one
+supplemental read is permitted per verification attempt. Missing,
+malformed, mismatched or extraneous bridges fail closed; no state is
+persisted or batch acknowledged before full verification. A missing
+bridge has a distinct verifier error, so malformed input cannot trigger
+speculative reads. This does not add another write RPC or a trust pin.
+
+No bridge is needed when the binary tree has not grown or when source
+inclusion already connects it to the target tree. The regression suite
+includes three forged partial-catchup histories and valid counterparts;
+requiring a nonempty advance section alone is insufficient.
+
+### D14. Explicit authenticated container console (2026-09-20)
+
+The user approved adding the missing production console entry point. An
+explicit `--management-console` mode, compiled with `audit-export`, runs
+the existing console-login and session machinery on a local TTY. Normal
+HTTP-serving and health-check modes remain unchanged; feature-off builds
+do not link the console's management/exporter dependencies. There is no
+new unauthenticated remote command endpoint or password environment variable.
+
+The console must suppress password echo, honor bounded input and abort/EOF,
+restore terminal settings, initialize/load the protected shadow file using
+existing authentication helpers, and enforce lockout, session generation,
+idle expiry and required password changes. Command identities come from a
+live session lookup, never from an untrusted role argument. Every role may
+inspect secret-free `audit-export status`; only Root may mutate configuration.
+Denied mutations append `DENY:audit_export_config` to the local audit chain.
+Durable validated ConfigSurface writes, startup auditing and verified export
+remain required; the console entry point alone does not complete those tasks.
+
+### D15. Native HTTP/2 TLS interoperability without client credentials (2026-09-20)
+
+The user approved ALPN negotiation and an empty client Certificate response
+to an initial TLS 1.3 CertificateRequest. The immudb adapter offers and
+requires `h2`; absence, malformed or unoffered selection aborts before any
+HTTP/2 bytes. Generic TLS consumers may retain an explicit no-ALPN policy.
+
+A valid initial CertificateRequest is accepted only at the proper handshake
+position, with an empty request context and required signature-algorithm
+extension. It is included in the transcript. After authenticating the server,
+the client sends an empty Certificate list, then Finished computed over the
+updated transcript. Duplicate, malformed or post-handshake requests remain
+errors. No client private key is loaded and no client CertificateVerify is
+sent. Servers requiring client credentials may reject the connection; that
+failure is not bypassed. `auth_mode = mtls` remains unsupported.
+
+CA-chain, hostname, TLS certificate pin, TLS 1.3 and configured PQC policy
+remain mandatory and unchanged. The separate immudb signing-key pin from
+D12 is still checked independently. Native handshake tests and live sidecar
+validation are required before claiming native interoperability is complete.
+
+### D16. Single-producer/single-consumer export handoff (2026-09-20)
+
+The user approved replacing the planned MPMC handoff with a non-blocking
+SPSC handoff for v1. One serialized local audit ring owns the producer;
+one exporter worker owns batching, transport and verified-state updates.
+Multiple callers must enter through that existing ring serialization, not
+clone the handoff producer. This change does not add multiple concurrent
+immudb writers or relax record ordering.
+
+The tap performs no waits for locks, a consumer, disk or network. Storage
+is allocated when enabling export, not on each enqueue. There is one
+`buffer_bytes` budget for pending records across the handoff and batcher,
+not a separate full-sized queue in each stage. Overflow evicts the oldest
+pending records and contributes to the existing throttled overflow count.
+Retry must not restore records outside that budget. A paused consumer
+must not prevent the producer from accepting newer records within capacity.
+Disabled export still installs no tap or worker. Concurrency, mixed-size
+overflow, retry and disabled-path tests are required before task 6.1 closes.
+
+### D17. Bring forward the shared persistent host identity (2026-09-20)
+
+The user approved implementing the prerequisite host UUID now, ahead of the
+remaining `telemetry-otel-export-v1` work. It is the same identity specified
+there: generated once, atomically persisted in `/data/system.toml`, and reused
+for audit key prefixes and future OTLP `host.id`/`service.instance.id`.
+Existing system settings must survive initialization. A malformed identity
+is an error, never permission to silently generate a replacement. Ordinary
+configuration writes must preserve it; there is no new unauthenticated reset
+path. Export must wait for durable identity initialization. Disabled export
+does not load or create the identity merely because exporter code is linked.
+
+### D18. Explicit non-circular dual-digest domain (2026-09-20)
+
+The user approved defining both embedded digests over the existing
+`mgmt::audit::serialize_for_hash(record)` byte sequence. That domain excludes
+the record's own `hash` and `signature`, includes its previous chain hash and
+action-specific fields, and is not the JSONL serialization. `local_sha3` must
+equal the source record's existing chain hash; `remote_sha256` is SHA-256 of
+those same canonical bytes. The original record JSON remains in the envelope.
+
+The embedded SHA-256 is an audit-content digest, not immudb's entry/tree digest.
+Immudb independently hashes its encoded value containing the entire envelope
+and commits the key, metadata and value digest according to the pinned wire
+protocol. The client must verify that commitment against the exact requested
+key and wrapped value. This avoids a self-referential digest while preserving
+both the original local chain and verifiable off-box storage.
+
+### D19. Stable 64-bit local audit ordinal in remote keys (2026-09-20)
+
+The user approved replacing the proposed per-timestamp 32-bit counter with
+the local ring's one-based u64 committed-record ordinal. Complete verified
+history replay restores the count before new production. The subscriber
+receives that ordinal after the local commit and copies it as an eight-byte
+little-endian prefix ahead of the unchanged JSONL in the handoff. Both parts
+count against the same reservoir budget; the wire key renders the ordinal
+as 16 lowercase hexadecimal digits. It is not a queue byte offset, current
+wall-clock reading, new retry identifier or newly generated UUID.
+
+Retries and queue recreation therefore retain a record's key; repeated or
+regressing timestamps do not reuse keys. Count exhaustion fails before the
+next local flush rather than wrapping or saturating into a duplicate ordinal.
+An incomplete/truncated local history must not be treated as a fresh chain;
+future log-rotation integration must preserve the cumulative ordinal and
+verified chain origin, not reset them to the active file's line count.
+
 ## Wire protocol decisions
 
 ### gRPC framing rules
@@ -440,13 +613,14 @@ break.
   replies with one HEADERS + one DATA + one trailing
   HEADERS (`grpc-status`). No server streaming for v1
   except `currentState`.
-- `currentState` is server-streamed in immudb 1.9 for
-  long-lived clients but the unary variant suffices for
-  v1; we re-call it on every batch's first request.
-- `verifiableSetAll` is the only RPC we issue for write
+- `CurrentState` is a unary RPC with an empty protobuf
+  message (still carried in a five-byte gRPC frame).
+- `VerifiableSet` is the only RPC we issue for write
   paths. Each invocation receives back a `VerifiableTx`
   containing the new signed state and the dual proof
   from the previous-known state to the new one.
+- `VerifiableTxById` supplies the read-only supplemental linear proof
+  required by D13 when indexing has only partially consumed the old tail.
 - The exporter holds the last-known state in memory and
   on disk (`/data/audit_export/last_state.bin`) so a
   cold start can request a consistency proof from the
@@ -520,17 +694,22 @@ The verifier mirrors what a correct immudb client does on
 `verifiedSet`. Steps:
 
 1. Decode `VerifiableTx` from the gRPC reply.
-2. Recompute the target `TxHeader.eh` from the
-   transaction's entries (SHA-256 over `kvDigest`s).
-3. Recompute `Alh` over `(id, ts, prevAlh, eh)`.
+2. Recompute versioned entry digests and `TxHeader.eh`: SHA-256
+   leaves have a `0x00` prefix, branches a `0x01` prefix, and
+   unpaired right nodes are promoted unchanged. Unsupported
+   nonempty metadata is rejected, never hashed with a guessed layout.
+3. Recompute `Alh` from `id`, `prevAlh` and the inner hash of
+   timestamp, version, version-specific metadata/count, `eh`,
+   binary-link ID and root. Genesis `prevAlh` is SHA-256(empty).
 4. Walk the inclusion proof — for each `term` in
    `inclusionProof.terms`, hash the running node up
    the tree, applying left/right at the bit indicated
    by `leaf` and `width`.
 5. Verify the dual / linear proof from the last-known
    state to the new state — bridging the Merkle and
-   linear sections of immudb's commit log.
-6. Verify the Ed25519 signature over
+   linear sections of immudb's commit log, including consumed-tail
+   linear-advance evidence and the D13 supplemental bridge when required.
+6. Verify the ECDSA-P256/SHA-256 signature over
    `(db, txId, txHash)` against the pinned server
    public key. The key fingerprint is configured in
    the TOML, **not** TOFU-trusted.
@@ -540,7 +719,7 @@ Each step has a checked-in fixture set:
   inserting 1..1024 keys each, varying tree depths.
 - `proof_vectors/dual_v1_*.bin` — N=10 jumps over
   arbitrary `sourceTxId → targetTxId` gaps.
-- `proof_vectors/state_v1_*.bin` — N=5 Ed25519 signed
+- `proof_vectors/state_v1_*.bin` — N=5 ECDSA-P256 signed
   states with known good and known tampered variants.
 
 Fixtures are produced by a deterministic harness in
@@ -576,7 +755,11 @@ backoff_cap_ms     = 300000
 
 [tls]
 require_pqc    = false                       # opt-in PQC hybrid
-server_pubkey_fingerprint = ""               # SHA-256 of immudb's Ed25519 pubkey, hex
+server_pubkey_fingerprint = ""               # SHA-256 of TLS trust-anchor certificate DER
+trust_store_path = ""                        # PEM bundle, required when enabled
+
+[verification]
+state_signing_pubkey_fingerprint = ""        # SHA-256 of 65-byte uncompressed P-256 SEC1 key
 
 [record_filter]
 include_actions = []                         # empty = include all
@@ -595,6 +778,74 @@ Loader rules inherit from `mgmt-config-layout`:
   than 0600 is a boot-time fatal.
 - All writes go through `ConfigSurface::write` with
   atomic-rewrite + audit entry.
+
+### D20. Buffer capacity changes require disabled export
+
+Approved by the user: `buffer_bytes` may change only while the exporter
+is disabled. Disabling detaches its tap, stops further dispatch, lets an
+already-issued operation finish, and discards the remaining in-memory
+export backlog; the durable local audit log is retained. Re-enabling creates
+one reservoir of the new capacity. This never creates a second pending queue
+or pauses audit producers to copy a live reservoir. Batch size, interval and
+backoff policy continue to reload live without replacing the queue.
+
+### D21. Disabled startup may read its enablement configuration
+
+Approved by the user: the runtime feature gate permits one bounded
+configuration-file read/parse. It cannot discover `enabled = true` without
+reading that file. Disabled startup otherwise performs no exporter resource
+setup: no tap, queue, worker, timer, host-identity initialization, token/state/
+trust loading, or network connection. Feature-off and health-check modes
+continue to bypass the entire integration.
+
+### D22. Opt-in normal startup and local failure posture
+
+The user explicitly approved the normal container startup hook: only a build
+with `audit-export` AND validated `enabled = true` may start the worker, read
+configured credentials and export audit records to the configured endpoint.
+Invalid local startup configuration or audit storage refuses container startup
+before HTTP/inference service begins. Once local setup is safe, remote transport
+failures follow backoff, and authenticated remote failures halt export as
+specified. The health-check path bypasses all exporter setup.
+
+### D23. Record-count limits are also bounded by wire size
+
+Approved by the user: `batch_size` is an upper record-count limit. A batch
+may be cut earlier to keep its complete encoded gRPC request within the 4 MiB
+message limit. The count, interval and wire-size conditions all trigger cutting;
+splitting SHALL preserve order, retry identities and exact prefix acknowledgement.
+The receiver must bound copying before encoding, not build an oversized batch
+and acknowledge a smaller subset with the original ticket. This retains one
+pending-record reservoir. Aggregate protobuf messages may use the bounded
+4 MiB response limit, while individual byte/string fields keep their 64 KiB
+limit. Message and field error diagnostics retain real byte offsets.
+
+The decoder also shares one 262,144-item budget across every nested repeated
+collection, charged before reserving a slot or decoding its item. This limits
+amplification from malformed empty messages without imposing an arbitrary
+10,000-entry limit on historical transactions from other writers. Every valid
+digest/transaction entry contains at least 32 bytes; a linear-advance inclusion
+wrapper is paired with a digest, allowing at most two slots per digest.
+Explicit geometric reservations request fewer than twice the charged slots.
+On current 64-bit targets the largest slot is an 80-byte transaction entry:
+the resulting conservative bound is less than 40 MiB of repeated metadata
+requests plus at most 4 MiB of copied fields. Input buffers, fixed structures,
+allocator overhead and later verification work are additional. This is a
+bounded worst-case decoder allocation estimate, not a 4 MiB heap claim or a
+measurement of normal live memory; the original default-memory target below
+must not be interpreted as this worst-case bound.
+
+### D24. Native workflow notifications and a tracked transport prerequisite
+
+Approved by the user: nightly immudb failures use native GitHub Actions
+notifications. The workflow fails normally on test errors and uses no Slack
+webhook or email-delivery integration. Delivery follows the user's GitHub
+notification settings; local qualification is not a claim of hosted delivery.
+
+The user also approved a separate `zenoh-telemetry-transport-v1` prerequisite
+for the missing production Zenoh connection. Audit-publication task 9.2 stays
+open until that dependency and the real persisted-state binding are implemented.
+The current in-process fingerprint snapshot is not network publication.
 
 ## Resource budget
 
@@ -616,16 +867,16 @@ Loader rules inherit from `mgmt-config-layout`:
 | `UNAUTHENTICATED` | gRPC status 16 | stop retrying, raise in monitor, audit once/min |
 | `PERMISSION_DENIED` | gRPC status 7 | same |
 | Schema drift (unknown protobuf tag) | decode error | record `audit_export_decode_failure`, stop exporter |
-| Server signature mismatch | Ed25519 verify fail | record `audit_export_proof_failure`, stop exporter, **loud** |
+| Server signature mismatch | ECDSA-P256 verify fail | record `audit_export_proof_failure`, stop exporter, **loud** |
 | Inclusion proof fails | verifier returns false | same |
 | Consistency proof fails | verifier returns false | same |
 | Cold start, no `last_state.bin` | file missing | request fresh `currentState`, log as `audit_export_state_init` |
 | Cold start, stale `last_state.bin` | server `txId` < stored `txId` | record `audit_export_rollback_suspected`, stop exporter, require operator ack |
 
-The "rollback suspected" case is the only one where the
-exporter refuses to recover automatically — a remote
-log that goes backwards is a strong tampering signal
-and should never be papered over.
+Verification failures, including suspected rollback, are not transient transport
+errors. They halt export without advancing the saved state and require explicit
+operator intervention; automatic retry must not bypass a failed proof. A remote
+log that goes backwards is one such tampering signal, not the only one.
 
 ## Test strategy
 
@@ -639,12 +890,16 @@ and should never be papered over.
    right error variant.
 3. **Fuzz** — `cargo-fuzz` target on the protobuf
    decoder (the largest attacker-controlled surface).
-4. **End-to-end** — CI runs immudb 1.9.x as a Docker
+4. **End-to-end** — CI runs immudb 1.11.0 as a Docker
    sidecar, exporter writes 10 K records over 5
-   minutes, then `immuclient audit -d smallaios_audit`
-   asserts zero divergence; a second pass tampers with
-   one record and asserts the verifier surfaces the
-   right error.
+   minutes, with pinned upstream
+   `immuclient audit-mode --audit-databases smallaios_audit`
+   independently checking advancing states and the final head. A separate,
+   explicitly authorized local test creates a new disposable fixture, backs up
+   its stopped server's authenticated tree, changes exactly one bit and verifies
+   that the resulting signed consistency proof halts production export without
+   changing the saved state. It is opt-in, not part of the nightly workflow;
+   see `docs/audit-export-ci.md` for isolation and retained-backup details.
 5. **Formal** — TLA+ model `audit_export.tla` covers
    the producer / batcher / exporter handoff invariants
    (producer never blocks, no record produced before
@@ -665,7 +920,7 @@ left open.
   these are read from a pinned-commit copy of
   `schema.proto` in `audit-export/vendor/`; the
   pinned SHA is part of the implementation tasks.
-- The Ed25519 server public key for any specific
+- The ECDSA-P256 server public key for any specific
   deployment — operators provide their own.
 - Whether the Docker-sidecar end-to-end test runs on
   every PR or nightly only — CI cost vs coverage

@@ -74,9 +74,9 @@ every commit. A client can request:
 - **Consistency proof** — given two server states `S1` and
   `S2` where `S2.tx_id > S1.tx_id`, prove `S2` strictly
   extends `S1` (no rewrite).
-- **Signed state** — the server signs `S` with an Ed25519
-  key on every reply; the client verifies once and can
-  cache the public key.
+- **Signed state** — when a signing key is configured, the
+  pinned server signs `S` with ECDSA-P256/SHA-256. The client
+  verifies every reply against an independently pinned key.
 
 Transport is gRPC by default; a REST gateway (`immugw`)
 exists. First-party SDKs are Java, Go, .NET, Python,
@@ -348,7 +348,7 @@ Merkle tree later without re-doing the export side.
       `set` / `verifiableSet` / `currentState` calls
       (~250 LOC).
     - `immudb/verify.rs` — inclusion + dual consistency
-      proof verifier, signed-state Ed25519 check
+      proof verifier, signed-state ECDSA-P256 check
       (~200 LOC).
     - `pipeline.rs` — batching, ring buffer, retry
       (~200 LOC).
@@ -367,7 +367,7 @@ Merkle tree later without re-doing the export side.
     fixture blobs to `audit-export/tests/proof_vectors/`;
     SmallAIOS stays Rust-only — no Go in the repo).
   - Dual consistency proof verifier across ≥10 vectors.
-  - Ed25519 signed-state verifier against the
+  - ECDSA-P256 signed-state verifier against the
     immudb-emitted state JSON.
   - Ring buffer drop-oldest under sustained 10 KHz
     audit writes.
@@ -418,7 +418,7 @@ Merkle tree later without re-doing the export side.
      trailers-only optimization, no stream priority);
      fuzz the parser.
   4. **immudb wire-protocol drift.** Pin to a specific
-     immudb major version (likely v1.9.x) and document
+     immudb release (v1.11.0) and document
      the upgrade path. CI runs against pinned image.
   5. **Sensitive content leakage.** Audit records can
      contain config diffs (`before` / `after` JSON).

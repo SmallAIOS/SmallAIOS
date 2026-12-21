@@ -2,7 +2,7 @@
 
 ### Requirement: Audit ring fan-out tap
 
-The `audit-export/` exporter SHALL register as a subscriber to the `mgmt-audit-log` audit ring. New records SHALL fan out to the exporter in parallel with the existing JSONL flusher and the OTLP exporter. The tap SHALL be lock-free on the producer side; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
+The `audit-export/` exporter SHALL register as a subscriber to the `mgmt-audit-log` audit ring. New records SHALL fan out to the exporter in parallel with the existing JSONL flusher and the OTLP exporter. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
 
 #### Scenario: Producer never blocks on exporter
 - **WHEN** the exporter's in-memory buffer is full and a new audit record is appended
@@ -15,9 +15,37 @@ The `audit-export/` exporter SHALL register as a subscriber to the `mgmt-audit-l
 - **THEN** the exporter SHALL not register a tap on the audit ring
 - **AND** new audit records SHALL incur no additional CPU or memory beyond the existing fan-out
 
+#### Scenario: Paused consumer cannot stall producer
+- **WHEN** the exporter consumer is paused during handoff processing
+- **AND** the producer continues appending records beyond the buffer capacity
+- **THEN** producer enqueues SHALL finish without waiting for the consumer
+- **AND** only complete, coherently copied records SHALL become eligible for export
+
+### Requirement: Stable record identity across handoff lifetimes
+
+Every accepted record SHALL retain its local ring's one-based u64 committed
+ordinal. The ordinal SHALL be restored by complete verified history replay,
+never assigned from queue offsets or retry attempts. The immudb key SHALL be
+`audit/{host_id}/{ts_ns:020}/{ordinal:016x}`, using the shared persistent host
+UUID, the original record timestamp, and 16 lowercase hex ordinal digits.
+Ordinal exhaustion SHALL fail closed before reusing an identifier.
+
+#### Scenario: Retry and restart do not rename a record
+- **WHEN** a batch is retried or the local chain is replayed before new writes
+- **THEN** the original record's key SHALL remain unchanged across retries
+- **AND** new records SHALL continue the restored ordinal sequence
+- **AND** identical or regressing timestamps SHALL NOT reset that sequence
+
 ### Requirement: Batching policy
 
-Records SHALL be batched for transmission. A batch SHALL be cut and dispatched when either of two conditions first holds: (a) `batch_size` records have accumulated since the previous dispatch (default 100, range 1–10,000); or (b) `batch_interval_ms` milliseconds have elapsed since the previous dispatch (default 1000, range 100–60,000). Both bounds SHALL be operator-configurable in `immudb.toml`.
+Records SHALL be batched for transmission. A batch SHALL be cut and dispatched when any condition first holds: (a) `batch_size` records have accumulated since the previous dispatch (default 100, range 1–10,000); (b) `batch_interval_ms` milliseconds have elapsed since the previous dispatch (default 1000, range 100–60,000); or (c) the encoded request would exceed the 4 MiB gRPC message limit by adding another record. The first two bounds SHALL be operator-configurable in `immudb.toml`. `batch_size` SHALL be an upper record-count limit, not permission to exceed the wire limit. A proven conservative encoded-size bound MAY cut the batch earlier.
+
+#### Scenario: Large configured batches split safely
+- **WHEN** a pending prefix exceeds the wire limit before reaching `batch_size`
+- **THEN** the exporter SHALL send a bounded prefix and retain the remainder
+- **AND** successful acknowledgement SHALL remove only that exact prefix
+- **AND** retries SHALL retain original record keys and queue ordering
+- **AND** no second pending-record reservoir SHALL be created
 
 #### Scenario: Size threshold triggers dispatch
 - **WHEN** 100 records have been accepted by the batcher and only 200 ms have elapsed
@@ -36,6 +64,10 @@ Records SHALL be batched for transmission. A batch SHALL be cut and dispatched w
 ### Requirement: Bounded in-memory ring buffer with drop-oldest
 
 The exporter SHALL maintain a bounded in-memory ring buffer for batched records awaiting transmission. The buffer's byte capacity SHALL be configured via `buffer_bytes` (default 4,194,304 = 4 MiB, range 1 MiB – 64 MiB). When a new record cannot fit, the oldest record SHALL be evicted to make room; the producer SHALL NOT block.
+
+The handoff and batcher SHALL share this one pending-record byte budget.
+They SHALL NOT each allocate an independent `buffer_bytes` pending queue.
+Retry restoration SHALL preserve the same bound and drop-oldest ordering.
 
 The buffer SHALL emit a `audit_export_overflow` record back into the audit ring at most once per minute summarizing the count of dropped records over the prior interval.
 
