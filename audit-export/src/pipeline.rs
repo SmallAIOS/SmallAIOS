@@ -16,10 +16,13 @@
 //! policy (size/time batch cuts, exponential backoff, drop-oldest overflow,
 //! include/exclude filtering), parameterized over wall-clock time so it can
 //! be tested without a clock or a network. Nothing in production calls it.
-//! It differs from production in one documented way: on retry or halt it
-//! restores the failed batch into its own bounded buffer, whereas production
-//! releases the reservoir ticket without reinsertion (design D16; see
-//! [`SendOutcome`]).
+//! It is not a complete model of production: it does not cut batches on the
+//! per-request wire budget or the
+//! [`MAX_TX_ENTRIES_PER_REQUEST`](crate::immudb::MAX_TX_ENTRIES_PER_REQUEST)
+//! cap, it filters records at [`Pipeline::push`] rather than at the
+//! container's audit-ring tap, and on retry or halt it restores the failed
+//! batch into its own bounded buffer, whereas production releases the
+//! reservoir ticket without reinsertion (design D16; see [`SendOutcome`]).
 
 use crate::immudb::client::RetryClass;
 use crate::immudb::schema::KeyValue;
@@ -141,8 +144,9 @@ pub enum HaltReason {
     /// the server returned a non-retryable gRPC status
     /// ([`RetryClass::HardFail`], where status 2 can mean the request
     /// exceeded the database's per-transaction entry limit,
-    /// [`crate::immudb::MAX_TX_ENTRIES_PER_REQUEST`]); or a request could not
-    /// be encoded within the outgoing wire budget.
+    /// [`crate::immudb::MAX_TX_ENTRIES_PER_REQUEST`]); a request could not
+    /// be encoded within the outgoing wire budget; or the exporter could not
+    /// be prepared (invalid configuration, endpoint, paths or ownership).
     DecodeFailure,
 }
 

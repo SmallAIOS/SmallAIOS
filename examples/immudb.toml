@@ -2,8 +2,10 @@
 #
 # Operator-facing template for /data/audit_export/immudb.toml.
 # Copy this file to /data/audit_export/immudb.toml, edit `endpoint`,
-# `server_pubkey_fingerprint`, and the token file, then flip
-# `enabled = true`.
+# `server_pubkey_fingerprint`, `trust_store_path`, the
+# `[verification] state_signing_pubkey_fingerprint`, and the token file,
+# then flip `enabled = true`. Validation refuses an enabled config that
+# is missing any of them.
 #
 # See:
 #   - docs/verifiable-audit-log.md  for the operator setup guide.

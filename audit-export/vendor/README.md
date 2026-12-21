@@ -14,7 +14,8 @@ needed to compare this snapshot and are not vendored here.
 `IMMUDB_SCHEMA_SHA` contains exactly one full lowercase commit SHA with its
 human-readable release annotation. `scripts/check-immudb-schema.sh` downloads
 the schema from that immutable commit and compares every byte. Unavailable
-commits, malformed pins, and any content drift fail the blocking CI job.
+commits, malformed pins, and any content drift fail the ImmuDB Schema Pin CI
+job (in change-gates; not a required status check).
 The tag annotation is informational; the full commit identifies the source.
 
 Update the pin and complete snapshot together, review wire changes, regenerate

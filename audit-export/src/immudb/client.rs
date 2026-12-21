@@ -6,11 +6,11 @@
 //! Drives three unary RPCs on top of [`GrpcTransport`]:
 //!
 //! - `currentState` — `/immudb.schema.ImmuService/CurrentState`,
-//!   empty request, returns [`schema::ImmutableState`].
+//!   empty request, returns [`schema::ImmutableState`](super::schema::ImmutableState).
 //! - `verifiableSet` — `/immudb.schema.ImmuService/VerifiableSet`,
-//!   carries a batch of [`schema::KeyValue`]s and the last-known
+//!   carries a batch of [`schema::KeyValue`](super::schema::KeyValue)s and the last-known
 //!   `txId` for the consistency proof, returns
-//!   [`schema::VerifiableTx`].
+//!   [`schema::VerifiableTx`](super::schema::VerifiableTx).
 //! - `verifiableTxById` — `/immudb.schema.ImmuService/VerifiableTxById`,
 //!   reads a historical transaction and proof without changing server state.
 //!

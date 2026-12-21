@@ -776,7 +776,7 @@ jobs:
         # Code Coverage is a required check, so this floor blocks merges.
         run: |
           if [ -e audit-export-coverage-floor-failed ]; then
-            echo "::error::audit-export line coverage is below 85% (verifiable-audit-log-v1 task 12.4)"
+            echo "::error::audit-export line coverage is below the 85% floor, or its coverage run failed; see the per-crate coverage step (verifiable-audit-log-v1 task 12.4)"
             exit 1
           fi
 
