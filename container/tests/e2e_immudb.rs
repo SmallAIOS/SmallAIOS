@@ -1,0 +1,1439 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Production exporter lifecycle against an explicitly provisioned local fixture.
+//!
+//! Run the ignored test with the pinned immudb v1.11.0 sidecar running:
+//! `cargo test -p smallaios-container --features audit-export --test e2e_immudb
+//! production_lifecycle_exports_and_resumes -- --ignored --exact --nocapture`.
+//! Test-only inputs: SMALLAIOS_AUDIT_E2E_PORT (numeric loopback port),
+//! SMALLAIOS_AUDIT_E2E_CA_PEM (public CA), SMALLAIOS_AUDIT_E2E_TLS_PIN
+//! (CA DER SHA-256), SMALLAIOS_AUDIT_E2E_STATE_PIN (uncompressed signing-key
+//! SEC1 SHA-256). Supply independently retained pins, never peer-derived pins.
+//! The fixture uses default immudb login credentials and defaultdb; never point
+//! this harness at production data. No credential or Login body is printed.
+//!
+//! Only the data directory is injected. Management, Ring, tap, queue, worker,
+//! VerifiedWriter, native TLS, local audit and state persistence are unchanged
+//! production implementations. Session events use an actual validated test
+//! session identity. This does not exercise interactive password entry or
+//! claim network telemetry publication. The included modules bring their unit
+//! tests into this target: count this named E2E once, not those duplicates.
+
+#![cfg(all(feature = "audit-export", unix))]
+
+#[path = "../src/audit_export_runtime/mod.rs"]
+#[allow(dead_code)]
+mod audit_export_runtime;
+#[path = "../src/management_console/mod.rs"]
+#[allow(dead_code)]
+mod management_console;
+
+use audit_export_runtime::transport::{connect_immudb, TlsGrpcTransport};
+use management_console::{authenticated_test_identity, CommandHandler, SessionEvent};
+use smallaios_audit_export::config::Config;
+use smallaios_audit_export::immudb::client::{ClientError, ImmudbClient, VerificationStage};
+use smallaios_audit_export::immudb::schema::{ImmutableState, KeyValue};
+use smallaios_audit_export::immudb::state::{PersistedState, StateStore, StateStoreError};
+use smallaios_audit_export::immudb::transport::{GrpcTransport, Header};
+use smallaios_audit_export::immudb::verified_write::{verify_saved_anchor, VerifiedWriter};
+use smallaios_audit_export::immudb::verify::{
+    merkle_branch, merkle_leaf, verify_signed_state, verify_tx, VerifyError,
+};
+use smallaios_audit_export::immudb::wire::{
+    decode_key, decode_len_delim, encode_key, encode_len_delim, WireType,
+};
+use smallaios_auth::{ConsoleSink, Role};
+use smallaios_mgmt::audit::{
+    fingerprint_hex, serialize_for_hash, AuditAction, AuditRecord, AuditSurface, JsonValue,
+};
+use smallaios_mgmt::host_identity::HostId;
+use smallaios_mgmt::surface_zenoh::json::{self, JsonValue as Json};
+use smallaios_security::crypto::sha3::sha3_256;
+use smallaios_security::sha2::sha256;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+const DISPOSABLE_IMAGE: &str =
+    "codenotary/immudb@sha256:460cb34bb0a690ee743336a174c59f2f24edf79dd00c26d936717495db32d1cf";
+
+/// Only the new fixture made by run_immudb_tamper.sh is eligible for mutation.
+/// No existing soak database, arbitrary Docker name, or production path is used.
+struct DisposableFixture {
+    root: PathBuf,
+    name: String,
+}
+
+impl DisposableFixture {
+    fn from_runner() -> Self {
+        let root = PathBuf::from(input("SMALLAIOS_AUDIT_TAMPER_ROOT"));
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("smallaios-audit-tamper."));
+        let id =
+            fs::read_to_string(root.join("owned.marker")).expect("new fixture ownership marker");
+        assert!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+        let name = input("SMALLAIOS_AUDIT_TAMPER_CONTAINER");
+        assert_eq!(name, format!("smallaios-audit-tamper-{id}"));
+        let fixture = Self { root, name };
+        assert_eq!(
+            fixture.inspect("{{index .Config.Labels \"smallaios.disposable-tamper\"}}"),
+            id
+        );
+        assert_eq!(fixture.inspect("{{.Config.Image}}"), DISPOSABLE_IMAGE);
+        assert_eq!(
+            fixture.inspect(
+                "{{range .Mounts}}{{if eq .Destination \"/native\"}}{{.Source}}{{end}}{{end}}"
+            ),
+            fixture.root.join("server").display().to_string()
+        );
+        assert_eq!(fixture.inspect("{{.State.Running}}"), "true");
+        fixture
+    }
+
+    fn docker(&self, arguments: &[&str]) -> String {
+        let output = Command::new("docker")
+            .args(arguments)
+            .arg(&self.name)
+            .output()
+            .expect("owned fixture Docker control");
+        assert!(
+            output.status.success(),
+            "owned fixture Docker command failed; details withheld"
+        );
+        String::from_utf8(output.stdout)
+            .expect("Docker control UTF-8")
+            .trim()
+            .to_owned()
+    }
+
+    fn inspect(&self, format: &str) -> String {
+        self.docker(&["inspect", "--format", format])
+    }
+
+    fn port(&self) -> u16 {
+        let port =
+            self.inspect("{{(index (index .NetworkSettings.Ports \"3322/tcp\") 0).HostPort}}");
+        assert_eq!(
+            self.inspect("{{(index (index .NetworkSettings.Ports \"3322/tcp\") 0).HostIp}}"),
+            "127.0.0.1"
+        );
+        let port = port.parse().expect("numeric owned loopback port");
+        assert_ne!(port, 0);
+        port
+    }
+
+    fn stop(&self) {
+        self.docker(&["stop", "--time", "10"]);
+        assert_eq!(self.inspect("{{.State.Running}}"), "false");
+    }
+}
+
+/// Pinned singleapp framing is a four-byte BE metadata length, metadata, then
+/// raw tree digests. Require the entire tiny three-leaf tree to match known
+/// authenticated ALHs before selecting its first digest. No upstream code is
+/// copied: this independently constructs leaf1, leaf2, root12, leaf3, root123.
+fn disposable_tree_offset(bytes: &[u8], alhs: &[[u8; 32]; 3]) -> Option<usize> {
+    let metadata = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    if metadata == 0 || metadata > 64 * 1024 {
+        return None;
+    }
+    let offset = 4usize.checked_add(metadata)?;
+    let leaves = alhs.map(|alh| merkle_leaf(&alh));
+    let root12 = merkle_branch(&leaves[0], &leaves[1]);
+    let expected = [
+        leaves[0],
+        leaves[1],
+        root12,
+        leaves[2],
+        merkle_branch(&root12, &leaves[2]),
+    ];
+    (bytes.get(offset..)? == expected.concat()).then_some(offset)
+}
+
+fn mutate_owned_first_tree_leaf(fixture: &DisposableFixture, alhs: &[[u8; 32]; 3]) -> [u8; 32] {
+    assert_eq!(
+        fixture.inspect("{{.State.Running}}"),
+        "false",
+        "stop before mutation"
+    );
+    let mut path = fixture.root.clone();
+    for component in ["server", "data", "defaultdb", "aht", "tree"] {
+        path.push(component);
+        assert!(
+            fs::symlink_metadata(&path).unwrap().is_dir(),
+            "owned tree ancestry must not be symlinks"
+        );
+    }
+    path.push("00000000.sha");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .expect("open exact stopped fixture tree without following links");
+    let metadata = file.metadata().unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.nlink(), 1);
+    assert_eq!(metadata.uid(), fs::metadata(&fixture.root).unwrap().uid());
+    assert!(
+        metadata.len() <= 64 * 1024 + 164,
+        "only the tiny new fixture tree is eligible"
+    );
+    let mut before = Vec::new();
+    (&mut file)
+        .take(64 * 1024 + 165)
+        .read_to_end(&mut before)
+        .unwrap();
+    let offset =
+        disposable_tree_offset(&before, alhs).expect("exact authenticated three-leaf tree bytes");
+    private_write(&fixture.root.join("aht-tree.before.bin"), &before);
+    fs::File::open(&fixture.root).unwrap().sync_all().unwrap();
+    let mut changed_leaf = merkle_leaf(&alhs[0]);
+    changed_leaf[0] ^= 1;
+    file.seek(SeekFrom::Start(offset as u64)).unwrap();
+    file.write_all(&changed_leaf[..1]).unwrap(); // Exactly one bit in one digest.
+    file.sync_all().unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut after = Vec::new();
+    file.read_to_end(&mut after).unwrap();
+    let mut expected = before.clone();
+    expected[offset] ^= 1;
+    assert_eq!(after, expected, "no other stored byte changed");
+    assert_eq!(
+        fs::read(fixture.root.join("aht-tree.before.bin")).unwrap(),
+        before
+    );
+    changed_leaf
+}
+
+#[test]
+fn disposable_tree_selector_rejects_wrong_layout_or_untrusted_nodes() {
+    let alhs = [[1; 32], [2; 32], [3; 32]];
+    let leaves = alhs.map(|alh| merkle_leaf(&alh));
+    let root12 = merkle_branch(&leaves[0], &leaves[1]);
+    let mut bytes = vec![0, 0, 0, 1, 7];
+    bytes.extend_from_slice(
+        &[
+            leaves[0],
+            leaves[1],
+            root12,
+            leaves[2],
+            merkle_branch(&root12, &leaves[2]),
+        ]
+        .concat(),
+    );
+    assert_eq!(disposable_tree_offset(&bytes, &alhs), Some(5));
+    for index in 0..bytes.len() {
+        let mut changed = bytes.clone();
+        changed[index] ^= 1;
+        if index != 4 {
+            assert_eq!(disposable_tree_offset(&changed, &alhs), None);
+        }
+    }
+    for end in 0..bytes.len() {
+        assert_eq!(disposable_tree_offset(&bytes[..end], &alhs), None);
+    }
+    bytes.push(0);
+    assert_eq!(disposable_tree_offset(&bytes, &alhs), None);
+}
+
+/// ClientError may contain an untrusted gRPC message. Never format it in
+/// fixture assertions: even an error response must not echo credentials.
+trait ClientResultExt<T> {
+    fn expect_sanitized(self, context: &'static str) -> T;
+}
+
+impl<T> ClientResultExt<T> for Result<T, ClientError> {
+    fn expect_sanitized(self, context: &'static str) -> T {
+        self.unwrap_or_else(|_| panic!("{context}; client details withheld"))
+    }
+}
+
+#[test]
+fn client_assertions_do_not_echo_server_error_messages() {
+    let response: Result<(), ClientError> = Err(ClientError::Grpc {
+        status: 16,
+        class: smallaios_audit_export::immudb::client::RetryClass::HaltWithAudit,
+        message: Some("never-echo-the-bearer-token".into()),
+    });
+    let panic = std::panic::catch_unwind(|| response.expect_sanitized("fixture call failed"))
+        .expect_err("client failure must fail the test");
+    let text = panic.downcast_ref::<String>().unwrap();
+    assert_eq!(text, "fixture call failed; client details withheld");
+}
+
+fn input(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("missing explicit test fixture input {name}"))
+}
+
+fn digest(hex: &str) -> [u8; 32] {
+    assert_eq!(hex.len(), 64, "expected SHA-256 hex length");
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).expect("ASCII hex"), 16)
+            .expect("SHA-256 hex");
+    }
+    out
+}
+
+fn private_write(path: &Path, body: &[u8]) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("exclusive private test file");
+    file.write_all(body).expect("write private test file");
+    file.sync_all().expect("sync private test file");
+}
+
+/// Read-only oracle: the production worker is the only writer under test.
+struct NoWrites;
+impl StateStore for NoWrites {
+    fn load(&self) -> Result<Option<PersistedState>, StateStoreError> {
+        Ok(None)
+    }
+    fn save(&mut self, _: &PersistedState) -> Result<(), StateStoreError> {
+        panic!("the read-only oracle must not persist state")
+    }
+}
+
+fn fixture_login(transport: &mut impl GrpcTransport) -> String {
+    let mut request = Vec::new();
+    for tag in [1, 2] {
+        encode_key(tag, WireType::Len, &mut request);
+        encode_len_delim(b"immudb", &mut request);
+    }
+    let mut frame = vec![0];
+    frame.extend_from_slice(&(request.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&request);
+    let response = transport
+        .unary_call(
+            "/immudb.schema.ImmuService/Login",
+            &[
+                Header::new("content-type", "application/grpc"),
+                Header::new("te", "trailers"),
+            ],
+            &frame,
+        )
+        .expect("native TLS fixture Login transport");
+    assert_eq!(response.grpc_status(), 0, "fixture Login status");
+    assert!(response.body.len() >= 5, "Login gRPC prefix");
+    assert_eq!(response.body[0], 0, "uncompressed Login response");
+    let length = u32::from_be_bytes(response.body[1..5].try_into().unwrap()) as usize;
+    assert_eq!(response.body.len() - 5, length, "exact Login frame length");
+    let body = &response.body[5..];
+    let mut cursor = 0;
+    assert_eq!(decode_key(body, &mut cursor).unwrap(), (1, WireType::Len));
+    let bytes = decode_len_delim(body, &mut cursor, 8192).expect("bounded Login token");
+    let token = std::str::from_utf8(bytes).expect("token UTF-8").to_owned();
+    assert!(!token.is_empty(), "fixture returned an empty token");
+    token
+}
+
+#[derive(Default)]
+struct Output(Vec<u8>);
+impl ConsoleSink for Output {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn status(runtime: &mut impl CommandHandler) -> String {
+    let viewer = authenticated_test_identity("e2e-observer", Role::Viewer);
+    let mut output = Output::default();
+    runtime
+        .handle(&viewer, "audit-export status", &mut output)
+        .expect("real status command");
+    String::from_utf8(output.0).expect("status UTF-8")
+}
+
+fn wait_status(runtime: &mut impl CommandHandler, predicate: impl Fn(&str) -> bool) {
+    let started = Instant::now();
+    loop {
+        let current = status(runtime);
+        assert!(
+            !current.contains("HALT"),
+            "sanitized exporter status: {current}"
+        );
+        if predicate(&current) {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "exporter deadline; sanitized status: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn emit_login(runtime: &mut impl CommandHandler, username: &str) {
+    let identity = authenticated_test_identity(username, Role::Viewer);
+    runtime
+        .session_event(SessionEvent {
+            action: "auth_login",
+            username: identity.username(),
+            role: identity.role(),
+            session_id: identity.session_id(),
+        })
+        .expect("real session event enters Ring");
+}
+
+fn saved(config: &Config, signing_pin: &[u8; 32]) -> PersistedState {
+    let bytes = fs::read(&config.state_path).expect("production worker saved state");
+    let state = PersistedState::decode(&bytes).expect("saved state codec");
+    verify_saved_anchor(Some(&state), &config.database, signing_pin)
+        .expect_sanitized("independently authenticated saved state");
+    assert_eq!(
+        fs::metadata(&config.state_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    state
+}
+
+fn host_id(data: &Path) -> HostId {
+    let text = fs::read_to_string(data.join("system.toml")).expect("persistent system.toml");
+    let table = smallaios_mgmt::toml::parse(&text).expect("system TOML");
+    smallaios_mgmt::loader_toml::system_host_id(&table)
+        .expect("typed host ID")
+        .expect("host ID initialized before export")
+}
+
+fn records(data: &Path) -> Vec<(String, Json)> {
+    let text = fs::read_to_string(data.join("audit/log.jsonl")).expect("durable local audit");
+    assert!(
+        text.is_empty() || text.ends_with('\n'),
+        "all local records complete"
+    );
+    text.lines()
+        .map(|line| {
+            (
+                line.to_owned(),
+                json::decode(line.as_bytes()).expect("audit JSON"),
+            )
+        })
+        .collect()
+}
+
+fn action(record: &Json) -> &str {
+    record
+        .get("action")
+        .and_then(Json::as_str)
+        .expect("audit action")
+}
+
+/// Reconstruct only the known login emitted by this test. The production
+/// restart itself verifies the entire on-disk chain, including typed extras.
+fn expected_entry(data: &Path, host: HostId, username: &str) -> (u64, Vec<u8>, Vec<u8>) {
+    let all = records(data);
+    let found: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, record))| {
+            action(record) == "auth_login"
+                && record
+                    .get("who")
+                    .and_then(Json::as_str)
+                    .is_some_and(|who| who.contains(&format!(":{username}@tty/session:")))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one committed login for this generation");
+    let (index, (line, object)) = found[0];
+    let ordinal = (index + 1) as u64;
+    let (key, value) = expected_login(ordinal, host, line, object);
+    (ordinal, key, value)
+}
+
+fn expected_login(ordinal: u64, host: HostId, line: &str, object: &Json) -> (Vec<u8>, Vec<u8>) {
+    let record = AuditRecord {
+        ts_ns: object.get("ts").and_then(Json::as_u64).unwrap(),
+        who: object.get("who").and_then(Json::as_str).unwrap().into(),
+        surface: AuditSurface::from_name(object.get("surface").and_then(Json::as_str).unwrap())
+            .unwrap(),
+        action: AuditAction::AuthLogin,
+        before: JsonValue::Null,
+        after: JsonValue::Null,
+        code: 0,
+        prev_hash: digest(object.get("prev_hash").and_then(Json::as_str).unwrap()),
+        hash: digest(object.get("hash").and_then(Json::as_str).unwrap()),
+        signature: Vec::new(),
+    };
+    assert_eq!(record.to_jsonl(), line, "exact canonical login bytes");
+    let canonical = serialize_for_hash(&record);
+    assert_eq!(sha3_256(&canonical).as_bytes(), &record.hash);
+    let key = format!("audit/{host}/{:020}/{ordinal:016x}", record.ts_ns).into_bytes();
+    let value = format!(
+        "{{\"record\":{line},\"local_sha3\":\"{}\",\"remote_sha256\":\"{}\"}}",
+        fingerprint_hex(&record.hash),
+        fingerprint_hex(&sha256(&canonical)),
+    )
+    .into_bytes();
+    (key, value)
+}
+
+fn verify_server_entries<T: GrpcTransport>(
+    client: &mut ImmudbClient<'_, T, NoWrites>,
+    saved: &PersistedState,
+    signing_pin: &[u8; 32],
+    entries: &[(&[u8], &[u8])],
+) {
+    let response = client
+        .verifiable_tx_by_id(saved.tx_id, saved.tx_id)
+        .expect_sanitized("read back production worker transaction");
+    let tx = response.tx.as_ref().expect("transaction body");
+    let alh = verify_tx(tx).expect("recompute read-back transaction root and ALH");
+    assert_eq!(alh.as_slice(), saved.tx_hash);
+    verify_signed_state(
+        &ImmutableState {
+            db: saved.db.clone(),
+            tx_id: saved.tx_id,
+            tx_hash: alh.to_vec(),
+            signature: response.signature,
+        },
+        signing_pin,
+    )
+    .expect("read-back signed transaction");
+    client
+        .verify_consistency(
+            response.dual_proof.as_ref().unwrap(),
+            saved.tx_id,
+            saved.tx_id,
+            &alh,
+            &alh,
+        )
+        .expect_sanitized("read-back identity proof");
+    assert_eq!(
+        tx.entries.len(),
+        entries.len(),
+        "only the configured batch, excluding self-events"
+    );
+    for (key, value) in entries {
+        let mut encoded_key = vec![0]; // pinned database plain-key domain
+        encoded_key.extend_from_slice(key);
+        let mut encoded_value = vec![0]; // pinned database plain-value domain
+        encoded_value.extend_from_slice(value);
+        let matching: Vec<_> = tx
+            .entries
+            .iter()
+            .filter(|entry| entry.key == encoded_key)
+            .collect();
+        assert_eq!(matching.len(), 1, "one stable host/timestamp/ordinal key");
+        assert_eq!(matching[0].h_value, sha256(&encoded_value));
+        assert_eq!(matching[0].v_len as usize, encoded_value.len());
+    }
+}
+
+fn root_config(runtime: &mut impl CommandHandler, setting: &str) {
+    let identity = authenticated_test_identity("e2e-root", Role::Root);
+    let mut output = Output::default();
+    runtime
+        .handle(
+            &identity,
+            &format!("audit-export config {setting}"),
+            &mut output,
+        )
+        .expect("actual authenticated Root configuration command");
+    assert_eq!(output.0, b"configuration committed\n");
+}
+
+fn successful_tx(status: &str) -> Option<u64> {
+    status.split_once("success tx=")?.1.trim().parse().ok()
+}
+
+fn assert_self_events(data: &Path, state: &PersistedState, expected_successes: usize) {
+    let all = records(data);
+    let successes = all
+        .iter()
+        .filter(|(_, record)| {
+            action(record) == "audit_export_attempt"
+                && record.get("code").and_then(Json::as_int) == Some(0)
+        })
+        .count();
+    assert_eq!(successes, expected_successes);
+    let state_events: Vec<_> = all
+        .iter()
+        .filter(|(_, record)| action(record) == "immudb_state")
+        .collect();
+    assert_eq!(state_events.len(), expected_successes);
+    let extra = state_events.last().unwrap().1.get("extra").unwrap();
+    assert_eq!(extra.get("tx_id").and_then(Json::as_u64), Some(state.tx_id));
+    assert_eq!(
+        extra.get("db").and_then(Json::as_str),
+        Some(state.db.as_str())
+    );
+    let mut signature_hex = String::with_capacity(state.signature.len() * 2);
+    for byte in &state.signature {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        signature_hex.push(char::from(HEX[(byte >> 4) as usize]));
+        signature_hex.push(char::from(HEX[(byte & 15) as usize]));
+    }
+    assert_eq!(
+        extra.get("signature_hex").and_then(Json::as_str),
+        Some(signature_hex.as_str())
+    );
+    assert_eq!(
+        extra.get("tx_hash_hex").and_then(Json::as_str),
+        Some(fingerprint_hex(state.tx_hash.as_slice().try_into().unwrap()).as_str())
+    );
+    assert!(extra.get("observed_ts_ns").and_then(Json::as_u64).unwrap() > 0);
+    assert!(all.iter().all(|(_, record)| ![
+        "audit_export_proof_failure",
+        "audit_export_rollback_suspected",
+        "audit_export_decode_failure"
+    ]
+    .contains(&action(record))));
+    for pair in all.windows(2) {
+        assert_eq!(pair[1].1.get("prev_hash"), pair[0].1.get("hash"));
+    }
+}
+
+#[test]
+#[ignore = "requires explicitly provisioned pinned local immudb TLS fixture"]
+fn production_lifecycle_exports_and_resumes() {
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    // Host is intentionally not configurable: no accidental production egress.
+    let endpoint = format!("https://localhost:{port}");
+    let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
+    let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
+    let state_pin = input("SMALLAIOS_AUDIT_E2E_STATE_PIN");
+    let _ = digest(&tls_pin);
+    let signing_pin = digest(&state_pin);
+    let data = tempfile::TempDir::new().expect("isolated production data root");
+    audit_export_runtime::ensure_directory(data.path()).unwrap();
+    let exporter = data.path().join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(&trust, &ca);
+    let config = Config {
+        enabled: true,
+        endpoint,
+        database: "defaultdb".into(),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: tls_pin,
+        state_signing_pubkey_fingerprint: state_pin,
+        batch_size: 1,
+        batch_interval_ms: 100,
+        backoff_initial_ms: 100,
+        backoff_cap_ms: 1000,
+        buffer_bytes: 1024 * 1024,
+        include_actions: vec!["auth_login".into()],
+        ..Config::default()
+    };
+    config.validate().expect("valid real exporter config");
+    let stream = connect_immudb(&config).expect("pinned native TLS1.3 h2 fixture");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+    let mut oracle_store = NoWrites;
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut oracle_store,
+        token.clone(),
+        "defaultdb".into(),
+    );
+    let initial = oracle
+        .current_state()
+        .expect_sanitized("fixture initial CurrentState");
+    verify_signed_state(&initial, &signing_pin).expect("independent signing pin");
+
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap_or_else(|error| {
+            for (_, record) in records(data.path()) {
+                eprintln!(
+                    "startup diagnostic action={} code={:?} extra={:?}",
+                    action(&record),
+                    record.get("code"),
+                    record.get("extra")
+                );
+            }
+            panic!("local production startup rejected: {error}");
+        })
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    assert!(
+        !Path::new(&config.state_path).exists(),
+        "bootstrap must not save unrelated CurrentState"
+    );
+    let host = host_id(data.path());
+    emit_login(&mut runtime, "e2e-first");
+    wait_status(&mut runtime, |s| s.contains("success tx="));
+    let first = saved(&config, &signing_pin);
+    assert!(first.tx_id > initial.tx_id);
+    assert_self_events(data.path(), &first, 1);
+    let (first_ordinal, first_key, first_value) = expected_entry(data.path(), host, "e2e-first");
+    verify_server_entries(
+        &mut oracle,
+        &first,
+        &signing_pin,
+        &[(&first_key, &first_value)],
+    );
+
+    // Exercise real Root ConfigSurface -> durable config/audit -> live worker
+    // updates without replacing this Management or its exporter generation.
+    root_config(&mut runtime, "exporter.batch_size 2");
+    root_config(&mut runtime, "exporter.batch_interval_ms 60000");
+    // The production update channel has capacity one. This third acknowledged
+    // send requires consumption of the interval update before event injection;
+    // the consumer applies updates before polling, so no short sleep or
+    // sub-100ms scheduling assumption is needed to obtain a two-record batch.
+    root_config(&mut runtime, "exporter.backoff_initial_ms 200");
+    let reloaded_config =
+        audit_export_runtime::load_config(&fs::read(exporter.join("immudb.toml")).unwrap())
+            .unwrap();
+    assert_eq!(reloaded_config.batch_size, 2);
+    assert_eq!(reloaded_config.batch_interval_ms, 60000);
+    assert_eq!(host_id(data.path()), host);
+    emit_login(&mut runtime, "e2e-live-a");
+    emit_login(&mut runtime, "e2e-live-b");
+    wait_status(&mut runtime, |s| {
+        successful_tx(s).is_some_and(|id| id > first.tx_id)
+    });
+    let reloaded = saved(&config, &signing_pin);
+    assert!(reloaded.tx_id > first.tx_id);
+    assert_self_events(data.path(), &reloaded, 2);
+    let (_, live_key_a, live_value_a) = expected_entry(data.path(), host, "e2e-live-a");
+    let (_, live_key_b, live_value_b) = expected_entry(data.path(), host, "e2e-live-b");
+    verify_server_entries(
+        &mut oracle,
+        &reloaded,
+        &signing_pin,
+        &[(&live_key_a, &live_value_a), (&live_key_b, &live_value_b)],
+    );
+    drop(runtime); // joins the actual sole writer and releases namespace locks
+    let previous_count = records(data.path()).len() as u64;
+    let state_bytes = fs::read(&config.state_path).unwrap();
+
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    assert_eq!(
+        host_id(data.path()),
+        host,
+        "restart must not reroll host identity"
+    );
+    assert_eq!(
+        fs::read(&config.state_path).unwrap(),
+        state_bytes,
+        "bootstrap must preserve acknowledged anchor"
+    );
+    emit_login(&mut runtime, "e2e-second");
+    emit_login(&mut runtime, "e2e-second-b");
+    wait_status(&mut runtime, |s| s.contains("success tx="));
+    let second = saved(&config, &signing_pin);
+    assert!(second.tx_id > reloaded.tx_id);
+    drop(runtime);
+    assert_self_events(data.path(), &second, 3);
+    let (second_ordinal, second_key, second_value) =
+        expected_entry(data.path(), host, "e2e-second");
+    assert!(second_ordinal > first_ordinal);
+    assert_eq!(
+        second_ordinal,
+        previous_count + 1,
+        "replayed ordinal, not reset queue position"
+    );
+    let (_, second_key_b, second_value_b) = expected_entry(data.path(), host, "e2e-second-b");
+    verify_server_entries(
+        &mut oracle,
+        &second,
+        &signing_pin,
+        &[
+            (&second_key, &second_value),
+            (&second_key_b, &second_value_b),
+        ],
+    );
+    let history = oracle
+        .verifiable_tx_by_id(second.tx_id, first.tx_id)
+        .expect_sanitized("read restart history proof");
+    oracle
+        .verify_consistency(
+            history.dual_proof.as_ref().unwrap(),
+            first.tx_id,
+            second.tx_id,
+            first.tx_hash.as_slice().try_into().unwrap(),
+            second.tx_hash.as_slice().try_into().unwrap(),
+        )
+        .expect_sanitized("authenticated saved-state continuity across restart");
+    let all = records(data.path());
+    let config_writes: Vec<_> = all
+        .iter()
+        .filter(|(_, record)| action(record) == "config_write")
+        .collect();
+    assert_eq!(config_writes.len(), 3);
+    assert!(config_writes.iter().all(|(_, record)| record
+        .get("who")
+        .and_then(Json::as_str)
+        .is_some_and(|who| who.starts_with("root:e2e-root@tty/session:"))));
+    assert_eq!(
+        all.iter()
+            .filter(|(_, record)| action(record) == "audit_export_state_init")
+            .count(),
+        1
+    );
+    assert!(
+        all.iter().all(|(line, _)| !line.contains(&token)),
+        "no credentials in local audit"
+    );
+    assert!(!exporter.join("last_state.bin.tmp").exists());
+    // A final real restart validates the complete final JSONL hash chain.
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    drop(runtime);
+    assert_eq!(saved(&config, &signing_pin), second);
+    println!("native TLS lifecycle verified: five records in three verified batches, live Root batch reload, signed saved states, stable host/ordinal, two restarts; no telemetry publication claim");
+}
+
+/// Provision only the fixed fixture database, using the vendored v1.11.0
+/// CreateDatabaseV2 tags. No user-supplied database name or production endpoint.
+fn fixture_database(transport: &mut impl GrpcTransport, token: &str) -> String {
+    let mut database = Vec::new();
+    encode_key(1, WireType::Len, &mut database);
+    encode_len_delim(b"smallaios_audit", &mut database);
+    let mut create = database.clone();
+    encode_key(3, WireType::Varint, &mut create);
+    create.push(1); // ifNotExists
+    let headers = [
+        Header::new("content-type", "application/grpc"),
+        Header::new("te", "trailers"),
+        Header::new("authorization", format!("Bearer {token}")),
+    ];
+    let mut selected = None;
+    for (method, body) in [("CreateDatabaseV2", create), ("UseDatabase", database)] {
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        let response = transport
+            .unary_call(
+                &format!("/immudb.schema.ImmuService/{method}"),
+                &headers,
+                &frame,
+            )
+            .expect("fixture database RPC transport");
+        assert_eq!(
+            response.grpc_status(),
+            0,
+            "fixture database RPC status for {method}"
+        );
+        assert!(response.body.len() >= 5);
+        assert_eq!(response.body[0], 0);
+        assert_eq!(
+            u32::from_be_bytes(response.body[1..5].try_into().unwrap()) as usize,
+            response.body.len() - 5
+        );
+        if method == "UseDatabase" {
+            let body = &response.body[5..];
+            let mut cursor = 0;
+            assert_eq!(decode_key(body, &mut cursor).unwrap(), (1, WireType::Len));
+            let bytes = decode_len_delim(body, &mut cursor, 8192).expect("bounded database token");
+            selected = Some(
+                std::str::from_utf8(bytes)
+                    .expect("database token UTF-8")
+                    .to_owned(),
+            );
+        }
+    }
+    selected.expect("selected fixture database")
+}
+
+/// Fixture setup only: give the official auditor a nonempty authenticated
+/// baseline before the separate production-lifecycle soak starts. Refuses to
+/// alter an existing nonempty database and never prints response credentials.
+#[test]
+#[ignore = "explicitly provisioned fresh pinned local immudb TLS fixture only"]
+fn prepare_soak_fixture() {
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let signing_pin = digest(&input("SMALLAIOS_AUDIT_E2E_STATE_PIN"));
+    let local = tempfile::TempDir::new().expect("private fixture setup state");
+    audit_export_runtime::ensure_directory(local.path()).unwrap();
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: "smallaios_audit".into(),
+        trust_store_path: input("SMALLAIOS_AUDIT_E2E_CA_PEM"),
+        server_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_TLS_PIN"),
+        state_signing_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_STATE_PIN"),
+        state_path: local
+            .path()
+            .join("fixture-anchor.bin")
+            .display()
+            .to_string(),
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let stream = connect_immudb(&config).expect("pinned native TLS fixture preparation");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let token = fixture_database(&mut transport, &token);
+    let mut store = audit_export_runtime::FilesystemStateStore::new(&config.state_path);
+    let client = ImmudbClient::new(&mut transport, &mut store, token, config.database);
+    let mut writer = VerifiedWriter::open(client, signing_pin)
+        .expect_sanitized("authenticate empty fixture database");
+    assert_eq!(
+        writer.observed_tx_id(),
+        0,
+        "fixture preparation requires an empty database"
+    );
+    let state = writer
+        .write(vec![KeyValue {
+            key: b"fixture/official-audit-baseline".to_vec(),
+            value: b"smallaios immutable fixture baseline v1".to_vec(),
+            metadata: None,
+        }])
+        .expect_sanitized("write and persist verified fixture baseline");
+    assert_eq!(state.tx_id, 1);
+    println!("SOAK_BASELINE_READY database=smallaios_audit tx_id=1; authenticated setup only");
+}
+
+/// Exactly 10,000 original records paced over five real monotonic minutes.
+/// This checks every committed key/value digest, not only the final state.
+/// The fixture runner separately executes the pinned official immuclient audit.
+#[test]
+#[ignore = "five real minutes and explicitly provisioned pinned local immudb TLS fixture"]
+fn production_soak_10000_records_over_five_minutes() {
+    const RECORDS: usize = 10_000;
+    const DURATION: Duration = Duration::from_secs(5 * 60);
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
+    let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
+    let state_pin = input("SMALLAIOS_AUDIT_E2E_STATE_PIN");
+    let _ = digest(&tls_pin);
+    let signing_pin = digest(&state_pin);
+    let data = tempfile::TempDir::new().expect("isolated soak data root");
+    audit_export_runtime::ensure_directory(data.path()).unwrap();
+    let exporter = data.path().join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(&trust, &ca);
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: "smallaios_audit".into(),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: tls_pin,
+        state_signing_pubkey_fingerprint: state_pin,
+        batch_size: 100,
+        batch_interval_ms: 1000,
+        backoff_initial_ms: 100,
+        backoff_cap_ms: 1000,
+        include_actions: vec!["auth_login".into()],
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let stream = connect_immudb(&config).expect("pinned native TLS soak fixture");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let token = fixture_database(&mut transport, &token);
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+    let mut oracle_store = NoWrites;
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut oracle_store,
+        token.clone(),
+        config.database.clone(),
+    );
+    let initial = oracle
+        .current_state()
+        .expect_sanitized("soak initial signed state");
+    assert_eq!(initial.db, config.database);
+    verify_signed_state(&initial, &signing_pin).expect("independent initial signing identity");
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    let host = host_id(data.path());
+    assert!(!Path::new(&config.state_path).exists());
+    let started = Instant::now();
+    let mut next_progress = 60;
+    for index in 0..RECORDS {
+        // Last record is injected no earlier than exactly five real minutes.
+        let due = Duration::from_nanos(
+            (DURATION.as_nanos() * (index + 1) as u128 / RECORDS as u128) as u64,
+        );
+        if let Some(delay) = due.checked_sub(started.elapsed()) {
+            std::thread::sleep(delay);
+        }
+        emit_login(&mut runtime, &format!("soak-{index:05}"));
+        if started.elapsed().as_secs() >= next_progress {
+            let current = status(&mut runtime);
+            assert!(
+                !current.contains("HALT"),
+                "sanitized soak status: {current}"
+            );
+            println!(
+                "soak progress: {}/{} records, {} real seconds, {}",
+                index + 1,
+                RECORDS,
+                started.elapsed().as_secs(),
+                current.lines().last().unwrap_or("status missing")
+            );
+            next_progress += 60;
+        }
+    }
+    assert!(started.elapsed() >= DURATION);
+
+    // AuthLogin append has completed before returning, but a worker self-event
+    // may currently be appended. Read only complete lines of this snapshot.
+    let text = fs::read_to_string(data.path().join("audit/log.jsonl")).unwrap();
+    let complete = &text[..=text.rfind('\n').expect("complete local records")];
+    let mut expected = BTreeMap::new();
+    let mut last_key = Vec::new();
+    let mut originals = 0;
+    for (index, line) in complete.lines().enumerate() {
+        let object = json::decode(line.as_bytes()).unwrap();
+        if action(&object) != "auth_login" {
+            continue;
+        }
+        let who = object.get("who").and_then(Json::as_str).unwrap();
+        assert!(
+            who.contains(&format!(":soak-{originals:05}@tty/session:")),
+            "ordered unique source records"
+        );
+        let (key, value) = expected_login((index + 1) as u64, host, line, &object);
+        let mut encoded_key = vec![0];
+        encoded_key.extend_from_slice(&key);
+        let mut encoded_value = vec![0];
+        encoded_value.extend_from_slice(&value);
+        assert!(expected
+            .insert(
+                encoded_key.clone(),
+                (sha256(&encoded_value), encoded_value.len())
+            )
+            .is_none());
+        last_key = encoded_key;
+        originals += 1;
+    }
+    assert_eq!(originals, RECORDS);
+
+    // A signed committed transaction containing the final FIFO entry proves
+    // the queue drained; the exhaustive set comparison below detects loss.
+    let drain_started = Instant::now();
+    let mut last_checked = 0;
+    let final_state = loop {
+        let candidate = saved(&config, &signing_pin);
+        if candidate.tx_id != last_checked {
+            last_checked = candidate.tx_id;
+            let response = oracle
+                .verifiable_tx_by_id(candidate.tx_id, candidate.tx_id)
+                .expect_sanitized("soak drain transaction");
+            let tx = response.tx.as_ref().unwrap();
+            assert_eq!(verify_tx(tx).unwrap().as_slice(), candidate.tx_hash);
+            if tx.entries.iter().any(|entry| entry.key == last_key) {
+                break candidate;
+            }
+        }
+        assert!(
+            drain_started.elapsed() < WAIT_LIMIT,
+            "soak final entry did not persist"
+        );
+        let current = status(&mut runtime);
+        assert!(
+            !current.contains("HALT"),
+            "sanitized soak status: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(runtime);
+    assert_eq!(saved(&config, &signing_pin), final_state);
+    let all = records(data.path());
+    assert_eq!(
+        all.iter()
+            .filter(|(_, row)| action(row) == "auth_login")
+            .count(),
+        RECORDS
+    );
+    assert!(all.iter().all(|(_, row)| ![
+        "audit_export_overflow",
+        "audit_export_proof_failure",
+        "audit_export_rollback_suspected",
+        "audit_export_decode_failure",
+    ]
+    .contains(&action(row))));
+    assert!(all.iter().all(|(line, _)| !line.contains(&token)));
+    let mut verified_entries = 0;
+    let mut previous_alh = initial.tx_hash.clone();
+    for tx_id in initial.tx_id + 1..=final_state.tx_id {
+        let response = oracle
+            .verifiable_tx_by_id(tx_id, tx_id)
+            .expect_sanitized("read every soak transaction");
+        let tx = response.tx.as_ref().unwrap();
+        let header = tx.header.as_ref().unwrap();
+        assert_eq!(header.id, tx_id);
+        assert_eq!(
+            header.prev_alh, previous_alh,
+            "complete read-back ALH chain"
+        );
+        let alh = verify_tx(tx).expect("soak transaction Eh and ALH");
+        previous_alh = alh.to_vec();
+        verify_signed_state(
+            &ImmutableState {
+                db: config.database.clone(),
+                tx_id,
+                tx_hash: alh.to_vec(),
+                signature: response.signature,
+            },
+            &signing_pin,
+        )
+        .expect("independent signature for every soak transaction");
+        oracle
+            .verify_consistency(
+                response.dual_proof.as_ref().unwrap(),
+                tx_id,
+                tx_id,
+                &alh,
+                &alh,
+            )
+            .expect_sanitized("soak transaction identity proof");
+        for entry in &tx.entries {
+            let (value_hash, value_len) = expected
+                .remove(&entry.key)
+                .expect("exactly one requested key, no unrelated write");
+            assert_eq!(entry.h_value, value_hash);
+            assert_eq!(entry.v_len as usize, value_len);
+            verified_entries += 1;
+        }
+    }
+    assert_eq!(
+        previous_alh, final_state.tx_hash,
+        "read-back chain reaches saved authenticated anchor"
+    );
+    assert_eq!(verified_entries, RECORDS);
+    assert!(
+        expected.is_empty(),
+        "all requested records committed exactly once in this fault-free run"
+    );
+    let batches = (final_state.tx_id - initial.tx_id) as usize;
+    assert_self_events(data.path(), &final_state, batches);
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    drop(runtime); // real full-chain replay and trusted-state resume
+    assert_eq!(host_id(data.path()), host);
+    assert_eq!(saved(&config, &signing_pin), final_state);
+    println!("SOAK_VERIFIED database=smallaios_audit records={verified_entries} batches={batches} elapsed_seconds={} final_tx_id={}",
+        started.elapsed().as_secs(), final_state.tx_id);
+    println!("Pinned immuclient audit is a separate required fixture-runner step, not inferred from this Rust result.");
+}
+
+/// Explicitly authorized defensive test, never run against an existing fixture.
+/// The separate runner creates the only eligible container and private data root.
+#[test]
+#[ignore = "requires new disposable owned fixture; deliberately changes one backed-up AHT bit"]
+fn production_detects_disposable_tree_tamper() {
+    let fixture = DisposableFixture::from_runner();
+    let port = fixture.port();
+    let data = fixture.root.join("client");
+    assert!(!data.exists(), "a new test client is mandatory");
+    audit_export_runtime::ensure_directory(&data).unwrap();
+    let exporter = data.join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let signing_pin = digest(&input("SMALLAIOS_AUDIT_E2E_STATE_PIN"));
+    let mut config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: "defaultdb".into(),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: input("SMALLAIOS_AUDIT_E2E_CA_PEM"),
+        server_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_TLS_PIN"),
+        state_signing_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_STATE_PIN"),
+        batch_size: 1,
+        batch_interval_ms: 100,
+        backoff_initial_ms: 100,
+        backoff_cap_ms: 1000,
+        buffer_bytes: 1024 * 1024,
+        include_actions: vec!["auth_login".into()],
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let stream = connect_immudb(&config).expect("native TLS to new disposable fixture");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let mut no_writes = NoWrites;
+    let initial = ImmudbClient::new(
+        &mut transport,
+        &mut no_writes,
+        token.clone(),
+        config.database.clone(),
+    )
+    .current_state()
+    .expect_sanitized("authenticate empty disposable fixture");
+    verify_signed_state(&initial, &signing_pin).unwrap();
+    assert_eq!(initial.tx_id, 0, "refuse any previously used database");
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+
+    // These two transactions are real production Ring -> tap -> worker writes.
+    let mut runtime = audit_export_runtime::start_configured_at(&data)
+        .unwrap()
+        .unwrap();
+    wait_status(&mut runtime, |s| {
+        s.contains("last_result=ready") || s.contains("last_result=running")
+    });
+    emit_login(&mut runtime, "tamper-first");
+    wait_status(&mut runtime, |s| successful_tx(s) == Some(1));
+    let first = saved(&config, &signing_pin);
+    emit_login(&mut runtime, "tamper-second");
+    wait_status(&mut runtime, |s| successful_tx(s) == Some(2));
+    let anchor = saved(&config, &signing_pin);
+    assert_self_events(&data, &anchor, 2);
+    drop(runtime);
+    let saved_before = fs::read(&config.state_path).unwrap();
+    private_write(&fixture.root.join("local-state.before.bin"), &saved_before);
+
+    // One other fixture writer creates a real forward history for boot checking,
+    // without advancing the production client's persisted tx2 anchor.
+    let mut seed_store =
+        audit_export_runtime::FilesystemStateStore::new(fixture.root.join("fixture-writer.bin"));
+    let client = ImmudbClient::new(
+        &mut transport,
+        &mut seed_store,
+        token.clone(),
+        config.database.clone(),
+    );
+    let mut writer =
+        VerifiedWriter::open(client, signing_pin).expect_sanitized("fixture-only writer boot");
+    let target = writer
+        .write(vec![KeyValue {
+            key: b"fixture/forward-history".to_vec(),
+            value: b"one known transaction outside production saved anchor".to_vec(),
+            metadata: None,
+        }])
+        .expect_sanitized("verified fixture-only forward transaction");
+    assert_eq!(target.tx_id, 3);
+    drop(writer);
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut no_writes,
+        token,
+        config.database.clone(),
+    );
+    let honest = oracle
+        .verifiable_tx_by_id(3, 2)
+        .expect_sanitized("honest forward proof control");
+    let proof = honest.dual_proof.as_ref().unwrap();
+    assert_eq!(proof.source_tx_header.as_ref().unwrap().bl_tx_id, 1);
+    assert_eq!(proof.target_tx_header.as_ref().unwrap().bl_tx_id, 2);
+    let alhs: [[u8; 32]; 3] = [
+        first.tx_hash.as_slice().try_into().unwrap(),
+        anchor.tx_hash.as_slice().try_into().unwrap(),
+        target.tx_hash.as_slice().try_into().unwrap(),
+    ];
+    oracle
+        .verify_consistency(proof, 2, 3, &alhs[1], &alhs[2])
+        .expect_sanitized("honest signed history must verify before mutation");
+    assert_eq!(
+        proof.consistency_proof,
+        vec![
+            merkle_leaf(&alhs[0]).to_vec(),
+            merkle_leaf(&alhs[1]).to_vec()
+        ]
+    );
+    assert_eq!(
+        proof.last_inclusion_proof,
+        vec![merkle_leaf(&alhs[0]).to_vec()]
+    );
+    drop(oracle);
+    drop(transport);
+
+    fixture.stop();
+    let changed_leaf = mutate_owned_first_tree_leaf(&fixture, &alhs);
+    fixture.docker(&["start"]);
+    let port = fixture.port(); // Docker may choose a new loopback port on restart.
+    config.endpoint = format!("https://localhost:{port}");
+    let started = Instant::now();
+    let stream = loop {
+        if let Ok(stream) = connect_immudb(&config) {
+            break stream;
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "disposable fixture restart timeout"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    // Only isolated test files are refreshed while Management is stopped.
+    fs::write(&config.token_path, token.as_bytes()).unwrap();
+    fs::write(exporter.join("immudb.toml"), config.to_toml_string()).unwrap();
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut no_writes,
+        token,
+        config.database.clone(),
+    );
+    let current = oracle
+        .current_state()
+        .expect_sanitized("signed state after tree-only change");
+    verify_signed_state(&current, &signing_pin).unwrap();
+    assert_eq!(current.tx_id, target.tx_id);
+    assert_eq!(current.tx_hash, target.tx_hash);
+    let changed = oracle
+        .verifiable_tx_by_id(3, 2)
+        .expect_sanitized("server must return a proof, not a storage error");
+    assert_eq!(
+        changed.tx, honest.tx,
+        "transaction contents and committed header are unchanged"
+    );
+    assert_eq!(verify_tx(changed.tx.as_ref().unwrap()).unwrap(), alhs[2]);
+    verify_signed_state(
+        &ImmutableState {
+            db: config.database.clone(),
+            tx_id: 3,
+            tx_hash: alhs[2].to_vec(),
+            signature: changed.signature.clone(),
+        },
+        &signing_pin,
+    )
+    .unwrap();
+    let mut expected = honest.dual_proof.unwrap();
+    expected.consistency_proof[0] = changed_leaf.to_vec();
+    expected.last_inclusion_proof[0] = changed_leaf.to_vec();
+    assert_eq!(
+        changed.dual_proof.as_ref(),
+        Some(&expected),
+        "only the selected persisted node enters the two proof terms"
+    );
+    let error = oracle.verify_consistency(
+        changed.dual_proof.as_ref().unwrap(),
+        2,
+        3,
+        &alhs[1],
+        &alhs[2],
+    );
+    assert!(
+        matches!(
+            error,
+            Err(ClientError::VerificationAt {
+                stage: VerificationStage::Consistency,
+                error: VerifyError::Mismatch,
+            })
+        ),
+        "the controlled tree change must be a consistency mismatch"
+    );
+
+    // The real lifecycle now performs the same authenticated startup check.
+    let mut runtime = audit_export_runtime::start_configured_at(&data)
+        .unwrap()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        let observed = status(&mut runtime);
+        if observed.contains("HALT: bootstrap verification") {
+            break;
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "expected proof halt; sanitized status: {observed}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    emit_login(&mut runtime, "tamper-must-stay-local");
+    std::thread::sleep(Duration::from_millis(1200)); // Beyond the configured retry cap.
+    assert!(status(&mut runtime).contains("HALT: bootstrap verification"));
+    drop(runtime);
+    assert_eq!(fs::read(&config.state_path).unwrap(), saved_before);
+    assert_eq!(saved(&config, &signing_pin), anchor);
+    let all = records(&data);
+    let failures: Vec<_> = all
+        .iter()
+        .filter(|(_, record)| action(record) == "audit_export_proof_failure")
+        .collect();
+    assert_eq!(failures.len(), 1, "exactly one durable local proof failure");
+    assert_eq!(failures[0].1.get("code").and_then(Json::as_int), Some(-74));
+    assert_eq!(
+        failures[0]
+            .1
+            .get("extra")
+            .unwrap()
+            .get("failure_reason")
+            .and_then(Json::as_str),
+        Some("consistency")
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|(_, record)| action(record) == "immudb_state")
+            .count(),
+        2
+    );
+    assert_eq!(
+        all.iter()
+            .filter(|(_, record)| action(record) == "audit_export_attempt")
+            .count(),
+        2
+    );
+    assert!(all.iter().all(|(_, record)| ![
+        "audit_export_decode_failure",
+        "audit_export_rollback_suspected"
+    ]
+    .contains(&action(record))));
+    for pair in all.windows(2) {
+        assert_eq!(pair[1].1.get("prev_hash"), pair[0].1.get("hash"));
+    }
+    let after = oracle
+        .current_state()
+        .expect_sanitized("halted exporter must not write");
+    verify_signed_state(&after, &signing_pin).unwrap();
+    assert_eq!(after.tx_id, 3);
+    assert_eq!(after.tx_hash, target.tx_hash);
+    fixture.stop();
+    println!("TAMPER_VERIFIED source_tx_id=2 target_tx_id=3 changed_bits=1 failure_reason=consistency code=-74 saved_state_unchanged=true server_proof_received=true");
+}

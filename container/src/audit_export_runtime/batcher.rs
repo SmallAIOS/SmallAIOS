@@ -1,0 +1,428 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Worker-side scheduling over the SPSC reservoir, without a second queue.
+
+use super::envelope;
+use smallaios_audit_export::handoff::{BatchBudget, BatchTicket, Receiver, Record, SnapshotError};
+use smallaios_audit_export::pipeline::{HaltReason, PipelineConfig, SelfAudit, SendOutcome};
+
+const SNAPSHOT_ATTEMPTS: usize = 3;
+
+#[derive(Debug)]
+pub(super) enum Action {
+    Idle,
+    Dispatch(Vec<Record>),
+    Halted(HaltReason),
+}
+
+pub(super) struct Batcher {
+    receiver: Receiver,
+    config: PipelineConfig,
+    ticket: Option<BatchTicket>,
+    last_tx_id: u64,
+    halt: Option<HaltReason>,
+    backoff_ms: u64,
+    next_attempt_ms: u64,
+    seen_dropped: u64,
+    pending_dropped: u64,
+    last_overflow_ms: Option<u64>,
+}
+
+impl Batcher {
+    pub(super) fn new(receiver: Receiver, config: PipelineConfig, last_tx_id: u64) -> Self {
+        Self {
+            receiver,
+            config,
+            ticket: None,
+            last_tx_id,
+            halt: None,
+            backoff_ms: 0,
+            next_attempt_ms: 0,
+            seen_dropped: 0,
+            pending_dropped: 0,
+            last_overflow_ms: None,
+        }
+    }
+
+    /// Update scheduling without replacing the resident queue or its tickets.
+    pub(super) fn initialize_anchor(&mut self, tx_id: u64) -> Result<(), &'static str> {
+        if self.last_tx_id != 0 || self.ticket.is_some() || self.halt.is_some() {
+            return Err("batcher anchor already active");
+        }
+        self.last_tx_id = tx_id;
+        Ok(())
+    }
+
+    /// An explicit authenticated session reload may clear a remote halt.
+    /// Caller must first check the replacement writer's complete saved anchor
+    /// and authenticated freshness floor against the outgoing writer.
+    pub(super) fn resume_after_reload(&mut self) -> Result<(), &'static str> {
+        if self.ticket.is_some() {
+            return Err("cannot reload with an outstanding batch");
+        }
+        self.halt = None;
+        self.backoff_ms = 0;
+        self.next_attempt_ms = 0;
+        Ok(())
+    }
+
+    /// Update scheduling without replacing the resident queue or its tickets.
+    /// Capacity changes require an explicit lifecycle transition, not a hidden
+    /// second queue or silent discard of the existing pending records.
+    /// A previously scheduled retry keeps its deadline; the new backoff
+    /// policy applies to subsequent failures. Batch size/interval apply on
+    /// the next poll, without disturbing a currently issued RPC.
+    pub(super) fn reconfigure(&mut self, config: PipelineConfig) -> Result<(), &'static str> {
+        if config.buffer_bytes != self.config.buffer_bytes {
+            return Err("buffer capacity change requires exporter lifecycle transition");
+        }
+        if config.batch_size == 0
+            || config.batch_size > 10_000
+            || config.batch_interval_ms == 0
+            || config.backoff_initial_ms == 0
+            || config.backoff_cap_ms < config.backoff_initial_ms
+        {
+            return Err("invalid batch scheduling policy");
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    pub(super) fn poll(&mut self, now_ms: u64) -> Result<Action, SnapshotError> {
+        if let Some(reason) = &self.halt {
+            return Ok(Action::Halted(reason.clone()));
+        }
+        if self.ticket.is_some() || now_ms < self.next_attempt_ms {
+            return Ok(Action::Idle);
+        }
+        let info = match self.receiver.pending_info(SNAPSHOT_ATTEMPTS) {
+            Err(SnapshotError::Busy) => return Ok(Action::Idle),
+            other => other?,
+        };
+        let wire_charge = envelope::pending_wire_charge(&info).ok_or(SnapshotError::Corrupt)?;
+        if info.records == 0
+            || (info.records < u64::from(self.config.batch_size)
+                && wire_charge < envelope::RECORD_WIRE_BUDGET
+                && info
+                    .oldest_age_ms(now_ms)
+                    .is_none_or(|age| age < self.config.batch_interval_ms))
+        {
+            return Ok(Action::Idle);
+        }
+        match self.receiver.begin_batch_bounded(
+            self.config.batch_size as usize,
+            SNAPSHOT_ATTEMPTS,
+            BatchBudget {
+                max_bytes: envelope::RECORD_WIRE_BUDGET,
+                per_record_overhead: envelope::RECORD_WIRE_OVERHEAD,
+            },
+        ) {
+            Ok(Some(batch)) => {
+                self.ticket = Some(batch.ticket);
+                Ok(Action::Dispatch(batch.records))
+            }
+            Ok(None) | Err(SnapshotError::Busy) => Ok(Action::Idle),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve the sole outstanding batch. Success may be passed only after
+    /// VerifiedWriter returns its authenticated, durably persisted state.
+    /// Retry/halt release the copy's ticket without reinsertion or acknowledgement.
+    pub(super) fn resolve(
+        &mut self,
+        now_ms: u64,
+        outcome: SendOutcome,
+    ) -> Result<SelfAudit, &'static str> {
+        let ticket = self.ticket.take().ok_or("no outstanding batch")?;
+        match outcome {
+            SendOutcome::Success { new_tx_id } if new_tx_id > self.last_tx_id => {
+                self.receiver
+                    .acknowledge(ticket)
+                    .map_err(|_| "invalid batch acknowledgement")?;
+                self.last_tx_id = new_tx_id;
+                self.backoff_ms = 0;
+                self.next_attempt_ms = 0;
+                Ok(SelfAudit::AttemptOk)
+            }
+            SendOutcome::Retry { code } => {
+                self.receiver
+                    .release(ticket)
+                    .map_err(|_| "invalid retry ticket")?;
+                self.backoff_ms = if self.backoff_ms == 0 {
+                    self.config.backoff_initial_ms
+                } else {
+                    self.backoff_ms
+                        .saturating_mul(2)
+                        .min(self.config.backoff_cap_ms)
+                };
+                self.next_attempt_ms = now_ms.saturating_add(self.backoff_ms);
+                Ok(SelfAudit::AttemptRetry { code })
+            }
+            other => {
+                self.receiver
+                    .release(ticket)
+                    .map_err(|_| "invalid halt ticket")?;
+                let reason = match other {
+                    SendOutcome::Halt(reason) => reason,
+                    _ => HaltReason::ProofFailure,
+                };
+                self.halt = Some(reason.clone());
+                Ok(SelfAudit::Halted(reason))
+            }
+        }
+    }
+
+    /// Count local reservoir evictions plus rejected new records from the tap.
+    /// A dropped original may still have an already-issued RPC copy in flight.
+    pub(super) fn overflow(
+        &mut self,
+        now_ms: u64,
+        rejected_total: u64,
+    ) -> Result<Option<SelfAudit>, SnapshotError> {
+        let info = match self.receiver.pending_info(SNAPSHOT_ATTEMPTS) {
+            Err(SnapshotError::Busy) => return Ok(None),
+            other => other?,
+        };
+        let total = info.dropped_total.saturating_add(rejected_total);
+        self.pending_dropped = self
+            .pending_dropped
+            .saturating_add(total.saturating_sub(self.seen_dropped));
+        self.seen_dropped = total;
+        if self.pending_dropped == 0
+            || self.last_overflow_ms.is_some_and(|last| {
+                now_ms.saturating_sub(last) < self.config.overflow_log_interval_ms
+            })
+        {
+            return Ok(None);
+        }
+        // SelfAudit's wire counter is u32. Preserve any excess for later
+        // throttled summaries instead of silently truncating a u64 count.
+        let reported = self.pending_dropped.min(u64::from(u32::MAX)) as u32;
+        self.pending_dropped -= u64::from(reported);
+        self.last_overflow_ms = Some(now_ms);
+        Ok(Some(SelfAudit::Overflow { dropped: reported }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smallaios_audit_export::handoff::{self, Producer};
+
+    fn setup(capacity: usize) -> (Producer, Batcher) {
+        let (producer, receiver) = handoff::channel(capacity).unwrap();
+        let config = PipelineConfig {
+            batch_size: 2,
+            batch_interval_ms: 100,
+            buffer_bytes: capacity,
+            backoff_initial_ms: 10,
+            backoff_cap_ms: 40,
+            ..PipelineConfig::default()
+        };
+        (producer, Batcher::new(receiver, config, 0))
+    }
+
+    fn dispatch(b: &mut Batcher, at: u64) -> Vec<Record> {
+        match b.poll(at).unwrap() {
+            Action::Dispatch(records) => records,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn size_time_empty_and_inflight_dispatch_gates() {
+        let (mut p, mut b) = setup(100);
+        assert!(matches!(b.poll(1000).unwrap(), Action::Idle));
+        p.try_append(10, b"a");
+        assert!(matches!(b.poll(109).unwrap(), Action::Idle));
+        assert_eq!(dispatch(&mut b, 110).len(), 1);
+        assert!(matches!(b.poll(1000).unwrap(), Action::Idle));
+        b.resolve(111, SendOutcome::Success { new_tx_id: 1 })
+            .unwrap();
+        p.try_append(120, b"b");
+        p.try_append(120, b"c");
+        assert_eq!(dispatch(&mut b, 120).len(), 2);
+    }
+
+    #[test]
+    fn wire_budget_dispatches_before_count_or_timer_and_ack_covers_only_that_prefix() {
+        use smallaios_audit_export::handoff::{FRAME_BYTES, MAX_PAYLOAD_BYTES};
+        let total = 1000;
+        let (mut producer, mut batcher) = setup(total * (FRAME_BYTES + MAX_PAYLOAD_BYTES));
+        let mut cfg = batcher.config.clone();
+        cfg.batch_size = 10_000;
+        batcher.reconfigure(cfg).unwrap();
+        for ordinal in 0..total {
+            let mut payload = [0; MAX_PAYLOAD_BYTES];
+            payload[..8].copy_from_slice(&(ordinal as u64).to_le_bytes());
+            producer.try_append(0, &payload);
+        }
+        let first = dispatch(&mut batcher, 0);
+        let fitting =
+            envelope::RECORD_WIRE_BUDGET / (MAX_PAYLOAD_BYTES + envelope::RECORD_WIRE_OVERHEAD);
+        assert_eq!(first.len(), fitting);
+        assert!(fitting < total && total < 10_000);
+        assert_eq!(
+            batcher.receiver.pending_info(1).unwrap().records,
+            total as u64
+        );
+        batcher.resolve(0, SendOutcome::Retry { code: -5 }).unwrap();
+        assert!(matches!(batcher.poll(9).unwrap(), Action::Idle));
+        let retry = dispatch(&mut batcher, 10);
+        assert_eq!(retry, first);
+        batcher
+            .resolve(10, SendOutcome::Success { new_tx_id: 1 })
+            .unwrap();
+        assert_eq!(
+            batcher.receiver.pending_info(1).unwrap().records,
+            (total - fitting) as u64
+        );
+        assert!(matches!(batcher.poll(10).unwrap(), Action::Idle));
+        let rest = dispatch(&mut batcher, 100);
+        assert_eq!(rest.len(), total - fitting);
+        assert_eq!(
+            u64::from_le_bytes(rest[0].payload[..8].try_into().unwrap()),
+            fitting as u64
+        );
+        batcher
+            .resolve(100, SendOutcome::Success { new_tx_id: 2 })
+            .unwrap();
+        assert_eq!(batcher.receiver.pending_info(1).unwrap().records, 0);
+    }
+
+    #[test]
+    fn retry_overflow_uses_one_budget_without_resurrecting_old_copy() {
+        let (mut p, mut b) = setup(40); // exactly two 17-byte records
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        let first = dispatch(&mut b, 0);
+        p.try_append(1, b"c");
+        p.try_append(1, b"d");
+        b.resolve(2, SendOutcome::Retry { code: 14 }).unwrap();
+        assert!(matches!(b.poll(11).unwrap(), Action::Idle));
+        let retry = dispatch(&mut b, 12);
+        assert_eq!(
+            retry
+                .iter()
+                .map(|r| r.payload.as_slice())
+                .collect::<Vec<_>>(),
+            [b"c", b"d"]
+        );
+        assert!(retry[0].offset > first[1].offset);
+        let info = b.receiver.pending_info(3).unwrap();
+        assert_eq!(info.bytes, 34);
+        assert_eq!(info.records, 2);
+        assert_eq!(
+            b.overflow(12, 0).unwrap(),
+            Some(SelfAudit::Overflow { dropped: 2 })
+        );
+    }
+
+    #[test]
+    fn success_after_oldest_eviction_never_acknowledges_newer_records() {
+        let (mut p, mut b) = setup(40);
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        dispatch(&mut b, 0);
+        p.try_append(1, b"c");
+        p.try_append(1, b"d");
+        b.resolve(2, SendOutcome::Success { new_tx_id: 1 }).unwrap();
+        let next = dispatch(&mut b, 2);
+        assert_eq!(next[0].payload, b"c");
+        assert_eq!(next[1].payload, b"d");
+    }
+
+    #[test]
+    fn retry_keeps_stable_record_identity_and_backoff_caps_then_resets() {
+        let (mut p, mut b) = setup(100);
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        let expected = dispatch(&mut b, 0);
+        for (now, delay) in [(0, 10), (10, 20), (30, 40), (70, 40)] {
+            if now > 0 {
+                assert_eq!(dispatch(&mut b, now), expected);
+            }
+            b.resolve(now, SendOutcome::Retry { code: 14 }).unwrap();
+            assert_eq!(b.backoff_ms, delay);
+            assert!(matches!(b.poll(now + delay - 1).unwrap(), Action::Idle));
+        }
+        assert_eq!(dispatch(&mut b, 110), expected);
+        b.resolve(111, SendOutcome::Success { new_tx_id: 7 })
+            .unwrap();
+        assert_eq!(b.backoff_ms, 0);
+        assert_eq!(b.last_tx_id, 7);
+        assert!(matches!(b.poll(1000).unwrap(), Action::Idle));
+    }
+
+    #[test]
+    fn halt_and_spurious_success_cannot_acknowledge_resident_records() {
+        let (mut p, mut b) = setup(100);
+        assert!(b.resolve(0, SendOutcome::Success { new_tx_id: 1 }).is_err());
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        dispatch(&mut b, 0);
+        assert_eq!(
+            b.resolve(0, SendOutcome::Success { new_tx_id: 0 }).unwrap(),
+            SelfAudit::Halted(HaltReason::ProofFailure)
+        );
+        assert_eq!(b.receiver.pending_info(3).unwrap().records, 2);
+        assert!(matches!(
+            b.poll(u64::MAX).unwrap(),
+            Action::Halted(HaltReason::ProofFailure)
+        ));
+    }
+
+    #[test]
+    fn live_batch_size_change_preserves_the_queue_and_inflight_ticket() {
+        let (mut p, mut b) = setup(100);
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        p.try_append(0, b"c");
+        let mut cfg = b.config.clone();
+        cfg.batch_size = 1;
+        b.reconfigure(cfg.clone()).unwrap();
+        assert_eq!(dispatch(&mut b, 0)[0].payload, b"a");
+        cfg.batch_size = 2;
+        b.reconfigure(cfg.clone()).unwrap();
+        b.resolve(1, SendOutcome::Success { new_tx_id: 1 }).unwrap();
+        assert_eq!(dispatch(&mut b, 1).len(), 2);
+        cfg.buffer_bytes *= 2;
+        assert!(b.reconfigure(cfg).is_err());
+        assert_eq!(b.receiver.pending_info(3).unwrap().bytes, 34);
+    }
+
+    #[test]
+    fn overflow_summary_is_throttled_and_retains_large_counts() {
+        let (_, mut b) = setup(100);
+        assert_eq!(
+            b.overflow(0, u64::from(u32::MAX) + 2).unwrap(),
+            Some(SelfAudit::Overflow { dropped: u32::MAX })
+        );
+        assert_eq!(b.overflow(59_999, u64::from(u32::MAX) + 2).unwrap(), None);
+        assert_eq!(
+            b.overflow(60_000, u64::from(u32::MAX) + 3).unwrap(),
+            Some(SelfAudit::Overflow { dropped: 3 })
+        );
+        assert_eq!(b.overflow(120_000, u64::from(u32::MAX) + 3).unwrap(), None);
+    }
+
+    #[test]
+    fn policy_change_keeps_existing_retry_deadline_but_caps_next_delay() {
+        let (mut p, mut b) = setup(100);
+        p.try_append(0, b"a");
+        p.try_append(0, b"b");
+        dispatch(&mut b, 0);
+        b.resolve(0, SendOutcome::Retry { code: 14 }).unwrap();
+        let mut cfg = b.config.clone();
+        cfg.backoff_initial_ms = 2;
+        cfg.backoff_cap_ms = 4;
+        b.reconfigure(cfg).unwrap();
+        assert!(matches!(b.poll(9).unwrap(), Action::Idle));
+        dispatch(&mut b, 10);
+        b.resolve(10, SendOutcome::Retry { code: 14 }).unwrap();
+        assert_eq!(b.backoff_ms, 4);
+        assert_eq!(b.next_attempt_ms, 14);
+    }
+}

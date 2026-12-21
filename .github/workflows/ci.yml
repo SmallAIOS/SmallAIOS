@@ -15,6 +15,60 @@ env:
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
 jobs:
+  container-audit-feature-off:
+    name: Container Audit Export Feature Off
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Test feature exclusion checker
+        run: python3 scripts/test_check_audit_export_disabled.py
+      - name: Build container without optional features
+        run: cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features
+      - name: Verify excluded dependencies and linked code
+        run: python3 scripts/check_audit_export_disabled.py --binary target/debug/smallaios-container
+      - name: Exercise feature-off container boot tests
+        run: cargo test --locked -p smallaios-container --no-default-features --test integration_boot
+
+  container-audit-runtime-off:
+    name: Container Audit Export Runtime Off
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Exercise real missing and disabled configuration startup
+        # D21 permits the bounded enablement-config read, but no other setup.
+        run: >-
+          cargo test --locked -p smallaios-container --bin smallaios-container
+          --no-default-features --features audit-export
+          audit_export_runtime::management::tests::real_startup_gate_missing_or_disabled_config_leaves_other_files_untouched
+          -- --exact
+      - name: Verify disabled lifecycle skips exporter resources
+        run: >-
+          cargo test --locked -p smallaios-container --bin smallaios-container
+          --no-default-features --features audit-export
+          audit_export_runtime::lifecycle::tests::disabled_skips_validation_identity_queue_thread_tap_and_resources
+          -- --exact
+      - name: Measure zero allocations after disabled configuration is known
+        run: >-
+          cargo test --locked -p smallaios-container --bin smallaios-container
+          --no-default-features --features audit-export
+          audit_export_runtime::allocation_tests::disabled_runtime_gate_allocates_nothing_and_leaves_hostile_resources_untouched
+          -- --exact
+      - name: Build feature-on container and verify health-check startup bypass
+        run: |
+          cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
+          target/debug/smallaios-container --health-check
+
   immudb-schema-pin:
     name: ImmuDB Schema Pin
     runs-on: ubuntu-latest
@@ -1432,7 +1486,7 @@ jobs:
     name: Change Gates
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
+    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
     if: github.event_name == 'pull_request'
     steps:
       - name: All gates passed

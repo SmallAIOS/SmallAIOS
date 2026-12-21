@@ -19,7 +19,8 @@
 //! For each `unary_call`:
 //!
 //! 1. If this is the first call on the connection, write the
-//!    HTTP/2 connection preface and an empty SETTINGS frame.
+//!    HTTP/2 connection preface and SETTINGS disabling dynamic
+//!    header tables and server push.
 //! 2. Build the request HEADERS block via
 //!    `net::http2::hpack::encode_block` with the four
 //!    pseudo-headers (`:method POST`, `:scheme https`,
@@ -173,7 +174,7 @@ pub fn map_tls_error(e: TlsClientError) -> TransportError {
 /// caller bug rather than operator error. A bracketed IPv6 literal
 /// (`https://[::1]:3322`) keeps its brackets stripped so the host
 /// can be fed to `TcpStream::connect` and the SNI check.
-fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
+pub(super) fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
     let rest = endpoint
         .strip_prefix("https://")
         .ok_or(TransportError::ConnectFailed)?;
@@ -210,7 +211,7 @@ fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
 /// Decode the operator's 64-hex-char pinned SPKI fingerprint.
 /// `Config::validate` already enforces the length and alphabet, so
 /// a failure here means the caller skipped validation.
-fn parse_fingerprint(hex: &str) -> Result<[u8; 32], TransportError> {
+pub(super) fn parse_fingerprint(hex: &str) -> Result<[u8; 32], TransportError> {
     if hex.len() != 64 {
         return Err(TransportError::TlsHandshake);
     }
@@ -266,19 +267,65 @@ fn trust_store_permissions_ok(mode: u32) -> bool {
     mode & 0o137 == 0
 }
 
-#[cfg(unix)]
-fn check_trust_store_permissions(path: &str) -> Result<(), TransportError> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|_| TransportError::ConnectFailed)?;
-    if !trust_store_permissions_ok(meta.permissions().mode()) {
+/// Read and validate only local trust material; never performs DNS or socket
+/// work. Startup preflight and each actual TLS connection share this loader.
+/// File checks apply to the same no-follow descriptor whose bytes are read.
+pub(super) fn load_trust_store(config: &Config) -> Result<TrustStore, TransportError> {
+    const MAX_TRUST_STORE_BYTES: u64 = 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(&config.trust_store_path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            TransportError::ConnectFailed
+        } else {
+            TransportError::TlsHandshake
+        }
+    })?;
+    let metadata = file.metadata().map_err(|_| TransportError::TlsHandshake)?;
+    if !metadata.is_file() || metadata.len() > MAX_TRUST_STORE_BYTES {
         return Err(TransportError::TlsHandshake);
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_trust_store_permissions(_path: &str) -> Result<(), TransportError> {
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Public CA bundles may be provisioned by root or this process's UID,
+        // but must not be writable through another untrusted owner's account.
+        // SAFETY: geteuid has no arguments, cannot fail and retains no memory.
+        let uid = unsafe { libc::geteuid() };
+        if !trust_store_permissions_ok(metadata.mode())
+            || metadata.mode() & 0o7000 != 0
+            || metadata.nlink() != 1
+            || ![0, uid].contains(&metadata.uid())
+        {
+            return Err(TransportError::TlsHandshake);
+        }
+    }
+    let mut pem = String::new();
+    file.take(MAX_TRUST_STORE_BYTES + 1)
+        .read_to_string(&mut pem)
+        .map_err(|_| TransportError::TlsHandshake)?;
+    if pem.len() as u64 > MAX_TRUST_STORE_BYTES {
+        return Err(TransportError::TlsHandshake);
+    }
+    let mut trust = TrustStore::from_pem(&pem).map_err(|_| TransportError::TlsHandshake)?;
+    let pin = parse_fingerprint(&config.server_pubkey_fingerprint)?;
+    // The verifier pins the CA anchor's complete DER hash, not SPKI or an
+    // arbitrary leaf. A pin absent from the loaded CA set cannot validate any
+    // connection and is a locally decidable configuration error.
+    if !trust
+        .anchors()
+        .iter()
+        .any(|anchor| anchor.fingerprint == pin)
+    {
+        return Err(TransportError::TlsHandshake);
+    }
+    trust.set_pin(pin);
+    Ok(trust)
 }
 
 /// Open a TLS 1.3 connection to the configured immudb endpoint
@@ -287,7 +334,7 @@ fn check_trust_store_permissions(_path: &str) -> Result<(), TransportError> {
 /// Bridges three operator settings into the TLS client:
 /// - `endpoint` → TCP target and SNI name,
 /// - `trust_store_path` → PEM anchor bundle,
-/// - `server_pubkey_fingerprint` → pinned leaf SPKI hash,
+/// - `server_pubkey_fingerprint` → pinned TLS trust-anchor certificate DER hash,
 /// - `require_pqc` → hybrid X25519+ML-KEM-768 enforcement.
 ///
 /// `Config::validate` must have been called first; this function
@@ -308,11 +355,7 @@ fn check_trust_store_permissions(_path: &str) -> Result<(), TransportError> {
 pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
     let (host, port) = parse_endpoint(&config.endpoint)?;
 
-    check_trust_store_permissions(&config.trust_store_path)?;
-    let pem = std::fs::read_to_string(&config.trust_store_path)
-        .map_err(|_| TransportError::ConnectFailed)?;
-    let mut trust = TrustStore::from_pem(&pem).map_err(|_| TransportError::TlsHandshake)?;
-    trust.set_pin(parse_fingerprint(&config.server_pubkey_fingerprint)?);
+    let trust = load_trust_store(config)?;
 
     let verifier = TrustStoreVerifier::new(&trust, now_unix(), false);
     let client_config = ClientConfig {
@@ -333,6 +376,8 @@ pub struct TlsGrpcTransport<S: TlsStreamLike> {
     next_stream_id: u32,
     preface_sent: bool,
     inbound_max_message_len: u32,
+    send_window: i64,
+    peer_initial_window: i64,
 }
 
 impl<S: TlsStreamLike> TlsGrpcTransport<S> {
@@ -346,6 +391,8 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             next_stream_id: 1,
             preface_sent: false,
             inbound_max_message_len: DEFAULT_MAX_MESSAGE_LEN,
+            send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            peer_initial_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
         }
     }
 
@@ -368,8 +415,9 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             return Ok(());
         }
         self.stream.write_all(CONNECTION_PREFACE)?;
-        // Empty SETTINGS — accept the peer's defaults.
-        let settings = build_settings(false, &[]);
+        // The decoder keeps no dynamic table. Advertise that constraint
+        // so peers encode every block independently.
+        let settings = build_settings(false, &[(0x1, 0), (0x2, 0)]);
         self.stream.write_all(&settings)?;
         self.preface_sent = true;
         Ok(())
@@ -459,10 +507,32 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
         all_headers
     }
 
-    /// ACK any incoming SETTINGS (no fields applied; we accept
-    /// defaults).
-    fn handle_settings_frame(&mut self, header: &FrameHeader) -> Result<(), TransportError> {
+    /// Apply the peer's initial stream window and acknowledge SETTINGS.
+    fn handle_settings_frame(
+        &mut self,
+        header: &FrameHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        if header.stream_id != 0 || !payload.len().is_multiple_of(6) {
+            return Err(TransportError::Http2);
+        }
+        if header.flags & flags::ACK != 0 && !payload.is_empty() {
+            return Err(TransportError::Http2);
+        }
         if header.flags & flags::ACK == 0 {
+            for pair in payload.chunks_exact(6) {
+                let id = u16::from_be_bytes([pair[0], pair[1]]);
+                let value = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+                if id == 0x4 {
+                    if value > 0x7fff_ffff {
+                        return Err(TransportError::Http2);
+                    }
+                    self.peer_initial_window = i64::from(value);
+                }
+                if id == 0x5 && !(16_384..=16_777_215).contains(&value) {
+                    return Err(TransportError::Http2);
+                }
+            }
             let ack = build_settings(true, &[]);
             self.write_all(&ack)?;
         }
@@ -493,6 +563,9 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             return Err(TransportError::Http2);
         }
         let end_stream = header.flags & flags::END_STREAM != 0;
+        if header.flags & flags::END_HEADERS == 0 {
+            return Err(TransportError::Http2);
+        }
         let decoded = decode_block(payload).map_err(|_| TransportError::Http2)?;
         let mapped: Vec<GrpcHeader> = decoded
             .into_iter()
@@ -546,6 +619,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
         // a non-trivial DATA frame.
         if header.length > 0 {
             self.write_all(&build_window_update(0, header.length))?;
+            self.write_all(&build_window_update(state.stream_id, header.length))?;
         }
         Ok(FrameOutcome::Continue)
     }
@@ -560,7 +634,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
     ) -> Result<FrameOutcome, TransportError> {
         match header.frame_type {
             FrameType::Settings => {
-                self.handle_settings_frame(header)?;
+                self.handle_settings_frame(header, payload)?;
                 Ok(FrameOutcome::Continue)
             }
             FrameType::Ping => {
@@ -568,8 +642,12 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                 Ok(FrameOutcome::Continue)
             }
             FrameType::WindowUpdate => {
-                // Ignore — flow-control credits are tracked but
-                // we never request more than the default window.
+                let increment = window_increment(payload)?;
+                if header.stream_id == 0 {
+                    add_window(&mut self.send_window, increment)?;
+                } else if header.stream_id > state.stream_id || header.stream_id.is_multiple_of(2) {
+                    return Err(TransportError::Http2);
+                }
                 Ok(FrameOutcome::Continue)
             }
             FrameType::GoAway => Err(TransportError::Http2),
@@ -613,6 +691,75 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             trailers,
         })
     }
+
+    /// Split a request into legal DATA frames and honor both flow-control
+    /// windows, including updates received while a large request is sent.
+    fn send_body(&mut self, stream_id: u32, body: &[u8]) -> Result<(), TransportError> {
+        let mut stream_window = self.peer_initial_window;
+        let mut sent = 0;
+        let mut payload = Vec::new();
+        while sent < body.len() {
+            if self.send_window <= 0 || stream_window <= 0 {
+                let header = self.read_frame(&mut payload)?;
+                match header.frame_type {
+                    FrameType::Settings => {
+                        let old = self.peer_initial_window;
+                        self.handle_settings_frame(&header, &payload)?;
+                        let adjusted = stream_window + self.peer_initial_window - old;
+                        if adjusted > 0x7fff_ffff {
+                            return Err(TransportError::Http2);
+                        }
+                        stream_window = adjusted;
+                    }
+                    FrameType::WindowUpdate => {
+                        let increment = window_increment(&payload)?;
+                        if header.stream_id == 0 {
+                            add_window(&mut self.send_window, increment)?;
+                        } else if header.stream_id == stream_id {
+                            add_window(&mut stream_window, increment)?;
+                        } else if header.stream_id > stream_id || header.stream_id.is_multiple_of(2)
+                        {
+                            return Err(TransportError::Http2);
+                        }
+                    }
+                    FrameType::Ping => self.handle_ping_frame(&header, &payload)?,
+                    _ => return Err(TransportError::Http2),
+                }
+                continue;
+            }
+            let count = (body.len() - sent)
+                .min(16_384)
+                .min(self.send_window as usize)
+                .min(stream_window as usize);
+            let end = sent + count;
+            self.write_all(&build_data(stream_id, &body[sent..end], end == body.len()))?;
+            self.send_window -= count as i64;
+            stream_window -= count as i64;
+            sent = end;
+        }
+        if body.is_empty() {
+            self.write_all(&build_data(stream_id, &[], true))?;
+        }
+        Ok(())
+    }
+}
+
+fn window_increment(payload: &[u8]) -> Result<u32, TransportError> {
+    let raw: [u8; 4] = payload.try_into().map_err(|_| TransportError::Http2)?;
+    let increment = u32::from_be_bytes(raw) & 0x7fff_ffff;
+    if increment == 0 {
+        return Err(TransportError::Http2);
+    }
+    Ok(increment)
+}
+
+fn add_window(window: &mut i64, increment: u32) -> Result<(), TransportError> {
+    let updated = *window + i64::from(increment);
+    if updated > 0x7fff_ffff {
+        return Err(TransportError::Http2);
+    }
+    *window = updated;
+    Ok(())
 }
 
 impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
@@ -622,6 +769,10 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
         headers: &[GrpcHeader],
         body: &[u8],
     ) -> Result<UnaryResponse, TransportError> {
+        // Refuse before sending even a partial request on the connection.
+        if body.len() > DEFAULT_MAX_MESSAGE_LEN as usize + PREFIX_LEN {
+            return Err(TransportError::Http2);
+        }
         self.send_preface().map_err(map_io)?;
 
         let stream_id = self.allocate_stream_id();
@@ -635,14 +786,10 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
             .map_err(|_| TransportError::Http2)?;
         self.write_all(&build_headers(stream_id, &block, false, true))?;
 
-        // DATA with END_STREAM.
-        if body.len() > MAX_FRAME_PAYLOAD {
-            return Err(TransportError::Http2);
-        }
         stream_state
             .send_data(true)
             .map_err(|_| TransportError::Http2)?;
-        self.write_all(&build_data(stream_id, body, true))?;
+        self.send_body(stream_id, body)?;
 
         self.read_unary_response(ResponseState {
             stream_id,
@@ -771,6 +918,170 @@ mod tests {
         assert!(t.stream.write_buf.starts_with(CONNECTION_PREFACE));
         assert_eq!(resp.grpc_status(), 0);
         assert_eq!(resp.body, b"hello");
+        assert!(t.stream.write_buf[CONNECTION_PREFACE.len()..]
+            .starts_with(&build_settings(false, &[(1, 0), (2, 0)])));
+    }
+
+    fn written_frames(stream: &MockStream) -> Vec<(FrameHeader, Vec<u8>)> {
+        let mut cursor = CONNECTION_PREFACE.len();
+        let mut frames = Vec::new();
+        while cursor < stream.write_buf.len() {
+            let header = FrameHeader::parse(&stream.write_buf[cursor..cursor + 9]).unwrap();
+            cursor += 9;
+            let end = cursor + header.length as usize;
+            frames.push((header, stream.write_buf[cursor..end].to_vec()));
+            cursor = end;
+        }
+        frames
+    }
+
+    #[test]
+    fn large_request_fragments_and_waits_for_both_send_windows() {
+        let mut inbound = build_window_update(0, 65_535);
+        inbound.extend(build_window_update(1, 65_535));
+        inbound.extend(canned_unary_response(1, b"ok", "0"));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        let body = vec![0xa5; 96 * 1024];
+        transport.unary_call("/service/method", &[], &body).unwrap();
+        let frames = written_frames(&transport.stream);
+        let data: Vec<_> = frames
+            .iter()
+            .filter(|(header, _)| header.frame_type == FT::Data)
+            .collect();
+        assert!(data.len() > 1);
+        assert!(data.iter().all(|(header, _)| header.length <= 16_384));
+        assert!(data[..data.len() - 1]
+            .iter()
+            .all(|(header, _)| header.flags & flags::END_STREAM == 0));
+        assert_ne!(data.last().unwrap().0.flags & flags::END_STREAM, 0);
+        assert_eq!(
+            data.iter()
+                .flat_map(|(_, payload)| payload.iter().copied())
+                .collect::<Vec<_>>(),
+            body
+        );
+        assert_eq!(transport.send_window, 2 * 65_535 - body.len() as i64);
+    }
+
+    #[test]
+    fn response_replenishes_stream_and_connection_windows() {
+        let mut inbound = build_headers(
+            1,
+            &encode_block(&[HpackHeader {
+                name: ":status".into(),
+                value: "200".into(),
+            }]),
+            false,
+            true,
+        );
+        for _ in 0..5 {
+            inbound.extend(build_data(1, &[7; 16_384], false));
+        }
+        inbound.extend(build_headers(
+            1,
+            &encode_block(&[HpackHeader {
+                name: "grpc-status".into(),
+                value: "0".into(),
+            }]),
+            true,
+            true,
+        ));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        assert_eq!(
+            transport
+                .unary_call("/service/method", &[], &[])
+                .unwrap()
+                .body
+                .len(),
+            5 * 16_384
+        );
+        let frames = written_frames(&transport.stream);
+        for stream in [0, 1] {
+            let updates: Vec<_> = frames
+                .iter()
+                .filter(|(header, _)| {
+                    header.frame_type == FT::WindowUpdate && header.stream_id == stream
+                })
+                .collect();
+            assert_eq!(updates.len(), 5);
+            assert!(updates
+                .iter()
+                .all(|(_, payload)| window_increment(payload).unwrap() == 16_384));
+        }
+    }
+
+    #[test]
+    fn window_updates_reject_zero_overflow_and_future_streams() {
+        for frame in [
+            build_window_update(0, 0),
+            build_window_update(0, 0x7fff_ffff),
+            build_window_update(3, 1),
+            build_window_update(2, 1),
+        ] {
+            let mut transport = TlsGrpcTransport::new(MockStream::new(frame), "localhost");
+            assert_eq!(
+                transport
+                    .unary_call("/service/method", &[], &[])
+                    .unwrap_err(),
+                TransportError::Http2
+            );
+        }
+        let mut window = 0x7fff_ffff;
+        assert_eq!(add_window(&mut window, 1), Err(TransportError::Http2));
+        assert_eq!(window, 0x7fff_ffff);
+    }
+
+    #[test]
+    fn settings_validate_window_frame_size_and_ack_payload() {
+        for frame in [
+            build_settings(false, &[(4, 0x8000_0000)]),
+            build_settings(false, &[(5, 16_383)]),
+            build_settings(false, &[(5, 16_777_216)]),
+            build_settings(true, &[(4, 1)]),
+        ] {
+            let header = FrameHeader::parse(&frame[..9]).unwrap();
+            let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+            assert_eq!(
+                transport.handle_settings_frame(&header, &frame[9..]),
+                Err(TransportError::Http2)
+            );
+        }
+        let frame = build_settings(false, &[(4, 1234), (5, 32_768)]);
+        let header = FrameHeader::parse(&frame[..9]).unwrap();
+        let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+        transport
+            .handle_settings_frame(&header, &frame[9..])
+            .unwrap();
+        assert_eq!(transport.peer_initial_window, 1234);
+    }
+
+    #[test]
+    fn oversized_request_writes_nothing() {
+        let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+        let body = vec![0; DEFAULT_MAX_MESSAGE_LEN as usize + PREFIX_LEN + 1];
+        assert_eq!(
+            transport
+                .unary_call("/service/method", &[], &body)
+                .unwrap_err(),
+            TransportError::Http2
+        );
+        assert!(transport.stream.write_buf.is_empty());
+    }
+
+    #[test]
+    fn settings_delta_cannot_overflow_stalled_stream_window() {
+        // Connection stays stalled while the stream first obtains maximum
+        // credit, then receives a legal SETTINGS value with an illegal sum.
+        let mut inbound = build_window_update(1, 0x7fff_ffff - 65_535);
+        inbound.extend(build_settings(false, &[(4, 65_536)]));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        transport.send_window = 0;
+        assert_eq!(transport.send_body(1, &[1]), Err(TransportError::Http2));
+        assert!(!transport
+            .stream
+            .write_buf
+            .windows(10)
+            .any(|window| window == build_data(1, &[1], true)));
     }
 
     #[test]
@@ -1148,6 +1459,18 @@ mod tests {
     }
 
     #[test]
+    fn audit_protocol_budgets_stay_aligned_with_transport_body_cap() {
+        use smallaios_audit_export::immudb::{MAX_GRPC_MESSAGE_BYTES, MAX_PROTOBUF_MESSAGE_BYTES};
+
+        assert_eq!(MAX_PROTOBUF_MESSAGE_BYTES, DEFAULT_MAX_MESSAGE_LEN as usize);
+        // Outgoing accounting deliberately includes the five-byte prefix in
+        // the same budget; incoming transport permits body cap + prefix.
+        assert_eq!(MAX_GRPC_MESSAGE_BYTES, MAX_PROTOBUF_MESSAGE_BYTES);
+        assert_eq!(PREFIX_LEN, 5);
+        assert!(MAX_GRPC_MESSAGE_BYTES - PREFIX_LEN <= DEFAULT_MAX_MESSAGE_LEN as usize);
+    }
+
+    #[test]
     fn connect_immudb_rejects_empty_trust_store() {
         use std::io::Write as _;
         let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -1296,7 +1619,10 @@ mod tests {
                 &ch,
                 tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
                 &kp,
-                harness::ServerFlightOptions::default(),
+                harness::ServerFlightOptions {
+                    certificate_request: true,
+                    ..Default::default()
+                },
             );
             sock.write_all(&flight.records).unwrap();
             let fin = read_tls_record(&mut sock);

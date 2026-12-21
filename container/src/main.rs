@@ -14,6 +14,8 @@ mod audit_export_runtime;
 mod handlers;
 #[allow(dead_code)]
 mod json;
+#[cfg(feature = "audit-export")]
+mod management_console;
 #[allow(dead_code)]
 mod model_manager;
 #[allow(dead_code)]
@@ -31,11 +33,39 @@ use smallaios_ipc::dataflow_runner::{DataflowRunner, DataflowRunnerConfig};
 use smallaios_onnx_rt::session::{self, Session, SessionConfig};
 
 fn main() {
+    // Explicit standalone mode: no HTTP listener or inference workers start.
+    if std::env::args().any(|a| a == "--management-console") {
+        #[cfg(feature = "audit-export")]
+        {
+            if let Err(error) = audit_export_runtime::run_management_console() {
+                eprintln!("management console: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(feature = "audit-export"))]
+        {
+            eprintln!("management console requires the audit-export build feature");
+            std::process::exit(2);
+        }
+    }
     // Health check mode: quick probe for liveness, then exit.
     if std::env::args().any(|a| a == "--health-check") {
         println!("ok");
         return;
     }
+
+    // Approved D22: absent from feature-off builds, and inactive after one
+    // bounded read of missing/disabled configuration. Unsafe local startup
+    // configuration or audit storage refuses service before HTTP binds.
+    #[cfg(feature = "audit-export")]
+    let _audit_runtime = match audit_export_runtime::start_configured() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("audit-export startup: {error}");
+            std::process::exit(1);
+        }
+    };
 
     println!("SmallAIOS {}", env!("CARGO_PKG_VERSION"));
     println!("Container mode: running as Linux userspace process");

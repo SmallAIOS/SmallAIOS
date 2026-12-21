@@ -1,6 +1,25 @@
 # Verifiable Audit Log — Operator Setup Guide
 
 Status: prototype (`verifiable-audit-log-v1`).
+The container startup, authenticated console, audit tap and verified worker
+are connected. The short production-pipeline live E2E passes, including live
+configuration reload and restarts. The five-minute 10,000-record soak also passes
+with independent pinned-upstream-client auditing. The unchanged nightly runner
+is locally qualified; hosted execution is not claimed. The explicitly authorized
+disposable-tree corruption test passes: a signed but inconsistent proof halts
+export without advancing the saved state. Production Zenoh fingerprint publication
+remains open pending its transport prerequisite. Complete dual-proof walkers pass
+live fixture replay, including long linear tails. Partially indexed histories
+require a supplemental authenticated
+linear proof under design D13, never implicit acceptance. Native TLS
+interoperability under D15 is implemented and live-probed against pinned
+immudb v1.11.0: TLS 1.3, ALPN `h2`, and an empty client Certificate response
+to a valid initial CertificateRequest all succeeded. CA, hostname and
+configured TLS certificate-pin checks remained enforced; a wrong pin failed
+before any RPC. The original OpenSSL-captured fixtures retain their original
+provenance. Native fixture generation is separate from the production-pipeline
+qualification described in [the CI guide](audit-export-ci.md).
+
 This guide assumes you have a SmallAIOS image built with
 `--features audit-export` and an immudb server running off-box.
 
@@ -8,22 +27,47 @@ This guide assumes you have a SmallAIOS image built with
 
 Every audit record produced on a SmallAIOS box is appended to
 the local SHA-3-256 hash chain (`mgmt-audit-log` does this
-unconditionally) and, when the exporter is enabled, also
-shipped to an external immudb instance as a `verifiableSet`.
-The immudb server signs every transaction; the SmallAIOS
+unconditionally). The enabled-exporter path also ships
+records to an external immudb instance as a `verifiableSet`.
+The immudb server signs the returned state; the SmallAIOS
 client verifies the signature against a fingerprint you
 pinned, and persists the new state to
-`/data/audit_export/last_state.bin`.
+`/data/audit_export/last_state.bin`. Setting `enabled=true` through the console
+starts the worker after local preflight succeeds. Normal container startup
+also starts it when the build feature and TOML enablement are both present.
+Invalid local configuration, credentials, saved state or trust storage refuses
+normal startup before HTTP binds; the authenticated console remains available
+to repair an activation failure. Remote connection errors use backoff, while
+proof and authorization failures halt exporting.
+
+Console repair requires readable, syntactically valid TOML and a usable local
+audit log; repair those prerequisites offline if they prevent authentication.
+Only one process may own the local audit log. Stop the normal service before
+launching the standalone management-console mode on the same data volume.
 
 Two integrity fingerprints become visible on every box:
 
 - **Local**: SHA-3-256 chain head of the audit ring.
 - **Remote**: SHA-256 signed state from immudb.
 
-Both are published on `smallaios/metrics/audit_fingerprint`
-and surfaced in the console-monitor `top` header line.
+Production Zenoh publication remains an open integration task. The intended runtime publishes both on
+`smallaios/metrics/audit_fingerprint` and surfaces them in the
+console-monitor `top` header line once the worker is connected.
 
 ## Threat model in one paragraph
+
+Each exported value wraps the original record and two audit-content digests.
+Both cover the existing canonical audit-chain bytes, excluding the record's
+own hash and signature; `local_sha3` must match its existing chain hash.
+`remote_sha256` is SHA-256 of that same byte sequence, not the JSON text or
+immudb's tree digest. Immudb separately commits the complete wrapped value,
+and the verified writer checks that it matches the exact requested key/value.
+Keys are `audit/{host_uuid}/{timestamp_ns:020}/{ordinal:016x}`. The ordinal is
+the local chain's one-based u64 count, restored by complete verified log replay;
+clock rollback and queue replacement do not reuse it. The shared UUID is
+created once in `/data/system.toml`; malformed existing identity fails closed.
+Exporter events carry typed, hash-covered `extra` metadata. Existing records'
+canonical bytes and hashes are unchanged.
 
 An attacker with on-box read/write access can tamper with
 `/data/audit/log.jsonl`, but the local SHA-3 chain detects
@@ -52,6 +96,13 @@ class and refuses to advance silently.
 3. A TLS trust anchor for the server's certificate chain —
    see "TLS prerequisites" below. The SHA-256 of that anchor's
    DER goes into `tls.server_pubkey_fingerprint`.
+4. Configure immudb with an ECDSA-P256 state-signing key.
+   Obtain its public key from the administrator out of band.
+   Set `verification.state_signing_pubkey_fingerprint` to SHA-256
+   of the **65-byte uncompressed SEC1 key** (`04 || X || Y`),
+   not PEM, SPKI DER, or a TLS certificate. The signature uses
+   SHA-256 and DER-encoded `(r, s)`. The TLS and signing keys
+   are separate trust decisions; neither pin replaces the other.
 
 ## TLS prerequisites
 
@@ -81,17 +132,27 @@ checklist:
    X25519+ML-KEM-768 key exchange — only if the endpoint
    supports it; classical fallback is then refused.
 
+The native transport offers and requires ALPN `h2` before sending HTTP/2
+bytes. A valid initial CertificateRequest receives an empty Certificate;
+no client key is loaded and no client identity is asserted. This supports
+immudb's optional certificate request, not mandatory mutual TLS.
+
 ## Step 1 — Drop the token on the box
 
 ```
 ssh root@orin-01
-cat > /data/audit_export/immudb.token <<<'<the-bearer-token>'
+install -d -m 0700 /data/audit_export
+umask 077
+IFS= read -r -s -p 'immudb token: ' audit_token
+printf '%s' "$audit_token" > /data/audit_export/immudb.token
+unset audit_token
 chmod 0600 /data/audit_export/immudb.token
 ```
 
-The loader refuses any mode laxer than 0600. The file MUST
-NOT have a trailing newline; redirect with `printf` if your
-shell adds one.
+Use Bash for this no-echo prompt; the token is not entered as a shell
+command or retained in shell history. The loader requires an owned regular
+file, refuses symlinks/hard links and modes laxer than 0600, and rejects
+leading/trailing whitespace or newlines rather than trimming them.
 
 ## Step 2 — Configure the TOML
 
@@ -107,6 +168,9 @@ database = "smallaios_audit"
 require_pqc = false
 server_pubkey_fingerprint = "<64 hex chars — SHA-256 of anchor DER>"
 trust_store_path = "/data/audit_export/anchors.pem"
+
+[verification]
+state_signing_pubkey_fingerprint = "<64 hex chars — SHA-256 of uncompressed SEC1 signing key>"
 ```
 
 The validator rejects:
@@ -114,6 +178,7 @@ The validator rejects:
 - `enabled = true && endpoint = ""`
 - `enabled = true && server_pubkey_fingerprint = ""`
 - `enabled = true && trust_store_path = ""`
+- `enabled = true && state_signing_pubkey_fingerprint = ""`
 - `endpoint` not starting with `https://`
 - Fingerprint that isn't 64 hex chars
 - `buffer_bytes` outside [1 MiB, 64 MiB]
@@ -121,17 +186,52 @@ The validator rejects:
 - `backoff_cap_ms < backoff_initial_ms`
 - `auth_mode = "mtls"` (v2 deferred — D3 in design.md)
 
-## Step 3 — Verify it's running
+## Step 3 — Inspect the authenticated console
 
-On any TTY logged in as Viewer or above:
+Launch the standalone console from a real input/output TTY:
 
+```sh
+cargo run -p smallaios-container --features audit-export -- --management-console
 ```
+
+An installed feature-enabled binary accepts the same
+`smallaios-container --management-console` argument. This mode starts no
+HTTP listener or inference workers. Builds without `audit-export` refuse
+the argument, and redirected input or output is refused.
+
+Authentication uses `/data/auth/shadow` and the existing login/lockout
+flow. A missing shadow file starts initial Root password setup. Password
+input stays hidden, including between prompts. Every command checks a
+live session and its role/idle deadline; `passwd` changes the current
+account's password. A forced-password-change session permits only
+`passwd`, `whoami`, and logout until the change succeeds. `logout`, `exit`,
+or Ctrl-D revokes the session.
+
+Root, Operator, and Viewer can inspect status; only Root can write
+exporter configuration:
+
+```text
 audit-export status
+audit-export config exporter.batch_size 100
 ```
 
-Should report `enabled=true endpoint=... last=<timestamp>`.
+Configuration values use TOML syntax, for example
+`audit-export config exporter.database 'smallaios_audit'`. Accepted writes
+are validated, persisted, and locally audited. Status reports `endpoint`,
+`enabled`, and the actual worker's `last_result` without reading the bearer-token
+file. A successful transaction ID is reported only after verification and
+durable state save. Batch size, interval, backoff and filters update without
+replacing the pending reservoir. Credential/session reloads authenticate the
+saved anchor again and preserve the outgoing writer's freshness floor.
+`batch_size` is an upper record-count limit: large batches cut earlier at a
+conservative encoded-size bound so the complete request stays within 4 MiB.
 
-The `top` header now carries one of:
+Accounts requiring TOTP fail closed because this console supports
+password authentication only. It provides no physical-presence recovery
+override. Authority comes from the authenticated session, never an
+environment variable or a caller-supplied role string.
+
+After the separate console-monitor integration, the intended `top` header states are:
 
 - `IMMUDB off` — exporter disabled
 - `IMMUDB pending` — enabled, no successful export yet
@@ -143,7 +243,8 @@ The `top` header now carries one of:
 
 ## Step 4 — Verify off-box with `immuclient`
 
-The canonical off-box verifier is immudb's own CLI:
+Once the production pipeline is connected, use immudb's own CLI for
+off-box verification:
 
 ```
 immuclient -d smallaios_audit audit
@@ -187,8 +288,14 @@ old and new token bytes to `<redacted:N>`.
 enabled = false
 ```
 
-After save + apply, the exporter unregisters its tap on
-the audit ring. Local audit logging continues unchanged.
+Applying this setting through the console detaches the tap, stops new dispatch,
+and joins the worker. An already-issued operation may finish. Remaining
+in-memory export records are discarded; their durable local log is retained.
+Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
+
+At normal disabled startup, one bounded TOML read is allowed to discover this
+setting. No exporter queue, tap, worker, timer, host identity, token/state/trust
+load, or socket follows. Health-check mode bypasses even that read.
 
 ## Removing the feature entirely
 

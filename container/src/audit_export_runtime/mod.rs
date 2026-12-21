@@ -23,16 +23,50 @@
 //!   client is a separate follow-on
 //!   (`tls-tcp-client-v1`) that drops in via the trait.
 
+#[cfg(test)]
+mod allocation_tests;
+mod batcher;
+mod config_surface;
+mod envelope;
+mod events;
+mod host_identity;
+mod lifecycle;
+mod local_audit;
+mod management;
+mod reconnect;
+pub(crate) mod secure_dir;
+mod session;
+mod tap;
 pub mod transport;
+mod worker;
 
+use secure_dir::SecureDirectory;
 use smallaios_audit_export::config::{AuthMode, Config};
+use smallaios_audit_export::immudb::atomic_state::{commit_state, AtomicStateBackend};
 use smallaios_audit_export::immudb::state::{
     PersistedState, StateCodecError, StateStore, StateStoreError,
 };
+use smallaios_mgmt::toml::{self, TomlValue};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn run_management_console() -> io::Result<()> {
+    management::run()
+}
+
+/// One bounded configuration read is permitted by D21. Disabled returns
+/// before local audit/identity initialization or exporter resource setup.
+pub(crate) fn start_configured() -> io::Result<Option<management::Management>> {
+    management::start_configured(Path::new("/data"))
+}
+
+/// Test-only path injection; the normal binary has no data-path override.
+#[cfg(test)]
+pub(crate) fn start_configured_at(data: &Path) -> io::Result<Option<management::Management>> {
+    management::start_configured(data)
+}
 
 /// Errors surfaced by the container-side audit-export plumbing.
 #[derive(Debug)]
@@ -63,17 +97,44 @@ impl From<io::Error> for RuntimeError {
 /// Real filesystem-backed [`StateStore`].
 ///
 /// Honors the spec's stage-and-rename rule: `save()` writes to
-/// `<path>.tmp`, calls `fsync` on the body and the parent
-/// directory, then atomically renames over `<path>`. A crash
-/// mid-write leaves either the previous state intact or no file
-/// at all — never a partial write.
+/// `<path>.tmp`, syncs the body, atomically renames over `<path>`,
+/// then syncs the parent directory. Success is reported only after
+/// both syncs succeed. A crash before rename leaves the previous
+/// state intact (or absent on cold start); after rename the file
+/// is the complete new state, never a partial write.
+///
+/// A single exporter owns each state path. Its parent ancestry must be
+/// trusted at open time. Production sessions use [`Self::anchored`] so every
+/// state operation stays bound to the directory holding their lifetime lock,
+/// even if its path is renamed. The legacy constructor resolves the parent
+/// anew for each operation and requires stable trusted ancestry throughout.
 pub struct FilesystemStateStore {
     path: PathBuf,
+    directory: Option<SecureDirectory>,
 }
 
 impl FilesystemStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            directory: None,
+        }
+    }
+
+    /// Bind this store to the same opened directory as its session's lock.
+    /// The pathname supplies only the final state/stage names after this.
+    pub(crate) fn anchored(path: impl Into<PathBuf>, directory: SecureDirectory) -> Self {
+        Self {
+            path: path.into(),
+            directory: Some(directory),
+        }
+    }
+
+    fn directory(&self) -> io::Result<SecureDirectory> {
+        match &self.directory {
+            Some(directory) => directory.try_clone(),
+            None => SecureDirectory::open(self.parent()),
+        }
     }
 
     fn tmp_path(&self) -> PathBuf {
@@ -88,42 +149,133 @@ impl FilesystemStateStore {
         });
         s
     }
+
+    fn parent(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Remove a stage file left by an interrupted write. The startup
+    /// owner must call this before its first save, with no writer active.
+    /// Refuses links, non-files and insecure files instead of following
+    /// or truncating them. The committed state is never touched.
+    pub fn cleanup_orphan(&self) -> Result<bool, StateStoreError> {
+        let dir = self.directory().map_err(|_| StateStoreError::Io)?;
+        let tmp = self.tmp_path();
+        let name = tmp.file_name().ok_or(StateStoreError::Io)?;
+        match dir
+            .open_read(name)
+            .map_err(RuntimeError::Io)
+            .and_then(|file| validate_sensitive_file(file, &tmp))
+        {
+            Ok(_) => {
+                dir.remove(name).map_err(|_| StateStoreError::Io)?;
+                dir.sync().map_err(|_| StateStoreError::Io)?;
+                Ok(true)
+            }
+            Err(RuntimeError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(StateStoreError::Io),
+        }
+    }
 }
 
 impl StateStore for FilesystemStateStore {
     fn load(&self) -> Result<Option<PersistedState>, StateStoreError> {
-        match fs::read(&self.path) {
-            Ok(bytes) => PersistedState::decode(&bytes)
-                .map(Some)
-                .map_err(|_| StateStoreError::Corrupt),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // The codec permits four fields of at most 64 KiB, plus
+        // a 24-byte header and four length prefixes. Bound the read
+        // as well as the decode, including files that grow after open.
+        const MAX_STATE_BYTES: u64 = 24 + 4 * (4 + 64 * 1024);
+        let open = || -> Result<fs::File, RuntimeError> {
+            let dir = self.directory()?;
+            let name = self.path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "state path must name a file")
+            })?;
+            validate_sensitive_file(dir.open_read(name)?, &self.path)
+        };
+        match open() {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_STATE_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| StateStoreError::Io)?;
+                if bytes.len() as u64 > MAX_STATE_BYTES {
+                    return Err(StateStoreError::Corrupt);
+                }
+                let state = PersistedState::decode(&bytes).map_err(|_| StateStoreError::Corrupt)?;
+                // Reserved bytes and trailing data are not valid canonical
+                // state files, even if the field decoder can read a prefix.
+                if state.encode() != bytes {
+                    return Err(StateStoreError::Corrupt);
+                }
+                Ok(Some(state))
+            }
+            Err(RuntimeError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(StateStoreError::Io),
         }
     }
 
     fn save(&mut self, state: &PersistedState) -> Result<(), StateStoreError> {
         let bytes = state.encode();
+        PersistedState::decode(&bytes).map_err(|_| StateStoreError::Corrupt)?;
+        let dir = self.directory().map_err(|_| StateStoreError::Io)?;
         let tmp = self.tmp_path();
-        // Stage with 0600 from the start so a crash mid-write
-        // never exposes the state to a non-root reader.
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        {
-            let mut f = opts.open(&tmp).map_err(|_| StateStoreError::Io)?;
-            f.write_all(&bytes).map_err(|_| StateStoreError::Io)?;
-            f.sync_all().map_err(|_| StateStoreError::Io)?;
+        let mut backend = FilesystemCommit {
+            dir,
+            stage_name: tmp.file_name().ok_or(StateStoreError::Io)?,
+            destination: self.path.file_name().ok_or(StateStoreError::Io)?,
+            stage: None,
+            renamed: false,
+        };
+        // This exact protocol is exercised by the bounded Kani harness.
+        let result = commit_state(&mut backend, &bytes);
+        if result.is_err() && backend.stage.is_some() && !backend.renamed {
+            // Exclusive-writer contract: clean only this call's stage on
+            // recoverable pre-rename errors. Never unlink after rename:
+            // a later writer may already own a new file at that name.
+            let _ = backend.dir.remove(backend.stage_name);
         }
-        fs::rename(&tmp, &self.path).map_err(|_| StateStoreError::Io)?;
-        // Best-effort directory fsync — ignored if the parent
-        // cannot be opened. POSIX guarantees the rename is
-        // durable after this; on platforms without dir-fsync
-        // the rename alone is the atomicity primitive.
-        if let Some(dir) = self.path.parent() {
-            if let Ok(d) = fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+        result.map_err(|_| StateStoreError::Io)
+    }
+}
+
+/// Real operations for the shared, formally checked commit ordering.
+/// Every namespace operation uses the same validated directory descriptor.
+struct FilesystemCommit<'a> {
+    dir: SecureDirectory,
+    stage_name: &'a std::ffi::OsStr,
+    destination: &'a std::ffi::OsStr,
+    stage: Option<fs::File>,
+    renamed: bool,
+}
+
+impl AtomicStateBackend for FilesystemCommit<'_> {
+    type Error = io::Error;
+
+    fn write_stage(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stage = Some(self.dir.create_stage(self.stage_name)?);
+        self.stage
+            .as_mut()
+            .expect("stage just created")
+            .write_all(bytes)
+    }
+
+    fn sync_stage(&mut self) -> io::Result<()> {
+        self.stage
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no stage to sync"))?
+            .sync_all()
+    }
+
+    fn rename_stage(&mut self) -> io::Result<()> {
+        self.dir.rename(self.stage_name, self.destination)?;
+        self.renamed = true;
         Ok(())
+    }
+
+    fn sync_parent(&mut self) -> io::Result<()> {
+        self.dir.sync()
     }
 }
 
@@ -133,11 +285,29 @@ const TOKEN_REQUIRED_MODE: u32 = 0o600;
 /// Bytes mask we apply when comparing modes (low 9 bits = rwxrwxrwx).
 const PERMISSION_BITS: u32 = 0o777;
 
-/// Load the bearer token from disk. Returns the raw bytes (no
-/// trailing newline). Refuses any mode laxer than 0600.
-pub fn load_keyfile(path: impl AsRef<Path>) -> Result<Vec<u8>, RuntimeError> {
-    let path = path.as_ref();
-    let meta = fs::metadata(path)?;
+/// Check the opened object, not path metadata obtained before open.
+/// O_NONBLOCK avoids hanging on a FIFO before the regular-file check.
+fn open_sensitive_file(path: &Path) -> Result<fs::File, RuntimeError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    validate_sensitive_file(file, path)
+}
+
+pub(crate) fn validate_sensitive_file(
+    file: fs::File,
+    path: &Path,
+) -> Result<fs::File, RuntimeError> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sensitive file must be regular with exactly one link",
+        )
+        .into());
+    }
+    check_owned(&meta)?;
     let mode = meta.mode() & PERMISSION_BITS;
     if mode & !TOKEN_REQUIRED_MODE != 0 {
         return Err(RuntimeError::InsecurePermissions {
@@ -146,17 +316,44 @@ pub fn load_keyfile(path: impl AsRef<Path>) -> Result<Vec<u8>, RuntimeError> {
             required: TOKEN_REQUIRED_MODE,
         });
     }
+    Ok(file)
+}
+
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn check_owned(meta: &fs::Metadata) -> io::Result<()> {
+    // SAFETY: geteuid takes no arguments, cannot fail, and has no
+    // memory-safety preconditions. The container process is the
+    // kernel owner of its audit files, including non-root deployments.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "audit file must be owned by the running process user",
+        ));
+    }
+    Ok(())
+}
+
+/// Load the exact bearer-token bytes. Refuses newlines, leading or
+/// trailing whitespace, PEM framing, and modes laxer than 0600.
+pub fn load_keyfile(path: impl AsRef<Path>) -> Result<Vec<u8>, RuntimeError> {
+    let mut f = open_sensitive_file(path.as_ref())?;
     let mut buf = Vec::new();
-    let mut f = fs::File::open(path)?;
     f.read_to_end(&mut buf)?;
-    // Strip trailing newlines (`echo "tok" > file` writes one).
-    while matches!(buf.last(), Some(b'\n' | b'\r')) {
-        buf.pop();
-    }
-    if buf.is_empty() {
-        return Err(RuntimeError::InvalidToken);
-    }
-    if buf.iter().any(|&b| b < 0x20 || b == 0x7f) {
+    if buf.is_empty()
+        || std::str::from_utf8(&buf).is_err()
+        || buf.iter().any(|&b| b < 0x20 || b == 0x7f)
+        || buf.first().is_some_and(u8::is_ascii_whitespace)
+        || buf.last().is_some_and(u8::is_ascii_whitespace)
+        || buf.starts_with(b"-----BEGIN ")
+        || buf.starts_with(b"-----END ")
+    {
         return Err(RuntimeError::InvalidToken);
     }
     Ok(buf)
@@ -167,49 +364,54 @@ pub fn load_keyfile(path: impl AsRef<Path>) -> Result<Vec<u8>, RuntimeError> {
 /// directory existed or was just created.
 pub fn ensure_directory(path: impl AsRef<Path>) -> Result<(), RuntimeError> {
     let path = path.as_ref();
-    if let Err(e) = fs::create_dir(path) {
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            return Err(RuntimeError::Io(e));
-        }
+    let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(RuntimeError::Io(e)),
+    };
+    let dir = open_directory(path)?;
+    check_owned(&dir.metadata()?)?;
+    dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    dir.sync_all()?;
+    if created {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        open_directory(parent)?.sync_all()?;
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
 /// Parse + validate a TOML payload into a `Config`. Uses the
 /// `audit-export::config` validation rules.
 ///
-/// This is a deliberately tiny parser covering only the keys
-/// the schema declares; for the production loader path,
-/// `mgmt::toml` is the workspace-wide parser that the
-/// `ConfigSurface` wiring uses. Here we provide a self-contained
-/// loader so the binary can boot the exporter even before that
-/// integration lands.
+/// The workspace's clean-room TOML parser handles syntax (including
+/// quoted comments, multiline arrays, and duplicate-key rejection).
+/// Mapping from its AST accepts only declared sections and exact field
+/// types; integer narrowing is checked before schema validation.
 pub fn load_config(toml_bytes: &[u8]) -> Result<Config, RuntimeError> {
     let text =
         std::str::from_utf8(toml_bytes).map_err(|_| RuntimeError::BadConfig("non-UTF-8".into()))?;
+    let table = toml::parse(text).map_err(|e| RuntimeError::BadConfig(e.to_string()))?;
     let mut config = Config::default();
-    let mut section: Option<String> = None;
-    for (lineno, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap().trim();
-        if line.is_empty() {
-            continue;
+    for (section, value) in table {
+        if !matches!(
+            section.as_str(),
+            "exporter" | "tls" | "verification" | "record_filter"
+        ) {
+            return Err(RuntimeError::BadConfig(format!(
+                "unknown section '{section}'"
+            )));
         }
-        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = Some(rest.trim().to_string());
-            continue;
+        let fields = value
+            .as_table()
+            .map_err(|e| RuntimeError::BadConfig(format!("{section}: {e}")))?;
+        for (key, value) in fields {
+            let qualified = format!("{section}.{key}");
+            apply_kv(&mut config, &qualified, value)
+                .map_err(|e| RuntimeError::BadConfig(format!("{qualified}: {e}")))?;
         }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| RuntimeError::BadConfig(format!("line {}: no '='", lineno + 1)))?;
-        let key = key.trim();
-        let value = value.trim();
-        let qualified = match &section {
-            Some(s) => format!("{s}.{key}"),
-            None => key.to_string(),
-        };
-        apply_kv(&mut config, &qualified, value)
-            .map_err(|e| RuntimeError::BadConfig(format!("line {}: {}", lineno + 1, e)))?;
     }
     config
         .validate()
@@ -217,7 +419,7 @@ pub fn load_config(toml_bytes: &[u8]) -> Result<Config, RuntimeError> {
     Ok(config)
 }
 
-fn apply_kv(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
+fn apply_kv(cfg: &mut Config, key: &str, value: &TomlValue) -> Result<(), String> {
     match key {
         "exporter.enabled" => cfg.enabled = parse_bool(value)?,
         "exporter.endpoint" => cfg.endpoint = parse_string(value)?,
@@ -232,11 +434,11 @@ fn apply_kv(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
         "exporter.token_path" => cfg.token_path = parse_string(value)?,
         "exporter.state_path" => cfg.state_path = parse_string(value)?,
         "exporter.database" => cfg.database = parse_string(value)?,
-        "exporter.batch_size" => cfg.batch_size = parse_u64(value)? as u32,
-        "exporter.batch_interval_ms" => cfg.batch_interval_ms = parse_u64(value)?,
-        "exporter.buffer_bytes" => cfg.buffer_bytes = parse_u64(value)? as usize,
-        "exporter.backoff_initial_ms" => cfg.backoff_initial_ms = parse_u64(value)?,
-        "exporter.backoff_cap_ms" => cfg.backoff_cap_ms = parse_u64(value)?,
+        "exporter.batch_size" => cfg.batch_size = parse_unsigned(value)?,
+        "exporter.batch_interval_ms" => cfg.batch_interval_ms = parse_unsigned(value)?,
+        "exporter.buffer_bytes" => cfg.buffer_bytes = parse_unsigned(value)?,
+        "exporter.backoff_initial_ms" => cfg.backoff_initial_ms = parse_unsigned(value)?,
+        "exporter.backoff_cap_ms" => cfg.backoff_cap_ms = parse_unsigned(value)?,
         "tls.require_pqc" => cfg.require_pqc = parse_bool(value)?,
         "tls.server_pubkey_fingerprint" => cfg.server_pubkey_fingerprint = parse_string(value)?,
         "tls.trust_store_path" => cfg.trust_store_path = parse_string(value)?,
@@ -250,81 +452,24 @@ fn apply_kv(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_bool(v: &str) -> Result<bool, String> {
-    match v {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        other => Err(format!("invalid bool '{other}'")),
-    }
+fn parse_bool(value: &TomlValue) -> Result<bool, String> {
+    value.as_bool().map_err(|e| e.to_string())
 }
 
-fn parse_u64(v: &str) -> Result<u64, String> {
-    v.parse().map_err(|_| format!("invalid integer '{v}'"))
+fn parse_unsigned<T: TryFrom<i64>>(value: &TomlValue) -> Result<T, String> {
+    let integer = value.as_integer().map_err(|e| e.to_string())?;
+    T::try_from(integer).map_err(|_| "integer outside unsigned field range".into())
 }
 
-fn parse_string(v: &str) -> Result<String, String> {
-    let v = v
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("expected quoted string, got '{v}'"))?;
-    // Minimal escape handling: \\, \", \n, \r, \t.
-    let mut out = String::with_capacity(v.len());
-    let mut chars = v.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some(other) => return Err(format!("bad escape '\\{other}'")),
-            None => return Err("trailing backslash".into()),
-        }
-    }
-    Ok(out)
+fn parse_string(value: &TomlValue) -> Result<String, String> {
+    value.as_str().map(str::to_owned).map_err(|e| e.to_string())
 }
 
-fn parse_string_array(v: &str) -> Result<Vec<String>, String> {
-    let v = v
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("expected array, got '{v}'"))?;
-    if v.trim().is_empty() {
-        return Ok(Vec::new());
+fn parse_string_array(value: &TomlValue) -> Result<Vec<String>, String> {
+    match value {
+        TomlValue::Array(items) => items.iter().map(parse_string).collect(),
+        _ => Err(format!("expected array, got {}", value.type_tag())),
     }
-    let mut out = Vec::new();
-    for part in split_top_level(v) {
-        out.push(parse_string(part.trim())?);
-    }
-    Ok(out)
-}
-
-fn split_top_level(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_string = false;
-    let mut escape = false;
-    for (i, c) in input.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match c {
-            '\\' if in_string => escape = true,
-            '"' => in_string = !in_string,
-            ',' if !in_string => {
-                parts.push(&input[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
 }
 
 #[cfg(test)]
@@ -359,11 +504,83 @@ mod tests {
     }
 
     #[test]
-    fn keyfile_loader_strips_trailing_newline() {
+    fn keyfile_loader_returns_exact_token_bytes() {
         let dir = TempDir::new().unwrap();
-        let p = write_with_mode(dir.path(), "tok", b"abc123\n", 0o600);
+        let p = write_with_mode(dir.path(), "tok", b"abc123", 0o600);
         let bytes = load_keyfile(&p).unwrap();
         assert_eq!(bytes, b"abc123");
+    }
+
+    #[test]
+    fn keyfile_loader_rejects_whitespace_and_pem_framing() {
+        let dir = TempDir::new().unwrap();
+        for bytes in [
+            &b"abc123\n"[..],
+            &b"abc123\r\n"[..],
+            &b" abc"[..],
+            &b"abc "[..],
+            &b"\tabc"[..],
+            &b"abc\t"[..],
+            &b"-----BEGIN TOKEN-----"[..],
+            &b"-----END TOKEN-----"[..],
+        ] {
+            let p = write_with_mode(dir.path(), "tok", bytes, 0o600);
+            assert!(matches!(load_keyfile(p), Err(RuntimeError::InvalidToken)));
+        }
+    }
+
+    #[test]
+    fn sensitive_loaders_refuse_symlinks_hardlinks_and_directories() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let target = write_with_mode(dir.path(), "target", b"abc", 0o600);
+        let symlink = dir.path().join("symlink");
+        std::os::unix::fs::symlink(&target, &symlink).unwrap();
+        let hardlink = dir.path().join("hardlink");
+        fs::hard_link(&target, &hardlink).unwrap();
+        for path in [&symlink, &hardlink, &dir.path().to_path_buf()] {
+            assert!(load_keyfile(path).is_err());
+            assert_eq!(
+                FilesystemStateStore::new(path).load(),
+                Err(StateStoreError::Io)
+            );
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn sensitive_loaders_refuse_fifo_without_blocking() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let path = dir.path().join("fifo");
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live, NUL-terminated pathname for this test's
+        // private temporary directory. mkfifo retains no pointer.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(load_keyfile(&path).is_err());
+        assert_eq!(
+            FilesystemStateStore::new(&path).load(),
+            Err(StateStoreError::Io)
+        );
+    }
+
+    #[test]
+    fn ensure_directory_rejects_links_and_regular_files() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("actual");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_directory(&link).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().mode() & PERMISSION_BITS,
+            0o755
+        );
+        let file = write_with_mode(dir.path(), "file", b"x", 0o600);
+        assert!(ensure_directory(&file).is_err());
+        assert_eq!(fs::metadata(&file).unwrap().mode() & PERMISSION_BITS, 0o600);
     }
 
     #[test]
@@ -409,8 +626,16 @@ mod tests {
     }
 
     #[test]
+    fn keyfile_loader_rejects_invalid_utf8_without_lossy_conversion() {
+        let dir = TempDir::new().unwrap();
+        let p = write_with_mode(dir.path(), "tok", b"abc\xff", 0o600);
+        assert!(matches!(load_keyfile(p), Err(RuntimeError::InvalidToken)));
+    }
+
+    #[test]
     fn state_store_round_trip() {
         let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
         let path = dir.path().join("last_state.bin");
         let mut store = FilesystemStateStore::new(&path);
         let s = PersistedState {
@@ -430,6 +655,7 @@ mod tests {
     #[test]
     fn state_store_cold_start_returns_none() {
         let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
         let path = dir.path().join("missing.bin");
         let store = FilesystemStateStore::new(&path);
         assert!(store.load().unwrap().is_none());
@@ -438,6 +664,7 @@ mod tests {
     #[test]
     fn state_store_written_file_is_0600() {
         let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
         let path = dir.path().join("last_state.bin");
         let mut store = FilesystemStateStore::new(&path);
         let s = PersistedState {
@@ -455,6 +682,7 @@ mod tests {
     #[test]
     fn state_store_atomic_replaces_previous() {
         let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
         let path = dir.path().join("last_state.bin");
         let mut store = FilesystemStateStore::new(&path);
         let s1 = PersistedState {
@@ -480,13 +708,118 @@ mod tests {
     #[test]
     fn state_store_corrupt_file_returns_err() {
         let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
         let path = dir.path().join("last_state.bin");
-        fs::write(&path, b"not a state file at all").unwrap();
+        write_with_mode(
+            dir.path(),
+            "last_state.bin",
+            b"not a state file at all",
+            0o600,
+        );
         let store = FilesystemStateStore::new(&path);
         assert!(matches!(
             store.load().unwrap_err(),
             StateStoreError::Corrupt
         ));
+    }
+
+    #[test]
+    fn state_store_rejects_insecure_and_noncanonical_files() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let path = dir.path().join("last_state.bin");
+        let mut store = FilesystemStateStore::new(&path);
+        let state = PersistedState::default();
+        store.save(&state).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(store.load(), Err(StateStoreError::Io));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(store.load().unwrap(), Some(state.clone()));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for bad in [
+            {
+                let mut b = state.encode();
+                b.push(0);
+                b
+            },
+            {
+                let mut b = state.encode();
+                b[9] = 1;
+                b
+            },
+            vec![0; 24 + 4 * (4 + 64 * 1024) + 1],
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(store.load(), Err(StateStoreError::Corrupt));
+        }
+    }
+
+    #[test]
+    fn state_store_orphan_cleanup_preserves_committed_state() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let path = dir.path().join("last_state.bin");
+        let mut store = FilesystemStateStore::new(&path);
+        let old = PersistedState {
+            tx_id: 7,
+            ..Default::default()
+        };
+        let new = PersistedState {
+            tx_id: 8,
+            ..Default::default()
+        };
+        store.save(&old).unwrap();
+        write_with_mode(dir.path(), "last_state.bin.tmp", b"partial", 0o600);
+        assert_eq!(store.save(&new), Err(StateStoreError::Io));
+        assert_eq!(store.load().unwrap(), Some(old));
+        assert_eq!(fs::read(store.tmp_path()).unwrap(), b"partial");
+        assert!(store.cleanup_orphan().unwrap());
+        assert!(!store.cleanup_orphan().unwrap());
+        store.save(&new).unwrap();
+        assert_eq!(store.load().unwrap(), Some(new));
+    }
+
+    #[test]
+    fn state_store_refuses_hostile_stage_paths_without_touching_targets() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let mut store = FilesystemStateStore::new(dir.path().join("state"));
+        let target = write_with_mode(dir.path(), "target", b"keep", 0o600);
+        std::os::unix::fs::symlink(&target, store.tmp_path()).unwrap();
+        assert_eq!(
+            store.save(&PersistedState::default()),
+            Err(StateStoreError::Io)
+        );
+        assert_eq!(store.cleanup_orphan(), Err(StateStoreError::Io));
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(store.tmp_path()).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn state_store_failure_before_rename_leaves_no_partial_committed_file() {
+        let dir = TempDir::new().unwrap();
+        ensure_directory(dir.path()).unwrap();
+        let path = dir.path().join("state");
+        fs::create_dir(&path).unwrap(); // rename of file onto directory must fail
+        let mut store = FilesystemStateStore::new(&path);
+        assert_eq!(
+            store.save(&PersistedState::default()),
+            Err(StateStoreError::Io)
+        );
+        assert!(path.is_dir());
+        assert!(!store.tmp_path().exists());
+    }
+
+    #[test]
+    fn state_store_refuses_nonprivate_parent() {
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = FilesystemStateStore::new(dir.path().join("state"));
+        assert_eq!(
+            store.save(&PersistedState::default()),
+            Err(StateStoreError::Io)
+        );
+        assert!(!store.tmp_path().exists());
     }
 
     #[test]
@@ -606,5 +939,221 @@ endpoint = "x\\y"
 "#;
         let c = load_config(toml).unwrap();
         assert_eq!(c.endpoint, "x\\y");
+    }
+
+    #[test]
+    fn load_config_shipped_example_matches_defaults() {
+        let config = load_config(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../examples/immudb.toml"
+        )))
+        .unwrap();
+        assert_eq!(config.to_toml_string(), Config::default().to_toml_string());
+    }
+
+    #[test]
+    fn load_config_canonical_roundtrip_all_fields() {
+        let expected = Config {
+            enabled: true,
+            endpoint: "https://audit.example:3322".into(),
+            fallback_endpoints: vec![
+                "https://backup.example:3322".into(),
+                "https://second.example:3322".into(),
+            ],
+            auth_mode: AuthMode::Bearer,
+            token_path: "/data/audit #1/token\\name".into(),
+            state_path: "/data/audit #2/state\"name".into(),
+            database: "audit_é".into(),
+            batch_size: 321,
+            batch_interval_ms: 4321,
+            buffer_bytes: 8 * 1024 * 1024,
+            backoff_initial_ms: 2345,
+            backoff_cap_ms: 45678,
+            require_pqc: true,
+            server_pubkey_fingerprint: "12".repeat(32),
+            state_signing_pubkey_fingerprint: "ab".repeat(32),
+            trust_store_path: "/data/trust #3/anchors.pem".into(),
+            include_actions: vec!["one,two".into(), "line\nreturn\rtab\tquote\"".into()],
+            exclude_actions: vec!["hash#value".into(), "slash\\value".into()],
+        };
+        let rendered = expected.to_toml_string();
+        let actual = load_config(rendered.as_bytes()).unwrap();
+        assert_eq!(actual.enabled, expected.enabled);
+        assert_eq!(actual.endpoint, expected.endpoint);
+        assert_eq!(actual.fallback_endpoints, expected.fallback_endpoints);
+        assert_eq!(actual.auth_mode, expected.auth_mode);
+        assert_eq!(actual.token_path, expected.token_path);
+        assert_eq!(actual.state_path, expected.state_path);
+        assert_eq!(actual.database, expected.database);
+        assert_eq!(actual.batch_size, expected.batch_size);
+        assert_eq!(actual.batch_interval_ms, expected.batch_interval_ms);
+        assert_eq!(actual.buffer_bytes, expected.buffer_bytes);
+        assert_eq!(actual.backoff_initial_ms, expected.backoff_initial_ms);
+        assert_eq!(actual.backoff_cap_ms, expected.backoff_cap_ms);
+        assert_eq!(actual.require_pqc, expected.require_pqc);
+        assert_eq!(
+            actual.server_pubkey_fingerprint,
+            expected.server_pubkey_fingerprint
+        );
+        assert_eq!(
+            actual.state_signing_pubkey_fingerprint,
+            expected.state_signing_pubkey_fingerprint
+        );
+        assert_eq!(actual.trust_store_path, expected.trust_store_path);
+        assert_eq!(actual.include_actions, expected.include_actions);
+        assert_eq!(actual.exclude_actions, expected.exclude_actions);
+        assert_eq!(actual.to_toml_string(), rendered);
+    }
+
+    #[test]
+    fn load_config_quoted_hashes_literal_strings_and_multiline_arrays() {
+        let input = br##"
+[exporter] # section comment
+database = "audit#name" # actual comment
+token_path = 'C:\audit\#token' # literal backslashes
+fallback_endpoints = [
+    "https://first.example:3322", # first entry
+    'https://second.example:3322',
+]
+[record_filter]
+include_actions = [
+    'comma,hash#value',
+    "quote\"#value", # hash is still in the quoted string
+]
+exclude_actions = []
+"##;
+        let config = load_config(input).unwrap();
+        assert_eq!(config.database, "audit#name");
+        assert_eq!(config.token_path, r"C:\audit\#token");
+        assert_eq!(
+            config.fallback_endpoints,
+            ["https://first.example:3322", "https://second.example:3322"]
+        );
+        assert_eq!(
+            config.include_actions,
+            ["comma,hash#value", "quote\"#value"]
+        );
+        assert!(config.exclude_actions.is_empty());
+    }
+
+    #[test]
+    fn load_config_rejects_duplicate_keys_including_dotted_aliases() {
+        for input in [
+            "[exporter]\nenabled = false\nenabled = true\n",
+            "[exporter]\nenabled = false\n[exporter]\nenabled = true\n",
+            "exporter.enabled = false\n[exporter]\nenabled = true\n",
+            "[record_filter]\ninclude_actions = []\ninclude_actions = ['x']\n",
+        ] {
+            match load_config(input.as_bytes()) {
+                Err(RuntimeError::BadConfig(message)) => {
+                    assert!(message.contains("duplicate key"), "{message}")
+                }
+                other => panic!("duplicate input accepted: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn load_config_rejects_wrong_field_types_without_coercion() {
+        for (section, field, value) in [
+            ("exporter", "enabled", "'false'"),
+            ("exporter", "endpoint", "42"),
+            ("exporter", "fallback_endpoints", "'[]'"),
+            (
+                "exporter",
+                "fallback_endpoints",
+                "['https://valid.example', 42]",
+            ),
+            ("exporter", "auth_mode", "true"),
+            ("exporter", "token_path", "[]"),
+            ("exporter", "state_path", "false"),
+            ("exporter", "database", "100"),
+            ("exporter", "batch_size", "'100'"),
+            ("exporter", "batch_interval_ms", "true"),
+            ("exporter", "buffer_bytes", "'4194304'"),
+            ("exporter", "backoff_initial_ms", "'10000'"),
+            ("exporter", "backoff_cap_ms", "[]"),
+            ("tls", "require_pqc", "1"),
+            ("tls", "server_pubkey_fingerprint", "[]"),
+            ("tls", "trust_store_path", "false"),
+            ("verification", "state_signing_pubkey_fingerprint", "1"),
+            ("record_filter", "include_actions", "[true]"),
+            ("record_filter", "exclude_actions", "'action'"),
+        ] {
+            let input = format!("[{section}]\n{field} = {value}\n");
+            match load_config(input.as_bytes()) {
+                Err(RuntimeError::BadConfig(message)) => {
+                    assert!(message.contains(&format!("{section}.{field}")), "{message}")
+                }
+                other => panic!("wrong field type accepted for {section}.{field}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn load_config_checked_integer_conversions_do_not_wrap() {
+        for (field, value) in [
+            ("batch_size", "4294967396"), // used to truncate to valid 100
+            ("batch_size", "4294967296"),
+            ("batch_size", "-1"),
+            ("batch_interval_ms", "-1"),
+            ("buffer_bytes", "-1"),
+            ("buffer_bytes", "9223372036854775807"),
+            ("backoff_initial_ms", "-1"),
+            ("backoff_cap_ms", "-1"),
+            ("backoff_cap_ms", "18446744073709551615"),
+        ] {
+            let input = format!("[exporter]\n{field} = {value}\n");
+            assert!(
+                matches!(
+                    load_config(input.as_bytes()),
+                    Err(RuntimeError::BadConfig(_))
+                ),
+                "{field}={value} accepted"
+            );
+        }
+        assert!(parse_unsigned::<u32>(&TomlValue::Integer(i64::MAX)).is_err());
+        assert!(parse_unsigned::<usize>(&TomlValue::Integer(-1)).is_err());
+        let config =
+            load_config(b"[exporter]\nbatch_size = +100\nbuffer_bytes = 4_194_304\n").unwrap();
+        assert_eq!(config.batch_size, 100);
+        assert_eq!(config.buffer_bytes, 4_194_304);
+    }
+
+    #[test]
+    fn load_config_rejects_unknown_sections_and_nested_fields() {
+        for input in [
+            "enabled = false\n",
+            "[unknown]\n",
+            "[exporter.unknown]\n",
+            "[tls]\nunknown = false\n",
+            "[verification]\nunknown = 'value'\n",
+            "[record_filter]\nunknown = []\n",
+            "exporter = false\n",
+            "[exporter.enabled]\n",
+        ] {
+            assert!(
+                matches!(
+                    load_config(input.as_bytes()),
+                    Err(RuntimeError::BadConfig(_))
+                ),
+                "{input:?} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn load_config_rejects_non_utf8_and_malformed_toml() {
+        for input in [
+            &b"\xff"[..],
+            &b"[exporter]\ndatabase = \"unterminated"[..],
+            &b"[exporter]\nenabled false"[..],
+            &b"[record_filter]\ninclude_actions = ['x' 'y']"[..],
+        ] {
+            assert!(matches!(
+                load_config(input),
+                Err(RuntimeError::BadConfig(_))
+            ));
+        }
     }
 }
