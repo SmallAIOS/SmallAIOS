@@ -32,5 +32,5 @@ Records carrying any of the seven new actions SHALL participate in the local SHA
 #### Scenario: Excluded record still hashed locally
 - **WHEN** `audit_export_attempt` is in `exclude_actions` and one is appended
 - **THEN** the record SHALL participate in the local hash chain
-- **AND** the next `audit_fingerprint` publication SHALL reflect the new chain head
+- **AND** the next coherent audit fingerprint snapshot SHALL reflect the new chain head
 - **AND** the record SHALL NOT be shipped to immudb

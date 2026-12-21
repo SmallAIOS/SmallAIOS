@@ -8,7 +8,8 @@ with independent pinned-upstream-client auditing. The unchanged nightly runner
 is locally qualified; hosted execution is not claimed. The explicitly authorized
 disposable-tree corruption test passes: a signed but inconsistent proof halts
 export without advancing the saved state. Production Zenoh fingerprint publication
-remains open pending its transport prerequisite. Complete dual-proof walkers pass
+is owned by `zenoh-telemetry-transport-v1` (not yet implemented); this change
+keeps an in-process snapshot. Complete dual-proof walkers pass
 live fixture replay, including long linear tails. Partially indexed histories
 require a supplemental authenticated
 linear proof under design D13, never implicit acceptance. Native TLS
@@ -45,14 +46,16 @@ audit log; repair those prerequisites offline if they prevent authentication.
 Only one process may own the local audit log. Stop the normal service before
 launching the standalone management-console mode on the same data volume.
 
-Two integrity fingerprints become visible on every box:
+Two integrity fingerprints are paired in one in-process snapshot on every box:
 
 - **Local**: SHA-3-256 chain head of the audit ring.
 - **Remote**: SHA-256 signed state from immudb.
 
-Production Zenoh publication remains an open integration task. The intended runtime publishes both on
-`smallaios/metrics/audit_fingerprint` and surfaces them in the
-console-monitor `top` header line once the worker is connected.
+Production Zenoh publication is owned by `zenoh-telemetry-transport-v1`, which
+is not yet implemented. Until it lands, the exporter keeps both fingerprints in
+an in-process snapshot; that change is to publish them on
+`smallaios/metrics/audit_fingerprint`, and console-monitor is to surface them
+in the `top` header line.
 
 ## Threat model in one paragraph
 

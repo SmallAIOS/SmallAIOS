@@ -294,7 +294,8 @@ constructed after the permitted bounded config read. The dedicated blocking
 `container-audit-runtime-off` CI entry runs these startup/resource/allocation
 regressions and the feature-on health probe. The 10,000-record E2E and local
 nightly-runner qualification and controlled disposable-tree corruption test pass
-locally. Production Zenoh publication remains a separate open dependency.
+locally. Production Zenoh publication belongs to `zenoh-telemetry-transport-v1`
+(not yet implemented).
 
 ## Response decoder fuzzing
 

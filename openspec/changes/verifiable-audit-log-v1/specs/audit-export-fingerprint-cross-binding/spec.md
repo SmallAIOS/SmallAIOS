@@ -1,20 +1,24 @@
 ## ADDED Requirements
 
-### Requirement: Dual fingerprint publication
+### Requirement: Dual fingerprint snapshot
 
-When `[exporter] enabled = true`, the `smallaios/metrics/audit_fingerprint` Zenoh keyspace publication SHALL carry both the existing local SHA-3-256 chain head and the latest immudb signed state. The JSON payload SHALL be additive over the existing schema and SHALL include the keys `local_sha3` (existing field, renamed for clarity in documentation; on-the-wire field name remains `hex_fingerprint` for backwards compatibility) and `immudb_state`.
+When `[exporter] enabled = true`, the container SHALL keep an in-process snapshot pairing the local chain head (`hex_fingerprint`) and `record_count` with the latest verified immudb state as `immudb_state` `{ db, tx_id, tx_hash_hex, signature_hex, observed_ts_ns }`. It SHALL take a new state only after that state is verified, saved and recorded by a flushed `immudb_state` audit record. Each exporter start, including after a restart, SHALL begin at `null`, and disabling SHALL reset it to `null`.
 
-The `immudb_state` object SHALL contain `{ db, tx_id, tx_hash_hex, signature_hex, observed_ts_ns }`. When the exporter is disabled or has never received a successful `VerifiableSet`, `immudb_state` SHALL be `null`.
+#### Scenario: No verified state reports null
+- **WHEN** `[exporter] enabled = false`, or the current exporter generation has not yet saved a verified state, even if `last_state.bin` holds one from an earlier run
+- **THEN** no exporter state SHALL be supplied, and an audit fingerprint built from the local chain SHALL contain `immudb_state: null`
+- **AND** its `hex_fingerprint` and `record_count` SHALL keep their existing meanings
 
-#### Scenario: Exporter disabled publishes null immudb_state
-- **WHEN** `[exporter] enabled = false`
-- **THEN** every `audit_fingerprint` publication SHALL contain `immudb_state: null`
-- **AND** the existing `hex_fingerprint` and `record_count` fields SHALL be unchanged
+#### Scenario: Verified save populates the snapshot
+- **WHEN** the worker has verified and saved a `VerifiableSet` reply and durably flushed the matching `immudb_state` audit record
+- **THEN** the snapshot's `immudb_state.tx_id` SHALL equal the saved state's transaction ID
+- **AND** it SHALL contain a non-empty `signature_hex`
+- **AND** its `hex_fingerprint` and `record_count` SHALL include that `immudb_state` record
 
-#### Scenario: After first successful export, immudb_state populated
-- **WHEN** the exporter has successfully completed at least one `VerifiableSet`
-- **THEN** subsequent `audit_fingerprint` publications SHALL contain `immudb_state.tx_id` matching the latest persisted state
-- **AND** SHALL contain a non-empty `signature_hex`
+#### Scenario: Failed local recording or disabled generation exposes nothing new
+- **WHEN** appending or flushing the `immudb_state` audit record fails, or a reply arrives after its exporter generation was disabled
+- **THEN** the snapshot SHALL keep its previous value, or `null` for a disabled generation
+- **AND** a re-enabled exporter SHALL start a new generation with `immudb_state: null`
 
 ### Requirement: Per-record dual digest
 
@@ -28,17 +32,17 @@ Every record shipped via `VerifiableSet` SHALL embed both the local SHA-3-256 di
 }
 ```
 
-The digest fields SHALL support offline cross-verification: an auditor walking the immudb tree SHALL be able to recompute the on-box SHA-3 chain from the records without contacting the box. The embedded `remote_sha256` SHALL NOT be described as immudb's entry or tree digest. Immudb independently commits the complete wrapped value, and the client SHALL verify the returned transaction against each exact requested key and value before acknowledging the batch.
+The digest fields SHALL support offline cross-verification: an auditor walking the immudb tree SHALL be able to verify each shipped record's on-box SHA-3 chain hash, and its link to the preceding local record when that record was also shipped, without contacting the box. The embedded `remote_sha256` SHALL NOT be described as immudb's entry or tree digest. Immudb independently commits the complete wrapped value, and the client SHALL verify the returned transaction against each exact requested key and value before acknowledging the batch.
 
 #### Scenario: Both digests present and self-consistent
 - **WHEN** any record is decoded from the immudb tree
 - **THEN** `local_sha3` SHALL equal SHA-3-256 of the canonical serialization of `record`
 - **AND** `remote_sha256` SHALL equal SHA-256 of the same canonical serialization
 
-#### Scenario: Chain head reconstructable from immudb scan
-- **WHEN** an external auditor reads every shipped record from the immudb DB for one host_id ordered by `tx_id`
-- **THEN** the auditor SHALL be able to recompute the local SHA-3 chain from `local_sha3` values
-- **AND** SHALL match the latest `local_sha3` chain head published on `audit_fingerprint`
+#### Scenario: Shipped records verify against the local chain
+- **WHEN** an external auditor reads every shipped record from the immudb DB for one host_id ordered by the key's ordinal
+- **THEN** the auditor SHALL be able to recompute each record's `local_sha3` and check its `prev_hash` against the preceding ordinal's `local_sha3` whenever that ordinal was also shipped
+- **AND** a gap between shipped ordinals SHALL be detectable from the keys; records not shipped because of exclusion, overflow or a disabled period, including the excluded records that follow every successful export, remain only in the local audit log
 
 ### Requirement: Console monitor surfaces both fingerprints
 

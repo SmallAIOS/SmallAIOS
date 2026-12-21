@@ -61,10 +61,11 @@ to spec deltas, tasks, and implementation crates.
 - Strict opt-in: default off, no embedded endpoint, no
   embedded credentials, no default DNS lookups, no
   out-of-the-box traffic.
-- Two integrity fingerprints visible on every box:
+- Two integrity fingerprints paired on every box:
   the local SHA-3-256 chain head and the remote
-  immudb signed state. `console-monitor-v1` displays
-  both side-by-side.
+  immudb signed state, in one in-process snapshot.
+  `zenoh-telemetry-transport-v1` is to publish it (D25);
+  `console-monitor-v1` displays both side-by-side.
 - **Immudb is optional in two independent layers.**
   See D10 below.
 
@@ -763,7 +764,10 @@ state_signing_pubkey_fingerprint = ""        # SHA-256 of 65-byte uncompressed P
 
 [record_filter]
 include_actions = []                         # empty = include all
-exclude_actions = ["telemetry_export_attempt", "audit_export_attempt"]
+exclude_actions = ["audit_export_attempt", "audit_export_overflow",
+                   "audit_export_proof_failure", "audit_export_rollback_suspected",
+                   "audit_export_decode_failure", "audit_export_state_init",
+                   "immudb_state"]
 ```
 
 The `exclude_actions` default breaks the
@@ -835,17 +839,49 @@ bounded worst-case decoder allocation estimate, not a 4 MiB heap claim or a
 measurement of normal live memory; the original default-memory target below
 must not be interpreted as this worst-case bound.
 
-### D24. Native workflow notifications and a tracked transport prerequisite
+### D24. Native workflow notifications and a tracked transport prerequisite (amended 2026-12-20 by D25)
 
 Approved by the user: nightly immudb failures use native GitHub Actions
 notifications. The workflow fails normally on test errors and uses no Slack
 webhook or email-delivery integration. Delivery follows the user's GitHub
 notification settings; local qualification is not a claim of hosted delivery.
 
-The user also approved a separate `zenoh-telemetry-transport-v1` prerequisite
-for the missing production Zenoh connection. Audit-publication task 9.2 stays
-open until that dependency and the real persisted-state binding are implemented.
-The current in-process fingerprint snapshot is not network publication.
+The user also approved a separate `zenoh-telemetry-transport-v1` change for the
+missing production Zenoh connection. *Amended 2026-12-20 (D25, user-approved):*
+network publication of the audit fingerprint, including its `immudb_state`
+binding, now belongs to that change. Task 9.2 covers only the in-process
+verified-state population implemented here and no longer waits for the
+transport. The in-process fingerprint snapshot is still not network publication.
+
+### D25. Fingerprint network publication moves to the transport change (2026-12-20)
+
+Approved by the user on 2026-12-20, amending D24. `zenoh-telemetry-transport-v1`
+owns external publication of `smallaios/metrics/audit_fingerprint` with
+`immudb_state`, including its external-subscriber acceptance test. This change
+keeps what it implements and tests: the optional five-field schema (task 9.1)
+and the in-process verified-state snapshot (task 9.2). The worker exposes a
+state only after `VerifiedWriter` verifies and saves it and the matching
+`immudb_state` audit record is durably flushed, all under the local ring lock.
+Readers take the ring lock before the remote-state lock and so see a coherent
+head, count and state. Each exporter generation starts empty; disabling seals it
+so a late reply cannot repopulate it. A generation is one exporter start, so
+after a container restart the snapshot stays `null` until that generation's
+first verified save, even when `last_state.bin` holds an earlier state; neither
+the boot anchor nor ring replay seeds it. This narrows the original "has never
+succeeded" wording to the implemented behaviour.
+
+The `audit-export-fingerprint-cross-binding` delta therefore specifies the
+snapshot, not publication. The transport change adds a separate
+network-publication requirement to that capability instead of modifying this
+one, so neither change copies the other's scenarios. This change archives first.
+The generic `mgmt` crate still never depends on `audit-export`; the container
+supplies the binding.
+
+The user also approved dropping task 12.5. Its 4,143 → ≥4,310 workspace total
+predates the CI test matrix and waited on `telemetry-otel-export-v1`, which has
+no tasks. Per-group `min_tests` floors in `ci/test-matrix.toml` replace it. The
+`audit-export` group's floor is checked by the `Unit Tests (audit-export)` job,
+which is not a required status check.
 
 ## Resource budget
 
@@ -857,7 +893,7 @@ The current in-process fingerprint snapshot is not network publication.
 | Steady-state CPU | <0.1 % of one core at 10 rec/s |
 | Network out | ~17 MiB / day per host at 10 rec/s and default batch policy |
 | On-disk | `last_state.bin` <1 KiB; no other persistent state |
-| Test count delta | 4,143 → ≥4,310 |
+| Test floor | per-group `min_tests` in `ci/test-matrix.toml` (`audit-export` group); the original 4,143 → ≥4,310 workspace target was dropped (D25) |
 
 ## Failure modes
 
