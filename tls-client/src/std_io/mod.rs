@@ -26,6 +26,7 @@
 use crate::cert::ServerCertVerifier;
 use crate::handshake::driver::{ClientConfig, ClientEntropy, ClientHandshake, HandshakeStatus};
 use crate::handshake::key_schedule::TrafficKeys;
+use crate::handshake::{HandshakeHeader, HandshakeType};
 use crate::record::{
     self, CipherSuite, ContentType, RecordHeader, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN,
 };
@@ -180,9 +181,11 @@ pub struct TlsStream<T: Read + Write> {
     plaintext_pos: usize,
     /// Raw record bytes read from the socket but not yet framed.
     raw: Vec<u8>,
+    /// Bounded reassembly of ignored NewSessionTicket messages only.
+    post_handshake: Vec<u8>,
     /// Peer `close_notify` or TCP EOF observed.
     eof: bool,
-    /// We have sent `close_notify`.
+    /// We have sent `close_notify` or encountered a fatal protocol error.
     closed: bool,
 }
 
@@ -231,6 +234,7 @@ impl<T: Read + Write> TlsStream<T> {
             // Any bytes the peer coalesced after its Finished (e.g. a
             // NewSessionTicket flight) are the data loop's to decrypt.
             raw: hs.take_residual(),
+            post_handshake: Vec::new(),
             eof: false,
             closed: false,
         })
@@ -283,6 +287,9 @@ impl<T: Read + Write> TlsStream<T> {
             let rec = match self.next_record()? {
                 Some(r) => r,
                 None => {
+                    if !self.post_handshake.is_empty() {
+                        return Err(self.reject_protocol());
+                    }
                     self.eof = true;
                     return Ok(());
                 }
@@ -298,17 +305,19 @@ impl<T: Read + Write> TlsStream<T> {
             self.read_seq += 1;
             match inner {
                 ContentType::ApplicationData => {
+                    if !self.post_handshake.is_empty() {
+                        return Err(self.reject_protocol());
+                    }
                     self.plaintext = data;
                     self.plaintext_pos = 0;
                 }
-                // NewSessionTicket / KeyUpdate. v1 does not rotate keys,
-                // so we consume and ignore post-handshake handshake
-                // messages; a server that actually issues KeyUpdate
-                // would desync — a documented limitation tracked with
-                // the rest of the data-phase hardening.
-                ContentType::Handshake => {}
-                // Any alert (incl. close_notify) ends the stream.
+                // We do not advertise post_handshake_auth. Never silently
+                // accept CertificateRequest or an unsupported KeyUpdate.
+                ContentType::Handshake => self.consume_post_handshake(&data)?,
                 ContentType::Alert => {
+                    if data.len() != 2 || data[1] != 0 {
+                        return Err(self.reject_protocol());
+                    }
                     self.eof = true;
                     return Ok(());
                 }
@@ -316,6 +325,39 @@ impl<T: Read + Write> TlsStream<T> {
             }
         }
         Ok(())
+    }
+
+    fn reject_protocol(&mut self) -> io::Error {
+        self.eof = true;
+        self.closed = true;
+        io_err(TlsClientError::BadHandshake)
+    }
+
+    fn consume_post_handshake(&mut self, data: &[u8]) -> io::Result<()> {
+        // A partial ticket is capped at 32 KiB; one incoming TLS record
+        // adds at most MAX_PLAINTEXT_LEN before complete messages are drained.
+        self.post_handshake.extend_from_slice(data);
+        loop {
+            if self.post_handshake.is_empty() {
+                return Ok(());
+            }
+            if self.post_handshake[0] != HandshakeType::NewSessionTicket as u8 {
+                return Err(self.reject_protocol());
+            }
+            if self.post_handshake.len() < HandshakeHeader::LEN {
+                return Ok(());
+            }
+            let header = HandshakeHeader::parse(&self.post_handshake).map_err(io_err)?;
+            if header.length > 32 * 1024 {
+                return Err(self.reject_protocol());
+            }
+            let total = HandshakeHeader::LEN + header.length as usize;
+            if self.post_handshake.len() < total {
+                return Ok(());
+            }
+            // Ticket contents are deliberately ignored: no resumption.
+            self.post_handshake.drain(..total);
+        }
     }
 
     /// Send `close_notify` (idempotent). Does not shut the underlying
@@ -359,6 +401,12 @@ impl<T: Read + Write> Read for TlsStream<T> {
 
 impl<T: Read + Write> Write for TlsStream<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS stream is closed",
+            ));
+        }
         self.write_records(buf)?;
         Ok(buf.len())
     }
@@ -510,6 +558,7 @@ mod tests {
             plaintext: Vec::new(),
             plaintext_pos: 0,
             raw: Vec::new(),
+            post_handshake: Vec::new(),
             eof: false,
             closed: false,
         };
@@ -616,6 +665,119 @@ mod tests {
     }
 
     #[test]
+    fn post_handshake_certificate_request_and_unsupported_messages_fail_closed() {
+        for message in [
+            &[13, 0, 0, 3, 0, 0, 0][..],
+            &[24, 0, 0, 1, 0],
+            &[4, 0, 128, 1],
+        ] {
+            let (mut stream, _, server) = stream_with_keys();
+            for (sequence, fragment) in message.chunks(1).enumerate() {
+                let record = record::seal(
+                    SUITE,
+                    &server.key,
+                    &server.iv,
+                    sequence as u64,
+                    ContentType::Handshake,
+                    fragment,
+                )
+                .unwrap();
+                stream.sock.feed(&record);
+            }
+            assert!(stream.read(&mut [0; 1]).is_err());
+            assert!(stream.write_all(b"must not send").is_err());
+        }
+    }
+
+    #[test]
+    fn fragmented_tickets_are_skipped_but_incomplete_tickets_are_not() {
+        for complete in [false, true] {
+            let (mut stream, _, server) = stream_with_keys();
+            let ticket = [4, 0, 0, 2, 42, 43];
+            let bytes = if complete { &ticket[..] } else { &ticket[..5] };
+            for (sequence, byte) in bytes.iter().enumerate() {
+                stream.sock.feed(
+                    &record::seal(
+                        SUITE,
+                        &server.key,
+                        &server.iv,
+                        sequence as u64,
+                        ContentType::Handshake,
+                        &[*byte],
+                    )
+                    .unwrap(),
+                );
+            }
+            stream.sock.feed(
+                &record::seal(
+                    SUITE,
+                    &server.key,
+                    &server.iv,
+                    bytes.len() as u64,
+                    ContentType::ApplicationData,
+                    b"ok",
+                )
+                .unwrap(),
+            );
+            let result = stream.read(&mut [0; 2]);
+            if complete {
+                assert_eq!(result.unwrap(), 2);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn required_client_credentials_surface_fatal_alert_after_empty_certificate() {
+        let kp = crate::harness::server_cert_ed25519();
+        let verifier = crate::harness::harness_verifier(&kp);
+        let config = ClientConfig {
+            server_name: None,
+            require_pqc: false,
+            require_alpn_h2: true,
+        };
+        let entropy = ClientEntropy {
+            client_random: [1; 32],
+            x25519_seed: [2; 32],
+            ml_kem_seed: [3; 64],
+        };
+        let (_, hello) = ClientHandshake::new(config, &entropy, &verifier).unwrap();
+        let mut server = crate::harness::server_respond(
+            &hello,
+            SUITE,
+            &kp,
+            crate::harness::ServerFlightOptions {
+                certificate_request: true,
+                require_client_certificate: true,
+                ..Default::default()
+            },
+        );
+        let mut socket = MockSocket::new();
+        socket.feed(&server.records);
+        let mut stream = TlsStream::connect_over(socket, config, &verifier, &entropy).unwrap();
+        let client_flight = &stream.sock.outbound[hello.len()..];
+        assert_eq!(
+            server.complete(client_flight),
+            Err(TlsClientError::BadCertificate)
+        );
+        server
+            .schedule
+            .derive_application_secrets(&server.transcript.current())
+            .unwrap();
+        let keys = server
+            .schedule
+            .traffic_keys(server.schedule.server_ap_traffic_secret().unwrap())
+            .unwrap();
+        // RFC 8446 certificate_required = 116. It is an error, not EOF.
+        stream.sock.feed(
+            &record::seal(SUITE, &keys.key, &keys.iv, 0, ContentType::Alert, &[2, 116]).unwrap(),
+        );
+        assert!(stream.read(&mut [0; 1]).is_err());
+        assert!(stream.write_all(b"must not send").is_err());
+    }
+
+    #[test]
     fn tcp_eof_is_read_zero() {
         let (mut s, _client, _server) = stream_with_keys();
         let mut out = [0u8; 16];
@@ -703,6 +865,7 @@ mod tests {
             write: Duration::from_secs(5),
         };
         let config = ClientConfig {
+            require_alpn_h2: false,
             server_name: None,
             require_pqc: false,
         };
@@ -747,6 +910,7 @@ mod tests {
         }
 
         let config = ClientConfig {
+            require_alpn_h2: false,
             server_name: None,
             require_pqc: false,
         };

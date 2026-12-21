@@ -8,9 +8,9 @@
 //!
 //! - Indexed header field with index in the static table (1–61).
 //! - Literal header field with name index in the static table,
-//!   value as a literal string (no Huffman, no indexing).
+//!   value as a literal string (plain or Huffman, no indexing).
 //! - Literal header field with both name and value as literal
-//!   strings (no Huffman, no indexing).
+//!   strings (plain or Huffman, no indexing).
 //!
 //! Any reference into the dynamic table — index ≥ 62 in an
 //! indexed-or-literal-with-name field — is rejected with
@@ -18,12 +18,15 @@
 //! "HPACK Bomb" class of decompression-amplification CVEs at the
 //! protocol-design level.
 //!
-//! Huffman input is also rejected (the H bit on a string-length
-//! integer prefix). The encoder never emits Huffman.
+//! Huffman input is bounded to 8 KiB decoded per literal; EOS
+//! symbols and invalid padding are rejected. The encoder emits plain strings.
 
 use super::{Http2Error, Result};
 use alloc::string::String;
 use alloc::vec::Vec;
+
+#[path = "hpack_huffman.rs"]
+mod huffman;
 
 /// RFC 7541 Appendix A static table (1-indexed). Entries 1..=61.
 /// `(name, value_or_empty)`.
@@ -121,6 +124,9 @@ fn decode_integer(input: &[u8], prefix_bits: u8, cursor: &mut usize) -> Result<u
         }
         let b = input[*cursor];
         *cursor += 1;
+        if m == 63 && b & 0x7f > 1 {
+            return Err(Http2Error::HpackBadEncoding);
+        }
         value = value
             .checked_add(((b & 0x7f) as u64) << m)
             .ok_or(Http2Error::HpackBadEncoding)?;
@@ -153,26 +159,30 @@ fn encode_integer(value: u64, prefix_bits: u8, out: &mut Vec<u8>) {
 }
 
 /// Decode a literal string: 1-byte H+length prefix, then bytes.
-/// Huffman is rejected.
+/// Plain and Huffman strings share the same decoded length limit.
 fn decode_literal_string(input: &[u8], cursor: &mut usize) -> Result<String> {
     if *cursor >= input.len() {
         return Err(Http2Error::HpackBadEncoding);
     }
     let huffman = (input[*cursor] & 0x80) != 0;
-    if huffman {
-        return Err(Http2Error::HpackBadEncoding);
-    }
-    let len = decode_integer(input, 7, cursor)? as usize;
+    let len = usize::try_from(decode_integer(input, 7, cursor)?)
+        .map_err(|_| Http2Error::HpackBadEncoding)?;
     if len > MAX_LITERAL_LEN {
         return Err(Http2Error::HpackBadEncoding);
     }
-    if *cursor + len > input.len() {
+    if len > input.len() - *cursor {
         return Err(Http2Error::HpackBadEncoding);
     }
-    let s = core::str::from_utf8(&input[*cursor..*cursor + len])
-        .map_err(|_| Http2Error::HpackBadEncoding)?;
+    let bytes = &input[*cursor..*cursor + len];
     *cursor += len;
-    Ok(s.into())
+    if huffman {
+        String::from_utf8(huffman::decode(bytes, MAX_LITERAL_LEN)?)
+            .map_err(|_| Http2Error::HpackBadEncoding)
+    } else {
+        core::str::from_utf8(bytes)
+            .map(Into::into)
+            .map_err(|_| Http2Error::HpackBadEncoding)
+    }
 }
 
 /// Encode a literal string (no Huffman) into `out`.
@@ -346,6 +356,31 @@ mod tests {
     }
 
     #[test]
+    fn integer_high_bits_cannot_wrap() {
+        let mut bad = alloc::vec![0x1f];
+        bad.extend_from_slice(&[0x80; 9]);
+        bad.push(2);
+        assert_eq!(
+            decode_integer(&bad, 5, &mut 0),
+            Err(Http2Error::HpackBadEncoding)
+        );
+    }
+
+    #[test]
+    fn live_immudb_huffman_content_type_decodes() {
+        // Initial response headers captured over verified TLS 1.3 from
+        // immudb v1.11.0; no dynamic table references are present.
+        let block = [
+            0x88, 0x5f, 0x8b, 0x1d, 0x75, 0xd0, 0x62, 0x0d, 0x26, 0x3d, 0x4c, 0x4d, 0x65, 0x64,
+            0x40, 0x88, 0x35, 0x34, 0xdb, 0x24, 0x6b, 0x5b, 0x69, 0xa4, 0x8f, 0x90, 0x75, 0x26,
+            0xcb, 0x02, 0xd8, 0x1f, 0x8c, 0x8e, 0xb3, 0x27, 0x60, 0xcf, 0xd2, 0x6f,
+        ];
+        let headers = decode_block(&block).unwrap();
+        assert_eq!(headers[0], h(":status", "200"));
+        assert_eq!(headers[1], h("content-type", "application/grpc"));
+    }
+
+    #[test]
     fn dynamic_index_rejected() {
         // 0xbe = 1011_1110 = indexed entry 62 (first dynamic slot).
         let block = [0xbe];
@@ -356,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn huffman_input_rejected() {
+    fn malformed_huffman_input_rejected() {
         // Literal-without-indexing, name index 0, then H=1 length prefix.
         let block = [0x00, 0x82, 0xaa, 0xbb];
         assert_eq!(

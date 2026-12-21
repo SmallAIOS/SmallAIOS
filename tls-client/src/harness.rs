@@ -234,6 +234,29 @@ pub fn client_hello_offers_hybrid_first(ch_record: &[u8]) -> bool {
     group == named_group::X25519_MLKEM768
 }
 
+/// Independently inspect the emitted ClientHello's exact h2-only ALPN list.
+pub fn client_hello_offers_h2(ch_record: &[u8]) -> bool {
+    let body = &ch_record[RECORD_HEADER_LEN + HandshakeHeader::LEN..];
+    let mut offset = 34;
+    offset += 1 + body[offset] as usize;
+    offset += 2 + u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+    offset += 1 + body[offset] as usize;
+    let length = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+    offset += 2;
+    let end = offset + length;
+    while offset < end {
+        let kind = u16::from_be_bytes([body[offset], body[offset + 1]]);
+        let len = u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
+        offset += 4;
+        if kind == ext_type::ALPN {
+            assert_eq!(&body[offset..offset + len], &[0, 3, 2, b'h', b'2']);
+            return true;
+        }
+        offset += len;
+    }
+    false
+}
+
 // ── Server flight ─────────────────────────────────────────────
 
 /// Knobs for [`server_respond`]'s deliberately-broken variants.
@@ -245,6 +268,16 @@ pub struct ServerFlightOptions {
     /// they land beyond the RFC 8446 §5.1 key-change boundary and
     /// must abort the client.
     pub junk_after_finished: bool,
+    /// Suppress ALPN even if the client offers it.
+    pub omit_alpn: bool,
+    /// Override the ALPN response bytes, including unsolicited/malformed ones.
+    pub alpn_response: Option<&'static [u8]>,
+    /// Request client credentials; clients with none must send an empty Certificate.
+    pub certificate_request: bool,
+    /// Deliberately fail to bind CertificateRequest into server authentication.
+    pub omit_request_from_transcript: bool,
+    /// Reject the empty Certificate instead of accepting an unauthenticated client.
+    pub require_client_certificate: bool,
 }
 
 /// Everything the mock server produced for its flight, plus the
@@ -261,6 +294,8 @@ pub struct ServerFlight {
     /// Server→client application-record sequence number.
     write_seq: u64,
     app_derived: bool,
+    certificate_requested: bool,
+    require_client_certificate: bool,
 }
 
 /// Run the server side: consume the ClientHello record, emit
@@ -333,12 +368,30 @@ pub fn server_respond(
         rec
     };
 
-    // EE + Certificate coalesced into ONE record.
-    let ee_msg = build_encrypted_extensions(&[(ext_type::SERVER_NAME, &[])]);
+    // Echo exactly h2 when offered; explicit knobs exercise refusal cases.
+    let mut extensions: Vec<(u16, &[u8])> = alloc::vec![(ext_type::SERVER_NAME, &[])];
+    if let Some(response) = opts.alpn_response {
+        extensions.push((ext_type::ALPN, response));
+    } else if !opts.omit_alpn && client_hello_offers_h2(ch_record) {
+        extensions.push((ext_type::ALPN, &[0, 3, 2, b'h', b'2']));
+    }
+    // EE + optional CertificateRequest + Certificate in one record.
+    let ee_msg = build_encrypted_extensions(&extensions);
     let cert_msg = build_certificate(&[LEAF_DER]);
     transcript.update(&ee_msg);
-    transcript.update(&cert_msg);
     let mut coalesced = ee_msg.clone();
+    if opts.certificate_request {
+        // Empty context, signature_algorithms = [ecdsa_p256_sha256].
+        let request = wrap_handshake(
+            HandshakeType::CertificateRequest,
+            &[0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3],
+        );
+        if !opts.omit_request_from_transcript {
+            transcript.update(&request);
+        }
+        coalesced.extend_from_slice(&request);
+    }
+    transcript.update(&cert_msg);
     coalesced.extend_from_slice(&cert_msg);
     records.extend_from_slice(&seal_hs(&coalesced, &mut seq));
 
@@ -375,6 +428,8 @@ pub fn server_respond(
         read_seq: 0,
         write_seq: 0,
         app_derived: false,
+        certificate_requested: opts.certificate_request,
+        require_client_certificate: opts.require_client_certificate,
     }
 }
 
@@ -416,7 +471,7 @@ impl ServerFlight {
         let client_keys = self
             .schedule
             .traffic_keys(self.schedule.client_hs_traffic_secret()?)?;
-        let (inner, fin_plain) = record::open(
+        let (inner, client_flight) = record::open(
             self.suite,
             &client_keys.key,
             &client_keys.iv,
@@ -426,15 +481,32 @@ impl ServerFlight {
         if inner != ContentType::Handshake {
             return Err(TlsClientError::BadHandshake);
         }
+        let application_hash = self.transcript.current();
+        let fin_plain = if self.certificate_requested {
+            let empty_certificate = build_certificate(&[]);
+            if !client_flight.starts_with(&empty_certificate) {
+                return Err(TlsClientError::BadHandshake);
+            }
+            if self.require_client_certificate {
+                return Err(TlsClientError::BadCertificate);
+            }
+            self.transcript.update(&empty_certificate);
+            &client_flight[empty_certificate.len()..]
+        } else {
+            client_flight.as_slice()
+        };
         let alg = HashAlg::for_suite(self.suite);
-        let received = parse_finished(&fin_plain, alg.digest_len())?;
+        if fin_plain.len() != HandshakeHeader::LEN + alg.digest_len() {
+            return Err(TlsClientError::BadHandshake);
+        }
+        let received = parse_finished(fin_plain, alg.digest_len())?;
         let expected = self.schedule.finished_verify_data(
             self.schedule.client_hs_traffic_secret()?,
             &self.transcript.current(),
         )?;
         check_verify_data(&received, &expected)?;
         self.schedule
-            .derive_application_secrets(&self.transcript.current())?;
+            .derive_application_secrets(&application_hash)?;
         self.app_derived = true;
         Ok(())
     }
