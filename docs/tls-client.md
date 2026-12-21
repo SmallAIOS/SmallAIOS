@@ -20,6 +20,23 @@ operator-facing knobs. Design decisions live in
 No mTLS (v2, `auth_mode = "mtls"` is refused by the config
 validator), no session resumption, no post-handshake KeyUpdate.
 
+Two behaviours exist for immudb interop:
+
+- **ALPN `h2`.** With `ClientConfig::require_alpn_h2` (always on
+  for the audit exporter) the client offers only ALPN `h2` and fails
+  the handshake (`BadHandshake`) unless the server selects it. immudb
+  1.11 (grpc-go) drops TLS clients that do not negotiate `h2`. With
+  the option off, no ALPN is offered and an unsolicited selection is
+  refused.
+- **CertificateRequest.** A well-formed *initial* CertificateRequest,
+  which immudb sends, is answered with an empty Certificate: no client
+  certificate is ever presented. A malformed or repeated request, or
+  one after the handshake, fails the connection.
+
+After the handshake the client accepts only NewSessionTicket
+messages, which it ignores; any other post-handshake message, or any
+alert other than `close_notify`, closes the connection with an error.
+
 ## Step 1 — Build the trust store
 
 The client has **no baked-in CA bundle** (design D5): you provide a
@@ -105,7 +122,7 @@ server.
 |---|---|---|
 | `TcpConnect` | Retry | Endpoint down, DNS, firewall. Check `endpoint`. |
 | `Io` | Retry | Connection dropped mid-flight; read/write deadline hit. |
-| `BadHandshake` | Retry | Malformed or out-of-order handshake message; HRR; CertificateRequest. Middlebox interference is the classic cause. |
+| `BadHandshake` | Retry | Malformed or out-of-order handshake message; HRR; a malformed or repeated CertificateRequest; server did not select ALPN `h2` (immudb ≥ 1.11 requires it). Middlebox interference is the classic cause. |
 | `BadRecord` | HardFail | Record framing violation (oversized, bad version byte). |
 | `Version` | HardFail | Server negotiated TLS ≤ 1.2. Upgrade the server; the client will not downgrade. |
 | `KeyExchange` | HardFail | Key-share math failed — usually a corrupt server share. |

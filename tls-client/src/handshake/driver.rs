@@ -18,8 +18,9 @@
 //! ```
 //!
 //! Refused mid-handshake (v1 scope): HelloRetryRequest (D7),
-//! CertificateRequest (no mTLS — see proposal §"No mTLS in v1"),
 //! TLS 1.2 selection anywhere (spec: version pinning).
+//! A well-formed initial CertificateRequest receives an empty Certificate;
+//! client credentials and post-handshake authentication remain unsupported.
 //!
 //! Certificate-chain validation is delegated through the
 //! [`ServerCertVerifier`] seam (`crate::cert`) — the wire parsing
@@ -30,6 +31,7 @@
 use super::certificate_msg::{
     parse_certificate, parse_certificate_verify, verify_certificate_verify,
 };
+use super::certificate_request::validate_initial_certificate_request;
 use super::client_hello::{build_client_hello, ClientHelloInput, ClientHelloKeyShare};
 use super::encrypted_extensions::parse_encrypted_extensions;
 use super::finished::{build_finished, check_verify_data, parse_finished};
@@ -86,6 +88,9 @@ pub struct ClientConfig<'a> {
     /// When true, offer X25519+ML-KEM-768 first and refuse a
     /// classical reply with `PqcDowngrade` (design.md D3).
     pub require_pqc: bool,
+    /// Offer only ALPN `h2` and require it before completing the handshake.
+    /// False omits ALPN and rejects an unsolicited selection.
+    pub require_alpn_h2: bool,
 }
 
 /// Caller-supplied entropy. The driver is `#![no_std]` and does not
@@ -147,6 +152,8 @@ enum KeyExchange {
 pub struct ClientHandshake<'a, V: ServerCertVerifier> {
     state: State,
     require_pqc: bool,
+    require_alpn_h2: bool,
+    certificate_requested: bool,
     server_name: Option<&'a str>,
     verifier: &'a V,
     kx: KeyExchange,
@@ -213,6 +220,7 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
         let client_hello = build_client_hello(&ClientHelloInput {
             random: entropy.client_random,
             server_name: config.server_name,
+            require_alpn_h2: config.require_alpn_h2,
             cipher_suites: &suites,
             supported_groups: groups,
             key_share: ClientHelloKeyShare {
@@ -225,6 +233,8 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
             Self {
                 state: State::ExpectServerHello,
                 require_pqc: config.require_pqc,
+                require_alpn_h2: config.require_alpn_h2,
+                certificate_requested: false,
                 server_name: config.server_name,
                 verifier,
                 kx,
@@ -439,16 +449,22 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
             (State::ExpectServerHello, HandshakeType::ServerHello) => self.on_server_hello(msg),
             (State::ExpectEncryptedExtensions, HandshakeType::EncryptedExtensions) => {
                 let ee = parse_encrypted_extensions(msg)?;
+                if ee.alpn_h2 != self.require_alpn_h2 {
+                    return Err(TlsClientError::BadHandshake);
+                }
                 self.sni_acked = ee.sni_acked;
                 self.transcript_update(msg);
                 self.state = State::ExpectCertificate;
                 Ok(())
             }
             (State::ExpectCertificate, HandshakeType::CertificateRequest) => {
-                // v1 ships no client certificate (proposal: "No
-                // mTLS in v1") — refuse rather than answer with an
-                // empty Certificate the operator can't influence.
-                Err(TlsClientError::BadHandshake)
+                if self.certificate_requested {
+                    return Err(TlsClientError::BadHandshake);
+                }
+                validate_initial_certificate_request(msg)?;
+                self.certificate_requested = true;
+                self.transcript_update(msg);
+                Ok(())
             }
             (State::ExpectCertificate, HandshakeType::Certificate) => {
                 let cert_msg = parse_certificate(msg)?;
@@ -598,13 +614,19 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
         let hash_through_sfin = transcript.current();
         ks.derive_application_secrets(&hash_through_sfin)?;
 
-        // ...and the client Finished is the same transcript point,
-        // MAC'd with the *client* handshake-traffic secret and
-        // sealed under the client handshake keys (its sequence
-        // number is 0 — this is our first encrypted record).
+        // RFC 8446 4.4.2: no credentials are configured, so answer an
+        // initial request with empty context and empty certificate_list.
+        // This message affects client Finished, but NOT application keys.
+        let mut client_flight = Vec::new();
+        if self.certificate_requested {
+            let empty_certificate = [HandshakeType::Certificate as u8, 0, 0, 4, 0, 0, 0, 0];
+            transcript.update(&empty_certificate);
+            client_flight.extend_from_slice(&empty_certificate);
+        }
         let client_vd =
-            ks.finished_verify_data(ks.client_hs_traffic_secret()?, &hash_through_sfin)?;
+            ks.finished_verify_data(ks.client_hs_traffic_secret()?, &transcript.current())?;
         let fin_msg = build_finished(&client_vd)?;
+        client_flight.extend_from_slice(&fin_msg);
         let client_keys = ks.traffic_keys(ks.client_hs_traffic_secret()?)?;
         let sealed = record::seal(
             suite,
@@ -612,7 +634,7 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
             &client_keys.iv,
             0,
             ContentType::Handshake,
-            &fin_msg,
+            &client_flight,
         )?;
         send.extend_from_slice(&sealed);
         // Same RFC 8446 §5.1 key-change rule at the handshake's
@@ -705,6 +727,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc,
             },
@@ -800,6 +823,7 @@ mod tests {
         };
         let (client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -851,6 +875,7 @@ mod tests {
         };
         let (mut client, _flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: None,
                 require_pqc: true,
             },
@@ -881,6 +906,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -909,6 +935,7 @@ mod tests {
         let verifier = RejectingVerifier;
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -940,6 +967,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -960,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn certificate_request_refused() {
+    fn certificate_request_without_signature_algorithms_refused() {
         let cert_kp = ed25519_keygen(&[9u8; 32]);
         let verifier = TestVerifier {
             expected_leaf: LEAF_DER,
@@ -968,6 +996,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -1026,6 +1055,216 @@ mod tests {
     }
 
     #[test]
+    fn h2_and_empty_certificate_complete_with_bound_transcript_and_application_keys() {
+        for (suite, require_pqc, fragmented) in [
+            (CipherSuite::Aes256GcmSha384, false, false),
+            (CipherSuite::ChaCha20Poly1305Sha256, false, true),
+            (CipherSuite::Aes256GcmSha384, true, true),
+        ] {
+            let kp = crate::harness::server_cert_ed25519();
+            let verifier = crate::harness::harness_verifier(&kp);
+            let (mut client, hello) = ClientHandshake::new(
+                ClientConfig {
+                    server_name: Some("immudb.example.com"),
+                    require_pqc,
+                    require_alpn_h2: true,
+                },
+                &entropy(),
+                &verifier,
+            )
+            .unwrap();
+            assert!(crate::harness::client_hello_offers_h2(&hello));
+            let mut server = server_respond(
+                &hello,
+                suite,
+                &kp,
+                ServerFlightOptions {
+                    certificate_request: true,
+                    ..Default::default()
+                },
+            );
+            let server_finished_hash = server.transcript.current();
+            let mut sent = Vec::new();
+            if fragmented {
+                for byte in server.records.clone() {
+                    sent.extend_from_slice(&client.push(&[byte]).unwrap().send);
+                }
+            } else {
+                sent = client.push(&server.records).unwrap().send;
+            }
+            let keys = server
+                .schedule
+                .traffic_keys(server.schedule.client_hs_traffic_secret().unwrap())
+                .unwrap();
+            let (kind, plaintext) = record::open(suite, &keys.key, &keys.iv, 0, &sent).unwrap();
+            assert_eq!(kind, ContentType::Handshake);
+            assert_eq!(&plaintext[..8], &[11, 0, 0, 4, 0, 0, 0, 0]);
+            let digest_len = HashAlg::for_suite(suite).digest_len();
+            assert_eq!(plaintext.len(), 8 + HandshakeHeader::LEN + digest_len);
+            let received = parse_finished(&plaintext[8..], digest_len).unwrap();
+            let without_certificate = server
+                .schedule
+                .finished_verify_data(
+                    server.schedule.client_hs_traffic_secret().unwrap(),
+                    &server_finished_hash,
+                )
+                .unwrap();
+            assert_ne!(
+                received, without_certificate,
+                "empty Certificate must affect Finished"
+            );
+            server.complete(&sent).unwrap();
+            let app = client.app_keys().unwrap();
+            let server_client_keys = server
+                .schedule
+                .traffic_keys(server.schedule.client_ap_traffic_secret().unwrap())
+                .unwrap();
+            let server_server_keys = server
+                .schedule
+                .traffic_keys(server.schedule.server_ap_traffic_secret().unwrap())
+                .unwrap();
+            assert_eq!(app.client.key, server_client_keys.key);
+            assert_eq!(app.client.iv, server_client_keys.iv);
+            assert_eq!(app.server.key, server_server_keys.key);
+            assert_eq!(app.server.iv, server_server_keys.iv);
+        }
+    }
+
+    #[test]
+    fn alpn_missing_unsolicited_and_unsupported_selections_fail_before_client_flight() {
+        for (required, options) in [
+            (
+                true,
+                ServerFlightOptions {
+                    omit_alpn: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                false,
+                ServerFlightOptions {
+                    alpn_response: Some(&[0, 3, 2, b'h', b'2']),
+                    ..Default::default()
+                },
+            ),
+            (
+                true,
+                ServerFlightOptions {
+                    alpn_response: Some(&[0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let kp = crate::harness::server_cert_ed25519();
+            let verifier = crate::harness::harness_verifier(&kp);
+            let (mut client, hello) = ClientHandshake::new(
+                ClientConfig {
+                    server_name: None,
+                    require_pqc: false,
+                    require_alpn_h2: required,
+                },
+                &entropy(),
+                &verifier,
+            )
+            .unwrap();
+            assert_eq!(crate::harness::client_hello_offers_h2(&hello), required);
+            let server = server_respond(&hello, CipherSuite::Aes256GcmSha384, &kp, options);
+            assert_eq!(
+                client.push(&server.records).unwrap_err(),
+                TlsClientError::BadHandshake
+            );
+            assert!(client.app_keys().is_err());
+            assert_eq!(client.state, State::Failed);
+        }
+    }
+
+    #[test]
+    fn certificate_request_is_bound_to_server_authentication() {
+        let kp = crate::harness::server_cert_ed25519();
+        let verifier = crate::harness::harness_verifier(&kp);
+        let (mut client, hello) = ClientHandshake::new(
+            ClientConfig {
+                server_name: None,
+                require_pqc: false,
+                require_alpn_h2: true,
+            },
+            &entropy(),
+            &verifier,
+        )
+        .unwrap();
+        let server = server_respond(
+            &hello,
+            CipherSuite::ChaCha20Poly1305Sha256,
+            &kp,
+            ServerFlightOptions {
+                certificate_request: true,
+                omit_request_from_transcript: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            client.push(&server.records).unwrap_err(),
+            TlsClientError::BadCertificate
+        );
+        assert!(client.app_keys().is_err());
+    }
+
+    #[test]
+    fn certificate_request_duplicate_and_out_of_order_messages_rejected() {
+        let kp = crate::harness::server_cert_ed25519();
+        let verifier = crate::harness::harness_verifier(&kp);
+        let request = crate::harness::wrap_handshake(
+            HandshakeType::CertificateRequest,
+            &[0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3],
+        );
+        for state in [
+            State::ExpectServerHello,
+            State::ExpectEncryptedExtensions,
+            State::ExpectCertificateVerify,
+            State::ExpectFinished,
+            State::Complete,
+        ] {
+            let (mut client, _) = ClientHandshake::new(
+                ClientConfig {
+                    server_name: None,
+                    require_pqc: false,
+                    require_alpn_h2: false,
+                },
+                &entropy(),
+                &verifier,
+            )
+            .unwrap();
+            client.state = state;
+            assert_eq!(
+                client.process_message(
+                    HandshakeType::CertificateRequest,
+                    &request,
+                    &mut Vec::new()
+                ),
+                Err(TlsClientError::BadHandshake)
+            );
+        }
+        let (mut client, _) = ClientHandshake::new(
+            ClientConfig {
+                server_name: None,
+                require_pqc: false,
+                require_alpn_h2: false,
+            },
+            &entropy(),
+            &verifier,
+        )
+        .unwrap();
+        client.state = State::ExpectCertificate;
+        client
+            .process_message(HandshakeType::CertificateRequest, &request, &mut Vec::new())
+            .unwrap();
+        assert_eq!(
+            client.process_message(HandshakeType::CertificateRequest, &request, &mut Vec::new()),
+            Err(TlsClientError::BadHandshake)
+        );
+    }
+
+    #[test]
     fn ccs_record_ignored_mid_handshake() {
         let cert_kp = ed25519_keygen(&[9u8; 32]);
         let verifier = TestVerifier {
@@ -1034,6 +1273,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
@@ -1101,6 +1341,7 @@ mod tests {
         };
         let (mut client, flight) = ClientHandshake::new(
             ClientConfig {
+                require_alpn_h2: false,
                 server_name: Some("immudb.example.com"),
                 require_pqc: false,
             },
