@@ -21,12 +21,19 @@ before any RPC. The original OpenSSL-captured fixtures retain their original
 provenance. Native fixture generation is separate from the production-pipeline
 qualification described in [the CI guide](audit-export-ci.md).
 
+**An enabled HTTP container does not export any activity of its own yet.**
+Serving HTTP or running inference creates no audit records; the live tests
+above put their records into the runtime directly. Today the exportable records
+come from the management console (logins, password changes, configuration
+writes) while it runs. HTTP service records are the next slice of
+`verifiable-audit-log-v1`.
+
 This guide assumes you have a SmallAIOS image built with
 `--features audit-export` and an immudb server running off-box.
 
 ## What you get
 
-Every audit record produced on a SmallAIOS box is appended to
+Every audit record that a SmallAIOS component produces is appended to
 the local SHA-3-256 hash chain (`mgmt-audit-log` does this
 unconditionally). The enabled-exporter path also ships
 records to an external immudb instance as a `verifiableSet`.
@@ -46,10 +53,17 @@ audit log; repair those prerequisites offline if they prevent authentication.
 Only one process may own the local audit log: each runtime takes an exclusive,
 non-blocking `flock` on `/data/audit/log.jsonl` for its whole lifetime. While a
 normal container with an enabled exporter is running, `--management-console`
-on the same data volume exits with "another management runtime owns this audit
-log". While the console runs, an enabled normal container refuses to start
-before HTTP binds for the same reason. Stop the normal service before launching
-the console, and stop the console before restarting the service.
+on the same data volume exits with a message that names the log and says to
+stop the process that owns it. While the console runs, an enabled normal
+container refuses to start before HTTP binds for the same reason. Stop the
+normal service before launching the console, and stop the console before
+restarting the service.
+
+If a record cannot be written to the local log, the partial line is removed and
+the log stays usable once the storage problem is fixed. If the partial line
+cannot be removed, or a sync to disk fails, the process refuses every later
+audit write until it is restarted, because it can no longer know what is on
+disk.
 
 Two integrity fingerprints are paired in one in-process snapshot on every box:
 
@@ -218,9 +232,11 @@ Authentication uses `/data/auth/shadow` and the existing login/lockout
 flow. A missing shadow file starts initial Root password setup. Password
 input stays hidden, including between prompts. Every command checks a
 live session and its role/idle deadline; `passwd` changes the current
-account's password. A forced-password-change session permits only
-`passwd`, `whoami`, and logout until the change succeeds. `logout`, `exit`,
-or Ctrl-D revokes the session.
+account's password. If the console exits with "the new password may already be
+active", the new password file is in place but its write was not confirmed on
+disk: try the new password first, then the old one. A forced-password-change
+session permits only `passwd`, `whoami`, and logout until the change succeeds.
+`logout`, `exit`, or Ctrl-D revokes the session.
 
 Root, Operator, and Viewer can inspect status; only Root can write
 exporter configuration:
@@ -232,7 +248,9 @@ audit-export config exporter.batch_size 100
 
 Configuration values use TOML syntax, for example
 `audit-export config exporter.database 'smallaios_audit'`. Accepted writes
-are validated, persisted, and locally audited. Status reports `endpoint`,
+are validated, persisted, and locally audited. A change whose old and new values
+together do not fit one 4 KiB audit record is refused before the file changes;
+use a shorter value. Status reports `endpoint`,
 `enabled`, and the actual worker's `last_result` without reading the bearer-token
 file. A successful transaction ID is reported only after verification and
 durable state save. Batch size, interval, backoff and filters update without
@@ -262,6 +280,20 @@ After the separate console-monitor integration, the intended `top` header states
   progress (network outage, transient endpoint failure)
 - `IMMUDB HALT proof_failure` — verifier rejected a proof.
   Pipeline is stopped; operator must investigate.
+
+### Known limit: a configuration change without its audit record
+
+The console replaces `immudb.toml` first and appends the `config_write` record
+second. If that append fails (for example, the disk is full), the console does
+not activate the change; it reports `configuration commit/audit I/O failure`
+and exits. The new file stays, and the next start reads and activates it like
+any other valid configuration, without a local record of the change. Only an
+authenticated Root change can get into this state.
+
+After that message, fix the storage problem, start the console and set the
+field again. The new record's `before` value then shows the value that was
+never recorded. Edits made directly to `immudb.toml` are not audited either;
+protect the file and the data volume accordingly.
 
 ## Step 4 — Verify off-box with `immuclient`
 
@@ -318,16 +350,20 @@ keep running, and records waiting for export stay in the in-memory reservoir
    - **Token rejected** (`audit_export_attempt` with gRPC 7 or 16): replace the
      token file (see "Rotating the token"). The exporter notices the new file
      within about a second and reconnects; no restart is needed.
-   - **Any other halt:** as Root in the console, make an accepted
-     `audit-export config` write, normally the corrected setting (for an
-     entry-limit halt, `audit-export config exporter.batch_size 500` or another
-     value at or below the database's limit). While halted, every accepted write
-     rebuilds the exporter session: it re-reads the token and trust store,
-     authenticates the saved state against the server again and resumes from
-     the retained reservoir.
-   - Restarting the container also starts a new exporter session after the same
-     checks, but discards records still waiting in memory; they remain in the
-     local audit log only.
+   - **Any other halt in the normal service:** stop the service, correct the
+     setting as Root in the console (for an entry-limit halt,
+     `audit-export config exporter.batch_size 500` or another value at or below
+     the database's limit), leave the console and start the service again.
+     **Stopping the service discards the records that were waiting for export.**
+     They remain in the local audit log, but nothing sends them to immudb
+     later. The console cannot take them over: it can only run while the
+     service is stopped, and it starts with an empty reservoir. Restarting the
+     service without a correction discards them too.
+   - **Any other halt while the console itself is exporting:** make an accepted
+     `audit-export config` write, normally the corrected setting. While halted,
+     every accepted write rebuilds the exporter session: it re-reads the token
+     and trust store, authenticates the saved state against the server again
+     and resumes from the reservoir that this console process still holds.
 3. If the server's history no longer extends the saved state, the rebuilt
    session halts again (`audit_export_rollback_suspected` when the server is
    behind it, `audit_export_proof_failure` when its proof does not verify).
@@ -338,9 +374,21 @@ There is no `audit-export reset` command.
 ## Rotating the token
 
 1. Create a new token on the immudb side.
-2. `chmod 0600 /data/audit_export/immudb.token.new`
-3. Write the new bytes.
-4. `mv -f /data/audit_export/immudb.token.new /data/audit_export/immudb.token`
+2. On the box, in Bash, create the replacement privately and then rename it
+   into place. `umask 077` comes first, so the file is never readable by
+   others and the loader accepts its mode:
+
+   ```
+   (
+     set -e
+     umask 077
+     cd /data/audit_export
+     rm -f immudb.token.new
+     IFS= read -r -s -p 'new immudb token: ' audit_token
+     printf '%s' "$audit_token" > immudb.token.new
+     mv -f immudb.token.new immudb.token
+   )
+   ```
 
 The exporter re-reads the token on its next attempt; the
 `config_write` audit record automatically redacts both the
@@ -354,7 +402,9 @@ enabled = false
 ```
 
 Applying this setting through the console detaches the tap, stops new dispatch,
-and joins the worker. An already-issued operation may finish. Remaining
+and joins the worker. An already-issued operation may finish; a server that
+keeps the connection busy without answering is cut off two minutes after the
+request started, so the command can take that long. Remaining
 in-memory export records are discarded; their durable local log is retained.
 Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
 

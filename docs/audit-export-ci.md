@@ -12,7 +12,8 @@ PR; they are in change-gates, not required checks, so a failure fails the
 workflow run but cannot block a merge. The first two have offline regression
 tests; the former compares exact upstream bytes and the latter checks
 normal/build dependencies plus symbols in the built binary. The `audit-export`
-85% line-coverage floor is enforced by the required Code Coverage job.
+85% line-coverage floor is enforced by the required Code Coverage job, which also
+measures `smallaios-container` with its `audit-export` feature on.
 Other planned gates below are not evidence of execution.
 `audit-export/tests/e2e_immudb.rs` is only an offline configuration check. The
 live tests are in `container/tests/e2e_immudb.rs` and run through the lifecycle,
