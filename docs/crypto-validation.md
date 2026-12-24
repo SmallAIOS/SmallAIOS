@@ -19,6 +19,10 @@ library (wolfSSL/wolfCrypt was the concrete candidate evaluated in
    repository, every vector executes (no sampling), and a failing vector
    identifies itself (test-case id or index). A change proposal that adds
    a primitive must name its corpus before implementation starts.
+   The weekly Miri run is separate from this: it skips the few tests that
+   take hours under its interpreter (full corpus replays, one-megabyte
+   hashes), each marked `#[cfg_attr(miri, ignore = "…")]` with the reason.
+   Those tests still run in full in every ordinary `cargo test`.
 2. **No C/C++ crypto libraries.** wolfSSL/wolfCrypt, OpenSSL, BoringSSL,
    mbedTLS, libsodium, and their binding crates are banned workspace-wide,
    at every layer. This is enforced mechanically: `deny.toml` carries
