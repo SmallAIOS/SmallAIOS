@@ -64,6 +64,18 @@ features = ["smallaios-tls-client/std"]
 min_tests = 150
 
 [[group]]
+# smallaios-net appears here a second time (also in "default") because
+# its HTTP/2 + gRPC subset (frame, HPACK incl. Huffman, flow, stream,
+# grpc) only compiles behind the off-by-default `http2` feature. The
+# audit-export group turns it on only for net as a container dependency,
+# which never runs net's own tests.
+name = "net-http2"
+crates = ["smallaios-net"]
+features = ["smallaios-net/http2"]
+# 533 observed 2026-12-20
+min_tests = 460
+
+[[group]]
 # smallaios-container appears here a second time (also in "default")
 # because the audit-export transport tests — including the
 # tls-client full-handshake suite — only compile behind its
@@ -71,8 +83,8 @@ min_tests = 150
 name = "audit-export"
 crates = ["smallaios-audit-export", "smallaios-container"]
 features = ["smallaios-audit-export/bearer", "smallaios-container/audit-export"]
-# 468 observed 2026-08-10 (container joined the group)
-min_tests = 400
+# 625 observed 2026-12-20 (verified writer, consistency proofs, D16 handoff)
+min_tests = 530
 
 [[group]]
 # Safetensors model loader, the Granite graph builder and the CPU

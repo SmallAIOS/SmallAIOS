@@ -43,6 +43,8 @@ pub struct ClientHelloInput<'a> {
     /// Optional SNI hostname; pass `None` for IP-literal
     /// endpoints (RFC 6066 § 3 says SNI MUST NOT be sent then).
     pub server_name: Option<&'a str>,
+    /// Offer only HTTP/2 via ALPN; the driver must require its selection.
+    pub require_alpn_h2: bool,
     /// Cipher-suite preference list, advertised in order.
     pub cipher_suites: &'a [CipherSuite],
     /// supported_groups list, advertised in order. PQC hybrid
@@ -110,6 +112,10 @@ pub fn build_client_hello(input: &ClientHelloInput) -> Result<Vec<u8>> {
     if let Some(host) = input.server_name {
         emit_extension(&mut exts, ext_type::SERVER_NAME, &build_server_name(host)?)?;
     }
+    if input.require_alpn_h2 {
+        // RFC 7301: ProtocolNameList<2..65535> with one opaque name.
+        emit_extension(&mut exts, ext_type::ALPN, &[0, 3, 2, b'h', b'2'])?;
+    }
     if exts.len() > 0xffff {
         return Err(TlsClientError::BadHandshake);
     }
@@ -149,6 +155,7 @@ mod tests {
         let suites = [CipherSuite::Aes256GcmSha384];
         let groups = [named_group::X25519];
         let out = build_client_hello(&ClientHelloInput {
+            require_alpn_h2: false,
             random,
             server_name: Some("immudb.example.com"),
             cipher_suites: &suites,
@@ -177,6 +184,7 @@ mod tests {
         let suites = [CipherSuite::ChaCha20Poly1305Sha256];
         let groups = [named_group::X25519];
         let out = build_client_hello(&ClientHelloInput {
+            require_alpn_h2: false,
             random,
             server_name: None,
             cipher_suites: &suites,
@@ -189,6 +197,7 @@ mod tests {
         .unwrap();
         // Build the same input WITH SNI for comparison.
         let with_sni = build_client_hello(&ClientHelloInput {
+            require_alpn_h2: false,
             random,
             server_name: Some("immudb.example.com"),
             cipher_suites: &suites,
@@ -214,6 +223,7 @@ mod tests {
         ];
         let groups = [named_group::X25519];
         let out = build_client_hello(&ClientHelloInput {
+            require_alpn_h2: false,
             random,
             server_name: None,
             cipher_suites: &suites,
@@ -242,6 +252,7 @@ mod tests {
         let suites = [CipherSuite::Aes256GcmSha384];
         let groups = [named_group::X25519_MLKEM768, named_group::X25519];
         let out = build_client_hello(&ClientHelloInput {
+            require_alpn_h2: false,
             random,
             server_name: None,
             cipher_suites: &suites,

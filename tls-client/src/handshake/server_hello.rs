@@ -123,6 +123,10 @@ pub fn parse_server_hello(buf: &[u8]) -> Result<ServerHello> {
                 key_share_group = Some(g);
                 key_share_public = Some(k.to_vec());
             }
+            ext_type::ALPN => {
+                // TLS 1.3 carries ALPN only in EncryptedExtensions.
+                return Err(TlsClientError::BadHandshake);
+            }
             _ => {
                 // Server MAY send other extensions in
                 // ServerHello (e.g., pre_shared_key for PSK
@@ -179,6 +183,20 @@ mod tests {
         assert_eq!(sh.key_share_group, named_group::X25519);
         assert_eq!(sh.key_share_public.len(), 32);
         assert_eq!(sh.selected_version, TLS_1_3);
+    }
+
+    #[test]
+    fn alpn_in_server_hello_is_rejected() {
+        let mut bytes = build_server_hello(0x1302, Some(TLS_1_3), named_group::X25519, &[0xbb; 32]);
+        let extensions_len = u16::from_be_bytes([bytes[42], bytes[43]]);
+        bytes[42..44].copy_from_slice(&(extensions_len + 9).to_be_bytes());
+        bytes.extend_from_slice(&[0, 16, 0, 5, 0, 3, 2, b'h', b'2']);
+        let body_len = (bytes.len() - HandshakeHeader::LEN) as u32;
+        bytes[1..4].copy_from_slice(&body_len.to_be_bytes()[1..]);
+        assert_eq!(
+            parse_server_hello(&bytes).unwrap_err(),
+            TlsClientError::BadHandshake
+        );
     }
 
     #[test]

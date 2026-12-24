@@ -38,6 +38,9 @@ extern crate alloc;
 /// `#[reload("live"|"boot")]` field-kind annotation system.
 pub mod config;
 
+/// Shared immutable per-host UUID used by audit and telemetry exporters.
+pub mod host_identity;
+
 /// `ConfigSurface` trait + typed `ConfigPath`/`Value`/`Error`. Every
 /// management surface (TOML, TTY, Zenoh, future UDS) implements this
 /// trait over the same `Config`.

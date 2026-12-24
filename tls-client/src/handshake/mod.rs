@@ -23,6 +23,7 @@
 #[cfg(test)]
 mod cert_verify_test_vectors;
 pub mod certificate_msg;
+pub mod certificate_request;
 pub mod client_hello;
 pub mod driver;
 pub mod encrypted_extensions;

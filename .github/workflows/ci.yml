@@ -15,6 +15,19 @@ env:
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
 jobs:
+  immudb-schema-pin:
+    name: ImmuDB Schema Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test schema drift checker
+        run: python3 scripts/test_check_immudb_schema.py
+      - name: Verify exact upstream schema at pinned commit
+        run: bash scripts/check-immudb-schema.sh
+
   check-format:
     name: Format Check
     runs-on: ubuntu-latest
@@ -584,6 +597,7 @@ jobs:
             USBEnumeration
             XhciTransferRing
             IQRingBuffer
+            AuditExport
           )
           failed=()
           timed_out=()
@@ -633,7 +647,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Generate per-crate coverage reports
         run: |
-          CRATES=(kernel security onnx-rt ipc net posix container bus peripheral usb sdr auth mgmt fs)
+          CRATES=(kernel security onnx-rt ipc net posix container audit-export bus peripheral usb sdr auth mgmt fs)
           EXTRA_FLAGS=""
           for crate in "${CRATES[@]}"; do
             pkg="smallaios-${crate}"
@@ -642,13 +656,26 @@ jobs:
             if [ "$crate" = "peripheral" ]; then
               flags="--features smallaios-peripheral/full-peripheral"
             fi
+            if [ "$crate" = "audit-export" ]; then
+              flags="--features smallaios-audit-export/bearer"
+            fi
             if [ "$crate" = "kernel" ]; then
               # Integration tests under kernel (e.g. model_syscall_conformance)
               # need test-mocks for mock providers and no-global-alloc so the
               # host allocator is used instead of the static KernelAllocator.
               flags="--features smallaios-kernel/test-mocks,smallaios-kernel/no-global-alloc"
             fi
-            cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags
+            if [ "$crate" = "audit-export" ]; then
+              # verifiable-audit-log-v1 task 12.4: 85% line floor. Record a miss
+              # and keep going; the last step of this job fails on it, after
+              # every report has been generated and uploaded.
+              if ! cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags --fail-under-lines 85; then
+                echo "::error::audit-export line coverage is below the 85% floor (or its coverage run failed)"
+                touch audit-export-coverage-floor-failed
+              fi
+            else
+              cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags
+            fi
           done
       - name: Upload per-crate coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -699,6 +726,13 @@ jobs:
           files: lcov-bus.info
           flags: bus
           fail_ci_if_error: false
+      - name: Upload audit-export coverage
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov-audit-export.info
+          flags: audit-export
+          fail_ci_if_error: false
       - name: Upload peripheral coverage
         uses: codecov/codecov-action@v7
         with:
@@ -737,6 +771,14 @@ jobs:
           name: coverage-sonar
           path: sonar-coverage.xml
           retention-days: 1
+      - name: Enforce audit-export coverage floor (85%)
+        # Last step, so a miss never skips the Codecov uploads above.
+        # Code Coverage is a required check, so this floor blocks merges.
+        run: |
+          if [ -e audit-export-coverage-floor-failed ]; then
+            echo "::error::audit-export line coverage is below the 85% floor, or its coverage run failed; see the per-crate coverage step (verifiable-audit-log-v1 task 12.4)"
+            exit 1
+          fi
 
   sonarcloud:
     name: SonarCloud Analysis
@@ -1390,7 +1432,7 @@ jobs:
     name: Change Gates
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
+    needs: [immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
     if: github.event_name == 'pull_request'
     steps:
       - name: All gates passed

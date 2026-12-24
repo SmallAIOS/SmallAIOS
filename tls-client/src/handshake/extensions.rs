@@ -22,6 +22,7 @@ pub mod ext_type {
     pub const SERVER_NAME: u16 = 0x0000;
     pub const SUPPORTED_GROUPS: u16 = 0x000a;
     pub const SIGNATURE_ALGORITHMS: u16 = 0x000d;
+    pub const ALPN: u16 = 0x0010;
     pub const SUPPORTED_VERSIONS: u16 = 0x002b;
     pub const KEY_SHARE: u16 = 0x0033;
 }

@@ -177,9 +177,9 @@ fn is_path_char(ch: char) -> bool {
 
 /// Typed value carrier crossing the [`ConfigSurface`] boundary.
 ///
-/// Variants match the field types in `mgmt-config-model`. `String` is
-/// the only owning variant; the rest are `Copy` and free to pass by
-/// value.
+/// Variants match the field types in `mgmt-config-model` and exporter
+/// configuration. `String` and `StringList` own their contents; the
+/// payloads of the other variants are `Copy`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     /// Boolean — feature toggles, `dictionary_check`, etc.
@@ -191,6 +191,8 @@ pub enum Value {
     U64(u64),
     /// UTF-8 string — paths, identifiers.
     String(String),
+    /// Ordered UTF-8 string list — exporter endpoints and action filters.
+    StringList(Vec<String>),
     /// Set of [`PasswordClass`] flags.
     PasswordClasses(PasswordClassSet),
     /// Set of [`auth::Role`] flags — Phase 9 TOTP-enforcement roles.
@@ -284,6 +286,7 @@ impl Value {
             Self::U32(_) => "u32",
             Self::U64(_) => "u64",
             Self::String(_) => "string",
+            Self::StringList(_) => "string_list",
             Self::PasswordClasses(_) => "password_classes",
             Self::Roles(_) => "roles",
         }
@@ -497,9 +500,11 @@ pub trait ConfigSurface {
 
     /// Write `value` at `path` through the apply lifecycle. Returns
     /// `Ok(())` only after step (4) — `fsync` + atomic `rename` —
-    /// completes. Validation failures, IO failures, and permission
-    /// failures all leave both the on-disk file and the in-memory
-    /// `Config` unchanged.
+    /// completes. Validation and permission failures leave on-disk and
+    /// in-memory configuration unchanged. Pre-rename I/O failures leave
+    /// the destination unchanged; after rename a durability failure may
+    /// leave a complete new file visible. Report that failure, never claim
+    /// rollback or acknowledge durability without a successful parent sync.
     fn write(&mut self, path: &ConfigPath, value: Value, who: &str) -> Result<(), Error>;
 
     /// Subscribe to notify events filtered by `path`. The subscriber
@@ -660,6 +665,7 @@ mod tests {
         assert_eq!(Value::U32(0).type_tag(), "u32");
         assert_eq!(Value::U64(0).type_tag(), "u64");
         assert_eq!(Value::String("x".to_string()).type_tag(), "string");
+        assert_eq!(Value::StringList(Vec::new()).type_tag(), "string_list");
         assert_eq!(
             Value::PasswordClasses(PasswordClassSet::from_mask(0)).type_tag(),
             "password_classes"
@@ -683,6 +689,28 @@ mod tests {
             }
             other => panic!("expected TypeMismatch, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn string_list_is_ordered_owned_and_not_a_scalar_string() {
+        let original = Value::StringList(alloc::vec!["first".into(), "first".into(), "".into()]);
+        let mut cloned = original.clone();
+        let Value::StringList(items) = &mut cloned else {
+            panic!("expected string list");
+        };
+        items[0].push_str("-changed");
+        assert_eq!(
+            original,
+            Value::StringList(alloc::vec!["first".into(), "first".into(), "".into()])
+        );
+        assert_ne!(cloned, original);
+        assert_eq!(
+            original.as_str(),
+            Err(Error::TypeMismatch {
+                expected: "string",
+                got: "string_list",
+            })
+        );
     }
 
     #[test]
