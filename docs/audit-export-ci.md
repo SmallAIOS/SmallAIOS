@@ -4,8 +4,8 @@ This document describes how the `verifiable-audit-log-v1`
 test suite is staged across the existing SmallAIOS CI
 pipeline.
 
-The nightly immudb E2E workflow and its isolated runners are implemented and
-locally qualified. Failures use native GitHub Actions notifications, as selected
+The nightly immudb E2E workflow and its isolated runners are implemented,
+qualified locally and passed on hosted Linux runners (see "Hosted runs"). Failures use native GitHub Actions notifications, as selected
 by the operator, without external delivery secrets. The schema pin-check,
 feature-off exclusion check and feature-on disabled-startup check run on every
 PR; they are in change-gates, not required checks, so a failure fails the
@@ -46,12 +46,12 @@ not itself a required check. Re-derive the required list with
 
 API Semver Check does not cover `audit-export`, which is not in its package list.
 
-## Nightly jobs (advisory, locally qualified)
+## Nightly jobs (advisory)
 
 `.github/workflows/audit-export-nightly.yml` runs daily at 04:17 UTC and supports
 manual dispatch. It is not part of the PR merge gate, but failures fail the
-workflow rather than being hidden with `continue-on-error`. No hosted nightly
-execution or notification delivery is claimed. The sidecar qualification is:
+workflow rather than being hidden with `continue-on-error`. Notification
+delivery has not been checked. The workflow runs:
 
 | Step                 | What it does                                                                 |
 |----------------------|------------------------------------------------------------------------------|
@@ -63,6 +63,19 @@ TLA+ verification and package coverage use their existing CI jobs; this workflow
 does not duplicate them. No Slack webhook or email-delivery secret is needed.
 Failure visibility uses the normal Actions run status and native GitHub
 notifications; delivery follows repository/account notification settings.
+
+### Hosted runs
+
+Both runs were started manually on 2026-12-24 (`workflow_dispatch`, GitHub-hosted
+Linux, rootful Docker) and passed:
+
+| Run | Commit | Covered |
+|-----|--------|---------|
+| [51512493961](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51512493961) | `d3ec3fd` | Runner self-test, lifecycle test, both entry-limit tests, 10,000-record soak with the upstream auditor |
+| [51515403812](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51515403812) | `5f6023c` | The same, plus the HTTP service test |
+
+The server-restart test is newer than both runs and has passed locally only.
+The tamper test is not part of the workflow.
 
 ## Why E2E is nightly, not per-PR
 
@@ -145,7 +158,8 @@ pin returned `ChainUntrusted` before any RPC.
 This probe verifies the native client and fixture generator. The separate
 production lifecycle test below verifies the connected exporter. The
 10,000-record soak has passed its Rust-side checks and independent upstream
-auditing. No production deployment or nightly E2E pass is claimed.
+auditing, locally and in the hosted runs above. No production deployment is
+claimed.
 
 ## Production lifecycle E2E
 
@@ -194,7 +208,7 @@ records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
 before the soak. All five tests passed locally on 2026-12-24 (macOS, emulated
-linux/amd64 containers); no hosted pass is claimed here.
+linux/amd64 containers); the first four also passed in the hosted runs above.
 
 ### HTTP service records
 
@@ -228,17 +242,21 @@ run's name, label and pinned image. The exporter connects through a loopback TCP
 relay in the test process. During the outage the relay accepts connections and
 closes them, so every attempt fails inside the TLS handshake.
 
-immudb v1.11.0 refuses a token from before its restart with gRPC status 2, which
-the test checks. The test therefore logs in again and selects a new token file
-with a live Root `exporter.token_path` change before it lets connections through
-to the server. The test covers the lost connection, not the lost login session.
+immudb v1.11.0 refuses a token from before its restart with gRPC status 2, or 13
+once the same user has logged in again; the test checks both separately. When the relay lets connections through again, the
+exporter reaches the restarted server with that token and must halt. The test
+then produces records for 2.5 more seconds and requires that the exporter makes
+no attempt with the unchanged token. Finally it logs in again and renames a new
+0600 token file over the same path, as the operator guide describes. There is no
+configuration change and no process restart.
 
-It passes only if the same exporter process never halts and never overflows, at
-least three retries are recorded, the saved state does not move during the
-outage, and every transaction read back afterwards is a gap-free FIFO run of
-this test's records with exact keys and values, with none missing. The marker
-line reports `redelivered_entries`: entries that immudb had committed although
-their reply was lost, stored again under the same keys (0 in the local runs).
+It passes only if the exporter halts exactly once (`grpc_status` 2) and never
+overflows, at least three retries are recorded, the saved state does not move
+until the new token is in place, and every transaction read back afterwards is a
+gap-free FIFO run of this test's records with exact keys and values, with none
+missing. The marker line reports `redelivered_entries`: entries that immudb had
+committed although their reply was lost, stored again under the same keys (0 in
+the local runs).
 
 ## Five-minute production soak and independent auditor
 
@@ -299,7 +317,7 @@ a working directory that user can write. A build cache populated by an earlier
 root-run builder holds read-only, root-owned Go module files; clear it once,
 with `sudo` if needed, before reusing it. Docker Desktop on macOS maps
 bind-mount ownership, so a macOS pass does not prove the Linux behaviour; the
-hosted nightly is the Linux evidence. `test_immudb_soak_runner.sh` fails if any
+hosted runs above are the Linux evidence. `test_immudb_soak_runner.sh` fails if any
 `docker run` or `docker create` in the soak, tamper or lifecycle runner lacks `--user`, or if the
 soak starts `immuclient` without `USER`: the static binary cannot look up a uid
 that the image's passwd file lacks, and exits.
