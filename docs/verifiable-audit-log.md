@@ -21,12 +21,10 @@ before any RPC. The original OpenSSL-captured fixtures retain their original
 provenance. Native fixture generation is separate from the production-pipeline
 qualification described in [the CI guide](audit-export-ci.md).
 
-**An enabled HTTP container does not export any activity of its own yet.**
-Serving HTTP or running inference creates no audit records; the live tests
-above put their records into the runtime directly. Today the exportable records
-come from the management console (logins, password changes, configuration
-writes) while it runs. HTTP service records are the next slice of
-`verifiable-audit-log-v1`.
+An enabled HTTP container exports its own service records: start, model loads,
+ready, per-minute request summaries and stop (see "What the HTTP service
+records"). It does not record individual requests. The management console adds
+logins, password changes and configuration writes while it runs.
 
 This guide assumes you have a SmallAIOS image built with
 `--features audit-export` and an immudb server running off-box.
