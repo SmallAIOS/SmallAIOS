@@ -59,15 +59,15 @@ scenario() {
 
 if [[ "${1-}" = internal ]]; then scenario "$2"; exit; fi
 
-# Static check: every `docker run` in the fixture runners must pass --user.
-# The keys and data they bind-mount are 0600/0700 files of the invoking user,
-# which the image's own uid cannot open on rootful Linux Docker, and a root
-# container would leave root-owned files behind. Comments are ignored and
-# backslash-continued lines are joined into one command first.
+# Static check: every `docker run` and `docker create` in the fixture runners
+# must pass --user. The keys and data they bind-mount are 0600/0700 files of the
+# invoking user, which the image's own uid cannot open on rootful Linux Docker,
+# and a root container would leave root-owned files behind. Comments are ignored
+# and backslash-continued lines are joined into one command first.
 docker_runs() {
   grep -v '^[[:space:]]*#' "$1" \
     | awk '{ if (sub(/\\$/, "")) { printf "%s ", $0 } else { print } }' \
-    | grep -E '(^|[[:space:];&|(])docker[[:space:]]+run([[:space:]]|$)' || true
+    | grep -E '(^|[[:space:];&|(])docker[[:space:]]+(run|create)([[:space:]]|$)' || true
 }
 # The static immuclient cannot resolve an arbitrary --user uid without $USER.
 if ! docker_runs "$runner" | grep '/tools/immuclient audit-mode' | grep -q -- '-e USER='; then
@@ -79,15 +79,15 @@ check_docker_user() {
   runs=$(docker_runs "$script")
   count=$(grep -c . <<<"$runs" || true)
   if [[ "$count" = 0 ]]; then
-    printf 'FAIL no docker run found in %s\n' "$script" >&2
+    printf 'FAIL no docker run/create found in %s\n' "$script" >&2
     return 1
   fi
   # -v with -q succeeds as soon as one command lacks the option.
   if grep -Evq -- '[[:space:]]--user[[:space:]=]' <<<"$runs"; then
-    printf 'FAIL docker run without --user in %s\n' "$script" >&2
+    printf 'FAIL docker run/create without --user in %s\n' "$script" >&2
     return 1
   fi
-  printf 'PASS docker --user: %s (%s docker run)\n' "$(basename "$script")" "$count"
+  printf 'PASS docker --user: %s (%s docker run/create)\n' "$(basename "$script")" "$count"
 }
 # Self-test the checker on synthetic runners before trusting its verdicts.
 user_check_root="$test_root/user-check"
@@ -101,6 +101,11 @@ if check_docker_user "$user_check_root/missing.sh" 2>/dev/null; then
   exit 1
 fi
 check_docker_user "$user_check_root/present.sh" >/dev/null
+printf '%s\n' 'docker create --name x image' >"$user_check_root/create.sh"
+if check_docker_user "$user_check_root/create.sh" 2>/dev/null; then
+  printf 'FAIL --user checker accepted a docker create without --user\n' >&2
+  exit 1
+fi
 scripts_dir=$(dirname "$runner")
 for fixture_runner in run_immudb_soak.sh run_immudb_tamper.sh run_immudb_lifecycle.sh; do
   check_docker_user "$scripts_dir/$fixture_runner"

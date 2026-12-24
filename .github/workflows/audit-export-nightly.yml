@@ -36,9 +36,10 @@ jobs:
           python3 --version
       - name: Test isolated runner cancellation and failure cleanup
         run: bash container/tests/scripts/test_immudb_soak_runner.sh
-      - name: Run production lifecycle and entry-limit E2E
+      - name: Run production lifecycle, entry-limit and HTTP service E2E
         # A new owned server: lifecycle and restarts, 2,048 records as two
-        # 1,024-entry transactions, and the 1,024-accept/1,025-reject control.
+        # 1,024-entry transactions, the 1,024-accept/1,025-reject control, and
+        # the real service binary's HTTP records across a restart.
         # Never upload its private directory (throwaway keys, tokens, raw logs).
         run: bash container/tests/scripts/run_immudb_lifecycle.sh
       - name: Run isolated pinned sidecar and independent audit
