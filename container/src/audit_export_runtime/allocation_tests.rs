@@ -399,3 +399,39 @@ fn complete_callback_invalid_ordinal_rejection_and_last_valid_ordinal_are_alloca
     let batch = receiver.begin_batch(1, 1).unwrap().unwrap();
     assert_prefixed_payload(&batch.records[0].payload, u64::MAX, &jsonl);
 }
+
+#[test]
+fn http_request_accounting_allocates_nothing() {
+    use super::http_audit::{note_model, tests::offline_producer};
+    use std::time::Duration;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let audit = offline_producer(&dir.path().join("audit/log.jsonl"));
+    audit.install(
+        [("POST", "/v1/inference")].into_iter(),
+        ["known"].into_iter(),
+    );
+    let overlong = "x".repeat(4096);
+    let ((), counts) = measure(|| {
+        note_model("known"); // unarmed
+        for model in ["known", "unknown", overlong.as_str()] {
+            for (route, status) in [(Some(0), 200), (Some(0), 500), (Some(9), 400), (None, 404)] {
+                audit.begin();
+                note_model(model);
+                audit.end(route, status, status != 500, Duration::from_micros(3));
+            }
+        }
+    });
+    assert_eq!(counts, Allocations::default());
+    // The measured requests really were counted.
+    audit.shutdown("signal", 0);
+    let log = std::fs::read_to_string(dir.path().join("audit/log.jsonl")).unwrap();
+    assert_eq!(log.matches("http_request_summary").count(), 6);
+}
+
+#[test]
+fn disabled_http_audit_allocates_nothing() {
+    let (result, counts) = measure(|| super::http_audit_for(None));
+    assert!(result.unwrap().is_none());
+    assert_eq!(counts, Allocations::default());
+}

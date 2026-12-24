@@ -44,6 +44,7 @@ pub fn handle_inference(req: &HttpRequest, manager: &ModelManager) -> HttpRespon
 
     match manager.get_model(model_name) {
         Some(info) => {
+            crate::audit_hook::note_model(&info.name);
             let elapsed_us = start.elapsed().as_micros();
             HttpResponse::json(
                 200,
@@ -104,6 +105,8 @@ pub fn handle_inference_exec(
             );
         }
     };
+
+    crate::audit_hook::note_model(model_name);
 
     let inputs_json = match json.get("inputs") {
         Some(v) => v,

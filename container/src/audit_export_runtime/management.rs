@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::config_surface::{self, AuditConfigStore};
-use super::{ensure_directory, lifecycle, local_audit};
+use super::{ensure_directory, http_audit, lifecycle, local_audit};
 use crate::management_console::{
     self, AuthenticatedIdentity, CommandHandler, CommandOutcome, SessionEvent,
 };
@@ -120,6 +120,20 @@ impl Management {
                 lifecycle::Running::start_if_enabled(self.config.config(), &self.data, &self.ring)?;
         }
         Ok(())
+    }
+
+    /// HTTP-mode producer over this runtime's ring and exporter status (D26).
+    /// It shares ownership of the audit log until it is dropped.
+    pub(super) fn http_audit(&self) -> io::Result<Arc<http_audit::HttpAudit>> {
+        let exporter = self
+            .exporter
+            .as_ref()
+            .ok_or_else(|| io::Error::other("HTTP audit requires a running exporter"))?;
+        Ok(Arc::new(http_audit::HttpAudit::new(
+            Arc::clone(&self.ring),
+            exporter.status_handle(),
+            self.config.config(),
+        )))
     }
 }
 

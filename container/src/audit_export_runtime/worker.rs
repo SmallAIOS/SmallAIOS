@@ -78,6 +78,9 @@ pub(super) struct Status {
     pub last_verified_observed_ts_ns: Option<u64>,
     /// Last actual attempt/fatal result; an idle poll does not erase it.
     pub last_result: LastResult,
+    /// Local-chain ordinal of the newest record acknowledged by this worker.
+    /// Batches are FIFO, so every retained record at or below it was exported.
+    pub last_acked_ordinal: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +150,7 @@ impl Worker {
                 last_verified_state: None,
                 last_verified_observed_ts_ns: None,
                 last_result: LastResult::Pending,
+                last_acked_ordinal: None,
             },
         }
     }
@@ -328,6 +332,12 @@ impl Worker {
             return Err(WorkerError::BatchInvariant("success unexpectedly halted"));
         }
         self.status.last_result = LastResult::Success { tx_id: saved.tx_id };
+        // AuditTap prefixes every payload with its little-endian ordinal, and
+        // envelope::encode above refused any record without one.
+        self.status.last_acked_ordinal = records
+            .last()
+            .and_then(|record| record.payload.first_chunk())
+            .map(|ordinal| u64::from_le_bytes(*ordinal));
         Ok(Step::Sent {
             records: records.len(),
             tx_id: saved.tx_id,
@@ -696,6 +706,10 @@ mod tests {
         assert_eq!(events.states, vec![(state(1), 999)]);
         assert_eq!(worker.status().last_verified_state, Some(state(1)));
         assert_eq!(worker.status().last_verified_observed_ts_ns, Some(999));
+        assert_eq!(
+            worker.status().last_acked_ordinal,
+            Some(0x1234_5678_9abc_def0)
+        );
         assert_eq!(
             worker.status().last_result,
             LastResult::Success { tx_id: 1 }
