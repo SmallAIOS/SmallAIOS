@@ -235,7 +235,8 @@ mod tests {
         let data = tempfile::TempDir::new().unwrap();
         provision_unreachable_exporter(data.path());
         let runtime = start_configured_at(data.path()).unwrap().unwrap();
-        let audit = AuditHandle::new(http_audit_for(Some(&runtime)).unwrap());
+        let producer = http_audit_for(Some(&runtime)).unwrap().unwrap();
+        let audit = AuditHandle::new(Some(Arc::clone(&producer)));
         audit.container_start("cpu", "none").unwrap();
         assert_eq!(service_records(&log(data.path())).len(), 1, "before bind");
 
@@ -245,6 +246,8 @@ mod tests {
         audit
             .begin_service(&mut http, manager.discovered(), |_| false, "8080")
             .unwrap();
+        // Without this thread nothing is summarised until shutdown.
+        assert!(producer.is_summarizing());
         let running = std::thread::spawn(move || http.run());
 
         let prompt = r#"{"model":"known","prompt":"SENTINEL-PROMPT"}"#;
@@ -259,7 +262,8 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
         running.join().unwrap();
         audit.shutdown(StopReason::Signal);
-        drop((audit, runtime));
+        assert!(!producer.is_summarizing());
+        drop((producer, audit, runtime));
 
         let log = log(data.path());
         assert!(!log.contains("SENTINEL"), "{log}");
@@ -317,13 +321,17 @@ mod tests {
     }
 
     #[test]
-    fn executor_handler_attributes_only_loaded_sessions() {
+    fn executor_handler_attributes_accepted_models_with_or_without_a_session() {
         let data = tempfile::TempDir::new().unwrap();
         provision_unreachable_exporter(data.path());
         let runtime = start_configured_at(data.path()).unwrap().unwrap();
         let audit = AuditHandle::new(http_audit_for(Some(&runtime)).unwrap());
         let header = [0x08, 0x07, 0x12, 0x04, b't', b'e', b's', b't'];
-        let (_models, manager) = models(&[("known.onnx", &header)]);
+        let (_models, manager) = models(&[
+            ("bad.onnx", b"junk"),
+            ("known.onnx", &header),
+            ("unloadable.onnx", &header),
+        ]);
         let session = Session::new(SessionConfig::default()).unwrap();
         let sessions = BTreeMap::from([("known".to_owned(), session)]);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -336,21 +344,32 @@ mod tests {
             .begin_service(&mut http, manager.discovered(), |n| n == "known", "x")
             .unwrap();
         let running = std::thread::spawn(move || http.run());
-        // Known model with a bad request, then an unknown model.
-        assert!(request(addr, "POST /v1/inference", r#"{"model":"known"}"#).contains("400"));
-        assert!(request(addr, "POST /v1/inference", r#"{"model":"nope"}"#).contains("404"));
+        // A bad request, then models without a session, rejected and unknown.
+        for (model, status) in [
+            ("known", "400"),
+            ("unloadable", "404"),
+            ("bad", "404"),
+            ("nope", "404"),
+        ] {
+            let body = format!(r#"{{"model":"{model}"}}"#);
+            assert!(request(addr, "POST /v1/inference", &body).contains(status));
+        }
         shutdown.store(true, Ordering::Relaxed);
         running.join().unwrap();
         audit.shutdown(StopReason::Signal);
 
         let records = service_records(&log(data.path()));
-        assert_eq!(records[0]["code"].as_int(), Some(0), "serving");
-        assert_eq!(extra(&records[1])["port"].as_u64(), Some(0), "not a port");
-        let named: Vec<_> = records[2..4]
+        let codes = [0, 1, 2].map(|i| records[i]["code"].as_int().unwrap());
+        assert_eq!(codes, [-22, 0, -8]);
+        assert_eq!(extra(&records[3])["port"].as_u64(), Some(0), "not a port");
+        let named: Vec<_> = records[4..7]
             .iter()
             .map(|r| (text(extra(r), "model"), extra(r)["client_error"].as_u64()))
             .collect();
-        assert_eq!(named, [("-", Some(1)), ("known", Some(1))]);
+        assert_eq!(
+            named,
+            [("-", Some(2)), ("known", Some(1)), ("unloadable", Some(1))]
+        );
     }
 
     #[test]

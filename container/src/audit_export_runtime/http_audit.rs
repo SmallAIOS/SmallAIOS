@@ -517,6 +517,13 @@ impl HttpAudit {
         result
     }
 
+    /// Whether the summary thread was started and is still running.
+    #[cfg(test)]
+    pub(crate) fn is_summarizing(&self) -> bool {
+        let thread = self.summaries.lock().unwrap();
+        thread.as_ref().is_some_and(|thread| !thread.is_finished())
+    }
+
     fn exporter_status(&self) -> Option<RuntimeStatus> {
         self.status.lock().ok().map(|status| status.clone())
     }
@@ -654,6 +661,25 @@ pub(crate) mod tests {
         fn fail_next_append(&self) {
             let mut ring = local_audit::lock(&self.audit.ring).unwrap();
             ring.flusher_mut().fail_next_after = Some(20);
+        }
+
+        fn fail_next_sync(&self) {
+            let mut ring = local_audit::lock(&self.audit.ring).unwrap();
+            ring.flusher_mut().fail_next_sync = true;
+        }
+
+        /// Log length at each sync since the last call.
+        fn take_syncs(&self) -> Vec<u64> {
+            let mut ring = local_audit::lock(&self.audit.ring).unwrap();
+            std::mem::take(&mut ring.flusher_mut().synced)
+        }
+
+        fn log_length(&self) -> u64 {
+            fs::metadata(&self.path).unwrap().len()
+        }
+
+        fn record_count(&self) -> u64 {
+            local_audit::lock(&self.audit.ring).unwrap().record_count()
         }
 
         fn set_status(&self, next: RuntimeStatus) {
@@ -834,6 +860,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn boot_groups_and_windows_are_each_synced_once_after_their_last_record() {
+        let fixture = fixture();
+        let audit = &fixture.audit;
+        audit.container_start("cpu", "none").unwrap();
+        assert_eq!(fixture.take_syncs(), [fixture.log_length()]);
+        let models = [("alpha", 0), ("beta", 0), ("bad", -libc::EINVAL)];
+        audit.container_ready(models.into_iter(), 1).unwrap();
+        assert_eq!(fixture.take_syncs(), [fixture.log_length()]);
+        assert_eq!(fixture.record_count(), 5);
+
+        for model in ["alpha", "beta"] {
+            audit.observe(Some(0), model, 200, true, US);
+        }
+        audit.close_window();
+        assert_eq!(fixture.take_syncs(), [fixture.log_length()]);
+        assert_eq!(fixture.record_count(), 7);
+        audit.close_window();
+        assert!(fixture.take_syncs().is_empty(), "idle window");
+
+        audit.observe(Some(0), "alpha", 200, true, US);
+        audit.shutdown("signal", 0);
+        assert_eq!(fixture.take_syncs(), [fixture.log_length()]);
+        assert_eq!(fixture.record_count(), 9);
+    }
+
+    #[test]
+    fn failed_sync_refuses_boot_and_latches_a_window() {
+        let first = fixture();
+        first.fail_next_sync();
+        assert!(first.audit.container_start("cpu", "none").is_err());
+
+        let second = fixture();
+        second.audit.container_start("cpu", "none").unwrap();
+        second.fail_next_sync();
+        let models = [("alpha", 0)].into_iter();
+        assert!(second.audit.container_ready(models, 1).is_err());
+
+        let third = fixture();
+        third.audit.observe(Some(0), "alpha", 200, true, US);
+        third.fail_next_sync();
+        third.audit.close_window();
+        let written = third.record_count();
+        for _ in 0..2 {
+            third.audit.observe(Some(0), "alpha", 200, true, US);
+            third.audit.close_window();
+        }
+        third.audit.shutdown("signal", 0);
+        assert_eq!(third.record_count(), written);
+        assert!(third.take_syncs().is_empty());
+        let lines = third.lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("HALT: local audit append failed"));
+    }
+
+    #[test]
     fn windows_count_exclusive_outcomes_with_injected_bounds() {
         let fixture = fixture();
         let audit = &fixture.audit;
@@ -1007,7 +1088,8 @@ pub(crate) mod tests {
     #[test]
     fn concurrent_requests_are_counted_exactly_across_windows() {
         const THREADS: u64 = 8;
-        const REQUESTS: u64 = 100_000;
+        const ROUNDS: u64 = 2;
+        const REQUESTS: u64 = 50_000; // per thread and round
         let fixture = fixture_with(&Config::default(), |runtime| {
             runtime.tick = Duration::from_millis(2);
             runtime.window = Duration::from_millis(2);
@@ -1016,24 +1098,36 @@ pub(crate) mod tests {
             .audit
             .install(ROUTES.into_iter(), ["alpha", "beta"].into_iter());
         fixture.audit.start_summaries().unwrap();
-        thread::scope(|scope| {
-            for worker in 0..THREADS {
-                let audit = &fixture.audit;
-                scope.spawn(move || {
-                    let model = if worker % 2 == 0 { "alpha" } else { "beta" };
-                    for _ in 0..REQUESTS {
-                        audit.observe(Some(0), model, 200, true, 3 * US);
-                    }
-                });
+        for _ in 0..ROUNDS {
+            // These requests can only be in records after this point.
+            let written = fixture.record_count();
+            thread::scope(|scope| {
+                for worker in 0..THREADS {
+                    let audit = &fixture.audit;
+                    scope.spawn(move || {
+                        let model = if worker % 2 == 0 { "alpha" } else { "beta" };
+                        for _ in 0..REQUESTS {
+                            audit.observe(Some(0), model, 200, true, 3 * US);
+                        }
+                    });
+                }
+            });
+            // Only the summary thread writes before shutdown, so it must have
+            // closed a window in every round. Generous bound, not a latency claim.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while fixture.record_count() == written {
+                assert!(Instant::now() < deadline, "no periodic summary");
+                thread::sleep(Duration::from_millis(1));
             }
-        });
+        }
         fixture.audit.shutdown("signal", 0);
         let records = fixture.records();
         let (stop, summaries) = records.split_last().unwrap();
         assert_eq!(stop.action.render(), "container_stop");
         let total = |key| summaries.iter().map(|r| number(r, key)).sum::<u64>();
-        assert_eq!(total("ok"), THREADS * REQUESTS);
-        assert_eq!(total("latency_us_total"), 3 * THREADS * REQUESTS);
+        let requests = ROUNDS * THREADS * REQUESTS;
+        assert_eq!(total("ok"), requests);
+        assert_eq!(total("latency_us_total"), 3 * requests);
         assert!(fixture.audit.summaries.lock().unwrap().is_none(), "joined");
     }
 

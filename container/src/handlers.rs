@@ -96,6 +96,8 @@ pub fn handle_inference_exec(
         None => return HttpResponse::json(400, r#"{"error":"missing 'model' field"}"#),
     };
 
+    crate::audit_hook::note_model(model_name);
+
     let session = match sessions.get(model_name) {
         Some(s) => s,
         None => {
@@ -105,8 +107,6 @@ pub fn handle_inference_exec(
             );
         }
     };
-
-    crate::audit_hook::note_model(model_name);
 
     let inputs_json = match json.get("inputs") {
         Some(v) => v,
