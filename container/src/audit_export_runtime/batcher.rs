@@ -33,6 +33,12 @@ pub(super) struct Batcher {
     receiver: Receiver,
     config: PipelineConfig,
     ticket: Option<BatchTicket>,
+    /// Start of the running batch interval: the previous dispatch, or before
+    /// the first one, the arrival of the first pending record. Never derived
+    /// from the oldest resident record, which eviction keeps replacing.
+    interval_start_ms: Option<u64>,
+    /// When the outstanding batch was dispatched.
+    dispatched_ms: u64,
     last_tx_id: u64,
     halt: Option<HaltReason>,
     backoff_ms: u64,
@@ -48,6 +54,8 @@ impl Batcher {
             receiver,
             config,
             ticket: None,
+            interval_start_ms: None,
+            dispatched_ms: 0,
             last_tx_id,
             halt: None,
             backoff_ms: 0,
@@ -119,9 +127,12 @@ impl Batcher {
         // so the count that cuts a batch is the smaller of the two: a full
         // capped batch dispatches without waiting for batch_size or the timer.
         let limit = (self.config.batch_size as usize).min(MAX_TX_ENTRIES_PER_REQUEST);
-        let timer_due = info
-            .oldest_age_ms(now_ms)
-            .is_some_and(|age| age >= self.config.batch_interval_ms);
+        if self.interval_start_ms.is_none() {
+            self.interval_start_ms = info.oldest_enqueued_ms;
+        }
+        let timer_due = self
+            .interval_start_ms
+            .is_some_and(|start| now_ms.saturating_sub(start) >= self.config.batch_interval_ms);
         if info.records == 0
             || (info.records < limit as u64
                 && wire_charge < envelope::RECORD_WIRE_BUDGET
@@ -157,6 +168,7 @@ impl Batcher {
                     return Ok(Action::Idle);
                 }
                 self.ticket = Some(batch.ticket);
+                self.dispatched_ms = now_ms;
                 Ok(Action::Dispatch(batch.records))
             }
             Ok(None) | Err(SnapshotError::Busy) => Ok(Action::Idle),
@@ -179,6 +191,9 @@ impl Batcher {
                     .acknowledge(ticket)
                     .map_err(|_| "invalid batch acknowledgement")?;
                 self.last_tx_id = new_tx_id;
+                // Only now does the interval restart. A failed batch stays due,
+                // so its retry waits for the backoff and not another interval.
+                self.interval_start_ms = Some(self.dispatched_ms);
                 self.backoff_ms = 0;
                 self.next_attempt_ms = 0;
                 Ok(SelfAudit::AttemptOk)
@@ -283,6 +298,59 @@ mod tests {
         assert_eq!(dispatch(&mut b, 120).len(), 2);
     }
 
+    /// Regression: with the reservoir evicting its oldest record on every
+    /// append, no resident record ever reaches the interval's age.
+    #[test]
+    fn sustained_eviction_cannot_postpone_the_interval() {
+        let (mut producer, mut batcher) = setup(40); // exactly two 17-byte records
+        let mut cfg = batcher.config.clone();
+        cfg.batch_size = 100;
+        batcher.reconfigure(cfg).unwrap();
+        let mut sent = Vec::new();
+        for now in 0..=350u64 {
+            producer.try_append(now, &[now as u8]);
+            if let Action::Dispatch(records) = batcher.poll(now).unwrap() {
+                assert_eq!(records.last().unwrap().enqueued_ms, now);
+                sent.push(now);
+                let new_tx_id = sent.len() as u64;
+                batcher
+                    .resolve(now, SendOutcome::Success { new_tx_id })
+                    .unwrap();
+            }
+        }
+        assert_eq!(sent, [100, 200, 300]);
+    }
+
+    #[test]
+    fn interval_runs_from_the_previous_dispatch_and_restarts_only_on_success() {
+        let (mut p, mut b) = setup(100);
+        p.try_append(50, b"a");
+        assert!(matches!(b.poll(149).unwrap(), Action::Idle));
+        let first = dispatch(&mut b, 150);
+        // The interval has elapsed for this batch, so only backoff delays it.
+        b.resolve(155, SendOutcome::Retry { code: 14 }).unwrap();
+        assert!(matches!(b.poll(164).unwrap(), Action::Idle));
+        assert_eq!(dispatch(&mut b, 165), first);
+        b.resolve(170, SendOutcome::Success { new_tx_id: 1 })
+            .unwrap();
+        // Counted from the dispatch at 165, not from this record or the reply.
+        p.try_append(200, b"b");
+        assert!(matches!(b.poll(264).unwrap(), Action::Idle));
+        assert_eq!(dispatch(&mut b, 265).len(), 1);
+        b.resolve(265, SendOutcome::Success { new_tx_id: 2 })
+            .unwrap();
+        // Idle intervals send nothing; a live interval change applies at once.
+        assert!(matches!(b.poll(10_000).unwrap(), Action::Idle));
+        p.try_append(10_000, b"c");
+        let mut cfg = b.config.clone();
+        cfg.batch_interval_ms = 20_000;
+        b.reconfigure(cfg.clone()).unwrap();
+        assert!(matches!(b.poll(10_001).unwrap(), Action::Idle));
+        cfg.batch_interval_ms = 100;
+        b.reconfigure(cfg).unwrap();
+        assert_eq!(dispatch(&mut b, 10_002).len(), 1);
+    }
+
     #[test]
     fn wire_budget_dispatches_before_count_or_timer_and_ack_covers_only_that_prefix() {
         use smallaios_audit_export::handoff::{FRAME_BYTES, MAX_PAYLOAD_BYTES};
@@ -316,15 +384,15 @@ mod tests {
             batcher.receiver.pending_info(1).unwrap().records,
             (total - fitting) as u64
         );
-        assert!(matches!(batcher.poll(10).unwrap(), Action::Idle));
-        let rest = dispatch(&mut batcher, 100);
+        assert!(matches!(batcher.poll(109).unwrap(), Action::Idle));
+        let rest = dispatch(&mut batcher, 110);
         assert_eq!(rest.len(), total - fitting);
         assert_eq!(
             u64::from_le_bytes(rest[0].payload[..8].try_into().unwrap()),
             fitting as u64
         );
         batcher
-            .resolve(100, SendOutcome::Success { new_tx_id: 2 })
+            .resolve(110, SendOutcome::Success { new_tx_id: 2 })
             .unwrap();
         assert_eq!(batcher.receiver.pending_info(1).unwrap().records, 0);
     }
@@ -381,12 +449,13 @@ mod tests {
             .unwrap();
         assert_eq!(pending(&batcher), 452);
 
-        // The 452-record tail is below the cap, so only the timer sends it.
-        assert!(matches!(batcher.poll(99).unwrap(), Action::Idle));
-        let tail = dispatch(&mut batcher, 100);
+        // The 452-record tail is below the cap, so only the timer sends it,
+        // one interval after the previous dispatch at 10.
+        assert!(matches!(batcher.poll(109).unwrap(), Action::Idle));
+        let tail = dispatch(&mut batcher, 110);
         assert_eq!(ordinals(&tail), (2048..total).collect::<Vec<_>>());
         batcher
-            .resolve(100, SendOutcome::Success { new_tx_id: 3 })
+            .resolve(110, SendOutcome::Success { new_tx_id: 3 })
             .unwrap();
         assert_eq!(pending(&batcher), 0);
     }

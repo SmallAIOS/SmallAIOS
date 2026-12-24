@@ -1646,8 +1646,9 @@ mod tests {
         let mut sent = 0;
         for index in 0..chunks {
             // All full chunks dispatch from the byte threshold before the
-            // timer. Only the final short tail needs the interval threshold.
-            let now = if index + 1 == chunks { 100 } else { 10 };
+            // timer. Only the final short tail waits a full interval after
+            // the previous dispatch at 10.
+            let now = if index + 1 == chunks { 110 } else { 10 };
             match worker
                 .drive_with_sink(now, 2, &mut writer, &mut events)
                 .unwrap()
@@ -1680,7 +1681,7 @@ mod tests {
         assert_eq!(next, total + 1);
         assert_eq!(
             worker
-                .drive_with_sink(100, 3, &mut writer, &mut events)
+                .drive_with_sink(110, 3, &mut writer, &mut events)
                 .unwrap(),
             Step::Idle
         );
@@ -1716,8 +1717,9 @@ mod tests {
         let mut sizes = Vec::new();
         for index in 0..chunks {
             // Every full request is due from the cap alone, before the
-            // interval timer; only the short tail waits for the timer.
-            let now = if index + 1 == chunks { 100 } else { 10 };
+            // interval timer; only the short tail waits for the timer, which
+            // runs from the previous dispatch at 10.
+            let now = if index + 1 == chunks { 110 } else { 10 };
             match worker
                 .drive_with_sink(now, 2, &mut writer, &mut events)
                 .unwrap()
@@ -1745,7 +1747,7 @@ mod tests {
         assert_eq!(next, total + 1);
         assert_eq!(
             worker
-                .drive_with_sink(100, 3, &mut writer, &mut events)
+                .drive_with_sink(110, 3, &mut writer, &mut events)
                 .unwrap(),
             Step::Idle
         );

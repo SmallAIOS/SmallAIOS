@@ -40,6 +40,8 @@ Ordinal exhaustion SHALL fail closed before reusing an identifier.
 
 Records SHALL be batched for transmission. A batch SHALL be cut and dispatched when any condition first holds: (a) `batch_size` records have accumulated since the previous dispatch (default 100, range 1–10,000); (b) `batch_interval_ms` milliseconds have elapsed since the previous dispatch (default 1000, range 100–60,000); or (c) the encoded request would exceed the 4 MiB gRPC message limit by adding another record. The first two bounds SHALL be operator-configurable in `immudb.toml`. `batch_size` SHALL be an upper record-count limit, not permission to exceed the wire limit. A proven conservative encoded-size bound MAY cut the batch earlier.
 
+Before the first dispatch, the interval SHALL run from the arrival of the first pending record. Evicting pending records SHALL NOT postpone the interval. A dispatch that fails SHALL NOT restart it: the retry waits for the backoff only.
+
 #### Scenario: Large configured batches split safely
 - **WHEN** a pending prefix exceeds the wire limit before reaching `batch_size`
 - **THEN** the exporter SHALL send a bounded prefix and retain the remainder
@@ -55,6 +57,10 @@ Records SHALL be batched for transmission. A batch SHALL be cut and dispatched w
 - **WHEN** 3 records have been accepted and 1000 ms have elapsed since the previous dispatch
 - **THEN** a batch of 3 records SHALL be dispatched
 - **AND** the elapsed-time clock SHALL reset
+
+#### Scenario: Sustained eviction does not postpone dispatch
+- **WHEN** records arrive so fast that the buffer evicts every record before it is `batch_interval_ms` old, and neither the count nor the size bound is reached
+- **THEN** a batch SHALL still be dispatched every `batch_interval_ms`
 
 #### Scenario: Empty interval emits no batch
 - **WHEN** no records have been accepted in the previous 1000 ms
