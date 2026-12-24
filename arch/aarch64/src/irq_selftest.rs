@@ -327,8 +327,12 @@ fn hold_pass(pass: u64, hold: HoldFn, scratch: usize) {
     let want = pattern();
     let mut got = zeroed();
     let counter = tick::timer_irqs_ptr();
-    let irqs_before = tick::timer_irqs();
+    // Interrupts are on, so one can land between two reads. The order of
+    // the four reads is chosen so that this can only make `poisoned`
+    // larger than `taken`, never smaller: overwrites are read first here
+    // and last below.
     let poisons_before = POISON_CALLS.load(Ordering::Relaxed);
+    let irqs_before = tick::timer_irqs();
     let target = irqs_before + HOLD_IRQS;
     let own = Expected {
         input: &want as *const Registers as u64,

@@ -152,7 +152,8 @@ How to read a heartbeat line:
   late or lost interrupts show. When an interrupt is delivered late the
   handler counts every period that passed, so `ticks` stays right and
   `irqs` comes out lower. Under emulation expect about nine interrupts
-  for every ten ticks; the CI check accepts one for every two.
+  for every ten ticks on an idle host and as few as five on a busy one;
+  the CI check accepts one for every four.
 - `spurious` and `unexpected` should stay at 0.
 
 Each bring-up step prints a line before the next one starts, so if the
@@ -300,7 +301,7 @@ The same job also checks the timer interrupt:
 
 | Run | Machine | Must show |
 |-----|---------|-----------|
-| Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter, at least one interrupt per two ticks |
+| Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter, at least one interrupt per four ticks |
 | Tick, entered at EL2 | `virt,gic-version=3,virtualization=on` | the same, after the kernel's EL2-to-EL1 drop |
 | Stopped after two seconds | `virt,gic-version=3` | the tick check must *fail* on this log (too few heartbeats) |
 | No GICv3 (twice: EL1, EL2) | `virt` | `SKIP reason=no-gicv3`, the ready banner, no heartbeat |

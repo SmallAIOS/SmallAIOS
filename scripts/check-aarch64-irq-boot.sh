@@ -16,7 +16,7 @@
 #   tick      A machine with a GICv3. All five bring-up steps, the ready
 #             banner, and at least three heartbeats that are numbered in
 #             order, agree with the hardware counter, and show at least
-#             one timer interrupt for every two ticks.
+#             one timer interrupt for every four ticks.
 #   no-gic    A machine without a GICv3. The kernel must say it is
 #             skipping interrupts, still reach the ready banner, and print
 #             no heartbeat.
@@ -45,7 +45,9 @@ MAX_TICK_SKEW_MS=50
 # periods. So `ticks` follows the counter by construction, and the real
 # interrupt rate shows in `irqs`. Require at least one interrupt for every
 # this many ticks. QEMU on an idle machine delivers about nine in ten.
-MAX_TICKS_PER_IRQ=2
+# On a heavily loaded one (load average 36 on 2026-12-24) it delivered
+# exactly every second one for a whole run, so two is too tight a bound.
+MAX_TICKS_PER_IRQ=4
 
 fail() {
     echo "FAIL: $*"
@@ -56,9 +58,12 @@ need_line() { # <log> <fixed string> <what it means>
     grep -qF -- "$2" "$1" || fail "$3 (no line containing '$2')"
 }
 
+# Signs of failure are looked for in the whole log, including a last line
+# the timeout cut short. Evidence of success (everything else) must be on
+# complete lines.
 forbid() { # <log> <extended regex> <what it means>
     local hit
-    hit=$(grep -E -m1 -- "$2" "$1" || true)
+    hit=$(grep -E -m1 -- "$2" "${UNCUT_LOG:-$1}" || true)
     [ -z "$hit" ] || fail "$3: $hit"
 }
 
@@ -254,10 +259,14 @@ $(printf '%s\n' "$GOOD_BEATS" | sed -n '1p;3p')
 [tick] heartbeat 1 ticks=1000 irqs=100 uptime_ms=1001 spurious=0 unexpected=0
 [tick] heartbeat 2 ticks=2000 irqs=200 uptime_ms=2000 spurious=0 unexpected=0
 [tick] heartbeat 3 ticks=3000 irqs=300 uptime_ms=3000 spurious=0 unexpected=0"
-    expect pass "interrupts arrive at two thirds of the rate" tick "$GOOD_BOOT
-[tick] heartbeat 1 ticks=1000 irqs=670 uptime_ms=1001 spurious=0 unexpected=0
-[tick] heartbeat 2 ticks=2000 irqs=1340 uptime_ms=2000 spurious=0 unexpected=0
-[tick] heartbeat 3 ticks=3000 irqs=2010 uptime_ms=3000 spurious=0 unexpected=0"
+    expect fail "interrupts arrive at a fifth of the rate" tick "$GOOD_BOOT
+[tick] heartbeat 1 ticks=1000 irqs=200 uptime_ms=1001 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=400 uptime_ms=2000 spurious=0 unexpected=0
+[tick] heartbeat 3 ticks=3000 irqs=600 uptime_ms=3000 spurious=0 unexpected=0"
+    expect pass "every second interrupt, as seen on a loaded host" tick "$GOOD_BOOT
+[tick] heartbeat 1 ticks=1000 irqs=499 uptime_ms=1001 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2001 irqs=1009 uptime_ms=2001 spurious=0 unexpected=0
+[tick] heartbeat 3 ticks=3000 irqs=1524 uptime_ms=3000 spurious=0 unexpected=0"
     expect fail "more interrupts than ticks" tick "$GOOD_BOOT
 $(printf '%s\n' "$GOOD_BEATS" | sed 's/irqs=984/irqs=1200/')"
     expect fail "unexpected interrupt source" tick "$GOOD_BOOT
@@ -322,6 +331,14 @@ $GOOD_BEATS
     EXPECT_CUT=1 expect fail "tick, cut inside the third heartbeat" tick "$GOOD_BOOT
 $(printf '%s\n' "$GOOD_BEATS" | head -2)
 [tick] heartbeat 3 ticks=3000 irqs=29"
+    EXPECT_CUT=1 expect fail "tick, cut inside a fault report" tick "$GOOD_BOOT
+$GOOD_BEATS
+[exc] FATAL slot=4 (el1h-sy"
+    EXPECT_CUT=1 expect fail "tick, cut inside a panic message" tick "$GOOD_BOOT
+$GOOD_BEATS
+[SmallAIOS] PANIC: kern"
+    EXPECT_CUT=1 expect fail "no-gic, cut inside a heartbeat" no-gic "$NO_GIC_BOOT
+[tick] heartbeat 1 ti"
     EXPECT_CUT=1 expect pass "selftest, cut after the fault report" selftest "$GOOD_BOOT
 $GOOD_SELFTEST
 [exc] hal"
@@ -356,12 +373,16 @@ fi
 # The kernel ends every line with CR LF and QEMU passes that through.
 # Work on a copy without the carriage returns.
 log=$(mktemp) || exit 2
-trap 'rm -f "$log"' EXIT
-tr -d '\r' < "$1" > "$log"
+UNCUT_LOG=$(mktemp) || { rm -f "$log"; exit 2; }
+trap 'rm -f "$log" "$UNCUT_LOG"' EXIT
+tr -d '\r' < "$1" > "$UNCUT_LOG"
 # QEMU is stopped by a timeout, which can cut the last line short. A line
-# without its newline is not judged.
-if [ -s "$log" ] && [ -n "$(tail -c 1 "$log")" ]; then
-    sed '$d' "$log" > "$log.whole" && mv "$log.whole" "$log"
+# without its newline does not count as evidence of success, so `$log`
+# leaves it out. `forbid` still reads it, from `$UNCUT_LOG`.
+if [ -s "$UNCUT_LOG" ] && [ -n "$(tail -c 1 "$UNCUT_LOG")" ]; then
+    sed '$d' "$UNCUT_LOG" > "$log"
+else
+    cat "$UNCUT_LOG" > "$log"
 fi
 
 case "$mode" in

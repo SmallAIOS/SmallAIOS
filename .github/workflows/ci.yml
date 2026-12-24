@@ -498,12 +498,13 @@ jobs:
           # The same kernel on QEMU's default GICv2, entered at EL1 and at
           # EL2. It must say it is skipping interrupts, reach the ready
           # banner and print no heartbeat.
-          for machine in virt virt,virtualization=on; do
+          for run in "1 virt" "2 virt,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
               -serial mon:stdio 2>&1 | tee no-gic.log || true
-            scripts/check-aarch64-irq-boot.sh no-gic no-gic.log
+            scripts/check-aarch64-irq-boot.sh no-gic --entry-el "$el" no-gic.log
           done
       - name: Build AArch64 kernel with the exception self-test
         run: cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64 --features irq-selftest $BUILD_STD
@@ -514,12 +515,15 @@ jobs:
           # In this build the interrupt entry overwrites the registers it
           # is about to restore, and the kernel ends with a deliberate
           # `brk`. arch/aarch64/src/irq_selftest.rs lists what is compared.
-          for machine in virt,gic-version=3 virt,gic-version=3,virtualization=on; do
+          # --entry-el fails the run if the kernel was not entered at the
+          # level the machine option is meant to give.
+          for run in "1 virt,gic-version=3" "2 virt,gic-version=3,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
               -serial mon:stdio 2>&1 | tee selftest.log || true
-            scripts/check-aarch64-irq-boot.sh selftest selftest.log
+            scripts/check-aarch64-irq-boot.sh selftest --entry-el "$el" selftest.log
           done
 
   # ──────────────────────────────────────────────────────────────────────
