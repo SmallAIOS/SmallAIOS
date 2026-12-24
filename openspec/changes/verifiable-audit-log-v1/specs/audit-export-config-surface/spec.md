@@ -50,19 +50,19 @@ The TLS pin retains the certificate-anchor meaning established by `tls-tcp-clien
 - **AND** the operator SHALL be required to supply the independently authenticated signing-key fingerprint
 
 #### Scenario: Default config disables exporter
-- **WHEN** a fresh `immudb.toml` is generated on first boot
-- **THEN** `enabled = false` SHALL be present
-- **AND** `endpoint = ""` SHALL be present
+- **WHEN** no `immudb.toml` exists
+- **THEN** the exporter SHALL use the defaults above, with `enabled = false` and `endpoint = ""`
+- **AND** startup SHALL NOT create the file; the first accepted Root change writes the complete schema
 - **AND** no network traffic SHALL be issued
 
 #### Scenario: Enabled without endpoint refuses to start
-- **WHEN** `enabled = true` and `endpoint = ""` are written together
-- **THEN** the validator SHALL reject the write with `-EINVAL`
+- **WHEN** Root sets `exporter.enabled` to `true` while `endpoint` is empty
+- **THEN** the validator SHALL refuse the write before the file is replaced
 - **AND** the previous value of `enabled` SHALL remain in effect
 
 #### Scenario: Live reload of batch_size
-- **WHEN** an operator writes `batch_size = 500` via the management surface
-- **THEN** subsequent batches SHALL respect the new size without restart
+- **WHEN** Root writes `exporter.batch_size` to 500 in the management console while that console's exporter is running
+- **THEN** that exporter's subsequent batches SHALL respect the new size without restart
 
 #### Scenario: Capacity changes require disabling first
 - **WHEN** `buffer_bytes` is changed while the exporter is enabled
@@ -84,7 +84,7 @@ The TLS pin retains the certificate-anchor meaning established by `tls-tcp-clien
 
 The bearer-mode authentication token SHALL be stored at `/data/audit_export/immudb.token` with mode 0600 and owned by kernel. The file SHALL contain exactly the token bytes (no leading or trailing whitespace, no newline, no PEM framing). The loader SHALL refuse to read the file if its mode is laxer than 0600.
 
-The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`. Audit records that mention the token path SHALL redact any token bytes appearing in `before` / `after` JSON via the existing `mgmt-config-layout` secret-redaction rule.
+The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`. No management command SHALL read, accept, print or record token contents. The operator replaces the token file directly on the data volume, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings.
 
 #### Scenario: Mode 0644 token rejected
 - **WHEN** `/data/audit_export/immudb.token` exists with mode 0644
@@ -92,19 +92,19 @@ The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only 
 - **AND** the exporter SHALL refuse to start
 - **AND** an audit record `audit_export_attempt code = -EACCES` SHALL be appended
 
-#### Scenario: Token bytes redacted from audit
-- **WHEN** an operator rotates the token by writing a new value to the path
-- **THEN** the resulting `config_write` audit record SHALL show `before` and `after` as redacted placeholders
-- **AND** SHALL NOT contain any byte of either the old or new token
+#### Scenario: Token rotation leaves no token in the audit log
+- **WHEN** an operator replaces the token file on the data volume
+- **THEN** no audit record SHALL contain the old or new token
+- **AND** no `config_write` record SHALL be appended for the replacement
 
 ### Requirement: Role gate for exporter configuration
 
-`Role::Root` SHALL be the only role permitted to write `immudb.toml` or `immudb.token`. `Role::Operator` and `Role::Viewer` SHALL be permitted to read `immudb.toml` (so they can confirm endpoint configuration) but SHALL NOT be permitted to read `immudb.token`. The management shell SHALL expose `audit-export status` (any role; shows endpoint plus last result) and `audit-export config` (Root only; mutates `immudb.toml`).
+`Role::Root` SHALL be the only role permitted to write `immudb.toml` through the management surface; every role MAY read the secret-free status, which includes the endpoint. No role SHALL be able to read or write the contents of `immudb.token` through it; that file is protected by its 0600 mode and process ownership. The management shell SHALL expose `audit-export status` (any role; shows endpoint plus last result) and `audit-export config` (Root only; mutates `immudb.toml`).
 
 #### Scenario: Operator config write denied
-- **WHEN** `Role::Operator` issues `audit-export config endpoint=https://immudb.example.com:3322`
-- **THEN** the syscall SHALL return `-EPERM`
-- **AND** an audit `DENY:audit_export_config` record SHALL be appended
+- **WHEN** `Role::Operator` issues `audit-export config exporter.endpoint 'https://immudb.example.com:3322'`
+- **THEN** the console SHALL print a permission refusal and leave `immudb.toml` unchanged
+- **AND** an audit `DENY:audit_export_config` record with `code = -EPERM` SHALL be appended
 
 #### Scenario: Viewer reads endpoint
 - **WHEN** `Role::Viewer` issues `audit-export status`
@@ -121,6 +121,22 @@ specified below; health-check mode SHALL bypass all exporter setup.
 It SHALL require a local TTY, protect password input, enforce login lockout,
 session expiry and required password changes, and restore terminal settings.
 No command SHALL obtain authority from a caller-supplied role string.
+Console audit records SHALL identify the actor as
+`<role>:<user>@tty/session:<id>`.
+
+The console and an enabled HTTP container SHALL NOT own the same local audit
+log at the same time: each takes an exclusive non-blocking lock for its
+lifetime, and the second SHALL refuse to start with a message naming the log.
+Status and live reload apply to the exporter running in the console process; a
+running HTTP container applies configuration changes only after a restart.
+
+#### Scenario: Container console session identity
+- **WHEN** Operator `alice` logs in to the container management console as session 3
+- **THEN** the `auth_login` record SHALL contain `who: "operator:alice@tty/session:3"` and `surface: "tty"`
+
+#### Scenario: Console refused while the service owns the log
+- **WHEN** an enabled HTTP container is running and `--management-console` starts on the same data volume
+- **THEN** the console SHALL exit before login without changing configuration
 
 #### Scenario: Authenticated status and Root-only configuration
 - **WHEN** an authenticated live session invokes an audit-export command

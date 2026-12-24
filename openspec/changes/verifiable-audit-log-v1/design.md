@@ -65,7 +65,7 @@ to spec deltas, tasks, and implementation crates.
   the local SHA-3-256 chain head and the remote
   immudb signed state, in one in-process snapshot.
   `zenoh-telemetry-transport-v1` is to publish it (D25);
-  `console-monitor-v1` displays both side-by-side.
+  `console-monitor-v1` can later display both side-by-side.
 - **Immudb is optional in two independent layers.**
   See D10 below.
 
@@ -83,7 +83,7 @@ to spec deltas, tasks, and implementation crates.
   retrofitted; v1 hardcodes immudb to keep the
   proof-vector test surface tractable.
 - A bespoke `smallaios-audit-verify` CLI. v1 documents
-  `immuclient audit` (immudb's first-party verifier)
+  `immuclient audit-mode` (immudb's first-party verifier)
   as the canonical off-box tool.
 - Mutual TLS to immudb. Static-token auth in v1; mTLS
   retrofits cleanly once `management-login-v1`'s
@@ -102,6 +102,11 @@ restrict it to the gRPC subset (no server push, no stream
 priority, no trailers-only optimization, fixed-size frame
 defaults). The same HTTP/2 layer becomes reusable for any
 future gRPC service we choose to integrate.
+
+*Note (2026-12-24):* the client itself uses no trailers-only
+optimization, but it accepts a trailers-only *response*,
+because servers and proxies report errors that way. Its
+`grpc-status` follows the "Error handling" rules below.
 
 Open Question 1 from the proposal: **resolved A1**.
 
@@ -197,11 +202,12 @@ in `console-monitor-v1`.
 Open Question 6 from the proposal: **resolved
 drop-oldest-v1, spool-v2**.
 
-### D7. Verifier story off-box uses immudb's `immuclient audit`
+### D7. Verifier story off-box uses immudb's `immuclient audit-mode`
 
 We do not ship a SmallAIOS-branded verifier CLI in v1.
-The first-party tool `immuclient audit -d
-smallaios_audit` is the documented path. The CI test
+The first-party tool `immuclient audit-mode
+--audit-databases smallaios_audit` is the documented path
+(v1.11.0 has no `audit` subcommand). The CI test
 suite invokes this command against a real immudb
 sidecar to assert zero divergence after each
 end-to-end run.
@@ -405,7 +411,7 @@ net/
 ```
 
 Only the gRPC subset is implemented. Server push, stream
-priority, trailers-only, and dynamic-table HPACK are out;
+priority and dynamic-table HPACK are out;
 static-table HPACK is enough for the headers immudb
 requires (`:method POST`, `:path /immudb.schema.ImmuService/...`,
 `content-type application/grpc+proto`, `te trailers`,
@@ -679,12 +685,15 @@ GrpcTransport ready for the moment TLS arrives.
   `RESOURCE_EXHAUSTED (8)` → backoff, retry.
 - `UNAUTHENTICATED (16)`, `PERMISSION_DENIED (7)` →
   do **not** retry; record once per minute as
-  `audit_export_attempt` with the gRPC code in the
-  `code` field; raise on `console-monitor-v1`.
+  `audit_export_attempt` with `code = -EACCES` (the first
+  record also has `extra.grpc_status`); raise on
+  `console-monitor-v1`.
 - Any 4xx HTTP status → treat as `UNAUTHENTICATED`.
 - Verifier failure (proof did not validate) → record
   `audit_export_proof_failure` and stop the exporter
-  until the operator acks. This is the loudest
+  until the operator intervenes: an accepted config
+  write in the owning console, or a restart; both
+  re-authenticate the saved state. This is the loudest
   failure mode because it implies either bug or
   tampering.
 
@@ -958,7 +967,7 @@ aborted.
 | Inclusion proof fails | verifier returns false | same |
 | Consistency proof fails | verifier returns false | same |
 | Cold start, no `last_state.bin` | file missing | request fresh `currentState`, log as `audit_export_state_init` |
-| Cold start, stale `last_state.bin` | server `txId` < stored `txId` | record `audit_export_rollback_suspected`, stop exporter, require operator ack |
+| Cold start, stale `last_state.bin` | server `txId` < stored `txId` | record `audit_export_rollback_suspected`, stop exporter, require operator intervention |
 
 Verification failures, including suspected rollback, are not transient transport
 errors. They halt export without advancing the saved state and require explicit

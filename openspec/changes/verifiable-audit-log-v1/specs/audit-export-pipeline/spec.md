@@ -2,13 +2,13 @@
 
 ### Requirement: Audit ring fan-out tap
 
-The `audit-export/` exporter SHALL register as a subscriber to the `mgmt-audit-log` audit ring. New records SHALL fan out to the exporter in parallel with the existing JSONL flusher and the OTLP exporter. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
+When enabled, the `audit-export/` exporter SHALL register as the single subscriber of the `mgmt-audit-log` audit ring. Each new record SHALL be offered to the exporter after the local JSONL writer has accepted it; a rejected offer SHALL NOT affect the local record. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
 
 #### Scenario: Producer never blocks on exporter
 - **WHEN** the exporter's in-memory buffer is full and a new audit record is appended
 - **THEN** the audit producer SHALL return immediately
 - **AND** the oldest record in the exporter buffer SHALL be evicted
-- **AND** the JSONL flusher SHALL still receive the new record on its next tick
+- **AND** the local JSONL log SHALL already contain the new record
 
 #### Scenario: Exporter disabled = zero overhead
 - **WHEN** `[exporter] enabled = false`
@@ -69,7 +69,7 @@ Before the first dispatch, the interval SHALL run from the arrival of the first 
 
 ### Requirement: Server per-transaction entry limit
 
-Each dispatched batch SHALL contain at most 1,024 records, immudb v1.11.0's default per-database transaction entry limit, even when `batch_size` is larger. When `batch_size` exceeds 1,024, a batch SHALL be dispatched as soon as 1,024 records are pending.
+Each dispatched batch SHALL contain at most 1,024 records, immudb v1.11.0's default per-database transaction entry limit, even when `batch_size` is larger. When `batch_size` exceeds 1,024, a batch SHALL be dispatched as soon as 1,024 records are pending. If producer appends race with the copy of a due batch, the exporter MAY discard the short copy and copy again; once `batch_interval_ms` has elapsed it SHALL accept a shorter prefix.
 
 #### Scenario: Batch size above the entry limit splits
 - **WHEN** `batch_size = 5000` and 3,000 small records are pending
@@ -104,9 +104,11 @@ The buffer SHALL emit a `audit_export_overflow` record back into the audit ring 
 
 ### Requirement: Exponential backoff on transport failure
 
-On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or connection-level errors, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success.
+On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or connection-level errors, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success. A TLS version, certificate, pin or PQC policy failure is not a connection-level error: it SHALL halt export with `audit_export_proof_failure`.
 
-`UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries; the exporter SHALL emit one `audit_export_attempt` record per minute with the corresponding gRPC code and SHALL stop attempting new batches until configuration is reloaded.
+`UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries. The exporter SHALL emit one `audit_export_attempt` record with `code = -EACCES` and `extra.grpc_status` when it halts, then one `audit_export_attempt` record with `code = -EACCES` per minute, and SHALL NOT attempt new batches until the token file changes or the configuration is reloaded.
+
+These rules SHALL apply to a gRPC status whether it arrives in trailers after a response body or in a trailers-only response.
 
 #### Scenario: Backoff doubles up to cap
 - **WHEN** the endpoint is unreachable for 30 minutes
@@ -129,7 +131,7 @@ Records produced by the exporter itself — `audit_export_attempt`, `audit_expor
 An operator MAY remove items from `exclude_actions` at their own risk; the documented warning SHALL note that doing so can produce unbounded export traffic in the presence of sustained failures.
 
 #### Scenario: Default config excludes exporter self-records
-- **WHEN** a fresh `immudb.toml` is generated
+- **WHEN** the default configuration is in effect
 - **THEN** `exclude_actions` SHALL contain at minimum `["audit_export_attempt", "audit_export_overflow", "audit_export_proof_failure", "audit_export_rollback_suspected", "audit_export_decode_failure", "audit_export_state_init", "immudb_state"]`
 
 #### Scenario: Excluded record never enters batch
