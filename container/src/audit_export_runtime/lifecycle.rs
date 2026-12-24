@@ -15,6 +15,7 @@ use smallaios_audit_export::config::Config;
 use smallaios_audit_export::handoff;
 use smallaios_audit_export::immudb::state::PersistedState;
 use smallaios_audit_export::pipeline::{HaltReason, SelfAudit, SendOutcome};
+use std::cell::Cell;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -129,6 +130,7 @@ impl Running {
                     changes,
                     clock,
                     config_file,
+                    log_check: Cell::new(0),
                 };
                 if run(
                     worker,
@@ -252,6 +254,8 @@ struct ThreadContext {
     changes: mpsc::Receiver<Config>,
     clock: Instant,
     config_file: PathBuf,
+    /// When to look at the local log next.
+    log_check: Cell<u64>,
 }
 
 impl ThreadContext {
@@ -297,10 +301,19 @@ impl ThreadContext {
     fn update(&self) -> Option<Config> {
         self.changes.try_iter().last()
     }
-    fn pause(&self) {
+    fn pause(&self, events: &RingEventSink) {
+        // An idle exporter appends nothing, but its log still gets old.
+        let now = self.now();
+        if now >= self.log_check.get() {
+            self.log_check.set(now.saturating_add(LOG_CHECK_MS));
+            events.maintain();
+        }
         thread::park_timeout(Duration::from_millis(10));
     }
 }
+
+/// How often the local log is checked while nothing is appended.
+const LOG_CHECK_MS: u64 = if cfg!(test) { 20 } else { 60_000 };
 
 /// How often a halted exporter looks at the token file.
 const TOKEN_CHECK_MS: u64 = 1000;
@@ -429,7 +442,7 @@ fn run(
             }
         }
         if halted.is_some() || now < next_bootstrap {
-            ctx.pause();
+            ctx.pause(events);
             continue;
         }
         if resources.is_none() {
@@ -569,7 +582,7 @@ fn run(
                 }
                 Ok(Step::Idle) => (),
             }
-            ctx.pause();
+            ctx.pause(events);
         }
     }
     Ok(())
@@ -1014,6 +1027,20 @@ mod tests {
             }
         }
 
+        /// Make any used log old enough to rotate at the next check.
+        fn rotate_by_age(&self) {
+            let mut ring = local_audit::lock(&self.ring).unwrap();
+            ring.flusher_mut().files().unwrap().policy.rotate_age_hours = 0;
+        }
+
+        fn wait_for(&self, done: impl Fn() -> bool) {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(20), "timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         /// Replace the token like the operator guide: an atomic rename.
         fn replace_token(&self) {
             let staged = self.directory.path().join("token.new");
@@ -1177,6 +1204,39 @@ mod tests {
         // Same keys, values and proof baseline as the interrupted write.
         assert_eq!(exporter.requests()[4].body, before[1].body);
         exporter.assert_no_attempt();
+    }
+
+    #[test]
+    fn rotation_during_an_unfinished_write_keeps_its_batch_and_the_queue() {
+        let script = [State(TX_1), Close, Refuse("2"), State(TX_1)];
+        let mut exporter = Exporter::start(TX_1, &script);
+        exporter.wait_halted(DECODE_FAILURE, 1);
+        let before = exporter.requests();
+        exporter.rotate_by_age();
+        let archive = exporter.directory.path().join("audit/log.1.jsonl");
+        exporter.wait_for(|| archive.exists());
+        exporter.append(1);
+        exporter.replace_token();
+        // The repeated write has the keys and values from before the rotation.
+        exporter.wait_for(|| exporter.requests().len() == before.len() + 2);
+        let requests = exporter.requests();
+        assert_eq!(requests.last().unwrap().body, before[1].body);
+        exporter.assert_batch(requests.last().unwrap(), 0..2);
+    }
+
+    #[test]
+    fn idle_exporter_rotates_an_old_log_without_an_append() {
+        let exporter = Exporter::start(TX_1, &[]);
+        exporter.wait_halted(DECODE_FAILURE, 1);
+        let count = local_audit::lock(&exporter.ring).unwrap().record_count();
+        exporter.rotate_by_age();
+        let archive = exporter.directory.path().join("audit/log.1.jsonl");
+        exporter.wait_for(|| archive.exists());
+        // Once: the new log holds nothing but its rotation record.
+        thread::sleep(Duration::from_millis(10 * LOG_CHECK_MS));
+        let ring = local_audit::lock(&exporter.ring).unwrap();
+        assert_eq!(ring.record_count(), count + 1);
+        assert_eq!(ring.latest().unwrap().action.render(), "audit_log_rotated");
     }
 
     #[test]

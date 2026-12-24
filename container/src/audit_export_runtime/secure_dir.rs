@@ -35,6 +35,21 @@ impl SecureDirectory {
     /// Existing child-entry identity without opening it or following a link.
     /// This also catches case-folded aliases on case-insensitive filesystems.
     pub(crate) fn child_identity(&self, name: &OsStr) -> io::Result<Option<(u64, u64)>> {
+        // libc's dev_t/ino_t widths and signedness vary across Unix targets;
+        // normalize to the same u64 representation as Rust MetadataExt.
+        #[allow(clippy::unnecessary_cast)]
+        let identity = |stat: libc::stat| (stat.st_dev as u64, stat.st_ino as u64);
+        Ok(self.child_stat(name)?.map(identity))
+    }
+
+    /// Size of an existing child entry, without opening or following it.
+    pub(crate) fn child_size(&self, name: &OsStr) -> io::Result<Option<u64>> {
+        Ok(self
+            .child_stat(name)?
+            .map(|stat| u64::try_from(stat.st_size).unwrap_or(0)))
+    }
+
+    fn child_stat(&self, name: &OsStr) -> io::Result<Option<libc::stat>> {
         let name = child_name(name)?;
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: fd/name remain live; fstatat initializes metadata on success,
@@ -56,12 +71,7 @@ impl SecureDirectory {
             };
         }
         // SAFETY: successful fstatat initialized the complete stat structure.
-        let metadata = unsafe { metadata.assume_init() };
-        // libc's dev_t/ino_t widths and signedness vary across Unix targets;
-        // normalize to the same u64 representation as Rust MetadataExt.
-        #[allow(clippy::unnecessary_cast)]
-        let identity = (metadata.st_dev as u64, metadata.st_ino as u64);
-        Ok(Some(identity))
+        Ok(Some(unsafe { metadata.assume_init() }))
     }
 
     /// Duplicate this already-resolved directory handle without walking its

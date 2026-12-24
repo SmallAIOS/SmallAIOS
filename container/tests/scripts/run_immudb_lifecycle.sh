@@ -137,9 +137,10 @@ run_exact production_lifecycle_exports_and_resumes 'native TLS lifecycle verifie
 run_exact production_batches_respect_server_entry_limit 'ENTRY_SPLIT_VERIFIED '
 run_exact immudb_default_entry_limit_controls 'ENTRY_LIMIT_VERIFIED '
 run_exact http_service_records_reach_immudb_across_restart 'HTTP_SERVICE_VERIFIED '
+run_exact rotated_log_exports_every_record_once 'ROTATION_VERIFIED '
 # Last: it restarts the server, whose published port may then differ, and the
 # service container above shares the server's network namespace.
 export SMALLAIOS_AUDIT_RESTART_CONTAINER="$name"
 run_exact production_export_survives_server_restart 'SERVER_RESTART_VERIFIED '
 test "$(docker inspect -f '{{.State.Running}}' "$name")" = true || fail 'server exited during the tests'
-printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 http_service=1 server_restart=1 server_platform=linux/amd64\n'
+printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 http_service=1 rotation=1 server_restart=1 server_platform=linux/amd64\n'

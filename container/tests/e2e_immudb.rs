@@ -525,6 +525,84 @@ fn expected_record(
     (key, value)
 }
 
+/// Read every transaction back while the exporter drains, and require each
+/// `expected` record once by key, in FIFO order, with its exact value. Returns
+/// the final saved state, its recomputed hash and the number of entries.
+fn read_back_fifo(
+    transport: &mut impl GrpcTransport,
+    token: &str,
+    config: &Config,
+    signing_pin: &[u8; 32],
+    expected: &BTreeMap<Vec<u8>, (usize, Vec<u8>)>,
+    runtime: &mut impl CommandHandler,
+) -> (PersistedState, Vec<u8>, usize) {
+    let mut store = NoWrites;
+    let mut oracle =
+        ImmudbClient::new(transport, &mut store, token.into(), config.database.clone());
+    let mut next = 0; // FIFO position after the newest record seen so far
+    let mut entries = 0;
+    let mut previous_alh: Option<Vec<u8>> = None;
+    let mut tx_id = 0;
+    let drain_started = Instant::now();
+    let last = loop {
+        let head = saved(config, signing_pin);
+        while tx_id < head.tx_id {
+            tx_id += 1;
+            let response = oracle
+                .verifiable_tx_by_id(tx_id, tx_id)
+                .expect_sanitized("read back every transaction");
+            let tx = response.tx.as_ref().unwrap();
+            let alh = verify_tx(tx).expect("transaction Eh and ALH");
+            verify_signed_state(
+                &ImmutableState {
+                    db: config.database.clone(),
+                    tx_id,
+                    tx_hash: alh.to_vec(),
+                    signature: response.signature,
+                },
+                signing_pin,
+            )
+            .expect("independent signature for every transaction");
+            if let Some(previous) = previous_alh.replace(alh.to_vec()) {
+                assert_eq!(tx.header.as_ref().unwrap().prev_alh, previous);
+            }
+            // Each transaction is one gap-free FIFO run. Only a retry whose
+            // first attempt had committed may repeat positions, and then with
+            // the same keys and values, so no key gets a second meaning.
+            let mut positions = Vec::new();
+            for entry in &tx.entries {
+                let (position, value) = expected
+                    .get(entry.key.strip_prefix(&[0]).expect("plain key domain"))
+                    .expect("only this test's records");
+                let mut encoded = vec![0]; // pinned database plain-value domain
+                encoded.extend_from_slice(value);
+                assert_eq!(entry.h_value, sha256(&encoded));
+                positions.push(*position);
+            }
+            positions.sort_unstable();
+            assert!(positions.windows(2).all(|pair| pair[1] == pair[0] + 1));
+            assert!(positions[0] <= next, "no record was skipped");
+            next = next.max(positions.last().unwrap() + 1);
+            entries += positions.len();
+        }
+        if next == expected.len() {
+            break head;
+        }
+        let current = status(runtime);
+        assert!(!current.contains("HALT"), "sanitized status: {current}");
+        assert!(
+            drain_started.elapsed() < WAIT_LIMIT,
+            "pending records did not drain; sanitized status: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    (
+        last,
+        previous_alh.expect("at least one transaction"),
+        entries,
+    )
+}
+
 fn verify_server_entries<T: GrpcTransport>(
     client: &mut ImmudbClient<'_, T, NoWrites>,
     saved: &PersistedState,
@@ -1783,6 +1861,158 @@ impl Relay {
     }
 }
 
+/// Every retained local record with its number, oldest file first. Requires
+/// the hash chain to continue across the files.
+fn rotated_records(data: &Path) -> Vec<(u64, String, Json)> {
+    let audit = data.join("audit");
+    let mut all: Vec<(u64, String, Json)> = Vec::new();
+    let archives = (1..=99).rev().map(|n| format!("log.{n}.jsonl"));
+    for name in archives.chain(["log.jsonl".into()]) {
+        let Ok(text) = fs::read_to_string(audit.join(name)) else {
+            continue;
+        };
+        for line in text.lines() {
+            let object = json::decode(line.as_bytes()).expect("audit JSON");
+            if let Some((_, _, previous)) = all.last() {
+                assert_eq!(object.get("prev_hash"), previous.get("hash"));
+            }
+            all.push((all.len() as u64 + 1, line.to_owned(), object));
+        }
+    }
+    all
+}
+
+/// Rotation during export: the local log moves through several files, also
+/// across a process restart, while numbers, chain and delivery continue.
+#[test]
+#[ignore = "requires explicitly provisioned pinned local immudb TLS fixture"]
+fn rotated_log_exports_every_record_once() {
+    const PHASE: usize = 250;
+    audit_export_runtime::rotate_logs_at(40 * 1024);
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT");
+    let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
+    let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
+    let state_pin = input("SMALLAIOS_AUDIT_E2E_STATE_PIN");
+    let signing_pin = digest(&state_pin);
+    let data = tempfile::TempDir::new().expect("isolated rotation data root");
+    audit_export_runtime::ensure_directory(data.path()).unwrap();
+    let exporter = data.path().join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(&trust, &ca);
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: fresh_database_name("rotation"),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: tls_pin,
+        state_signing_pubkey_fingerprint: state_pin,
+        batch_size: 16,
+        batch_interval_ms: 100,
+        include_actions: vec!["auth_login".into(), "audit_log_rotated".into()],
+        ..Config::default()
+    };
+    config.validate().expect("valid real exporter config");
+    let stream = connect_immudb(&config).expect("pinned native TLS rotation fixture");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let token = fixture_login(&mut transport);
+    let token = create_fresh_database(&mut transport, &token, &config.database);
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+
+    let start = || {
+        audit_export_runtime::start_configured_at(data.path())
+            .unwrap()
+            .unwrap()
+    };
+    let expected = |host: HostId| {
+        let mut expected = BTreeMap::new();
+        for (ordinal, line, object) in rotated_records(data.path()) {
+            let (key, value) = match action(&object) {
+                "auth_login" => expected_login(ordinal, host, &line, &object),
+                "audit_log_rotated" => {
+                    let previous = extra_u64(&object, "previous_records");
+                    assert_eq!(previous, ordinal - 1, "numbering across files");
+                    let extra = BTreeMap::from([
+                        ("previous_records".into(), JsonValue::UInt(previous)),
+                        ("reason".into(), JsonValue::string("size")),
+                    ]);
+                    let name = "audit_log_rotated".into();
+                    let action = AuditAction::CustomWithExtra { name, extra };
+                    expected_record(ordinal, host, &line, &object, action)
+                }
+                _ => continue,
+            };
+            let position = expected.len();
+            assert!(expected.insert(key, (position, value)).is_none());
+        }
+        expected
+    };
+    let mut runs = Vec::new();
+    for run in 0..2 {
+        let mut runtime = start();
+        wait_status(&mut runtime, |s| s.contains("last_result=running"));
+        for number in 0..PHASE {
+            emit_login(&mut runtime, &format!("rotation-{run}-{number:04}"));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        // Delivery itself appends records, which can rotate the log once more.
+        // The set of expected keys is final when the log stops growing.
+        // Until then, look at sizes only: files move while they are read.
+        let sizes = || {
+            let mut sizes: Vec<_> = fs::read_dir(data.path().join("audit"))
+                .unwrap()
+                .filter_map(|entry| Some(entry.ok()?.metadata().ok()?.len()))
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        let (started, mut quiet, mut last) = (Instant::now(), Instant::now(), Vec::new());
+        while quiet.elapsed() < Duration::from_secs(1) {
+            let now = sizes();
+            if now != last {
+                (last, quiet) = (now, Instant::now());
+            }
+            assert!(started.elapsed() < WAIT_LIMIT, "the log becomes quiet");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let wanted = expected(host_id(data.path()));
+        let (last, _, entries) = read_back_fifo(
+            &mut transport,
+            &token,
+            &config,
+            &signing_pin,
+            &wanted,
+            &mut runtime,
+        );
+        assert_eq!(entries, wanted.len(), "nothing was sent twice");
+        let exported = (last.tx_id, wanted.len());
+        runs.push(exported);
+        drop(runtime);
+    }
+    let all = rotated_records(data.path());
+    let count = |verb: &str| all.iter().filter(|(_, _, r)| action(r) == verb).count();
+    let rotations = count("audit_log_rotated");
+    assert!(rotations >= 3, "several rotations: {rotations}");
+    assert_eq!(count("auth_login"), 2 * PHASE);
+    for verb in ["audit_export_overflow", "audit_export_proof_failure"] {
+        assert_eq!(count(verb), 0, "{verb}");
+    }
+    println!(
+        "ROTATION_VERIFIED database={} logins={} rotations={rotations} local_records={} exported={} transactions={} restarts=1",
+        config.database,
+        2 * PHASE,
+        all.len(),
+        runs[1].1,
+        runs[1].0
+    );
+}
+
 /// A real server restart in the middle of a steady export, as an operator
 /// sees it. During the outage the exporter backs off, including connections
 /// closed inside the TLS handshake. immudb v1.11.0 forgets its login sessions
@@ -1977,76 +2207,26 @@ fn production_export_survives_server_restart() {
     }
     assert_eq!(expected.len(), emitted);
 
+    let (last, last_alh, entries) = read_back_fifo(
+        &mut transport,
+        &token,
+        &config,
+        &signing_pin,
+        &expected,
+        &mut runtime,
+    );
+    drop(runtime);
+    assert_eq!(saved(&config, &signing_pin), last);
+    assert_eq!(last_alh, last.tx_hash);
     let mut store = NoWrites;
-    let mut oracle = ImmudbClient::new(
+    let current = ImmudbClient::new(
         &mut transport,
         &mut store,
         token.clone(),
         config.database.clone(),
-    );
-    let mut next = 0; // FIFO position after the newest record seen so far
-    let mut entries = 0;
-    let mut previous_alh: Option<Vec<u8>> = None;
-    let mut tx_id = 0;
-    let drain_started = Instant::now();
-    let last = loop {
-        let head = saved(&config, &signing_pin);
-        while tx_id < head.tx_id {
-            tx_id += 1;
-            let response = oracle
-                .verifiable_tx_by_id(tx_id, tx_id)
-                .expect_sanitized("read back every transaction");
-            let tx = response.tx.as_ref().unwrap();
-            let alh = verify_tx(tx).expect("transaction Eh and ALH");
-            verify_signed_state(
-                &ImmutableState {
-                    db: config.database.clone(),
-                    tx_id,
-                    tx_hash: alh.to_vec(),
-                    signature: response.signature,
-                },
-                &signing_pin,
-            )
-            .expect("independent signature for every transaction");
-            if let Some(previous) = previous_alh.replace(alh.to_vec()) {
-                assert_eq!(tx.header.as_ref().unwrap().prev_alh, previous);
-            }
-            // Each transaction is one gap-free FIFO run. Only a retry whose
-            // first attempt had committed may repeat positions, and then with
-            // the same keys and values, so no key gets a second meaning.
-            let mut positions = Vec::new();
-            for entry in &tx.entries {
-                let (position, value) = expected
-                    .get(entry.key.strip_prefix(&[0]).expect("plain key domain"))
-                    .expect("only this test's records");
-                let mut encoded = vec![0]; // pinned database plain-value domain
-                encoded.extend_from_slice(value);
-                assert_eq!(entry.h_value, sha256(&encoded));
-                positions.push(*position);
-            }
-            positions.sort_unstable();
-            assert!(positions.windows(2).all(|pair| pair[1] == pair[0] + 1));
-            assert!(positions[0] <= next, "no record was skipped");
-            next = next.max(positions.last().unwrap() + 1);
-            entries += positions.len();
-        }
-        if next == emitted {
-            break head;
-        }
-        let current = status(&mut runtime);
-        assert!(!current.contains("HALT"), "sanitized status: {current}");
-        assert!(
-            drain_started.elapsed() < WAIT_LIMIT,
-            "pending records did not drain; sanitized status: {current}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    drop(runtime);
-    assert_eq!(saved(&config, &signing_pin), last);
-    assert_eq!(previous_alh.as_deref(), Some(last.tx_hash.as_slice()));
-    let current = oracle
-        .current_state()
-        .expect_sanitized("final signed state");
+    )
+    .current_state()
+    .expect_sanitized("final signed state");
     assert_eq!(current.tx_id, last.tx_id, "no other transaction");
     let last_expected = &expected[&last_key].1;
     assert_eq!(

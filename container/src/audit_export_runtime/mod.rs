@@ -33,6 +33,7 @@ mod host_identity;
 pub(crate) mod http_audit;
 mod lifecycle;
 mod local_audit;
+mod log_files;
 mod management;
 mod reconnect;
 pub(crate) mod secure_dir;
@@ -75,6 +76,13 @@ pub(crate) fn http_audit_for(
 #[cfg(test)]
 pub(crate) fn start_configured_at(data: &Path) -> io::Result<Option<management::Management>> {
     management::start_configured(data)
+}
+
+/// Used by the live rotation test only; see `log_files::TEST_ROTATE_SIZE`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn rotate_logs_at(bytes: u64) {
+    log_files::TEST_ROTATE_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Errors surfaced by the container-side audit-export plumbing.
