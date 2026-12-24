@@ -9,7 +9,7 @@
 #
 # See:
 #   - docs/verifiable-audit-log.md  for the operator setup guide.
-#   - openspec/changes/verifiable-audit-log-v1/  for the design.
+#   - openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/  for the design.
 #
 # Permissions:
 #   /data/audit_export/immudb.toml   0640  kernel
@@ -61,6 +61,10 @@ state_signing_pubkey_fingerprint = ""
 include_actions = []
 # Default excludes the seven exporter-self records so the pipeline
 # does not generate a feedback loop reporting on its own attempts.
+# WARNING: removing any of these makes the exporter ship records about
+# itself. With audit_export_attempt or immudb_state removed, every batch
+# creates new records to export, which can produce unbounded export traffic,
+# especially during sustained failures.
 exclude_actions = [
   "audit_export_attempt",
   "audit_export_overflow",

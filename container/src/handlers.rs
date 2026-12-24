@@ -46,6 +46,7 @@ pub fn handle_inference(req: &HttpRequest, manager: &ModelManager) -> HttpRespon
 
     match manager.get_model(model_name) {
         Some(info) => {
+            crate::audit_hook::note_model(&info.name);
             let elapsed_us = start.elapsed().as_micros();
             HttpResponse::json(
                 200,
@@ -93,6 +94,7 @@ fn handle_chat(
         Ok(request) => request,
         Err(e) => return error(e),
     };
+    crate::audit_hook::note_model(&request.model);
     if request.stream {
         return match stream_chat(request, registry, format) {
             Ok(body) => HttpResponse::event_stream(body),
@@ -153,6 +155,8 @@ pub fn handle_inference_exec(
         Some(n) => n,
         None => return HttpResponse::json(400, r#"{"error":"missing 'model' field"}"#),
     };
+
+    crate::audit_hook::note_model(model_name);
 
     let session = match sessions.get(model_name) {
         Some(s) => s,

@@ -22,8 +22,6 @@
 //!   surface (the "HPACK Bomb" class of CVEs cannot apply).
 //! - **Server-initiated streams**. The state machine only
 //!   transitions client-initiated odd-numbered streams.
-//! - **Trailers-only responses**. We accept trailers but always
-//!   require a HEADERS+DATA pair before them.
 //!
 //! ## Status
 //!

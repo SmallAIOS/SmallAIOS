@@ -15,6 +15,113 @@ env:
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
 jobs:
+  container-audit-feature-off:
+    name: Container Audit Export Feature Off
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Test feature exclusion checker
+        run: python3 scripts/test_check_audit_export_disabled.py
+      - name: Build container without optional features
+        run: cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features
+      - name: Verify excluded dependencies and linked code
+        run: python3 scripts/check_audit_export_disabled.py --binary target/debug/smallaios-container
+      - name: Exercise feature-off container boot tests
+        # Fails unless the target reports one passing result with at least
+        # its five tests; a filtered or emptied run would otherwise pass.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --no-default-features --test integration_boot \
+            -- --color never 2>&1 | tee integration-boot.log
+          passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed;.*/\1/p' integration-boot.log)
+          if [ "$(grep -c '^test result:' integration-boot.log)" != 1 ] || [ "${passed:-0}" -lt 5 ]; then
+            echo "::error::integration_boot must pass at least 5 tests in one result (passed: ${passed:-none})"
+            exit 1
+          fi
+
+  container-audit-runtime-off:
+    name: Container Audit Export Runtime Off
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Exercise real missing and disabled configuration startup
+        # D21 permits the bounded enablement-config read, but no other setup.
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::management::tests::real_startup_gate_missing_or_disabled_config_leaves_other_files_untouched \
+            -- --exact --color never 2>&1 | tee runtime-off-startup.log
+          if [ "$(grep -c '^test result:' runtime-off-startup.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-startup.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Verify disabled lifecycle skips exporter resources
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::lifecycle::tests::disabled_skips_validation_identity_queue_thread_tap_and_resources \
+            -- --exact --color never 2>&1 | tee runtime-off-lifecycle.log
+          if [ "$(grep -c '^test result:' runtime-off-lifecycle.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-lifecycle.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Measure zero allocations after disabled configuration is known
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::allocation_tests::disabled_runtime_gate_allocates_nothing_and_leaves_hostile_resources_untouched \
+            -- --exact --color never 2>&1 | tee runtime-off-allocations.log
+          if [ "$(grep -c '^test result:' runtime-off-allocations.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-allocations.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Verify disabled HTTP service records nothing
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_hook::tests::disabled_http_service_records_nothing_and_installs_no_observer \
+            -- --exact --color never 2>&1 | tee runtime-off-http.log
+          if [ "$(grep -c '^test result:' runtime-off-http.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-http.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Build feature-on container and verify health-check startup bypass
+        run: |
+          cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
+          target/debug/smallaios-container --health-check
+
   immudb-schema-pin:
     name: ImmuDB Schema Pin
     runs-on: ubuntu-latest
@@ -658,6 +765,12 @@ jobs:
             fi
             if [ "$crate" = "audit-export" ]; then
               flags="--features smallaios-audit-export/bearer"
+            fi
+            if [ "$crate" = "container" ]; then
+              # The exporter runtime and management console live in
+              # container/src behind this off-by-default feature. Without it
+              # SonarCloud and Codecov count that code as uncovered or absent.
+              flags="--features smallaios-container/audit-export"
             fi
             if [ "$crate" = "kernel" ]; then
               # Integration tests under kernel (e.g. model_syscall_conformance)
@@ -1432,7 +1545,7 @@ jobs:
     name: Change Gates
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
+    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
     if: github.event_name == 'pull_request'
     steps:
       - name: All gates passed

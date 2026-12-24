@@ -15,7 +15,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 # Layer 2 (HAL/drivers) or Layer 3 (integration) crate.
 #
 # Concrete dependencies are added by subsequent implementation
-# phases (see openspec/changes/verifiable-audit-log-v1/tasks.md):
+# phases (see openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/tasks.md):
 #   Phase 2: net (HTTP/2 + gRPC framing)
 #   Phase 3: bytes-handling utilities (none new — security has SHA-256)
 #   Phase 5: security (ECDSA-P256 verifier, SHA-256 hasher)

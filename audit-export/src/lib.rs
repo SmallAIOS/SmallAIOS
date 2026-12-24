@@ -21,7 +21,7 @@
 //!
 //! ## Scope
 //!
-//! See `openspec/changes/verifiable-audit-log-v1/` for the full
+//! See `openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/` for the full
 //! design. The capability set covers:
 //!
 //! - **`audit-export-immudb-client`**: clean-room gRPC client.

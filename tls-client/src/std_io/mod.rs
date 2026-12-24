@@ -31,7 +31,6 @@ use crate::record::{
     self, CipherSuite, ContentType, RecordHeader, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN,
 };
 use crate::TlsClientError;
-use alloc::format;
 use alloc::vec::Vec;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -159,9 +158,10 @@ fn dial(host: &str, port: u16, budget: Duration) -> crate::Result<TcpStream> {
 }
 
 /// Map a [`TlsClientError`] into a `std::io::Error` for the
-/// `Read`/`Write` surface.
+/// `Read`/`Write` surface. The typed error stays inside it, so a caller can
+/// tell a policy failure (`Aead`) from a lost connection by downcasting.
 fn io_err(e: TlsClientError) -> io::Error {
-    io::Error::other(format!("tls: {e:?}"))
+    io::Error::other(e)
 }
 
 /// A TLS 1.3 stream over an arbitrary `Read + Write` transport.
@@ -238,6 +238,32 @@ impl<T: Read + Write> TlsStream<T> {
             eof: false,
             closed: false,
         })
+    }
+
+    /// The transport under the TLS records, for example to adjust its
+    /// deadlines. Reading or writing bytes through it corrupts the stream.
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.sock
+    }
+
+    /// [`TcpTlsStream::connect_with_timeouts`] with the connected socket
+    /// passed through `wrap` before the first handshake byte, so a caller
+    /// can bound the whole handshake and not only each read and write.
+    pub fn connect_wrapped<V: ServerCertVerifier>(
+        host: &str,
+        port: u16,
+        config: ClientConfig<'_>,
+        verifier: &V,
+        timeouts: TlsTimeouts,
+        wrap: impl FnOnce(TcpStream) -> T,
+    ) -> crate::Result<Self> {
+        let sock = dial(host, port, timeouts.connect)?;
+        sock.set_read_timeout(opt_timeout(timeouts.read))
+            .map_err(|_| TlsClientError::TcpConnect)?;
+        sock.set_write_timeout(opt_timeout(timeouts.write))
+            .map_err(|_| TlsClientError::TcpConnect)?;
+        let entropy = os_entropy()?;
+        Self::connect_over(wrap(sock), config, verifier, &entropy)
     }
 
     /// Seal `data` into one or more application_data records and write
@@ -459,13 +485,7 @@ impl TcpTlsStream {
         verifier: &V,
         timeouts: TlsTimeouts,
     ) -> crate::Result<Self> {
-        let sock = dial(host, port, timeouts.connect)?;
-        sock.set_read_timeout(opt_timeout(timeouts.read))
-            .map_err(|_| TlsClientError::TcpConnect)?;
-        sock.set_write_timeout(opt_timeout(timeouts.write))
-            .map_err(|_| TlsClientError::TcpConnect)?;
-        let entropy = os_entropy()?;
-        Self::connect_over(sock, config, verifier, &entropy)
+        Self::connect_wrapped(host, port, config, verifier, timeouts, |sock| sock)
     }
 }
 
@@ -593,6 +613,32 @@ mod tests {
         let mut out = [0u8; 32];
         let n = s.read(&mut out).unwrap();
         assert_eq!(&out[..n], b"from server");
+    }
+
+    /// A caller must be able to tell tampering from a lost connection: the
+    /// typed error survives the `std::io::Error` surface.
+    #[test]
+    fn data_phase_errors_keep_their_tls_class() {
+        let (mut s, _client, server) = stream_with_keys();
+        let mut forged = record::seal(
+            SUITE,
+            &server.key,
+            &server.iv,
+            0,
+            ContentType::ApplicationData,
+            b"forged",
+        )
+        .unwrap();
+        *forged.last_mut().unwrap() ^= 1;
+        s.sock.feed(&forged);
+        let error = s.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<TlsClientError>()),
+            Some(&TlsClientError::Aead)
+        );
+        assert_eq!(error.to_string(), "tls: Aead");
     }
 
     #[test]

@@ -235,6 +235,11 @@ impl ModelManager {
     pub fn model_count(&self) -> usize {
         self.models.values().filter(|m| m.loaded).count()
     }
+
+    /// Every model found by the directory scan, rejected ones included.
+    pub fn discovered(&self) -> impl Iterator<Item = &ModelInfo> {
+        self.models.values()
+    }
 }
 
 /// Validate an ONNX file's protobuf header bytes. Real ONNX files
@@ -821,6 +826,11 @@ mod tests {
 
         // get_model filters to loaded-only, so returns None
         assert!(mgr.get_model("bad").is_none());
+        let found: Vec<_> = mgr
+            .discovered()
+            .map(|m| (m.name.as_str(), m.loaded))
+            .collect();
+        assert_eq!(found, [("bad", false)]);
     }
 
     #[test]

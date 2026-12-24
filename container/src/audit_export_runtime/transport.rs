@@ -19,7 +19,8 @@
 //! For each `unary_call`:
 //!
 //! 1. If this is the first call on the connection, write the
-//!    HTTP/2 connection preface and an empty SETTINGS frame.
+//!    HTTP/2 connection preface and SETTINGS disabling dynamic
+//!    header tables and server push.
 //! 2. Build the request HEADERS block via
 //!    `net::http2::hpack::encode_block` with the four
 //!    pseudo-headers (`:method POST`, `:scheme https`,
@@ -29,8 +30,16 @@
 //!    END_STREAM) on the next odd stream id.
 //! 4. Read response frames: HEADERS (initial response,
 //!    END_HEADERS), one or more DATA frames concatenated,
-//!    HEADERS (trailers, END_STREAM).
+//!    HEADERS (trailers, END_STREAM). A single HEADERS frame with
+//!    END_STREAM is a trailers-only response: it is both the
+//!    initial headers and the trailers, so its `grpc-status`
+//!    counts. It may arrive before the request is fully sent.
 //! 5. Decode response HEADERS blocks; build a `UnaryResponse`.
+//!
+//! A connection that ends early (EOF, GOAWAY, a reset of the
+//! request stream) is a retryable [`TransportError::Io`]. The class
+//! of every failure, with its source, is in `docs/tls-client.md` (TLS)
+//! and `docs/verifiable-audit-log.md` (HTTP/2 and gRPC).
 //!
 //! Anything that arrives outside this dance — server push,
 //! PRIORITY, unknown frame types, dynamic-table HPACK — is
@@ -43,8 +52,8 @@ use smallaios_audit_export as audit_export;
 use smallaios_audit_export::config::Config;
 use smallaios_net::http2::{
     frame::{
-        build_data, build_goaway, build_headers, build_settings, build_window_update, flags,
-        FrameHeader, FrameType,
+        build_data, build_goaway, build_headers, build_rst_stream, build_settings,
+        build_window_update, flags, FrameHeader, FrameType,
     },
     grpc::{DEFAULT_MAX_MESSAGE_LEN, PREFIX_LEN},
     hpack::{decode_block, encode_block, Header as HpackHeader},
@@ -53,10 +62,11 @@ use smallaios_net::http2::{
 };
 use smallaios_tls_client as tls_client;
 use std::io::{self, Read, Write};
-use std::time::Duration;
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 use tls_client::cert::verify::TrustStoreVerifier;
 use tls_client::handshake::driver::ClientConfig;
-use tls_client::std_io::{TcpTlsStream, TlsTimeouts};
+use tls_client::std_io::{TcpTlsStream, TlsStream, TlsTimeouts};
 use tls_client::trust::TrustStore;
 use tls_client::TlsClientError;
 
@@ -65,6 +75,9 @@ const DEFAULT_IMMUDB_PORT: u16 = 3322;
 
 /// RFC 9113 §7 GOAWAY error code for a protocol violation.
 const PROTOCOL_ERROR: u32 = 0x1;
+
+/// RFC 9113 §7 RST_STREAM error code for a stream the client gives up.
+const CANCEL: u32 = 0x8;
 
 /// Deadlines for the immudb TLS connection.
 ///
@@ -86,10 +99,102 @@ const TLS_TIMEOUTS: TlsTimeouts = TlsTimeouts {
     write: Duration::from_secs(30),
 };
 
+/// Longest one TLS handshake or one unary RPC may take in total.
+///
+/// [`TLS_TIMEOUTS`] bounds each socket read and write, so a peer that keeps
+/// sending something (HTTP/2 PING frames, single bytes) could hold an RPC open
+/// forever, and with it `Running::stop`, which joins the worker thread.
+///
+/// Two minutes does not cut off a legitimate slow reply. A server that is
+/// silent for 30 seconds already fails the read timeout, which leaves at least
+/// 90 seconds to move the request. The largest one is 4 MiB, so it needs an
+/// uplink of about 0.4 Mbit/s; the default 100-record batch needs a tenth of
+/// that. An RPC cut off here is retried like any other timeout.
+///
+/// One exporter operation makes at most five RPCs over one new connection: a
+/// write after a lost connection authenticates the saved state again first.
+const RPC_DEADLINE: Duration = Duration::from_secs(120);
+
+/// A TCP socket whose reads and writes all end by one deadline.
+///
+/// It sits below TLS because the TLS stream itself loops on the socket until
+/// it has a complete record.
+pub struct DeadlineSocket {
+    sock: TcpStream,
+    deadline: Instant,
+    /// Timeouts currently installed on `sock`.
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl DeadlineSocket {
+    /// `sock` must already carry the timeouts of [`TLS_TIMEOUTS`].
+    fn new(sock: TcpStream, deadline: Instant) -> Self {
+        Self {
+            sock,
+            deadline,
+            read_timeout: TLS_TIMEOUTS.read,
+            write_timeout: TLS_TIMEOUTS.write,
+        }
+    }
+
+    /// Time the next socket call may block, at most `limit`.
+    fn budget(&self, limit: Duration) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left.min(limit))
+    }
+}
+
+/// Report a socket timeout that the deadline had `shortened` as `TimedOut`.
+fn deadline_error(error: io::Error, shortened: bool) -> io::Error {
+    if shortened && error.kind() == io::ErrorKind::WouldBlock {
+        io::ErrorKind::TimedOut.into()
+    } else {
+        error
+    }
+}
+
+impl Read for DeadlineSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = self.budget(TLS_TIMEOUTS.read)?;
+        if timeout != self.read_timeout {
+            self.sock.set_read_timeout(Some(timeout))?;
+            self.read_timeout = timeout;
+        }
+        let shortened = timeout < TLS_TIMEOUTS.read;
+        self.sock
+            .read(buf)
+            .map_err(|e| deadline_error(e, shortened))
+    }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let timeout = self.budget(TLS_TIMEOUTS.write)?;
+        if timeout != self.write_timeout {
+            self.sock.set_write_timeout(Some(timeout))?;
+            self.write_timeout = timeout;
+        }
+        let shortened = timeout < TLS_TIMEOUTS.write;
+        self.sock
+            .write(buf)
+            .map_err(|e| deadline_error(e, shortened))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// The exporter's production connection.
+pub type ImmudbStream = TlsStream<DeadlineSocket>;
+
 /// Post-handshake TLS read/write contract.
 ///
-/// The production implementor is
-/// [`tls_client::std_io::TcpTlsStream`]; see the `impl` below.
+/// The production implementor is [`ImmudbStream`]; see the `impl` below.
 ///
 /// Implementors guarantee:
 /// - TLS 1.3 minimum on the wire (TLS 1.2 and below MUST be
@@ -106,6 +211,21 @@ pub trait TlsStreamLike: Read + Write {
     /// underlying transport. After `close`, no further reads
     /// or writes are valid.
     fn close(&mut self) -> io::Result<()>;
+
+    /// Fail every read and write from `deadline` on with `TimedOut`, even if
+    /// the peer keeps sending. The default ignores it: a stream without this
+    /// method has no bound on a whole RPC.
+    fn set_deadline(&mut self, _deadline: Instant) {}
+}
+
+impl TlsStreamLike for ImmudbStream {
+    fn close(&mut self) -> io::Result<()> {
+        ImmudbStream::close(self)
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.get_mut().deadline = deadline;
+    }
 }
 
 /// Bridge the `tls-client` data-phase stream onto the transport's
@@ -124,13 +244,8 @@ impl TlsStreamLike for TcpTlsStream {
 /// A transient fault is worth another attempt after backoff; a
 /// policy failure — untrusted chain, expired cert, name mismatch,
 /// PQC downgrade — will fail identically on every retry and must
-/// not be retried.
-///
-/// This is reported separately from [`map_tls_error`] on purpose.
-/// [`TransportError`] collapses every TLS fault into
-/// `TlsHandshake`, so the retry/hard-fail distinction cannot
-/// survive the mapping; callers that need it must classify the
-/// [`TlsClientError`] *before* converting.
+/// not be retried. [`map_tls_error`] carries the class into the
+/// [`TransportError`] that the worker acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsRetryClass {
     /// Transient — back off and retry.
@@ -139,9 +254,9 @@ pub enum TlsRetryClass {
     HardFail,
 }
 
-/// Classify a TLS error per task 7.4: `TcpConnect` / `Io` /
-/// `BadHandshake` are transient; every other variant is a
-/// deterministic policy failure.
+/// Classify a TLS error per `tls-tcp-client-v1` design.md D9 and task
+/// 7.4: `TcpConnect` / `Io` / `BadHandshake` are transient; every other
+/// variant is a deterministic policy failure.
 pub fn tls_retry_class(e: &TlsClientError) -> TlsRetryClass {
     match e {
         TlsClientError::TcpConnect | TlsClientError::Io | TlsClientError::BadHandshake => {
@@ -153,16 +268,16 @@ pub fn tls_retry_class(e: &TlsClientError) -> TlsRetryClass {
 
 /// Map a [`TlsClientError`] onto the pipeline's [`TransportError`].
 ///
-/// Note the lossy step: `TransportError` has a single
-/// `TlsHandshake` variant, so a retryable `BadHandshake` and a
-/// terminal `ChainUntrusted` both land there. Use
-/// [`tls_retry_class`] alongside this when the retry decision
-/// matters.
+/// The retry class survives: every [`TlsRetryClass::Retry`] error becomes
+/// `ConnectFailed` or `Io`, which the worker retries, and every
+/// [`TlsRetryClass::HardFail`] error becomes `TlsHandshake`, which halts
+/// export. In particular a peer that closes TCP during the handshake
+/// (`BadHandshake`) is retried.
 pub fn map_tls_error(e: TlsClientError) -> TransportError {
-    match e {
-        TlsClientError::TcpConnect => TransportError::ConnectFailed,
-        TlsClientError::Io => TransportError::Io,
-        _ => TransportError::TlsHandshake,
+    match (tls_retry_class(&e), e) {
+        (TlsRetryClass::Retry, TlsClientError::TcpConnect) => TransportError::ConnectFailed,
+        (TlsRetryClass::Retry, _) => TransportError::Io,
+        (TlsRetryClass::HardFail, _) => TransportError::TlsHandshake,
     }
 }
 
@@ -173,7 +288,7 @@ pub fn map_tls_error(e: TlsClientError) -> TransportError {
 /// caller bug rather than operator error. A bracketed IPv6 literal
 /// (`https://[::1]:3322`) keeps its brackets stripped so the host
 /// can be fed to `TcpStream::connect` and the SNI check.
-fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
+pub(super) fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
     let rest = endpoint
         .strip_prefix("https://")
         .ok_or(TransportError::ConnectFailed)?;
@@ -210,7 +325,7 @@ fn parse_endpoint(endpoint: &str) -> Result<(&str, u16), TransportError> {
 /// Decode the operator's 64-hex-char pinned SPKI fingerprint.
 /// `Config::validate` already enforces the length and alphabet, so
 /// a failure here means the caller skipped validation.
-fn parse_fingerprint(hex: &str) -> Result<[u8; 32], TransportError> {
+pub(super) fn parse_fingerprint(hex: &str) -> Result<[u8; 32], TransportError> {
     if hex.len() != 64 {
         return Err(TransportError::TlsHandshake);
     }
@@ -266,19 +381,65 @@ fn trust_store_permissions_ok(mode: u32) -> bool {
     mode & 0o137 == 0
 }
 
-#[cfg(unix)]
-fn check_trust_store_permissions(path: &str) -> Result<(), TransportError> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|_| TransportError::ConnectFailed)?;
-    if !trust_store_permissions_ok(meta.permissions().mode()) {
+/// Read and validate only local trust material; never performs DNS or socket
+/// work. Startup preflight and each actual TLS connection share this loader.
+/// File checks apply to the same no-follow descriptor whose bytes are read.
+pub(super) fn load_trust_store(config: &Config) -> Result<TrustStore, TransportError> {
+    const MAX_TRUST_STORE_BYTES: u64 = 1024 * 1024;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(&config.trust_store_path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            TransportError::ConnectFailed
+        } else {
+            TransportError::TlsHandshake
+        }
+    })?;
+    let metadata = file.metadata().map_err(|_| TransportError::TlsHandshake)?;
+    if !metadata.is_file() || metadata.len() > MAX_TRUST_STORE_BYTES {
         return Err(TransportError::TlsHandshake);
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_trust_store_permissions(_path: &str) -> Result<(), TransportError> {
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Public CA bundles may be provisioned by root or this process's UID,
+        // but must not be writable through another untrusted owner's account.
+        // SAFETY: geteuid has no arguments, cannot fail and retains no memory.
+        let uid = unsafe { libc::geteuid() };
+        if !trust_store_permissions_ok(metadata.mode())
+            || metadata.mode() & 0o7000 != 0
+            || metadata.nlink() != 1
+            || ![0, uid].contains(&metadata.uid())
+        {
+            return Err(TransportError::TlsHandshake);
+        }
+    }
+    let mut pem = String::new();
+    file.take(MAX_TRUST_STORE_BYTES + 1)
+        .read_to_string(&mut pem)
+        .map_err(|_| TransportError::TlsHandshake)?;
+    if pem.len() as u64 > MAX_TRUST_STORE_BYTES {
+        return Err(TransportError::TlsHandshake);
+    }
+    let mut trust = TrustStore::from_pem(&pem).map_err(|_| TransportError::TlsHandshake)?;
+    let pin = parse_fingerprint(&config.server_pubkey_fingerprint)?;
+    // The verifier pins the CA anchor's complete DER hash, not SPKI or an
+    // arbitrary leaf. A pin absent from the loaded CA set cannot validate any
+    // connection and is a locally decidable configuration error.
+    if !trust
+        .anchors()
+        .iter()
+        .any(|anchor| anchor.fingerprint == pin)
+    {
+        return Err(TransportError::TlsHandshake);
+    }
+    trust.set_pin(pin);
+    Ok(trust)
 }
 
 /// Open a TLS 1.3 connection to the configured immudb endpoint
@@ -287,32 +448,25 @@ fn check_trust_store_permissions(_path: &str) -> Result<(), TransportError> {
 /// Bridges three operator settings into the TLS client:
 /// - `endpoint` → TCP target and SNI name,
 /// - `trust_store_path` → PEM anchor bundle,
-/// - `server_pubkey_fingerprint` → pinned leaf SPKI hash,
+/// - `server_pubkey_fingerprint` → pinned TLS trust-anchor certificate DER hash,
 /// - `require_pqc` → hybrid X25519+ML-KEM-768 enforcement.
 ///
 /// `Config::validate` must have been called first; this function
 /// treats a malformed endpoint or fingerprint as a hard error
 /// rather than re-reporting operator-config problems.
 ///
-/// On failure the [`TlsClientError`] is mapped straight to a
-/// [`TransportError`] by [`map_tls_error`]. That mapping is lossy:
-/// it collapses distinct TLS failures onto a smaller error set, so
-/// callers that need a retry decision must consult
-/// [`tls_retry_class`] on the original error instead of inferring
-/// one from the mapped value.
+/// On failure [`map_tls_error`] turns the [`TlsClientError`] into a
+/// [`TransportError`] of the same retry class.
 ///
 /// Every blocking stage is bounded by [`TLS_TIMEOUTS`]: an immudb
 /// endpoint that accepts the TCP connection and then goes silent
 /// fails on the read deadline and is retried under the operator's
 /// `backoff_*_ms` policy, rather than wedging the export pipeline.
-pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
+/// [`RPC_DEADLINE`] bounds the handshake as a whole.
+pub fn connect_immudb(config: &Config) -> Result<ImmudbStream, TransportError> {
     let (host, port) = parse_endpoint(&config.endpoint)?;
 
-    check_trust_store_permissions(&config.trust_store_path)?;
-    let pem = std::fs::read_to_string(&config.trust_store_path)
-        .map_err(|_| TransportError::ConnectFailed)?;
-    let mut trust = TrustStore::from_pem(&pem).map_err(|_| TransportError::TlsHandshake)?;
-    trust.set_pin(parse_fingerprint(&config.server_pubkey_fingerprint)?);
+    let trust = load_trust_store(config)?;
 
     let verifier = TrustStoreVerifier::new(&trust, now_unix(), false);
     let client_config = ClientConfig {
@@ -321,8 +475,10 @@ pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
         require_pqc: config.require_pqc,
     };
 
-    TcpTlsStream::connect_with_timeouts(host, port, client_config, &verifier, TLS_TIMEOUTS)
-        .map_err(map_tls_error)
+    ImmudbStream::connect_wrapped(host, port, client_config, &verifier, TLS_TIMEOUTS, |sock| {
+        DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE)
+    })
+    .map_err(map_tls_error)
 }
 
 /// One client-side gRPC connection backed by a single
@@ -333,6 +489,9 @@ pub struct TlsGrpcTransport<S: TlsStreamLike> {
     next_stream_id: u32,
     preface_sent: bool,
     inbound_max_message_len: u32,
+    send_window: i64,
+    peer_initial_window: i64,
+    rpc_deadline: Duration,
 }
 
 impl<S: TlsStreamLike> TlsGrpcTransport<S> {
@@ -346,6 +505,9 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             next_stream_id: 1,
             preface_sent: false,
             inbound_max_message_len: DEFAULT_MAX_MESSAGE_LEN,
+            send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            peer_initial_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            rpc_deadline: RPC_DEADLINE,
         }
     }
 
@@ -368,8 +530,9 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             return Ok(());
         }
         self.stream.write_all(CONNECTION_PREFACE)?;
-        // Empty SETTINGS — accept the peer's defaults.
-        let settings = build_settings(false, &[]);
+        // The decoder keeps no dynamic table. Advertise that constraint
+        // so peers encode every block independently.
+        let settings = build_settings(false, &[(0x1, 0), (0x2, 0)]);
         self.stream.write_all(&settings)?;
         self.preface_sent = true;
         Ok(())
@@ -459,10 +622,32 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
         all_headers
     }
 
-    /// ACK any incoming SETTINGS (no fields applied; we accept
-    /// defaults).
-    fn handle_settings_frame(&mut self, header: &FrameHeader) -> Result<(), TransportError> {
+    /// Apply the peer's initial stream window and acknowledge SETTINGS.
+    fn handle_settings_frame(
+        &mut self,
+        header: &FrameHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        if header.stream_id != 0 || !payload.len().is_multiple_of(6) {
+            return Err(TransportError::Http2);
+        }
+        if header.flags & flags::ACK != 0 && !payload.is_empty() {
+            return Err(TransportError::Http2);
+        }
         if header.flags & flags::ACK == 0 {
+            for pair in payload.chunks_exact(6) {
+                let id = u16::from_be_bytes([pair[0], pair[1]]);
+                let value = u32::from_be_bytes([pair[2], pair[3], pair[4], pair[5]]);
+                if id == 0x4 {
+                    if value > 0x7fff_ffff {
+                        return Err(TransportError::Http2);
+                    }
+                    self.peer_initial_window = i64::from(value);
+                }
+                if id == 0x5 && !(16_384..=16_777_215).contains(&value) {
+                    return Err(TransportError::Http2);
+                }
+            }
             let ack = build_settings(true, &[]);
             self.write_all(&ack)?;
         }
@@ -493,6 +678,9 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             return Err(TransportError::Http2);
         }
         let end_stream = header.flags & flags::END_STREAM != 0;
+        if header.flags & flags::END_HEADERS == 0 {
+            return Err(TransportError::Http2);
+        }
         let decoded = decode_block(payload).map_err(|_| TransportError::Http2)?;
         let mapped: Vec<GrpcHeader> = decoded
             .into_iter()
@@ -503,9 +691,11 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                 .stream_state
                 .recv_headers(end_stream)
                 .map_err(|_| TransportError::Http2)?;
-            state.initial_headers = Some(mapped);
+            state.initial_headers = Some(mapped.clone());
             if end_stream {
-                return Ok(FrameOutcome::Done(Vec::new()));
+                // Trailers-only response: this block carries grpc-status.
+                // Without an error status the empty body fails to decode.
+                return Ok(FrameOutcome::Done(mapped));
             }
             Ok(FrameOutcome::Continue)
         } else {
@@ -546,6 +736,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
         // a non-trivial DATA frame.
         if header.length > 0 {
             self.write_all(&build_window_update(0, header.length))?;
+            self.write_all(&build_window_update(state.stream_id, header.length))?;
         }
         Ok(FrameOutcome::Continue)
     }
@@ -560,7 +751,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
     ) -> Result<FrameOutcome, TransportError> {
         match header.frame_type {
             FrameType::Settings => {
-                self.handle_settings_frame(header)?;
+                self.handle_settings_frame(header, payload)?;
                 Ok(FrameOutcome::Continue)
             }
             FrameType::Ping => {
@@ -568,18 +759,31 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                 Ok(FrameOutcome::Continue)
             }
             FrameType::WindowUpdate => {
-                // Ignore — flow-control credits are tracked but
-                // we never request more than the default window.
-                Ok(FrameOutcome::Continue)
-            }
-            FrameType::GoAway => Err(TransportError::Http2),
-            FrameType::RstStream => {
-                if header.stream_id == state.stream_id {
-                    state.stream_state.remote_reset();
+                let increment = window_increment(payload)?;
+                if header.stream_id == 0 {
+                    add_window(&mut self.send_window, increment)?;
+                } else if header.stream_id > state.stream_id || header.stream_id.is_multiple_of(2) {
                     return Err(TransportError::Http2);
                 }
                 Ok(FrameOutcome::Continue)
             }
+            // The peer ends the connection or this stream: a remote
+            // transport failure, which follows backoff whatever the error
+            // code says (verifiable-audit-log-v1 design.md D22). It may
+            // answer this request or have been waiting since the last one.
+            // The caller drops the connection. Whether the request was
+            // processed does not matter: the retry repeats its keys.
+            FrameType::GoAway if header.stream_id == 0 && payload.len() >= 8 => {
+                Err(TransportError::Io)
+            }
+            FrameType::RstStream if header.stream_id != 0 && payload.len() == 4 => {
+                if header.stream_id == state.stream_id {
+                    state.stream_state.remote_reset();
+                    return Err(TransportError::Io);
+                }
+                Ok(FrameOutcome::Continue)
+            }
+            FrameType::GoAway | FrameType::RstStream => Err(TransportError::Http2),
             FrameType::Headers => self.handle_headers_frame(header, payload, state),
             FrameType::Data => self.handle_data_frame(header, payload, state),
             FrameType::Continuation => {
@@ -592,27 +796,98 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
 
     /// Read response frames until the stream completes,
     /// accumulating body DATA frames between the initial HEADERS
-    /// and the trailing HEADERS.
+    /// and the trailing HEADERS. Returns the trailers.
     fn read_unary_response(
         &mut self,
-        mut state: ResponseState,
-    ) -> Result<UnaryResponse, TransportError> {
+        state: &mut ResponseState,
+    ) -> Result<Vec<GrpcHeader>, TransportError> {
         let mut payload = Vec::new();
-        let trailers = loop {
-            payload.clear();
+        loop {
             let header = self.read_frame(&mut payload)?;
-            match self.dispatch_response_frame(&header, &payload, &mut state)? {
+            match self.dispatch_response_frame(&header, &payload, state)? {
                 FrameOutcome::Continue => {}
-                FrameOutcome::Done(t) => break t,
+                FrameOutcome::Done(trailers) => return Ok(trailers),
             }
-        };
-
-        Ok(UnaryResponse {
-            initial_headers: state.initial_headers.unwrap_or_default(),
-            body: state.response_body,
-            trailers,
-        })
+        }
     }
+
+    /// Split a request into legal DATA frames and honor both flow-control
+    /// windows, including updates received while a large request is sent.
+    /// Returns the trailers if the server completes its response while the
+    /// rest of the request still waits for a window.
+    fn send_body(
+        &mut self,
+        body: &[u8],
+        state: &mut ResponseState,
+    ) -> Result<Option<Vec<GrpcHeader>>, TransportError> {
+        let stream_id = state.stream_id;
+        let mut stream_window = self.peer_initial_window;
+        let mut sent = 0;
+        let mut payload = Vec::new();
+        while sent < body.len() {
+            if self.send_window <= 0 || stream_window <= 0 {
+                let header = self.read_frame(&mut payload)?;
+                match header.frame_type {
+                    FrameType::Settings => {
+                        let old = self.peer_initial_window;
+                        self.handle_settings_frame(&header, &payload)?;
+                        let adjusted = stream_window + self.peer_initial_window - old;
+                        if adjusted > 0x7fff_ffff {
+                            return Err(TransportError::Http2);
+                        }
+                        stream_window = adjusted;
+                    }
+                    FrameType::WindowUpdate if header.stream_id == stream_id => {
+                        add_window(&mut stream_window, window_increment(&payload)?)?;
+                    }
+                    _ => {
+                        if let FrameOutcome::Done(trailers) =
+                            self.dispatch_response_frame(&header, &payload, state)?
+                        {
+                            // RFC 9113 §8.1: a server may answer before the
+                            // request ends. Release the unfinished stream.
+                            // Best effort: a dead connection must not hide the
+                            // status, and the next RPC notices it anyway.
+                            let _ = self.write_all(&build_rst_stream(stream_id, CANCEL));
+                            return Ok(Some(trailers));
+                        }
+                    }
+                }
+                continue;
+            }
+            let count = (body.len() - sent)
+                .min(16_384)
+                .min(self.send_window as usize)
+                .min(stream_window as usize);
+            let end = sent + count;
+            self.write_all(&build_data(stream_id, &body[sent..end], end == body.len()))?;
+            self.send_window -= count as i64;
+            stream_window -= count as i64;
+            sent = end;
+        }
+        if body.is_empty() {
+            self.write_all(&build_data(stream_id, &[], true))?;
+        }
+        Ok(None)
+    }
+}
+
+fn window_increment(payload: &[u8]) -> Result<u32, TransportError> {
+    let raw: [u8; 4] = payload.try_into().map_err(|_| TransportError::Http2)?;
+    let increment = u32::from_be_bytes(raw) & 0x7fff_ffff;
+    if increment == 0 {
+        return Err(TransportError::Http2);
+    }
+    Ok(increment)
+}
+
+fn add_window(window: &mut i64, increment: u32) -> Result<(), TransportError> {
+    let updated = *window + i64::from(increment);
+    if updated > 0x7fff_ffff {
+        return Err(TransportError::Http2);
+    }
+    *window = updated;
+    Ok(())
 }
 
 impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
@@ -622,6 +897,11 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
         headers: &[GrpcHeader],
         body: &[u8],
     ) -> Result<UnaryResponse, TransportError> {
+        // Refuse before sending even a partial request on the connection.
+        if body.len() > DEFAULT_MAX_MESSAGE_LEN as usize + PREFIX_LEN {
+            return Err(TransportError::Http2);
+        }
+        self.stream.set_deadline(Instant::now() + self.rpc_deadline);
         self.send_preface().map_err(map_io)?;
 
         let stream_id = self.allocate_stream_id();
@@ -635,25 +915,34 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
             .map_err(|_| TransportError::Http2)?;
         self.write_all(&build_headers(stream_id, &block, false, true))?;
 
-        // DATA with END_STREAM.
-        if body.len() > MAX_FRAME_PAYLOAD {
-            return Err(TransportError::Http2);
-        }
         stream_state
             .send_data(true)
             .map_err(|_| TransportError::Http2)?;
-        self.write_all(&build_data(stream_id, body, true))?;
-
-        self.read_unary_response(ResponseState {
+        let mut state = ResponseState {
             stream_id,
             stream_state,
             initial_headers: None,
             response_body: Vec::new(),
+        };
+        let trailers = match self.send_body(body, &mut state)? {
+            Some(trailers) => trailers,
+            None => self.read_unary_response(&mut state)?,
+        };
+        Ok(UnaryResponse {
+            initial_headers: state.initial_headers.unwrap_or_default(),
+            body: state.response_body,
+            trailers,
         })
     }
 }
 
+/// Classify a failed read or write on an established connection. A TLS error
+/// keeps its own class, so a forged record (`Aead`) halts export while a lost
+/// connection is retried.
 fn map_io(e: io::Error) -> TransportError {
+    if let Some(tls) = e.get_ref().and_then(|e| e.downcast_ref::<TlsClientError>()) {
+        return map_tls_error(tls.clone());
+    }
     match e.kind() {
         io::ErrorKind::TimedOut => TransportError::Timeout,
         io::ErrorKind::ConnectionRefused
@@ -683,7 +972,7 @@ fn read_exact<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
 const _USE_INITIAL_WINDOW: u32 = DEFAULT_INITIAL_WINDOW_SIZE;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use smallaios_net::http2::frame::FrameType as FT;
     use std::io::Cursor;
@@ -732,7 +1021,7 @@ mod tests {
 
     /// Build a response frame sequence: SETTINGS ACK + initial
     /// HEADERS + DATA + trailing HEADERS.
-    fn canned_unary_response(stream_id: u32, body: &[u8], grpc_status: &str) -> Vec<u8> {
+    pub(crate) fn canned_unary_response(stream_id: u32, body: &[u8], grpc_status: &str) -> Vec<u8> {
         let mut out = Vec::new();
         // Server SETTINGS (empty).
         out.extend_from_slice(&build_settings(false, &[]));
@@ -771,6 +1060,174 @@ mod tests {
         assert!(t.stream.write_buf.starts_with(CONNECTION_PREFACE));
         assert_eq!(resp.grpc_status(), 0);
         assert_eq!(resp.body, b"hello");
+        assert!(t.stream.write_buf[CONNECTION_PREFACE.len()..]
+            .starts_with(&build_settings(false, &[(1, 0), (2, 0)])));
+    }
+
+    /// Frames a client wrote on one connection, after its preface.
+    pub(crate) fn written_frames(written: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+        let mut cursor = CONNECTION_PREFACE.len();
+        let mut frames = Vec::new();
+        while cursor < written.len() {
+            let header = FrameHeader::parse(&written[cursor..cursor + 9]).unwrap();
+            cursor += 9;
+            let end = cursor + header.length as usize;
+            frames.push((header, written[cursor..end].to_vec()));
+            cursor = end;
+        }
+        frames
+    }
+
+    #[test]
+    fn large_request_fragments_and_waits_for_both_send_windows() {
+        let mut inbound = build_window_update(0, 65_535);
+        inbound.extend(build_window_update(1, 65_535));
+        inbound.extend(canned_unary_response(1, b"ok", "0"));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        let body = vec![0xa5; 96 * 1024];
+        transport.unary_call("/service/method", &[], &body).unwrap();
+        let frames = written_frames(&transport.stream.write_buf);
+        let data: Vec<_> = frames
+            .iter()
+            .filter(|(header, _)| header.frame_type == FT::Data)
+            .collect();
+        assert!(data.len() > 1);
+        assert!(data.iter().all(|(header, _)| header.length <= 16_384));
+        assert!(data[..data.len() - 1]
+            .iter()
+            .all(|(header, _)| header.flags & flags::END_STREAM == 0));
+        assert_ne!(data.last().unwrap().0.flags & flags::END_STREAM, 0);
+        assert_eq!(
+            data.iter()
+                .flat_map(|(_, payload)| payload.iter().copied())
+                .collect::<Vec<_>>(),
+            body
+        );
+        assert_eq!(transport.send_window, 2 * 65_535 - body.len() as i64);
+    }
+
+    #[test]
+    fn response_replenishes_stream_and_connection_windows() {
+        let mut inbound = build_headers(
+            1,
+            &encode_block(&[HpackHeader {
+                name: ":status".into(),
+                value: "200".into(),
+            }]),
+            false,
+            true,
+        );
+        for _ in 0..5 {
+            inbound.extend(build_data(1, &[7; 16_384], false));
+        }
+        inbound.extend(build_headers(
+            1,
+            &encode_block(&[HpackHeader {
+                name: "grpc-status".into(),
+                value: "0".into(),
+            }]),
+            true,
+            true,
+        ));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        assert_eq!(
+            transport
+                .unary_call("/service/method", &[], &[])
+                .unwrap()
+                .body
+                .len(),
+            5 * 16_384
+        );
+        let frames = written_frames(&transport.stream.write_buf);
+        for stream in [0, 1] {
+            let updates: Vec<_> = frames
+                .iter()
+                .filter(|(header, _)| {
+                    header.frame_type == FT::WindowUpdate && header.stream_id == stream
+                })
+                .collect();
+            assert_eq!(updates.len(), 5);
+            assert!(updates
+                .iter()
+                .all(|(_, payload)| window_increment(payload).unwrap() == 16_384));
+        }
+    }
+
+    #[test]
+    fn window_updates_reject_zero_overflow_and_future_streams() {
+        for frame in [
+            build_window_update(0, 0),
+            build_window_update(0, 0x7fff_ffff),
+            build_window_update(3, 1),
+            build_window_update(2, 1),
+        ] {
+            let mut transport = TlsGrpcTransport::new(MockStream::new(frame), "localhost");
+            assert_eq!(
+                transport
+                    .unary_call("/service/method", &[], &[])
+                    .unwrap_err(),
+                TransportError::Http2
+            );
+        }
+        let mut window = 0x7fff_ffff;
+        assert_eq!(add_window(&mut window, 1), Err(TransportError::Http2));
+        assert_eq!(window, 0x7fff_ffff);
+    }
+
+    #[test]
+    fn settings_validate_window_frame_size_and_ack_payload() {
+        for frame in [
+            build_settings(false, &[(4, 0x8000_0000)]),
+            build_settings(false, &[(5, 16_383)]),
+            build_settings(false, &[(5, 16_777_216)]),
+            build_settings(true, &[(4, 1)]),
+        ] {
+            let header = FrameHeader::parse(&frame[..9]).unwrap();
+            let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+            assert_eq!(
+                transport.handle_settings_frame(&header, &frame[9..]),
+                Err(TransportError::Http2)
+            );
+        }
+        let frame = build_settings(false, &[(4, 1234), (5, 32_768)]);
+        let header = FrameHeader::parse(&frame[..9]).unwrap();
+        let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+        transport
+            .handle_settings_frame(&header, &frame[9..])
+            .unwrap();
+        assert_eq!(transport.peer_initial_window, 1234);
+    }
+
+    #[test]
+    fn oversized_request_writes_nothing() {
+        let mut transport = TlsGrpcTransport::new(MockStream::new(Vec::new()), "localhost");
+        let body = vec![0; DEFAULT_MAX_MESSAGE_LEN as usize + PREFIX_LEN + 1];
+        assert_eq!(
+            transport
+                .unary_call("/service/method", &[], &body)
+                .unwrap_err(),
+            TransportError::Http2
+        );
+        assert!(transport.stream.write_buf.is_empty());
+    }
+
+    #[test]
+    fn settings_delta_cannot_overflow_stalled_stream_window() {
+        // Connection stays stalled while the stream first obtains maximum
+        // credit, then receives a legal SETTINGS value with an illegal sum.
+        let mut inbound = build_window_update(1, 0x7fff_ffff - 65_535);
+        inbound.extend(build_settings(false, &[(4, 65_536)]));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
+        transport.send_window = 0;
+        assert_eq!(
+            transport.send_body(&[1], &mut response_state(1)),
+            Err(TransportError::Http2)
+        );
+        assert!(!transport
+            .stream
+            .write_buf
+            .windows(10)
+            .any(|window| window == build_data(1, &[1], true)));
     }
 
     #[test]
@@ -884,36 +1341,186 @@ mod tests {
         assert!(t.stream.write_buf.windows(ack.len()).any(|w| w == ack));
     }
 
+    /// Request state as `unary_call` has it when it starts to send DATA.
+    fn response_state(stream_id: u32) -> ResponseState {
+        let mut stream_state = Stream::new(stream_id).unwrap();
+        stream_state.send_headers(false).unwrap();
+        stream_state.send_data(true).unwrap();
+        ResponseState {
+            stream_id,
+            stream_state,
+            initial_headers: None,
+            response_body: Vec::new(),
+        }
+    }
+
+    /// One HEADERS frame; `status` is its `grpc-status`, if any.
+    pub(crate) fn headers_frame(stream_id: u32, status: Option<&str>, end_stream: bool) -> Vec<u8> {
+        let mut headers = vec![HpackHeader {
+            name: ":status".into(),
+            value: "200".into(),
+        }];
+        if let Some(status) = status {
+            for (name, value) in [("grpc-status", status), ("grpc-message", "drained")] {
+                headers.push(HpackHeader {
+                    name: name.into(),
+                    value: value.into(),
+                });
+            }
+        }
+        build_headers(stream_id, &encode_block(&headers), end_stream, true)
+    }
+
+    fn call_with(inbound: Vec<u8>, body: &[u8]) -> Result<UnaryResponse, TransportError> {
+        TlsGrpcTransport::new(MockStream::new(inbound), "x:1").unary_call("/a/b", &[], body)
+    }
+
+    /// Larger than the initial 65,535-byte windows, so it waits for credit.
+    const LARGE_BODY: usize = 96 * 1024;
+
+    /// D22: the peer ending the connection or the request stream is a remote
+    /// transport failure, whatever the error code and whenever it arrives.
     #[test]
-    fn transport_rejects_goaway() {
-        let mut response = Vec::new();
-        response.extend(build_settings(false, &[]));
-        response.extend(smallaios_net::http2::frame::build_goaway(0, 1));
-        let stream = MockStream::new(response);
-        let mut t = TlsGrpcTransport::new(stream, "x:1");
-        let err = t.unary_call("/a/b", &[], b"").unwrap_err();
-        assert_eq!(err, TransportError::Http2);
+    fn goaway_and_reset_of_the_request_stream_are_retryable_io() {
+        let mut endings = Vec::new();
+        // NO_ERROR with a high or low last stream (graceful), PROTOCOL_ERROR,
+        // INTERNAL_ERROR, ENHANCE_YOUR_CALM.
+        for (last_stream, code) in [(0x7fff_ffff, 0), (1, 0), (0, 0), (0, 1), (1, 2), (0, 11)] {
+            endings.push(build_goaway(last_stream, code));
+        }
+        // NO_ERROR, INTERNAL_ERROR, REFUSED_STREAM, CANCEL.
+        for code in [0, 2, 7, 8] {
+            endings.push(build_rst_stream(1, code));
+        }
+        for ending in endings {
+            // Before any response, and in the middle of one.
+            let mut started = headers_frame(1, None, false);
+            started.extend(build_data(1, b"part", false));
+            for before in [build_settings(false, &[]), started] {
+                // Small requests, and a large one still waiting for credit.
+                for body in [0, 5, LARGE_BODY] {
+                    let mut inbound = before.clone();
+                    inbound.extend(&ending);
+                    assert_eq!(
+                        call_with(inbound, &vec![0; body]).unwrap_err(),
+                        TransportError::Io,
+                        "{ending:?} body={body}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn transport_rejects_rst_stream_on_our_stream() {
-        let mut response = Vec::new();
-        response.extend(build_settings(false, &[]));
-        // RST_STREAM on stream id 1.
-        let mut rst = vec![0u8; 9];
-        FrameHeader {
-            length: 4,
-            frame_type: FT::RstStream,
-            flags: 0,
-            stream_id: 1,
+    fn eof_in_the_middle_of_a_response_is_retryable_io() {
+        let whole = canned_unary_response(1, b"hello", "0");
+        for end in 0..whole.len() {
+            assert_eq!(
+                call_with(whole[..end].to_vec(), b"request").unwrap_err(),
+                TransportError::Io,
+                "cut at {end}"
+            );
         }
-        .encode(&mut rst)
-        .unwrap();
-        rst.extend_from_slice(&8u32.to_be_bytes()); // CANCEL
-        response.extend(rst);
-        let stream = MockStream::new(response);
-        let mut t = TlsGrpcTransport::new(stream, "x:1");
-        assert!(t.unary_call("/a/b", &[], b"").is_err());
+        assert!(call_with(whole, b"request").is_ok());
+    }
+
+    /// The connection idles between batches, so a GOAWAY sent then is only
+    /// read by the next RPC.
+    #[test]
+    fn goaway_received_while_idle_fails_only_the_next_rpc() {
+        for body in [&b"small"[..], &[0; LARGE_BODY]] {
+            let mut inbound = canned_unary_response(1, b"ok", "0");
+            inbound.extend(build_goaway(1, 0));
+            let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+            assert_eq!(transport.unary_call("/a/b", &[], b"").unwrap().body, b"ok");
+            assert_eq!(
+                transport.unary_call("/a/b", &[], body).unwrap_err(),
+                TransportError::Io
+            );
+        }
+    }
+
+    /// Violations of the framing rules stay decode failures.
+    #[test]
+    fn malformed_goaway_and_rst_stream_are_protocol_errors() {
+        let raw = |frame_type, stream_id, payload: &[u8]| {
+            let mut frame = vec![0; 9];
+            FrameHeader {
+                length: payload.len() as u32,
+                frame_type,
+                flags: 0,
+                stream_id,
+            }
+            .encode(&mut frame)
+            .unwrap();
+            frame.extend_from_slice(payload);
+            frame
+        };
+        for frame in [
+            raw(FT::GoAway, 1, &[0; 8]),
+            raw(FT::GoAway, 0, &[0; 7]),
+            raw(FT::RstStream, 1, &[0; 3]),
+            raw(FT::RstStream, 0, &[0; 4]),
+        ] {
+            for body in [0, LARGE_BODY] {
+                assert_eq!(
+                    call_with(frame.clone(), &vec![0; body]).unwrap_err(),
+                    TransportError::Http2,
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+
+    /// The previous stream's late reset must not end the current request.
+    #[test]
+    fn reset_of_an_earlier_stream_is_ignored() {
+        for body in [5, LARGE_BODY] {
+            let mut inbound = canned_unary_response(1, b"", "0");
+            inbound.extend(build_rst_stream(1, 0));
+            inbound.extend(build_window_update(0, LARGE_BODY as u32));
+            inbound.extend(build_window_update(3, LARGE_BODY as u32));
+            inbound.extend(canned_unary_response(3, b"ok", "0"));
+            let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+            transport.unary_call("/a/b", &[], b"").unwrap();
+            let reply = transport.unary_call("/a/b", &[], &vec![0; body]).unwrap();
+            assert_eq!(reply.body, b"ok");
+        }
+    }
+
+    #[test]
+    fn trailers_only_response_surfaces_its_grpc_status() {
+        for (status, expected) in [("14", 14), ("16", 16), ("7", 7), ("0", 0), ("x", 2)] {
+            let reply = call_with(headers_frame(1, Some(status), true), b"request").unwrap();
+            assert_eq!(reply.grpc_status(), expected);
+            assert_eq!(reply.grpc_message(), Some("drained"));
+            assert!(reply.body.is_empty());
+        }
+    }
+
+    /// A server may refuse a request it has not received completely. The
+    /// status counts, the rest of the request is not sent, and the connection
+    /// stays usable.
+    #[test]
+    fn early_trailers_only_response_ends_a_large_request() {
+        let mut inbound = headers_frame(1, Some("14"), true);
+        inbound.extend(build_rst_stream(1, 0));
+        inbound.extend(build_window_update(0, 65_535));
+        inbound.extend(canned_unary_response(3, b"ok", "0"));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+        let reply = transport.unary_call("/a/b", &[], &[0; LARGE_BODY]).unwrap();
+        assert_eq!(reply.grpc_status(), 14);
+        let frames = written_frames(&transport.stream.write_buf);
+        let sent: u32 = frames
+            .iter()
+            .filter(|(header, _)| header.frame_type == FT::Data)
+            .map(|(header, _)| header.length)
+            .sum();
+        assert_eq!(sent, 65_535);
+        let last = frames.last().unwrap();
+        assert_eq!(last.0.frame_type, FT::RstStream);
+        assert_eq!(last.1, CANCEL.to_be_bytes());
+        assert_eq!(transport.unary_call("/a/b", &[], b"").unwrap().body, b"ok");
     }
 
     #[test]
@@ -1091,19 +1698,35 @@ mod tests {
         );
     }
 
+    /// D9: what the worker does with a mapped TLS error is its retry class,
+    /// during the handshake and, inside an `io::Error`, after it.
     #[test]
-    fn transport_error_mapping_is_lossy_for_retry_class() {
-        // Documents why tls_retry_class exists: a retryable and a
-        // terminal error are indistinguishable after mapping, so
-        // callers must classify before converting.
-        assert_eq!(
-            map_tls_error(TlsClientError::BadHandshake),
-            map_tls_error(TlsClientError::ChainUntrusted)
-        );
-        assert_ne!(
-            tls_retry_class(&TlsClientError::BadHandshake),
-            tls_retry_class(&TlsClientError::ChainUntrusted)
-        );
+    fn mapped_tls_errors_keep_their_retry_class_in_the_worker() {
+        use super::super::worker::classify;
+        use audit_export::immudb::client::ClientError;
+        use audit_export::pipeline::{HaltReason, SendOutcome};
+        for e in [
+            TlsClientError::TcpConnect,
+            TlsClientError::Io,
+            TlsClientError::BadHandshake,
+            TlsClientError::Version,
+            TlsClientError::BadRecord,
+            TlsClientError::KeyExchange,
+            TlsClientError::BadCertificate,
+            TlsClientError::ChainUntrusted,
+            TlsClientError::Expired,
+            TlsClientError::NameMismatch,
+            TlsClientError::PqcDowngrade,
+            TlsClientError::Aead,
+        ] {
+            let expected = match tls_retry_class(&e) {
+                TlsRetryClass::Retry => SendOutcome::Retry { code: -5 },
+                TlsRetryClass::HardFail => SendOutcome::Halt(HaltReason::ProofFailure),
+            };
+            for mapped in [map_tls_error(e.clone()), map_io(io::Error::other(e))] {
+                assert_eq!(classify(&ClientError::Transport(mapped)), expected);
+            }
+        }
     }
 
     /// `connect_immudb` must never hand the TLS client an unbounded
@@ -1145,6 +1768,18 @@ mod tests {
             connect_immudb(&config).err().unwrap(),
             TransportError::ConnectFailed
         );
+    }
+
+    #[test]
+    fn audit_protocol_budgets_stay_aligned_with_transport_body_cap() {
+        use smallaios_audit_export::immudb::{MAX_GRPC_MESSAGE_BYTES, MAX_PROTOBUF_MESSAGE_BYTES};
+
+        assert_eq!(MAX_PROTOBUF_MESSAGE_BYTES, DEFAULT_MAX_MESSAGE_LEN as usize);
+        // Outgoing accounting deliberately includes the five-byte prefix in
+        // the same budget; incoming transport permits body cap + prefix.
+        assert_eq!(MAX_GRPC_MESSAGE_BYTES, MAX_PROTOBUF_MESSAGE_BYTES);
+        assert_eq!(PREFIX_LEN, 5);
+        assert!(MAX_GRPC_MESSAGE_BYTES - PREFIX_LEN <= DEFAULT_MAX_MESSAGE_LEN as usize);
     }
 
     #[test]
@@ -1277,6 +1912,215 @@ mod tests {
         rec
     }
 
+    /// Accept one connection, finish the handshake, read the four request
+    /// records and hand the connection to `reply`.
+    fn serve_rpc(
+        reply: impl FnOnce(&mut std::net::TcpStream, &mut harness::ServerFlight) + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_nodelay(true).unwrap();
+            let hello = read_tls_record(&mut sock);
+            let mut flight = harness::server_respond(
+                &hello,
+                tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions::default(),
+            );
+            sock.write_all(&flight.records).unwrap();
+            let finished = read_tls_record(&mut sock);
+            flight.complete(&finished).unwrap();
+            for _ in 0..4 {
+                let record = read_tls_record(&mut sock);
+                flight.open_app_record(&record).unwrap();
+            }
+            reply(&mut sock, &mut flight);
+        });
+        (port, server)
+    }
+
+    /// The production stream type, with a short whole-RPC deadline.
+    fn deadline_client(port: u16, rpc_deadline: Duration) -> TlsGrpcTransport<ImmudbStream> {
+        let stream = connect_harness(port).unwrap();
+        let mut transport = TlsGrpcTransport::new(stream, "127.0.0.1:3322");
+        transport.rpc_deadline = rpc_deadline;
+        transport
+    }
+
+    const PING: [u8; 8] = *b"stallrpc";
+
+    /// Regression: neither peer ever lets a socket read time out, so only the
+    /// whole-RPC deadline ends the call.
+    #[test]
+    fn peer_that_keeps_the_connection_busy_cannot_outlast_the_rpc_deadline() {
+        let deadline = Duration::from_millis(300);
+        for pings in [true, false] {
+            let (port, server) = serve_rpc(move |sock, flight| {
+                // Runs until the client hangs up, or fails the test after 10 s.
+                let started = Instant::now();
+                let ping = smallaios_net::http2::frame::build_ping(false, PING);
+                // One TLS record sent byte by byte never completes in time.
+                let slow = if pings {
+                    Vec::new()
+                } else {
+                    flight.seal_app_record(&[0; 16_000]).unwrap()
+                };
+                for step in 0.. {
+                    let sent = if pings {
+                        let record = flight.seal_app_record(&ping).unwrap();
+                        sock.write_all(&record)
+                    } else {
+                        sock.write_all(&slow[step..=step])
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(10), "still open");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let mut client = deadline_client(port, deadline);
+            let started = Instant::now();
+            assert_eq!(
+                client.unary_call("/slow", &[], b"ping").unwrap_err(),
+                TransportError::Timeout
+            );
+            let elapsed = started.elapsed();
+            assert!(elapsed >= deadline / 2, "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn slow_reply_within_the_rpc_deadline_succeeds_and_each_rpc_gets_a_new_one() {
+        let (port, server) = serve_rpc(|sock, flight| {
+            for stream_id in [1, 3] {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let ping = smallaios_net::http2::frame::build_ping(true, PING);
+                    let record = flight.seal_app_record(&ping).unwrap();
+                    sock.write_all(&record).unwrap();
+                }
+                let reply = canned_unary_response(stream_id, b"pong", "0");
+                let record = flight.seal_app_record(&reply).unwrap();
+                sock.write_all(&record).unwrap();
+            }
+            // Hold the connection open until the client is done.
+            let _ = std::io::copy(sock, &mut std::io::sink());
+        });
+        let mut client = deadline_client(port, RPC_DEADLINE);
+        for _ in 0..2 {
+            let reply = client.unary_call("/slow", &[], b"ping").unwrap();
+            assert_eq!(reply.body, b"pong");
+            let left = client.stream.get_mut().deadline - Instant::now();
+            assert!(left > RPC_DEADLINE - Duration::from_secs(60), "{left:?}");
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    pub(crate) fn connect_harness(port: u16) -> Result<ImmudbStream, TransportError> {
+        ImmudbStream::connect_wrapped(
+            "127.0.0.1",
+            port,
+            ClientConfig {
+                require_alpn_h2: true,
+                server_name: None,
+                require_pqc: false,
+            },
+            &harness::harness_verifier(&harness::server_cert_ed25519()),
+            TLS_TIMEOUTS,
+            |sock| DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE),
+        )
+        .map_err(map_tls_error)
+    }
+
+    /// A forwarder whose server is down accepts and closes: before the first
+    /// handshake byte is answered, or part-way through the server's flight.
+    #[test]
+    fn peer_that_closes_during_the_tls_handshake_is_retryable() {
+        for answered in [None, Some(0), Some(200)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let Some(answered) = answered else { return };
+                let hello = read_tls_record(&mut sock);
+                let flight = harness::server_respond(
+                    &hello,
+                    tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                    &harness::server_cert_ed25519(),
+                    harness::ServerFlightOptions::default(),
+                );
+                sock.write_all(&flight.records[..answered]).unwrap();
+            });
+            let error = connect_harness(port).err().unwrap();
+            // An abortive close can also surface while the client writes.
+            assert!(
+                matches!(error, TransportError::Io | TransportError::ConnectFailed),
+                "{answered:?}: {error:?}"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    /// A server that cannot authenticate its own handshake is not a lost
+    /// connection: a wrong Finished MAC halts, like a forged record.
+    #[test]
+    fn wrong_server_finished_mac_halts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let hello = read_tls_record(&mut sock);
+            let flight = harness::server_respond(
+                &hello,
+                tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions {
+                    tamper_finished: true,
+                    ..Default::default()
+                },
+            );
+            sock.write_all(&flight.records).unwrap();
+            let _ = std::io::copy(&mut sock, &mut std::io::sink());
+        });
+        assert_eq!(
+            connect_harness(port).err().unwrap(),
+            TransportError::TlsHandshake
+        );
+        server.join().unwrap();
+    }
+
+    /// On a real connection: a forged record is tampering and halts, a close
+    /// in the middle of a response is retried.
+    #[test]
+    fn forged_record_halts_but_a_close_mid_response_is_retried() {
+        for (forge, expected) in [
+            (true, TransportError::TlsHandshake),
+            (false, TransportError::Io),
+        ] {
+            let (port, server) = serve_rpc(move |sock, flight| {
+                let reply = canned_unary_response(1, b"pong", "0");
+                let mut record = flight.seal_app_record(&reply[..reply.len() - 1]).unwrap();
+                if forge {
+                    *record.last_mut().unwrap() ^= 1;
+                }
+                sock.write_all(&record).unwrap();
+            });
+            let mut client = deadline_client(port, RPC_DEADLINE);
+            assert_eq!(
+                client.unary_call("/cut", &[], b"ping").unwrap_err(),
+                expected
+            );
+            server.join().unwrap();
+        }
+    }
+
     /// Task 8.3: full TLS 1.3 handshake + gRPC unary round-trip
     /// through `TcpTlsStream` and `TlsGrpcTransport`, against the
     /// mock server. Also pins the spec scenario "Handshake
@@ -1296,7 +2140,10 @@ mod tests {
                 &ch,
                 tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
                 &kp,
-                harness::ServerFlightOptions::default(),
+                harness::ServerFlightOptions {
+                    certificate_request: true,
+                    ..Default::default()
+                },
             );
             sock.write_all(&flight.records).unwrap();
             let fin = read_tls_record(&mut sock);
@@ -1371,9 +2218,8 @@ mod tests {
     /// Spec scenario "TLS 1.2 handshake rejected": a server
     /// selecting TLS 1.2 aborts the handshake before any
     /// application data moves, and the failure classifies
-    /// `HardFail` (the `audit_export_attempt` record with
-    /// `-EPROTONOSUPPORT` is the pipeline's job, tracked in
-    /// `verifiable-audit-log-v1`).
+    /// `HardFail`, which halts the worker with an
+    /// `audit_export_proof_failure` record.
     #[test]
     fn tls12_selection_aborts_before_any_application_data() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
