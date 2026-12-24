@@ -705,6 +705,10 @@ hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "hashing 1 MB takes >5 min under Miri's interpreter; UB coverage comes from the small-input KATs / native runs"
+    )]
     fn sha384_kat_one_million_a() {
         let mut h = Sha384::new();
         let chunk = alloc::vec![b'a'; 1000];
@@ -795,6 +799,10 @@ hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "hashing 1 MB takes >5 min under Miri's interpreter; UB coverage comes from the small-input KATs / native runs"
+    )]
     fn sha512_kat_one_million_a() {
         let mut h = Sha512::new();
         let chunk = alloc::vec![b'a'; 1000];

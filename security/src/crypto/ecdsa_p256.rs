@@ -303,6 +303,10 @@ mod tests {
     // ── Wycheproof corpus replay ────────────────────────────────────────────
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "484 signature checks take many hours under Miri's interpreter; UB coverage comes from the single-vector tests below, and native runs replay every vector"
+    )]
     fn wycheproof_corpus_replays_in_full() {
         assert_eq!(CASES.len(), 484, "corpus must not be truncated");
         let mut executed = 0usize;
