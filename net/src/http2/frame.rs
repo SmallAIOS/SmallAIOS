@@ -151,6 +151,21 @@ pub fn build_window_update(stream_id: u32, increment: u32) -> Vec<u8> {
     out
 }
 
+/// Build a RST_STREAM frame.
+pub fn build_rst_stream(stream_id: u32, error_code: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + 4);
+    out.resize(HEADER_LEN, 0);
+    let hdr = FrameHeader {
+        length: 4,
+        frame_type: FrameType::RstStream,
+        flags: 0,
+        stream_id,
+    };
+    hdr.encode(&mut out[..HEADER_LEN]).expect("header fits");
+    out.extend_from_slice(&error_code.to_be_bytes());
+    out
+}
+
 /// Build a PING frame. Opaque data is exactly 8 bytes per RFC 7540 § 6.7.
 pub fn build_ping(ack: bool, data: [u8; 8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER_LEN + 8);
@@ -288,6 +303,15 @@ mod tests {
         let h = FrameHeader::parse(&f).unwrap();
         assert_eq!(h.length, 12);
         assert_eq!(&f[HEADER_LEN..HEADER_LEN + 6], &[0, 3, 0, 0, 0, 100]);
+    }
+
+    #[test]
+    fn build_rst_stream_carries_stream_and_code() {
+        let f = build_rst_stream(3, 0x8);
+        let h = FrameHeader::parse(&f).unwrap();
+        assert_eq!(h.frame_type, FrameType::RstStream);
+        assert_eq!((h.length, h.flags, h.stream_id), (4, 0, 3));
+        assert_eq!(f[HEADER_LEN..], [0, 0, 0, 8]);
     }
 
     #[test]

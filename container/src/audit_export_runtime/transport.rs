@@ -30,8 +30,16 @@
 //!    END_STREAM) on the next odd stream id.
 //! 4. Read response frames: HEADERS (initial response,
 //!    END_HEADERS), one or more DATA frames concatenated,
-//!    HEADERS (trailers, END_STREAM).
+//!    HEADERS (trailers, END_STREAM). A single HEADERS frame with
+//!    END_STREAM is a trailers-only response: it is both the
+//!    initial headers and the trailers, so its `grpc-status`
+//!    counts. It may arrive before the request is fully sent.
 //! 5. Decode response HEADERS blocks; build a `UnaryResponse`.
+//!
+//! A connection that ends early (EOF, GOAWAY, a reset of the
+//! request stream) is a retryable [`TransportError::Io`]. The class
+//! of every failure, with its source, is in `docs/tls-client.md` (TLS)
+//! and `docs/verifiable-audit-log.md` (HTTP/2 and gRPC).
 //!
 //! Anything that arrives outside this dance — server push,
 //! PRIORITY, unknown frame types, dynamic-table HPACK — is
@@ -44,8 +52,8 @@ use smallaios_audit_export as audit_export;
 use smallaios_audit_export::config::Config;
 use smallaios_net::http2::{
     frame::{
-        build_data, build_goaway, build_headers, build_settings, build_window_update, flags,
-        FrameHeader, FrameType,
+        build_data, build_goaway, build_headers, build_rst_stream, build_settings,
+        build_window_update, flags, FrameHeader, FrameType,
     },
     grpc::{DEFAULT_MAX_MESSAGE_LEN, PREFIX_LEN},
     hpack::{decode_block, encode_block, Header as HpackHeader},
@@ -67,6 +75,9 @@ const DEFAULT_IMMUDB_PORT: u16 = 3322;
 
 /// RFC 9113 §7 GOAWAY error code for a protocol violation.
 const PROTOCOL_ERROR: u32 = 0x1;
+
+/// RFC 9113 §7 RST_STREAM error code for a stream the client gives up.
+const CANCEL: u32 = 0x8;
 
 /// Deadlines for the immudb TLS connection.
 ///
@@ -100,7 +111,8 @@ const TLS_TIMEOUTS: TlsTimeouts = TlsTimeouts {
 /// uplink of about 0.4 Mbit/s; the default 100-record batch needs a tenth of
 /// that. An RPC cut off here is retried like any other timeout.
 ///
-/// One exporter operation makes at most three RPCs over one new connection.
+/// One exporter operation makes at most five RPCs over one new connection: a
+/// write after a lost connection authenticates the saved state again first.
 const RPC_DEADLINE: Duration = Duration::from_secs(120);
 
 /// A TCP socket whose reads and writes all end by one deadline.
@@ -232,13 +244,8 @@ impl TlsStreamLike for TcpTlsStream {
 /// A transient fault is worth another attempt after backoff; a
 /// policy failure — untrusted chain, expired cert, name mismatch,
 /// PQC downgrade — will fail identically on every retry and must
-/// not be retried.
-///
-/// This is reported separately from [`map_tls_error`] on purpose.
-/// [`TransportError`] collapses every TLS fault into
-/// `TlsHandshake`, so the retry/hard-fail distinction cannot
-/// survive the mapping; callers that need it must classify the
-/// [`TlsClientError`] *before* converting.
+/// not be retried. [`map_tls_error`] carries the class into the
+/// [`TransportError`] that the worker acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsRetryClass {
     /// Transient — back off and retry.
@@ -247,9 +254,9 @@ pub enum TlsRetryClass {
     HardFail,
 }
 
-/// Classify a TLS error per task 7.4: `TcpConnect` / `Io` /
-/// `BadHandshake` are transient; every other variant is a
-/// deterministic policy failure.
+/// Classify a TLS error per `tls-tcp-client-v1` design.md D9 and task
+/// 7.4: `TcpConnect` / `Io` / `BadHandshake` are transient; every other
+/// variant is a deterministic policy failure.
 pub fn tls_retry_class(e: &TlsClientError) -> TlsRetryClass {
     match e {
         TlsClientError::TcpConnect | TlsClientError::Io | TlsClientError::BadHandshake => {
@@ -261,16 +268,16 @@ pub fn tls_retry_class(e: &TlsClientError) -> TlsRetryClass {
 
 /// Map a [`TlsClientError`] onto the pipeline's [`TransportError`].
 ///
-/// Note the lossy step: `TransportError` has a single
-/// `TlsHandshake` variant, so a retryable `BadHandshake` and a
-/// terminal `ChainUntrusted` both land there. Use
-/// [`tls_retry_class`] alongside this when the retry decision
-/// matters.
+/// The retry class survives: every [`TlsRetryClass::Retry`] error becomes
+/// `ConnectFailed` or `Io`, which the worker retries, and every
+/// [`TlsRetryClass::HardFail`] error becomes `TlsHandshake`, which halts
+/// export. In particular a peer that closes TCP during the handshake
+/// (`BadHandshake`) is retried.
 pub fn map_tls_error(e: TlsClientError) -> TransportError {
-    match e {
-        TlsClientError::TcpConnect => TransportError::ConnectFailed,
-        TlsClientError::Io => TransportError::Io,
-        _ => TransportError::TlsHandshake,
+    match (tls_retry_class(&e), e) {
+        (TlsRetryClass::Retry, TlsClientError::TcpConnect) => TransportError::ConnectFailed,
+        (TlsRetryClass::Retry, _) => TransportError::Io,
+        (TlsRetryClass::HardFail, _) => TransportError::TlsHandshake,
     }
 }
 
@@ -448,12 +455,8 @@ pub(super) fn load_trust_store(config: &Config) -> Result<TrustStore, TransportE
 /// treats a malformed endpoint or fingerprint as a hard error
 /// rather than re-reporting operator-config problems.
 ///
-/// On failure the [`TlsClientError`] is mapped straight to a
-/// [`TransportError`] by [`map_tls_error`]. That mapping is lossy:
-/// it collapses distinct TLS failures onto a smaller error set, so
-/// callers that need a retry decision must consult
-/// [`tls_retry_class`] on the original error instead of inferring
-/// one from the mapped value.
+/// On failure [`map_tls_error`] turns the [`TlsClientError`] into a
+/// [`TransportError`] of the same retry class.
 ///
 /// Every blocking stage is bounded by [`TLS_TIMEOUTS`]: an immudb
 /// endpoint that accepts the TCP connection and then goes silent
@@ -688,9 +691,11 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                 .stream_state
                 .recv_headers(end_stream)
                 .map_err(|_| TransportError::Http2)?;
-            state.initial_headers = Some(mapped);
+            state.initial_headers = Some(mapped.clone());
             if end_stream {
-                return Ok(FrameOutcome::Done(Vec::new()));
+                // Trailers-only response: this block carries grpc-status.
+                // Without an error status the empty body fails to decode.
+                return Ok(FrameOutcome::Done(mapped));
             }
             Ok(FrameOutcome::Continue)
         } else {
@@ -762,14 +767,23 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                 }
                 Ok(FrameOutcome::Continue)
             }
-            FrameType::GoAway => Err(TransportError::Http2),
-            FrameType::RstStream => {
+            // The peer ends the connection or this stream: a remote
+            // transport failure, which follows backoff whatever the error
+            // code says (verifiable-audit-log-v1 design.md D22). It may
+            // answer this request or have been waiting since the last one.
+            // The caller drops the connection. Whether the request was
+            // processed does not matter: the retry repeats its keys.
+            FrameType::GoAway if header.stream_id == 0 && payload.len() >= 8 => {
+                Err(TransportError::Io)
+            }
+            FrameType::RstStream if header.stream_id != 0 && payload.len() == 4 => {
                 if header.stream_id == state.stream_id {
                     state.stream_state.remote_reset();
-                    return Err(TransportError::Http2);
+                    return Err(TransportError::Io);
                 }
                 Ok(FrameOutcome::Continue)
             }
+            FrameType::GoAway | FrameType::RstStream => Err(TransportError::Http2),
             FrameType::Headers => self.handle_headers_frame(header, payload, state),
             FrameType::Data => self.handle_data_frame(header, payload, state),
             FrameType::Continuation => {
@@ -782,31 +796,31 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
 
     /// Read response frames until the stream completes,
     /// accumulating body DATA frames between the initial HEADERS
-    /// and the trailing HEADERS.
+    /// and the trailing HEADERS. Returns the trailers.
     fn read_unary_response(
         &mut self,
-        mut state: ResponseState,
-    ) -> Result<UnaryResponse, TransportError> {
+        state: &mut ResponseState,
+    ) -> Result<Vec<GrpcHeader>, TransportError> {
         let mut payload = Vec::new();
-        let trailers = loop {
-            payload.clear();
+        loop {
             let header = self.read_frame(&mut payload)?;
-            match self.dispatch_response_frame(&header, &payload, &mut state)? {
+            match self.dispatch_response_frame(&header, &payload, state)? {
                 FrameOutcome::Continue => {}
-                FrameOutcome::Done(t) => break t,
+                FrameOutcome::Done(trailers) => return Ok(trailers),
             }
-        };
-
-        Ok(UnaryResponse {
-            initial_headers: state.initial_headers.unwrap_or_default(),
-            body: state.response_body,
-            trailers,
-        })
+        }
     }
 
     /// Split a request into legal DATA frames and honor both flow-control
     /// windows, including updates received while a large request is sent.
-    fn send_body(&mut self, stream_id: u32, body: &[u8]) -> Result<(), TransportError> {
+    /// Returns the trailers if the server completes its response while the
+    /// rest of the request still waits for a window.
+    fn send_body(
+        &mut self,
+        body: &[u8],
+        state: &mut ResponseState,
+    ) -> Result<Option<Vec<GrpcHeader>>, TransportError> {
+        let stream_id = state.stream_id;
         let mut stream_window = self.peer_initial_window;
         let mut sent = 0;
         let mut payload = Vec::new();
@@ -823,19 +837,21 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
                         }
                         stream_window = adjusted;
                     }
-                    FrameType::WindowUpdate => {
-                        let increment = window_increment(&payload)?;
-                        if header.stream_id == 0 {
-                            add_window(&mut self.send_window, increment)?;
-                        } else if header.stream_id == stream_id {
-                            add_window(&mut stream_window, increment)?;
-                        } else if header.stream_id > stream_id || header.stream_id.is_multiple_of(2)
+                    FrameType::WindowUpdate if header.stream_id == stream_id => {
+                        add_window(&mut stream_window, window_increment(&payload)?)?;
+                    }
+                    _ => {
+                        if let FrameOutcome::Done(trailers) =
+                            self.dispatch_response_frame(&header, &payload, state)?
                         {
-                            return Err(TransportError::Http2);
+                            // RFC 9113 §8.1: a server may answer before the
+                            // request ends. Release the unfinished stream.
+                            // Best effort: a dead connection must not hide the
+                            // status, and the next RPC notices it anyway.
+                            let _ = self.write_all(&build_rst_stream(stream_id, CANCEL));
+                            return Ok(Some(trailers));
                         }
                     }
-                    FrameType::Ping => self.handle_ping_frame(&header, &payload)?,
-                    _ => return Err(TransportError::Http2),
                 }
                 continue;
             }
@@ -852,7 +868,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
         if body.is_empty() {
             self.write_all(&build_data(stream_id, &[], true))?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -902,18 +918,31 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
         stream_state
             .send_data(true)
             .map_err(|_| TransportError::Http2)?;
-        self.send_body(stream_id, body)?;
-
-        self.read_unary_response(ResponseState {
+        let mut state = ResponseState {
             stream_id,
             stream_state,
             initial_headers: None,
             response_body: Vec::new(),
+        };
+        let trailers = match self.send_body(body, &mut state)? {
+            Some(trailers) => trailers,
+            None => self.read_unary_response(&mut state)?,
+        };
+        Ok(UnaryResponse {
+            initial_headers: state.initial_headers.unwrap_or_default(),
+            body: state.response_body,
+            trailers,
         })
     }
 }
 
+/// Classify a failed read or write on an established connection. A TLS error
+/// keeps its own class, so a forged record (`Aead`) halts export while a lost
+/// connection is retried.
 fn map_io(e: io::Error) -> TransportError {
+    if let Some(tls) = e.get_ref().and_then(|e| e.downcast_ref::<TlsClientError>()) {
+        return map_tls_error(tls.clone());
+    }
     match e.kind() {
         io::ErrorKind::TimedOut => TransportError::Timeout,
         io::ErrorKind::ConnectionRefused
@@ -943,7 +972,7 @@ fn read_exact<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
 const _USE_INITIAL_WINDOW: u32 = DEFAULT_INITIAL_WINDOW_SIZE;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use smallaios_net::http2::frame::FrameType as FT;
     use std::io::Cursor;
@@ -992,7 +1021,7 @@ mod tests {
 
     /// Build a response frame sequence: SETTINGS ACK + initial
     /// HEADERS + DATA + trailing HEADERS.
-    fn canned_unary_response(stream_id: u32, body: &[u8], grpc_status: &str) -> Vec<u8> {
+    pub(crate) fn canned_unary_response(stream_id: u32, body: &[u8], grpc_status: &str) -> Vec<u8> {
         let mut out = Vec::new();
         // Server SETTINGS (empty).
         out.extend_from_slice(&build_settings(false, &[]));
@@ -1035,14 +1064,15 @@ mod tests {
             .starts_with(&build_settings(false, &[(1, 0), (2, 0)])));
     }
 
-    fn written_frames(stream: &MockStream) -> Vec<(FrameHeader, Vec<u8>)> {
+    /// Frames a client wrote on one connection, after its preface.
+    pub(crate) fn written_frames(written: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
         let mut cursor = CONNECTION_PREFACE.len();
         let mut frames = Vec::new();
-        while cursor < stream.write_buf.len() {
-            let header = FrameHeader::parse(&stream.write_buf[cursor..cursor + 9]).unwrap();
+        while cursor < written.len() {
+            let header = FrameHeader::parse(&written[cursor..cursor + 9]).unwrap();
             cursor += 9;
             let end = cursor + header.length as usize;
-            frames.push((header, stream.write_buf[cursor..end].to_vec()));
+            frames.push((header, written[cursor..end].to_vec()));
             cursor = end;
         }
         frames
@@ -1056,7 +1086,7 @@ mod tests {
         let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
         let body = vec![0xa5; 96 * 1024];
         transport.unary_call("/service/method", &[], &body).unwrap();
-        let frames = written_frames(&transport.stream);
+        let frames = written_frames(&transport.stream.write_buf);
         let data: Vec<_> = frames
             .iter()
             .filter(|(header, _)| header.frame_type == FT::Data)
@@ -1108,7 +1138,7 @@ mod tests {
                 .len(),
             5 * 16_384
         );
-        let frames = written_frames(&transport.stream);
+        let frames = written_frames(&transport.stream.write_buf);
         for stream in [0, 1] {
             let updates: Vec<_> = frames
                 .iter()
@@ -1189,7 +1219,10 @@ mod tests {
         inbound.extend(build_settings(false, &[(4, 65_536)]));
         let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "localhost");
         transport.send_window = 0;
-        assert_eq!(transport.send_body(1, &[1]), Err(TransportError::Http2));
+        assert_eq!(
+            transport.send_body(&[1], &mut response_state(1)),
+            Err(TransportError::Http2)
+        );
         assert!(!transport
             .stream
             .write_buf
@@ -1308,36 +1341,186 @@ mod tests {
         assert!(t.stream.write_buf.windows(ack.len()).any(|w| w == ack));
     }
 
+    /// Request state as `unary_call` has it when it starts to send DATA.
+    fn response_state(stream_id: u32) -> ResponseState {
+        let mut stream_state = Stream::new(stream_id).unwrap();
+        stream_state.send_headers(false).unwrap();
+        stream_state.send_data(true).unwrap();
+        ResponseState {
+            stream_id,
+            stream_state,
+            initial_headers: None,
+            response_body: Vec::new(),
+        }
+    }
+
+    /// One HEADERS frame; `status` is its `grpc-status`, if any.
+    pub(crate) fn headers_frame(stream_id: u32, status: Option<&str>, end_stream: bool) -> Vec<u8> {
+        let mut headers = vec![HpackHeader {
+            name: ":status".into(),
+            value: "200".into(),
+        }];
+        if let Some(status) = status {
+            for (name, value) in [("grpc-status", status), ("grpc-message", "drained")] {
+                headers.push(HpackHeader {
+                    name: name.into(),
+                    value: value.into(),
+                });
+            }
+        }
+        build_headers(stream_id, &encode_block(&headers), end_stream, true)
+    }
+
+    fn call_with(inbound: Vec<u8>, body: &[u8]) -> Result<UnaryResponse, TransportError> {
+        TlsGrpcTransport::new(MockStream::new(inbound), "x:1").unary_call("/a/b", &[], body)
+    }
+
+    /// Larger than the initial 65,535-byte windows, so it waits for credit.
+    const LARGE_BODY: usize = 96 * 1024;
+
+    /// D22: the peer ending the connection or the request stream is a remote
+    /// transport failure, whatever the error code and whenever it arrives.
     #[test]
-    fn transport_rejects_goaway() {
-        let mut response = Vec::new();
-        response.extend(build_settings(false, &[]));
-        response.extend(smallaios_net::http2::frame::build_goaway(0, 1));
-        let stream = MockStream::new(response);
-        let mut t = TlsGrpcTransport::new(stream, "x:1");
-        let err = t.unary_call("/a/b", &[], b"").unwrap_err();
-        assert_eq!(err, TransportError::Http2);
+    fn goaway_and_reset_of_the_request_stream_are_retryable_io() {
+        let mut endings = Vec::new();
+        // NO_ERROR with a high or low last stream (graceful), PROTOCOL_ERROR,
+        // INTERNAL_ERROR, ENHANCE_YOUR_CALM.
+        for (last_stream, code) in [(0x7fff_ffff, 0), (1, 0), (0, 0), (0, 1), (1, 2), (0, 11)] {
+            endings.push(build_goaway(last_stream, code));
+        }
+        // NO_ERROR, INTERNAL_ERROR, REFUSED_STREAM, CANCEL.
+        for code in [0, 2, 7, 8] {
+            endings.push(build_rst_stream(1, code));
+        }
+        for ending in endings {
+            // Before any response, and in the middle of one.
+            let mut started = headers_frame(1, None, false);
+            started.extend(build_data(1, b"part", false));
+            for before in [build_settings(false, &[]), started] {
+                // Small requests, and a large one still waiting for credit.
+                for body in [0, 5, LARGE_BODY] {
+                    let mut inbound = before.clone();
+                    inbound.extend(&ending);
+                    assert_eq!(
+                        call_with(inbound, &vec![0; body]).unwrap_err(),
+                        TransportError::Io,
+                        "{ending:?} body={body}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn transport_rejects_rst_stream_on_our_stream() {
-        let mut response = Vec::new();
-        response.extend(build_settings(false, &[]));
-        // RST_STREAM on stream id 1.
-        let mut rst = vec![0u8; 9];
-        FrameHeader {
-            length: 4,
-            frame_type: FT::RstStream,
-            flags: 0,
-            stream_id: 1,
+    fn eof_in_the_middle_of_a_response_is_retryable_io() {
+        let whole = canned_unary_response(1, b"hello", "0");
+        for end in 0..whole.len() {
+            assert_eq!(
+                call_with(whole[..end].to_vec(), b"request").unwrap_err(),
+                TransportError::Io,
+                "cut at {end}"
+            );
         }
-        .encode(&mut rst)
-        .unwrap();
-        rst.extend_from_slice(&8u32.to_be_bytes()); // CANCEL
-        response.extend(rst);
-        let stream = MockStream::new(response);
-        let mut t = TlsGrpcTransport::new(stream, "x:1");
-        assert!(t.unary_call("/a/b", &[], b"").is_err());
+        assert!(call_with(whole, b"request").is_ok());
+    }
+
+    /// The connection idles between batches, so a GOAWAY sent then is only
+    /// read by the next RPC.
+    #[test]
+    fn goaway_received_while_idle_fails_only_the_next_rpc() {
+        for body in [&b"small"[..], &[0; LARGE_BODY]] {
+            let mut inbound = canned_unary_response(1, b"ok", "0");
+            inbound.extend(build_goaway(1, 0));
+            let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+            assert_eq!(transport.unary_call("/a/b", &[], b"").unwrap().body, b"ok");
+            assert_eq!(
+                transport.unary_call("/a/b", &[], body).unwrap_err(),
+                TransportError::Io
+            );
+        }
+    }
+
+    /// Violations of the framing rules stay decode failures.
+    #[test]
+    fn malformed_goaway_and_rst_stream_are_protocol_errors() {
+        let raw = |frame_type, stream_id, payload: &[u8]| {
+            let mut frame = vec![0; 9];
+            FrameHeader {
+                length: payload.len() as u32,
+                frame_type,
+                flags: 0,
+                stream_id,
+            }
+            .encode(&mut frame)
+            .unwrap();
+            frame.extend_from_slice(payload);
+            frame
+        };
+        for frame in [
+            raw(FT::GoAway, 1, &[0; 8]),
+            raw(FT::GoAway, 0, &[0; 7]),
+            raw(FT::RstStream, 1, &[0; 3]),
+            raw(FT::RstStream, 0, &[0; 4]),
+        ] {
+            for body in [0, LARGE_BODY] {
+                assert_eq!(
+                    call_with(frame.clone(), &vec![0; body]).unwrap_err(),
+                    TransportError::Http2,
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+
+    /// The previous stream's late reset must not end the current request.
+    #[test]
+    fn reset_of_an_earlier_stream_is_ignored() {
+        for body in [5, LARGE_BODY] {
+            let mut inbound = canned_unary_response(1, b"", "0");
+            inbound.extend(build_rst_stream(1, 0));
+            inbound.extend(build_window_update(0, LARGE_BODY as u32));
+            inbound.extend(build_window_update(3, LARGE_BODY as u32));
+            inbound.extend(canned_unary_response(3, b"ok", "0"));
+            let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+            transport.unary_call("/a/b", &[], b"").unwrap();
+            let reply = transport.unary_call("/a/b", &[], &vec![0; body]).unwrap();
+            assert_eq!(reply.body, b"ok");
+        }
+    }
+
+    #[test]
+    fn trailers_only_response_surfaces_its_grpc_status() {
+        for (status, expected) in [("14", 14), ("16", 16), ("7", 7), ("0", 0), ("x", 2)] {
+            let reply = call_with(headers_frame(1, Some(status), true), b"request").unwrap();
+            assert_eq!(reply.grpc_status(), expected);
+            assert_eq!(reply.grpc_message(), Some("drained"));
+            assert!(reply.body.is_empty());
+        }
+    }
+
+    /// A server may refuse a request it has not received completely. The
+    /// status counts, the rest of the request is not sent, and the connection
+    /// stays usable.
+    #[test]
+    fn early_trailers_only_response_ends_a_large_request() {
+        let mut inbound = headers_frame(1, Some("14"), true);
+        inbound.extend(build_rst_stream(1, 0));
+        inbound.extend(build_window_update(0, 65_535));
+        inbound.extend(canned_unary_response(3, b"ok", "0"));
+        let mut transport = TlsGrpcTransport::new(MockStream::new(inbound), "x:1");
+        let reply = transport.unary_call("/a/b", &[], &[0; LARGE_BODY]).unwrap();
+        assert_eq!(reply.grpc_status(), 14);
+        let frames = written_frames(&transport.stream.write_buf);
+        let sent: u32 = frames
+            .iter()
+            .filter(|(header, _)| header.frame_type == FT::Data)
+            .map(|(header, _)| header.length)
+            .sum();
+        assert_eq!(sent, 65_535);
+        let last = frames.last().unwrap();
+        assert_eq!(last.0.frame_type, FT::RstStream);
+        assert_eq!(last.1, CANCEL.to_be_bytes());
+        assert_eq!(transport.unary_call("/a/b", &[], b"").unwrap().body, b"ok");
     }
 
     #[test]
@@ -1515,19 +1698,35 @@ mod tests {
         );
     }
 
+    /// D9: what the worker does with a mapped TLS error is its retry class,
+    /// during the handshake and, inside an `io::Error`, after it.
     #[test]
-    fn transport_error_mapping_is_lossy_for_retry_class() {
-        // Documents why tls_retry_class exists: a retryable and a
-        // terminal error are indistinguishable after mapping, so
-        // callers must classify before converting.
-        assert_eq!(
-            map_tls_error(TlsClientError::BadHandshake),
-            map_tls_error(TlsClientError::ChainUntrusted)
-        );
-        assert_ne!(
-            tls_retry_class(&TlsClientError::BadHandshake),
-            tls_retry_class(&TlsClientError::ChainUntrusted)
-        );
+    fn mapped_tls_errors_keep_their_retry_class_in_the_worker() {
+        use super::super::worker::classify;
+        use audit_export::immudb::client::ClientError;
+        use audit_export::pipeline::{HaltReason, SendOutcome};
+        for e in [
+            TlsClientError::TcpConnect,
+            TlsClientError::Io,
+            TlsClientError::BadHandshake,
+            TlsClientError::Version,
+            TlsClientError::BadRecord,
+            TlsClientError::KeyExchange,
+            TlsClientError::BadCertificate,
+            TlsClientError::ChainUntrusted,
+            TlsClientError::Expired,
+            TlsClientError::NameMismatch,
+            TlsClientError::PqcDowngrade,
+            TlsClientError::Aead,
+        ] {
+            let expected = match tls_retry_class(&e) {
+                TlsRetryClass::Retry => SendOutcome::Retry { code: -5 },
+                TlsRetryClass::HardFail => SendOutcome::Halt(HaltReason::ProofFailure),
+            };
+            for mapped in [map_tls_error(e.clone()), map_io(io::Error::other(e))] {
+                assert_eq!(classify(&ClientError::Transport(mapped)), expected);
+            }
+        }
     }
 
     /// `connect_immudb` must never hand the TLS client an unbounded
@@ -1744,20 +1943,7 @@ mod tests {
 
     /// The production stream type, with a short whole-RPC deadline.
     fn deadline_client(port: u16, rpc_deadline: Duration) -> TlsGrpcTransport<ImmudbStream> {
-        let kp = harness::server_cert_ed25519();
-        let stream = ImmudbStream::connect_wrapped(
-            "127.0.0.1",
-            port,
-            ClientConfig {
-                require_alpn_h2: true,
-                server_name: None,
-                require_pqc: false,
-            },
-            &harness::harness_verifier(&kp),
-            TLS_TIMEOUTS,
-            |sock| DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE),
-        )
-        .unwrap();
+        let stream = connect_harness(port).unwrap();
         let mut transport = TlsGrpcTransport::new(stream, "127.0.0.1:3322");
         transport.rpc_deadline = rpc_deadline;
         transport
@@ -1835,6 +2021,104 @@ mod tests {
         }
         drop(client);
         server.join().unwrap();
+    }
+
+    pub(crate) fn connect_harness(port: u16) -> Result<ImmudbStream, TransportError> {
+        ImmudbStream::connect_wrapped(
+            "127.0.0.1",
+            port,
+            ClientConfig {
+                require_alpn_h2: true,
+                server_name: None,
+                require_pqc: false,
+            },
+            &harness::harness_verifier(&harness::server_cert_ed25519()),
+            TLS_TIMEOUTS,
+            |sock| DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE),
+        )
+        .map_err(map_tls_error)
+    }
+
+    /// A forwarder whose server is down accepts and closes: before the first
+    /// handshake byte is answered, or part-way through the server's flight.
+    #[test]
+    fn peer_that_closes_during_the_tls_handshake_is_retryable() {
+        for answered in [None, Some(0), Some(200)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let Some(answered) = answered else { return };
+                let hello = read_tls_record(&mut sock);
+                let flight = harness::server_respond(
+                    &hello,
+                    tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                    &harness::server_cert_ed25519(),
+                    harness::ServerFlightOptions::default(),
+                );
+                sock.write_all(&flight.records[..answered]).unwrap();
+            });
+            let error = connect_harness(port).err().unwrap();
+            // An abortive close can also surface while the client writes.
+            assert!(
+                matches!(error, TransportError::Io | TransportError::ConnectFailed),
+                "{answered:?}: {error:?}"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    /// A server that cannot authenticate its own handshake is not a lost
+    /// connection: a wrong Finished MAC halts, like a forged record.
+    #[test]
+    fn wrong_server_finished_mac_halts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let hello = read_tls_record(&mut sock);
+            let flight = harness::server_respond(
+                &hello,
+                tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions {
+                    tamper_finished: true,
+                    ..Default::default()
+                },
+            );
+            sock.write_all(&flight.records).unwrap();
+            let _ = std::io::copy(&mut sock, &mut std::io::sink());
+        });
+        assert_eq!(
+            connect_harness(port).err().unwrap(),
+            TransportError::TlsHandshake
+        );
+        server.join().unwrap();
+    }
+
+    /// On a real connection: a forged record is tampering and halts, a close
+    /// in the middle of a response is retried.
+    #[test]
+    fn forged_record_halts_but_a_close_mid_response_is_retried() {
+        for (forge, expected) in [
+            (true, TransportError::TlsHandshake),
+            (false, TransportError::Io),
+        ] {
+            let (port, server) = serve_rpc(move |sock, flight| {
+                let reply = canned_unary_response(1, b"pong", "0");
+                let mut record = flight.seal_app_record(&reply[..reply.len() - 1]).unwrap();
+                if forge {
+                    *record.last_mut().unwrap() ^= 1;
+                }
+                sock.write_all(&record).unwrap();
+            });
+            let mut client = deadline_client(port, RPC_DEADLINE);
+            assert_eq!(
+                client.unary_call("/cut", &[], b"ping").unwrap_err(),
+                expected
+            );
+            server.join().unwrap();
+        }
     }
 
     /// Task 8.3: full TLS 1.3 handshake + gRPC unary round-trip
@@ -1934,9 +2218,8 @@ mod tests {
     /// Spec scenario "TLS 1.2 handshake rejected": a server
     /// selecting TLS 1.2 aborts the handshake before any
     /// application data moves, and the failure classifies
-    /// `HardFail` (the `audit_export_attempt` record with
-    /// `-EPROTONOSUPPORT` is the pipeline's job, tracked in
-    /// `verifiable-audit-log-v1`).
+    /// `HardFail`, which halts the worker with an
+    /// `audit_export_proof_failure` record.
     #[test]
     fn tls12_selection_aborts_before_any_application_data() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

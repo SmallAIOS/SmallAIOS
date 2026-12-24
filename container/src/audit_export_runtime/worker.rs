@@ -512,7 +512,7 @@ pub(super) fn classify(error: &ClientError) -> SendOutcome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::config_surface;
     use super::*;
     use smallaios_audit_export::handoff::{self, AppendOutcome, Producer, FRAME_BYTES};
@@ -1544,6 +1544,16 @@ mod tests {
         );
     }
 
+    /// Independent fixed signing pin recorded by the live fixture capture.
+    pub(crate) fn fixture_pin() -> [u8; 32] {
+        let hex = "aab0b0e203c967fe5f821c2e07207416159eacd8703d44cf666543800b42be4d";
+        let mut pin = [0; 32];
+        for (index, byte) in pin.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        pin
+    }
+
     #[test]
     fn real_verified_writer_transport_failure_cannot_ack_worker_batch() {
         struct Transport {
@@ -1557,7 +1567,9 @@ mod tests {
                 _: &[u8],
             ) -> Result<UnaryResponse, TransportError> {
                 self.calls += 1;
-                if self.calls == 1 {
+                // Startup, the failed write, then the saved state is
+                // authenticated again before the write is repeated.
+                if self.calls != 2 && self.calls != 4 {
                     assert_eq!(rpc, method::CURRENT_STATE);
                     let state = include_bytes!(
                         "../../../audit-export/tests/proof_vectors/state_v1_w0001.bin"
@@ -1592,13 +1604,7 @@ mod tests {
             "fixture-token".into(),
             "defaultdb".into(),
         );
-        // Independent fixed signing pin recorded by the live fixture capture.
-        let hex = "aab0b0e203c967fe5f821c2e07207416159eacd8703d44cf666543800b42be4d";
-        let mut pin = [0; 32];
-        for (index, byte) in pin.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
-        }
-        let mut writer = VerifiedWriter::open(client, pin).unwrap();
+        let mut writer = VerifiedWriter::open(client, fixture_pin()).unwrap();
         let (mut producer, receiver) = handoff::channel(4096).unwrap();
         let mut worker = Worker::new(receiver, config(4096, 1), host(), 0);
         worker.bind_initial_state(&writer).unwrap();
@@ -1618,7 +1624,126 @@ mod tests {
         assert!(worker.status().last_verified_state.is_none());
         assert!(events.states.is_empty());
         drop(writer);
-        assert_eq!(transport.calls, 3); // Startup plus the same still-pending write twice.
+        assert_eq!(transport.calls, 4);
+    }
+
+    /// The production writer, reconnecting adapter and HTTP/2 transport over
+    /// scripted connections: a server that drains the idle connection, then
+    /// answers with trailers-only statuses, never halts export early, never
+    /// acknowledges a record and always receives the same keys and values.
+    #[test]
+    fn drained_connection_and_trailers_only_statuses_keep_the_same_pending_batch() {
+        use super::super::reconnect::ReconnectingTransport;
+        use super::super::transport::tests::{
+            canned_unary_response, headers_frame, written_frames,
+        };
+        use super::super::transport::{TlsGrpcTransport, TlsStreamLike};
+        use smallaios_net::http2::frame::{build_goaway, FrameType};
+        use std::io::{Cursor, Read, Write};
+
+        struct Wire(Cursor<Vec<u8>>, Rc<RefCell<Vec<u8>>>);
+        impl Read for Wire {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Wire {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.1.borrow_mut().write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl TlsStreamLike for Wire {
+            fn close(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Store;
+        impl StateStore for Store {
+            fn load(&self) -> Result<Option<PersistedState>, StateStoreError> {
+                Ok(None)
+            }
+            fn save(&mut self, _: &PersistedState) -> Result<(), StateStoreError> {
+                panic!("nothing was verified")
+            }
+        }
+
+        let head = include_bytes!("../../../audit-export/tests/proof_vectors/state_v1_w0001.bin");
+        let mut current_state = vec![0];
+        current_state.extend_from_slice(&(head.len() as u32).to_be_bytes());
+        current_state.extend_from_slice(head);
+        let head_reply = canned_unary_response(1, &current_state, "0");
+
+        for (last, halt) in [
+            (Some("16"), HaltReason::Unauthenticated),
+            (Some("7"), HaltReason::Unauthenticated),
+            (Some("0"), HaltReason::DecodeFailure),
+            (None, HaltReason::DecodeFailure),
+        ] {
+            let mut drained = head_reply.clone();
+            drained.extend(build_goaway(1, 0));
+            let mut reconnected = head_reply.clone();
+            reconnected.extend(headers_frame(3, Some("14"), true));
+            reconnected.extend(headers_frame(5, last, true));
+            let sent = [drained, reconnected].map(|inbound| (inbound, Rc::default()));
+            let mut connections: VecDeque<_> = sent
+                .iter()
+                .map(|(inbound, log)| Wire(Cursor::new(inbound.clone()), Rc::clone(log)))
+                .collect();
+            let mut transport = ReconnectingTransport::new(move || {
+                let wire = connections.pop_front().expect("one reconnect only");
+                Ok(TlsGrpcTransport::new(wire, "localhost:3322"))
+            });
+            let mut store = Store;
+            let client = ImmudbClient::new(
+                &mut transport,
+                &mut store,
+                "fixture-token".into(),
+                "defaultdb".into(),
+            );
+            let mut writer = VerifiedWriter::open(client, fixture_pin()).unwrap();
+            let (mut producer, receiver) = handoff::channel(4096).unwrap();
+            let mut worker = Worker::new(receiver, config(4096, 2), host(), 0);
+            worker.bind_initial_state(&writer).unwrap();
+            for ordinal in 1..=2 {
+                enqueue(&mut producer, 0, ordinal, &committed().to_jsonl());
+            }
+            let mut events = Events::default();
+            let mut drive = |now| worker.drive_once(now, 1, &mut writer, &mut events).unwrap();
+            assert_eq!(drive(0), Step::Retry { code: -5 });
+            assert_eq!(drive(9), Step::Idle);
+            assert_eq!(drive(10), Step::Retry { code: 14 });
+            assert_eq!(drive(29), Step::Idle);
+            assert_eq!(drive(30), Step::Halted(halt.clone()));
+            assert!(events.states.is_empty());
+            assert_eq!(worker.status().last_acked_ordinal, None);
+            // Both records are still pending behind the halt.
+            worker.resume_after_reload(&writer).unwrap();
+            let Action::Dispatch(pending) = worker.batcher.poll(30).unwrap() else {
+                panic!("the batch must still be pending");
+            };
+            assert_eq!(pending.len(), 2);
+
+            let requests = |index: usize| -> Vec<(u32, Vec<u8>)> {
+                written_frames(&sent[index].1.borrow())
+                    .into_iter()
+                    .filter(|(header, _)| header.frame_type == FrameType::Data)
+                    .map(|(header, payload)| (header.stream_id, payload))
+                    .collect()
+            };
+            let (first, second) = (requests(0), requests(1));
+            let batch = &first[1].1;
+            assert!(batch.windows(6).any(|window| window == b"audit/"));
+            // The new connection authenticates the head before any record.
+            let head_request = (1, vec![0; 5]);
+            assert_eq!(first, [head_request.clone(), (3, batch.clone())]);
+            assert_eq!(
+                second,
+                [head_request, (3, batch.clone()), (5, batch.clone())]
+            );
+        }
     }
 
     #[test]

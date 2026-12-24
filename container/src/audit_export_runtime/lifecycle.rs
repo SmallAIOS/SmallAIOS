@@ -47,6 +47,19 @@ impl Running {
         data: &Path,
         ring: &SharedRing,
     ) -> io::Result<Option<Self>> {
+        Self::start_with(config, data, ring, SessionResources::prepare_if_enabled)
+    }
+
+    /// `prepare` builds the resources of every session, the first and each
+    /// replacement. Tests pass one that connects to a scripted server.
+    fn start_with(
+        config: &Config,
+        data: &Path,
+        ring: &SharedRing,
+        mut prepare: impl FnMut(&Config, &Path) -> Result<Option<SessionResources>, SessionError>
+            + Send
+            + 'static,
+    ) -> io::Result<Option<Self>> {
         if !config.enabled {
             return Ok(None);
         }
@@ -59,7 +72,7 @@ impl Running {
         // and worker startup must still be detected after an auth halt.
         let initial_stamp = token_stamp(config);
         let config_file = config_surface::config_path(data);
-        let mut resources = match SessionResources::prepare_if_enabled(config, &config_file) {
+        let mut resources = match prepare(config, &config_file) {
             Ok(Some(resources)) => resources,
             Ok(None) => return Err(io::Error::other("disabled exporter initialization")),
             Err(error) => {
@@ -121,14 +134,15 @@ impl Running {
                     worker,
                     thread_config,
                     Some(resources),
-                    initial_stamp,
+                    prepare,
+                    HaltWatch::new(initial_stamp),
                     &context,
                     &mut events,
                 )
                 .is_err()
                 {
                     context.control.stop();
-                    context.phase("HALT: local exporter integration failure", None);
+                    context.ended();
                 }
             })?;
         {
@@ -247,11 +261,36 @@ impl ThreadContext {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    fn phase(&self, phase: &'static str, worker: Option<&Worker>) {
+    /// Publish a phase of the running session with the worker's own result.
+    fn phase(&self, phase: &'static str, worker: &Worker) {
+        self.publish(phase, worker.status().clone());
+    }
+    /// Publish why no session could be built. The worker takes no part in
+    /// that: its own last result can be a halt that a new token has cleared.
+    fn no_session(&self, phase: &'static str, worker: &Worker, result: LastResult) {
+        self.publish(
+            phase,
+            Status {
+                last_result: result,
+                ..worker.status().clone()
+            },
+        );
+    }
+    fn publish(&self, phase: &'static str, worker: Status) {
         if let Ok(mut status) = self.status.lock() {
             status.phase = phase;
-            if let Some(worker) = worker {
-                status.worker = Some(worker.status().clone());
+            status.worker = Some(worker);
+        }
+    }
+    /// The exporter thread ends after a local failure. Only a fatal result of
+    /// the worker explains that; an earlier halt or retry does not.
+    fn ended(&self) {
+        if let Ok(mut status) = self.status.lock() {
+            status.phase = "HALT: local exporter integration failure";
+            if let Some(worker) = &mut status.worker {
+                if !matches!(worker.last_result, LastResult::Fatal(_)) {
+                    worker.last_result = LastResult::Pending;
+                }
             }
         }
     }
@@ -262,6 +301,9 @@ impl ThreadContext {
         thread::park_timeout(Duration::from_millis(10));
     }
 }
+
+/// How often a halted exporter looks at the token file.
+const TOKEN_CHECK_MS: u64 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TokenStamp(u64, u64, u64, i64, i64, i64, i64);
@@ -281,6 +323,62 @@ fn token_stamp(config: &Config) -> Option<TokenStamp> {
     })
 }
 
+/// What both loops of [`run`] do while export is halted.
+struct HaltWatch {
+    /// The token file that the current or last attempted session loaded.
+    stamp: Option<TokenStamp>,
+    next_check: u64,
+    /// Last authentication halt record, for the per-minute reminder.
+    reminded: Option<u64>,
+}
+
+impl HaltWatch {
+    fn new(stamp: Option<TokenStamp>) -> Self {
+        Self {
+            stamp,
+            next_check: 0,
+            reminded: None,
+        }
+    }
+
+    /// Returns true once per change of the token file, if a new token may
+    /// clear a halt for `reason`: the caller then builds a new session, which
+    /// authenticates the saved state again before it sends any record.
+    ///
+    /// `DecodeFailure` is included because immudb v1.11.0 forgets its login
+    /// sessions when it restarts. It refuses the old token with gRPC status 2,
+    /// or 13 once the same user has logged in again, and design D23 puts both
+    /// in that class. Proof and rollback halts are
+    /// evidence of tampering, which no credential may clear.
+    fn token_replaced(
+        &mut self,
+        reason: &HaltReason,
+        now: u64,
+        config: &Config,
+        events: &mut RingEventSink,
+    ) -> io::Result<bool> {
+        match reason {
+            HaltReason::Unauthenticated => {
+                self.reminded.get_or_insert(now);
+                remind_auth(now, &mut self.reminded, events)?;
+            }
+            HaltReason::DecodeFailure => (),
+            HaltReason::ProofFailure | HaltReason::RollbackSuspected => return Ok(false),
+        }
+        if now < self.next_check {
+            return Ok(false);
+        }
+        self.next_check = now.saturating_add(TOKEN_CHECK_MS);
+        let current = token_stamp(config);
+        if current == self.stamp {
+            return Ok(false);
+        }
+        self.stamp = current;
+        self.reminded = None;
+        Ok(true)
+    }
+}
+
 fn session_changed(a: &Config, b: &Config) -> bool {
     a.endpoint != b.endpoint
         || a.fallback_endpoints != b.fallback_endpoints
@@ -298,7 +396,8 @@ fn run(
     mut worker: Worker,
     mut config: Config,
     mut resources: Option<SessionResources>,
-    initial_stamp: Option<TokenStamp>,
+    mut prepare: impl FnMut(&Config, &Path) -> Result<Option<SessionResources>, SessionError>,
+    mut watch: HaltWatch,
     ctx: &ThreadContext,
     events: &mut RingEventSink,
 ) -> io::Result<()> {
@@ -306,10 +405,7 @@ fn run(
     let mut prior: Option<(Option<PersistedState>, u64)> = None;
     let mut bootstrap_backoff = 0u64;
     let mut next_bootstrap = 0u64;
-    let mut auth_reminder = None;
     let mut halted: Option<HaltReason> = None;
-    let mut stamp = initial_stamp;
-    let mut token_check = 0u64;
     'bootstrap: while !ctx.stopped() {
         if let Some(next) = ctx.update() {
             config = next;
@@ -320,22 +416,16 @@ fn run(
             halted = None;
             next_bootstrap = 0;
             bootstrap_backoff = 0;
-            stamp = token_stamp(&config);
+            watch.stamp = token_stamp(&config);
         }
         let now = ctx.now();
         worker
             .report_overflow(now, ctx.control.rejected(), events)
             .map_err(|_| io::Error::other("overflow audit failed"))?;
-        if halted == Some(HaltReason::Unauthenticated) {
-            remind_auth(now, &mut auth_reminder, events)?;
-            if now >= token_check {
-                token_check = now.saturating_add(1000);
-                let current = token_stamp(&config);
-                if current != stamp {
-                    stamp = current;
-                    halted = None;
-                    resources = None;
-                }
+        if let Some(reason) = &halted {
+            if watch.token_replaced(reason, now, &config, events)? {
+                halted = None;
+                resources = None;
             }
         }
         if halted.is_some() || now < next_bootstrap {
@@ -343,7 +433,7 @@ fn run(
             continue;
         }
         if resources.is_none() {
-            match SessionResources::prepare_if_enabled(&config, &ctx.config_file) {
+            match prepare(&config, &ctx.config_file) {
                 Ok(Some(prepared)) => resources = Some(prepared),
                 Ok(None) => return Err(io::Error::other("disabled worker configuration")),
                 Err(error) => {
@@ -352,8 +442,12 @@ fn run(
                         _ => HaltReason::DecodeFailure,
                     };
                     events.self_audit(SelfAudit::Halted(reason.clone()))?;
-                    ctx.phase("HALT: exporter preparation failed", Some(&worker));
-                    auth_reminder = Some(now);
+                    ctx.no_session(
+                        "HALT: exporter preparation failed",
+                        &worker,
+                        LastResult::Halted(reason.clone()),
+                    );
+                    watch.reminded = Some(now);
                     halted = Some(reason);
                     continue;
                 }
@@ -369,7 +463,7 @@ fn run(
                 events.client_failure(&error)?;
                 let finished = ctx.now();
                 match worker::classify(&error) {
-                    SendOutcome::Retry { .. } => {
+                    SendOutcome::Retry { code } => {
                         bootstrap_backoff = if bootstrap_backoff == 0 {
                             config.backoff_initial_ms
                         } else {
@@ -378,11 +472,15 @@ fn run(
                                 .min(config.backoff_cap_ms)
                         };
                         next_bootstrap = finished.saturating_add(bootstrap_backoff);
-                        ctx.phase("retry: bootstrap", Some(&worker));
+                        ctx.no_session("retry: bootstrap", &worker, LastResult::Retry { code });
                     }
                     SendOutcome::Halt(reason) => {
-                        ctx.phase("HALT: bootstrap verification", Some(&worker));
-                        auth_reminder = Some(finished);
+                        ctx.no_session(
+                            "HALT: bootstrap verification",
+                            &worker,
+                            LastResult::Halted(reason.clone()),
+                        );
+                        watch.reminded = Some(finished);
                         halted = Some(reason);
                     }
                     SendOutcome::Success { .. } => unreachable!(),
@@ -395,7 +493,11 @@ fn run(
         if let Some((anchor, floor)) = &prior {
             if writer.state() != anchor.as_ref() || writer.observed_tx_id() < *floor {
                 events.self_audit(SelfAudit::Halted(HaltReason::RollbackSuspected))?;
-                ctx.phase("HALT: reload anchor/freshness mismatch", Some(&worker));
+                ctx.no_session(
+                    "HALT: reload anchor/freshness mismatch",
+                    &worker,
+                    LastResult::Halted(HaltReason::RollbackSuspected),
+                );
                 halted = Some(HaltReason::RollbackSuspected);
                 continue;
             }
@@ -413,9 +515,9 @@ fn run(
                 .resume_after_reload(&writer)
                 .map_err(|_| io::Error::other("reload anchor bind"))?;
         }
-        ctx.phase("ready", Some(&worker));
+        ctx.phase("ready", &worker);
         let mut remote_halt = false;
-        auth_reminder = None;
+        watch.reminded = None;
         loop {
             if ctx.stopped() {
                 return Ok(());
@@ -433,7 +535,7 @@ fn run(
                     next_bootstrap = 0;
                     bootstrap_backoff = 0;
                     halted = None;
-                    stamp = token_stamp(&config);
+                    watch.stamp = token_stamp(&config);
                     continue 'bootstrap;
                 }
             }
@@ -445,34 +547,23 @@ fn run(
                 (ctx.now(), config_surface::timestamp_ns())
             });
             let now = ctx.now();
-            ctx.phase("running", Some(&worker));
+            ctx.phase("running", &worker);
             match step {
                 Err(_) => return Err(io::Error::other("exporter worker failed")),
                 Ok(Step::Halted(reason)) => {
                     remote_halt = true;
-                    ctx.phase("HALT: remote", Some(&worker));
-                    if reason == HaltReason::Unauthenticated {
-                        // The first halt already emitted its attempt record.
-                        if auth_reminder.is_none() {
-                            auth_reminder = Some(now);
-                        }
-                        remind_auth(now, &mut auth_reminder, events)?;
-                        if now >= token_check {
-                            token_check = now.saturating_add(1000);
-                            let current = token_stamp(&config);
-                            if current != stamp {
-                                stamp = current;
-                                prior = Some((writer.state().cloned(), writer.observed_tx_id()));
-                                drop(writer);
-                                resources = None;
-                                halted = None;
-                                next_bootstrap = 0;
-                                continue 'bootstrap;
-                            }
-                        }
+                    ctx.phase("HALT: remote", &worker);
+                    // The halt itself already emitted its record.
+                    if watch.token_replaced(&reason, now, &config, events)? {
+                        prior = Some((writer.state().cloned(), writer.observed_tx_id()));
+                        drop(writer);
+                        resources = None;
+                        halted = None;
+                        next_bootstrap = 0;
+                        continue 'bootstrap;
                     }
                 }
-                Ok(Step::Retry { .. }) => ctx.phase("retry: batch", Some(&worker)),
+                Ok(Step::Retry { .. }) => ctx.phase("retry: batch", &worker),
                 Ok(Step::Sent { .. }) => {
                     bootstrap_backoff = 0;
                 }
@@ -504,7 +595,23 @@ pub(super) fn render_status(status: &RuntimeStatus) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::config_surface::record;
+    use super::super::session::tests::valid_trust;
+    use super::super::transport::tests::{canned_unary_response, connect_harness};
+    use super::super::transport::TlsGrpcTransport;
+    use super::super::worker::tests::fixture_pin;
     use super::*;
+    use smallaios_audit_export::immudb::client::method;
+    use smallaios_audit_export::immudb::schema::ImmutableState;
+    use smallaios_mgmt::audit::{fingerprint_hex, AuditAction, JsonValue};
+    use smallaios_net::http2::frame::{flags, FrameHeader, FrameType};
+    use smallaios_net::http2::{hpack, CONNECTION_PREFACE};
+    use smallaios_tls_client::{harness, record as tls_record};
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
 
     fn missing_token_config(dir: &Path) -> Config {
         super::super::ensure_directory(dir).unwrap();
@@ -686,5 +793,522 @@ mod tests {
         assert!(!session_changed(&config, &next));
         next.token_path = "/different/token".into();
         assert!(session_changed(&config, &next));
+    }
+
+    /// Signed states of one real immudb database, in history order.
+    const TX_1: &[u8] =
+        include_bytes!("../../../audit-export/tests/proof_vectors/state_v1_w0001.bin");
+    const TX_2: &[u8] =
+        include_bytes!("../../../audit-export/tests/proof_vectors/state_v1_w0002.bin");
+    const FORGED: &[u8] = include_bytes!(
+        "../../../audit-export/tests/proof_vectors/state_v1_w0001_tampered_signature.bin"
+    );
+
+    fn persisted(fixture: &[u8]) -> PersistedState {
+        let state = ImmutableState::decode(fixture).unwrap();
+        let signature = state.signature.unwrap();
+        PersistedState {
+            db: state.db,
+            tx_id: state.tx_id,
+            tx_hash: state.tx_hash,
+            public_key: signature.public_key,
+            signature: signature.signature,
+        }
+    }
+
+    /// One scripted answer of the server to one RPC.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        State(&'static [u8]),
+        Status(&'static str),
+        Close,
+    }
+    use Reply::{Close, State, Status as Refuse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Request {
+        method: String,
+        token: String,
+        body: Vec<u8>,
+    }
+
+    /// A TLS 1.3 and HTTP/2 server that logs every RPC and answers it from a
+    /// script. Without a script entry it refuses the login like a restarted
+    /// immudb v1.11.0: gRPC status 2.
+    struct Server {
+        port: u16,
+        script: Arc<Mutex<VecDeque<Reply>>>,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+
+    impl Server {
+        fn start(script: &[Reply]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Self {
+                port: listener.local_addr().unwrap().port(),
+                script: Arc::new(Mutex::new(script.iter().copied().collect())),
+                requests: Arc::default(),
+            };
+            let (script, requests) = (Arc::clone(&server.script), Arc::clone(&server.requests));
+            // One connection at a time, until the test process ends.
+            thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let _ = Self::serve(socket.unwrap(), &script, &requests);
+                }
+            });
+            server
+        }
+
+        fn read_record(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
+            let mut record = vec![0; 5];
+            socket.read_exact(&mut record)?;
+            let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
+            record.resize(5 + length, 0);
+            socket.read_exact(&mut record[5..])?;
+            Ok(record)
+        }
+
+        fn serve(
+            mut socket: TcpStream,
+            script: &Mutex<VecDeque<Reply>>,
+            requests: &Mutex<Vec<Request>>,
+        ) -> io::Result<()> {
+            let hello = Self::read_record(&mut socket)?;
+            let mut tls = harness::server_respond(
+                &hello,
+                tls_record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions::default(),
+            );
+            socket.write_all(&tls.records)?;
+            tls.complete(&Self::read_record(&mut socket)?).unwrap();
+            let mut inbound = Vec::new();
+            let mut preface = CONNECTION_PREFACE.len();
+            let mut request = None;
+            loop {
+                let (kind, plain) = tls
+                    .open_app_record(&Self::read_record(&mut socket)?)
+                    .unwrap();
+                if kind != tls_record::ContentType::ApplicationData {
+                    return Ok(()); // close_notify
+                }
+                inbound.extend(plain);
+                if inbound.len() < preface {
+                    continue;
+                }
+                inbound.drain(..preface);
+                preface = 0;
+                while inbound.len() >= 9 {
+                    let header = FrameHeader::parse(&inbound[..9]).unwrap();
+                    let end = 9 + header.length as usize;
+                    if inbound.len() < end {
+                        break;
+                    }
+                    let payload: Vec<u8> = inbound.drain(..end).skip(9).collect();
+                    match header.frame_type {
+                        FrameType::Headers => {
+                            let headers = hpack::decode_block(&payload).unwrap();
+                            let field = |name| {
+                                let found = headers.iter().find(|h| h.name == name).unwrap();
+                                found.value.clone()
+                            };
+                            request = Some(Request {
+                                method: field(":path"),
+                                token: field("authorization"),
+                                body: Vec::new(),
+                            });
+                        }
+                        FrameType::Data => {
+                            request.as_mut().unwrap().body.extend(payload);
+                            if header.flags & flags::END_STREAM == 0 {
+                                continue;
+                            }
+                            requests.lock().unwrap().push(request.take().unwrap());
+                            let reply = script.lock().unwrap().pop_front();
+                            let (state, status) = match reply.unwrap_or(Refuse("2")) {
+                                State(state) => (state, "0"),
+                                Refuse(status) => (&[][..], status),
+                                Close => return Ok(()),
+                            };
+                            let mut message = vec![0];
+                            message.extend((state.len() as u32).to_be_bytes());
+                            message.extend(state);
+                            let reply = canned_unary_response(header.stream_id, &message, status);
+                            socket.write_all(&tls.seal_app_record(&reply).unwrap())?;
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The production exporter thread, tap and worker on the scripted server.
+    struct Exporter {
+        directory: tempfile::TempDir,
+        config: Config,
+        ring: SharedRing,
+        server: Server,
+        runtime: Running,
+        exported: Vec<String>,
+    }
+
+    impl Exporter {
+        fn start(saved: &[u8], script: &[Reply]) -> Self {
+            let directory = tempfile::TempDir::new().unwrap();
+            let mut config = Config {
+                database: "defaultdb".into(),
+                state_signing_pubkey_fingerprint: fingerprint_hex(&fixture_pin()),
+                batch_size: 2,
+                batch_interval_ms: 100,
+                backoff_initial_ms: 100,
+                ..missing_token_config(directory.path())
+            };
+            valid_trust(&mut config);
+            private_file(&config.state_path, &persisted(saved).encode());
+            private_file(&config.token_path, b"old-token");
+            let ring = Arc::new(Mutex::new(
+                local_audit::open(&directory.path().join("audit/log.jsonl")).unwrap(),
+            ));
+            let server = Server::start(script);
+            let port = server.port;
+            let runtime = Running::start_with(&config, directory.path(), &ring, move |c, file| {
+                let mut prepared = SessionResources::prepare_if_enabled(c, file)?;
+                if let Some(resources) = &mut prepared {
+                    resources.connect_with(move || {
+                        Ok(TlsGrpcTransport::new(connect_harness(port)?, "localhost"))
+                    });
+                }
+                Ok(prepared)
+            })
+            .unwrap()
+            .unwrap();
+            let mut exporter = Self {
+                directory,
+                config,
+                ring,
+                server,
+                runtime,
+                exported: Vec::new(),
+            };
+            exporter.append(3);
+            exporter
+        }
+
+        fn append(&mut self, count: usize) {
+            for _ in 0..count {
+                let action = AuditAction::ConfigWrite {
+                    path: format!("audit_export.record_{}", self.exported.len()),
+                };
+                let mut ring = local_audit::lock(&self.ring).unwrap();
+                ring.append(record(
+                    7,
+                    "root:lifecycle@tty".into(),
+                    action,
+                    JsonValue::Null,
+                    JsonValue::Null,
+                    0,
+                ))
+                .unwrap();
+                self.exported.push(ring.latest().unwrap().to_jsonl());
+            }
+        }
+
+        /// Replace the token like the operator guide: an atomic rename.
+        fn replace_token(&self) {
+            let staged = self.directory.path().join("token.new");
+            private_file(&staged, b"new-token");
+            fs::rename(&staged, &self.config.token_path).unwrap();
+        }
+
+        fn requests(&self) -> Vec<Request> {
+            self.server.requests.lock().unwrap().clone()
+        }
+
+        /// `(method, token)` of every RPC after the first `skip`.
+        fn calls(&self, skip: usize) -> Vec<(String, String)> {
+            let calls = self.requests().into_iter().skip(skip);
+            calls.map(|r| (r.method, r.token)).collect()
+        }
+
+        /// Exporter events with a failure code, oldest first.
+        fn failures(&self) -> Vec<(String, i64)> {
+            let log = fs::read_to_string(self.directory.path().join("audit/log.jsonl")).unwrap();
+            log.lines()
+                .map(|line| {
+                    use smallaios_mgmt::surface_zenoh::json;
+                    let row = json::decode(line.as_bytes()).unwrap();
+                    let action = row.get("action").and_then(json::JsonValue::as_str);
+                    let code = row.get("code").and_then(json::JsonValue::as_int);
+                    (action.unwrap().to_owned(), code.unwrap())
+                })
+                .filter(|(_, code)| *code != 0)
+                .collect()
+        }
+
+        /// Wait until the exporter has halted `count` times.
+        fn wait_halted(&self, verb: &str, count: usize) {
+            let started = Instant::now();
+            loop {
+                let failures = self.failures();
+                if failures.iter().filter(|(action, _)| action == verb).count() == count
+                    && self.runtime.status().unwrap().phase.starts_with("HALT")
+                {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "{verb} x{count}: {failures:?} {:?}",
+                    self.runtime.status()
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Wait until the console and the container log show this status.
+        fn wait_status(&self, expected: &str) {
+            let started = Instant::now();
+            loop {
+                let shown = render_status(&self.runtime.status().unwrap());
+                if shown == expected {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "expected {expected:?}, shown {shown:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The exporter stays halted for at least two token checks.
+        fn assert_no_attempt(&self) {
+            let before = (self.requests(), self.failures());
+            thread::sleep(Duration::from_millis(2 * TOKEN_CHECK_MS + 300));
+            assert_eq!((self.requests(), self.failures()), before);
+        }
+
+        /// This write carries exactly the records `range`, oldest first.
+        fn assert_batch(&self, request: &Request, range: std::ops::Range<usize>) {
+            assert_eq!(request.method, method::VERIFIABLE_SET);
+            let positions: Vec<_> = self
+                .exported
+                .iter()
+                .map(|line| {
+                    let mut windows = request.body.windows(line.len());
+                    windows.position(|window| window == line.as_bytes())
+                })
+                .collect();
+            for (index, position) in positions.iter().enumerate() {
+                assert_eq!(position.is_some(), range.contains(&index), "{positions:?}");
+            }
+            assert!(positions[range].is_sorted());
+        }
+    }
+
+    fn private_file(path: impl AsRef<Path>, body: &[u8]) {
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn call(method: &str, token: &str) -> (String, String) {
+        (method.into(), format!("Bearer {token}"))
+    }
+
+    const DECODE_FAILURE: &str = "audit_export_decode_failure";
+
+    #[test]
+    fn new_token_resumes_a_refused_login_during_bootstrap_with_the_queue() {
+        let mut exporter = Exporter::start(TX_1, &[Refuse("2"), State(TX_1)]);
+        exporter.wait_halted(DECODE_FAILURE, 1);
+        exporter.append(1);
+        exporter.assert_no_attempt(); // same token
+        assert_eq!(
+            exporter.calls(0),
+            [call(method::CURRENT_STATE, "old-token")]
+        );
+        exporter.replace_token();
+        // The saved state is authenticated before the first pending batch. The
+        // server then refuses the new login as well, which halts again.
+        exporter.wait_halted(DECODE_FAILURE, 2);
+        assert_eq!(
+            exporter.calls(1),
+            [
+                call(method::CURRENT_STATE, "new-token"),
+                call(method::VERIFIABLE_SET, "new-token"),
+            ]
+        );
+        exporter.assert_batch(&exporter.requests()[2], 0..2);
+        exporter.assert_no_attempt();
+        // Decode-class halts have no reminders and no other event.
+        assert_eq!(
+            exporter.failures(),
+            [(DECODE_FAILURE.into(), -74), (DECODE_FAILURE.into(), -74)]
+        );
+    }
+
+    #[test]
+    fn new_token_resumes_a_refused_login_while_running_with_the_same_batch() {
+        // The restart itself: the connection is lost, then the login.
+        let script = [State(TX_1), Close, Refuse("2"), State(TX_1)];
+        let mut exporter = Exporter::start(TX_1, &script);
+        exporter.wait_halted(DECODE_FAILURE, 1);
+        exporter.append(1);
+        exporter.assert_no_attempt(); // same token
+        let before = exporter.requests();
+        assert_eq!(
+            exporter.calls(0),
+            [
+                call(method::CURRENT_STATE, "old-token"),
+                call(method::VERIFIABLE_SET, "old-token"),
+                call(method::CURRENT_STATE, "old-token"),
+            ]
+        );
+        exporter.assert_batch(&before[1], 0..2);
+        exporter.replace_token();
+        exporter.wait_halted(DECODE_FAILURE, 2);
+        assert_eq!(
+            exporter.calls(before.len()),
+            [
+                call(method::CURRENT_STATE, "new-token"),
+                call(method::VERIFIABLE_SET, "new-token"),
+            ]
+        );
+        // Same keys, values and proof baseline as the interrupted write.
+        assert_eq!(exporter.requests()[4].body, before[1].body);
+        exporter.assert_no_attempt();
+    }
+
+    #[test]
+    fn resumed_session_rejects_a_server_behind_the_saved_state() {
+        let script = [State(TX_2), Refuse("13"), State(TX_1)];
+        let exporter = Exporter::start(TX_2, &script);
+        exporter.wait_halted(DECODE_FAILURE, 1);
+        exporter.replace_token();
+        exporter.wait_halted("audit_export_rollback_suspected", 1);
+        // Not the reason of the halt that the new token cleared.
+        exporter.wait_status("HALT: bootstrap verification; RollbackSuspected");
+        // No record reaches the server that lost history.
+        assert_eq!(
+            exporter.calls(2),
+            [call(method::CURRENT_STATE, "new-token")]
+        );
+    }
+
+    #[test]
+    fn failed_resume_shows_its_own_result_instead_of_the_cleared_halt() {
+        type Break = fn(&Exporter);
+        let cases: [(&str, &[Reply], Break); 5] = [
+            (
+                "HALT: bootstrap verification; ProofFailure",
+                &[State(FORGED)],
+                Exporter::replace_token,
+            ),
+            (
+                "retry: bootstrap; retry code=14",
+                &[Refuse("14"); 8],
+                Exporter::replace_token,
+            ),
+            (
+                "HALT: exporter preparation failed; Unauthenticated",
+                &[],
+                |exporter| {
+                    let public = fs::Permissions::from_mode(0o644);
+                    fs::set_permissions(&exporter.config.token_path, public).unwrap();
+                },
+            ),
+            (
+                "HALT: reload anchor/freshness mismatch; RollbackSuspected",
+                &[State(TX_2)],
+                |exporter| {
+                    fs::write(&exporter.config.state_path, persisted(TX_2).encode()).unwrap();
+                    exporter.replace_token();
+                },
+            ),
+            // The refused login cannot be recorded: the exporter ends.
+            (
+                "HALT: local exporter integration failure",
+                &[],
+                |exporter| {
+                    let ring = Arc::clone(&exporter.ring);
+                    let poison = thread::spawn(move || {
+                        let _guard = ring.lock().unwrap();
+                        panic!("injected ring poison");
+                    });
+                    assert!(poison.join().is_err());
+                    exporter.replace_token();
+                },
+            ),
+        ];
+        thread::scope(|scope| {
+            for (expected, replies, change) in cases {
+                scope.spawn(move || {
+                    let script = [&[State(TX_1), Refuse("2")], replies].concat();
+                    let exporter = Exporter::start(TX_1, &script);
+                    exporter.wait_status("HALT: remote; DecodeFailure");
+                    change(&exporter);
+                    exporter.wait_status(expected);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn new_token_never_clears_a_proof_or_rollback_halt() {
+        let proof = "audit_export_proof_failure";
+        let rollback = "audit_export_rollback_suspected";
+        let cases: [(&str, &[u8], &[Reply]); 4] = [
+            // Refused by the bootstrap loop.
+            (proof, TX_1, &[State(FORGED)]),
+            (rollback, TX_2, &[State(TX_1)]),
+            // Refused by the running loop, on the connection after a lost one.
+            (proof, TX_1, &[State(TX_1), Close, State(FORGED)]),
+            (rollback, TX_2, &[State(TX_2), Close, State(TX_1)]),
+        ];
+        thread::scope(|scope| {
+            for (verb, saved, script) in cases {
+                scope.spawn(move || {
+                    let exporter = Exporter::start(saved, script);
+                    exporter.wait_halted(verb, 1);
+                    exporter.replace_token();
+                    exporter.assert_no_attempt();
+                    assert_eq!(exporter.requests().len(), script.len());
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn halt_watch_reacts_once_per_change_and_reminds_only_about_authentication() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = missing_token_config(dir.path());
+        let ring = Arc::new(Mutex::new(
+            local_audit::open(&dir.path().join("audit/log.jsonl")).unwrap(),
+        ));
+        let mut events = RingEventSink::new(Arc::clone(&ring), SharedRemoteState::new());
+        for (reason, clears, reminders) in [
+            (HaltReason::Unauthenticated, true, 2),
+            (HaltReason::DecodeFailure, true, 0),
+            (HaltReason::ProofFailure, false, 0),
+            (HaltReason::RollbackSuspected, false, 0),
+        ] {
+            private_file(&config.token_path, b"old");
+            let before = local_audit::lock(&ring).unwrap().record_count();
+            let mut watch = HaltWatch::new(token_stamp(&config));
+            let mut replaced = |now| {
+                watch
+                    .token_replaced(&reason, now, &config, &mut events)
+                    .unwrap()
+            };
+            for now in [0, 500, 59_999, 60_000, 119_999, 120_000] {
+                assert!(!replaced(now), "{reason:?}: unchanged token");
+            }
+            private_file(&config.token_path, b"replacement");
+            assert!(!replaced(120_998), "{reason:?}: one check per second");
+            assert_eq!(replaced(120_999), clears, "{reason:?}");
+            assert!(!replaced(200_000), "{reason:?}: once per change");
+            let after = local_audit::lock(&ring).unwrap().record_count();
+            assert_eq!(after - before, reminders, "{reason:?}");
+        }
     }
 }

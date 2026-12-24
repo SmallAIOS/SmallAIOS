@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Copyright 2026 SmallAIOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Production lifecycle, immudb entry-limit and HTTP service E2E against a NEW
-# owned local server. Never targets an existing server or database. Raw logs, generated
+# Production lifecycle, immudb entry-limit, HTTP service and server-restart E2E
+# against a NEW owned local server. Never targets an existing server or database;
+# the restart test stops and starts only this script's own server. Raw logs, generated
 # keys and tokens stay in the private run directory and must never be
 # uploaded; only this script's sanitized stdout is a public report.
 set -euo pipefail
@@ -136,5 +137,9 @@ run_exact production_lifecycle_exports_and_resumes 'native TLS lifecycle verifie
 run_exact production_batches_respect_server_entry_limit 'ENTRY_SPLIT_VERIFIED '
 run_exact immudb_default_entry_limit_controls 'ENTRY_LIMIT_VERIFIED '
 run_exact http_service_records_reach_immudb_across_restart 'HTTP_SERVICE_VERIFIED '
+# Last: it restarts the server, whose published port may then differ, and the
+# service container above shares the server's network namespace.
+export SMALLAIOS_AUDIT_RESTART_CONTAINER="$name"
+run_exact production_export_survives_server_restart 'SERVER_RESTART_VERIFIED '
 test "$(docker inspect -f '{{.State.Running}}' "$name")" = true || fail 'server exited during the tests'
-printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 http_service=1 server_platform=linux/amd64\n'
+printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 http_service=1 server_restart=1 server_platform=linux/amd64\n'

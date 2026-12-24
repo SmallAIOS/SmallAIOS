@@ -85,9 +85,18 @@ pub enum TlsClientError {
     NameMismatch,
     /// `require_pqc = true` and peer rejected hybrid.
     PqcDowngrade,
-    /// AEAD decryption / authentication failed.
+    /// AEAD decryption / authentication failed, or the server's Finished
+    /// MAC is wrong.
     Aead,
 }
+
+impl core::fmt::Display for TlsClientError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "tls: {self:?}")
+    }
+}
+
+impl core::error::Error for TlsClientError {}
 
 /// Result alias for TLS-client functions.
 pub type Result<T> = core::result::Result<T, TlsClientError>;

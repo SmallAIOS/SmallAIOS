@@ -144,7 +144,8 @@ pub enum HaltReason {
     /// the server returned a non-retryable gRPC status
     /// ([`RetryClass::HardFail`], where status 2 can mean the request
     /// exceeded the database's per-transaction entry limit,
-    /// [`crate::immudb::MAX_TX_ENTRIES_PER_REQUEST`]); a request could not
+    /// [`crate::immudb::MAX_TX_ENTRIES_PER_REQUEST`], or that a restarted
+    /// server no longer knows the login token); a request could not
     /// be encoded within the outgoing wire budget; or the exporter could not
     /// be prepared (invalid configuration, endpoint, paths or ownership).
     DecodeFailure,

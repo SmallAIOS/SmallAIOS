@@ -4,8 +4,9 @@ Status: prototype (`verifiable-audit-log-v1`).
 The container startup, authenticated console, audit tap and verified worker
 are connected. The short production-pipeline live E2E passes, including live
 configuration reload and restarts. The five-minute 10,000-record soak also passes
-with independent pinned-upstream-client auditing. The unchanged nightly runner
-is locally qualified; hosted execution is not claimed. The explicitly authorized
+with independent pinned-upstream-client auditing. The hosted nightly workflow
+passed on Linux in two manually started runs on 2026-12-24; [the CI
+guide](audit-export-ci.md) says what each covered. The explicitly authorized
 disposable-tree corruption test passes: a signed but inconsistent proof halts
 export without advancing the saved state. Production Zenoh fingerprint publication
 is owned by `zenoh-telemetry-transport-v1` (not yet implemented); this change
@@ -44,7 +45,8 @@ also starts it when the build feature and TOML enablement are both present.
 Invalid local configuration, credentials, saved state or trust storage refuses
 normal startup before HTTP binds; the authenticated console remains available
 to repair an activation failure. Remote connection errors use backoff, while
-proof and authorization failures halt exporting.
+proof, authorization and protocol failures halt exporting (see "Which failures
+are retried").
 
 Console repair requires readable, syntactically valid TOML and a usable local
 audit log; repair those prerequisites offline if they prevent authentication.
@@ -62,6 +64,11 @@ the log stays usable once the storage problem is fixed. If the partial line
 cannot be removed, or a sync to disk fails, the process refuses every later
 audit write until it is restarted, because it can no longer know what is on
 disk.
+
+The container does not rotate `/data/audit/log.jsonl`. It grows without limit,
+and every enabled start reads and verifies all of it, so watch the free space on
+the data volume. Do not truncate, move or rotate the file with other tools: the
+hash chain and the record numbers in the export keys continue from it.
 
 ### What the HTTP service records
 
@@ -313,6 +320,12 @@ below). With `batch_size` above 1,024, a batch is sent as soon as 1,024 records
 are pending. If your database was created with a smaller limit, set
 `batch_size` at or below it.
 
+`record_filter.exclude_actions` excludes the exporter's own seven record types
+by default. **Warning:** removing any of them makes the exporter ship records
+about itself. Without `audit_export_attempt` or `immudb_state` in the list,
+every batch creates new records to export, which can produce unbounded export
+traffic, especially during sustained failures.
+
 Accounts requiring TOTP fail closed because this console supports
 password authentication only. It provides no physical-presence recovery
 override. Authority comes from the authenticated session, never an
@@ -379,6 +392,58 @@ does not read the SmallAIOS local audit ring; that chain is checked separately b
 the box (every enabled start replays and verifies it). Investigate any failure
 immediately.
 
+## Which failures are retried
+
+A failure of the connection is retried on a new connection after a backoff that
+starts at `backoff_initial_ms`, doubles with every consecutive failure and stops
+at `backoff_cap_ms`. Records keep waiting in the in-memory reservoir, which
+drops the oldest ones only when it is full. Everything else halts export,
+because repeating the request cannot help or would hide tampering.
+
+| Failure | Reaction | Source |
+|---|---|---|
+| DNS, TCP connect, read, write or timeout failure; the server closes the connection, also during the TLS handshake or in the middle of a response | Retry | `verifiable-audit-log-v1` D22 |
+| HTTP/2 GOAWAY with any error code, also one that arrived while the connection was idle between batches | Retry | D22 |
+| HTTP/2 RST_STREAM on the request's stream | Retry | D22 |
+| TLS error | By class: see the table in [the TLS guide](tls-client.md#troubleshooting). Untrusted or expired certificates, name and pin mismatches, TLS 1.2, a PQC downgrade, a wrong Finished MAC and forged records halt with `audit_export_proof_failure`. | `tls-tcp-client-v1` D9 |
+| gRPC status 14 (UNAVAILABLE), 4 (DEADLINE_EXCEEDED), 8 (RESOURCE_EXHAUSTED) | Retry | `verifiable-audit-log-v1` "Error handling" |
+| gRPC status 16 (UNAUTHENTICATED), 7 (PERMISSION_DENIED) | Halt until the token file changes, `audit_export_attempt` once per minute | "Error handling" |
+| Any other gRPC status, including 2 (UNKNOWN) and 13 (INTERNAL) for a login that a restarted immudb no longer knows | Halt until the token file changes, `audit_export_decode_failure` once | D23 addendum |
+| Malformed HTTP/2, server push, a response without a status and a message | Halt until the token file changes, `audit_export_decode_failure` once | D22 covers only transport failures; `audit-export-immudb-client` spec |
+| A signature, proof or rollback check fails | Halt; a new token does not clear it | "Failure modes" |
+
+The gRPC status counts wherever the server puts it, including a response that
+is only one HEADERS frame ("trailers-only") and one that arrives before a large
+request is completely sent.
+
+A retry never acknowledges a record. It sends the same keys and values. After a
+lost connection it first repeats the startup check on the new connection: the
+server's signed state must extend the last saved state, otherwise export halts
+and the server receives no records. A retry after gRPC status 4, 8 or 14 reuses
+the open connection and does not repeat that check; the reply to the write is
+verified against the saved state in any case. If the failed request was in fact
+committed, immudb stores a second, identical revision under the same keys.
+
+### After a restart of immudb
+
+**Every restart of immudb v1.11.0 invalidates all login tokens.** The server
+forgets its login sessions when it stops. It refuses an older token with gRPC
+status 2, or 13 once the same user has logged in again, not with 16. The exporter
+therefore backs off during the outage and then halts at its first request to the
+restarted server, with one `audit_export_decode_failure` record that has
+`extra.grpc_status` 2 or 13. It does not try the old token again.
+
+To resume, get a new token and replace the token file (see "Rotating the
+token"). Do not restart the service: that discards the records waiting for
+export. The exporter notices the new file within about a second, authenticates
+the saved state against the server and sends the waiting records under their
+original keys. Records stay pending only while they fit in `buffer_bytes`, so
+replace the token soon, and plan a new token as part of every immudb restart.
+
+Tokens also expire without a restart, by default 24 hours after login (immudb's
+`--token-expiry-time`, in minutes). The exporter cannot renew a token: set the
+lifetime to fit your rotation and replace the file before or soon after it ends.
+
 ## Halt-class failures: what they mean
 
 | Verb in audit ring          | Reason                                                                  |
@@ -386,7 +451,7 @@ immediately.
 | `audit_export_attempt`      | gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16). Rotate the token.   |
 | `audit_export_proof_failure`| Verifier rejected the server's response. Investigate immediately.       |
 | `audit_export_rollback_suspected` | Server's `txId` regressed below our local value. Tampering signal.|
-| `audit_export_decode_failure` | A server response, HTTP/2 frame or saved state failed to decode (likely a version mismatch); or the server returned a non-retryable gRPC status, recorded as `extra.grpc_status` (2, UNKNOWN, can mean a request exceeded the database's per-transaction entry limit); or a request could not be encoded within the wire budget; or the exporter could not be prepared (invalid configuration, endpoint, paths or ownership). The server's error message is never recorded. |
+| `audit_export_decode_failure` | A server response, HTTP/2 frame or saved state failed to decode (likely a version mismatch); or the server returned a non-retryable gRPC status, recorded as `extra.grpc_status` (2, UNKNOWN, or 13, INTERNAL, can mean that the server restarted and no longer knows the token; 2 can also mean that a request exceeded the database's per-transaction entry limit); or a request could not be encoded within the wire budget; or the exporter could not be prepared (invalid configuration, endpoint, paths or ownership). The server's error message is never recorded. |
 
 Halt-class failures stop the exporter; inference and the local audit chain
 keep running, and records waiting for export stay in the in-memory reservoir
@@ -394,9 +459,15 @@ keep running, and records waiting for export stay in the in-memory reservoir
 
 1. Investigate the cause from the halt record's verb, `code` and `extra`.
 2. Fix it, then resume:
-   - **Token rejected** (`audit_export_attempt` with gRPC 7 or 16): replace the
-     token file (see "Rotating the token"). The exporter notices the new file
-     within about a second and reconnects; no restart is needed.
+   - **Token rejected** (`audit_export_attempt` with gRPC 7 or 16, or
+     `audit_export_decode_failure` with gRPC 2 or 13 after a restart of immudb):
+     replace the token file (see "Rotating the token"). The exporter notices the
+     new file within about a second, reconnects and keeps the records that were
+     waiting; no restart is needed. A new token file starts one new attempt
+     after any `audit_export_decode_failure`; if the cause was not the token,
+     that attempt halts again, and if the reason is now a different one, a new
+     `audit-export status:` line on stderr names it. A new token never clears a
+     halt with `audit_export_proof_failure` or `audit_export_rollback_suspected`.
    - **Any other halt in the normal service:** stop the service, correct the
      setting as Root in the console (for an entry-limit halt,
      `audit-export config exporter.batch_size 500` or another value at or below
@@ -437,9 +508,28 @@ There is no `audit-export reset` command.
    )
    ```
 
-The exporter re-reads the token on its next attempt; the
-`config_write` audit record automatically redacts both the
-old and new token bytes to `<redacted:N>`.
+The token must be valid for the configured database. In immudb terms: `Login`,
+then `UseDatabase`; the exporter sends the token as it is and selects no
+database itself.
+
+The exporter reads the token file only when it builds a session:
+
+- when it starts;
+- while it is halted because the token was refused or unusable, or with
+  `audit_export_decode_failure`: it checks once per second whether the file was
+  replaced, and reads it when it was;
+- after an accepted `audit-export config` write that changes the connection,
+  database, credentials or trust settings, or any accepted write while halted
+  or still connecting for the first time.
+
+A running session, including its reconnects, keeps the token it loaded. Replacing
+the file while export works therefore changes nothing until the server refuses
+the old token; the exporter then halts, finds the new file and resumes within
+about a second.
+
+Replacing the file writes no audit record. Token contents never enter the audit
+log: no command reads or accepts them, and a `config_write` record for
+`exporter.token_path` holds only the old and new path.
 
 ## Disabling the exporter
 
@@ -475,7 +565,8 @@ existing server or database (details in [the CI guide](audit-export-ci.md)):
 
 - `run_immudb_lifecycle.sh`: export, live reconfiguration and restarts, plus
   the entry-limit checks (2,048 records as two 1,024-entry transactions; a
-  1,025-entry request rejected with gRPC status 2).
+  1,025-entry request rejected with gRPC status 2), the HTTP service records
+  and a server restart during export, which needs only a new token file.
 - `run_immudb_soak.sh`: 10,000 records over five minutes with the upstream
   `immuclient audit-mode` auditor.
 - `run_immudb_tamper.sh --authorized-disposable-fixture`: a deliberate
