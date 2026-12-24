@@ -751,6 +751,12 @@ jobs:
             if [ "$crate" = "audit-export" ]; then
               flags="--features smallaios-audit-export/bearer"
             fi
+            if [ "$crate" = "container" ]; then
+              # The exporter runtime and management console live in
+              # container/src behind this off-by-default feature. Without it
+              # SonarCloud and Codecov count that code as uncovered or absent.
+              flags="--features smallaios-container/audit-export"
+            fi
             if [ "$crate" = "kernel" ]; then
               # Integration tests under kernel (e.g. model_syscall_conformance)
               # need test-mocks for mock providers and no-global-alloc so the
