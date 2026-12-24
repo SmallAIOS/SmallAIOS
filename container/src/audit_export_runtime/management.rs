@@ -40,7 +40,7 @@ pub(crate) struct Management {
 
 impl Management {
     fn open(data: &Path) -> io::Result<Self> {
-        let config = config_surface::read_config(&data.join("audit_export/immudb.toml"))?;
+        let config = config_surface::read_config(&config_surface::config_path(data))?;
         Self::open_with_config(data, config)
     }
 
@@ -83,7 +83,7 @@ impl Management {
         }
         let audit = Arc::clone(&ring);
         let config = AuditConfigStore::from_config(
-            &directory.join("immudb.toml"),
+            &config_surface::config_path(data),
             initial,
             Box::new(move |record| {
                 let mut ring = local_audit::lock(&audit)
@@ -124,7 +124,7 @@ impl Management {
 }
 
 pub(super) fn start_configured(data: &Path) -> io::Result<Option<Management>> {
-    let config = config_surface::read_config(&data.join("audit_export/immudb.toml"))?;
+    let config = config_surface::read_config(&config_surface::config_path(data))?;
     if !config.enabled {
         return Ok(None);
     }
@@ -403,6 +403,50 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Regression: the TOML was replaced before the ring refused the record,
+    /// which stopped the console with the new value already on disk.
+    #[test]
+    fn unauditable_config_write_is_refused_before_the_file_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut handler = Management::open(dir.path()).unwrap();
+        let root = authenticated_test_identity("root", Role::Root);
+        let command = |first: &str| {
+            let mut names: Vec<_> = (0..100).map(|i| format!("'action_{i:0>17}'")).collect();
+            names[0] = format!("'{first}'");
+            format!(
+                "audit-export config record_filter.include_actions [{}]",
+                names.join(",")
+            )
+        };
+        handler
+            .handle(&root, &command("first"), &mut Output::default())
+            .unwrap();
+        let path = config_surface::config_path(dir.path());
+        let (toml, count) = (
+            fs::read(&path).unwrap(),
+            handler.ring.lock().unwrap().record_count(),
+        );
+        let second = command("second");
+        assert!(second.len() < 4096, "fits one console line");
+        let mut output = Output::default();
+        handler.handle(&root, &second, &mut output).unwrap();
+        let output = String::from_utf8(output.0).unwrap();
+        assert!(output.contains("configuration refused"), "{output}");
+        assert!(output.contains("audit record size limit"), "{output}");
+        assert_eq!(fs::read(&path).unwrap(), toml);
+        assert_eq!(handler.ring.lock().unwrap().record_count(), count);
+        assert!(!handler.config.is_uncertain());
+        // The console and the store both keep working.
+        handler
+            .handle(
+                &root,
+                "audit-export config record_filter.include_actions []",
+                &mut Output::default(),
+            )
+            .unwrap();
+        assert!(handler.config.config().include_actions.is_empty());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use smallaios_audit_export::immudb::state::PersistedState;
 use smallaios_audit_export::pipeline::{HaltReason, SelfAudit, SendOutcome};
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -58,7 +58,8 @@ impl Running {
         // Capture before loading credentials. A rotation between preflight
         // and worker startup must still be detected after an auth halt.
         let initial_stamp = token_stamp(config);
-        let mut resources = match SessionResources::prepare_if_enabled(config) {
+        let config_file = config_surface::config_path(data);
+        let mut resources = match SessionResources::prepare_if_enabled(config, &config_file) {
             Ok(Some(resources)) => resources,
             Ok(None) => return Err(io::Error::other("disabled exporter initialization")),
             Err(error) => {
@@ -114,6 +115,7 @@ impl Running {
                     control: thread_control,
                     changes,
                     clock,
+                    config_file,
                 };
                 if run(
                     worker,
@@ -229,6 +231,7 @@ struct ThreadContext {
     control: Arc<TapControl>,
     changes: mpsc::Receiver<Config>,
     clock: Instant,
+    config_file: PathBuf,
 }
 
 impl ThreadContext {
@@ -334,7 +337,7 @@ fn run(
             continue;
         }
         if resources.is_none() {
-            match SessionResources::prepare_if_enabled(&config) {
+            match SessionResources::prepare_if_enabled(&config, &ctx.config_file) {
                 Ok(Some(prepared)) => resources = Some(prepared),
                 Ok(None) => return Err(io::Error::other("disabled worker configuration")),
                 Err(error) => {

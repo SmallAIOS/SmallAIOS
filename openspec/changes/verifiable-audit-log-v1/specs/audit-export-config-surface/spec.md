@@ -128,6 +128,11 @@ No command SHALL obtain authority from a caller-supplied role string.
 - **AND** only Root SHALL mutate configuration through ConfigSurface
 - **AND** denied mutation SHALL append `DENY:audit_export_config` locally
 
+#### Scenario: Change too large to audit
+- **WHEN** the audit record of a Root configuration change would exceed the local ring's record size limit
+- **THEN** the change SHALL be refused before the configuration file is replaced
+- **AND** the console SHALL remain usable
+
 #### Scenario: Expired or password-change-required session
 - **WHEN** the session is stale, expired, or requires a password change
 - **THEN** the console SHALL deny audit-export command dispatch
@@ -150,6 +155,10 @@ retry/halt policy rather than stop inference service.
 - **THEN** normal container startup SHALL fail before HTTP/inference service
 - **AND** no exporter request SHALL be sent
 - **AND** errors SHALL NOT disclose credentials
+
+#### Scenario: State path collides with the configuration file
+- **WHEN** `state_path`, or its `.tmp` or `.lock` sibling, names the configuration file or its `.tmp` stage
+- **THEN** exporter activation SHALL be refused before any of these files is created, locked or removed
 
 #### Scenario: Remote outage after valid local setup
 - **WHEN** local preflight succeeds but the configured endpoint is unreachable

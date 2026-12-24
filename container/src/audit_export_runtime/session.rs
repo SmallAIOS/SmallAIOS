@@ -67,7 +67,11 @@ impl SessionResources {
     /// acquisition, trust loading, DNS or socket work. Enabled preparation
     /// validates both independent pins, then loads the exact token, acquires
     /// exclusive state ownership, and removes only a safe interrupted stage.
-    pub(super) fn prepare_if_enabled(config: &Config) -> Result<Option<Self>, SessionError> {
+    /// `config_file` is the TOML this configuration is stored in.
+    pub(super) fn prepare_if_enabled(
+        config: &Config,
+        config_file: &Path,
+    ) -> Result<Option<Self>, SessionError> {
         if !config.enabled {
             return Ok(None);
         }
@@ -95,8 +99,18 @@ impl SessionResources {
         lock_name.push(".lock");
         let mut stage_name = name.to_os_string();
         stage_name.push(".tmp");
+        // A state file at the configuration's stage path would block every
+        // later configuration write, including the one that corrects it.
+        let mut config_stage = config_file.as_os_str().to_os_string();
+        config_stage.push(".tmp");
+        let protected = [
+            Path::new(&config.token_path),
+            Path::new(&config.trust_store_path),
+            config_file,
+            Path::new(&config_stage),
+        ];
         reject_conflicting_paths(
-            config,
+            &protected,
             &[
                 path.to_path_buf(),
                 parent.join(&lock_name),
@@ -108,7 +122,11 @@ impl SessionResources {
             String::from_utf8(load_keyfile(&config.token_path).map_err(SessionError::Token)?)
                 .map_err(|_| SessionError::Token(RuntimeError::InvalidToken))?;
         let directory = SecureDirectory::open(parent).map_err(SessionError::Ownership)?;
-        reject_anchored_conflicting_paths(config, &directory, &[name, &lock_name, &stage_name])?;
+        reject_anchored_conflicting_paths(
+            &protected,
+            &directory,
+            &[name, &lock_name, &stage_name],
+        )?;
         let lock_path = parent.join(&lock_name);
         let lock = directory
             .open_append(&lock_name)
@@ -256,10 +274,12 @@ fn authority(endpoint: &str) -> Result<String, ()> {
     })
 }
 
-fn reject_conflicting_paths(config: &Config, state_paths: &[PathBuf]) -> Result<(), SessionError> {
-    let protected = [&config.token_path, &config.trust_store_path];
+fn reject_conflicting_paths(
+    protected: &[&Path],
+    state_paths: &[PathBuf],
+) -> Result<(), SessionError> {
     for protected in protected {
-        let protected = lexical_absolute(Path::new(protected))?;
+        let protected = lexical_absolute(protected)?;
         for path in state_paths {
             if lexical_absolute(path)? == protected {
                 return Err(SessionError::ConflictingPaths);
@@ -276,7 +296,7 @@ fn reject_conflicting_paths(config: &Config, state_paths: &[PathBuf]) -> Result<
 /// Do this before lock creation or orphan deletion: a valid token can itself
 /// be the stage file and would otherwise be removed after being loaded.
 fn reject_anchored_conflicting_paths(
-    config: &Config,
+    protected: &[&Path],
     state_directory: &SecureDirectory,
     state_names: &[&std::ffi::OsStr],
 ) -> Result<(), SessionError> {
@@ -288,8 +308,7 @@ fn reject_anchored_conflicting_paths(
         .map(|name| state_directory.child_identity(name))
         .collect::<io::Result<Vec<_>>>()
         .map_err(SessionError::Ownership)?;
-    for protected in [&config.token_path, &config.trust_store_path] {
-        let protected = Path::new(protected);
+    for protected in protected {
         // No-follow metadata catches existing case-folded or other inode
         // aliases even when final-component bytes differ. It neither reads
         // credentials nor follows a final credential-file symlink.
@@ -355,9 +374,12 @@ mod tests {
     use smallaios_audit_export::immudb::state::{PersistedState, StateStore};
     use smallaios_audit_export::immudb::transport::GrpcTransport;
     use std::fs;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    /// Configuration file for tests whose paths cannot conflict with it.
+    const NO_CONFIG: &str = "/nonexistent/immudb.toml";
 
     fn directory() -> tempfile::TempDir {
         let temp = tempfile::TempDir::new().unwrap();
@@ -463,7 +485,9 @@ mod tests {
             &smallaios_security::sha2::sha256(&state.public_key),
         );
         valid_trust(&mut cfg);
-        let mut resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let mut resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         let calls = failed_factory(&mut resources);
         resources.preflight_local(&cfg).unwrap(); // cold start remains absent
         assert!(!Path::new(&cfg.state_path).exists());
@@ -543,7 +567,9 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let mut resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+            let mut resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+                .unwrap()
+                .unwrap();
             let calls = failed_factory(&mut resources);
             assert!(
                 matches!(
@@ -564,7 +590,9 @@ mod tests {
         let matching_pin = cfg.server_pubkey_fingerprint.clone();
         cfg.server_pubkey_fingerprint = "99".repeat(32);
         assert_ne!(cfg.server_pubkey_fingerprint, matching_pin);
-        let mut resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let mut resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         let calls = failed_factory(&mut resources);
         assert_eq!(
             resources.preflight_local(&cfg),
@@ -585,9 +613,11 @@ mod tests {
         symlink("missing", &cfg.state_path).unwrap();
         symlink("missing", &cfg.trust_store_path).unwrap();
         let before = fs::read_dir(temp.path()).unwrap().count();
-        assert!(SessionResources::prepare_if_enabled(&cfg)
-            .unwrap()
-            .is_none());
+        assert!(
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), before);
         assert!(!temp.path().join("state.bin.lock").exists());
         assert!(!temp.path().join("state.bin.tmp").exists());
@@ -600,7 +630,7 @@ mod tests {
         for pin in ["", "bad", &"g".repeat(64)] {
             cfg.state_signing_pubkey_fingerprint = pin.into();
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::Config(
                     ConfigError::EnabledRequiresStateSigningFingerprint
                         | ConfigError::StateSigningFingerprintMalformed
@@ -613,7 +643,9 @@ mod tests {
     #[test]
     fn exact_token_is_loaded_and_signing_pin_is_not_the_tls_pin() {
         let (_temp, cfg) = setup();
-        let resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         assert_eq!(resources.token, "exact.token.bytes");
         assert_eq!(resources.signing_pin, [0x22; 32]);
         assert_ne!(
@@ -632,7 +664,7 @@ mod tests {
         for token in [b"".as_slice(), b" token", b"token\n", &[0xff]] {
             write(&cfg.token_path, token, 0o600);
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::Token(_))
             ));
             assert_eq!(fs::read(&stage).unwrap(), b"orphan");
@@ -640,7 +672,7 @@ mod tests {
         }
         write(&cfg.token_path, b"valid", 0o644);
         assert!(matches!(
-            SessionResources::prepare_if_enabled(&cfg),
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
             Err(SessionError::Token(
                 RuntimeError::InsecurePermissions { .. }
             ))
@@ -650,20 +682,26 @@ mod tests {
     #[test]
     fn state_owner_is_exclusive_until_resources_drop_and_lock_inode_persists() {
         let (temp, cfg) = setup();
-        let resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         let lock_path = temp.path().join("state.bin.lock");
         let inode = fs::metadata(&lock_path).unwrap().ino();
-        assert!(matches!(SessionResources::prepare_if_enabled(&cfg),
-            Err(SessionError::Ownership(error)) if error.kind() == io::ErrorKind::WouldBlock));
+        assert!(
+            matches!(SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
+            Err(SessionError::Ownership(error)) if error.kind() == io::ErrorKind::WouldBlock)
+        );
         // A losing owner cannot remove a stage belonging to the live writer.
         write(temp.path().join("state.bin.tmp"), b"active stage", 0o600);
-        assert!(SessionResources::prepare_if_enabled(&cfg).is_err());
+        assert!(SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)).is_err());
         assert_eq!(
             fs::read(temp.path().join("state.bin.tmp")).unwrap(),
             b"active stage"
         );
         drop(resources);
-        let _next = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let _next = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         assert_eq!(fs::metadata(lock_path).unwrap().ino(), inode);
         assert!(!temp.path().join("state.bin.tmp").exists());
     }
@@ -678,7 +716,9 @@ mod tests {
             b"partial candidate",
             0o600,
         );
-        let resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         assert_eq!(resources.store.load().unwrap(), Some(state(5)));
         assert_eq!(fs::read(&cfg.state_path).unwrap(), bytes);
         assert!(!temp.path().join("state.bin.tmp").exists());
@@ -692,7 +732,7 @@ mod tests {
         let stage = temp.path().join("state.bin.tmp");
         symlink(&outside, &stage).unwrap();
         assert!(matches!(
-            SessionResources::prepare_if_enabled(&cfg),
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
             Err(SessionError::OrphanCleanup(StateStoreError::Io))
         ));
         assert!(fs::symlink_metadata(&stage)
@@ -703,9 +743,11 @@ mod tests {
         // Test-only repair of the explicit bad fixture; preparation never
         // removes this unsafe entry or replaces the lock inode itself.
         fs::remove_file(&stage).unwrap();
-        assert!(SessionResources::prepare_if_enabled(&cfg)
-            .unwrap()
-            .is_some());
+        assert!(
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -715,7 +757,7 @@ mod tests {
             let lock = temp.path().join("state.bin.lock");
             write(&lock, b"not truncated", mode);
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::Ownership(_))
             ));
             assert_eq!(fs::read(lock).unwrap(), b"not truncated");
@@ -731,7 +773,7 @@ mod tests {
                 symlink(&outside, lock).unwrap();
             }
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::Ownership(_))
             ));
             assert_eq!(fs::read(outside).unwrap(), b"not truncated");
@@ -741,7 +783,9 @@ mod tests {
     #[test]
     fn writer_startup_is_first_connect_and_corrupt_disk_fails_before_network() {
         let (_temp, cfg) = setup();
-        let mut resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let mut resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         let calls = failed_factory(&mut resources);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(matches!(
@@ -767,7 +811,9 @@ mod tests {
         let cfg = config(&original);
         write(&cfg.token_path, b"token", 0o600);
         write(&cfg.state_path, &state(1).encode(), 0o600);
-        let mut resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+        let mut resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+            .unwrap()
+            .unwrap();
         let moved = temp.path().join("moved");
         fs::rename(&original, &moved).unwrap();
         fs::create_dir(&original).unwrap();
@@ -796,13 +842,15 @@ mod tests {
         );
         let moved_config = config(&moved);
         assert!(
-            matches!(SessionResources::prepare_if_enabled(&moved_config),
+            matches!(SessionResources::prepare_if_enabled(&moved_config, Path::new(NO_CONFIG)),
             Err(SessionError::Ownership(error)) if error.kind() == io::ErrorKind::WouldBlock)
         );
         drop(resources);
-        assert!(SessionResources::prepare_if_enabled(&moved_config)
-            .unwrap()
-            .is_some());
+        assert!(
+            SessionResources::prepare_if_enabled(&moved_config, Path::new(NO_CONFIG))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -836,7 +884,7 @@ mod tests {
             cfg.fallback_endpoints = vec![endpoint.into()];
             assert!(
                 matches!(
-                    SessionResources::prepare_if_enabled(&cfg),
+                    SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                     Err(SessionError::InvalidEndpoint { index: 1 })
                 ),
                 "{endpoint}"
@@ -877,7 +925,7 @@ mod tests {
             cfg.token_path = format!("{}{suffix}", cfg.state_path);
             write(&cfg.token_path, b"must survive", 0o600);
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::ConflictingPaths)
             ));
             assert_eq!(fs::read(&cfg.token_path).unwrap(), b"must survive");
@@ -904,7 +952,7 @@ mod tests {
                 cfg.token_path = protected;
             }
             assert!(matches!(
-                SessionResources::prepare_if_enabled(&cfg),
+                SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
                 Err(SessionError::ConflictingPaths)
             ));
             assert_eq!(fs::read(stage).unwrap(), b"credential-must-survive");
@@ -926,7 +974,7 @@ mod tests {
             .unwrap()
             .into();
         assert!(matches!(
-            SessionResources::prepare_if_enabled(&cfg),
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
             Err(SessionError::ConflictingPaths)
         ));
         assert_eq!(fs::read(&stage).unwrap(), b"must-survive");
@@ -941,7 +989,7 @@ mod tests {
         cfg.trust_store_path = alias.join("state.bin").to_str().unwrap().into();
         assert!(!Path::new(&cfg.trust_store_path).exists());
         assert!(matches!(
-            SessionResources::prepare_if_enabled(&cfg),
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
             Err(SessionError::ConflictingPaths)
         ));
         assert!(!temp.path().join("state.bin.lock").exists());
@@ -962,7 +1010,7 @@ mod tests {
         }
         cfg.trust_store_path = alias.to_str().unwrap().into();
         assert!(matches!(
-            SessionResources::prepare_if_enabled(&cfg),
+            SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG)),
             Err(SessionError::ConflictingPaths)
         ));
         assert_eq!(fs::read(stage).unwrap(), b"credential-must-survive");
@@ -978,7 +1026,9 @@ mod tests {
         for parent in [&public, &temp.path().join("missing")] {
             // Matching basename forces parent identity comparison too.
             cfg.trust_store_path = parent.join("state.bin.tmp").to_str().unwrap().into();
-            let resources = SessionResources::prepare_if_enabled(&cfg).unwrap().unwrap();
+            let resources = SessionResources::prepare_if_enabled(&cfg, Path::new(NO_CONFIG))
+                .unwrap()
+                .unwrap();
             assert!(!Path::new(&cfg.trust_store_path).exists());
             drop(resources);
         }
@@ -988,5 +1038,47 @@ mod tests {
     fn resources_can_move_to_the_single_worker_thread() {
         fn assert_send<T: Send>() {}
         assert_send::<SessionResources>();
+    }
+
+    /// Regression: a state file saved at the configuration's stage path made
+    /// every later configuration write fail.
+    #[test]
+    fn state_paths_never_collide_with_the_configuration_file_or_its_stage() {
+        let (temp, mut cfg) = setup();
+        let real = temp.path().join("real");
+        fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let config_file = real.join("immudb.toml");
+        write(&config_file, b"configuration", 0o600);
+        // The file itself, and its stage, which is absent until a write.
+        for state in ["immudb.toml", "immudb.toml.tmp"] {
+            cfg.state_path = real.join(state).to_str().unwrap().into();
+            // The same directory under another name needs the identity check.
+            for config_file in [&config_file, &alias.join("immudb.toml")] {
+                assert!(
+                    matches!(
+                        SessionResources::prepare_if_enabled(&cfg, config_file),
+                        Err(SessionError::ConflictingPaths)
+                    ),
+                    "{state} with {config_file:?}"
+                );
+            }
+        }
+        // A state path whose own lock or stage would be the configuration.
+        for (state, config_file) in [("s", "s.lock"), ("s", "s.tmp")] {
+            cfg.state_path = real.join(state).to_str().unwrap().into();
+            assert!(matches!(
+                SessionResources::prepare_if_enabled(&cfg, &real.join(config_file)),
+                Err(SessionError::ConflictingPaths)
+            ));
+        }
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
+        assert_eq!(fs::read(&config_file).unwrap(), b"configuration");
+        // The documented layout keeps both files in one directory.
+        cfg.state_path = real.join("last_state.bin").to_str().unwrap().into();
+        assert!(SessionResources::prepare_if_enabled(&cfg, &config_file)
+            .unwrap()
+            .is_some());
     }
 }

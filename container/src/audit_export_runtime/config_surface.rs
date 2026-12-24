@@ -8,7 +8,9 @@ use crate::management_console::AuthenticatedIdentity;
 use smallaios_audit_export::config::Config;
 use smallaios_audit_export::immudb::atomic_state::commit_state;
 use smallaios_auth::Role;
-use smallaios_mgmt::audit::{AuditAction, AuditRecord, AuditSurface, JsonValue};
+use smallaios_mgmt::audit::{
+    AuditAction, AuditRecord, AuditSurface, JsonValue, AUDIT_RING_RECORD_BUDGET_BYTES,
+};
 use smallaios_mgmt::notify::{self, BroadcastTx, NotifyEvent, Subscriber};
 use smallaios_mgmt::surface::{ConfigPath, ConfigSurface, Error, Value};
 use smallaios_mgmt::toml::{self, TomlValue};
@@ -52,6 +54,11 @@ fn read_config_file(file: std::fs::File) -> Result<Config, Error> {
         return Err(Error::Validation("audit-export TOML exceeds 64 KiB"));
     }
     load_config(&bytes).map_err(|_| Error::Validation("invalid audit-export TOML"))
+}
+
+/// The runtime's own configuration file under its data directory.
+pub(super) fn config_path(data: &Path) -> PathBuf {
+    data.join("audit_export/immudb.toml")
 }
 
 pub(super) struct AuditConfigStore {
@@ -199,11 +206,7 @@ impl ConfigSurface for SessionSurface<'_> {
                 "disable export before changing buffer capacity",
             ));
         }
-        self.store.persist(&candidate)?;
-        // The persisted file may already contain the new value. Do not
-        // activate it or notify a worker until its local audit is durable.
-        // An audit failure cannot safely roll back an already-renamed file.
-        if (self.store.audit)(record(
+        let change = record(
             now,
             who.clone(),
             AuditAction::ConfigWrite {
@@ -212,9 +215,19 @@ impl ConfigSurface for SessionSurface<'_> {
             audit_value(before.clone()),
             audit_value(value.clone()),
             0,
-        ))
-        .is_err()
-        {
+        );
+        // Refuse a change the local log cannot record before touching the file.
+        // The ring only fills in fixed-width hashes, so the length is final.
+        if change.to_jsonl().len() > AUDIT_RING_RECORD_BUDGET_BYTES {
+            return Err(Error::Validation(
+                "old and new value together exceed the audit record size limit; use a shorter value",
+            ));
+        }
+        self.store.persist(&candidate)?;
+        // The persisted file may already contain the new value. Do not
+        // activate it or notify a worker until its local audit is durable.
+        // An audit failure cannot safely roll back an already-renamed file.
+        if (self.store.audit)(change).is_err() {
             self.store.uncertain = true;
             return Err(Error::Io(
                 "configuration persisted but audit failed; restart required",
