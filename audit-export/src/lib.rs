@@ -16,9 +16,8 @@
 //! ## Layer
 //!
 //! `audit-export` sits at **Layer 1**: it depends on `security`
-//! (SHA-256, Ed25519), `net` (HTTP/2 + gRPC framing), and `mgmt`
-//! (ConfigSurface, audit-ring tap), all of which are Layer 0
-//! or Layer 1. It is consumed by `container` only.
+//! (SHA-256, ECDSA-P256). The container integration supplies
+//! HTTP/2 + TLS transport and filesystem I/O through traits.
 //!
 //! ## Scope
 //!
@@ -33,19 +32,15 @@
 //! ## Status
 //!
 //! Implementation is sequenced as `verifiable-audit-log-v1`
-//! Phases 1–12 in `tasks.md`. **Phase 1 — Vendor + scaffolding
-//! — is the current phase**: this `lib.rs` plus the `Cargo.toml`,
-//! the directory tree, and the `vendor/IMMUDB_SCHEMA_SHA`
-//! pin file. Phases 2 onward populate the modules referenced
-//! below.
-
-// Module skeleton — populated in subsequent phases. Each module
-// is the home for one capability or one design-document section.
+//! Phases 1–12 in `tasks.md`. The codecs, client, verifier
+//! primitives, complete dual-proof walkers, configuration and pipeline
+//! are implemented; production runtime integration remains tracked there.
 
 extern crate alloc;
 
 pub mod config;
 pub mod fingerprint;
+pub mod handoff;
 pub mod immudb;
 pub mod pipeline;
 pub mod verbs;
