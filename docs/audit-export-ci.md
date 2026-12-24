@@ -188,8 +188,8 @@ fixed at creation, and the exporter therefore never sends more than 1,024
 records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
-before the soak; no local or hosted pass of these two entry-limit tests is
-claimed here.
+before the soak. All three tests passed locally on 2026-12-23 (macOS, emulated
+linux/amd64 server); no hosted pass is claimed here.
 
 ## Five-minute production soak and independent auditor
 
@@ -251,7 +251,9 @@ root-run builder holds read-only, root-owned Go module files; clear it once,
 with `sudo` if needed, before reusing it. Docker Desktop on macOS maps
 bind-mount ownership, so a macOS pass does not prove the Linux behaviour; the
 hosted nightly is the Linux evidence. `test_immudb_soak_runner.sh` fails if any
-`docker run` in the soak, tamper or lifecycle runner lacks `--user`.
+`docker run` in the soak, tamper or lifecycle runner lacks `--user`, or if the
+soak starts `immuclient` without `USER`: the static binary cannot look up a uid
+that the image's passwd file lacks, and exits.
 
 ## Explicitly authorized disposable-tree corruption test
 
