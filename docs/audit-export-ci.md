@@ -337,8 +337,8 @@ startup tests call the real gate with hostile credential/state/trust paths and
 malformed host identity, confirming that none is opened and no runtime is
 constructed after the permitted bounded config read. The
 `container-audit-runtime-off` CI job (in change-gates, not a required check)
-runs these startup/resource/allocation regressions and the feature-on health
-probe. The 10,000-record E2E and local
+runs these startup/resource/allocation regressions, a disabled HTTP service that
+must record nothing, and the feature-on health probe. The 10,000-record E2E and local
 nightly-runner qualification and controlled disposable-tree corruption test pass
 locally. Production Zenoh publication belongs to `zenoh-telemetry-transport-v1`
 (not yet implemented).

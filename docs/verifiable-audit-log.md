@@ -65,6 +65,47 @@ cannot be removed, or a sync to disk fails, the process refuses every later
 audit write until it is restarted, because it can no longer know what is on
 disk.
 
+### What the HTTP service records
+
+With export enabled, the normal HTTP container appends these records itself, as
+`who = "kernel"` and `surface = "kernel"`:
+
+| Action | When | Content |
+|--------|------|---------|
+| `container_start` | Before HTTP binds | `extra`: version, GPU and bus backend (`other` when not a known value) |
+| `model_load` | Once per discovered model, after bind | `model`; `code` 0 serving, -22 (`EINVAL`) rejected at discovery, -8 (`ENOEXEC`) accepted but not loadable |
+| `container_ready` | After the last `model_load` | `extra`: `models_discovered`, `models_serving`, `port` (0 when `SMALLAIOS_PORT` is not a port number) |
+| `http_request_summary` | Every 60 seconds, per route and model that had requests | `extra`: `route`, `model`, `window_start_ns`, `window_end_ns`, `ok`, `client_error`, `server_error`, `aborted`, `latency_us_total`, `latency_us_max` |
+| `container_stop` | On SIGTERM or SIGINT, or when HTTP cannot bind | `extra.reason`: `signal` or `bind_failed`; `code` is the negated bind errno |
+
+- Requests are counted, not recorded one by one. The four outcome counts are
+  exclusive, so their sum is the number of requests; `aborted` means the client
+  left before the whole response was written.
+- `route` is the registered method and path prefix, for example
+  `POST /v1/inference`. `unmatched` covers unknown paths and unparsable
+  requests. `/healthz`, `/readyz` and `/metrics` are not counted.
+- `model` is a model file name found at boot. Any other name in a request, or
+  none, is recorded as `-`.
+- Request and response bodies, prompts, headers, raw paths, client addresses
+  and error messages are never recorded.
+- The default filters export all of these records. If you set
+  `include_actions`, list the ones you want shipped.
+- Inference over the CAN, Zenoh or DDS runners is not summarised.
+
+If `container_start` cannot be written, the container exits before HTTP binds;
+if `model_load` or `container_ready` cannot, it exits before serving. After
+that, the first failed local append stops HTTP service auditing until the
+container is restarted: stderr shows one `audit-export HALT: local audit append
+failed` line and inference keeps running. Restart the container once the
+storage problem is fixed.
+
+Exporter state changes are also logged to stderr, as `audit-export status: …`
+lines. On shutdown the container waits up to 5 seconds for immudb to acknowledge
+`container_stop`; it does not wait when the exporter is halted or retrying, or
+when the filters exclude the record. A `container_start` with no `container_stop`
+since the previous one means the container was killed, crashed, or stopped
+auditing after a local failure.
+
 Two integrity fingerprints are paired in one in-process snapshot on every box:
 
 - **Local**: SHA-3-256 chain head of the audit ring.
@@ -410,7 +451,7 @@ Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
 
 At normal disabled startup, one bounded TOML read is allowed to discover this
 setting. No exporter queue, tap, worker, timer, host identity, token/state/trust
-load, or socket follows. Health-check mode bypasses even that read.
+load, socket, or HTTP service record follows. Health-check mode bypasses even that read.
 
 ## Removing the feature entirely
 
