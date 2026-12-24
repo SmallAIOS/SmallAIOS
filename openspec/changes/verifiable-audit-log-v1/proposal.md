@@ -325,7 +325,11 @@ Merkle tree later without re-doing the export side.
 
 - `mgmt-audit-log` (currently archived): adds the
   `audit_export_attempt` record type and the
-  `immudb_state` record type. **Does not** change the
+  `immudb_state` record type, and container service
+  records (`container_start`, `model_load`,
+  `container_ready`, `http_request_summary`,
+  `container_stop`) from an enabled HTTP container
+  (design D26). **Does not** change the
   SHA-3 chain format, the rotation policy, or the
   on-disk JSONL schema otherwise.
 - `mgmt-zenoh-telemetry`: adds the keyed sub-fields to

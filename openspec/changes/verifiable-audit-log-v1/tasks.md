@@ -83,6 +83,12 @@
 - [x] 8.3 Confirm none of the seven are subject to the denial rate-limit *(`no_verb_clashes_with_deny_burst_or_chain_committed` asserts none begin with `DENY` and none collide with reserved names)*
 - [x] 8.4 Test: exclusion from export still records the local hash-chain entry *(real filesystem-backed Ring → AuditTap → SPSC receiver test preserves the excluded exporter self-record and the next record's chain link, excludes it from the export batch, and replays the durable chain without duplicate writes)*
 
+- [ ] 8.5 Add the `audit_hook` facade (zero-sized when the feature is off) and `http_audit::HttpAudit`, a no-op unless the feature is built and export is enabled (D26)
+- [ ] 8.6 Emit `container_start` before bind and `model_load`/`container_ready` after bind; refuse startup or exit before serving when they cannot be recorded
+- [ ] 8.7 Add the server request observer, model attribution and 60 s `http_request_summary` windows; latch HTTP-mode auditing off after the first local append failure
+- [ ] 8.8 Debounce exporter status to stderr, make the single-owner refusal actionable, document HTTP-mode records, and run the HTTP-mode disabled test by exact name in `container-audit-runtime-off`
+- [ ] 8.9 Add `last_acked_ordinal` to worker status and a bounded (5 s) shutdown drain that never holds the ring lock
+
 ## 9. Fingerprint cross-binding
 
 - [x] 9.1 Extend `smallaios/metrics/audit_fingerprint` payload with `immudb_state` field; default `null` *(actual mgmt schema/source/publisher now project the optional five-field object; real publisher tests cover null/populated, escaping, backward-compatible original fields and exact u64::MAX transaction IDs; all 584 mgmt tests pass)*
@@ -98,6 +104,7 @@
 - [x] 10.3 Second pass: tamper with one record in the immudb tree (via direct manipulation in the test harness) and assert the local verifier surfaces `audit_export_proof_failure` *(two explicitly authorized fresh-fixture live passes; final-source named test passed in 3.24 s. The stopped owned server's authenticated three-leaf AHT was backed up and exactly one bit changed. A real signed tx2→tx3 proof still arrived with unchanged transaction/header but failed consistency verification; production startup emitted exactly one durable proof_failure with reason consistency/code -74, preserved the byte-identical tx2 saved state and halted further export. Both disposable containers are stopped with private backups retained; existing databases were untouched. Independent read-only review found no material issues. Re-run 2026-12-23 at 318f097 with the same result: one changed bit, consistency/code -74, saved state unchanged.)*
 - [x] 10.4 Decide CI cost: every-PR vs nightly (recommend nightly; per-PR runs only the fixture-replay tests) *(documented in `docs/audit-export-ci.md`)*
 - [x] 10.5 Document CI flow in `docs/audit-export-ci.md`
+- [ ] 10.6 Live E2E: HTTP-mode `model_load`, `http_request_summary` and `container_stop` records reach immudb with exact keys and wrapped values across a restart
 
 ## 11. Documentation
 

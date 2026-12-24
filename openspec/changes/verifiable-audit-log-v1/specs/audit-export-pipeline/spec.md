@@ -137,3 +137,7 @@ An operator MAY remove items from `exclude_actions` at their own risk; the docum
 - **AND** that action is in `exclude_actions`
 - **THEN** the batcher SHALL skip it
 - **AND** SHALL NOT include it in any subsequent `VerifiableSet`
+
+#### Scenario: Container service records are exported by default
+- **WHEN** the default `exclude_actions` is in effect and the HTTP container appends `container_start`, `model_load` or `http_request_summary`
+- **THEN** those records SHALL pass the record filter and be eligible for export
