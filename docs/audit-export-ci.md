@@ -200,7 +200,7 @@ and requires each to report exactly one passed test and its sanitized marker:
 - `http_service_records_reach_immudb_across_restart`: the HTTP service test
   below;
 - `rotated_log_exports_every_record_once`: with a test-only size limit of
-  48 KiB, the local log rotates several times while 500 logins are exported, with
+  40 KiB, the local log rotates several times while 500 logins are exported, with
   an exporter restart in between. Every login and every rotation record must
   reach a new database once, with the number and value of the local files;
 - `production_export_survives_server_restart`: the server-restart test below,

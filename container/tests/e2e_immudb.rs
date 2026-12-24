@@ -1888,7 +1888,7 @@ fn rotated_records(data: &Path) -> Vec<(u64, String, Json)> {
 #[ignore = "requires explicitly provisioned pinned local immudb TLS fixture"]
 fn rotated_log_exports_every_record_once() {
     const PHASE: usize = 250;
-    audit_export_runtime::rotate_logs_at(48 * 1024);
+    audit_export_runtime::rotate_logs_at(40 * 1024);
     let port = input("SMALLAIOS_AUDIT_E2E_PORT");
     let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
     let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
