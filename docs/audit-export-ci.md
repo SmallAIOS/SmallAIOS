@@ -66,7 +66,7 @@ notifications; delivery follows repository/account notification settings.
 
 ### Hosted runs
 
-All three runs were started manually on 2026-12-24 (`workflow_dispatch`, GitHub-hosted
+All four runs were started manually on 2026-12-24 (`workflow_dispatch`, GitHub-hosted
 Linux, rootful Docker) and passed:
 
 | Run | Commit | Covered |
@@ -74,6 +74,7 @@ Linux, rootful Docker) and passed:
 | [51512493961](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51512493961) | `d3ec3fd` | Runner self-test, lifecycle test, both entry-limit tests, 10,000-record soak with the upstream auditor |
 | [51515403812](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51515403812) | `5f6023c` | The same, plus the HTTP service test |
 | [51532051659](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51532051659) | `f917a83` | The same, plus the server-restart test |
+| [51625429867](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51625429867) | `5dde2f2` | The same, plus the log-rotation test |
 
 The tamper test is not part of the workflow.
 
@@ -212,8 +213,7 @@ records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
 before the soak. All six tests passed locally on 2026-12-24 (macOS, emulated
-linux/amd64 containers). The hosted runs above predate the log-rotation test;
-the other five passed in the latest one.
+linux/amd64 containers), and in the latest hosted run above.
 
 ### HTTP service records
 
