@@ -444,20 +444,54 @@ impl GraniteConfig {
         Ok(cfg)
     }
 
+    /// Most decoder layers a configuration may declare.
+    pub const MAX_LAYERS: usize = 1024;
+    /// Largest `hidden_size`, `intermediate_size` or `vocab_size`.
+    pub const MAX_WIDTH: usize = 1 << 24;
+    /// Largest `max_position_embeddings`.
+    pub const MAX_POSITIONS: usize = 1 << 20;
+    /// Most entries in one rotary table
+    /// (`max_position_embeddings * head_dim / 2`).
+    pub const MAX_ROTARY_ENTRIES: usize = 1 << 26;
+
     /// Check structural invariants; each error names the field.
+    ///
+    /// Sizes also have upper limits, far above any published Granite
+    /// model: `config.json` is untrusted, and the loader allocates from
+    /// these values, so an absurd one must be an error here rather than
+    /// an overflow or an allocation failure later.
     pub fn validate(&self) -> Result<(), LoaderError> {
         let invalid = |msg: String| Err(LoaderError::InvalidConfig(msg));
-        for (name, value) in [
-            ("num_hidden_layers", self.num_hidden_layers),
-            ("hidden_size", self.hidden_size),
-            ("intermediate_size", self.intermediate_size),
-            ("num_attention_heads", self.num_attention_heads),
-            ("num_key_value_heads", self.num_key_value_heads),
-            ("vocab_size", self.vocab_size),
-            ("max_position_embeddings", self.max_position_embeddings),
+        for (name, value, max) in [
+            (
+                "num_hidden_layers",
+                self.num_hidden_layers,
+                Self::MAX_LAYERS,
+            ),
+            ("hidden_size", self.hidden_size, Self::MAX_WIDTH),
+            ("intermediate_size", self.intermediate_size, Self::MAX_WIDTH),
+            (
+                "num_attention_heads",
+                self.num_attention_heads,
+                Self::MAX_WIDTH,
+            ),
+            (
+                "num_key_value_heads",
+                self.num_key_value_heads,
+                Self::MAX_WIDTH,
+            ),
+            ("vocab_size", self.vocab_size, Self::MAX_WIDTH),
+            (
+                "max_position_embeddings",
+                self.max_position_embeddings,
+                Self::MAX_POSITIONS,
+            ),
         ] {
             if value == 0 {
                 return invalid(format!("{name} must be > 0"));
+            }
+            if value > max {
+                return invalid(format!("{name} ({value}) exceeds the limit of {max}"));
             }
         }
         if !self.hidden_size.is_multiple_of(self.num_attention_heads) {
@@ -485,6 +519,17 @@ impl GraniteConfig {
             return invalid(format!(
                 "head_dim ({}) must be even for rotary embeddings",
                 self.head_dim
+            ));
+        }
+        // Both factors are bounded above, so this cannot overflow.
+        let rotary_entries = self.max_position_embeddings * (self.head_dim / 2);
+        if rotary_entries > Self::MAX_ROTARY_ENTRIES {
+            return invalid(format!(
+                "max_position_embeddings ({}) with head_dim ({}) needs rotary tables of \
+                 {rotary_entries} entries, over the limit of {}",
+                self.max_position_embeddings,
+                self.head_dim,
+                Self::MAX_ROTARY_ENTRIES
             ));
         }
         for (name, value) in [
@@ -1478,6 +1523,45 @@ mod tests {
                 other => panic!("{key}={value}: unexpected {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn granite_oversized_values_report_the_field() {
+        // Sizes no model has, including ones that saturate `usize`.
+        for (key, value) in [
+            ("max_position_embeddings", "1e15"),
+            ("max_position_embeddings", "1e19"),
+            ("max_position_embeddings", "1048577"),
+            ("num_hidden_layers", "1e12"),
+            ("num_hidden_layers", "1025"),
+            ("hidden_size", "1e18"),
+            ("intermediate_size", "1e12"),
+            ("vocab_size", "16777217"),
+            ("num_key_value_heads", "1e19"),
+        ] {
+            let err = GraniteConfig::from_json(&granite_with(key, Some(value))).unwrap_err();
+            assert!(
+                matches!(&err, LoaderError::InvalidConfig(m)
+                    if m.contains(key) && m.contains("limit")),
+                "{key}={value}: {err:?}"
+            );
+        }
+
+        // The limits themselves are accepted.
+        let mut cfg = GraniteConfig::from_json(GRANITE_FIXTURE).unwrap();
+        cfg.max_position_embeddings = GraniteConfig::MAX_POSITIONS;
+        cfg.num_hidden_layers = GraniteConfig::MAX_LAYERS;
+        cfg.vocab_size = GraniteConfig::MAX_WIDTH;
+        cfg.validate().unwrap();
+
+        // Each in range, but the rotary tables they imply are not.
+        cfg.head_dim = 256;
+        cfg.hidden_size = cfg.num_attention_heads * 256;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(&err, LoaderError::InvalidConfig(m) if m.contains("rotary tables")),
+            "{err:?}"
+        );
     }
 
     #[test]

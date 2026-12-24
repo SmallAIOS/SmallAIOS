@@ -102,11 +102,30 @@ pub struct GenerationLoop<'a, D: DecoderStep + ?Sized> {
     tokenizer: &'a Tokenizer,
 }
 
-/// Length of the longest prefix of `bytes` that is valid UTF-8.
-fn valid_utf8_len(bytes: &[u8]) -> usize {
-    match core::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        Err(e) => e.valid_up_to(),
+/// Settle the bytes after `from` (itself a character boundary) and
+/// return the length of the prefix of `bytes` that is valid UTF-8.
+///
+/// A byte sequence that can never become a character is replaced, in
+/// place, by U+FFFD — the same substitution `String::from_utf8_lossy`
+/// makes — so that the text after it can still be emitted. Only an
+/// incomplete character at the very end, which later bytes may
+/// complete, is left as it is and excluded from the returned length.
+fn settle_utf8(bytes: &mut Vec<u8>, from: usize) -> usize {
+    let mut start = from.min(bytes.len());
+    loop {
+        match core::str::from_utf8(&bytes[start..]) {
+            Ok(_) => return bytes.len(),
+            Err(e) => {
+                let bad = start + e.valid_up_to();
+                match e.error_len() {
+                    None => return bad,
+                    Some(len) => {
+                        bytes.splice(bad..bad + len, "\u{FFFD}".bytes());
+                        start = bad + "\u{FFFD}".len();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -151,8 +170,9 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
     ///
     /// `on_text` returns whether to keep going. Returning `false` ends
     /// generation before the next token is computed, with
-    /// [`FinishReason::Cancelled`]; the output holds what was produced
-    /// up to that point.
+    /// [`FinishReason::Cancelled`]; `on_text` is not called again and
+    /// the output text holds what had been passed to it up to that
+    /// point.
     pub fn generate(
         &mut self,
         prompt_tokens: &[u32],
@@ -173,6 +193,9 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
         let mut tokens: Vec<u32> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let mut emitted = 0usize;
+        // Whether any byte has been decoded yet: the tokenizer drops a
+        // leading word-boundary space only at the start of the text.
+        let mut started = false;
         let mut completion_tokens = 0usize;
         let mut finish = FinishReason::MaxTokens;
         let mut stop_sequence: Option<String> = None;
@@ -191,7 +214,9 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
                     break;
                 }
                 tokens.push(next);
-                bytes.extend_from_slice(&self.tokenizer.decode_bytes(&[next], true));
+                let piece = self.tokenizer.decode_bytes_at(&[next], true, !started);
+                started |= !piece.is_empty();
+                bytes.extend_from_slice(&piece);
 
                 // Stop-sequence check. A match can start no earlier than
                 // (longest stop − 1) bytes before the text already emitted.
@@ -211,7 +236,7 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
                 }
 
                 // Emit what is complete and cannot begin a stop sequence.
-                let valid = valid_utf8_len(&bytes);
+                let valid = settle_utf8(&mut bytes, emitted);
                 let safe =
                     valid - held_back(&bytes[..valid], &stops).min(valid - emitted.min(valid));
                 if safe > emitted {
@@ -249,8 +274,13 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
             }
         }
 
-        // Flush the tail. Incomplete trailing bytes become U+FFFD.
-        let tail = String::from_utf8_lossy(&bytes[emitted..]).into_owned();
+        // Flush the tail. Incomplete trailing bytes become U+FFFD. A
+        // caller that cancelled gets nothing further.
+        let tail = if finish == FinishReason::Cancelled {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&bytes[emitted..]).into_owned()
+        };
         if !tail.is_empty() {
             on_text(&tail);
         }
@@ -384,6 +414,144 @@ mod tests {
         assert_eq!(pieces, ["a", "b"]);
         // No token was computed after the callback declined.
         assert_eq!(model.stepped, [u32::from(b'a')]);
+    }
+
+    /// A Metaspace tokenizer that prepends the word-boundary marker.
+    /// ids: 0 `<unk>`, 1 `▁Hello`, 2 `▁world`, 3 `!`, 4 `▁`; 256 `<eos>`.
+    fn metaspace_tokenizer() -> Tokenizer {
+        Tokenizer::from_json(
+            "{\"added_tokens\":[{\"id\":256,\"content\":\"<eos>\",\"special\":true}],\
+             \"pre_tokenizer\":{\"type\":\"Metaspace\",\"prepend_scheme\":\"always\"},\
+             \"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"vocab\":{\"<unk>\":0,\
+             \"\u{2581}Hello\":1,\"\u{2581}world\":2,\"!\":3,\"\u{2581}\":4},\"merges\":[]}}",
+        )
+        .unwrap()
+    }
+
+    fn run_with(
+        tok: &Tokenizer,
+        script: &[u32],
+        cfg: &GenerationConfig,
+    ) -> (GenerationOutput, Vec<String>) {
+        let mut model = Scripted::new(script);
+        let mut pieces = Vec::new();
+        let out = GenerationLoop::new(&mut model, tok)
+            .generate(&[1], cfg, &mut |p| {
+                pieces.push(p.to_string());
+                true
+            })
+            .unwrap();
+        assert_eq!(pieces.concat(), out.text);
+        (out, pieces)
+    }
+
+    #[test]
+    fn metaspace_tokens_keep_their_word_boundaries() {
+        let tok = metaspace_tokenizer();
+        let (out, pieces) = run_with(&tok, &[1, 2, 3, 4, 2, EOS], &config(16, &[]));
+        assert_eq!(out.text, "Hello world!  world");
+        assert_eq!(out.text, tok.decode(&out.tokens, true));
+        assert_eq!(pieces, ["Hello", " world", "!", " ", " world"]);
+
+        // Only the very first space is dropped, also after a token that
+        // decodes to nothing (id 100 is not in the vocabulary).
+        let (out, _) = run_with(&tok, &[100, 2, 2, EOS], &config(16, &[]));
+        assert_eq!(out.text, "world world");
+        assert_eq!(out.text, tok.decode(&out.tokens, true));
+    }
+
+    #[test]
+    fn stop_sequence_with_a_space_matches_metaspace_output() {
+        let tok = metaspace_tokenizer();
+        let (out, _) = run_with(&tok, &[1, 2, 2, EOS], &config(16, &["Hello world"]));
+        assert_eq!(out.finish_reason, FinishReason::StopSequence);
+        assert_eq!(out.text, "");
+        let (out, _) = run_with(&tok, &[1, 1, 2, 2, EOS], &config(16, &["o w"]));
+        assert_eq!(out.finish_reason, FinishReason::StopSequence);
+        assert_eq!(out.text, "Hello Hell");
+    }
+
+    #[test]
+    fn invalid_bytes_do_not_stall_streaming() {
+        // A lone 0xFF, a stray continuation byte, and a lead byte
+        // followed by ASCII can never become characters.
+        for bad in [&[0xFFu32][..], &[0x80], &[0xC3, b'x' as u32]] {
+            let mut script = vec![b'a' as u32];
+            script.extend_from_slice(bad);
+            script.extend(core::iter::repeat_n(b'b' as u32, 300));
+            script.push(EOS);
+            let tok = byte_tokenizer();
+            let (out, pieces) = run_with(&tok, &script, &config(512, &[]));
+            assert_eq!(out.text, tok.decode(&out.tokens, true), "{bad:?}");
+            assert!(out.text.starts_with("a\u{FFFD}"));
+            assert_eq!(out.text.matches('b').count(), 300);
+            // Text keeps flowing token by token after the bad byte.
+            assert!(pieces.len() >= 300, "{bad:?}: {} pieces", pieces.len());
+            assert!(pieces.iter().all(|p| p.len() <= 4));
+        }
+    }
+
+    #[test]
+    fn callback_can_cancel_after_an_invalid_byte() {
+        let tok = byte_tokenizer();
+        let mut script = vec![b'a' as u32, 0xFF];
+        script.extend(core::iter::repeat_n(b'b' as u32, 50));
+        let mut model = Scripted::new(&script);
+        let mut calls = 0;
+        let out = GenerationLoop::new(&mut model, &tok)
+            .generate(&[1], &config(64, &[]), &mut |_| {
+                calls += 1;
+                calls < 4
+            })
+            .unwrap();
+        assert_eq!(out.finish_reason, FinishReason::Cancelled);
+        assert_eq!(out.text, "a\u{FFFD}bb");
+        assert_eq!(model.stepped.len(), 3);
+    }
+
+    #[test]
+    fn incomplete_character_is_still_held_back() {
+        // 0xE2 0x98 0x95 is '☕': nothing is emitted until it completes.
+        let tok = byte_tokenizer();
+        let (out, pieces) = run_with(&tok, &[0xE2, 0x98, 0x95, b'!' as u32, EOS], &config(8, &[]));
+        assert_eq!(out.text, "☕!");
+        assert_eq!(pieces, ["☕", "!"]);
+        // An invalid byte directly before an incomplete character.
+        let (out, pieces) = run_with(&tok, &[0xFF, 0xE2, 0x98, 0x95, EOS], &config(8, &[]));
+        assert_eq!(out.text, "\u{FFFD}☕");
+        assert_eq!(pieces, ["\u{FFFD}", "☕"]);
+    }
+
+    #[test]
+    fn nothing_is_emitted_after_the_callback_cancels() {
+        // "a" is held back as a possible start of "abc"; the second "a"
+        // releases the first, and the callback then declines.
+        let tok = byte_tokenizer();
+        let mut model = Scripted::text("aaaa");
+        let mut pieces = Vec::new();
+        let out = GenerationLoop::new(&mut model, &tok)
+            .generate(&[1], &config(16, &["abc"]), &mut |p| {
+                pieces.push(p.to_string());
+                false
+            })
+            .unwrap();
+        assert_eq!(out.finish_reason, FinishReason::Cancelled);
+        assert_eq!(pieces, ["a"]);
+        assert_eq!(out.text, "a");
+        assert_eq!(out.tokens.len(), 2);
+
+        // A partial character is not flushed as U+FFFD either.
+        let mut model = Scripted::new(&[b'a' as u32, b'b' as u32, 0xE2, EOS]);
+        let mut pieces = Vec::new();
+        let out = GenerationLoop::new(&mut model, &tok)
+            .generate(&[1], &config(16, &["bcd"]), &mut |p| {
+                pieces.push(p.to_string());
+                false
+            })
+            .unwrap();
+        assert_eq!(out.finish_reason, FinishReason::Cancelled);
+        assert_eq!(pieces, ["a"]);
+        assert_eq!(out.text, "a");
     }
 
     fn run(model: &mut Scripted, cfg: &GenerationConfig) -> (GenerationOutput, Vec<String>) {

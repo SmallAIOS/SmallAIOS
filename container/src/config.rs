@@ -178,12 +178,28 @@ impl MemoryBudget {
 
     /// Refuses a model of `model_size` bytes that exceeds the budget.
     pub fn check_model(&self, model_size: u64, available_ram: u64) -> Result<(), ContainerError> {
+        self.check_model_with_loaded(model_size, 0, available_ram)
+    }
+
+    /// Refuses a model of `model_size` bytes that, together with the
+    /// `loaded_bytes` of models already accepted, exceeds the budget.
+    ///
+    /// The budget is one figure for the whole process: every accepted
+    /// model stays in memory, so each further model has only what the
+    /// earlier ones left.
+    pub fn check_model_with_loaded(
+        &self,
+        model_size: u64,
+        loaded_bytes: u64,
+        available_ram: u64,
+    ) -> Result<(), ContainerError> {
         let budget = self.model_budget(available_ram);
-        if model_size > budget {
+        if loaded_bytes.saturating_add(model_size) > budget {
             return Err(ContainerError::ModelTooLarge {
                 model_size,
                 budget,
                 available_ram,
+                loaded_bytes,
             });
         }
         Ok(())
@@ -537,6 +553,7 @@ mod tests {
                 model_size: 140 * GIB,
                 budget: limit,
                 available_ram: 16 * GIB,
+                loaded_bytes: 0,
             }
         );
         let text = alloc::format!("{}", err);
@@ -544,6 +561,42 @@ mod tests {
         assert!(text.contains("16384 MiB available"), "{}", text);
         assert!(text.contains("SMALLAIOS_MAX_MODEL_MB"), "{}", text);
         assert!(budget.check_model(limit + 1, 16 * GIB).is_err());
+    }
+
+    #[test]
+    fn budget_counts_models_already_accepted() {
+        let budget = MemoryBudget::default();
+        let limit = budget.model_budget(10 * GIB); // 8 GiB
+        assert_eq!(
+            budget.check_model_with_loaded(3 * GIB, 5 * GIB, 10 * GIB),
+            Ok(())
+        );
+        // 7 GiB fits on its own but not after 5 GiB of other models.
+        assert_eq!(budget.check_model(7 * GIB, 10 * GIB), Ok(()));
+        let err = budget
+            .check_model_with_loaded(7 * GIB, 5 * GIB, 10 * GIB)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ContainerError::ModelTooLarge {
+                model_size: 7 * GIB,
+                budget: limit,
+                available_ram: 10 * GIB,
+                loaded_bytes: 5 * GIB,
+            }
+        );
+        let text = alloc::format!("{}", err);
+        assert!(
+            text.contains("5120 MiB of models already accepted"),
+            "{}",
+            text
+        );
+        // The running total cannot wrap round to a small number.
+        assert!(budget
+            .check_model_with_loaded(u64::MAX, u64::MAX, 10 * GIB)
+            .is_err());
+        // No limit at all: nothing to refuse.
+        assert_eq!(budget.check_model_with_loaded(GIB, u64::MAX, 0), Ok(()));
     }
 
     #[test]

@@ -55,6 +55,9 @@ pub enum ContainerError {
         budget: u64,
         /// Memory the budget was derived from (`0` when unknown).
         available_ram: u64,
+        /// Weights of the models already accepted against the same
+        /// budget (`0` when this model is too large on its own terms).
+        loaded_bytes: u64,
     },
 }
 
@@ -73,14 +76,29 @@ impl fmt::Display for ContainerError {
                 model_size,
                 budget,
                 available_ram,
-            } => write!(
-                f,
-                "model too large: {} MiB exceeds the {} MiB memory budget ({} MiB available); \
-                 raise SMALLAIOS_MAX_MODEL_MB to override",
-                model_size.div_ceil(1 << 20),
-                budget >> 20,
-                available_ram >> 20
-            ),
+                loaded_bytes,
+            } => {
+                write!(f, "model too large: {} MiB ", model_size.div_ceil(1 << 20))?;
+                if *loaded_bytes == 0 {
+                    write!(f, "exceeds the {} MiB memory budget", budget >> 20)?;
+                } else {
+                    // The model may fit on its own: say what took the room.
+                    write!(
+                        f,
+                        "does not fit in the {} MiB memory budget with {} MiB of models \
+                         already accepted",
+                        budget >> 20,
+                        loaded_bytes.div_ceil(1 << 20)
+                    )?;
+                }
+                // `0` is "unknown", not "no memory".
+                if *available_ram == 0 {
+                    write!(f, " (available memory unknown)")?;
+                } else {
+                    write!(f, " ({} MiB available)", available_ram >> 20)?;
+                }
+                write!(f, "; raise SMALLAIOS_MAX_MODEL_MB to override")
+            }
         }
     }
 }
@@ -124,6 +142,38 @@ mod tests {
         assert_eq!(
             format!("{}", ContainerError::InvalidManifest("bad".into())),
             "invalid manifest: bad"
+        );
+    }
+
+    #[test]
+    fn model_too_large_display() {
+        const MIB: u64 = 1 << 20;
+        let too_large = |available_ram, loaded_bytes| {
+            ContainerError::ModelTooLarge {
+                model_size: 96 * MIB,
+                budget: 64 * MIB,
+                available_ram,
+                loaded_bytes,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            too_large(80 * MIB, 0),
+            "model too large: 96 MiB exceeds the 64 MiB memory budget (80 MiB available); \
+             raise SMALLAIOS_MAX_MODEL_MB to override"
+        );
+        // Unknown available memory is not reported as "0 MiB available".
+        assert_eq!(
+            too_large(0, 0),
+            "model too large: 96 MiB exceeds the 64 MiB memory budget \
+             (available memory unknown); raise SMALLAIOS_MAX_MODEL_MB to override"
+        );
+        // Refused because of what was accepted before it.
+        assert_eq!(
+            too_large(80 * MIB, 40 * MIB),
+            "model too large: 96 MiB does not fit in the 64 MiB memory budget with 40 MiB \
+             of models already accepted (80 MiB available); raise SMALLAIOS_MAX_MODEL_MB \
+             to override"
         );
     }
 

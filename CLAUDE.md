@@ -299,7 +299,7 @@ from environment variables:
 | `SMALLAIOS_MODEL_DIR` | path | Directory of ONNX models to load at boot |
 | `SMALLAIOS_PORT` | port | HTTP listen port (default `8080`) |
 | `SMALLAIOS_GPU_BACKEND` | `cpu`, `cuda`, ... | Inference backend |
-| `SMALLAIOS_MAX_MODEL_MB` | megabytes | Largest model accepted at load (default: 80% of available memory; `0` = default) |
+| `SMALLAIOS_MAX_MODEL_MB` | megabytes | Memory budget for model weights at load, cumulative across models (default: 80% of available memory; `0` = default) |
 | `SMALLAIOS_BUS_BACKEND` | `none`, `zenoh`, `dds`, `can` | Optional bus-backed dataflow runner |
 | `SMALLAIOS_CAN_DEVICE` | `loopback`, `mcp2515:<path>`, `axi:<addr>` | CAN controller for `bus_backend=can` |
 | `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference |

@@ -66,3 +66,13 @@ it is approximate.
   alone is roughly 30% of a step.
 - Peak memory is the 672 MiB weight mapping (page cache, shared and
   reclaimable) plus the rotary tables, activations and cache.
+
+## Update 2026-12-24
+
+After the review fixes on the same branch, prefill computes the output
+projection for the last position only. One run on the same 4-vCPU
+machine class, same build profile and prompt: prefill 37 tokens in
+4.08 s (9.1 tokens/s), decode 7 tokens in about 2.34 s (3.0 tokens/s),
+peak resident memory 722 MiB, worst logit delta 0.0003, same answer.
+The table above is the original M0 measurement and was not re-run in
+full.

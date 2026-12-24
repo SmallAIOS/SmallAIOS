@@ -14,7 +14,7 @@ use crate::operators::expf_approx;
 /// Sampling parameters for one generation request.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
-    /// Logit divisor. `0.0` (or less) selects the arg-max token.
+    /// Logit divisor. `0.0` (or less, or NaN) selects the arg-max token.
     pub temperature: f32,
     /// Keep only the `k` most likely tokens. `0` disables the filter.
     pub top_k: usize,
@@ -101,8 +101,19 @@ impl Sampler {
     /// The candidate set after temperature, top-k and top-p, as
     /// `(token id, probability)` sorted by descending probability and
     /// renormalized to sum to 1. Empty if no logit is usable.
+    ///
+    /// A temperature that is not a positive number (zero, negative or
+    /// NaN) leaves the arg-max token as the only candidate. `+inf`
+    /// logits (an overflow in the model) share all of the probability
+    /// equally between them.
     pub fn candidates(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         let temperature = self.params.temperature;
+        if temperature.is_nan() || temperature <= 0.0 {
+            return Self::argmax(logits)
+                .map(|id| (id, 1.0))
+                .into_iter()
+                .collect();
+        }
         let mut items: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
@@ -123,9 +134,17 @@ impl Sampler {
         }
         // Softmax of logits / temperature, shifted by the maximum.
         let max = items[0].1;
+        if max == f32::INFINITY {
+            // `inf - inf` is NaN; the infinite logits outweigh the rest.
+            items.retain(|item| item.1 == f32::INFINITY);
+        }
         let mut sum = 0.0f32;
         for item in &mut items {
-            let p = expf_approx((item.1 - max) / temperature);
+            let p = if max == f32::INFINITY {
+                1.0
+            } else {
+                expf_approx((item.1 - max) / temperature)
+            };
             item.1 = p;
             sum += p;
         }
@@ -154,7 +173,8 @@ impl Sampler {
     /// Choose the next token from `logits`. `None` if `logits` has no
     /// usable entry.
     pub fn sample(&mut self, logits: &[f32]) -> Option<u32> {
-        if self.params.temperature <= 0.0 {
+        // NaN compares false with everything: treat it like zero.
+        if self.params.temperature.is_nan() || self.params.temperature <= 0.0 {
             return Self::argmax(logits);
         }
         let candidates = self.candidates(logits);
@@ -266,6 +286,47 @@ mod tests {
         let zeros = (0..n).filter(|_| s.sample(&logits) == Some(0)).count();
         let frac = zeros as f32 / n as f32;
         assert!((frac - 0.731).abs() < 0.03, "observed {frac}");
+    }
+
+    #[test]
+    fn infinite_logit_is_always_sampled() {
+        for seed in 0..20 {
+            let mut s = Sampler::new(params(1.0, 0, 1.0, seed));
+            assert_eq!(s.sample(&[f32::INFINITY, 0.0, -5.0]), Some(0));
+            let mut s = Sampler::new(params(0.7, 2, 0.9, seed));
+            assert_eq!(s.sample(&[-5.0, 0.0, f32::INFINITY]), Some(2));
+        }
+        let s = Sampler::new(params(1.0, 0, 1.0, 0));
+        assert_eq!(s.candidates(&[f32::INFINITY, 0.0, -5.0]), vec![(0, 1.0)]);
+        // Several infinite logits share the probability; nothing else does.
+        let c = s.candidates(&[f32::INFINITY, 3.0, f32::INFINITY, f32::NAN]);
+        assert_eq!(c, vec![(0, 0.5), (2, 0.5)]);
+        let mut s = Sampler::new(params(1.0, 0, 1.0, 11));
+        let mut seen = [0usize; 4];
+        for _ in 0..200 {
+            seen[s
+                .sample(&[f32::INFINITY, 3.0, f32::INFINITY, f32::NAN])
+                .unwrap() as usize] += 1;
+        }
+        assert!(seen[0] > 50 && seen[2] > 50 && seen[1] == 0 && seen[3] == 0);
+    }
+
+    #[test]
+    fn nan_temperature_is_greedy() {
+        for seed in 0..20 {
+            let mut s = Sampler::new(params(f32::NAN, 0, 1.0, seed));
+            assert_eq!(s.sample(&[5.0, 0.0, -5.0]), Some(0));
+            assert_eq!(s.sample(&[0.0, f32::NAN, 7.0]), Some(2));
+        }
+        // The candidate set agrees with what `sample` does.
+        for t in [f32::NAN, 0.0, -1.0] {
+            let s = Sampler::new(params(t, 0, 1.0, 0));
+            assert_eq!(s.candidates(&[5.0, 9.0, -5.0]), vec![(1, 1.0)]);
+            assert!(s.candidates(&[f32::NAN]).is_empty());
+        }
+        // An infinite temperature is a uniform choice, not an error.
+        let c = Sampler::new(params(f32::INFINITY, 0, 1.0, 0)).candidates(&[5.0, 9.0]);
+        assert!(c.iter().all(|x| (x.1 - 0.5).abs() < 1e-6));
     }
 
     #[test]

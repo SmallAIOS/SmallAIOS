@@ -53,7 +53,9 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{BuiltGraph, GraniteConfig, GraniteMlp, GraphBuilder, LoaderError, WeightSource};
+use super::{
+    BuiltGraph, GraniteConfig, GraniteMlp, GraphBuilder, LoaderError, TensorView, WeightSource,
+};
 use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
 use crate::tensor::{bf16_to_f32, DataType};
 
@@ -63,6 +65,10 @@ pub const INPUT_IDS: &str = "input_ids";
 pub const LOGITS: &str = "logits";
 const EMBED: &str = "model.embed_tokens.weight";
 const LM_HEAD: &str = "lm_head.weight";
+/// Name of the final normalisation weight. The one node that reads it
+/// starts the output head: from there on (normalisation, output
+/// projection, logits scaling) every position is computed independently.
+pub const FINAL_NORM: &str = "model.norm.weight";
 
 /// Name of layer `i`'s cached-keys graph input.
 pub fn past_key_name(layer: usize) -> String {
@@ -89,7 +95,12 @@ pub fn present_value_name(layer: usize) -> String {
 /// Fails with [`LoaderError::TensorNotFound`] naming the first weight
 /// the architecture needs that the source lacks, and with
 /// [`LoaderError::InvalidConfig`] when a weight's shape disagrees with
-/// the configuration.
+/// the configuration or its data is not exactly the size its shape and
+/// type imply.
+///
+/// Nothing sized by the configuration alone is allocated until every
+/// weight has been checked against it; the configuration's own limits
+/// ([`GraniteConfig::validate`]) bound what little is built before.
 pub fn build_granite_graph(
     config: &GraniteConfig,
     weights: &dyn WeightSource,
@@ -119,11 +130,6 @@ pub fn build_granite_graph(
         config.residual_multiplier,
     )?;
     add_scalar(&mut b, "granite.logits_scaling", config.logits_scaling)?;
-    let half = config.head_dim / 2;
-    let (cos, sin) = rope_tables(config.max_position_embeddings, half, config.rope_theta);
-    let table_dims = vec![config.max_position_embeddings as i64, half as i64];
-    b.add_initializer("rope.cos".to_string(), f32_tensor(table_dims.clone(), &cos))?;
-    b.add_initializer("rope.sin".to_string(), f32_tensor(table_dims, &sin))?;
 
     // Embedding.
     external(&mut b, weights, EMBED, &[vocab, hidden])?;
@@ -280,8 +286,8 @@ pub fn build_granite_graph(
         x = b.add(&r1, &mlp);
     }
 
-    norm_weight(&mut b, weights, "model.norm.weight", hidden)?;
-    let normed = b.rms_norm(&x, "model.norm.weight", config.rms_norm_eps);
+    norm_weight(&mut b, weights, FINAL_NORM, hidden)?;
+    let normed = b.rms_norm(&x, FINAL_NORM, config.rms_norm_eps);
     // A checkpoint without `lm_head.weight` ties it to the embedding.
     let head = if weights.tensor_view(LM_HEAD).is_some() {
         external(&mut b, weights, LM_HEAD, &[vocab, hidden])?;
@@ -298,6 +304,14 @@ pub fn build_granite_graph(
         vec![LOGITS.to_string()],
     );
 
+    // The rotary tables are sized by the configuration alone, so they
+    // are built last: by now every weight has matched the configuration.
+    let half = config.head_dim / 2;
+    let (cos, sin) = rope_tables(config.max_position_embeddings, half, config.rope_theta)?;
+    let table_dims = vec![config.max_position_embeddings as i64, half as i64];
+    b.add_initializer("rope.cos".to_string(), f32_tensor(table_dims.clone(), &cos))?;
+    b.add_initializer("rope.sin".to_string(), f32_tensor(table_dims, &sin))?;
+
     b.output(LOGITS)?;
     for layer in 0..config.num_hidden_layers {
         b.output(&present_key_name(layer))?;
@@ -311,8 +325,48 @@ fn linear(b: &mut GraphBuilder, x: &str, weight: &str) -> String {
     b.gemm(x, weight, None, 1.0, 0.0, false, true)
 }
 
+/// Bytes per element of a weight type the decoder reads.
+fn float_width(name: &str, dtype: DataType) -> Result<usize, LoaderError> {
+    match dtype {
+        DataType::BFloat16 => Ok(2),
+        DataType::Float => Ok(4),
+        other => Err(LoaderError::UnsupportedDtype(format!(
+            "tensor '{name}' is {}, expected bfloat16 or float32",
+            other.name()
+        ))),
+    }
+}
+
+/// Check that a tensor's data is exactly as long as its shape and type
+/// imply. The kernels index the data by shape, so a tensor that passes
+/// can be read without a bounds failure.
+fn check_extent(name: &str, view: &TensorView<'_>) -> Result<(), LoaderError> {
+    let width = float_width(name, view.dtype)?;
+    let expected = view
+        .shape
+        .iter()
+        .try_fold(width, |bytes, &dim| {
+            bytes.checked_mul(usize::try_from(dim).ok()?)
+        })
+        .ok_or_else(|| {
+            LoaderError::InvalidConfig(format!(
+                "tensor '{name}' has an unusable shape {:?}",
+                view.shape
+            ))
+        })?;
+    if view.data.len() != expected {
+        return Err(LoaderError::InvalidConfig(format!(
+            "tensor '{name}' holds {} bytes, its shape {:?} and type imply {expected}",
+            view.data.len(),
+            view.shape
+        )));
+    }
+    Ok(())
+}
+
 /// Declare a large weight that stays in the weight source, checking it
-/// exists with the expected shape and a supported float type.
+/// exists with the expected shape, a supported float type and exactly
+/// the data its shape implies.
 fn external(
     b: &mut GraphBuilder,
     weights: &dyn WeightSource,
@@ -328,12 +382,7 @@ fn external(
             view.shape, dims
         )));
     }
-    if !matches!(view.dtype, DataType::BFloat16 | DataType::Float) {
-        return Err(LoaderError::UnsupportedDtype(format!(
-            "tensor '{name}' is {}, expected bfloat16 or float32",
-            view.dtype.name()
-        )));
-    }
+    check_extent(name, &view)?;
     b.add_external_initializer(name.to_string(), view.dtype, dims.to_vec())
 }
 
@@ -355,19 +404,14 @@ fn norm_weight(
             view.shape
         )));
     }
-    let values = match view.dtype {
-        DataType::BFloat16 => bf16_to_f32(view.data),
-        DataType::Float => view
-            .data
+    check_extent(name, &view)?;
+    let values = if view.dtype == DataType::BFloat16 {
+        bf16_to_f32(view.data)
+    } else {
+        view.data
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        other => {
-            return Err(LoaderError::UnsupportedDtype(format!(
-                "tensor '{name}' is {}, expected bfloat16 or float32",
-                other.name()
-            )))
-        }
+            .collect()
     };
     b.add_initializer(name.to_string(), f32_tensor(vec![len], &values))
 }
@@ -408,9 +452,20 @@ fn float_attr(name: &str, value: f32) -> AttributeProto {
 ///
 /// Computed in `f64` so the tables are correctly rounded `f32`; this
 /// module only exists with `std`, so the real functions are available.
-fn rope_tables(max_positions: usize, half: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
-    let mut cos = Vec::with_capacity(max_positions * half);
-    let mut sin = Vec::with_capacity(max_positions * half);
+///
+/// Fails rather than overflow when the table size does not fit.
+fn rope_tables(
+    max_positions: usize,
+    half: usize,
+    theta: f32,
+) -> Result<(Vec<f32>, Vec<f32>), LoaderError> {
+    let entries = max_positions.checked_mul(half).ok_or_else(|| {
+        LoaderError::InvalidConfig(format!(
+            "rotary table of {max_positions} positions by {half} frequencies is too large"
+        ))
+    })?;
+    let mut cos = Vec::with_capacity(entries);
+    let mut sin = Vec::with_capacity(entries);
     let inv_freq: Vec<f64> = (0..half)
         .map(|i| 1.0 / f64::from(theta).powf(i as f64 / half as f64))
         .collect();
@@ -421,7 +476,7 @@ fn rope_tables(max_positions: usize, half: usize, theta: f32) -> (Vec<f32>, Vec<
             sin.push(angle.sin() as f32);
         }
     }
-    (cos, sin)
+    Ok((cos, sin))
 }
 
 #[cfg(test)]
@@ -467,11 +522,15 @@ pub(crate) mod tests {
     }
 
     /// A weight source with the names, types and shapes of the pinned
-    /// checkpoint (`tests/fixtures/granite-4.0-350m/tensors.json`) and
-    /// no matrix data: one-dimensional tensors are zeros, the rest are
-    /// empty, which is all the graph builder looks at.
+    /// checkpoint (`tests/fixtures/granite-4.0-350m/tensors.json`).
+    /// Every tensor is zeros of the length its shape implies, all
+    /// served from one shared buffer the size of the largest (the
+    /// allocator hands out untouched zero pages, so this costs no
+    /// resident memory for the matrices nobody reads).
     struct TensorTable {
-        entries: Vec<(String, DataType, Vec<i64>, Vec<u8>)>,
+        /// Name, type, shape and byte length of each tensor.
+        entries: Vec<(String, DataType, Vec<i64>, usize)>,
+        zeros: Vec<u8>,
     }
 
     impl TensorTable {
@@ -495,15 +554,15 @@ pub(crate) mod tests {
                         .iter()
                         .map(|d| d.as_f64().unwrap() as i64)
                         .collect();
-                    let data = if shape.len() == 1 {
-                        vec![0u8; shape[0] as usize * 2]
-                    } else {
-                        Vec::new()
-                    };
-                    (name.clone(), dtype, shape, data)
+                    let bytes = shape.iter().product::<i64>() as usize * 2;
+                    (name.clone(), dtype, shape, bytes)
                 })
-                .collect();
-            TensorTable { entries }
+                .collect::<Vec<_>>();
+            let largest = entries.iter().map(|e| e.3).max().unwrap();
+            TensorTable {
+                entries,
+                zeros: vec![0u8; largest],
+            }
         }
     }
 
@@ -512,10 +571,10 @@ pub(crate) mod tests {
             self.entries
                 .iter()
                 .find(|e| e.0 == name)
-                .map(|(_, dtype, shape, data)| super::super::TensorView {
+                .map(|(_, dtype, shape, bytes)| super::super::TensorView {
                     dtype: *dtype,
                     shape,
-                    data,
+                    data: &self.zeros[..*bytes],
                 })
         }
     }
@@ -751,9 +810,109 @@ pub(crate) mod tests {
         );
     }
 
+    /// A weight source that serves one tensor with different bytes.
+    struct Resized<'a> {
+        inner: &'a SafetensorsFile,
+        name: &'a str,
+        data: &'a [u8],
+    }
+
+    impl WeightSource for Resized<'_> {
+        fn tensor_view<'a>(&'a self, name: &str) -> Option<super::super::TensorView<'a>> {
+            let mut view = self.inner.tensor_view(name)?;
+            if name == self.name {
+                view.data = self.data;
+            }
+            Some(view)
+        }
+    }
+
+    #[test]
+    fn weight_data_must_be_as_long_as_its_shape_implies() {
+        let (config, weights) = fixture();
+        for name in [
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.norm.weight",
+        ] {
+            let full = weights.tensor_view(name).unwrap().data;
+            let longer = [full, &[0u8, 0]].concat();
+            for data in [&full[..0], &full[..full.len() - 2], &longer[..]] {
+                let source = Resized {
+                    inner: &weights,
+                    name,
+                    data,
+                };
+                let err = build_granite_graph(&config, &source).unwrap_err();
+                assert!(
+                    matches!(&err, LoaderError::InvalidConfig(m)
+                        if m.contains(name) && m.contains("bytes")),
+                    "{name} with {} bytes: {err:?}",
+                    data.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negative_dimensions_are_rejected() {
+        let shape = [-4i64, -8];
+        let view = super::super::TensorView {
+            dtype: DataType::BFloat16,
+            shape: &shape,
+            data: &[0u8; 64],
+        };
+        assert!(matches!(
+            check_extent("w", &view),
+            Err(LoaderError::InvalidConfig(m)) if m.contains("unusable shape")
+        ));
+        let int = super::super::TensorView {
+            dtype: DataType::Int64,
+            shape: &[2],
+            data: &[0u8; 16],
+        };
+        assert!(matches!(
+            check_extent("w", &int),
+            Err(LoaderError::UnsupportedDtype(_))
+        ));
+    }
+
+    /// A weight source that fails the test if it is consulted.
+    struct Untouched;
+
+    impl WeightSource for Untouched {
+        fn tensor_view<'a>(&'a self, name: &str) -> Option<super::super::TensorView<'a>> {
+            panic!("'{name}' was read although the configuration is out of range");
+        }
+    }
+
+    #[test]
+    fn oversized_configuration_is_refused_before_anything_is_built() {
+        let (config, _) = fixture();
+        let mut huge = config.clone();
+        huge.max_position_embeddings = 1_000_000_000_000_000;
+        assert!(matches!(
+            build_granite_graph(&huge, &Untouched),
+            Err(LoaderError::InvalidConfig(m)) if m.contains("max_position_embeddings")
+        ));
+        let mut huge = config.clone();
+        huge.num_hidden_layers = 1_000_000_000_000;
+        assert!(matches!(
+            build_granite_graph(&huge, &Untouched),
+            Err(LoaderError::InvalidConfig(m)) if m.contains("num_hidden_layers")
+        ));
+        // Table sizes that do not fit are an error, not an overflow.
+        assert!(matches!(
+            rope_tables(usize::MAX, 2, 10000.0),
+            Err(LoaderError::InvalidConfig(_))
+        ));
+    }
+
     #[test]
     fn rope_tables_match_the_closed_form() {
-        let (cos, sin) = rope_tables(4, 2, 10000.0);
+        let (cos, sin) = rope_tables(4, 2, 10000.0).unwrap();
         // Position 0 is the identity rotation.
         assert_eq!(&cos[..2], [1.0, 1.0]);
         assert_eq!(&sin[..2], [0.0, 0.0]);

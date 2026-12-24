@@ -13,6 +13,53 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Largest request body accepted, in bytes (4 MiB).
+///
+/// A request whose `Content-Length` is larger is answered with
+/// `413 Payload Too Large` before any of its body is read or buffered.
+/// The bound keeps one request from making the server allocate, and the
+/// tokenizer process, an arbitrarily large prompt. Chat prompts are far
+/// smaller; tensor inputs sent to `/v1/inference` as JSON must fit too.
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long one write to a client may block before the connection is
+/// given up, unless changed with [`HttpServer::set_write_timeout`].
+///
+/// The accept loop is single-threaded, so a client that stops reading a
+/// streamed response would otherwise hold the server for good once the
+/// socket's send buffer is full. A timed-out write fails, which cancels
+/// the generation behind a streamed response.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a request could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// The request is not well-formed HTTP, or could not be read.
+    Malformed(String),
+    /// `Content-Length` exceeds [`MAX_BODY_BYTES`]; holds the length
+    /// the client announced.
+    BodyTooLarge(usize),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::Malformed(reason) => f.write_str(reason),
+            RequestError::BodyTooLarge(len) => write!(
+                f,
+                "request body of {} bytes exceeds the {} byte limit",
+                len, MAX_BODY_BYTES
+            ),
+        }
+    }
+}
+
+impl From<String> for RequestError {
+    fn from(reason: String) -> Self {
+        RequestError::Malformed(reason)
+    }
+}
+
 /// A parsed HTTP request.
 #[derive(Debug)]
 pub struct HttpRequest {
@@ -117,6 +164,7 @@ fn status_text(code: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Unknown",
@@ -126,8 +174,9 @@ fn status_text(code: u16) -> &'static str {
 /// Parse an HTTP request from a TCP stream.
 ///
 /// Reads the request line, headers, and body (based on Content-Length).
-/// Returns an error string on malformed requests.
-pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+/// A body longer than [`MAX_BODY_BYTES`] is refused without being read;
+/// anything else that goes wrong is [`RequestError::Malformed`].
+pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, RequestError> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| format!("set_read_timeout: {}", e))?;
@@ -141,12 +190,12 @@ pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .map_err(|e| format!("read request line: {}", e))?;
     let request_line = request_line.trim_end();
     if request_line.is_empty() {
-        return Err("empty request line".into());
+        return Err(String::from("empty request line").into());
     }
 
     let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
     if parts.len() < 2 {
-        return Err(format!("malformed request line: {:?}", request_line));
+        return Err(format!("malformed request line: {:?}", request_line).into());
     }
     let method = parts[0].to_string();
     let path = parts[1].to_string();
@@ -177,6 +226,11 @@ pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     }
 
     // --- Body ---
+    // Checked before the buffer is allocated: the length is the client's
+    // claim, and nothing has been read to back it up yet.
+    if content_length > MAX_BODY_BYTES {
+        return Err(RequestError::BodyTooLarge(content_length));
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader
@@ -212,6 +266,7 @@ pub struct HttpServer {
     listener: TcpListener,
     routes: Vec<Route>,
     shutdown: Arc<AtomicBool>,
+    write_timeout: Duration,
 }
 
 impl HttpServer {
@@ -224,7 +279,15 @@ impl HttpServer {
             listener,
             routes: Vec::new(),
             shutdown,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
         })
+    }
+
+    /// Change how long one write to a client may block (default
+    /// [`DEFAULT_WRITE_TIMEOUT`]). When it elapses the response is
+    /// abandoned and the connection closed. Must not be zero.
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
     }
 
     /// Register a plain function pointer as a route handler.
@@ -253,7 +316,11 @@ impl HttpServer {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
                     // Set blocking for request/response handling.
-                    if stream.set_nonblocking(false).is_err() {
+                    // A write that cannot make progress must fail
+                    // rather than block: this thread serves every route.
+                    if stream.set_nonblocking(false).is_err()
+                        || stream.set_write_timeout(Some(self.write_timeout)).is_err()
+                    {
                         continue;
                     }
                     self.handle_connection(&mut stream);
@@ -273,7 +340,11 @@ impl HttpServer {
     fn handle_connection(&self, stream: &mut TcpStream) {
         let request = match parse_request(stream) {
             Ok(req) => req,
-            Err(_) => {
+            Err(RequestError::BodyTooLarge(_)) => {
+                let _ = HttpResponse::text(413, "Payload Too Large").write_to(stream);
+                return;
+            }
+            Err(RequestError::Malformed(_)) => {
                 let _ = HttpResponse::text(400, "Bad Request").write_to(stream);
                 return;
             }
@@ -394,6 +465,106 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
     }
 
+    #[test]
+    fn oversized_body_is_refused_with_413_before_it_is_read() {
+        fn handler(_req: &HttpRequest) -> HttpResponse {
+            HttpResponse::text(200, "should not reach")
+        }
+        let (addr, shutdown) = start_test_server(vec![("POST", "/echo", handler)]);
+
+        // Only the head is sent. The server must answer from the
+        // announced length alone, without waiting for (or buffering) a
+        // body: a server that tried to read it would sit in its read
+        // timeout and then answer 400.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let head = format!(
+            "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{}",
+            resp
+        );
+
+        // An absurd length must not be allocated either.
+        let resp = send_raw(
+            addr,
+            &format!(
+                "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                usize::MAX
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 413 "), "{}", resp);
+
+        // A body of exactly the limit is still served.
+        let mut req = format!(
+            "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES
+        )
+        .into_bytes();
+        req.resize(req.len() + MAX_BODY_BYTES, b'x');
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(&req).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn client_that_stops_reading_a_stream_does_not_hold_the_server() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server = HttpServer::bind("127.0.0.1:0", shutdown.clone()).unwrap();
+        server.set_write_timeout(Duration::from_millis(200));
+        // Set once the stream body has seen a write fail, which is what
+        // cancels generation in `chat_api::stream_chat`.
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&write_failed);
+        server.route_fn("GET", "/stream", move |_req| {
+            let flag = Arc::clone(&flag);
+            HttpResponse::event_stream(Box::new(move |out: &mut dyn Write| {
+                let event = [b'x'; 16 * 1024];
+                loop {
+                    if let Err(e) = out.write_all(&event) {
+                        flag.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }))
+        });
+        server.route("GET", "/health", |_req| HttpResponse::text(200, "ok"));
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || server.run());
+
+        // Ask for the stream and never read a byte of it.
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"GET /stream HTTP/1.1\r\n\r\n").unwrap();
+
+        // The server must get back to its accept loop. Without a write
+        // timeout it blocks in the stream for as long as `stalled` lives.
+        let mut probe = TcpStream::connect(addr).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        probe.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut probe, &mut resp)
+            .expect("server is still blocked writing to the stalled client");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+        assert!(write_failed.load(Ordering::Relaxed));
+
+        drop(stalled);
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
     // --- HttpResponse unit tests ---
 
     #[test]
@@ -479,6 +650,7 @@ mod tests {
         assert_eq!(status_text(400), "Bad Request");
         assert_eq!(status_text(404), "Not Found");
         assert_eq!(status_text(405), "Method Not Allowed");
+        assert_eq!(status_text(413), "Payload Too Large");
         assert_eq!(status_text(500), "Internal Server Error");
         assert_eq!(status_text(503), "Service Unavailable");
         assert_eq!(status_text(999), "Unknown");

@@ -15,7 +15,11 @@
 //! - **Metaspace pre-tokenization** (SentencePiece-style BPE such as
 //!   Gemma) with optional `byte_fallback` to `<0xNN>` tokens.
 //! - `added_tokens`: matched verbatim, longest first, before any other
-//!   processing, and never split by BPE.
+//!   processing, and never split by BPE. [`Tokenizer::encode_guarded`]
+//!   switches that matching off for chosen byte ranges, so text that
+//!   came from an untrusted source cannot produce control-token ids.
+//! - `model.ignore_merges` (Llama 3): a pre-tokenized piece that is
+//!   itself a vocabulary entry is emitted as that one token.
 //!
 //! ## Known deviations from the reference implementation
 //!
@@ -36,10 +40,12 @@
 //! Token-ID parity with the reference is therefore claimed only for
 //! byte-level BPE tokenizers without a normalizer.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
+use core::ops::Range;
 
 use super::json::Json;
 use super::unicode_letters::LETTER_RANGES;
@@ -127,6 +133,9 @@ pub struct Tokenizer {
     special_ids: Vec<u32>,
     pre: PreTokenizer,
     byte_fallback: bool,
+    /// `model.ignore_merges`: a piece that is a vocabulary entry is
+    /// emitted directly, without running the merges.
+    ignore_merges: bool,
     unk_id: Option<u32>,
     /// Vocabulary id of each of the 256 byte-characters, if present.
     byte_char_ids: Vec<Option<u32>>,
@@ -489,6 +498,10 @@ impl Tokenizer {
             .get("byte_fallback")
             .and_then(Json::as_bool)
             .unwrap_or(false);
+        let ignore_merges = model
+            .get("ignore_merges")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         let unk_id = model
             .get("unk_token")
             .and_then(Json::as_str)
@@ -507,6 +520,7 @@ impl Tokenizer {
             special_ids,
             pre,
             byte_fallback,
+            ignore_merges,
             unk_id,
             byte_char_ids,
         })
@@ -596,12 +610,27 @@ impl Tokenizer {
     /// text are emitted as their own ids. No BOS/EOS is inserted; the
     /// prompt template is responsible for those.
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.encode_guarded(text, &[])
+    }
+
+    /// Encode text to token ids like [`Tokenizer::encode`], except that
+    /// no added token is matched where any byte of the match would lie
+    /// inside one of the `plain` byte ranges of `text`; those bytes are
+    /// tokenized as ordinary text instead.
+    ///
+    /// This is how untrusted text (chat message content) is kept from
+    /// producing control tokens: a role marker or end-of-turn token
+    /// typed by a client stays text, while the same marker written by
+    /// the prompt template outside the ranges still becomes its id.
+    /// The guard covers every added token, special or not. With an
+    /// empty `plain` the result is exactly that of [`Tokenizer::encode`].
+    pub fn encode_guarded(&self, text: &str, plain: &[Range<usize>]) -> Vec<u32> {
         let mut out = Vec::new();
         let mut chunk_start = 0;
         let mut i = 0;
         let mut first_chunk = true;
         while i < text.len() {
-            if let Some(tok) = self.match_added(&text[i..]) {
+            if let Some(tok) = self.match_added(&text[i..], i, plain) {
                 self.encode_chunk(&text[chunk_start..i], first_chunk, &mut out);
                 first_chunk = false;
                 out.push(tok.id);
@@ -616,11 +645,16 @@ impl Tokenizer {
         out
     }
 
-    fn match_added(&self, rest: &str) -> Option<&AddedToken> {
+    /// The longest added token that `rest` (the text from byte `at`
+    /// on) starts with and that does not overlap a `plain` range.
+    fn match_added(&self, rest: &str, at: usize, plain: &[Range<usize>]) -> Option<&AddedToken> {
         // `added` is sorted longest first, so the first hit is the longest.
-        self.added
-            .iter()
-            .find(|a| rest.starts_with(a.content.as_str()))
+        self.added.iter().find(|a| {
+            rest.starts_with(a.content.as_str())
+                && !plain
+                    .iter()
+                    .any(|r| r.start < r.end && r.start < at + a.content.len() && at < r.end)
+        })
     }
 
     fn encode_chunk(&self, chunk: &str, first_chunk: bool, out: &mut Vec<u32>) {
@@ -676,6 +710,13 @@ impl Tokenizer {
 
     /// Byte-level: one initial symbol per byte, then merge.
     fn encode_bytes(&self, bytes: &[u8], out: &mut Vec<u32>) {
+        if self.ignore_merges {
+            let piece: String = bytes.iter().map(|&b| byte_to_char(b)).collect();
+            if let Some(&id) = self.vocab.get(&piece) {
+                out.push(id);
+                return;
+            }
+        }
         let mut symbols = Vec::with_capacity(bytes.len());
         for &b in bytes {
             // A byte absent from the vocabulary, with no unknown token, is dropped.
@@ -690,6 +731,12 @@ impl Tokenizer {
     /// Character-level: one initial symbol per character, with byte
     /// fallback or the unknown token for characters not in the vocabulary.
     fn encode_chars(&self, piece: &str, out: &mut Vec<u32>) {
+        if self.ignore_merges {
+            if let Some(&id) = self.vocab.get(piece) {
+                out.push(id);
+                return;
+            }
+        }
         let mut symbols = Vec::with_capacity(piece.len());
         let mut buf = [0u8; 4];
         for c in piece.chars() {
@@ -712,39 +759,89 @@ impl Tokenizer {
     }
 
     /// Apply BPE merges in rank order until none applies.
+    ///
+    /// The result is that of the textbook procedure — find the
+    /// lowest-ranked pair present, merge every occurrence of it from
+    /// left to right, repeat — but the cost is `O(n log n)` in the
+    /// piece length rather than one full scan per merge: the symbols
+    /// form a linked list and the candidate pairs wait in a heap
+    /// ordered by `(rank, position)`. Only the two pairs next to a
+    /// merge are looked up again.
     fn merge(&self, symbols: &mut Vec<u32>) {
-        if self.merges.is_empty() {
+        const NONE: usize = usize::MAX;
+        let n = symbols.len();
+        if self.merges.is_empty() || n < 2 {
             return;
         }
-        while symbols.len() > 1 {
-            let mut best: Option<(u32, u32, (u32, u32))> = None;
-            for w in symbols.windows(2) {
-                if let Some(&(rank, merged)) = self.merges.get(&(w[0], w[1])) {
-                    if best.is_none_or(|(r, _, _)| rank < r) {
-                        best = Some((rank, merged, (w[0], w[1])));
+        // Links between live symbols; a merge keeps the left slot.
+        let mut next: Vec<usize> = (1..=n).collect();
+        next[n - 1] = NONE;
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut live = alloc::vec![true; n];
+
+        // Every live adjacent pair that has a merge has a heap entry.
+        // Entries are not removed when a neighbour changes; a stale one
+        // is recognised when popped, by looking the pair up again.
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = symbols
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, w)| {
+                self.merges
+                    .get(&(w[0], w[1]))
+                    .map(|&(rank, _)| Reverse((rank, i)))
+            })
+            .collect();
+
+        while let Some(&Reverse((rank, _))) = heap.peek() {
+            // One round: every entry of the lowest rank, left to right.
+            // A pair created by this round waits for a later one, as in
+            // a left-to-right pass over the symbols.
+            let mut round = Vec::new();
+            while let Some(&Reverse((r, pos))) = heap.peek() {
+                if r != rank {
+                    break;
+                }
+                heap.pop();
+                if round.last() != Some(&pos) {
+                    round.push(pos);
+                }
+            }
+            for pos in round {
+                if !live[pos] || next[pos] == NONE {
+                    continue;
+                }
+                let right = next[pos];
+                let merged = match self.merges.get(&(symbols[pos], symbols[right])) {
+                    Some(&(r, merged)) if r == rank => merged,
+                    _ => continue,
+                };
+                symbols[pos] = merged;
+                live[right] = false;
+                let after = next[right];
+                next[pos] = after;
+                if after != NONE {
+                    prev[after] = pos;
+                    if let Some(&(r, _)) = self.merges.get(&(merged, symbols[after])) {
+                        heap.push(Reverse((r, pos)));
+                    }
+                }
+                let before = prev[pos];
+                if before != NONE {
+                    if let Some(&(r, _)) = self.merges.get(&(symbols[before], merged)) {
+                        heap.push(Reverse((r, before)));
                     }
                 }
             }
-            let Some((_, merged, pair)) = best else {
-                break;
-            };
-            let mut write = 0;
-            let mut read = 0;
-            while read < symbols.len() {
-                if read + 1 < symbols.len()
-                    && symbols[read] == pair.0
-                    && symbols[read + 1] == pair.1
-                {
-                    symbols[write] = merged;
-                    read += 2;
-                } else {
-                    symbols[write] = symbols[read];
-                    read += 1;
-                }
+        }
+
+        let mut write = 0;
+        for read in 0..n {
+            if live[read] {
+                symbols[write] = symbols[read];
                 write += 1;
             }
-            symbols.truncate(write);
         }
+        symbols.truncate(write);
     }
 
     /// Decode token ids to text. Unknown ids are skipped. Byte sequences
@@ -753,9 +850,30 @@ impl Tokenizer {
         String::from_utf8_lossy(&self.decode_bytes(ids, skip_special)).into_owned()
     }
 
-    /// Decode token ids to raw bytes (before UTF-8 validation). Useful
-    /// for streaming, where a multi-byte character may span tokens.
+    /// Decode a whole token sequence to raw bytes (before UTF-8
+    /// validation), so that a caller can see a multi-byte character
+    /// that is still incomplete.
+    ///
+    /// `ids` is taken to be the start of a text: a Metaspace tokenizer
+    /// that prepends a word-boundary marker drops the one leading space
+    /// that marker decodes to. To decode a sequence piece by piece (one
+    /// token at a time while streaming), use
+    /// [`Tokenizer::decode_bytes_at`], which drops that space only at
+    /// the start.
     pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
+        self.decode_bytes_at(ids, skip_special, true)
+    }
+
+    /// Decode token ids to raw bytes like [`Tokenizer::decode_bytes`],
+    /// for a piece of a longer sequence.
+    ///
+    /// `at_start` says whether no byte of the sequence has been
+    /// produced yet. Only then is the leading space of a Metaspace
+    /// tokenizer's first word dropped; everywhere else a token's
+    /// leading space is the gap between two words and is kept. Decoding
+    /// a sequence in pieces, passing `at_start` until a piece comes
+    /// back non-empty, yields the same bytes as decoding it in one call.
+    pub fn decode_bytes_at(&self, ids: &[u32], skip_special: bool, at_start: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         for &id in ids {
             let Some(token) = self.id_to_token(id) else {
@@ -795,9 +913,12 @@ impl Tokenizer {
                 }
             }
         }
-        if let PreTokenizer::Metaspace {
-            prepend_first: true,
-        } = self.pre
+        if let (
+            true,
+            PreTokenizer::Metaspace {
+                prepend_first: true,
+            },
+        ) = (at_start, self.pre)
         {
             if bytes.first() == Some(&b' ') {
                 bytes.remove(0);
@@ -817,65 +938,70 @@ fn parse_byte_token(token: &str) -> Option<u8> {
     }
 }
 
+/// Escape a token for embedding in a JSON string literal.
 #[cfg(test)]
+fn esc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Build a byte-level tokenizer.json: all 256 byte-characters get
+/// ids 0..=255, then each merge result gets the next id, then each
+/// added token `(content, special)`. Shared by the `llm` unit tests.
+#[cfg(test)]
+pub(crate) fn byte_level_json(
+    merges: &[(&str, &str)],
+    added: &[(&str, bool)],
+    prefix_space: bool,
+) -> String {
+    let mut vocab: Vec<String> = (0..=255u8).map(|b| byte_to_char(b).to_string()).collect();
+    for (l, r) in merges {
+        vocab.push(format!("{l}{r}"));
+    }
+    let vocab_json: Vec<String> = vocab
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("\"{}\":{}", esc(t), i))
+        .collect();
+    let merges_json: Vec<String> = merges
+        .iter()
+        .map(|(l, r)| format!("\"{} {}\"", esc(l), esc(r)))
+        .collect();
+    let added_json: Vec<String> = added
+        .iter()
+        .enumerate()
+        .map(|(i, (c, special))| {
+            format!(
+                "{{\"id\":{},\"content\":\"{}\",\"special\":{}}}",
+                vocab.len() + i,
+                esc(c),
+                special
+            )
+        })
+        .collect();
+    format!(
+        "{{\"added_tokens\":[{}],\"pre_tokenizer\":{{\"type\":\"ByteLevel\",\"add_prefix_space\":{},\"use_regex\":true}},\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[{}]}}}}",
+        added_json.join(","),
+        prefix_space,
+        vocab_json.join(","),
+        merges_json.join(",")
+    )
+}
+
+#[cfg(test)]
+// One-element range lists are meant: they are `plain` arguments.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use alloc::vec;
-
-    /// Escape a token for embedding in a JSON string literal.
-    fn esc(s: &str) -> String {
-        let mut o = String::new();
-        for c in s.chars() {
-            match c {
-                '"' => o.push_str("\\\""),
-                '\\' => o.push_str("\\\\"),
-                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-                c => o.push(c),
-            }
-        }
-        o
-    }
-
-    /// Build a byte-level tokenizer.json: all 256 byte-characters get
-    /// ids 0..=255, then each merge result gets the next id.
-    fn byte_level_json(
-        merges: &[(&str, &str)],
-        added: &[(&str, bool)],
-        prefix_space: bool,
-    ) -> String {
-        let mut vocab: Vec<String> = (0..=255u8).map(|b| byte_to_char(b).to_string()).collect();
-        for (l, r) in merges {
-            vocab.push(format!("{l}{r}"));
-        }
-        let vocab_json: Vec<String> = vocab
-            .iter()
-            .enumerate()
-            .map(|(i, t)| format!("\"{}\":{}", esc(t), i))
-            .collect();
-        let merges_json: Vec<String> = merges
-            .iter()
-            .map(|(l, r)| format!("\"{} {}\"", esc(l), esc(r)))
-            .collect();
-        let added_json: Vec<String> = added
-            .iter()
-            .enumerate()
-            .map(|(i, (c, special))| {
-                format!(
-                    "{{\"id\":{},\"content\":\"{}\",\"special\":{}}}",
-                    vocab.len() + i,
-                    esc(c),
-                    special
-                )
-            })
-            .collect();
-        format!(
-            "{{\"added_tokens\":[{}],\"pre_tokenizer\":{{\"type\":\"ByteLevel\",\"add_prefix_space\":{},\"use_regex\":true}},\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[{}]}}}}",
-            added_json.join(","),
-            prefix_space,
-            vocab_json.join(","),
-            merges_json.join(",")
-        )
-    }
 
     /// `Ġ` is the byte-character for a space.
     const SP: &str = "\u{120}";
@@ -1126,6 +1252,330 @@ mod tests {
         let ids = t.encode("hét");
         assert_eq!(ids, vec![4, 6, 7, 8]);
         assert_eq!(t.decode(&ids, false), "hét");
+    }
+
+    /// The textbook merge loop this module used before `merge` became
+    /// heap-driven: one full scan per merge. Kept as the reference the
+    /// fast version must agree with.
+    fn merge_reference(t: &Tokenizer, symbols: &mut Vec<u32>) {
+        while symbols.len() > 1 {
+            let mut best: Option<(u32, u32, (u32, u32))> = None;
+            for w in symbols.windows(2) {
+                if let Some(&(rank, merged)) = t.merges.get(&(w[0], w[1])) {
+                    if best.is_none_or(|(r, _, _)| rank < r) {
+                        best = Some((rank, merged, (w[0], w[1])));
+                    }
+                }
+            }
+            let Some((_, merged, pair)) = best else {
+                break;
+            };
+            let mut write = 0;
+            let mut read = 0;
+            while read < symbols.len() {
+                if read + 1 < symbols.len()
+                    && symbols[read] == pair.0
+                    && symbols[read + 1] == pair.1
+                {
+                    symbols[write] = merged;
+                    read += 2;
+                } else {
+                    symbols[write] = symbols[read];
+                    read += 1;
+                }
+                write += 1;
+            }
+            symbols.truncate(write);
+        }
+    }
+
+    /// A small deterministic generator for test inputs.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    /// `count` distinct merges over `alphabet`, each joining two tokens
+    /// that already exist, in a random order of ranks.
+    fn random_merges(rng: &mut Lcg, alphabet: &str, count: usize) -> Vec<(String, String)> {
+        let mut tokens: Vec<String> = alphabet.chars().map(String::from).collect();
+        let mut merges = Vec::new();
+        let mut attempts = 0;
+        while merges.len() < count && attempts < count * 50 {
+            attempts += 1;
+            let l = tokens[rng.below(tokens.len())].clone();
+            let r = tokens[rng.below(tokens.len())].clone();
+            let joined = format!("{l}{r}");
+            if joined.len() <= 6 && !tokens.contains(&joined) {
+                tokens.push(joined);
+                merges.push((l, r));
+            }
+        }
+        merges
+    }
+
+    #[test]
+    fn merge_matches_the_reference_procedure() {
+        let mut rng = Lcg(0x5EED);
+        let mut compared = 0;
+        for (alphabet, count) in [("ab", 6), ("abc", 20), ("abcd", 60), ("abcdefgh", 300)] {
+            for _ in 0..4 {
+                let owned = random_merges(&mut rng, alphabet, count);
+                let merges: Vec<(&str, &str)> = owned
+                    .iter()
+                    .map(|(l, r)| (l.as_str(), r.as_str()))
+                    .collect();
+                let t = Tokenizer::from_json(&byte_level_json(&merges, &[], false)).unwrap();
+                assert_eq!(t.merges.len(), merges.len());
+                let letters: Vec<u32> = alphabet.bytes().map(u32::from).collect();
+                // Any token may start a piece, merged ones included.
+                let mut any = letters.clone();
+                any.extend(256..256 + merges.len() as u32);
+                for len in (0..40).chain([64, 97, 200, 513]) {
+                    for pool in [&letters, &any] {
+                        let input: Vec<u32> =
+                            (0..len).map(|_| pool[rng.below(pool.len())]).collect();
+                        let mut expected = input.clone();
+                        merge_reference(&t, &mut expected);
+                        let mut got = input.clone();
+                        t.merge(&mut got);
+                        assert_eq!(got, expected, "alphabet {alphabet:?}, input {input:?}");
+                        compared += 1;
+                    }
+                }
+                // Runs of one letter: overlapping occurrences of a pair.
+                for len in 1..24 {
+                    let input = alloc::vec![letters[0]; len];
+                    let mut expected = input.clone();
+                    merge_reference(&t, &mut expected);
+                    let mut got = input;
+                    t.merge(&mut got);
+                    assert_eq!(got, expected);
+                }
+            }
+        }
+        assert!(compared > 1000);
+
+        // Through `encode`, on the hand-written vocabulary.
+        let t = hello_tokenizer();
+        for text in ["hello world", "hellohello worldwor", "llllll", "ororor wo"] {
+            let mut expected = Vec::new();
+            for piece in gpt2_split(text) {
+                let mut symbols: Vec<u32> = piece.bytes().map(u32::from).collect();
+                merge_reference(&t, &mut symbols);
+                expected.extend(symbols);
+            }
+            assert_eq!(t.encode(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn merge_matches_the_reference_when_ids_are_shared() {
+        // A hostile file may give two tokens one id, so that a merge
+        // result is again half of the same pair.
+        let json = r#"{"model":{"type":"BPE","vocab":{"a":0,"aa":0,"b":1,"ab":2,"abb":1},
+            "merges":["a a","a b","ab b"]}}"#;
+        let t = Tokenizer::from_json(json).unwrap();
+        let mut rng = Lcg(7);
+        for len in 0..60 {
+            for _ in 0..8 {
+                let input: Vec<u32> = (0..len).map(|_| rng.below(3) as u32).collect();
+                let mut expected = input.clone();
+                merge_reference(&t, &mut expected);
+                let mut got = input.clone();
+                t.merge(&mut got);
+                assert_eq!(got, expected, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_letter_run_encodes_in_near_linear_time() {
+        extern crate std;
+
+        // Every pair of lowercase letters merges, and 3,000 pairs of
+        // those merge again, so thousands of distinct merges fire in
+        // one piece: one scan of the piece per merge would take minutes.
+        let mut rng = Lcg(42);
+        let letters: Vec<String> = (b'a'..=b'z').map(|b| String::from(b as char)).collect();
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for l in &letters {
+            for r in &letters {
+                owned.push((l.clone(), r.clone()));
+            }
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        while seen.len() < 3000 {
+            let l = rng.below(676);
+            let r = rng.below(676);
+            if seen.insert((l, r)) {
+                let left = format!("{}{}", owned[l].0, owned[l].1);
+                let right = format!("{}{}", owned[r].0, owned[r].1);
+                owned.push((left, right));
+            }
+        }
+        let merges: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(l, r)| (l.as_str(), r.as_str()))
+            .collect();
+        let t = Tokenizer::from_json(&byte_level_json(&merges, &[], false)).unwrap();
+
+        let text: String = (0..200_000)
+            .map(|_| (b'a' + rng.below(26) as u8) as char)
+            .collect();
+        let started = std::time::Instant::now();
+        let ids = t.encode(&text);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "encoding a 200,000-letter run took {elapsed:?}"
+        );
+        // One piece, most letters merged into a pair or a quadruple.
+        assert!(ids.len() >= 50_000 && ids.len() < 150_000, "{}", ids.len());
+        assert_eq!(t.decode(&ids, false), text);
+
+        // The same ids as the reference procedure, on a prefix short
+        // enough for it.
+        let prefix = &text[..3000];
+        let mut expected: Vec<u32> = prefix.bytes().map(u32::from).collect();
+        merge_reference(&t, &mut expected);
+        assert_eq!(t.encode(prefix), expected);
+    }
+
+    #[test]
+    fn guarded_ranges_do_not_match_added_tokens() {
+        let t = hello_tokenizer();
+        let bos = t.token_to_id("<|bos|>").unwrap();
+        let eos = t.token_to_id("<|eos|>").unwrap();
+        let extra = t.token_to_id("<extra>").unwrap();
+        let text = "<|bos|>hello<|eos|><extra><|eos|>";
+        // No range: the same as `encode`.
+        assert_eq!(t.encode_guarded(text, &[]), t.encode(text));
+        assert_eq!(t.encode(text), vec![bos, 256 + 3, eos, extra, eos]);
+
+        // "hello<|eos|><extra>" is content: only the outer markers match.
+        let ids = t.encode_guarded(text, &[7..26]);
+        assert_eq!(ids.first(), Some(&bos));
+        assert_eq!(ids.last(), Some(&eos));
+        let inner = &ids[1..ids.len() - 1];
+        assert!(inner.iter().all(|&id| !t.is_special(id) && id != extra));
+        assert_eq!(inner[0], 256 + 3);
+        // The text is unchanged, only its tokenization differs.
+        assert_eq!(t.decode(&ids, false), text);
+        // Guarded bytes are tokenized exactly as ordinary text is.
+        assert_eq!(inner, t.encode_guarded("hello<|eos|><extra>", &[0..19]));
+
+        // A single guarded byte anywhere in a match is enough.
+        for at in 0..7 {
+            let ids = t.encode_guarded("<|bos|>", &[at..at + 1]);
+            assert!(!ids.contains(&bos), "byte {at}");
+            assert_eq!(t.decode(&ids, false), "<|bos|>");
+        }
+        // A range that only touches a match does not block it.
+        assert_eq!(t.encode_guarded("<|bos|>x", &[7..8]), vec![bos, 120]);
+        assert_eq!(t.encode_guarded("x<|bos|>", &[0..1]), vec![120, bos]);
+        // Empty and out-of-range ranges are harmless.
+        assert_eq!(t.encode_guarded("<|bos|>", &[3..3, 50..90]), vec![bos]);
+    }
+
+    #[test]
+    fn guarded_match_falls_back_to_a_shorter_added_token() {
+        let json = byte_level_json(&[], &[("<a>", true), ("<a><b>", true)], false);
+        let t = Tokenizer::from_json(&json).unwrap();
+        let long = t.token_to_id("<a><b>").unwrap();
+        let short = t.token_to_id("<a>").unwrap();
+        // Template text "<a>" followed by content "<b>": the template's
+        // own marker still matches, the longer token does not.
+        let ids = t.encode_guarded("<a><b>", &[3..6]);
+        assert_eq!(ids[0], short);
+        assert!(!ids.contains(&long));
+        assert_eq!(t.decode(&ids, false), "<a><b>");
+    }
+
+    #[test]
+    fn guarded_encoding_keeps_the_prefix_rules() {
+        // Byte-level `add_prefix_space`.
+        let json = byte_level_json(&[(SP, "w")], &[("<s>", true)], true);
+        let t = Tokenizer::from_json(&json).unwrap();
+        assert_eq!(t.encode_guarded("w<s>w", &[0..1]), t.encode("w<s>w"));
+        let toks: Vec<&str> = t
+            .encode_guarded("w<s>w", &[1..4])
+            .iter()
+            .map(|&i| t.id_to_token(i).unwrap())
+            .collect();
+        assert_eq!(toks, vec!["\u{120}w", "<", "s", ">", "w"]);
+        // Metaspace prepending.
+        let t = Tokenizer::from_json(&metaspace_json(false)).unwrap();
+        assert_eq!(t.encode_guarded("hi hi", &[0..5]), vec![5, 5]);
+    }
+
+    #[test]
+    fn decoding_in_pieces_keeps_word_boundaries() {
+        let t = Tokenizer::from_json(&metaspace_json(false)).unwrap();
+        // One call for the whole sequence: the first marker is dropped.
+        assert_eq!(t.decode_bytes(&[5, 5, 5], false), b"hi hi hi");
+        // Not at the start: the marker is a space between words.
+        assert_eq!(t.decode_bytes_at(&[5], false, false), b" hi");
+        assert_eq!(t.decode_bytes_at(&[5], false, true), b"hi");
+        let mut bytes = Vec::new();
+        for id in [5, 2, 5, 1, 5] {
+            let piece = t.decode_bytes_at(&[id], false, bytes.is_empty());
+            bytes.extend_from_slice(&piece);
+        }
+        assert_eq!(bytes, t.decode_bytes(&[5, 2, 5, 1, 5], false));
+        assert_eq!(bytes, b"hih hi  hi");
+        // Byte-level tokenizers have no marker to drop.
+        let t = hello_tokenizer();
+        let ids = t.encode(" hello");
+        assert_eq!(t.decode_bytes_at(&ids, false, true), b" hello");
+    }
+
+    #[test]
+    fn ignore_merges_emits_a_vocabulary_piece_directly() {
+        // "abc" is in the vocabulary but the merges only reach "ab" + "c".
+        let build = |flag: &str| {
+            let json = byte_level_json(&[("a", "b")], &[], false)
+                .replace("\"merges\":", &format!("{flag}\"merges\":"))
+                .replace("\"vocab\":{", "\"vocab\":{\"abc\":300,\"\u{120}abc\":301,");
+            Tokenizer::from_json(&json).unwrap()
+        };
+        let merged = build("");
+        assert_eq!(merged.encode("abc"), vec![256, u32::from(b'c')]);
+        assert_eq!(
+            build("\"ignore_merges\":false,").encode("abc"),
+            merged.encode("abc")
+        );
+
+        let direct = build("\"ignore_merges\":true,");
+        assert_eq!(direct.encode("abc"), vec![300]);
+        // Per pre-tokenized piece, leading space included.
+        assert_eq!(direct.encode("abc abc"), vec![300, 301]);
+        // A piece that is not in the vocabulary still goes through BPE.
+        assert_eq!(direct.encode("abcab"), vec![256, u32::from(b'c'), 256]);
+        assert_eq!(
+            direct.decode(&direct.encode("abc abcab"), false),
+            "abc abcab"
+        );
+
+        // Character-level (Metaspace) pieces too: "▁hi" is reachable by
+        // merges here, "▁hit" is only a vocabulary entry.
+        let json = metaspace_json(false)
+            .replace("\"merges\":", "\"ignore_merges\":true,\"merges\":")
+            .replace("\"t\":8", "\"t\":8,\"\u{2581}hit\":9");
+        let t = Tokenizer::from_json(&json).unwrap();
+        assert_eq!(t.encode("hit hi"), vec![9, 5]);
+        let json = metaspace_json(false).replace("\"t\":8", "\"t\":8,\"\u{2581}hit\":9");
+        assert_eq!(
+            Tokenizer::from_json(&json).unwrap().encode("hit"),
+            vec![5, 8]
+        );
     }
 
     #[test]

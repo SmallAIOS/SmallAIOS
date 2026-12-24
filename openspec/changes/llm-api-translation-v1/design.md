@@ -307,6 +307,10 @@ applies the check at discovery, before any weight is read.
 - A refused model is listed as failed with the `ModelTooLarge` text and
   is not served. The ONNX header check now reads 8 bytes instead of the
   whole file.
+- Revised 2026-12-24 after review: the check is cumulative across the
+  models accepted in one directory scan, taken in file-name order, and
+  `ModelTooLarge` carries a fourth field, `loaded_bytes`. Sizes follow
+  symbolic links.
 - The KV estimate uses `config.json` (`num_hidden_layers`,
   `num_key_value_heads`, `head_dim` or `hidden_size / heads`,
   `max_position_embeddings`), so it exists for safetensors directories

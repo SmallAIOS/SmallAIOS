@@ -25,8 +25,20 @@
 //! The graph is in step form (see [`super::granite`]). The session
 //! keeps each layer's `present_k`/`present_v` and feeds them back as
 //! `past_k`/`past_v`. A call that would pass the model's maximum
-//! position count is refused before anything runs, and a call that
-//! fails leaves the cache as it was.
+//! position count, or that names a token outside the vocabulary, is
+//! refused before anything runs and leaves the cache as it was; that
+//! holds for a prefill too, which otherwise replaces the cache. A call
+//! that fails while the graph runs leaves the cache it ran against: the
+//! previous one for a step, an empty one for a prefill (which drops the
+//! old cache before running, so that two are never held at once).
+//!
+//! ## Output head
+//!
+//! The generation loop only ever reads the logits of the last token it
+//! fed, so `prefill` and `step` compute the final normalisation and the
+//! vocabulary projection for that one position. A prompt costs one row
+//! of logits, not one per token. [`CpuDecoderSession::forward`] still
+//! returns every row, for comparison with reference logits.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -38,7 +50,7 @@ use std::path::Path;
 
 use super::granite::{
     build_granite_graph, past_key_name, past_value_name, present_key_name, present_value_name,
-    INPUT_IDS, LOGITS,
+    FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, MultiShardSafetensors,
@@ -57,6 +69,9 @@ const PARALLEL_THRESHOLD: usize = 1 << 20;
 
 type Weights = Box<dyn WeightSource + Send + Sync>;
 
+/// Per layer: cached keys and values, `None` before the first call.
+type KvCache = Vec<Option<(Tensor, Tensor)>>;
+
 /// A safetensors decoder model running on the CPU.
 pub struct CpuDecoderSession {
     graph: BuiltGraph,
@@ -64,7 +79,7 @@ pub struct CpuDecoderSession {
     /// Small owned tensors: norm weights, rotary tables, scalars.
     constants: BTreeMap<String, Tensor>,
     /// Per layer: cached keys and values, `None` before the first call.
-    cache: Vec<Option<(Tensor, Tensor)>>,
+    cache: KvCache,
     position: usize,
     max_positions: usize,
     vocab_size: usize,
@@ -167,11 +182,27 @@ impl CpuDecoderSession {
     /// Feed `tokens` after everything already seen and return the
     /// logits for every one of them, `tokens.len() * vocab_size` values
     /// in row order. The cache advances only if the call succeeds.
+    ///
+    /// This materialises a full row of logits per token, so it is meant
+    /// for checking the model against a reference. Generation goes
+    /// through [`DecoderStep::prefill`] and [`DecoderStep::step`], which
+    /// compute the output head for the last token only.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.run(tokens, false)
+    }
+
+    /// Feed `tokens` and return the logits for the last one only.
+    fn last_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.run(tokens, true)
+    }
+
+    /// Refuse input the graph cannot take when it starts at `start`
+    /// tokens into the sequence.
+    fn check_tokens(&self, start: usize, tokens: &[u32]) -> Result<(), DecoderError> {
         if tokens.is_empty() {
             return Err(DecoderError::EmptyPrompt);
         }
-        if self.position + tokens.len() > self.max_positions {
+        if tokens.len() > self.max_positions.saturating_sub(start) {
             return Err(DecoderError::ContextOverflow);
         }
         if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.vocab_size) {
@@ -180,42 +211,17 @@ impl CpuDecoderSession {
                 self.vocab_size
             )));
         }
+        Ok(())
+    }
 
-        let mut values: BTreeMap<String, Tensor> = BTreeMap::new();
-        let mut ids = Tensor::new(
-            DataType::Int64,
-            TensorShape::new(vec![1, tokens.len() as i64]),
-            INPUT_IDS.to_string(),
-        );
-        ids.raw_data = tokens
-            .iter()
-            .flat_map(|&t| i64::from(t).to_le_bytes())
-            .collect();
-        values.insert(INPUT_IDS.to_string(), ids);
-
-        for &index in &self.graph.graph.topological_order {
-            let node = &self.graph.graph.nodes[index.index()];
-            let outputs = self.run_node(node, &values).map_err(|e| {
-                DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type))
-            })?;
-            for (name, tensor) in node.outputs.iter().zip(outputs) {
-                if !name.is_empty() {
-                    values.insert(name.clone(), tensor);
-                }
-            }
-        }
-
-        let missing = |name: &str| DecoderError::Backend(format!("graph produced no '{name}'"));
-        let logits = values.remove(LOGITS).ok_or_else(|| missing(LOGITS))?;
-        let mut next_cache = Vec::with_capacity(self.cache.len());
-        for layer in 0..self.cache.len() {
-            let (k_name, v_name) = (present_key_name(layer), present_value_name(layer));
-            let k = values.remove(&k_name).ok_or_else(|| missing(&k_name))?;
-            let v = values.remove(&v_name).ok_or_else(|| missing(&v_name))?;
-            next_cache.push(Some((k, v)));
-        }
-
-        let expected = tokens.len() * self.vocab_size * 4;
+    /// Check `tokens`, run the graph and, only if all of it succeeded,
+    /// advance the cache. Returns one row of logits per token, or only
+    /// the last token's row when `last_only` is set.
+    fn run(&mut self, tokens: &[u32], last_only: bool) -> Result<Vec<f32>, DecoderError> {
+        self.check_tokens(self.position, tokens)?;
+        let (logits, next_cache) = self.walk(tokens, last_only)?;
+        let rows = if last_only { 1 } else { tokens.len() };
+        let expected = rows * self.vocab_size * 4;
         if logits.data_type != DataType::Float || logits.raw_data.len() != expected {
             return Err(DecoderError::Backend(format!(
                 "logits are {} with {} bytes, expected float with {expected}",
@@ -232,9 +238,81 @@ impl CpuDecoderSession {
             .collect())
     }
 
-    fn last_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
-        let mut all = self.forward(tokens)?;
-        Ok(all.split_off(all.len() - self.vocab_size))
+    /// Run the graph on `tokens` against the current cache, returning
+    /// the logits tensor and the extended cache without storing either.
+    ///
+    /// With `last_only`, the hidden state is cut down to its last
+    /// position where the output head starts (the node reading
+    /// [`FINAL_NORM`]), so the head is computed, and its logits exist,
+    /// for one position instead of all of them. Every operator from
+    /// there on works row by row, so that row is the same either way.
+    ///
+    /// Each activation is dropped once its last consumer has run.
+    fn walk(&self, tokens: &[u32], last_only: bool) -> Result<(Tensor, KvCache), DecoderError> {
+        let graph = &self.graph.graph;
+        // Position in the walk of the last node to read each tensor.
+        let mut last_use: BTreeMap<&str, usize> = BTreeMap::new();
+        for (step, &index) in graph.topological_order.iter().enumerate() {
+            for name in &graph.nodes[index.index()].inputs {
+                last_use.insert(name.as_str(), step);
+            }
+        }
+
+        let mut values: BTreeMap<String, Tensor> = BTreeMap::new();
+        let mut ids = Tensor::new(
+            DataType::Int64,
+            TensorShape::new(vec![1, tokens.len() as i64]),
+            INPUT_IDS.to_string(),
+        );
+        ids.raw_data = tokens
+            .iter()
+            .flat_map(|&t| i64::from(t).to_le_bytes())
+            .collect();
+        values.insert(INPUT_IDS.to_string(), ids);
+
+        for (step, &index) in graph.topological_order.iter().enumerate() {
+            let node = &graph.nodes[index.index()];
+            let failed =
+                |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
+            if last_only && node.inputs.get(1).map(String::as_str) == Some(FINAL_NORM) {
+                let name = &node.inputs[0];
+                if last_use.get(name.as_str()) != Some(&step) {
+                    return Err(failed(
+                        "final hidden state has a later consumer".to_string(),
+                    ));
+                }
+                let hidden = values
+                    .get(name)
+                    .ok_or_else(|| failed("missing input".to_string()))?;
+                let last = last_position(hidden).map_err(failed)?;
+                values.insert(name.clone(), last);
+            }
+            let outputs = self.run_node(node, &values).map_err(failed)?;
+            for name in &node.inputs {
+                let name = name.as_str();
+                if last_use.get(name) == Some(&step)
+                    && !graph.output_names.iter().any(|o| o == name)
+                {
+                    values.remove(name);
+                }
+            }
+            for (name, tensor) in node.outputs.iter().zip(outputs) {
+                if !name.is_empty() {
+                    values.insert(name.clone(), tensor);
+                }
+            }
+        }
+
+        let missing = |name: &str| DecoderError::Backend(format!("graph produced no '{name}'"));
+        let logits = values.remove(LOGITS).ok_or_else(|| missing(LOGITS))?;
+        let mut next_cache = Vec::with_capacity(self.cache.len());
+        for layer in 0..self.cache.len() {
+            let (k_name, v_name) = (present_key_name(layer), present_value_name(layer));
+            let k = values.remove(&k_name).ok_or_else(|| missing(&k_name))?;
+            let v = values.remove(&v_name).ok_or_else(|| missing(&v_name))?;
+            next_cache.push(Some((k, v)));
+        }
+        Ok((logits, next_cache))
     }
 
     /// Resolve one input name to an owned-tensor reference, if it is
@@ -320,9 +398,9 @@ impl CpuDecoderSession {
 
 impl DecoderStep for CpuDecoderSession {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
-        if tokens.is_empty() {
-            return Err(DecoderError::EmptyPrompt);
-        }
+        // Checked as the start of a sequence, before the old one is
+        // dropped: input that is refused leaves the session as it was.
+        self.check_tokens(0, tokens)?;
         self.reset();
         self.last_logits(tokens)
     }
@@ -374,6 +452,42 @@ fn is_bf16(view: &TensorView<'_>) -> Result<bool, String> {
     }
 }
 
+/// Whether a mapped `[rows, width]` tensor holds exactly the bytes its
+/// shape implies, so that indexing it by shape cannot go out of bounds.
+fn extent_matches(view: &TensorView<'_>, bf16: bool, rows: usize, width: usize) -> bool {
+    let bytes = rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(if bf16 { 2 } else { 4 }));
+    bytes == Some(view.data.len())
+}
+
+/// The last position of a `[1, S, H]` float activation, as `[1, 1, H]`.
+fn last_position(hidden: &Tensor) -> Result<Tensor, String> {
+    let (&[1, positions, width], DataType::Float) = (&hidden.shape.dims[..], hidden.data_type)
+    else {
+        return Err(format!(
+            "hidden state is {} {:?}, expected float [1, S, H]",
+            hidden.data_type.name(),
+            hidden.shape.dims
+        ));
+    };
+    let row = usize::try_from(width).map_err(|_| "negative width".to_string())? * 4;
+    let total = hidden.raw_data.len();
+    if positions < 1 || row == 0 || total != positions as usize * row {
+        return Err(format!(
+            "hidden state {:?} does not match its {total} bytes",
+            hidden.shape.dims
+        ));
+    }
+    let mut last = Tensor::new(
+        DataType::Float,
+        TensorShape::new(vec![1, 1, width]),
+        String::new(),
+    );
+    last.raw_data = hidden.raw_data[total - row..].to_vec();
+    Ok(last)
+}
+
 fn float_tensor(dims: Vec<i64>, values: &[f32]) -> Tensor {
     let mut t = Tensor::new(DataType::Float, TensorShape::new(dims), String::new());
     t.raw_data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -387,6 +501,9 @@ fn gather_rows(table: &TensorView<'_>, ids: &Tensor) -> Result<Tensor, String> {
         return Err("embedding table must be rank 2".to_string());
     };
     let (rows, width) = (*rows as usize, *width as usize);
+    if !extent_matches(table, bf16, rows, width) {
+        return Err("embedding table data does not match its shape".to_string());
+    }
     if ids.data_type != DataType::Int64 {
         return Err(format!(
             "indices are {}, expected int64",
@@ -420,6 +537,9 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
         return Err("projection weight must be rank 2".to_string());
     };
     let (out_width, in_width) = (*out_width as usize, *in_width as usize);
+    if in_width == 0 || !extent_matches(weight, bf16, out_width, in_width) {
+        return Err("projection weight data does not match its shape".to_string());
+    }
     if x.data_type != DataType::Float {
         return Err(format!("input is {}, expected float", x.data_type.name()));
     }
@@ -643,6 +763,149 @@ mod tests {
     }
 
     #[test]
+    fn refused_prefill_keeps_the_previous_sequence() {
+        let mut s = session();
+        let max = s.max_positions();
+        let vocab = s.vocab_size() as u32;
+        s.prefill(&[3, 4]).unwrap();
+        let mut twin = session();
+        twin.prefill(&[3, 4]).unwrap();
+
+        let long: Vec<u32> = (0..=max as u32).map(|i| i % 7 + 3).collect();
+        assert_eq!(s.prefill(&long), Err(DecoderError::ContextOverflow));
+        assert!(
+            matches!(s.prefill(&[3, vocab]), Err(DecoderError::Backend(m)) if m.contains("vocabulary"))
+        );
+        assert_eq!(s.prefill(&[]), Err(DecoderError::EmptyPrompt));
+
+        // Still two tokens in, and the next step sees the same cache.
+        assert_eq!(s.position(), 2);
+        assert_eq!(s.step(5).unwrap(), twin.step(5).unwrap());
+        assert_eq!(s.position(), 3);
+    }
+
+    #[test]
+    fn prefill_computes_the_head_for_the_last_position_only() {
+        let tokens = ids(reference()
+            .get("full_pass")
+            .unwrap()
+            .get("input_ids")
+            .unwrap());
+        assert!(tokens.len() > 2);
+        let s = session();
+        let vocab = s.vocab_size();
+
+        // What the graph produces: one row of logits, not one per token.
+        let (all, _) = s.walk(&tokens, false).unwrap();
+        assert_eq!(all.shape.dims, vec![1, tokens.len() as i64, vocab as i64]);
+        let (last, cache) = s.walk(&tokens, true).unwrap();
+        assert_eq!(last.shape.dims, vec![1, 1, vocab as i64]);
+        assert_eq!(last.raw_data.len(), vocab * 4);
+        // The cache still covers every position.
+        for slot in &cache {
+            assert_eq!(slot.as_ref().unwrap().0.shape.dims[2], tokens.len() as i64);
+        }
+
+        // That row is bit for bit the last row of the full pass, for a
+        // prefill and for a step.
+        let mut full = session();
+        let expected = full.forward(&tokens).unwrap();
+        let mut pre = session();
+        let got = pre.prefill(&tokens).unwrap();
+        assert_eq!(got.len(), vocab);
+        assert_eq!(got[..], expected[expected.len() - vocab..]);
+        assert_eq!(pre.position(), tokens.len());
+
+        let n = tokens.len() - 1;
+        let mut stepped = session();
+        stepped.forward(&tokens[..n]).unwrap();
+        assert_eq!(
+            stepped.step(tokens[n]).unwrap(),
+            full_step(&tokens[..n], tokens[n])
+        );
+    }
+
+    /// Logits for `next` after `prefix`, through the all-positions path.
+    fn full_step(prefix: &[u32], next: u32) -> Vec<f32> {
+        let mut s = session();
+        s.forward(prefix).unwrap();
+        s.forward(&[next]).unwrap()
+    }
+
+    #[test]
+    fn walk_does_not_touch_the_session() {
+        // Only `run` commits what a walk produced.
+        let s = session();
+        s.walk(&[3, 4, 5], true).unwrap();
+        assert_eq!(s.position(), 0);
+        assert!(s.cache.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn last_position_takes_the_final_row() {
+        let hidden = float_tensor(vec![1, 3, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(
+            last_position(&hidden).unwrap(),
+            float_tensor(vec![1, 1, 2], &[5.0, 6.0])
+        );
+        assert!(last_position(&float_tensor(vec![3, 2], &[0.0; 6])).is_err());
+        assert!(last_position(&float_tensor(vec![2, 3, 1], &[0.0; 6])).is_err());
+    }
+
+    #[test]
+    fn kernels_refuse_weights_shorter_than_their_shape() {
+        let shape = [7i64, 5];
+        let full = [0u8; 7 * 5 * 2];
+        let input = float_tensor(vec![1, 5], &[0.0; 5]);
+        let mut ids = Tensor::new(DataType::Int64, TensorShape::new(vec![1, 1]), String::new());
+        ids.raw_data = 6i64.to_le_bytes().to_vec();
+        for len in [0, full.len() - 2] {
+            let view = TensorView {
+                dtype: DataType::BFloat16,
+                shape: &shape,
+                data: &full[..len],
+            };
+            assert!(linear(&input, &view, 1).unwrap_err().contains("shape"));
+            assert!(gather_rows(&view, &ids).unwrap_err().contains("shape"));
+        }
+    }
+
+    #[test]
+    fn open_rejects_a_weight_file_with_truncated_tensor_data() {
+        // The fixture with one projection's `data_offsets` emptied: the
+        // shape and type are still what the configuration implies.
+        let dir = std::env::temp_dir().join(format!(
+            "smallaios-cpu-decoder-short-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(fixture_dir().join("config.json"), dir.join("config.json")).unwrap();
+        let bytes = std::fs::read(fixture_dir().join("model.safetensors")).unwrap();
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header = core::str::from_utf8(&bytes[8..8 + header_len]).unwrap();
+        let name = "\"model.layers.0.self_attn.q_proj.weight\"";
+        let entry = header.find(name).expect("tensor in header");
+        let key = "\"data_offsets\":[";
+        let start = entry + header[entry..].find(key).expect("offsets") + key.len();
+        let end = start + header[start..].find(']').unwrap();
+        // Same length, so the header and payload stay where they were.
+        let empty = format!("{:<width$}", "0,0", width = end - start);
+        let patched = format!("{}{empty}{}", &header[..start], &header[end..]);
+        assert_eq!(patched.len(), header.len());
+        let mut out = bytes.clone();
+        out[8..8 + header_len].copy_from_slice(patched.as_bytes());
+        std::fs::write(dir.join("model.safetensors"), out).unwrap();
+
+        let err = CpuDecoderSession::open(&dir).err().expect("must not open");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(&err, LoaderError::InvalidConfig(m)
+                if m.contains("q_proj") && m.contains("bytes")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn bad_input_is_rejected_without_advancing() {
         let mut s = session();
         assert_eq!(s.prefill(&[]), Err(DecoderError::EmptyPrompt));
@@ -839,7 +1102,9 @@ mod tests {
             .collect();
         let prompt = template.render(&messages);
         assert_eq!(prompt, chat.get("prompt").unwrap().as_str().unwrap());
-        let prompt_ids = tokenizer.encode(&prompt);
+        // Tokenized the way the chat endpoints do it: message content
+        // cannot spell a control token.
+        let prompt_ids = template.encode(&tokenizer, &messages);
         assert_eq!(prompt_ids, ids(chat.get("prompt_ids").unwrap()));
 
         let mut s = session();

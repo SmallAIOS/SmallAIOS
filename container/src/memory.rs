@@ -80,19 +80,25 @@ fn physical_ram_bytes() -> Option<u64> {
 
 /// Reads `MemAvailable` (or, failing that, `MemTotal`) from the text of
 /// `/proc/meminfo`, in bytes.
+///
+/// A field that reads zero counts as missing: downstream `0` means
+/// "unknown", which would switch the memory budget off exactly when
+/// memory is shortest.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_meminfo(text: &str) -> Option<u64> {
     let field = |name: &str| {
-        text.lines().find_map(|line| {
-            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
-            let mut parts = rest.split_whitespace();
-            let value: u64 = parts.next()?.parse().ok()?;
-            match parts.next() {
-                Some("kB") => value.checked_mul(1024),
-                None => Some(value),
-                Some(_) => None,
-            }
-        })
+        text.lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+                let mut parts = rest.split_whitespace();
+                let value: u64 = parts.next()?.parse().ok()?;
+                match parts.next() {
+                    Some("kB") => value.checked_mul(1024),
+                    None => Some(value),
+                    Some(_) => None,
+                }
+            })
+            .filter(|&bytes| bytes > 0)
     };
     field("MemAvailable").or_else(|| field("MemTotal"))
 }
@@ -145,6 +151,17 @@ mod tests {
         assert_eq!(parse_meminfo("MemAvailable: lots kB\n"), None);
         assert_eq!(parse_meminfo("MemAvailable: 5 MB\n"), None);
         assert_eq!(parse_meminfo("MemAvailable: 4096\n"), Some(4096));
+    }
+
+    #[test]
+    fn meminfo_zero_is_not_an_answer() {
+        // A zero MemAvailable falls back to MemTotal…
+        let exhausted = "MemTotal:       16303412 kB\nMemAvailable:          0 kB\n";
+        assert_eq!(parse_meminfo(exhausted), Some(16_303_412 * 1024));
+        // …and with nothing else to go on there is no answer, so the
+        // caller falls back to the physical page count.
+        assert_eq!(parse_meminfo("MemAvailable:       0 kB\n"), None);
+        assert_eq!(parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0\n"), None);
     }
 
     #[test]

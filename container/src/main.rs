@@ -92,14 +92,7 @@ fn main() {
     let mut manager = model_manager::ModelManager::new(&model_dir);
     let budget = memory_budget_from_env(std::env::var("SMALLAIOS_MAX_MODEL_MB").ok().as_deref());
     let available_ram = memory::available_ram_bytes().unwrap_or(0);
-    match budget.model_budget(available_ram) {
-        u64::MAX => println!("Model memory budget: none (available memory unknown)"),
-        limit => println!(
-            "Model memory budget: {} MiB ({} MiB available)",
-            limit >> 20,
-            available_ram >> 20
-        ),
-    }
+    println!("{}", memory_budget_summary(&budget, available_ram));
     manager.set_memory_budget(budget, available_ram);
     let count = manager.load_directory();
     println!("Loaded {} model(s)", count);
@@ -292,6 +285,31 @@ fn memory_budget_from_env(value: Option<&str>) -> smallaios_container::config::M
     }
 }
 
+/// The start-up line describing the model memory budget, given
+/// `available_ram` bytes of memory (`0` when unknown).
+///
+/// Decided from the inputs, not from the size of the resulting limit:
+/// a very large explicit limit is still a limit, and is shown as one.
+fn memory_budget_summary(
+    budget: &smallaios_container::config::MemoryBudget,
+    available_ram: u64,
+) -> String {
+    if available_ram == 0 {
+        if budget.max_model_bytes == 0 {
+            return "Model memory budget: none (available memory unknown)".to_string();
+        }
+        return format!(
+            "Model memory budget: {} MiB (available memory unknown)",
+            budget.model_budget(available_ram) >> 20
+        );
+    }
+    format!(
+        "Model memory budget: {} MiB ({} MiB available)",
+        budget.model_budget(available_ram) >> 20,
+        available_ram >> 20
+    )
+}
+
 /// Build the chat registry: every loaded session that also has a
 /// `tokenizer.json` (see [`chat_api::load_text_side`] for where it is
 /// looked up). Models without one stay tensor-only; text-side files
@@ -318,7 +336,26 @@ fn load_chat_registry(
                     template.kind,
                     tokenizer.vocab_size()
                 );
-                let backend = chat_api::OnnxChatBackend::new(Arc::clone(sessions), &info.name);
+                let mut backend = chat_api::OnnxChatBackend::new(Arc::clone(sessions), &info.name);
+                // Without a limit an over-long prompt fails inside the
+                // model instead of being refused as a client error.
+                match chat_api::load_context_length(
+                    std::path::Path::new(&info.file_path),
+                    &info.name,
+                ) {
+                    Ok(Some(max_context)) => {
+                        println!("    context window: {} tokens", max_context);
+                        backend = backend.with_max_context(max_context);
+                    }
+                    Ok(None) => println!(
+                        "    context window: unknown (no config.json naming one); \
+                         prompts are not length-checked"
+                    ),
+                    Err(e) => {
+                        eprintln!("  load_chat_registry: skipping '{}': {}", info.name, e);
+                        continue;
+                    }
+                }
                 registry.insert(
                     info.name.clone(),
                     chat_api::ChatModel::new(tokenizer, template, Box::new(backend)),
@@ -903,6 +940,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn memory_budget_summary_names_the_real_cause() {
+        use smallaios_container::config::MemoryBudget;
+        const GIB: u64 = 1 << 30;
+        let default = MemoryBudget::default();
+        assert_eq!(
+            memory_budget_summary(&default, 10 * GIB),
+            "Model memory budget: 8192 MiB (10240 MiB available)"
+        );
+        assert_eq!(
+            memory_budget_summary(&default, 0),
+            "Model memory budget: none (available memory unknown)"
+        );
+        // An explicit limit is reported whether or not memory is known.
+        assert_eq!(
+            memory_budget_summary(&default.with_max_model_mb(64), 0),
+            "Model memory budget: 64 MiB (available memory unknown)"
+        );
+        // A limit so large that it saturates is not "memory unknown".
+        let saturated = memory_budget_from_env(Some("17592186044416"));
+        let line = memory_budget_summary(&saturated, 16 * GIB);
+        assert!(!line.contains("unknown"), "{}", line);
+        assert!(line.contains("(16384 MiB available)"), "{}", line);
+    }
+
     /// the CPU and registered for chat. A directory that cannot be
     /// loaded is skipped, and the other models still load.
     #[test]
@@ -979,6 +1041,50 @@ mod tests {
         }
         #[cfg(not(feature = "safetensors"))]
         assert!(registry.is_empty());
+    }
+
+    /// An ONNX chat model takes its context window from `config.json`,
+    /// so an over-long prompt is a client error and never reaches the
+    /// model.
+    #[test]
+    fn onnx_chat_models_take_their_context_window_from_config() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("relu.onnx"), minimal_relu_onnx_bytes())
+            .expect("write relu");
+        std::fs::write(
+            root.path().join("relu.tokenizer.json"),
+            chat_api::test_support::TOKENIZER_JSON,
+        )
+        .expect("tokenizer");
+        std::fs::write(root.path().join("relu.config.json"), r#"{"n_positions":2}"#)
+            .expect("config");
+
+        let mut mgr = model_manager::ModelManager::new(root.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 1);
+        let sessions = Arc::new(load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        ));
+        let registry = Arc::new(load_chat_registry(&mgr, &sessions));
+        assert!(registry.contains_key("relu"));
+
+        let req = server::HttpRequest {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: vec![],
+            body: br#"{"model":"relu","messages":[{"role":"user","content":"abcd"}]}"#.to_vec(),
+        };
+        let resp = handlers::handle_chat_completions(&req, &registry);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 400, "{}", body);
+        assert!(body.contains("context window"), "{}", body);
+
+        // A config that names a nonsensical limit keeps the model out
+        // of the chat registry rather than serving it unchecked.
+        std::fs::write(root.path().join("relu.config.json"), r#"{"n_positions":0}"#)
+            .expect("config");
+        assert!(load_chat_registry(&mgr, &sessions).is_empty());
     }
 
     #[test]
