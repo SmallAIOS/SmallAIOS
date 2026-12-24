@@ -66,7 +66,7 @@
 
 ## 7. Phase 7 — Verification and archive prep
 
-- [ ] 7.1 Run `/opsx:verify` against this change before requesting archive.
+- [ ] 7.1 Run `/openspec-verify-change` against this change before requesting archive.
 - [ ] 7.2 Confirm every spec requirement has a corresponding test (host-side or deferred-real-hardware).
 - [ ] 7.3 Confirm `just dsm-analyze` shows no new coupling clusters or layer violations introduced by the `dpu` module.
 - [ ] 7.4 Update the change's Followers section: link the perf report from 6.5 as the input to `fpga-custom-npu-v1`.

@@ -66,5 +66,5 @@
 - [ ] 6.4 Run full `just dsm-analyze` and verify no new layer violations or coupling clusters introduced.
 - [ ] 6.5 Run `just clippy` (clean), `just fmt-check` (clean), `just test` (all passing); verify coverage ratchet not regressed.
 - [ ] 6.6 Update `CLAUDE.md` "Workspace Architecture" and "Build Configuration" sections with the new crate and recipes.
-- [ ] 6.7 `/opsx:verify` the change before marking it done.
+- [ ] 6.7 `/openspec-verify-change` the change before marking it done.
 - [ ] 6.8 Open follow-up change shells: `fpga-dpu-backend-v1` (DPU `.xmodel` runtime as an `ExecutionBackend` impl), `fpga-custom-npu-v1` (HLS NPU informed by perf measurements), `fpga-manager-v1` (dynamic bitstream reconfig). Link from this change's PR description.
