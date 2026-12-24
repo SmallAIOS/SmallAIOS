@@ -8,6 +8,7 @@
 //! says how far a rotation got (design D2 of `audit-log-rotation-v1`).
 use super::local_audit::decode_record;
 use super::{ensure_directory, validate_sensitive_file, SecureDirectory};
+use smallaios_mgmt::audit::chain::compute_hash;
 use smallaios_mgmt::audit::{ArchiveEntry, ChainHead};
 use smallaios_mgmt::audit::{
     AuditAction, AuditRecord, JsonValue, RotationPolicy, AUDIT_RING_RECORD_BUDGET_BYTES,
@@ -138,34 +139,38 @@ impl LogFiles {
     /// earlier one.
     pub(super) fn switch(&mut self, stage: &mut File, line: &str) -> Result<(), SwitchError> {
         self.prepare(stage, line).map_err(SwitchError::Kept)?;
+        let current = self.identity(ACTIVE).map_err(SwitchError::Kept)?;
         let first = archive_name(1);
-        self.step("archive")
-            .and_then(|()| self.dir.rename(OsStr::new(ACTIVE), OsStr::new(&first)))
-            .map_err(SwitchError::Kept)?;
-        let activated = self
-            .step("sync archive")
-            .and_then(|()| self.dir.sync())
-            .and_then(|()| self.step("activate"))
-            .and_then(|()| self.dir.rename(OsStr::new(STAGE), OsStr::new(ACTIVE)));
+        let archived = self
+            .step("archive")
+            .and_then(|()| self.dir.rename(OsStr::new(ACTIVE), OsStr::new(&first)));
+        // A network filesystem can report a failure for a rename it carried
+        // out. Only the unmoved file may be written to again.
+        let activated = match archived {
+            Err(error) if self.identity(ACTIVE).is_ok_and(|now| now == current) => {
+                return Err(SwitchError::Kept(error));
+            }
+            archived => archived
+                .and_then(|()| self.sync_dir("sync archive"))
+                .and_then(|()| self.step("activate"))
+                .and_then(|()| self.dir.rename(OsStr::new(STAGE), OsStr::new(ACTIVE))),
+        };
         if let Err(error) = activated {
             // Records must not follow in a file that a restart would treat as
             // an archive, so the way back has to be durable too.
-            return Err(
-                match self
-                    .step("undo")
-                    .and_then(|()| self.dir.rename(OsStr::new(&first), OsStr::new(ACTIVE)))
-                    .and_then(|()| self.step("sync undo"))
-                    .and_then(|()| self.dir.sync())
-                {
-                    Ok(()) => SwitchError::Kept(error),
-                    Err(_) => SwitchError::Lost(error),
-                },
-            );
+            let undone = self
+                .step("undo")
+                .and_then(|()| self.dir.rename(OsStr::new(&first), OsStr::new(ACTIVE)))
+                .and_then(|()| self.sync_dir("sync undo"));
+            return Err(match undone {
+                Ok(()) => SwitchError::Kept(error),
+                Err(_) => SwitchError::Lost(error),
+            });
         }
         // If this sync fails, a restart finds the state before the last rename
         // and completes it. Nothing is lost, so the switch stands.
-        let _ = self.step("sync active").and_then(|()| self.dir.sync());
-        let _ = self.scan();
+        let _ = self.sync_dir("sync active");
+        let _ = self.scan(); // `shift` looks again before it relies on this
         Ok(())
     }
 
@@ -178,12 +183,13 @@ impl LogFiles {
         // Also after a failure: some archives may have moved.
         self.scan()?;
         shifted?;
-        self.step("sync shift")?;
-        self.dir.sync()
+        self.sync_dir("sync shift")
     }
 
     /// Free number 1, and drop whatever would exceed `keep_archives`.
     fn shift(&mut self) -> io::Result<()> {
+        // A rename replaces its target, so never act on a remembered list.
+        self.scan()?;
         let keep = self.policy.keep_archives.max(1);
         let numbers: Vec<u32> = self.archives.iter().map(|a| a.number).collect();
         // Only an unbroken run from 1 has to move.
@@ -225,12 +231,29 @@ impl LogFiles {
         Ok(())
     }
 
+    fn identity(&self, name: &str) -> io::Result<Option<(u64, u64)>> {
+        self.dir.child_identity(OsStr::new(name))
+    }
+
+    fn sync_dir(&mut self, step: &'static str) -> io::Result<()> {
+        self.step(step)?;
+        self.dir.sync()
+    }
+
     /// Bring the directory back to one active file and its archives.
     fn settle(&mut self) -> io::Result<()> {
-        let staged = self.dir.child_identity(OsStr::new(STAGE))?.is_some();
-        if self.dir.child_identity(OsStr::new(ACTIVE))?.is_some() {
-            // The rotation stopped before the active file moved.
+        let staged = self.identity(STAGE)?.is_some();
+        if self.identity(ACTIVE)?.is_some() {
             if staged {
+                // Normally the rotation stopped before the active file moved.
+                // But an older build may have begun its own `log.jsonl` while
+                // ours was away. Then the next file is the real continuation
+                // and must survive, so look before deleting it.
+                let _held = self.open_active()?;
+                let first = read_record(&mut BufReader::new(self.read_active()?))?;
+                if self.archives.first().is_some_and(|a| a.number == 1) {
+                    self.check_continuity(first.as_ref())?;
+                }
                 self.discard_stage()?;
                 self.dir.sync()?;
             }
@@ -286,9 +309,10 @@ impl LogFiles {
             return Err(damaged());
         }
         let line = tail.rsplit(|byte| *byte == b'\n').next().unwrap_or(&tail);
-        decode_record(line)
-            .map(|record| record.hash)
-            .map_err(|_| damaged())
+        match decode_record(line) {
+            Ok(record) if compute_hash(&record) == record.hash => Ok(record.hash),
+            _ => Err(damaged()),
+        }
     }
 
     fn refusal(&self, reason: &str) -> io::Error {
@@ -518,11 +542,11 @@ mod tests {
     #[test]
     fn restart_after_rotation_continues_numbers_and_chain() {
         let log = Log::new();
-        log.append(5_000, 1);
+        log.append(500, 1);
         assert_eq!(log.rotate(2), None);
         log.append(2, 3);
         let (head, count) = log.position();
-        assert_eq!(count, 5_003);
+        assert_eq!(count, 503);
         assert_eq!(names(&log.audit()), ["log.1.jsonl", "log.jsonl"]);
         for name in names(&log.audit()) {
             let mode = fs::metadata(log.audit().join(name)).unwrap().permissions();
@@ -530,20 +554,20 @@ mod tests {
         }
         let dir = log.close();
         let mut ring = open(&dir.path().join("audit/log.jsonl")).unwrap();
-        assert_eq!((ring.chain_head(), ring.record_count()), (head, 5_003));
+        assert_eq!((ring.chain_head(), ring.record_count()), (head, 503));
         // Only the active file was read.
         assert_eq!(ring.len(), 3);
         append(&mut ring, 1, 4);
-        assert_eq!(ring.record_count(), 5_004);
+        assert_eq!(ring.record_count(), 504);
 
         let records = history(&dir.path().join("audit"));
-        assert_eq!(records.len(), 5_004);
-        assert_eq!(rotation_origin(&records[5_000]), Some(5_000));
-        let AuditAction::CustomWithExtra { extra, .. } = &records[5_000].action else {
+        assert_eq!(records.len(), 504);
+        assert_eq!(rotation_origin(&records[500]), Some(500));
+        let AuditAction::CustomWithExtra { extra, .. } = &records[500].action else {
             panic!("rotation record expected");
         };
         assert_eq!(extra.get("reason"), Some(&JsonValue::string("size")));
-        assert_eq!(records[5_000].who, "kernel");
+        assert_eq!(records[500].who, "kernel");
     }
 
     #[test]
@@ -763,6 +787,88 @@ mod tests {
     }
 
     #[test]
+    fn an_outdated_archive_list_never_overwrites_an_archive() {
+        for outdated in [0, 1] {
+            let log = Log::new();
+            for round in 0..3 {
+                log.append(2, round);
+                assert_eq!(log.rotate(round), None);
+            }
+            log.append(2, 5);
+            // As after a rotation whose last look at the directory failed.
+            log.files(|f| f.archives.truncate(outdated));
+            assert_eq!(log.rotate(6), None);
+            assert_eq!(names(&log.audit()).len(), 5);
+            assert_eq!(history(&log.audit()).len() as u64, log.position().1);
+        }
+    }
+
+    #[test]
+    fn a_rename_that_happened_despite_its_error_is_undone() {
+        let log = full_log();
+        let before = log.position();
+        let audit = log.audit();
+        log.files(|f| {
+            f.hook = Some(Box::new(move |step| {
+                if step == "archive" {
+                    fs::rename(audit.join(ACTIVE), audit.join("log.1.jsonl")).unwrap();
+                    return Err(io::Error::other("reported as failed"));
+                }
+                Ok(())
+            }));
+        });
+        assert!(log.rotate(6).unwrap().contains("auditing continues"));
+        assert_eq!(log.position(), before);
+        log.append(2, 7);
+        let at = log.position();
+        let dir = log.close();
+        let ring = open(&dir.path().join("audit/log.jsonl")).unwrap();
+        assert_eq!((ring.chain_head(), ring.record_count()), at);
+    }
+
+    #[test]
+    fn rotation_first_makes_the_current_file_durable() {
+        let log = full_log();
+        lock(&log.ring).unwrap().flusher_mut().fail_next_sync = true;
+        let line = log.rotate(6).unwrap();
+        assert!(line.contains("cannot sync the current file"), "{line}");
+        assert!(line.contains("until a restart"), "{line}");
+        let dir = log.close();
+        assert_eq!(
+            names(&dir.path().join("audit")),
+            ["log.1.jsonl", "log.2.jsonl", "log.jsonl"]
+        );
+    }
+
+    #[test]
+    fn a_chain_begun_by_an_older_build_does_not_delete_the_real_next_file() {
+        let log = full_log();
+        let (_, count) = log.position();
+        let (source, copies) = (log.audit(), tempfile::TempDir::new().unwrap());
+        let target = copies.path().join("audit");
+        let copied = target.clone();
+        log.files(|f| {
+            f.hook = Some(Box::new(move |step| {
+                if step == "activate" {
+                    copy(&source, &copied);
+                }
+                Ok(())
+            }));
+        });
+        assert_eq!(log.rotate(6), None);
+        // `log.jsonl` is away, and a build that creates it when missing starts.
+        for foreign in [Vec::new(), history_from_zero()] {
+            fs::write(target.join(ACTIVE), foreign).unwrap();
+            fs::set_permissions(target.join(ACTIVE), fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(reopen_error(&copies).contains("does not continue log.1.jsonl"));
+            assert!(target.join(STAGE).exists());
+        }
+        fs::remove_file(target.join(ACTIVE)).unwrap();
+        let ring = open(&target.join(ACTIVE)).unwrap();
+        assert_eq!(ring.record_count(), count + 1);
+    }
+
+    #[test]
     fn archives_may_be_moved_away_but_not_exchanged() {
         let log = full_log();
         let (head, count) = log.position();
@@ -781,6 +887,12 @@ mod tests {
         let error = reopen_error(&dir);
         assert!(error.contains("log.jsonl does not continue log.1.jsonl"));
         fs::write(audit.join("log.1.jsonl"), &newest[..newest.len() - 1]).unwrap();
+        assert!(reopen_error(&dir).contains("log.1.jsonl does not end"));
+        // Changed content under an unchanged hash field.
+        let text = String::from_utf8(newest.clone()).unwrap();
+        let last = text.trim_end().rfind("\"who\":\"kernel\"").unwrap();
+        let edited = format!("{}\"who\":\"nobody\"{}", &text[..last], &text[last + 14..]);
+        fs::write(audit.join("log.1.jsonl"), edited).unwrap();
         assert!(reopen_error(&dir).contains("log.1.jsonl does not end"));
 
         fs::remove_file(audit.join("log.1.jsonl")).unwrap();

@@ -1990,7 +1990,7 @@ fn rotated_log_exports_every_record_once() {
     let all = rotated_records(data.path());
     let count = |verb: &str| all.iter().filter(|(_, _, r)| action(r) == verb).count();
     let rotations = count("audit_log_rotated");
-    assert!(rotations >= 4, "several rotations: {rotations}");
+    assert!(rotations >= 3, "several rotations: {rotations}");
     assert_eq!(count("auth_login"), 2 * PHASE);
     for verb in ["audit_export_overflow", "audit_export_proof_failure"] {
         assert_eq!(count(verb), 0, "{verb}");

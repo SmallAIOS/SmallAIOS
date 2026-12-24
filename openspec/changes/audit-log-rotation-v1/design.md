@@ -76,7 +76,10 @@ safety checks refuse files with more than one link, and the crash states are no
 simpler.
 
 ### D3. Failure handling
-A failure in steps 1–3 deletes the new file and keeps the old one. If step 4
+A failure in steps 1–3 deletes the new file and keeps the old one. So does a
+failed step 4, but only if `log.jsonl` is still the same file: a network
+filesystem can report an error for a rename it carried out. Archives are listed
+again before each shift, because a rename replaces its target. If step 4
 succeeded and step 5 failed, rename back and sync the directory. If either of
 those fails, set the existing `torn` latch: the old handle now points at an archive, so nothing more may be
 written. The ring has not committed the rotation record in any of these cases. A failure
@@ -99,8 +102,11 @@ limit still applies.
 The current lock belongs to the log file, and step 5 replaces that file. `open`
 locks `/data/audit/log.lock` (0600, empty, never removed) before looking at any
 other name, and holds it for the life of the log. It still locks the active
-file, and a new file before it becomes visible, so an older build sharing the
-volume stays locked out.
+file, and a new file before it becomes visible, which keeps an older build out
+except between the two renames of a rotation, when `log.jsonl` does not exist
+and such a build would create one. Recovery therefore checks that an existing
+`log.jsonl` continues `log.1.jsonl` before it deletes `log.jsonl.new`, and
+refuses otherwise. The guide says not to run two versions on one volume.
 
 *Alternative:* lock the directory itself. An exclusive lock on NFS needs a
 descriptor open for writing, which a directory cannot give, so volumes that work

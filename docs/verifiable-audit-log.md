@@ -91,10 +91,14 @@ move up to `log.2.jsonl` and so on. It keeps 8 of them, and never more than
   and it is tried again after 10 minutes. An interrupted rotation is completed
   or undone at the next start.
 - `log.lock` marks the running owner. It is empty; leave it in place.
-- A build without rotation refuses a log that has been rotated.
+- A build without rotation refuses a log that has been rotated. Do not run two
+  versions on one data volume.
+- **Before upgrading** a volume whose `log.jsonl` is larger than 256 MiB, copy
+  the file elsewhere. The first rotation archives it, and the total limit then
+  deletes it.
 
 To begin a new chain on purpose, stop the service, move every `log*.jsonl` file
-out of `/data/audit`, and point the exporter at a new immudb database with a new
+and `log.jsonl.new`, if present, out of `/data/audit`, and point the exporter at a new immudb database with a new
 `state_path`.
 
 ### What the HTTP service records

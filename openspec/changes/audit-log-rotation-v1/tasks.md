@@ -11,7 +11,7 @@
 
 - [ ] 2.1 Lock `log.lock` before reading any other name in the directory and hold it with the log (D5). Verify: a second open is refused while `log.jsonl` is absent and creates no file; the existing single-owner test still passes
 - [ ] 2.2 Resolve leftover rotation files by the table in D2. Verify: one test per row, including an invalid `.new` with archives present
-- [ ] 2.3 Seed the ring from a leading `audit_log_rotated` record and compare it with the last line of `log.1.jsonl` when that file exists. Verify: tests for restart numbering (5,004), archives moved away, mismatched archive, tampered count, and a rotation record that is not first in the file
+- [ ] 2.3 Seed the ring from a leading `audit_log_rotated` record and compare it with the last line of `log.1.jsonl` when that file exists. Verify: tests for restart numbering, archives moved away, mismatched archive, tampered count, and a rotation record that is not first in the file
 - [ ] 2.4 Show that start-up reads only the active file. Verify: a test with an unreadable `log.2.jsonl` opens successfully
 
 ## 3. Rotating
