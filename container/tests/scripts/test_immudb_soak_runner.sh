@@ -69,6 +69,11 @@ docker_runs() {
     | awk '{ if (sub(/\\$/, "")) { printf "%s ", $0 } else { print } }' \
     | grep -E '(^|[[:space:];&|(])docker[[:space:]]+run([[:space:]]|$)' || true
 }
+# The static immuclient cannot resolve an arbitrary --user uid without $USER.
+if ! docker_runs "$runner" | grep '/tools/immuclient audit-mode' | grep -q -- '-e USER='; then
+  printf 'FAIL the auditor container must set USER alongside --user\n' >&2
+  exit 1
+fi
 check_docker_user() {
   local script=$1 runs count
   runs=$(docker_runs "$script")

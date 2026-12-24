@@ -182,8 +182,10 @@ IMMUCLIENT_AUDIT_USERNAME=$(awk -F '"' '/SysAdminUsername = / {print $2; exit}' 
 IMMUCLIENT_AUDIT_PASSWORD=$IMMUCLIENT_AUDIT_USERNAME
 export IMMUCLIENT_AUDIT_USERNAME IMMUCLIENT_AUDIT_PASSWORD
 audit_started=true
+# immuclient is built without cgo and looks up its own user: with a --user uid
+# that the image's passwd file lacks, it exits at once unless USER is set.
 docker run -d --name "$audit_name" --init --read-only \
-  --user "$(id -u):$(id -g)" -e HOME=/audit/tmp \
+  --user "$(id -u):$(id -g)" -e USER=auditor -e HOME=/audit/tmp \
   --network "container:$server_name" \
   --mount "type=bind,src=$run_root/build/immuclient,dst=/tools/immuclient,readonly" \
   --mount "type=bind,src=$run_root/cli,dst=/audit" \
