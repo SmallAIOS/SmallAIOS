@@ -69,8 +69,9 @@ disk.
 
 The container starts a new `/data/audit/log.jsonl` when the current one exceeds
 16 MiB or is 24 hours old, and renames the old one to `log.1.jsonl`. Older files
-move up to `log.2.jsonl` and so on. It keeps 8 of them, and never more than
-256 MiB in total. These limits are fixed in this version.
+move up to `log.2.jsonl` and so on. It keeps 8 of them, and deletes the oldest
+earlier if all files together exceed 256 MiB. These limits are fixed in this
+version.
 
 - Each new file begins with an `audit_log_rotated` record that links to the last
   record of the file before it and states how many records came before. The hash
@@ -88,11 +89,18 @@ move up to `log.2.jsonl` and so on. It keeps 8 of them, and never more than
   numbers that immudb already has.
 - If a rotation fails, for example on a full disk, stderr shows one
   `audit log rotation failed: …` line, records keep going to the current file,
-  and it is tried again after 10 minutes. An interrupted rotation is completed
-  or undone at the next start.
+  and it is tried again after 10 minutes. The current file can grow past the
+  limits for as long as that lasts.
+- If that line says that no further audit record can be written until a restart,
+  waiting does not help: fix the storage problem and restart the service.
+- An interrupted rotation is completed or undone at the next start. A rotation
+  record completed that way is in the local log but is not sent to immudb.
+- `/data/audit` belongs to the log. The container refuses a token, state or
+  trust-store path in it.
 - `log.lock` marks the running owner. It is empty; leave it in place.
 - A build without rotation refuses a log that has been rotated. Do not run two
-  versions on one data volume.
+  versions on one data volume. Before going back to such a build, stop this one
+  cleanly; if it was killed, start and stop it once more first.
 - **Before upgrading** a volume whose `log.jsonl` is larger than 256 MiB, copy
   the file elsewhere. The first rotation archives it, and the total limit then
   deletes it.

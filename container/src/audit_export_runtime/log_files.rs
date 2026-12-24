@@ -8,6 +8,7 @@
 //! says how far a rotation got (design D2 of `audit-log-rotation-v1`).
 use super::local_audit::decode_record;
 use super::{ensure_directory, validate_sensitive_file, SecureDirectory};
+use smallaios_audit_export::config::Config;
 use smallaios_mgmt::audit::chain::compute_hash;
 use smallaios_mgmt::audit::{ArchiveEntry, ChainHead};
 use smallaios_mgmt::audit::{
@@ -45,6 +46,8 @@ pub(super) struct LogFiles {
     pub(super) policy: RotationPolicy,
     /// Newest first.
     archives: Vec<ArchiveEntry>,
+    /// The last look at the directory failed, so `archives` may be wrong.
+    outdated: bool,
     /// Called before each change on disk. An error is returned in its place.
     #[cfg(test)]
     pub(super) hook: Option<Box<dyn FnMut(&'static str) -> io::Result<()> + Send>>,
@@ -70,6 +73,7 @@ impl LogFiles {
             _lock: lock,
             policy: policy(),
             archives: Vec::new(),
+            outdated: false,
             #[cfg(test)]
             hook: None,
         };
@@ -117,8 +121,11 @@ impl LogFiles {
         )))
     }
 
-    pub(super) fn archives(&self) -> &[ArchiveEntry] {
-        &self.archives
+    pub(super) fn archives(&mut self) -> io::Result<&[ArchiveEntry]> {
+        if self.outdated {
+            self.scan()?;
+        }
+        Ok(&self.archives)
     }
 
     /// Create the next file, empty and locked.
@@ -170,7 +177,7 @@ impl LogFiles {
         // If this sync fails, a restart finds the state before the last rename
         // and completes it. Nothing is lost, so the switch stands.
         let _ = self.sync_dir("sync active");
-        let _ = self.scan(); // `shift` looks again before it relies on this
+        let _ = self.scan(); // on failure, `archives` looks again
         Ok(())
     }
 
@@ -281,6 +288,8 @@ impl LogFiles {
     }
 
     fn scan(&mut self) -> io::Result<()> {
+        self.outdated = true;
+        self.step("scan")?;
         let mut found = Vec::new();
         for number in 1..=HIGHEST_ARCHIVE {
             let name = archive_name(number);
@@ -293,6 +302,7 @@ impl LogFiles {
             }
         }
         self.archives = found;
+        self.outdated = false;
         Ok(())
     }
 
@@ -384,6 +394,40 @@ pub(super) fn read_record(reader: &mut impl BufRead) -> io::Result<Option<AuditR
         ));
     }
     decode_record(&line).map(Some)
+}
+
+/// Rotation creates, renames and deletes files in the log's directory, so no
+/// file the exporter is configured to use may be there. `config_file` is the
+/// TOML at `<data>/audit_export/immudb.toml`; the log is in `<data>/audit`.
+pub(super) fn reject_paths_beside_log(config: &Config, config_file: &Path) -> io::Result<()> {
+    let data = config_file.parent().and_then(Path::parent);
+    let logs = data
+        .ok_or_else(|| invalid("audit data root"))?
+        .join("audit");
+    for path in [
+        &config.token_path,
+        &config.state_path,
+        &config.trust_store_path,
+    ] {
+        let Some(parent) = Path::new(path).parent() else {
+            continue;
+        };
+        // Also compare resolved paths: the directory may have another name.
+        let same = match (parent.canonicalize(), logs.canonicalize()) {
+            (Ok(parent), Ok(logs)) => parent == logs,
+            _ => false,
+        };
+        if same || parent == logs {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "audit-export path {path} is in {}, which belongs to the audit log",
+                    logs.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn archive_name(number: u32) -> String {
@@ -760,6 +804,9 @@ mod tests {
         let steps = Arc::clone(&seen);
         log.files(|f| {
             f.hook = Some(Box::new(move |step| {
+                if step == "scan" {
+                    return Ok(());
+                }
                 fs::create_dir(target.join(step)).unwrap();
                 copy(&source, &target.join(step).join("audit"));
                 steps.lock().unwrap().push(step);
@@ -800,6 +847,71 @@ mod tests {
             assert_eq!(log.rotate(6), None);
             assert_eq!(names(&log.audit()).len(), 5);
             assert_eq!(history(&log.audit()).len() as u64, log.position().1);
+        }
+    }
+
+    #[test]
+    fn the_total_limit_counts_an_archive_that_a_failed_look_missed() {
+        let log = full_log();
+        let size = |name| fs::metadata(log.audit().join(name)).unwrap().len();
+        let total = names(&log.audit()).iter().map(size).sum();
+        let mut switched = false;
+        log.files(|f| {
+            f.policy.keep_archives = 8;
+            f.policy.max_total_disk_bytes = total; // the rotation record exceeds it
+            f.hook = Some(Box::new(move |step| {
+                if step == "scan" && std::mem::take(&mut switched) {
+                    return Err(io::Error::other("injected"));
+                }
+                switched |= step == "sync active";
+                Ok(())
+            }));
+        });
+        assert_eq!(log.rotate(6), None);
+        assert_eq!(
+            names(&log.audit()),
+            ["log.1.jsonl", "log.2.jsonl", "log.jsonl"]
+        );
+    }
+
+    #[test]
+    fn exporter_files_are_never_accepted_in_the_log_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config_file = config_surface::config_path(dir.path());
+        let audit = dir.path().join("audit");
+        let inside = |name: &str| audit.join(name).display().to_string();
+        let set: [fn(&mut Config, String); 3] = [
+            |c, path| c.token_path = path,
+            |c, path| c.state_path = path,
+            |c, path| c.trust_store_path = path,
+        ];
+        for set in set {
+            for exists in [false, true] {
+                if exists {
+                    ensure_directory(&audit).unwrap();
+                    std::os::unix::fs::symlink(&audit, dir.path().join("alias")).unwrap();
+                    let mut config = Config::default();
+                    set(
+                        &mut config,
+                        dir.path().join("alias/x").display().to_string(),
+                    );
+                    assert!(reject_paths_beside_log(&config, &config_file).is_err());
+                    fs::remove_file(dir.path().join("alias")).unwrap();
+                }
+                for name in [STAGE, "log.3.jsonl", LOCK, "token"] {
+                    let mut config = Config::default();
+                    set(&mut config, inside(name));
+                    let error = reject_paths_beside_log(&config, &config_file).unwrap_err();
+                    assert!(error.to_string().contains("belongs to the audit log"));
+                }
+            }
+            let mut config = Config::default();
+            set(
+                &mut config,
+                dir.path().join("audit_export/x").display().to_string(),
+            );
+            reject_paths_beside_log(&config, &config_file).unwrap();
+            fs::remove_dir(&audit).unwrap();
         }
     }
 
@@ -966,6 +1078,9 @@ mod tests {
         let (seen, dir) = (Arc::clone(&refused), audit.clone());
         log.files(|f| {
             f.hook = Some(Box::new(move |step| {
+                if step == "scan" {
+                    return Ok(());
+                }
                 let before = names(&dir);
                 let error = open(&dir.join(ACTIVE)).err().unwrap().to_string();
                 assert!(error.contains("in use by another process"), "{error}");

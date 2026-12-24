@@ -83,6 +83,10 @@ The first record of every rotated-in file SHALL be `audit_log_rotated`, with `wh
 
 An interrupted rotation SHALL be completed or undone at the next start without losing, repeating or renumbering a durable record. A rotation that fails before the switch-over SHALL leave the active log in use, SHALL NOT fail the append that preceded it, SHALL be reported once on stderr, and SHALL be retried later. If a failed switch-over cannot be undone, the process SHALL refuse later audit writes until it is restarted. Only one process at a time SHALL own the audit directory, including during a rotation.
 
+#### Scenario: Exporter file inside the log directory
+- **WHEN** the exporter configuration names a token, state or trust-store file in the audit log's directory
+- **THEN** the log SHALL NOT be opened and the file SHALL be left unchanged
+
 #### Scenario: Process killed at any step
 - **WHEN** the process is killed at any point during a rotation and is started again
 - **THEN** the chain SHALL verify, every record that was durable before the rotation SHALL still be on disk unless the retention limits deleted its archive, and new records SHALL continue the numbering

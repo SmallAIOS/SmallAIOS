@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::config_surface::{self, AuditConfigStore};
+use super::log_files::reject_paths_beside_log;
 use super::{ensure_directory, http_audit, lifecycle, local_audit};
 use crate::management_console::{
     self, AuthenticatedIdentity, CommandHandler, CommandOutcome, SessionEvent,
@@ -48,6 +49,7 @@ impl Management {
         data: &Path,
         initial: smallaios_audit_export::config::Config,
     ) -> io::Result<Self> {
+        reject_paths_beside_log(&initial, &config_surface::config_path(data))?;
         match std::fs::DirBuilder::new().mode(0o700).create(data) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -466,6 +468,41 @@ mod tests {
             )
             .unwrap();
         assert!(handler.config.config().include_actions.is_empty());
+    }
+
+    #[test]
+    fn a_configured_file_in_the_log_directory_survives_and_stops_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = authenticated_test_identity("root", Role::Root);
+        let token = dir.path().join("audit/log.jsonl.new").display().to_string();
+        // The console refuses to set such a path.
+        let mut handler = Management::open(dir.path()).unwrap();
+        let mut output = Output::default();
+        let command = format!("audit-export config exporter.token_path '{token}'");
+        handler.handle(&root, &command, &mut output).unwrap();
+        let output = String::from_utf8(output.0).unwrap();
+        assert!(
+            output.contains("cannot be in the audit log directory"),
+            "{output}"
+        );
+        drop(handler);
+
+        // An edited file is refused before the log's own cleanup runs.
+        let config = smallaios_audit_export::config::Config {
+            token_path: token.clone(),
+            ..Default::default()
+        };
+        let path = config_surface::config_path(dir.path());
+        for (file, body) in [
+            (path.as_path(), config.to_toml_string()),
+            (Path::new(&token), "the token".into()),
+        ] {
+            fs::write(file, body).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let error = Management::open(dir.path()).err().unwrap().to_string();
+        assert!(error.contains("belongs to the audit log"), "{error}");
+        assert_eq!(fs::read_to_string(&token).unwrap(), "the token");
     }
 
     #[test]

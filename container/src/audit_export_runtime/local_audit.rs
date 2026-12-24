@@ -294,12 +294,13 @@ fn apply_limits(ring: &mut LocalRing, now_ns: u64) -> Result<(), String> {
         let fresh = flusher.rotated && flusher.lines == 1;
         let since_ns = *flusher.since_ns.get_or_insert(now_ns);
         let age_hours = now_ns.saturating_sub(since_ns) / (3600 * 1_000_000_000);
+        let policy = files.policy;
         let usage = Usage {
             active_bytes,
             age_hours: u32::try_from(age_hours).unwrap_or(u32::MAX),
-            archives: files.archives(),
+            archives: files.archives().map_err(|e| e.to_string())?,
         };
-        match evaluate(&usage, &files.policy, now_ns / 1_000_000_000) {
+        match evaluate(&usage, &policy, now_ns / 1_000_000_000) {
             RotationOutcome::NoOp => return Ok(()),
             // Each eviction removes a file, so this ends.
             RotationOutcome::Evict { archive } => {

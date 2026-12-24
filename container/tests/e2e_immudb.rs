@@ -1963,12 +1963,20 @@ fn rotated_log_exports_every_record_once() {
         }
         // Delivery itself appends records, which can rotate the log once more.
         // The set of expected keys is final when the log stops growing.
-        let (started, mut quiet) = (Instant::now(), Instant::now());
-        let mut length = 0;
+        // Until then, look at sizes only: files move while they are read.
+        let sizes = || {
+            let mut sizes: Vec<_> = fs::read_dir(data.path().join("audit"))
+                .unwrap()
+                .filter_map(|entry| Some(entry.ok()?.metadata().ok()?.len()))
+                .collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        let (started, mut quiet, mut last) = (Instant::now(), Instant::now(), Vec::new());
         while quiet.elapsed() < Duration::from_secs(1) {
-            let now = rotated_records(data.path()).len();
-            if now != length {
-                (length, quiet) = (now, Instant::now());
+            let now = sizes();
+            if now != last {
+                (last, quiet) = (now, Instant::now());
             }
             assert!(started.elapsed() < WAIT_LIMIT, "the log becomes quiet");
             std::thread::sleep(Duration::from_millis(50));

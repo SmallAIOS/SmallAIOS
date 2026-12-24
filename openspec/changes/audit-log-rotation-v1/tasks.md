@@ -28,6 +28,8 @@
 - [x] 4.2 Keep export correct across a rotation. Verify: a test rotates while a batch is unfinished and records are queued, and the repeated write has the same keys and values; 5.1 reads every key back from immudb
 - [x] 4.3 Keep requests and disabled builds untouched. Verify: the allocation, runtime-off and feature-off checks pass unchanged, and a request completes while a rotation holds the ring lock
 
+- [x] 4.4 Refuse token, state and trust-store paths in the log's directory (D8). Verify: tests for the check, for the console command, and for a start that leaves such a file untouched
+
 ## 5. Live evidence and documentation
 
 - [x] 5.1 Add a live test, wired into `run_immudb_lifecycle.sh`, that rotates several times during export (small limits through a test-only policy), restarts the exporter, and reads every key back from immudb. Verify: the lifecycle runner passes locally and prints a `ROTATION_VERIFIED` line

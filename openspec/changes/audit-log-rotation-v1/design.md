@@ -126,6 +126,12 @@ Nothing outside `mgmt` uses these types.
 MiB and breaks that same rule. The smaller values also bound start-up better, so
 `RotationPolicy` is changed to match and a test keeps the two equal.
 
+### D8. The log's directory is reserved
+Rotation deletes and renames files by fixed names, and a configuration could
+name one of them as its token, state or trust file. Any such path in
+`/data/audit` is refused: before the log is opened, and when a console command
+would set it.
+
 ## Risks / Trade-offs
 
 - [Renames and syncs run under the ring lock] → Appends wait, requests do not:
