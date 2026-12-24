@@ -36,6 +36,10 @@ type Digest = [u8; 32];
 /// fully verified write reply, even when its save fails. A later write RPC
 /// must return a newer transaction; a prior matching reply cannot be replayed.
 /// Transport reconnection belongs inside the supplied transport adapter.
+/// After a transport failure the next write first repeats the startup
+/// authentication of the saved anchor: the adapter then talks to a new
+/// connection, possibly to a restarted, restored or fallback server, and the
+/// failed write may or may not have committed there.
 /// Exclusive ownership of the state file is required for this lifetime.
 pub struct VerifiedWriter<'a, T: GrpcTransport, S: StateStore> {
     client: ImmudbClient<'a, T, S>,
@@ -44,6 +48,8 @@ pub struct VerifiedWriter<'a, T: GrpcTransport, S: StateStore> {
     // Freshness is distinct from durability: even an authenticated write
     // whose save fails must not be replayed as the result of a later RPC.
     observed_tx_id: u64,
+    // Set by a transport failure, cleared by a repeated authentication.
+    reauthenticate: bool,
 }
 
 impl<'a, T: GrpcTransport, S: StateStore> VerifiedWriter<'a, T, S> {
@@ -57,42 +63,13 @@ impl<'a, T: GrpcTransport, S: StateStore> VerifiedWriter<'a, T, S> {
         verify_saved_anchor(None, client.database(), &signing_pin)?;
         let anchor = client.load_saved_state()?;
         verify_saved_anchor(anchor.as_ref(), client.database(), &signing_pin)?;
-        let current = client.current_state()?;
-        authenticate_state(&current, client.database(), &signing_pin)?;
-        if let Some(saved) = &anchor {
-            if current.tx_id < saved.tx_id {
-                return Err(ClientError::RollbackSuspected {
-                    local_tx_id: saved.tx_id,
-                    remote_tx_id: current.tx_id,
-                });
-            }
-            if current.tx_id == saved.tx_id {
-                if current.tx_hash != saved.tx_hash {
-                    return Err(consistency(VerifyError::Mismatch));
-                }
-            } else {
-                let historical = client.verifiable_tx_by_id(current.tx_id, saved.tx_id)?;
-                let target = authenticate_response(&historical, client.database(), &signing_pin)?;
-                if target.tx_id != current.tx_id || target.tx_hash != current.tx_hash {
-                    return Err(consistency(VerifyError::Mismatch));
-                }
-                client.verify_consistency(
-                    historical
-                        .dual_proof
-                        .as_ref()
-                        .ok_or_else(|| consistency(VerifyError::MissingField))?,
-                    saved.tx_id,
-                    current.tx_id,
-                    &digest(&saved.tx_hash).map_err(consistency)?,
-                    &digest(&current.tx_hash).map_err(consistency)?,
-                )?;
-            }
-        }
+        let observed_tx_id = authenticate_head(&mut client, anchor.as_ref(), &signing_pin)?;
         Ok(Self {
             client,
             signing_pin,
             anchor,
-            observed_tx_id: current.tx_id,
+            observed_tx_id,
+            reauthenticate: false,
         })
     }
 
@@ -116,9 +93,35 @@ impl<'a, T: GrpcTransport, S: StateStore> VerifiedWriter<'a, T, S> {
     /// Plain nonempty unique keys and empty metadata are supported. Returned
     /// transaction order need not equal request order; its authenticated order
     /// is used for Merkle paths. Extra, missing, duplicate or substituted
-    /// entries are rejected. No separate CurrentState call races this write.
+    /// entries are rejected. No separate CurrentState call races this write;
+    /// only a write that follows a transport failure authenticates the
+    /// server's head first, before it sends any record.
     pub fn write(&mut self, kvs: Vec<KeyValue>) -> Result<PersistedState, ClientError> {
         let expected = prepare_entries(&kvs).map_err(inclusion)?;
+        let result = self.write_prepared(kvs, expected);
+        if matches!(result, Err(ClientError::Transport(_))) {
+            self.reauthenticate = true;
+        }
+        result
+    }
+
+    fn write_prepared(
+        &mut self,
+        kvs: Vec<KeyValue>,
+        expected: BTreeMap<Vec<u8>, TxEntry>,
+    ) -> Result<PersistedState, ClientError> {
+        if self.reauthenticate {
+            let head =
+                authenticate_head(&mut self.client, self.anchor.as_ref(), &self.signing_pin)?;
+            if head < self.observed_tx_id {
+                return Err(ClientError::RollbackSuspected {
+                    local_tx_id: self.observed_tx_id,
+                    remote_tx_id: head,
+                });
+            }
+            self.observed_tx_id = head;
+            self.reauthenticate = false;
+        }
         let since = self.anchor.as_ref().map_or(0, |state| state.tx_id);
         let response = self.client.verifiable_set(kvs, since)?;
         let tx = response
@@ -153,6 +156,48 @@ impl<'a, T: GrpcTransport, S: StateStore> VerifiedWriter<'a, T, S> {
         self.anchor = Some(saved.clone());
         Ok(saved)
     }
+}
+
+/// Fetch the server's signed head and authenticate it as an extension of
+/// `anchor`. Returns the head's transaction ID; saves nothing.
+fn authenticate_head<T: GrpcTransport, S: StateStore>(
+    client: &mut ImmudbClient<'_, T, S>,
+    anchor: Option<&PersistedState>,
+    signing_pin: &Digest,
+) -> Result<u64, ClientError> {
+    let current = client.current_state()?;
+    authenticate_state(&current, client.database(), signing_pin)?;
+    let Some(saved) = anchor else {
+        return Ok(current.tx_id);
+    };
+    if current.tx_id < saved.tx_id {
+        return Err(ClientError::RollbackSuspected {
+            local_tx_id: saved.tx_id,
+            remote_tx_id: current.tx_id,
+        });
+    }
+    if current.tx_id == saved.tx_id {
+        if current.tx_hash != saved.tx_hash {
+            return Err(consistency(VerifyError::Mismatch));
+        }
+        return Ok(current.tx_id);
+    }
+    let historical = client.verifiable_tx_by_id(current.tx_id, saved.tx_id)?;
+    let target = authenticate_response(&historical, client.database(), signing_pin)?;
+    if target.tx_id != current.tx_id || target.tx_hash != current.tx_hash {
+        return Err(consistency(VerifyError::Mismatch));
+    }
+    client.verify_consistency(
+        historical
+            .dual_proof
+            .as_ref()
+            .ok_or_else(|| consistency(VerifyError::MissingField))?,
+        saved.tx_id,
+        current.tx_id,
+        &digest(&saved.tx_hash).map_err(consistency)?,
+        &digest(&current.tx_hash).map_err(consistency)?,
+    )?;
+    Ok(current.tx_id)
 }
 
 /// Authenticate an already-loaded local write anchor without network or file
@@ -1057,6 +1102,7 @@ mod tests {
     fn failed_transport_does_not_advance_anchor_or_freshness_floor() {
         let mut transport = Transport::new(vec![state_bytes(1)]);
         transport.replies.push_back(Err(TransportError::Io));
+        transport.replies.push_back(Ok(state_bytes(1)));
         transport.replies.push_back(Ok(tx_bytes(2)));
         let mut store = Store {
             state: Some(saved(1)),
@@ -1073,7 +1119,98 @@ mod tests {
             assert_eq!(writer.write(kvs(2)).unwrap().tx_id, 2);
         }
         assert_eq!(store.saves, 1);
+        assert_eq!(transport.calls[2].0, method::CURRENT_STATE);
+        // The retry sends the same keys and values against the same anchor.
+        assert_eq!(transport.calls[1], transport.calls[3]);
         assert_eq!(number(&transport.calls[1].1[5..], 2), 1);
-        assert_eq!(number(&transport.calls[2].1[5..], 2), 1);
+    }
+
+    /// The reply to a write was lost after the server committed it. The next
+    /// write authenticates that newer head against the saved anchor first, and
+    /// only the retry's own verified reply is saved.
+    #[test]
+    fn retry_after_a_lost_reply_authenticates_the_committed_head_first() {
+        // The server advanced to transaction 2 meanwhile; the retry commits
+        // as 28, with a captured proof from the saved transaction 1.
+        let proof = field(&load("proof_vectors", "dual_v1_0001_0028.bin"), 2);
+        let mut transport = Transport::new(vec![state_bytes(1)]);
+        transport.replies.extend([
+            Err(TransportError::Io),
+            Err(TransportError::ConnectFailed),
+            Ok(state_bytes(2)),
+            Ok(tx_bytes(2)),
+            Ok(proof),
+        ]);
+        let mut store = Store {
+            state: Some(saved(1)),
+            ..Store::default()
+        };
+        {
+            let mut writer =
+                VerifiedWriter::open(client(&mut transport, &mut store), pin()).unwrap();
+            for error in [TransportError::Io, TransportError::ConnectFailed] {
+                assert_eq!(writer.write(kvs(1024)), Err(ClientError::Transport(error)));
+                assert_eq!(writer.state(), Some(&saved(1)));
+                assert_eq!(writer.observed_tx_id(), 1);
+            }
+            assert_eq!(writer.write(kvs(1024)).unwrap().tx_id, 28);
+        }
+        assert_eq!(store.saves, 1);
+        let methods: Vec<_> = transport.calls.iter().map(|call| call.0.as_str()).collect();
+        assert_eq!(
+            methods,
+            [
+                method::CURRENT_STATE,
+                method::VERIFIABLE_SET,
+                method::CURRENT_STATE, // connect failed again
+                method::CURRENT_STATE,
+                method::VERIFIABLE_TX_BY_ID,
+                method::VERIFIABLE_SET,
+            ]
+        );
+        assert_eq!(transport.calls[1], transport.calls[5]);
+    }
+
+    /// A server that lost history while the exporter was disconnected gets no
+    /// records, and is reported as a rollback.
+    #[test]
+    fn retry_sends_nothing_to_a_server_that_lost_history() {
+        // Behind the saved anchor, behind the head seen at startup, or
+        // without a signature.
+        let unsigned = replace(&state_bytes(2), 4, None);
+        for (anchor, open_head, retry_head, expected) in [
+            (Some(2), state_bytes(2), state_bytes(1), Some((2, 1))),
+            (None, state_bytes(2), state_bytes(1), Some((2, 1))),
+            (Some(2), state_bytes(2), unsigned, None),
+        ] {
+            let mut transport = Transport::new(vec![open_head]);
+            transport
+                .replies
+                .extend([Err(TransportError::Io), Ok(retry_head)]);
+            let mut store = Store {
+                state: anchor.map(saved),
+                ..Store::default()
+            };
+            {
+                let mut writer =
+                    VerifiedWriter::open(client(&mut transport, &mut store), pin()).unwrap();
+                assert!(writer.write(kvs(3)).is_err());
+                let error = writer.write(kvs(3)).unwrap_err();
+                match expected {
+                    Some((local_tx_id, remote_tx_id)) => assert_eq!(
+                        error,
+                        ClientError::RollbackSuspected {
+                            local_tx_id,
+                            remote_tx_id
+                        }
+                    ),
+                    None => assert!(matches!(error, ClientError::VerificationAt { .. })),
+                }
+                assert_eq!(writer.observed_tx_id(), 2);
+            }
+            assert_eq!(store.saves, 0);
+            assert_eq!(transport.calls.len(), 3);
+            assert_eq!(transport.calls[2].0, method::CURRENT_STATE);
+        }
     }
 }
