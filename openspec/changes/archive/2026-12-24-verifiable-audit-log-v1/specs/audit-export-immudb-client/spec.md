@@ -26,14 +26,15 @@ Malformed, duplicate and post-handshake requests SHALL be rejected; immudb
 
 ### Requirement: Clean-room immudb gRPC client over HTTP/2 + TLS 1.3
 
-The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library. The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, stream priority, trailers-only, and dynamic-table HPACK on the inbound side.
+The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library. The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, PRIORITY frames and dynamic-table HPACK on the inbound side. A trailers-only response (one HEADERS frame with `END_STREAM`) SHALL be accepted and its `grpc-status` applied like a trailing one; without an error status it SHALL fail as a decode error. A complete trailers-only response SHALL also be applied when it arrives before the request is completely sent; the client SHALL then send no more of that request.
 
 The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc`. The protobuf message subset SHALL be hand-written from a checked-in `schema.proto` snapshot whose source commit SHA is recorded in `audit-export/vendor/IMMUDB_SCHEMA_SHA`.
 
 #### Scenario: TLS 1.2 handshake rejected
 - **WHEN** the configured immudb endpoint negotiates TLS 1.2 only
 - **THEN** the client SHALL abort the handshake before sending any application data
-- **AND** SHALL emit `audit_export_attempt` with `code = -EPROTONOSUPPORT`
+- **AND** SHALL append `audit_export_proof_failure` with `code = -EBADMSG` and no `extra.failure_reason`
+- **AND** SHALL halt export without retrying
 
 #### Scenario: PQC hybrid offered first
 - **WHEN** `tls.require_pqc = true` is set
@@ -45,6 +46,16 @@ The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c0
 - **THEN** the client SHALL respond `GOAWAY` with `PROTOCOL_ERROR`
 - **AND** SHALL drop the connection
 
+#### Scenario: Trailers-only error status is applied
+- **WHEN** the server answers an RPC with one HEADERS frame carrying `END_STREAM` and `grpc-status: 14`
+- **THEN** the exporter SHALL treat it as gRPC `UNAVAILABLE` and back off
+- **AND** SHALL NOT append `audit_export_decode_failure`
+
+#### Scenario: Early trailers-only response ends the request
+- **WHEN** the server sends a complete trailers-only response with `grpc-status: 14` while a large request still waits for flow control
+- **THEN** the client SHALL send no further DATA for that request
+- **AND** the exporter SHALL treat the response as gRPC `UNAVAILABLE` and back off
+
 ### Requirement: Immudb `verifiableSet` write path
 
 Each export batch SHALL be sent via the immudb `VerifiableSet` RPC at path `/immudb.schema.ImmuService/VerifiableSet`. The request SHALL include `proveSinceTx` set to the last-known transaction id loaded from `/data/audit_export/last_state.bin`, or `0` on first-time use. The reply SHALL be parsed as a `VerifiableTx` protobuf message containing the new signed state and the dual proof.
@@ -54,7 +65,7 @@ Successful writes SHALL atomically replace `/data/audit_export/last_state.bin` w
 #### Scenario: First-ever export uses proveSinceTx = 0
 - **WHEN** the exporter starts on a fresh `/data/audit_export/` with no `last_state.bin`
 - **THEN** the first `VerifiableSet` request SHALL carry `proveSinceTx: 0`
-- **AND** the response SHALL be recorded with audit `action = "audit_export_state_init"`
+- **AND** before that request the exporter SHALL have appended `audit_export_state_init` with `extra.initial_tx_id` from the authenticated `CurrentState` reply
 
 #### Scenario: Subsequent batches use last-known tx id
 - **WHEN** `/data/audit_export/last_state.bin` contains `{ txId: 42 }` at batch time
@@ -71,7 +82,7 @@ Every `VerifiableTx` response SHALL be verified before its state is persisted. V
 
 The signed payload SHALL be `u32_be(db_utf8_length) || db_utf8 || u64_be(txId) || txHash`, with exactly 32 bytes in `txHash`. The signature SHALL be a strict DER sequence of integers `(r, s)`. The server signing public key SHALL be exactly 65 bytes of uncompressed P-256 SEC1 encoding (`04 || X || Y`); its fingerprint SHALL be SHA-256 of those 65 bytes, not of PEM or SPKI. Unsupported keys, malformed payloads, or invalid signatures SHALL fail closed.
 
-Any verification step that fails SHALL cause the exporter to halt, emit an `audit_export_proof_failure` record with the failure reason in `code`, and refuse to advance until the operator explicitly acks. Neither trust anchor SHALL be TOFU-trusted. Enabled export SHALL require both `verification.state_signing_pubkey_fingerprint` and `tls.server_pubkey_fingerprint`; the latter retains its TLS-client meaning, SHA-256 of the trust-anchor certificate DER. Neither pin SHALL substitute for the other.
+Any verification step that fails SHALL cause the exporter to halt, emit an `audit_export_proof_failure` record with the failed check in `extra.failure_reason` and `code = -EBADE` for an inclusion failure or `-EBADMSG` otherwise, and send no further batch until operator intervention: an accepted `audit-export config` write in the console process that owns the exporter, or a process restart (the halt is held in memory, so an automatic restart also ends it). Either SHALL authenticate the saved state against the server again before any write and SHALL halt again if that fails. There is no separate acknowledgement command. Neither trust anchor SHALL be TOFU-trusted. Enabled export SHALL require both `verification.state_signing_pubkey_fingerprint` and `tls.server_pubkey_fingerprint`; the latter retains its TLS-client meaning, SHA-256 of the trust-anchor certificate DER. Neither pin SHALL substitute for the other.
 
 #### Scenario: Tampered ECDSA signature rejected
 - **WHEN** the server's signed state has a signature that does not match the configured fingerprint
@@ -96,7 +107,7 @@ Any verification step that fails SHALL cause the exporter to halt, emit an `audi
 - **AND** SHALL NOT persist state or acknowledge the batch
 
 #### Scenario: Inclusion proof mismatch rejected
-- **WHEN** the response includes an inclusion proof whose recomputed leaf hash differs from the entry's `kvDigest`
+- **WHEN** a returned transaction entry does not match the requested key and value, or its recomputed inclusion path does not reach the transaction's `eh`
 - **THEN** the verifier SHALL return failure
 - **AND** the exporter SHALL halt with `audit_export_proof_failure code = -EBADE`
 
@@ -110,15 +121,30 @@ Any verification step that fails SHALL cause the exporter to halt, emit an `audi
 - **THEN** state verification SHALL fail with a signing-key fingerprint mismatch
 - **AND** no new state SHALL be persisted
 
+### Requirement: Re-authentication after a transport failure
+
+After an RPC fails without a complete response, the exporter SHALL NOT send any record until it has fetched `currentState` again and authenticated it as at startup: a valid signature by the pinned key, and a state equal to the saved state or a verified extension of it. A server state older than the newest one already authenticated in this process SHALL be treated as a suspected rollback. The records still pending SHALL then be sent with unchanged keys and values, and `proveSinceTx` from the saved state. If the failed request was in fact committed, the server stores a second, identical revision under the same keys.
+
+#### Scenario: Reply lost after commit
+- **WHEN** the server commits a batch but the connection is lost before its reply arrives
+- **THEN** the exporter SHALL authenticate the server's newer state against the saved state before it sends any record
+- **AND** SHALL resend the pending records with unchanged keys and values
+- **AND** SHALL acknowledge them only after the retry's own reply is verified and its state saved
+
+#### Scenario: Server lost history during the outage
+- **WHEN** the first `currentState` after a transport failure reports a lower `txId` than the saved state
+- **THEN** the exporter SHALL halt with `audit_export_rollback_suspected`
+- **AND** SHALL NOT send any record to that server
+
 ### Requirement: Cold-start rollback detection
 
-On startup the exporter SHALL load `last_state.bin`, then issue `currentState` against the configured endpoint. If the server's reported `txId` is strictly less than the locally stored `txId`, the exporter SHALL treat the situation as a tampering signal: emit `audit_export_rollback_suspected` to the audit ring, refuse to ship further records, and require the operator to explicitly clear the failure via the management surface.
+On startup the exporter SHALL load `last_state.bin`, then issue `currentState` against the configured endpoint. If the server's reported `txId` is strictly less than the locally stored `txId`, the exporter SHALL treat the situation as a tampering signal: emit `audit_export_rollback_suspected` to the audit ring, refuse to ship further records, and stay halted until operator intervention as defined in "Inclusion + dual consistency + signed-state verification".
 
 #### Scenario: Server txId behind local txId halts exporter
 - **WHEN** `last_state.bin` records `txId = 1000` and the server replies with `currentState.txId = 500`
 - **THEN** the exporter SHALL emit `audit_export_rollback_suspected`
 - **AND** SHALL not issue any subsequent `VerifiableSet`
-- **AND** the buffered records SHALL remain pending until operator ack
+- **AND** buffered records SHALL stay in the in-memory reservoir, subject to its drop-oldest limit, until operator intervention; a process restart discards them, while their local audit records remain
 
 #### Scenario: Server txId equal or ahead accepted
 - **WHEN** `last_state.bin` records `txId = 1000` and the server replies with `currentState.txId = 1042`
@@ -151,7 +177,7 @@ the aggregate bound through decoded metadata amplification.
 
 ### Requirement: Protobuf decoder fuzz target
 
-The protobuf decoder for the immudb message subset SHALL ship with a `cargo-fuzz` target at `fuzz/fuzz_targets/fuzz_audit_export_immudb_decode.rs`. The target SHALL execute under the existing CI fuzz job for at least 60 seconds per PR. Decoder panics, out-of-bounds reads, or unbounded allocations SHALL be treated as build-blocking defects.
+The protobuf decoder for the immudb message subset SHALL ship with a `cargo-fuzz` target at `fuzz/fuzz_targets/fuzz_audit_export_immudb_decode.rs`. The target SHALL execute under the existing CI fuzz job for at least 60 seconds per PR. Decoder panics, out-of-bounds reads, or unbounded allocations SHALL fail the CI fuzz job.
 
 #### Scenario: Decoder rejects oversized field
 - **WHEN** a crafted input declares a length-prefixed field larger than the remaining buffer

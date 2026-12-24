@@ -12,7 +12,7 @@
 //! systems whose wire format the SmallAIOS image must speak verbatim:
 //!
 //! - immudb's Merkle-tree commit log uses SHA-256 over its leaf and
-//!   internal nodes ([verifiable-audit-log-v1](../../../openspec/changes/verifiable-audit-log-v1)).
+//!   internal nodes ([verifiable-audit-log-v1](../../../openspec/changes/archive/2026-12-24-verifiable-audit-log-v1)).
 //! - Standard TLS 1.3 certificate fingerprints and SubjectPublicKeyInfo
 //!   hashes use SHA-256.
 //! - Transparency-log ecosystems (Sigstore Rekor, RFC 6962 CT) all hash

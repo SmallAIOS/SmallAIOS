@@ -1,8 +1,14 @@
-## ADDED Requirements
+# audit-export-fingerprint-cross-binding Specification
+
+## Purpose
+
+Defines the in-process snapshot that pairs the local audit chain head with the latest verified immudb state, so that the two logs can be checked against each other.
+
+## Requirements
 
 ### Requirement: Dual fingerprint snapshot
 
-When `[exporter] enabled = true`, the container SHALL keep an in-process snapshot pairing the local chain head (`hex_fingerprint`) and `record_count` with the latest verified immudb state as `immudb_state` `{ db, tx_id, tx_hash_hex, signature_hex, observed_ts_ns }`. It SHALL take a new state only after that state is verified, saved and recorded by a flushed `immudb_state` audit record. Each exporter start, including after a restart, SHALL begin at `null`, and disabling SHALL reset it to `null`.
+When `[exporter] enabled = true`, the container SHALL be able to take a coherent in-process snapshot pairing the current local chain head (`hex_fingerprint`) and `record_count` with the latest verified immudb state as `immudb_state` `{ db, tx_id, tx_hash_hex, signature_hex, observed_ts_ns }`. It SHALL adopt a new remote state only after that state is verified, saved and recorded by a flushed `immudb_state` audit record. Each exporter start, including after a restart, SHALL begin at `null`, and disabling SHALL reset it to `null`.
 
 #### Scenario: No verified state reports null
 - **WHEN** `[exporter] enabled = false`, or the current exporter generation has not yet saved a verified state, even if `last_state.bin` holds one from an earlier run
@@ -17,7 +23,7 @@ When `[exporter] enabled = true`, the container SHALL keep an in-process snapsho
 
 #### Scenario: Failed local recording or disabled generation exposes nothing new
 - **WHEN** appending or flushing the `immudb_state` audit record fails, or a reply arrives after its exporter generation was disabled
-- **THEN** the snapshot SHALL keep its previous value, or `null` for a disabled generation
+- **THEN** the snapshot's `immudb_state` SHALL keep its previous value, or `null` for a disabled generation, while `hex_fingerprint` and `record_count` continue to follow the local chain
 - **AND** a re-enabled exporter SHALL start a new generation with `immudb_state: null`
 
 ### Requirement: Per-record dual digest
@@ -44,16 +50,14 @@ The digest fields SHALL support offline cross-verification: an auditor walking t
 - **THEN** the auditor SHALL be able to recompute each record's `local_sha3` and check its `prev_hash` against the preceding ordinal's `local_sha3` whenever that ordinal was also shipped
 - **AND** a gap between shipped ordinals SHALL be detectable from the keys; records not shipped because of exclusion, overflow or a disabled period, including the excluded records that follow every successful export, remain only in the local audit log
 
-### Requirement: Console monitor surfaces both fingerprints
+### Requirement: Exporter status line helper for the console monitor
 
-The `console-monitor-v1` `top` command SHALL render a one-line "audit export" status alongside the existing OTLP status when the exporter is enabled. The line SHALL show the immudb endpoint host (without scheme or port), the latest `tx_id`, and the age of the last successful `VerifiableSet`. When the exporter is in a halted state (proof failure or rollback suspected), the line SHALL render in the alert color scheme.
+The `audit-export` crate SHALL provide a pure function that renders a one-line exporter status. It SHALL return `IMMUDB off` when the exporter is disabled, `IMMUDB HALT <reason>` for any halt, `IMMUDB ok tx=<txId> last <N>s` when the last successful export is at most 60 s old, `IMMUDB stale tx=<txId> last <N>s` when it is older, and `IMMUDB pending` before the first success. No command renders this line yet: showing it in the `top` header, with an alert color for `HALT`, is the responsibility of `console-monitor-v1`.
 
-This requirement applies after `console-monitor-v1` archives. The integration is documented here so a future change archiving `console-monitor-v1` can pick up the binding without re-deriving it.
+#### Scenario: Healthy export
+- **WHEN** the last successful export is transaction 12345, 4 s ago, and the exporter is not halted
+- **THEN** the function SHALL return `IMMUDB ok tx=12345 last 4s`
 
-#### Scenario: Healthy export shown
-- **WHEN** the exporter has shipped within the last 60 s and verification succeeded
-- **THEN** the `top` header SHALL include a line like `IMMUDB ok tx=12345 last 4s`
-
-#### Scenario: Halted export shown in alert color
-- **WHEN** the exporter is halted with `audit_export_proof_failure`
-- **THEN** the `top` header SHALL include `IMMUDB HALT proof_failure` in the alert color
+#### Scenario: Halted export
+- **WHEN** the exporter is halted by a proof failure
+- **THEN** the function SHALL return `IMMUDB HALT proof_failure`

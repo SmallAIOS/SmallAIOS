@@ -1,14 +1,18 @@
+## Purpose
+
+Defines how the audit exporter takes committed records from the local audit ring, batches and retries them, and halts or resumes export. The audit producer never blocks and no record is acknowledged before its remote state is verified and saved.
+
 ## ADDED Requirements
 
 ### Requirement: Audit ring fan-out tap
 
-The `audit-export/` exporter SHALL register as a subscriber to the `mgmt-audit-log` audit ring. New records SHALL fan out to the exporter in parallel with the existing JSONL flusher and the OTLP exporter. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
+When enabled, the `audit-export/` exporter SHALL register as the single subscriber of the `mgmt-audit-log` audit ring. Each new record SHALL be offered to the exporter after the local JSONL writer has accepted it; a rejected offer SHALL NOT affect the local record. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
 
 #### Scenario: Producer never blocks on exporter
 - **WHEN** the exporter's in-memory buffer is full and a new audit record is appended
 - **THEN** the audit producer SHALL return immediately
 - **AND** the oldest record in the exporter buffer SHALL be evicted
-- **AND** the JSONL flusher SHALL still receive the new record on its next tick
+- **AND** the local JSONL log SHALL already contain the new record
 
 #### Scenario: Exporter disabled = zero overhead
 - **WHEN** `[exporter] enabled = false`
@@ -69,7 +73,7 @@ Before the first dispatch, the interval SHALL run from the arrival of the first 
 
 ### Requirement: Server per-transaction entry limit
 
-Each dispatched batch SHALL contain at most 1,024 records, immudb v1.11.0's default per-database transaction entry limit, even when `batch_size` is larger. When `batch_size` exceeds 1,024, a batch SHALL be dispatched as soon as 1,024 records are pending.
+Each dispatched batch SHALL contain at most 1,024 records, immudb v1.11.0's default per-database transaction entry limit, even when `batch_size` is larger. When `batch_size` exceeds 1,024, a batch SHALL be dispatched as soon as 1,024 records are pending. If producer appends race with the copy of a due batch, the exporter MAY discard the short copy and copy again; once `batch_interval_ms` has elapsed it SHALL accept a shorter prefix.
 
 #### Scenario: Batch size above the entry limit splits
 - **WHEN** `batch_size = 5000` and 3,000 small records are pending
@@ -104,9 +108,15 @@ The buffer SHALL emit a `audit_export_overflow` record back into the audit ring 
 
 ### Requirement: Exponential backoff on transport failure
 
-On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or connection-level errors, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success.
+On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or a connection-level error, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success.
 
-`UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries; the exporter SHALL emit one `audit_export_attempt` record per minute with the corresponding gRPC code and SHALL stop attempting new batches until configuration is reloaded.
+The connection-level errors are: a connect failure; a socket error or timeout; the peer closing the connection; a failed TLS handshake exchange (the peer closes, sends an alert other than `protocol_version`, breaks the handshake message sequence, or sends a malformed handshake message, a HelloRetryRequest that is not a PQC refusal, or no ALPN `h2` selection); a TLS alert or an unexpected handshake message on an established connection; an HTTP/2 GOAWAY with any error code; and a reset of the request's own stream. They SHALL back off whenever they occur, including while the connection is idle between batches or before a request is completely sent.
+
+A failure of the TLS version, certificate, pin or PQC policy, of TLS record framing or key exchange, or of record or Finished authentication, is not a connection-level error. It SHALL halt export with `audit_export_proof_failure`, during and after the handshake. An HTTP/2 framing violation SHALL halt export with `audit_export_decode_failure`.
+
+`UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries. The exporter SHALL emit one `audit_export_attempt` record with `code = -EACCES` and `extra.grpc_status` when it halts, then one `audit_export_attempt` record with `code = -EACCES` per minute, and SHALL NOT attempt new batches until the token file changes or the configuration is reloaded.
+
+These rules SHALL apply to a gRPC status whether it arrives in trailers after a response body or in a trailers-only response.
 
 #### Scenario: Backoff doubles up to cap
 - **WHEN** the endpoint is unreachable for 30 minutes
@@ -122,6 +132,34 @@ On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or connection-
 - **AND** SHALL emit one `audit_export_attempt code = -EACCES` record per minute
 - **AND** SHALL resume only when the token file changes or the config is reloaded
 
+#### Scenario: Lost connection backs off
+- **WHEN** the peer closes the connection during the TLS handshake, sends GOAWAY, or resets the request's stream
+- **THEN** the exporter SHALL back off and keep every pending record
+- **AND** SHALL NOT append `audit_export_proof_failure` or `audit_export_decode_failure`
+
+#### Scenario: Forged record halts
+- **WHEN** a TLS record fails authentication on an established connection
+- **THEN** the exporter SHALL halt with `audit_export_proof_failure` and SHALL NOT retry
+
+### Requirement: Resume after a token file change
+
+After an authorization halt (`UNAUTHENTICATED`, `PERMISSION_DENIED` or an unusable token file) or an `audit_export_decode_failure` halt, a change of the configured token file SHALL resume export without a restart or configuration write. The exporter SHALL then load the new token and authenticate the saved state against the server again before it sends any record. Pending records SHALL keep their order, keys and values, subject only to the buffer's drop-oldest limit. While the token file is unchanged, the exporter SHALL NOT retry by itself, and it SHALL NOT interpret the server's error message.
+
+A token file change SHALL NOT clear an `audit_export_proof_failure` or `audit_export_rollback_suspected` halt.
+
+#### Scenario: Restarted immudb no longer knows the token
+- **WHEN** immudb v1.11.0 restarts, forgets its login sessions and answers the old token with gRPC status 2 or 13
+- **THEN** the exporter SHALL halt with `audit_export_decode_failure` and `extra.grpc_status` set to that status
+- **AND** when the operator replaces the token file with a valid new token, it SHALL authenticate the saved state again and then send the pending records with unchanged keys and values
+
+#### Scenario: Cause was not the token
+- **WHEN** the token file changes after a decode-failure halt whose cause remains
+- **THEN** the exporter SHALL halt again without acknowledging any pending record
+
+#### Scenario: Token change does not clear a verification halt
+- **WHEN** the exporter is halted by `audit_export_proof_failure` or `audit_export_rollback_suspected` and the token file changes
+- **THEN** it SHALL stay halted and SHALL NOT send any request
+
 ### Requirement: Self-feedback loop prevention
 
 Records produced by the exporter itself — `audit_export_attempt`, `audit_export_overflow`, `audit_export_proof_failure`, `audit_export_rollback_suspected`, `audit_export_decode_failure`, `audit_export_state_init`, and `immudb_state` — SHALL be excluded from export by default via the `[record_filter] exclude_actions` list. They remain visible in the local audit ring and the local JSONL file; they are simply not shipped to immudb.
@@ -129,7 +167,7 @@ Records produced by the exporter itself — `audit_export_attempt`, `audit_expor
 An operator MAY remove items from `exclude_actions` at their own risk; the documented warning SHALL note that doing so can produce unbounded export traffic in the presence of sustained failures.
 
 #### Scenario: Default config excludes exporter self-records
-- **WHEN** a fresh `immudb.toml` is generated
+- **WHEN** the default configuration is in effect
 - **THEN** `exclude_actions` SHALL contain at minimum `["audit_export_attempt", "audit_export_overflow", "audit_export_proof_failure", "audit_export_rollback_suspected", "audit_export_decode_failure", "audit_export_state_init", "immudb_state"]`
 
 #### Scenario: Excluded record never enters batch

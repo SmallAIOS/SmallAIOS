@@ -9,7 +9,7 @@
 #
 # See:
 #   - docs/verifiable-audit-log.md  for the operator setup guide.
-#   - openspec/changes/verifiable-audit-log-v1/  for the design.
+#   - openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/  for the design.
 #
 # Permissions:
 #   /data/audit_export/immudb.toml   0640  kernel

@@ -5,8 +5,9 @@ embedded OSes ever ship: `mgmt-audit-log` keeps every audit
 record in a SHA-3-256 hash chain, optionally stamps an
 ML-DSA-65 signature every N records, flushes to
 `/data/audit/log.jsonl` on a fixed cadence, rotates with a
-hard failsafe, and publishes the chain head live on
-`smallaios/metrics/audit_fingerprint`. `mgmt-zenoh-telemetry`
+hard failsafe, and defines the chain-head payload for
+`smallaios/metrics/audit_fingerprint` (network publication:
+`zenoh-telemetry-transport-v1`). `mgmt-zenoh-telemetry`
 streams structured log records on `smallaios/metrics/log`.
 `telemetry-otel-export-v1` (pending) will ship those same
 records off-box as OTLP/Logs over HTTPS.
@@ -108,7 +109,7 @@ on-box log close to what we already have.
     paired in process with the SHA-3 chain head;
     `zenoh-telemetry-transport-v1` publishes the pair on
     `smallaios/metrics/audit_fingerprint` (design D25).
-    Both fingerprints are visible from `console-monitor-v1`.
+    `console-monitor-v1` can show both fingerprints later.
   - The same in-memory ring buffer + exponential-backoff
     pattern as `telemetry-otel-export-v1` applies: bounded,
     drop-oldest, never blocks the audit producer.
@@ -139,7 +140,7 @@ on-box log close to what we already have.
 - **Verification**: clean-room Merkle inclusion + dual
   consistency proof verifier in `audit-export/verify.rs`,
   cross-tested against immudb-generated proof vectors and
-  the reference auditor (`immuclient audit`).
+  the reference auditor (`immuclient audit-mode`).
 - **Authn**: immudb supports static token + mTLS. We
   re-use the OTLP keyfile convention: token at
   `/data/audit_export/immudb.token` (mode 0600,
@@ -147,7 +148,7 @@ on-box log close to what we already have.
 - **Failure modes**: if the immudb endpoint is offline, the
   on-box ring continues to fill, the SHA-3 chain is still
   intact, and once the endpoint comes back the exporter
-  catches up. Cap the buffer at `audit.export_buffer_bytes`
+  catches up. Cap the buffer at `exporter.buffer_bytes`
   (default 4 MiB, configurable) with drop-oldest.
 
 **Pros**
@@ -263,8 +264,9 @@ Merkle tree later without re-doing the export side.
 ### Out of scope for v1 (flagged for follow-on changes)
 
 - **SQL surface on the immudb side.** v1 writes immutable
-  key-value records (`audit/<host_id>/<ts_ns>` → JSONL
-  record). The immudb SQL feature is unused.
+  key-value records (`audit/<host_id>/<ts_ns>/<ordinal>` →
+  original record plus two digests). The immudb SQL
+  feature is unused.
 - **On-box Merkle tree.** Option B's local-format upgrade
   is deferred. The on-box log keeps its current SHA-3
   linear chain plus ML-DSA-65 checkpoints.
@@ -314,8 +316,8 @@ Merkle tree later without re-doing the export side.
 - `audit-export-fingerprint-cross-binding`: the in-process
   snapshot pairing the local SHA-3 chain head with the
   latest verified immudb signed state (`immudb_state`),
-  the per-record dual digest, and the rule that
-  `console-monitor-v1` surfaces both side-by-side.
+  the per-record dual digest, and a status-line helper
+  for a later `console-monitor-v1` header.
   Network publication on
   `smallaios/metrics/audit_fingerprint` is added to this
   capability by `zenoh-telemetry-transport-v1`
@@ -324,26 +326,30 @@ Merkle tree later without re-doing the export side.
 ### Modified Capabilities
 
 - `mgmt-audit-log` (currently archived): adds the
-  `audit_export_attempt` record type and the
-  `immudb_state` record type, and container service
+  seven exporter record types, and container service
   records (`container_start`, `model_load`,
   `container_ready`, `http_request_summary`,
   `container_stop`) from an enabled HTTP container
   (design D26). **Does not** change the
-  SHA-3 chain format, the rotation policy, or the
-  on-disk JSONL schema otherwise.
+  hashes of existing record types or the rotation
+  policy; custom records gain a hash-covered top-level
+  `extra` object. The record-field and hash-chain
+  requirements are updated to match. The container's
+  `/data/audit/log.jsonl` is not rotated yet.
 - `mgmt-zenoh-telemetry`: adds the keyed sub-fields to
   `smallaios/metrics/audit_fingerprint` (additive,
   schema rule already mandates this).
 - `mgmt-config-layout`: adds `/data/audit_export/`
   directory, the keyfile permission rule (identical to
-  OTLP's keyfile rule), and the secret-redaction rule
-  for audit records mentioning the token file.
-- `console-monitor-v1` (active): adds a one-line
-  "audit export" status to the header alongside the
-  existing OTLP status: `IMMUDB ok tx=12345 last 4s`
-  or `IMMUDB err last 38s`. Triggered only when the
-  exporter is enabled.
+  OTLP's keyfile rule), and the rule that token
+  contents never enter audit records.
+
+`console-monitor-v1` (active) is not modified here. This
+change only supplies the helper that renders
+`IMMUDB ok tx=12345 last 4s`,
+`IMMUDB stale tx=12345 last 120s` or
+`IMMUDB HALT <reason>`; showing it in the `top` header is
+that change's work.
 
 ## Impact
 
@@ -357,10 +363,11 @@ Merkle tree later without re-doing the export side.
     - `immudb/verify.rs` — inclusion + dual consistency
       proof verifier, signed-state ECDSA-P256 check
       (~200 LOC).
-    - `pipeline.rs` — batching, ring buffer, retry
-      (~200 LOC).
-    - `config.rs` + `cli.rs` — TOML schema + management
-      shell commands (~150 LOC).
+    - `handoff.rs` (bounded reservoir), `pipeline.rs`
+      (shared policy types and reference model) and
+      `config.rs` (TOML schema). Batching, retry and
+      shell commands live in
+      `container/src/audit_export_runtime/`.
   - HTTP/2 layer: either reuse the existing HTTP/3
     crate's framing (no — different transport) or a
     new minimal HTTP/2 client (~600 LOC). Lives in
@@ -382,7 +389,7 @@ Merkle tree later without re-doing the export side.
   - Keyfile permission rejection (0644 → boot fails).
   - End-to-end: spin up immudb 1.x in a Docker
     sidecar in CI, run the exporter against it for
-    5 minutes, walk the chain with `immuclient audit`,
+    5 minutes, audit it with `immuclient audit-mode`,
     assert zero divergence.
   - Test floor: per-group `min_tests` in
     `ci/test-matrix.toml` (`audit-export` group). The
@@ -412,8 +419,8 @@ Merkle tree later without re-doing the export side.
     publication of the audit fingerprint and its
     `immudb_state` binding (D25); it builds on this
     change, not the reverse.
-  - `mgmt-config-layout` — for the keyfile + secret-
-    redaction rules.
+  - `mgmt-config-layout` — for the keyfile permission
+    rule.
 - **Risks:**
   1. **Proof-verifier bugs.** Immudb has historically
      shipped client SDKs with broken verifiers
@@ -427,23 +434,22 @@ Merkle tree later without re-doing the export side.
      not by hash equality.
   3. **HTTP/2 stack.** New transport surface to
      maintain. Mitigation: scope strictly to the
-     gRPC framing we need (no server-push, no
-     trailers-only optimization, no stream priority);
+     gRPC framing we need (no server-push, no stream
+     priority);
      fuzz the parser.
   4. **immudb wire-protocol drift.** Pin to a specific
      immudb release (v1.11.0) and document
      the upgrade path. CI runs against pinned image.
   5. **Sensitive content leakage.** Audit records can
      contain config diffs (`before` / `after` JSON).
-     If the operator's `before` value is a secret
-     (rare, but possible — e.g. a rotated API key in
-     `mgmt-config-layout`'s redaction policy), it
-     would be exported. Mitigation: the existing
-     `mgmt-config-layout` redaction rule applies
-     *before* the audit record is written, so
-     redaction is already at the right boundary; the
-     exporter just ships whatever the audit ring
-     holds.
+     If such a value is a secret it would be exported,
+     because the exporter ships whatever the audit ring
+     holds. Mitigation: `immudb.toml` holds paths and
+     pins, never the token, and no management command
+     handles token contents. There is no general
+     redaction layer; a future surface with secret
+     fields must redact them before it creates the
+     audit record.
 
 ## Open Questions
 
@@ -495,7 +501,7 @@ Merkle tree later without re-doing the export side.
 7. **Verifier story off-box.** Does SmallAIOS ship a
    `smallaios-audit-verify` CLI for the operator's
    workstation, or do we just document
-   `immuclient audit` as the canonical tool? Leaning
+   `immuclient audit-mode` as the canonical tool? Leaning
    "document `immuclient` for v1, ship our own CLI
    in v2 only if customer feedback demands a
    single-binary verifier."

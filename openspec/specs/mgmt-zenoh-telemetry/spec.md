@@ -2,7 +2,9 @@
 
 ## Purpose
 TBD - created by archiving change management-login-v1. Update Purpose after archive.
+
 ## Requirements
+
 ### Requirement: Telemetry keyspace schema
 The kernel SHALL publish runtime telemetry on the Zenoh keyspace `smallaios/metrics/<key>`. v1 keys SHALL include:
 
@@ -44,3 +46,17 @@ An optional adaptive mode SHALL be supported per key via `metrics.<key>.adaptive
 - **AND** any core's util_pct exceeds 80
 - **THEN** the publisher SHALL switch to 10 Hz on `smallaios/metrics/cpu` until the metric falls back below threshold
 
+### Requirement: `audit_fingerprint` carries `immudb_state` sub-field
+
+The `smallaios/metrics/audit_fingerprint` keyspace payload SHALL gain a top-level `immudb_state` field per the additive-schema rule. The field SHALL be `null` unless the audit-fingerprint source supplies a verified remote state, and then an object `{ db, tx_id, tx_hash_hex, signature_hex, observed_ts_ns }`. `audit-export-fingerprint-cross-binding` specifies when a container supplies it.
+
+This addition SHALL NOT modify the existing `ts`, `hex_fingerprint`, or `record_count` fields.
+
+#### Scenario: Backwards-compatible consumer ignores new field
+- **WHEN** a subscriber written against the v1 `audit_fingerprint` schema receives a payload from a host running this change
+- **THEN** the subscriber SHALL still parse `ts`, `hex_fingerprint`, and `record_count` correctly
+- **AND** the unknown `immudb_state` field SHALL be ignorable per the additive-schema rule
+
+#### Scenario: New consumer reads both fingerprints
+- **WHEN** a subscriber written against the new schema receives a payload whose `immudb_state` is an object
+- **THEN** it SHALL read both `hex_fingerprint` (local SHA-3) and `immudb_state.tx_hash_hex` (remote SHA-256) from the same payload
