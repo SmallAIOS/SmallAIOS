@@ -110,9 +110,9 @@ The buffer SHALL emit a `audit_export_overflow` record back into the audit ring 
 
 On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or a connection-level error, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success.
 
-The connection-level errors are: a connect failure; a socket error or timeout; the peer closing the connection; an interrupted TLS handshake (the peer closes, sends an alert other than `protocol_version`, or breaks the handshake message sequence); an HTTP/2 GOAWAY with any error code; and a reset of the request's own stream. They SHALL back off whenever they occur, including while the connection is idle between batches or before a request is completely sent.
+The connection-level errors are: a connect failure; a socket error or timeout; the peer closing the connection; a failed TLS handshake exchange (the peer closes, sends an alert other than `protocol_version`, breaks the handshake message sequence, or sends a malformed handshake message, a HelloRetryRequest that is not a PQC refusal, or no ALPN `h2` selection); a TLS alert or an unexpected handshake message on an established connection; an HTTP/2 GOAWAY with any error code; and a reset of the request's own stream. They SHALL back off whenever they occur, including while the connection is idle between batches or before a request is completely sent.
 
-A failure of the TLS version, certificate, pin or PQC policy, or of record or Finished authentication, is not a connection-level error. It SHALL halt export with `audit_export_proof_failure`, during and after the handshake. An HTTP/2 framing violation SHALL halt export with `audit_export_decode_failure`.
+A failure of the TLS version, certificate, pin or PQC policy, of TLS record framing or key exchange, or of record or Finished authentication, is not a connection-level error. It SHALL halt export with `audit_export_proof_failure`, during and after the handshake. An HTTP/2 framing violation SHALL halt export with `audit_export_decode_failure`.
 
 `UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries. The exporter SHALL emit one `audit_export_attempt` record with `code = -EACCES` and `extra.grpc_status` when it halts, then one `audit_export_attempt` record with `code = -EACCES` per minute, and SHALL NOT attempt new batches until the token file changes or the configuration is reloaded.
 
@@ -148,8 +148,8 @@ After an authorization halt (`UNAUTHENTICATED`, `PERMISSION_DENIED` or an unusab
 A token file change SHALL NOT clear an `audit_export_proof_failure` or `audit_export_rollback_suspected` halt.
 
 #### Scenario: Restarted immudb no longer knows the token
-- **WHEN** immudb v1.11.0 restarts, forgets its login sessions and answers the old token with gRPC status 2
-- **THEN** the exporter SHALL halt with `audit_export_decode_failure` and `extra.grpc_status = 2`
+- **WHEN** immudb v1.11.0 restarts, forgets its login sessions and answers the old token with gRPC status 2 or 13
+- **THEN** the exporter SHALL halt with `audit_export_decode_failure` and `extra.grpc_status` set to that status
 - **AND** when the operator replaces the token file with a valid new token, it SHALL authenticate the saved state again and then send the pending records with unchanged keys and values
 
 #### Scenario: Cause was not the token

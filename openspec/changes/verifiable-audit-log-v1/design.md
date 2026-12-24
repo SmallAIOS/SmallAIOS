@@ -690,9 +690,10 @@ GrpcTransport ready for the moment TLS arrives.
   `console-monitor-v1`.
 - Any other gRPC status → record
   `audit_export_decode_failure` with `extra.grpc_status`
-  and halt. This includes status 2, which immudb v1.11.0
-  returns for a token from before its last restart (D23
-  addendum, 2026-12-24).
+  and halt. This includes the statuses immudb v1.11.0
+  returns for a token from before its last restart: 2, or
+  13 once the same user has logged in again (D23 addendum,
+  2026-12-24).
 - HTTP status → not evaluated. A response without a gRPC
   status, such as a proxy's 4xx page, is a decode failure
   and halts, because it carries no valid gRPC message. (If
@@ -700,11 +701,11 @@ GrpcTransport ready for the moment TLS arrives.
   and verified like any other reply.)
 - Connection lost → backoff, retry. The pipeline delta
   lists these errors: connect failure, socket error or
-  timeout, peer close, interrupted TLS handshake, HTTP/2
-  GOAWAY, reset of the request stream. TLS version,
-  certificate, pin, PQC policy and record or Finished
-  authentication failures halt with
-  `audit_export_proof_failure` instead.
+  timeout, peer close, failed TLS handshake exchange, TLS
+  alert, HTTP/2 GOAWAY, reset of the request stream. TLS
+  version, certificate, pin, PQC policy, key exchange,
+  record framing and record or Finished authentication
+  failures halt with `audit_export_proof_failure` instead.
 - Verifier failure (proof did not validate) → record
   `audit_export_proof_failure` and stop the exporter
   until the operator intervenes: an accepted config
@@ -875,17 +876,18 @@ must not be interpreted as this worst-case bound.
 
 *Addendum (2026-12-24, gap fix):* immudb v1.11.0 forgets its login sessions
 when it restarts and answers the old token with gRPC status 2 ("not logged
-in"), not 16. Status 2 keeps its class: export halts with
-`audit_export_decode_failure`. The client never parses the server's message to
-tell this case from an entry-limit rejection, and never retries by itself with
-the same token. Instead, a changed token file resumes export after an
-`Unauthenticated` or a `DecodeFailure` halt, so an operator can log in again
-and replace the file without restarting the service and losing the pending
-records. The queue, record keys and values are retained, and the saved state is
-authenticated against the server again before any record is sent. If the cause
-was not the token, export halts again. A token change never clears a
-`ProofFailure` or `RollbackSuspected` halt: a new credential says nothing about
-a failed proof or lost history, so those keep requiring operator intervention.
+in"), or 13 once the same user has logged in again, not 16. Both statuses keep
+their class: export halts with `audit_export_decode_failure`. The client never
+parses the server's message to tell this case from an entry-limit rejection,
+and never retries by itself with the same token. Instead, a changed token file
+resumes export after an `Unauthenticated` or a `DecodeFailure` halt, so an
+operator can log in again and replace the file without restarting the service
+and losing the pending records. The queue, record keys and values are retained,
+and the saved state is authenticated against the server again before any record
+is sent. If the cause was not the token, export halts again. A token change
+never clears a `ProofFailure` or `RollbackSuspected` halt: a new credential
+says nothing about a failed proof or lost history, so those keep requiring
+operator intervention.
 
 ### D24. Native workflow notifications and a tracked transport prerequisite (amended 2026-12-20 by D25)
 
@@ -989,12 +991,12 @@ aborted.
 
 | Failure | Detection | Response |
 |---------|-----------|----------|
-| Endpoint unreachable or connection lost | connect failure, socket error or timeout, peer close, interrupted TLS handshake, GOAWAY, request stream reset | exponential backoff, buffer fills, drop-oldest at cap; saved state authenticated again before the resend |
-| TLS policy or authentication failure | version, certificate, pin, PQC policy, record or Finished check | record `audit_export_proof_failure`, stop exporter |
+| Endpoint unreachable or connection lost | connect failure, socket error or timeout, peer close, failed TLS handshake exchange, TLS alert, GOAWAY, request stream reset | exponential backoff, buffer fills, drop-oldest at cap; saved state authenticated again before the resend |
+| TLS policy or authentication failure | version, certificate, pin, PQC policy, key exchange, record framing, record or Finished authentication | record `audit_export_proof_failure`, stop exporter |
 | `UNAUTHENTICATED` | gRPC status 16 | stop retrying, raise in monitor, audit once/min; a changed token file resumes |
 | `PERMISSION_DENIED` | gRPC status 7 | same |
 | Schema drift (unknown protobuf tag) | decode error | record `audit_export_decode_failure`, stop exporter |
-| immudb restarted, login session forgotten | gRPC status 2 | record `audit_export_decode_failure`, stop exporter; a changed token file resumes (D23 addendum, 2026-12-24) |
+| immudb restarted, login session forgotten | gRPC status 2, or 13 once the same user has logged in again | record `audit_export_decode_failure`, stop exporter; a changed token file resumes (D23 addendum, 2026-12-24) |
 | Server signature mismatch | ECDSA-P256 verify fail | record `audit_export_proof_failure`, stop exporter, **loud** |
 | Inclusion proof fails | verifier returns false | same |
 | Consistency proof fails | verifier returns false | same |
