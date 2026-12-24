@@ -2613,7 +2613,7 @@ fn production_detects_disposable_tree_tamper() {
     }
     emit_login(&mut runtime, "tamper-must-stay-local");
     std::thread::sleep(Duration::from_millis(1200)); // Beyond the configured retry cap.
-    assert!(status(&mut runtime).contains("HALT: bootstrap verification"));
+    assert!(status(&mut runtime).contains("HALT: bootstrap verification; ProofFailure"));
     drop(runtime);
     assert_eq!(fs::read(&config.state_path).unwrap(), saved_before);
     assert_eq!(saved(&config, &signing_pin), anchor);

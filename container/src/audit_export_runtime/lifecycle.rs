@@ -142,7 +142,7 @@ impl Running {
                 .is_err()
                 {
                     context.control.stop();
-                    context.phase("HALT: local exporter integration failure", None);
+                    context.ended();
                 }
             })?;
         {
@@ -261,11 +261,36 @@ impl ThreadContext {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
-    fn phase(&self, phase: &'static str, worker: Option<&Worker>) {
+    /// Publish a phase of the running session with the worker's own result.
+    fn phase(&self, phase: &'static str, worker: &Worker) {
+        self.publish(phase, worker.status().clone());
+    }
+    /// Publish why no session could be built. The worker takes no part in
+    /// that: its own last result can be a halt that a new token has cleared.
+    fn no_session(&self, phase: &'static str, worker: &Worker, result: LastResult) {
+        self.publish(
+            phase,
+            Status {
+                last_result: result,
+                ..worker.status().clone()
+            },
+        );
+    }
+    fn publish(&self, phase: &'static str, worker: Status) {
         if let Ok(mut status) = self.status.lock() {
             status.phase = phase;
-            if let Some(worker) = worker {
-                status.worker = Some(worker.status().clone());
+            status.worker = Some(worker);
+        }
+    }
+    /// The exporter thread ends after a local failure. Only a fatal result of
+    /// the worker explains that; an earlier halt or retry does not.
+    fn ended(&self) {
+        if let Ok(mut status) = self.status.lock() {
+            status.phase = "HALT: local exporter integration failure";
+            if let Some(worker) = &mut status.worker {
+                if !matches!(worker.last_result, LastResult::Fatal(_)) {
+                    worker.last_result = LastResult::Pending;
+                }
             }
         }
     }
@@ -417,7 +442,11 @@ fn run(
                         _ => HaltReason::DecodeFailure,
                     };
                     events.self_audit(SelfAudit::Halted(reason.clone()))?;
-                    ctx.phase("HALT: exporter preparation failed", Some(&worker));
+                    ctx.no_session(
+                        "HALT: exporter preparation failed",
+                        &worker,
+                        LastResult::Halted(reason.clone()),
+                    );
                     watch.reminded = Some(now);
                     halted = Some(reason);
                     continue;
@@ -434,7 +463,7 @@ fn run(
                 events.client_failure(&error)?;
                 let finished = ctx.now();
                 match worker::classify(&error) {
-                    SendOutcome::Retry { .. } => {
+                    SendOutcome::Retry { code } => {
                         bootstrap_backoff = if bootstrap_backoff == 0 {
                             config.backoff_initial_ms
                         } else {
@@ -443,10 +472,14 @@ fn run(
                                 .min(config.backoff_cap_ms)
                         };
                         next_bootstrap = finished.saturating_add(bootstrap_backoff);
-                        ctx.phase("retry: bootstrap", Some(&worker));
+                        ctx.no_session("retry: bootstrap", &worker, LastResult::Retry { code });
                     }
                     SendOutcome::Halt(reason) => {
-                        ctx.phase("HALT: bootstrap verification", Some(&worker));
+                        ctx.no_session(
+                            "HALT: bootstrap verification",
+                            &worker,
+                            LastResult::Halted(reason.clone()),
+                        );
                         watch.reminded = Some(finished);
                         halted = Some(reason);
                     }
@@ -460,7 +493,11 @@ fn run(
         if let Some((anchor, floor)) = &prior {
             if writer.state() != anchor.as_ref() || writer.observed_tx_id() < *floor {
                 events.self_audit(SelfAudit::Halted(HaltReason::RollbackSuspected))?;
-                ctx.phase("HALT: reload anchor/freshness mismatch", Some(&worker));
+                ctx.no_session(
+                    "HALT: reload anchor/freshness mismatch",
+                    &worker,
+                    LastResult::Halted(HaltReason::RollbackSuspected),
+                );
                 halted = Some(HaltReason::RollbackSuspected);
                 continue;
             }
@@ -478,7 +515,7 @@ fn run(
                 .resume_after_reload(&writer)
                 .map_err(|_| io::Error::other("reload anchor bind"))?;
         }
-        ctx.phase("ready", Some(&worker));
+        ctx.phase("ready", &worker);
         let mut remote_halt = false;
         watch.reminded = None;
         loop {
@@ -510,12 +547,12 @@ fn run(
                 (ctx.now(), config_surface::timestamp_ns())
             });
             let now = ctx.now();
-            ctx.phase("running", Some(&worker));
+            ctx.phase("running", &worker);
             match step {
                 Err(_) => return Err(io::Error::other("exporter worker failed")),
                 Ok(Step::Halted(reason)) => {
                     remote_halt = true;
-                    ctx.phase("HALT: remote", Some(&worker));
+                    ctx.phase("HALT: remote", &worker);
                     // The halt itself already emitted its record.
                     if watch.token_replaced(&reason, now, &config, events)? {
                         prior = Some((writer.state().cloned(), writer.observed_tx_id()));
@@ -526,7 +563,7 @@ fn run(
                         continue 'bootstrap;
                     }
                 }
-                Ok(Step::Retry { .. }) => ctx.phase("retry: batch", Some(&worker)),
+                Ok(Step::Retry { .. }) => ctx.phase("retry: batch", &worker),
                 Ok(Step::Sent { .. }) => {
                     bootstrap_backoff = 0;
                 }
@@ -1028,6 +1065,22 @@ mod tests {
             }
         }
 
+        /// Wait until the console and the container log show this status.
+        fn wait_status(&self, expected: &str) {
+            let started = Instant::now();
+            loop {
+                let shown = render_status(&self.runtime.status().unwrap());
+                if shown == expected {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "expected {expected:?}, shown {shown:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         /// The exporter stays halted for at least two token checks.
         fn assert_no_attempt(&self) {
             let before = (self.requests(), self.failures());
@@ -1133,11 +1186,71 @@ mod tests {
         exporter.wait_halted(DECODE_FAILURE, 1);
         exporter.replace_token();
         exporter.wait_halted("audit_export_rollback_suspected", 1);
+        // Not the reason of the halt that the new token cleared.
+        exporter.wait_status("HALT: bootstrap verification; RollbackSuspected");
         // No record reaches the server that lost history.
         assert_eq!(
             exporter.calls(2),
             [call(method::CURRENT_STATE, "new-token")]
         );
+    }
+
+    #[test]
+    fn failed_resume_shows_its_own_result_instead_of_the_cleared_halt() {
+        type Break = fn(&Exporter);
+        let cases: [(&str, &[Reply], Break); 5] = [
+            (
+                "HALT: bootstrap verification; ProofFailure",
+                &[State(FORGED)],
+                Exporter::replace_token,
+            ),
+            (
+                "retry: bootstrap; retry code=14",
+                &[Refuse("14"); 8],
+                Exporter::replace_token,
+            ),
+            (
+                "HALT: exporter preparation failed; Unauthenticated",
+                &[],
+                |exporter| {
+                    let public = fs::Permissions::from_mode(0o644);
+                    fs::set_permissions(&exporter.config.token_path, public).unwrap();
+                },
+            ),
+            (
+                "HALT: reload anchor/freshness mismatch; RollbackSuspected",
+                &[State(TX_2)],
+                |exporter| {
+                    fs::write(&exporter.config.state_path, persisted(TX_2).encode()).unwrap();
+                    exporter.replace_token();
+                },
+            ),
+            // The refused login cannot be recorded: the exporter ends.
+            (
+                "HALT: local exporter integration failure",
+                &[],
+                |exporter| {
+                    let ring = Arc::clone(&exporter.ring);
+                    let poison = thread::spawn(move || {
+                        let _guard = ring.lock().unwrap();
+                        panic!("injected ring poison");
+                    });
+                    assert!(poison.join().is_err());
+                    exporter.replace_token();
+                },
+            ),
+        ];
+        thread::scope(|scope| {
+            for (expected, replies, change) in cases {
+                scope.spawn(move || {
+                    let script = [&[State(TX_1), Refuse("2")], replies].concat();
+                    let exporter = Exporter::start(TX_1, &script);
+                    exporter.wait_status("HALT: remote; DecodeFailure");
+                    change(&exporter);
+                    exporter.wait_status(expected);
+                });
+            }
+        });
     }
 
     #[test]

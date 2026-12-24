@@ -465,8 +465,9 @@ keep running, and records waiting for export stay in the in-memory reservoir
      new file within about a second, reconnects and keeps the records that were
      waiting; no restart is needed. A new token file starts one new attempt
      after any `audit_export_decode_failure`; if the cause was not the token,
-     that attempt halts again. A new token never clears a halt with
-     `audit_export_proof_failure` or `audit_export_rollback_suspected`.
+     that attempt halts again, and if the reason is now a different one, a new
+     `audit-export status:` line on stderr names it. A new token never clears a
+     halt with `audit_export_proof_failure` or `audit_export_rollback_suspected`.
    - **Any other halt in the normal service:** stop the service, correct the
      setting as Root in the console (for an entry-limit halt,
      `audit-export config exporter.batch_size 500` or another value at or below

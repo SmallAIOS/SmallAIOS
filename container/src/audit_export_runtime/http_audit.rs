@@ -20,11 +20,12 @@ use super::lifecycle::{render_status, RuntimeStatus};
 use super::local_audit::{self, SharedRing};
 use super::worker::LastResult;
 use smallaios_audit_export::config::Config;
+use smallaios_audit_export::pipeline::HaltReason;
 use smallaios_mgmt::audit::{AuditAction, AuditRecord, AuditSurface, JsonValue};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::mem::Discriminant;
+use std::mem::{discriminant, Discriminant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -545,7 +546,13 @@ fn settled_phase(status: &RuntimeStatus) -> &'static str {
     }
 }
 
-type StatusClass = (&'static str, Option<Discriminant<LastResult>>);
+/// Phase, kind of the last result, and the reason if that is a halt: a new
+/// token can turn one halt into another between two polls.
+type StatusClass = (
+    &'static str,
+    Option<Discriminant<LastResult>>,
+    Option<Discriminant<HaltReason>>,
+);
 
 /// Reports a status class once, after two consecutive polls agree on it.
 #[derive(Default)]
@@ -558,7 +565,11 @@ impl StatusLog {
     fn next(&mut self, mut status: RuntimeStatus) -> Option<String> {
         status.phase = settled_phase(&status);
         let result = status.worker.as_ref().map(|w| &w.last_result);
-        let class = Some((status.phase, result.map(std::mem::discriminant)));
+        let reason = match result {
+            Some(LastResult::Halted(reason)) => Some(discriminant(reason)),
+            _ => None,
+        };
+        let class = Some((status.phase, result.map(discriminant), reason));
         let settled = self.previous == class;
         self.previous = class;
         if !settled || self.logged == class {
@@ -598,7 +609,6 @@ pub(crate) mod tests {
     use super::super::{ensure_directory, http_audit_for, session, start_configured_at};
     use super::*;
     use smallaios_audit_export::handoff;
-    use smallaios_audit_export::pipeline::HaltReason;
     use smallaios_audit_export::verbs;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1288,6 +1298,11 @@ pub(crate) mod tests {
             running(halt()),
             running(LastResult::Retry { code: -5 }),
             status("retry: batch", Some((LastResult::Retry { code: -5 }, None))),
+            running(halt()),
+            running(halt()),
+            // A new token started a session that halted between two polls.
+            running(LastResult::Halted(HaltReason::ProofFailure)),
+            running(LastResult::Halted(HaltReason::ProofFailure)),
         ] {
             fixture.set_status(next);
             fixture.audit.log_status(&mut log);
@@ -1299,6 +1314,8 @@ pub(crate) mod tests {
                 "audit-export status: running; success tx=5",
                 "audit-export status: HALT: remote; Unauthenticated",
                 "audit-export status: retry: batch; retry code=-5",
+                "audit-export status: HALT: remote; Unauthenticated",
+                "audit-export status: HALT: remote; ProofFailure",
             ]
         );
     }
