@@ -155,11 +155,13 @@ run-x86: build-kernel-x86
         -monitor telnet:localhost:4444,server,nowait
     @echo "QEMU monitor: telnet localhost 4444"
 
-# Boot AArch64 kernel in QEMU
+# Boot AArch64 kernel in QEMU. gic-version=3 gives the kernel the interrupt
+# controller it drives; without it the kernel boots but skips interrupts.
+# Quit with Ctrl-A then X.
 run-arm: build-kernel-arm
-    {{qemu_arm}} -machine virt -cpu cortex-a72 -m 512M -nographic \
+    {{qemu_arm}} -machine virt,gic-version=3 -cpu cortex-a72 -m 512M -nographic \
         -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
-        -serial stdio
+        -serial mon:stdio
 
 # Boot RISC-V kernel in QEMU
 run-riscv: build-kernel-riscv

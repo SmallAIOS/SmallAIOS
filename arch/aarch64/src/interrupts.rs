@@ -19,6 +19,9 @@ use core::arch::asm;
 
 /// Interrupt IDs.
 pub const TIMER_IRQ: u32 = 30; // EL1 physical timer PPI
+/// EL1 virtual timer PPI. The scheduler tick uses this timer: see
+/// [`vtimer_start`].
+pub const VTIMER_IRQ: u32 = 27;
 pub const IPI_IRQ: u32 = 0; // SGI 0
 
 // ─── GICv3 re-export ─────────────────────────────────────────────────────────
@@ -64,6 +67,117 @@ pub fn timer_status() -> u64 {
         asm!("mrs {}, cntp_ctl_el0", out(reg) val, options(nomem, nostack));
     }
     val
+}
+
+// ─── Virtual timer (the scheduler tick) ─────────────────────────────────────
+//
+// The tick uses the EL1 *virtual* timer (`CNTV_*`, PPI 27) and not the
+// physical one above. A hypervisor can trap the physical timer and
+// counter (`CNTHCTL_EL2`), and KVM without VHE emulates every access to
+// them; the virtual timer cannot be trapped on ARMv8.0 and is the one a
+// guest is meant to use. With no hypervisor the two count the same once
+// `_start` has zeroed `CNTVOFF_EL2`. One code path therefore serves QEMU,
+// KVM on the Jetson, and bare metal.
+
+/// `CNTV_CTL_EL0.ENABLE`.
+pub const CNTV_CTL_ENABLE: u64 = 1 << 0;
+/// `CNTV_CTL_EL0.IMASK`: timer runs but its interrupt is masked.
+pub const CNTV_CTL_IMASK: u64 = 1 << 1;
+/// `CNTV_CTL_EL0.ISTATUS`: the timer condition is met (read-only).
+pub const CNTV_CTL_ISTATUS: u64 = 1 << 2;
+
+/// Read the virtual counter (`CNTVCT_EL0`).
+pub fn vcounter() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntvct_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Read the virtual timer's compare value (`CNTV_CVAL_EL0`).
+pub fn vtimer_deadline() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntv_cval_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Set the virtual timer's compare value. The timer's interrupt line is
+/// high for as long as the counter is at or past this value, so moving it
+/// into the future is also what lowers the line.
+pub fn vtimer_set_deadline(deadline: u64) {
+    unsafe {
+        asm!("msr cntv_cval_el0, {}", in(reg) deadline, options(nomem, nostack));
+    }
+}
+
+/// Start the virtual timer with its first interrupt at `deadline`.
+///
+/// # Safety
+/// The interrupt controller must be ready to deliver [`VTIMER_IRQ`] and an
+/// IRQ handler must be installed before interrupts are unmasked.
+pub unsafe fn vtimer_start(deadline: u64) {
+    vtimer_set_deadline(deadline);
+    asm!("msr cntv_ctl_el0, {}", in(reg) CNTV_CTL_ENABLE, options(nomem, nostack));
+    asm!("isb", options(nomem, nostack));
+}
+
+/// Stop the virtual timer and mask its interrupt.
+pub fn vtimer_stop() {
+    unsafe {
+        asm!("msr cntv_ctl_el0, {}", in(reg) CNTV_CTL_IMASK, options(nomem, nostack));
+        asm!("isb", options(nomem, nostack));
+    }
+}
+
+/// Read the virtual timer's control register (`CNTV_CTL_EL0`).
+pub fn vtimer_control() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntv_ctl_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+// ─── CPU interrupt mask ─────────────────────────────────────────────────────
+
+/// `ISR_EL1.I`: an IRQ is pending at the CPU, whether or not it is masked.
+pub const ISR_EL1_IRQ: u64 = 1 << 7;
+
+/// Read `ISR_EL1`: which interrupt kinds are pending at this CPU.
+pub fn pending_at_cpu() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, isr_el1", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Let the CPU take IRQs (clear `PSTATE.I`). FIQ, SError and debug
+/// exceptions stay masked.
+///
+/// # Safety
+/// `VBAR_EL1` must point at a vector table with a working IRQ entry.
+pub unsafe fn irq_unmask() {
+    asm!("msr daifclr, #2", options(nomem, nostack));
+}
+
+/// Stop the CPU taking IRQs (set `PSTATE.I`).
+pub fn irq_mask() {
+    unsafe {
+        asm!("msr daifset, #2", options(nomem, nostack));
+    }
+}
+
+/// The exception level the CPU is running at (`CurrentEL`).
+pub fn current_el() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, CurrentEL", out(reg) val, options(nomem, nostack));
+    }
+    (val >> 2) & 0x3
 }
 
 // ─── Exception Vector Table ─────────────────────────────────────────────────
@@ -117,6 +231,15 @@ mod tests {
     #[test]
     fn test_interrupt_constants() {
         assert_eq!(TIMER_IRQ, 30);
+        assert_eq!(VTIMER_IRQ, 27);
         assert_eq!(IPI_IRQ, 0);
+    }
+
+    #[test]
+    fn test_vtimer_control_bits() {
+        assert_eq!(CNTV_CTL_ENABLE, 0b001);
+        assert_eq!(CNTV_CTL_IMASK, 0b010);
+        assert_eq!(CNTV_CTL_ISTATUS, 0b100);
+        assert_eq!(ISR_EL1_IRQ, 0x80);
     }
 }

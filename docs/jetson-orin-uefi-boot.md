@@ -128,6 +128,7 @@ UEFI boot menu" below.
 [heap] Initialized: 976 MiB
 
 [boot] Stage 3: Interrupt controller
+[irq]  Interrupts stay off: UEFI still owns the exception vectors
 
 ========================================
   SmallAIOS 0.2.1 ready
@@ -259,7 +260,12 @@ above is the acceptance evidence.
 
 ## What this does NOT do
 
-- No GICv3 driver / interrupt dispatch / scheduler tick (sub-PR 2.13–2.16).
+- No interrupts or scheduler tick on the Orin yet. The GICv3 driver, the
+  exception vectors and the 1000 Hz tick exist and run under QEMU
+  (`docs/jetson-kvm-quickstart.md`), but this UEFI build does not use
+  them: it runs at EL2 with UEFI's vector table still installed. Turning
+  them on here needs the kernel to leave boot services and drop to EL1
+  first (tasks 2.15–2.16).
 - No post-EBS UART (TTL output goes silent the moment `ExitBootServices`
   is called from EL2 — this is the open follow-up sub-PR after 2e-output).
 - No GPU / display / camera / network — the Phase 2 milestone is "kernel

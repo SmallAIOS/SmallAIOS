@@ -113,6 +113,66 @@ The **Phase 1 acceptance criteria** are:
 The `scripts/test-jetson-kvm.sh` smoke script (and `just test-jetson-kvm`
 recipe) wraps these assertions and exits non-zero if either is missing.
 
+### Timer interrupt and heartbeat
+
+After memory detection the kernel brings up the GICv3 and a 1000 Hz timer
+interrupt, then idles and prints one line a second:
+
+```
+[boot] Entered at EL1
+[boot] Exception vectors at 0x40080800
+…
+[boot] Stage 3: Interrupt controller
+[irq]  QEMU virt: expecting a GICv3
+[irq]  1/5 distributor on
+[irq]  2/5 redistributor awake, INTID 27 enabled in group 1
+[irq]  3/5 CPU interface on
+[irq]  4/5 virtual timer armed: counter 62500000 Hz, tick 1000 Hz, interval 62500
+[irq]  5/5 first tick taken
+
+========================================
+  SmallAIOS 0.2.1 ready
+========================================
+
+[tick] heartbeat 1 ticks=1000 irqs=984 uptime_ms=1001 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=1968 uptime_ms=2000 spurious=0 unexpected=0
+```
+
+How to read a heartbeat line:
+
+- `ticks` is the scheduler's tick count and `uptime_ms` is read straight
+  from the hardware counter. They should stay within a few milliseconds
+  of each other. If `ticks` falls behind, interrupts are being lost; if it
+  runs ahead, they are arriving too often.
+- `irqs` is how many timer interrupts were taken. It is a little lower
+  than `ticks` under emulation: when an interrupt is delivered late, the
+  handler counts every period that passed, so no time is lost.
+- `spurious` and `unexpected` should stay at 0.
+
+Each bring-up step prints a line before the next one starts, so if the
+boot stops, the last `[irq]` line names the step. A step that fails prints
+`[irq]  FAIL step=N reason=…`, turns the timer off and lets the boot
+finish without a tick. On a machine without a GICv3 (QEMU `virt` without
+`gic-version=3`) the kernel prints `[irq]  SKIP reason=no-gicv3` and does
+the same.
+
+A fault at any point now prints one `[exc] FATAL …` line with the
+exception class (`ec`), the address that faulted (`far`) and where the
+kernel was (`elr`), then halts. Before this the kernel hung silently.
+
+To check a captured log the way CI does:
+
+```bash
+scripts/check-aarch64-irq-boot.sh tick boot.log
+```
+
+**Not yet run on the Jetson.** The steps above are verified under QEMU's
+software emulation (TCG) only. `-accel kvm -cpu host` on the Orin's
+Cortex-A78AE cores is expected to behave the same, because the kernel
+uses the virtual timer and GICv3 system registers that KVM gives a guest,
+but nobody has captured that output yet. `scripts/test-jetson-kvm.sh`
+still asserts only the two Phase 1 lines for that reason.
+
 ---
 
 ## Local mode (no SSH)
@@ -222,3 +282,18 @@ Same `qemu-system-aarch64 -M virt,gic-version=3 …` invocation, same
 banner assertions. If this job is green, the Phase 1 path is validated for
 the build + boot + serial-write loop; the on-Jetson run additionally
 validates the `-accel kvm -cpu host` path on real Cortex-A78AE cores.
+
+The same job also checks the timer interrupt:
+
+| Run | Machine | Must show |
+|-----|---------|-----------|
+| Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter |
+| Tick, entered at EL2 | `virt,gic-version=3,virtualization=on` | the same, after the kernel's EL2-to-EL1 drop |
+| No GICv3 (twice: EL1, EL2) | `virt` | `SKIP reason=no-gicv3`, the ready banner, no heartbeat. The tick check must *fail* on this log. |
+| Self-test build (twice: EL1, EL2) | `virt,gic-version=3` | registers survive interrupts, `svc` returns, a deliberate `brk` is reported |
+
+The self-test is a separate build (`--features irq-selftest`) in which the
+interrupt entry code overwrites every register before restoring it, so a
+wrong save or restore offset changes a value the test is holding. It ends
+with a deliberate fault and never reaches the idle loop; do not use it for
+anything else.
