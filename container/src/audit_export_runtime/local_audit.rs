@@ -14,22 +14,100 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub(super) struct DiskFlusher(File);
-impl Flusher for DiskFlusher {
-    fn write_line(&mut self, line: &str, immediate: bool) -> Result<(), FlusherError> {
-        self.0
-            .write_all(line.as_bytes())
-            .and_then(|_| self.0.write_all(b"\n"))
-            .map_err(|_| FlusherError::Io("append audit record"))?;
-        if immediate {
-            self.flush()?;
+pub(super) struct DiskFlusher {
+    file: File,
+    /// A failed record could not be cut off again. Extending it would make the
+    /// chain unreplayable, so every later write is refused.
+    torn: bool,
+    /// A sync failed. Records already written may never reach the disk, and a
+    /// later successful sync does not prove that they did, so every later
+    /// write and sync is refused.
+    unsynced: bool,
+    /// Fail the next write after this many bytes reached the file.
+    #[cfg(test)]
+    pub(super) fail_next_after: Option<usize>,
+    /// Fail the next sync.
+    #[cfg(test)]
+    pub(super) fail_next_sync: bool,
+}
+
+impl DiskFlusher {
+    pub(super) fn new(file: File) -> Self {
+        Self {
+            file,
+            torn: false,
+            unsynced: false,
+            #[cfg(test)]
+            fail_next_after: None,
+            #[cfg(test)]
+            fail_next_sync: false,
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_sync) {
+            self.unsynced = true;
+            return Err(io::Error::other("injected sync failure"));
+        }
+        let result = self.file.sync_all();
+        self.unsynced |= result.is_err();
+        result
+    }
+
+    fn refuse_unsynced(&self) -> Result<(), FlusherError> {
+        if self.unsynced {
+            return Err(FlusherError::Io("an earlier audit sync failed"));
         }
         Ok(())
     }
+
+    fn try_write(&mut self, line: &str, immediate: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(bytes) = self.fail_next_after.take() {
+            self.file.write_all(&line.as_bytes()[..bytes])?;
+            return Err(io::Error::other("injected partial write"));
+        }
+        self.file.write_all(line.as_bytes())?;
+        self.file.write_all(b"\n")?;
+        if immediate {
+            self.sync()?;
+        }
+        Ok(())
+    }
+}
+
+impl Flusher for DiskFlusher {
+    /// The ring does not commit a record whose write fails, so on any error
+    /// the file is cut back to its previous length. A leftover fragment, or a
+    /// complete but uncommitted line, would stop the next boot replay.
+    fn write_line(&mut self, line: &str, immediate: bool) -> Result<(), FlusherError> {
+        if self.torn {
+            return Err(FlusherError::Io("audit log ends in a partial record"));
+        }
+        self.refuse_unsynced()?;
+        let length = self
+            .file
+            .metadata()
+            .map_err(|_| FlusherError::Io("inspect audit log"))?
+            .len();
+        if self.try_write(line, immediate).is_ok() {
+            return Ok(());
+        }
+        if self
+            .file
+            .set_len(length)
+            .and_then(|()| self.file.sync_all())
+            .is_err()
+        {
+            self.torn = true;
+            return Err(FlusherError::Io("remove partial audit record"));
+        }
+        Err(FlusherError::Io("append audit record"))
+    }
     fn flush(&mut self) -> Result<(), FlusherError> {
-        self.0
-            .sync_all()
-            .map_err(|_| FlusherError::Io("sync audit log"))
+        self.refuse_unsynced()?;
+        self.sync().map_err(|_| FlusherError::Io("sync audit log"))
     }
 }
 
@@ -59,15 +137,17 @@ pub(super) fn open(path: &Path) -> io::Result<LocalRing> {
     // exclusive ownership prevents two console processes from replaying and
     // extending the same chain concurrently. The file owns the lock lifetime.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::other(
-            "another management runtime owns this audit log",
-        ));
+        return Err(io::Error::other(format!(
+            "audit log {} is in use by another process: only one enabled container \
+             service or --management-console may own it; stop that process first",
+            path.display()
+        )));
     }
     dir.sync()?; // make creation durable before acknowledging a later record
     let reader = validate_sensitive_file(dir.open_read(name)?, path)
         .map_err(|_| invalid("audit replay file permissions/type"))?;
     let mut reader = BufReader::new(reader);
-    let mut ring = Ring::new(DiskFlusher(file), NoopSigner, 0);
+    let mut ring = Ring::new(DiskFlusher::new(file), NoopSigner, 0);
     loop {
         let mut line = Vec::new();
         let read = reader
@@ -279,11 +359,91 @@ mod tests {
     }
 
     #[test]
+    fn failed_write_is_cut_off_so_the_chain_extends_and_replays() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("audit/log.jsonl");
+        let mut ring = open(&path).unwrap();
+        ring.append(sample(AuditAction::AuthLogin)).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let head = ring.chain_head();
+        for bytes in [0, 1, 40] {
+            ring.flusher_mut().fail_next_after = Some(bytes);
+            assert!(ring.append(sample(AuditAction::AuthLogout)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!((ring.chain_head(), ring.record_count()), (head, 1));
+        }
+        // The next record starts on a clean line and links to the last commit.
+        ring.append(sample(AuditAction::AuthLogout)).unwrap();
+        assert_eq!(ring.latest().unwrap().prev_hash, head);
+        let head = ring.chain_head();
+        drop(ring);
+        let restored = open(&path).unwrap();
+        assert_eq!((restored.chain_head(), restored.record_count()), (head, 2));
+    }
+
+    #[test]
+    fn failed_sync_refuses_every_later_append_and_keeps_the_log_replayable() {
+        for immediate in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("audit/log.jsonl");
+            let mut ring = open(&path).unwrap();
+            ring.append(sample(AuditAction::AuthLogin)).unwrap();
+            let (action, committed) = if immediate {
+                (AuditAction::AuthLogout, 1)
+            } else {
+                (AuditAction::Checkpoint, 2)
+            };
+            assert_eq!(action.is_auth_event(), immediate);
+            ring.flusher_mut().fail_next_sync = true;
+            assert_eq!(ring.append(sample(action)).is_err(), immediate);
+            if !immediate {
+                assert!(ring.flush_now().is_err());
+            }
+            let (head, bytes) = (ring.chain_head(), std::fs::read(&path).unwrap());
+            // The disk works again, but what it lost before is unknown.
+            for action in [AuditAction::AuthLogin, AuditAction::Checkpoint] {
+                assert!(ring.append(sample(action)).is_err());
+            }
+            assert!(ring.flush_now().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            drop(ring);
+            let restored = open(&path).unwrap();
+            assert_eq!(
+                (restored.chain_head(), restored.record_count()),
+                (head, committed)
+            );
+        }
+    }
+
+    #[test]
+    fn unrestorable_write_failure_refuses_every_later_append() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("log.jsonl");
+        std::fs::write(&path, b"").unwrap();
+        // A read-only descriptor can neither append nor truncate.
+        let mut flusher = DiskFlusher::new(File::open(&path).unwrap());
+        assert_eq!(
+            flusher.write_line("{}", false),
+            Err(FlusherError::Io("remove partial audit record"))
+        );
+        // Even a descriptor that works again must not extend the fragment.
+        flusher.file = File::options().append(true).open(&path).unwrap();
+        assert_eq!(
+            flusher.write_line("{}", false),
+            Err(FlusherError::Io("audit log ends in a partial record"))
+        );
+        assert!(std::fs::read(&path).unwrap().is_empty());
+    }
+
+    #[test]
     fn only_one_runtime_may_own_the_chain() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("audit/log.jsonl");
         let first = open(&path).unwrap();
-        assert!(open(&path).is_err());
+        let refusal = open(&path).unwrap_err().to_string();
+        assert!(refusal.contains(path.to_str().unwrap()), "{refusal}");
+        assert!(refusal.contains("--management-console"), "{refusal}");
+        assert!(refusal.contains("stop that process first"), "{refusal}");
         drop(first);
         assert!(open(&path).is_ok());
     }
