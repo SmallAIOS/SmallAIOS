@@ -124,7 +124,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("[boot] Entered at EL");
         uart::put_dec(boot::BOOT_ENTRY_EL.load(core::sync::atomic::Ordering::Relaxed));
         uart::puts("\n");
-        // SAFETY: running at EL1 (`_start` drops there from EL2).
+        // SAFETY: early boot, interrupts still masked.
         match unsafe { exceptions::install() } {
             Ok(table) => {
                 uart::puts("[boot] Exception vectors at 0x");
@@ -243,8 +243,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("\n");
         uart::puts("[irq]  Interrupts stay off: no GICv2 interrupt path yet\n");
     }
-    #[cfg(feature = "tegra234")]
+    #[cfg(all(feature = "tegra234", not(target_os = "none")))]
     uart::puts("[irq]  Interrupts stay off: UEFI still owns the exception vectors\n");
+    #[cfg(all(feature = "tegra234", target_os = "none"))]
+    uart::puts("[irq]  Interrupts stay off: the tick is not wired up for Tegra234 yet\n");
 
     // ── Stage 4: PCIe bus (Tegra only) ───────────────────────────────
     #[cfg(feature = "tegra-x1")]

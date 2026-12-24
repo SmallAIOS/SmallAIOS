@@ -15,12 +15,14 @@
 # Modes:
 #   tick      A machine with a GICv3. All five bring-up steps, the ready
 #             banner, and at least three heartbeats that are numbered in
-#             order and agree with the hardware counter.
+#             order, agree with the hardware counter, and show at least
+#             one timer interrupt for every two ticks.
 #   no-gic    A machine without a GICv3. The kernel must say it is
 #             skipping interrupts, still reach the ready banner, and print
 #             no heartbeat.
-#   selftest  A kernel built with `--features irq-selftest`. Both checks
-#             pass and the deliberate fault is reported as announced.
+#   selftest  A kernel built with `--features irq-selftest`. Both passes
+#             of the register check and the svc check pass, and the
+#             deliberate fault is reported as announced.
 #
 # --entry-el N also requires the "[boot] Entered at EL<N>" line, so a run
 # meant to start at EL2 cannot pass by quietly starting at EL1.
@@ -38,6 +40,12 @@ MIN_HEARTBEATS=3
 # the counter a moment later, so the two differ by the time it takes to
 # notice and print. Allow that much; a tick that drifts fails.
 MAX_TICK_SKEW_MS=50
+# The kernel counts a tick for every period that passed, even when the
+# emulator delivers an interrupt late and one interrupt covers several
+# periods. So `ticks` follows the counter by construction, and the real
+# interrupt rate shows in `irqs`. Require at least one interrupt for every
+# this many ticks. QEMU on an idle machine delivers about nine in ten.
+MAX_TICKS_PER_IRQ=2
 
 fail() {
     echo "FAIL: $*"
@@ -82,7 +90,7 @@ check_tick() { # <log> <entry el or empty>
     forbid "$1" '\[irq\]  (FAIL|SKIP)' "interrupt bring-up did not finish"
     check_steps "$1"
     need_line "$1" " ready" "kernel did not reach the ready banner"
-    awk -v min="$MIN_HEARTBEATS" -v skew="$MAX_TICK_SKEW_MS" '
+    awk -v min="$MIN_HEARTBEATS" -v skew="$MAX_TICK_SKEW_MS" -v per="$MAX_TICKS_PER_IRQ" '
         function field(name,    i, kv) {
             for (i = 1; i <= NF; i++) {
                 split($i, kv, "=")
@@ -104,7 +112,7 @@ check_tick() { # <log> <entry el or empty>
             d = (up + 0) - (ticks + 0); if (d < 0) d = -d
             if (d > skew) bad("tick count and counter disagree by " d " ms")
             if (irqs + 0 > ticks + 0) bad("more timer interrupts than ticks")
-            if ((irqs + 0) * 10 < ticks + 0) bad("fewer than one interrupt per ten ticks")
+            if ((irqs + 0) * per < ticks + 0) bad("fewer than one interrupt per " per " ticks")
             if (spurious + 0 != 0) bad("spurious interrupts")
             if (unexpected + 0 != 0) bad("interrupts from a source nothing enabled")
             last_ticks = ticks
@@ -135,8 +143,11 @@ check_selftest() { # <log> <entry el or empty>
     forbid "$1" '\[irq\]  (FAIL|SKIP)' "interrupt bring-up did not finish"
     check_steps "$1"
     forbid "$1" '^\[selftest\].*FAIL' "self-test failed"
-    grep -qE '^\[selftest\] registers across [0-9]+ interrupts: PASS$' "$1" \
-        || fail "register check did not pass"
+    local pass
+    for pass in 1 2; do
+        grep -qE "^\[selftest\] registers, pass $pass of 2 \([0-9]+ interrupts, [0-9]+ overwrites\): PASS\$" "$1" \
+            || fail "register check, pass $pass of 2, did not pass"
+    done
     need_line "$1" "[selftest] svc round trip: PASS" "svc check did not pass"
     local want
     want=$(sed -n 's/^\[selftest\] brk next: expect FATAL \(.*\)$/\1/p' "$1" | head -1)
@@ -177,7 +188,8 @@ NO_GIC_BOOT='  SmallAIOS 0.2.1
 [irq]  QEMU virt: expecting a GICv3
 [irq]  SKIP reason=no-gicv3: this CPU has no GICv3 interface.
   SmallAIOS 0.2.1 ready'
-GOOD_SELFTEST='[selftest] registers across 8 interrupts: PASS
+GOOD_SELFTEST='[selftest] registers, pass 1 of 2 (8 interrupts, 8 overwrites): PASS
+[selftest] registers, pass 2 of 2 (9 interrupts, 9 overwrites): PASS
 [selftest] svc round trip: PASS
 [selftest] brk next: expect FATAL slot=4 ec=0x3C esr=0xF200005A
 [exc] FATAL slot=4 (el1h-sync) esr=0xF200005A ec=0x3C (brk) elr=0x400824C4 far=0x0 spsr=0x60000345 lr=0x400824B8 sp=0x4025FE40'
@@ -191,7 +203,12 @@ self_test() {
     expect() { # <pass|fail> <name> <mode> <log text> [extra args]
         local want="$1" name="$2" mode="$3" text="$4" out status
         shift 4
-        printf '%s\n' "$text" > "$dir/log"
+        # EXPECT_CUT=1 leaves the last line without its newline.
+        if [ "${EXPECT_CUT:-0}" = 1 ]; then
+            printf '%s' "$text" > "$dir/log"
+        else
+            printf '%s\n' "$text" > "$dir/log"
+        fi
         out=$("$0" "$mode" "$@" "$dir/log" 2>&1)
         status=$?
         cases=$((cases + 1))
@@ -233,6 +250,14 @@ $(printf '%s\n' "$GOOD_BEATS" | sed -n '1p;3p')
 [tick] heartbeat 1 ticks=1000 irqs=1000 uptime_ms=12 spurious=0 unexpected=0
 [tick] heartbeat 2 ticks=2000 irqs=2000 uptime_ms=24 spurious=0 unexpected=0
 [tick] heartbeat 3 ticks=3000 irqs=3000 uptime_ms=36 spurious=0 unexpected=0"
+    expect fail "interrupts arrive at a tenth of the rate" tick "$GOOD_BOOT
+[tick] heartbeat 1 ticks=1000 irqs=100 uptime_ms=1001 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=200 uptime_ms=2000 spurious=0 unexpected=0
+[tick] heartbeat 3 ticks=3000 irqs=300 uptime_ms=3000 spurious=0 unexpected=0"
+    expect pass "interrupts arrive at two thirds of the rate" tick "$GOOD_BOOT
+[tick] heartbeat 1 ticks=1000 irqs=670 uptime_ms=1001 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=1340 uptime_ms=2000 spurious=0 unexpected=0
+[tick] heartbeat 3 ticks=3000 irqs=2010 uptime_ms=3000 spurious=0 unexpected=0"
     expect fail "more interrupts than ticks" tick "$GOOD_BOOT
 $(printf '%s\n' "$GOOD_BEATS" | sed 's/irqs=984/irqs=1200/')"
     expect fail "unexpected interrupt source" tick "$GOOD_BOOT
@@ -260,8 +285,14 @@ $GOOD_BEATS"
     echo "selftest mode:"
     expect pass "all checks pass" selftest "$GOOD_BOOT
 $GOOD_SELFTEST"
-    expect fail "a register changed" selftest "$GOOD_BOOT
-$(printf '%s\n' "$GOOD_SELFTEST" | sed 's/interrupts: PASS/interrupts: FAIL (q16 changed)/')"
+    expect fail "a register changed in pass 1" selftest "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_SELFTEST" | sed '1s/: PASS/: FAIL (q16 changed)/')"
+    expect fail "a register changed in pass 2" selftest "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_SELFTEST" | sed '2s/: PASS/: FAIL (x23 changed)/')"
+    expect fail "pass 2 never ran" selftest "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_SELFTEST" | sed '2d')"
+    expect fail "registers were not overwritten" selftest "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_SELFTEST" | sed '1s/: PASS/: FAIL (registers were not overwritten)/')"
     expect fail "svc returned the wrong value" selftest "$GOOD_BOOT
 $(printf '%s\n' "$GOOD_SELFTEST" | sed 's/round trip: PASS/round trip: FAIL (x0=0x0)/')"
     expect fail "fault never reported" selftest "$GOOD_BOOT
@@ -275,6 +306,25 @@ $GOOD_BEATS"
     expect fail "brk returned" selftest "$GOOD_BOOT
 $GOOD_SELFTEST
 [selftest] FAIL: brk returned"
+
+    echo "raw serial output (CR LF line endings):"
+    with_cr() { printf '%s\n' "$@" | sed "s/\$/$(printf '\r')/"; }
+    expect pass "tick" tick "$(with_cr "$GOOD_BOOT" "$GOOD_BEATS")"
+    expect pass "no-gic" no-gic "$(with_cr "$NO_GIC_BOOT")"
+    expect pass "selftest" selftest "$(with_cr "$GOOD_BOOT" "$GOOD_SELFTEST")"
+    expect fail "selftest, a register changed" selftest "$(with_cr "$GOOD_BOOT" "$GOOD_SELFTEST" | sed '/pass 1 of 2/s/): PASS/): FAIL (x8 changed)/')"
+    expect fail "tick, only two heartbeats" tick "$(with_cr "$GOOD_BOOT" "$GOOD_BEATS" | sed '$d')"
+
+    echo "log cut off mid-line by the timeout:"
+    EXPECT_CUT=1 expect pass "tick, cut inside a fourth heartbeat" tick "$GOOD_BOOT
+$GOOD_BEATS
+[tick] heartbeat 4 ticks=40"
+    EXPECT_CUT=1 expect fail "tick, cut inside the third heartbeat" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | head -2)
+[tick] heartbeat 3 ticks=3000 irqs=29"
+    EXPECT_CUT=1 expect pass "selftest, cut after the fault report" selftest "$GOOD_BOOT
+$GOOD_SELFTEST
+[exc] hal"
 
     echo "$cases cases, $wrong wrong"
     [ "$wrong" -eq 0 ]
@@ -302,8 +352,17 @@ if [ "${1:-}" = "--entry-el" ]; then
     shift 2
 fi
 [ $# -eq 1 ] || usage
-log="$1"
-[ -f "$log" ] || { echo "no such log: $log"; exit 2; }
+[ -f "$1" ] || { echo "no such log: $1"; exit 2; }
+# The kernel ends every line with CR LF and QEMU passes that through.
+# Work on a copy without the carriage returns.
+log=$(mktemp) || exit 2
+trap 'rm -f "$log"' EXIT
+tr -d '\r' < "$1" > "$log"
+# QEMU is stopped by a timeout, which can cut the last line short. A line
+# without its newline is not judged.
+if [ -s "$log" ] && [ -n "$(tail -c 1 "$log")" ]; then
+    sed '$d' "$log" > "$log.whole" && mv "$log.whole" "$log"
+fi
 
 case "$mode" in
     tick) check_tick "$log" "$entry_el" ;;

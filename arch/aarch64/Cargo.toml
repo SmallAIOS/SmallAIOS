@@ -29,7 +29,7 @@ required-features = ["tegra234"]
 default = ["qemu-virt"]
 qemu-virt = []
 # Boot-time checks of the exception entry/exit code: the interrupt entry
-# overwrites every register before restoring it, and the kernel ends boot
+# overwrites the registers it is about to restore, and the kernel ends boot
 # with a deliberate fault instead of the idle loop. Used by the
 # `aarch64-qemu-smoke` CI job. Never enable it in a build meant to run.
 irq-selftest = ["qemu-virt"]

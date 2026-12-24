@@ -36,6 +36,10 @@ pub const IPI_IRQ: u32 = 0; // SGI 0
 pub use crate::gicv3::{icc_eoir, icc_iar, init_gicd, init_gicr, init_icc, send_sgi};
 
 // ─── ARM64 Generic Timer (platform-independent) ─────────────────────────────
+//
+// EL1 physical timer helpers. Nothing calls them: the scheduler tick uses
+// the virtual timer further down. They are kept for the Tegra X1 GICv2
+// path, whose driver enables the physical timer's PPI.
 
 /// Initialize the EL1 physical timer with a periodic-like countdown.
 ///
@@ -76,8 +80,9 @@ pub fn timer_status() -> u64 {
 // counter (`CNTHCTL_EL2`), and KVM without VHE emulates every access to
 // them; the virtual timer cannot be trapped on ARMv8.0 and is the one a
 // guest is meant to use. With no hypervisor the two count the same once
-// `_start` has zeroed `CNTVOFF_EL2`. One code path therefore serves QEMU,
-// KVM on the Jetson, and bare metal.
+// `_start` has zeroed `CNTVOFF_EL2`. One code path is therefore meant to
+// serve QEMU, KVM on the Jetson, and bare metal. So far it has run under
+// QEMU's emulation only.
 
 /// `CNTV_CTL_EL0.ENABLE`.
 pub const CNTV_CTL_ENABLE: u64 = 1 << 0;
@@ -85,6 +90,11 @@ pub const CNTV_CTL_ENABLE: u64 = 1 << 0;
 pub const CNTV_CTL_IMASK: u64 = 1 << 1;
 /// `CNTV_CTL_EL0.ISTATUS`: the timer condition is met (read-only).
 pub const CNTV_CTL_ISTATUS: u64 = 1 << 2;
+
+// Checked at build time: this crate's unit tests are not run in CI.
+const _: () = assert!(CNTV_CTL_ENABLE == 0b001 && CNTV_CTL_IMASK == 0b010);
+const _: () = assert!(CNTV_CTL_ISTATUS == 0b100);
+const _: () = assert!(VTIMER_IRQ >= 16 && VTIMER_IRQ < 32);
 
 /// Read the virtual counter (`CNTVCT_EL0`).
 pub fn vcounter() -> u64 {
@@ -110,6 +120,9 @@ pub fn vtimer_deadline() -> u64 {
 pub fn vtimer_set_deadline(deadline: u64) {
     unsafe {
         asm!("msr cntv_cval_el0, {}", in(reg) deadline, options(nomem, nostack));
+        // Make sure the write has taken effect before the caller's next
+        // step, which in the interrupt handler is the end-of-interrupt.
+        asm!("isb", options(nomem, nostack));
     }
 }
 
@@ -162,6 +175,9 @@ pub fn pending_at_cpu() -> u64 {
 /// `VBAR_EL1` must point at a vector table with a working IRQ entry.
 pub unsafe fn irq_unmask() {
     asm!("msr daifclr, #2", options(nomem, nostack));
+    // After this synchronisation an interrupt that is already pending
+    // has been taken by the time the function returns.
+    asm!("isb", options(nomem, nostack));
 }
 
 /// Stop the CPU taking IRQs (set `PSTATE.I`).
@@ -233,13 +249,5 @@ mod tests {
         assert_eq!(TIMER_IRQ, 30);
         assert_eq!(VTIMER_IRQ, 27);
         assert_eq!(IPI_IRQ, 0);
-    }
-
-    #[test]
-    fn test_vtimer_control_bits() {
-        assert_eq!(CNTV_CTL_ENABLE, 0b001);
-        assert_eq!(CNTV_CTL_IMASK, 0b010);
-        assert_eq!(CNTV_CTL_ISTATUS, 0b100);
-        assert_eq!(ISR_EL1_IRQ, 0x80);
     }
 }

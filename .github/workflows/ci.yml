@@ -461,14 +461,14 @@ jobs:
       # accepts everything fails here before it is trusted.
       - name: Check the log checker against known-good and known-bad logs
         run: scripts/check-aarch64-irq-boot.sh --self-test
-      - name: Timer interrupt ticks at 1000 Hz (GICv3, entered at EL1)
+      - name: Timer interrupt is live and keeps time (GICv3, entered at EL1)
         run: |
           timeout 12 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
             -serial mon:stdio 2>&1 | tee tick-el1.log || true
           scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-el1.log
-      - name: Timer interrupt ticks after the EL2-to-EL1 drop (GICv3, entered at EL2)
+      - name: Timer interrupt is live after the EL2-to-EL1 drop (GICv3, entered at EL2)
         run: |
           # virtualization=on makes QEMU enter the kernel at EL2, the way
           # firmware on real boards does. --entry-el 2 fails the step if
@@ -478,21 +478,32 @@ jobs:
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
             -serial mon:stdio 2>&1 | tee tick-el2.log || true
           scripts/check-aarch64-irq-boot.sh tick --entry-el 2 tick-el2.log
-      - name: No GICv3 — kernel skips interrupts and still boots (negative control)
+      - name: A run that ends too early is rejected (negative control)
+        run: |
+          # The same kernel on the same machine, stopped after two seconds:
+          # at most two heartbeats can have been printed. The tick check
+          # MUST fail on this log. If it passes, the two steps above prove
+          # nothing.
+          timeout 2 qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee tick-short.log || true
+          if verdict=$(scripts/check-aarch64-irq-boot.sh tick tick-short.log); then
+            echo "FAIL: the tick check passed on a two-second run"
+            exit 1
+          fi
+          echo "Tick check rejects this log, as it must (${verdict#FAIL: })"
+      - name: No GICv3 — kernel skips interrupts and still boots
         run: |
           # The same kernel on QEMU's default GICv2, entered at EL1 and at
-          # EL2. No interrupt can arrive, so the tick check MUST fail on
-          # this log: that is the proof the two steps above can fail.
+          # EL2. It must say it is skipping interrupts, reach the ready
+          # banner and print no heartbeat.
           for machine in virt virt,virtualization=on; do
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
               -serial mon:stdio 2>&1 | tee no-gic.log || true
             scripts/check-aarch64-irq-boot.sh no-gic no-gic.log
-            if scripts/check-aarch64-irq-boot.sh tick no-gic.log; then
-              echo "FAIL: the tick check passed on a machine that cannot deliver interrupts"
-              exit 1
-            fi
           done
       - name: Build AArch64 kernel with the exception self-test
         run: cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64 --features irq-selftest $BUILD_STD
@@ -500,9 +511,9 @@ jobs:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
       - name: Registers survive interrupts, svc returns, faults are reported
         run: |
-          # In this build the interrupt entry overwrites every register
-          # before restoring it, then the kernel ends with a deliberate
-          # `brk`. See arch/aarch64/src/irq_selftest.rs.
+          # In this build the interrupt entry overwrites the registers it
+          # is about to restore, and the kernel ends with a deliberate
+          # `brk`. arch/aarch64/src/irq_selftest.rs lists what is compared.
           for machine in virt,gic-version=3 virt,gic-version=3,virtualization=on; do
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \

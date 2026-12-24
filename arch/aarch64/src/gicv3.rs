@@ -60,6 +60,9 @@ const GICD_ICENABLER: usize = 0x180;
 // `GICD_CTLR` bits used here: EnableGrp0 (0), EnableGrp1NS (1),
 // ARE_NS (4 — Affinity Routing Enable, required for GICv3 SPI routing).
 const GICD_CTLR_ENABLE_ARE: u32 = (1 << 0) | (1 << 1) | (1 << 4);
+/// `GICD_CTLR.RWP` (bit 31): a write that disables something is still
+/// taking effect.
+const GICD_CTLR_RWP: u32 = 1 << 31;
 
 // ─── Redistributor (GICR) registers ──────────────────────────────────────────
 //
@@ -67,6 +70,9 @@ const GICD_CTLR_ENABLE_ARE: u32 = (1 << 0) | (1 << 1) | (1 << 4);
 // frame (ISENABLER0 / IPRIORITYR / ICENABLER0) sits at +0x10000; WAKER
 // lives in the RD_base frame at +0x0014.
 
+const GICR_CTLR: usize = 0x0000;
+/// `GICR_CTLR.RWP` (bit 3): as `GICD_CTLR.RWP`, for this redistributor.
+const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_TYPER: usize = 0x0008;
 const GICR_WAKER: usize = 0x0014;
 const GICR_IGROUPR0: usize = 0x10080;
@@ -83,13 +89,18 @@ const TIMER_PRIORITY: u8 = 0x20;
 /// that is going to wake does so within a few reads.
 const WAKER_POLL_LIMIT: u32 = 1_000_000;
 
+/// How many times to poll a register-write-pending bit. The wait is a
+/// courtesy to the hardware, not a condition for carrying on: if the bit
+/// never clears the driver continues, exactly as it did before the wait
+/// existed.
+const RWP_POLL_LIMIT: u32 = 100_000;
+
 // `GICR_WAKER` bits: ProcessorSleep (1), ChildrenAsleep (2).
 const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
 const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 
 // ─── MMIO helpers ────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
 unsafe fn gicd_read(offset: usize) -> u32 {
     let ptr = (GICD_BASE + offset) as *const u32;
     core::ptr::read_volatile(ptr)
@@ -124,7 +135,26 @@ unsafe fn gicr_write(offset: usize, value: u32) {
 /// enabling interrupts.
 pub unsafe fn init_gicd() {
     gicd_write(GICD_CTLR, 0);
+    // The architecture asks software to let the disable finish before it
+    // writes the register again. QEMU finishes at once; hardware may not.
+    wait_distributor_write();
     gicd_write(GICD_CTLR, GICD_CTLR_ENABLE_ARE);
+}
+
+fn wait_distributor_write() {
+    let mut polls = 0;
+    while unsafe { gicd_read(GICD_CTLR) } & GICD_CTLR_RWP != 0 && polls < RWP_POLL_LIMIT {
+        polls += 1;
+        core::hint::spin_loop();
+    }
+}
+
+fn wait_redistributor_write() {
+    let mut polls = 0;
+    while unsafe { gicr_read(GICR_CTLR) } & GICR_CTLR_RWP != 0 && polls < RWP_POLL_LIMIT {
+        polls += 1;
+        core::hint::spin_loop();
+    }
 }
 
 // ─── Errors ──────────────────────────────────────────────────────────────────
@@ -160,6 +190,11 @@ pub const fn pfr0_has_gic_sysregs(id_aa64pfr0: u64) -> bool {
     (id_aa64pfr0 >> 24) & 0xF != 0
 }
 
+// Checked at build time: this crate's unit tests are not run in CI.
+const _: () = assert!(!pfr0_has_gic_sysregs(0) && pfr0_has_gic_sysregs(1 << 24));
+// Neighbouring fields (AdvSIMD at 23:20, RAS at 31:28) do not count.
+const _: () = assert!(pfr0_has_gic_sysregs(3 << 24) && !pfr0_has_gic_sysregs(0xF0F0_0000));
+
 /// Whether this CPU has the GICv3 `ICC_*_EL1` system registers.
 ///
 /// Without them every `ICC_*` access below is an undefined instruction.
@@ -181,6 +216,10 @@ pub const fn mpidr_to_typer_affinity(mpidr: u64) -> u32 {
     let aff3 = (mpidr >> 32) & 0xFF;
     ((aff3 << 24) | (mpidr & 0x00FF_FFFF)) as u32
 }
+
+const _: () = assert!(mpidr_to_typer_affinity(0x8000_0000) == 0);
+const _: () = assert!(mpidr_to_typer_affinity(0x8000_0103) == 0x0000_0103);
+const _: () = assert!(mpidr_to_typer_affinity(0x0000_0002_8101_0200) == 0x0201_0200);
 
 /// Whether the redistributor frame at `GICR_BASE` is this CPU's.
 ///
@@ -307,6 +346,10 @@ pub const fn iar_intid(iar: u32) -> u32 {
     iar & 0x00FF_FFFF
 }
 
+const _: () = assert!(!is_special_intid(27) && !is_special_intid(1019));
+const _: () = assert!(is_special_intid(1020) && is_special_intid(1023));
+const _: () = assert!(!is_special_intid(1024) && iar_intid(0xFF00_001B) == 27);
+
 /// Acknowledge the highest-priority pending Group 1 interrupt.
 ///
 /// Reads `ICC_IAR1_EL1`; the low 24 bits are the INTID. A value of
@@ -363,11 +406,13 @@ pub fn disable_irq(irq_id: u32) {
         unsafe {
             gicr_write(GICR_ICENABLER0, 1 << irq_id);
         }
+        wait_redistributor_write();
     } else {
         let (offset, bit) = isenabler_offset_and_bit(irq_id);
         unsafe {
             gicd_write(GICD_ICENABLER + offset, bit);
         }
+        wait_distributor_write();
     }
 }
 
@@ -397,32 +442,6 @@ mod tests {
         // `enable_irq` and `init_gicr` address GICR, not GICD.
         assert!(TIMER_IRQ < 32);
         assert!((16..32).contains(&VTIMER_IRQ));
-    }
-
-    #[test]
-    fn gic_sysreg_field() {
-        assert!(!pfr0_has_gic_sysregs(0));
-        assert!(pfr0_has_gic_sysregs(1 << 24));
-        assert!(pfr0_has_gic_sysregs(3 << 24));
-        // Neighbouring fields (AdvSIMD at 23:20, RAS at 31:28) do not count.
-        assert!(!pfr0_has_gic_sysregs(0xF0F0_0000));
-    }
-
-    #[test]
-    fn typer_affinity_packing() {
-        assert_eq!(mpidr_to_typer_affinity(0x8000_0000), 0);
-        assert_eq!(mpidr_to_typer_affinity(0x8000_0103), 0x0000_0103);
-        assert_eq!(mpidr_to_typer_affinity(0x0000_0002_8101_0200), 0x0201_0200);
-    }
-
-    #[test]
-    fn special_intids() {
-        assert!(!is_special_intid(27));
-        assert!(!is_special_intid(1019));
-        assert!(is_special_intid(1020));
-        assert!(is_special_intid(1023));
-        assert!(!is_special_intid(1024));
-        assert_eq!(iar_intid(0xFF00_001B), 27);
     }
 
     #[test]
@@ -463,6 +482,7 @@ mod tests {
         assert_eq!(GICD_CTLR, 0x000);
         assert_eq!(GICD_ISENABLER, 0x100);
         assert_eq!(GICD_ICENABLER, 0x180);
+        assert_eq!(GICR_CTLR, 0x0000);
         assert_eq!(GICR_TYPER, 0x0008);
         assert_eq!(GICR_WAKER, 0x0014);
         assert_eq!(GICR_IGROUPR0, 0x10080);

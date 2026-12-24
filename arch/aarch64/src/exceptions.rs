@@ -32,7 +32,8 @@
 //! 0x320  end
 //! ```
 //!
-//! An interrupt can arrive between any two instructions, so the handler
+//! That is 68 registers. An interrupt can arrive between any two
+//! instructions, so the handler
 //! must leave every register as it found it. The floating-point registers
 //! are saved because the handlers are ordinary Rust: this target is
 //! hard-float and the compiler may use SIMD registers in any function, for
@@ -258,6 +259,10 @@ pub enum InstallError {
     /// first exception would fault inside its own entry code, over and
     /// over, without printing anything.
     FpDisabled,
+    /// The CPU is not at EL1. `_start` drops from EL2 to EL1 and handles
+    /// nothing else; entered at EL3 the kernel stays there, where
+    /// exceptions go through `VBAR_EL3` and this table would never be used.
+    NotEl1,
 }
 
 impl InstallError {
@@ -266,6 +271,7 @@ impl InstallError {
         match self {
             Self::Misaligned => "table-misaligned",
             Self::FpDisabled => "fp-simd-disabled",
+            Self::NotEl1 => "not-at-el1",
         }
     }
 }
@@ -280,9 +286,15 @@ const _: () = assert!(!fp_enabled(0) && !fp_enabled(1 << 20) && !fp_enabled(1 <<
 
 /// Point `VBAR_EL1` at the vector table and return the table's address.
 ///
+/// Refuses, and installs nothing, unless the CPU is at EL1, FP/SIMD
+/// access is enabled and the table is 2 KiB aligned.
+///
 /// # Safety
-/// Must run at EL1.
+/// Call once during early boot, before interrupts are unmasked.
 pub unsafe fn install() -> Result<u64, InstallError> {
+    if crate::interrupts::current_el() != 1 {
+        return Err(InstallError::NotEl1);
+    }
     let table = core::ptr::addr_of!(EXCEPTION_VECTORS) as u64;
     if !is_valid_vbar(table) {
         return Err(InstallError::Misaligned);
@@ -408,6 +420,11 @@ extern "C" fn exc_fatal(slot: u64, frame: *const u64) -> ! {
     uart::puts(" sp=0x");
     uart::put_hex(frame as u64 + FRAME_SIZE as u64);
     uart::puts("\n[exc] halted\n");
+    // A running tick timer keeps its interrupt pending, and a pending
+    // interrupt wakes `wfi` even while it is masked: without this the
+    // halt loop below would spin at full speed instead of idling.
+    #[cfg(feature = "qemu-virt")]
+    crate::interrupts::vtimer_stop();
     stop();
 }
 
@@ -432,7 +449,8 @@ fn fault_registers() -> (u64, u64, u64, u64) {
 
 fn stop() -> ! {
     loop {
-        // SAFETY: interrupts are masked here; `wfi` only idles the core.
+        // SAFETY: interrupts are masked here. `wfi` idles the core until
+        // something is pending and then returns, so it sits in a loop.
         unsafe {
             core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
         }

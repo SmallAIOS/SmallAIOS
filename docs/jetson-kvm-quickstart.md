@@ -95,6 +95,8 @@ Cold-cache build on M-series Mac ≈ 2 min; incremental ≈ 5–30 s. The Orin-s
 [uart] PL011 @ 0x09000000 initialized
 [boot] BSS cleared, stack initialized
 [boot] Running at EL1
+[boot] Entered at EL1
+[boot] Exception vectors at 0x40080800
 [boot] DTB address: 0x… (varies — QEMU/KVM usually reports 0x0 here when
                           no -dtb is passed; expect a non-zero address only
                           if you supply `-dtb …`)
@@ -142,11 +144,15 @@ How to read a heartbeat line:
 
 - `ticks` is the scheduler's tick count and `uptime_ms` is read straight
   from the hardware counter. They should stay within a few milliseconds
-  of each other. If `ticks` falls behind, interrupts are being lost; if it
-  runs ahead, they are arriving too often.
-- `irqs` is how many timer interrupts were taken. It is a little lower
-  than `ticks` under emulation: when an interrupt is delivered late, the
-  handler counts every period that passed, so no time is lost.
+  of each other. This checks the handler's arithmetic: it works out each
+  new deadline and how many ticks to add from the previous deadline, and
+  an error there (the first version re-armed relative to "now") makes
+  `ticks` drift away from `uptime_ms`.
+- `irqs` is how many timer interrupts were actually taken, and is where
+  late or lost interrupts show. When an interrupt is delivered late the
+  handler counts every period that passed, so `ticks` stays right and
+  `irqs` comes out lower. Under emulation expect about nine interrupts
+  for every ten ticks; the CI check accepts one for every two.
 - `spurious` and `unexpected` should stay at 0.
 
 Each bring-up step prints a line before the next one starts, so if the
@@ -156,9 +162,12 @@ finish without a tick. On a machine without a GICv3 (QEMU `virt` without
 `gic-version=3`) the kernel prints `[irq]  SKIP reason=no-gicv3` and does
 the same.
 
-A fault at any point now prints one `[exc] FATAL …` line with the
-exception class (`ec`), the address that faulted (`far`) and where the
-kernel was (`elr`), then halts. Before this the kernel hung silently.
+Once the `[boot] Exception vectors at …` line has appeared, a fault
+prints one `[exc] FATAL …` line with the exception class (`ec`) and where
+the kernel was (`elr`), then halts. For a data or instruction abort `far`
+is the address that could not be accessed; for other classes ignore it.
+Before this the kernel hung silently, and a fault earlier than that line
+still does.
 
 To check a captured log the way CI does:
 
@@ -170,8 +179,12 @@ scripts/check-aarch64-irq-boot.sh tick boot.log
 software emulation (TCG) only. `-accel kvm -cpu host` on the Orin's
 Cortex-A78AE cores is expected to behave the same, because the kernel
 uses the virtual timer and GICv3 system registers that KVM gives a guest,
-but nobody has captured that output yet. `scripts/test-jetson-kvm.sh`
-still asserts only the two Phase 1 lines for that reason.
+but nobody has captured that output yet. One known unknown: the kernel
+runs with the MMU off and the tick handler does an atomic add, and how
+exclusive-access instructions behave in that state is left to the CPU
+implementation. Emulation cannot answer that; the first run on the board
+will. `scripts/test-jetson-kvm.sh` still asserts only the two Phase 1
+lines for that reason.
 
 ---
 
@@ -287,13 +300,15 @@ The same job also checks the timer interrupt:
 
 | Run | Machine | Must show |
 |-----|---------|-----------|
-| Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter |
+| Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter, at least one interrupt per two ticks |
 | Tick, entered at EL2 | `virt,gic-version=3,virtualization=on` | the same, after the kernel's EL2-to-EL1 drop |
-| No GICv3 (twice: EL1, EL2) | `virt` | `SKIP reason=no-gicv3`, the ready banner, no heartbeat. The tick check must *fail* on this log. |
+| Stopped after two seconds | `virt,gic-version=3` | the tick check must *fail* on this log (too few heartbeats) |
+| No GICv3 (twice: EL1, EL2) | `virt` | `SKIP reason=no-gicv3`, the ready banner, no heartbeat |
 | Self-test build (twice: EL1, EL2) | `virt,gic-version=3` | registers survive interrupts, `svc` returns, a deliberate `brk` is reported |
 
 The self-test is a separate build (`--features irq-selftest`) in which the
-interrupt entry code overwrites every register before restoring it, so a
-wrong save or restore offset changes a value the test is holding. It ends
-with a deliberate fault and never reaches the idle loop; do not use it for
-anything else.
+interrupt entry code overwrites the registers it is about to restore, so a
+wrong save or restore offset changes a value the test is holding.
+`arch/aarch64/src/irq_selftest.rs` lists exactly which registers are
+compared and how. It ends with a deliberate fault and never reaches the
+idle loop; do not use it for anything else.

@@ -80,9 +80,10 @@ pub fn on_irq() {
             INTERVAL.load(Ordering::Relaxed),
         );
         // Moving the deadline into the future lowers the timer's
-        // interrupt line. Doing it before the end-of-interrupt below
-        // means the line is already low when the interrupt is ended, so
-        // it does not go pending a second time.
+        // interrupt line. It is done, and synchronised, before the
+        // end-of-interrupt below so that the line is low by the time the
+        // interrupt is ended and it does not go pending a second time.
+        // Under QEMU the order makes no visible difference.
         interrupts::vtimer_set_deadline(next);
         timer::tick_n(elapsed);
         bump(&TIMER_IRQS);
@@ -157,9 +158,9 @@ pub unsafe fn start() -> bool {
     // Interrupts are still masked. ISR_EL1 shows a pending IRQ anyway, so
     // this proves the path timer -> redistributor -> CPU interface before
     // anything can be taken. If it never shows up, say where it stopped.
-    let give_up = now.wrapping_add(interval.wrapping_mul(FIRST_IRQ_WAIT_TICKS));
+    let patience = interval.saturating_mul(FIRST_IRQ_WAIT_TICKS);
     while interrupts::pending_at_cpu() & interrupts::ISR_EL1_IRQ == 0 {
-        if interrupts::vcounter() >= give_up {
+        if interrupts::vcounter().wrapping_sub(now) >= patience {
             let control = interrupts::vtimer_control();
             let at_gic = gicv3::ppi_pending(VTIMER_IRQ);
             interrupts::vtimer_stop();
@@ -177,7 +178,8 @@ pub unsafe fn start() -> bool {
 
     let ticks_before = timer::tick_count();
     interrupts::irq_unmask();
-    // The pending interrupt is taken right here, before the next line.
+    // `irq_unmask` ends with a synchronisation, so the pending interrupt
+    // has been taken by the time it returns.
     if timer::tick_count() == ticks_before {
         interrupts::irq_mask();
         interrupts::vtimer_stop();
@@ -224,8 +226,11 @@ const _: () = assert!(matches!(first_irq_failure(0b101, true).as_bytes()[4], b's
 
 /// Milliseconds since the timer was started, from the counter itself.
 ///
-/// Independent of the tick count, so the two can be compared: if they
-/// drift apart, interrupts are being lost or are arriving too often.
+/// The handler works out each new deadline and the number of ticks to
+/// add from the previous deadline. If that arithmetic were wrong (for
+/// example re-arming relative to "now"), the tick count would drift away
+/// from this value. It does not show lost or late interrupts: the handler
+/// makes those up, and they appear as `irqs` below `ticks` instead.
 pub fn uptime_ms() -> u64 {
     let frequency = timer::frequency();
     if frequency == 0 {
@@ -240,11 +245,15 @@ pub fn uptime_ms() -> u64 {
 pub fn idle_loop() -> ! {
     let mut beats = 0;
     loop {
+        // Interrupt count first, tick count second. A tick that lands
+        // between the two reads then only raises `ticks`, so the line
+        // never shows more interrupts than ticks.
+        let irqs = TIMER_IRQS.load(Ordering::Relaxed);
         let ticks = timer::tick_count();
         let due = timer::heartbeats_elapsed(ticks, timer::TICK_RATE_HZ);
         if due > beats {
             beats = due;
-            heartbeat(beats, ticks);
+            heartbeat(beats, ticks, irqs);
         }
         // SAFETY: `wfi` idles the core until an interrupt is pending. If a
         // tick lands between the check above and here, the next one wakes
@@ -255,13 +264,13 @@ pub fn idle_loop() -> ! {
     }
 }
 
-fn heartbeat(beat: u64, ticks: u64) {
+fn heartbeat(beat: u64, ticks: u64, irqs: u64) {
     uart::puts("[tick] heartbeat ");
     uart::put_dec(beat);
     uart::puts(" ticks=");
     uart::put_dec(ticks);
     uart::puts(" irqs=");
-    uart::put_dec(TIMER_IRQS.load(Ordering::Relaxed));
+    uart::put_dec(irqs);
     uart::puts(" uptime_ms=");
     uart::put_dec(uptime_ms());
     uart::puts(" spurious=");

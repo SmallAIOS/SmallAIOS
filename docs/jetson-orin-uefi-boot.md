@@ -135,6 +135,9 @@ UEFI boot menu" below.
 ========================================
 ```
 
+The `[irq]` line was added on 2026-12-24 and has not been captured on
+hardware yet; the rest of the block is the captured output.
+
 After the `ready` line the kernel parks in `wfi`. To return to L4T,
 power-cycle the Orin with the USB stick removed (UEFI falls through to
 the eMMC/NVMe boot entry).

@@ -5,7 +5,9 @@
 //!
 //! Architecture-specific timer drivers:
 //! - x86-64: Local APIC timer + TSC for high-resolution timestamps
-//! - ARM64: Generic Timer (CNTPCT_EL0 / CNTP_TVAL_EL0)
+//! - ARM64: Generic Timer. The tick is the EL1 virtual timer
+//!   (CNTV_CVAL_EL0, see `arch/aarch64/src/tick.rs`); timestamps read
+//!   the physical counter (CNTPCT_EL0).
 //!
 //! The timer provides:
 //! - Periodic tick for scheduler preemption checks
@@ -236,10 +238,16 @@ mod tests {
 
     #[test]
     fn test_tick_count() {
+        // The only test that writes the global tick counter: tests run
+        // in parallel, so a second writer would break the exact counts.
         let initial = tick_count();
         tick();
         tick();
         assert_eq!(tick_count(), initial + 2);
+        tick_n(5);
+        assert_eq!(tick_count(), initial + 7);
+        tick_n(0);
+        assert_eq!(tick_count(), initial + 7);
     }
 
     #[test]
@@ -348,14 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tick_n_adds_all_ticks() {
-        let initial = tick_count();
-        tick_n(5);
-        tick_n(0);
-        assert!(tick_count() >= initial + 5);
-    }
-
-    #[test]
     fn test_tick_interval() {
         // QEMU's virt machine: 62.5 MHz counter, 1000 Hz tick.
         assert_eq!(tick_interval(62_500_000, TICK_RATE_HZ), Some(62_500));
@@ -430,6 +430,19 @@ mod tests {
         }
         assert_eq!(ticks, 10_000);
         assert_eq!(deadline, 10_001 * interval);
+    }
+
+    #[test]
+    fn test_next_deadline_at_counter_wrap() {
+        // A 64-bit counter at QEMU's 62.5 MHz wraps after about 9,000
+        // years, so this never happens. The arithmetic is still defined:
+        // the next deadline wraps with the counter and does not panic.
+        let interval = 1_000;
+        let deadline = u64::MAX - 500;
+        let (next, elapsed) = next_deadline(deadline, u64::MAX - 100, interval);
+        assert_eq!(elapsed, 1);
+        assert_eq!(next, deadline.wrapping_add(interval));
+        assert_eq!(next, 499);
     }
 
     #[test]
