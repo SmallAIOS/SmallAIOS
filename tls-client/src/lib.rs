@@ -89,6 +89,14 @@ pub enum TlsClientError {
     Aead,
 }
 
+impl core::fmt::Display for TlsClientError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "tls: {self:?}")
+    }
+}
+
+impl core::error::Error for TlsClientError {}
+
 /// Result alias for TLS-client functions.
 pub type Result<T> = core::result::Result<T, TlsClientError>;
 

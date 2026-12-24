@@ -31,7 +31,6 @@ use crate::record::{
     self, CipherSuite, ContentType, RecordHeader, MAX_PLAINTEXT_LEN, RECORD_HEADER_LEN,
 };
 use crate::TlsClientError;
-use alloc::format;
 use alloc::vec::Vec;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -159,9 +158,10 @@ fn dial(host: &str, port: u16, budget: Duration) -> crate::Result<TcpStream> {
 }
 
 /// Map a [`TlsClientError`] into a `std::io::Error` for the
-/// `Read`/`Write` surface.
+/// `Read`/`Write` surface. The typed error stays inside it, so a caller can
+/// tell a policy failure (`Aead`) from a lost connection by downcasting.
 fn io_err(e: TlsClientError) -> io::Error {
-    io::Error::other(format!("tls: {e:?}"))
+    io::Error::other(e)
 }
 
 /// A TLS 1.3 stream over an arbitrary `Read + Write` transport.
@@ -613,6 +613,32 @@ mod tests {
         let mut out = [0u8; 32];
         let n = s.read(&mut out).unwrap();
         assert_eq!(&out[..n], b"from server");
+    }
+
+    /// A caller must be able to tell tampering from a lost connection: the
+    /// typed error survives the `std::io::Error` surface.
+    #[test]
+    fn data_phase_errors_keep_their_tls_class() {
+        let (mut s, _client, server) = stream_with_keys();
+        let mut forged = record::seal(
+            SUITE,
+            &server.key,
+            &server.iv,
+            0,
+            ContentType::ApplicationData,
+            b"forged",
+        )
+        .unwrap();
+        *forged.last_mut().unwrap() ^= 1;
+        s.sock.feed(&forged);
+        let error = s.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<TlsClientError>()),
+            Some(&TlsClientError::Aead)
+        );
+        assert_eq!(error.to_string(), "tls: Aead");
     }
 
     #[test]

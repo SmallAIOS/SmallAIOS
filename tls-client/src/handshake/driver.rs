@@ -61,6 +61,9 @@ pub(crate) const HRR_RANDOM: [u8; 32] = [
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
+/// Alert description `protocol_version` (RFC 8446 §6.2).
+const ALERT_PROTOCOL_VERSION: u8 = 70;
+
 /// Maximum number of unencrypted middlebox-compatibility
 /// ChangeCipherSpec records tolerated per handshake (RFC 8446 §5
 /// says drop them; we additionally bound how much of that junk we
@@ -365,8 +368,15 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
             }
             ContentType::Alert if self.server_keys.is_none() => {
                 // Plaintext alert during the first flight (e.g.
-                // handshake_failure). Surface as handshake failure.
-                Err(TlsClientError::BadHandshake)
+                // handshake_failure). Surface as handshake failure,
+                // except protocol_version: a server without TLS 1.3
+                // answers our 1.3-only ClientHello with it, and that
+                // fails the same way on every attempt (design.md D9:
+                // `Version`, not the retryable `BadHandshake`).
+                Err(match record[RECORD_HEADER_LEN..] {
+                    [_, ALERT_PROTOCOL_VERSION] => TlsClientError::Version,
+                    _ => TlsClientError::BadHandshake,
+                })
             }
             ContentType::Handshake if self.server_keys.is_none() => {
                 // Plaintext handshake record (ServerHello flight).
@@ -496,6 +506,15 @@ impl<'a, V: ServerCertVerifier> ClientHandshake<'a, V> {
     }
 
     fn on_server_hello(&mut self, msg: &[u8]) -> Result<()> {
+        // With `require_pqc` the hybrid share was already sent, so a
+        // HelloRetryRequest asks for the classical group instead: this is
+        // how a real classical-only server refuses hybrid. Its key_share
+        // has no public key, so the parser below would report the
+        // retryable `BadHandshake` for a deterministic downgrade.
+        const RANDOM: usize = HandshakeHeader::LEN + 2;
+        if self.require_pqc && msg.get(RANDOM..RANDOM + 32) == Some(&HRR_RANDOM[..]) {
+            return Err(TlsClientError::PqcDowngrade);
+        }
         let sh = parse_server_hello(msg)?;
         // RFC 8446 §4.1.3: legacy_session_id_echo MUST echo the
         // ClientHello's legacy_session_id, and a client MUST abort
@@ -852,6 +871,19 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_protocol_version_alert_is_a_version_failure() {
+        for (description, expected) in [
+            (ALERT_PROTOCOL_VERSION, TlsClientError::Version),
+            (40, TlsClientError::BadHandshake), // handshake_failure
+            (80, TlsClientError::BadHandshake), // internal_error
+        ] {
+            let (mut client, _flight) = start_classical();
+            let rec = build_plaintext_record(ContentType::Alert, &[2, description]).unwrap();
+            assert_eq!(client.push(&rec).unwrap_err(), expected, "{description}");
+        }
+    }
+
+    #[test]
     fn hello_retry_request_refused() {
         let (mut client, _flight) = start_classical();
         let x = x25519_keygen(&[0x55u8; 32]);
@@ -895,6 +927,41 @@ mod tests {
         );
         let rec = build_plaintext_record(ContentType::Handshake, &sh).unwrap();
         assert_eq!(client.push(&rec).unwrap_err(), TlsClientError::PqcDowngrade);
+    }
+
+    /// A real classical-only server never sends the ServerHello above: it
+    /// asks for its own group with a HelloRetryRequest.
+    #[test]
+    fn hello_retry_request_under_require_pqc_is_a_downgrade() {
+        let kp = ed25519_keygen(&[9u8; 32]);
+        let verifier = TestVerifier {
+            expected_leaf: LEAF_DER,
+            pubkey: *kp.public_key.as_bytes(),
+        };
+        for (require_pqc, expected) in [
+            (true, TlsClientError::PqcDowngrade),
+            (false, TlsClientError::BadHandshake),
+        ] {
+            let (mut client, _flight) = ClientHandshake::new(
+                ClientConfig {
+                    require_alpn_h2: false,
+                    server_name: None,
+                    require_pqc,
+                },
+                &entropy(),
+                &verifier,
+            )
+            .unwrap();
+            // legacy_version, random, empty session id, suite, compression,
+            // then supported_versions 0x0304 and a group-only key_share.
+            let mut body = alloc::vec![3, 3];
+            body.extend_from_slice(&HRR_RANDOM);
+            body.extend_from_slice(&[0, 0x13, 0x02, 0, 0, 12]);
+            body.extend_from_slice(&[0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 0x1d]);
+            let hrr = crate::harness::wrap_handshake(HandshakeType::ServerHello, &body);
+            let rec = build_plaintext_record(ContentType::Handshake, &hrr).unwrap();
+            assert_eq!(client.push(&rec).unwrap_err(), expected);
+        }
     }
 
     #[test]
