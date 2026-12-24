@@ -5,7 +5,7 @@
 # we vendored as the source of all wire-format field tags used by
 # the `audit-export` crate.
 #
-# Update procedure (see openspec/changes/verifiable-audit-log-v1/tasks.md
+# Update procedure (see openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/tasks.md
 # task 1.1):
 #
 #   1. Pick a target immudb release tag.

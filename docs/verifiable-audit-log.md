@@ -578,6 +578,6 @@ Linux Docker.
 
 ## See also
 
-- `openspec/changes/verifiable-audit-log-v1/` — full design + specs.
+- `openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/` — full design + specs.
 - `docs/audit-export-ci.md` — CI fixture-replay + nightly E2E flow.
 - `audit-export/vendor/IMMUDB_SCHEMA_SHA` — pinned upstream commit.
