@@ -552,6 +552,121 @@ fn five_failures_wait_out_lockout_before_accepting_another_password() {
     assert_eq!(handler.commands.len(), 1);
 }
 
+/// Regression: the lockout was counted from before the username prompt, so an
+/// operator who took longer than the lockout to type was never locked out.
+#[test]
+fn slow_fifth_failure_is_still_followed_by_a_full_lockout() {
+    let clock = TestClock::default();
+    let mut lines = ["alice", "wrong"].repeat(4);
+    lines.push("alice");
+    let mut source = Source::new(&clock, &lines);
+    source.script.pop_back(); // Close
+    source
+        .script
+        .push_back(Input::KeysAfter(90, b"wrong".to_vec()));
+    for line in ["alice", "old-password", "logout"] {
+        source.script.push_back(Input::Line(line.into()));
+    }
+    source.script.push_back(Input::Close);
+    let mut handler = Handler::default();
+    exercise(
+        &mut source,
+        &mut [account("alice", Role::Root, false)],
+        &TestAtomicWriter::new(),
+        &mut handler,
+        &mut SessionTable::new(),
+        &mut Output::default(),
+        IdlePolicy::defaults(),
+    )
+    .unwrap();
+    assert_eq!(clock.sleeps.get(), 60);
+    assert_eq!(clock.now(), 150);
+    assert!(handler.events.iter().any(|(a, _)| a == "auth_login"));
+}
+
+/// A successful login still clears earlier failures: four failures before it
+/// and one after it are not five in a row.
+#[test]
+fn successful_login_resets_the_failure_count() {
+    let clock = TestClock::default();
+    let mut lines = ["alice", "wrong"].repeat(4);
+    lines.extend(["alice", "old-password", "logout", "alice", "wrong"]);
+    lines.extend(["alice", "old-password", "logout"]);
+    let mut handler = Handler::default();
+    exercise(
+        &mut Source::new(&clock, &lines),
+        &mut [account("alice", Role::Root, false)],
+        &TestAtomicWriter::new(),
+        &mut handler,
+        &mut SessionTable::new(),
+        &mut Output::default(),
+        IdlePolicy::defaults(),
+    )
+    .unwrap();
+    assert_eq!(clock.sleeps.get(), 0);
+    let logins = handler.events.iter().filter(|(a, _)| a == "auth_login");
+    assert_eq!(logins.count(), 2);
+}
+
+/// Regression: a sync failure after the rename was reported like a write that
+/// never happened, although the new password was already in the file.
+#[test]
+fn password_change_with_uncertain_durability_says_the_new_password_may_be_active() {
+    for replaced in [true, false] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("auth/shadow");
+        let mut store = ShadowFile::open(&path).unwrap();
+        let mut users = [account("alice", Role::Root, false)];
+        let old = serialize_file(&users);
+        store
+            .write_atomic(store.path_str().unwrap(), old.as_bytes())
+            .unwrap();
+        if replaced {
+            store.fail_parent_sync = true;
+        } else {
+            std::fs::write(path.with_extension("tmp"), b"orphan").unwrap();
+        }
+        let clock = TestClock::default();
+        let mut handler = Handler::default();
+        let mut table = SessionTable::new();
+        let error = run_loop(
+            &mut Source::new(
+                &clock,
+                &["alice", "old-password", "passwd", "old-password", "n", "n"],
+            ),
+            &mut Output::default(),
+            &store,
+            store.path_str().unwrap(),
+            &mut users,
+            &mut table,
+            &mut handler,
+            &clock,
+            params(),
+            &password_hash(b"dummy", &[9; 16], params()),
+            IdlePolicy::defaults(),
+        )
+        .unwrap_err()
+        .to_string();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(on_disk != old, replaced);
+        assert_eq!(
+            error.contains("the new password may already be active"),
+            replaced,
+            "{error}"
+        );
+        assert_eq!(
+            error.contains("the password is unchanged"),
+            !replaced,
+            "{error}"
+        );
+        assert_eq!(table.live_count(), 0);
+        assert!(!handler
+            .events
+            .iter()
+            .any(|(action, _)| action == "auth_change_password"));
+    }
+}
+
 #[test]
 fn totp_required_and_persisted_locked_accounts_never_reach_handler() {
     for totp in [false, true] {

@@ -23,7 +23,17 @@ pub(super) struct ShadowFile {
     name: OsString,
     stage_name: OsString,
     dir: SecureDirectory,
+    /// Fail the parent sync that follows the rename.
+    #[cfg(test)]
+    pub(super) fail_parent_sync: bool,
 }
+
+/// The new file is in place, but its directory entry may not survive a crash.
+const UNCERTAIN: AtomicWriteError = AtomicWriteError::Io(
+    "password file was replaced but not confirmed on disk; the new password may already be active",
+);
+const UNCHANGED: AtomicWriteError =
+    AtomicWriteError::Io("password file could not be replaced; the password is unchanged");
 
 impl ShadowFile {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
@@ -44,6 +54,8 @@ impl ShadowFile {
             name: name.to_owned(),
             stage_name,
             dir,
+            #[cfg(test)]
+            fail_parent_sync: false,
         })
     }
 
@@ -95,8 +107,16 @@ impl AtomicWriter for ShadowFile {
         }
         // A parent-sync failure after rename is still failure. Never revert
         // the complete new file; the console must not authorize commands or
-        // clear a password-change gate after an unacknowledged write.
-        result.map_err(|_| AtomicWriteError::Io("shadow durability failure"))
+        // clear a password-change gate after an unacknowledged write. The
+        // trait promises an untouched file on error and has no outcome for
+        // this case, so the reason shown to the operator carries it.
+        result.map_err(|_| {
+            if backend.renamed {
+                UNCERTAIN
+            } else {
+                UNCHANGED
+            }
+        })
     }
 
     fn cleanup_orphan_tmp(&self, parent_dir: &str) -> Result<(), AtomicWriteError> {
@@ -141,6 +161,10 @@ impl AtomicStateBackend for ShadowCommit<'_> {
     }
 
     fn sync_parent(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.store.fail_parent_sync {
+            return Err(io::Error::other("injected parent sync failure"));
+        }
         self.store.dir.sync()
     }
 }

@@ -476,16 +476,28 @@ fn run_loop<S: InteractiveSource, K: ConsoleSink, W: AtomicWriter, H: CommandHan
             inner: output,
             failed: false,
         };
+        // The helper stamps failures with the time passed in, which is read
+        // before the operator types. Collect its verdict in a separate map and
+        // record it when it is known, so a lockout lasts its full duration.
+        let mut round = LockoutMap::new();
         let outcome = run_login_round(
             source,
             &mut sink,
             &eligible,
             table,
-            &mut lockouts,
+            &mut round,
             &origin,
             clock.now(),
             dummy_phc,
         );
+        if round.failures(&origin) > 0 {
+            lockouts.record_failure(&origin, clock.now());
+        } else if matches!(
+            outcome,
+            LoginOutcome::Authenticated { .. } | LoginOutcome::SessionTableFull
+        ) {
+            lockouts.record_success(&origin);
+        }
         if sink.failed {
             if let LoginOutcome::Authenticated { session_id, .. } = outcome {
                 let _ = table.release(session_id);
