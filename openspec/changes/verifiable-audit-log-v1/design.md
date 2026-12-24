@@ -909,7 +909,8 @@ the negated bind errno). If `container_start` cannot be appended and flushed,
 startup is refused (D22); if a later boot record fails, the process exits before
 serving. Requests never take the ring lock or touch disk or network: they update
 preallocated atomic counters, and one summary thread appends and flushes once
-per window. The first local append failure stops HTTP-mode auditing for the
+per window. Shutdown writes the partial last window. The first local append
+failure stops HTTP-mode auditing for the
 process with one stderr line while inference keeps serving, because a retry
 could extend a torn line and make the log unreplayable at boot. Shutdown waits
 at most 5 s, without the ring lock, for the worker to acknowledge
@@ -919,9 +920,11 @@ debounced. Disabled and feature-off builds keep D10/D21: no ring, thread,
 observer or allocation. These verbs are not exporter self-records, so the
 default `exclude_actions` keeps them.
 
-A write that fails is truncated back to the previous log length, because the
-ring does not commit it and a leftover fragment would stop the next boot
-replay. If the truncation fails, the log accepts no further writes.
+Each record and its newline are written with one call, so a process killed
+between two writes cannot leave an unterminated line. A write that fails is
+truncated back to the previous log length, because the ring does not commit it
+and a leftover fragment would stop the next boot replay. If the truncation
+fails, the log accepts no further writes.
 
 Follow-up, outside this change: the OpenAI and Anthropic chat endpoints of
 PR #271 are not on `develop` yet. Their routes will be counted without further
