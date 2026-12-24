@@ -219,8 +219,47 @@ impl LogRecord {
 
 // ─── Audit fingerprint ───────────────────────────────────────────────────────
 
+/// Telemetry projection of an independently verified, durably persisted
+/// immudb state. This data-only type does not perform proof verification;
+/// the exporter integration must establish those properties before publishing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImmudbState {
+    /// Database whose signed state was verified.
+    pub db: String,
+    /// Committed transaction ID.
+    pub tx_id: u64,
+    /// Lowercase-hex SHA-256 transaction hash.
+    pub tx_hash_hex: String,
+    /// Lowercase-hex server signature over the database, ID and hash.
+    pub signature_hex: String,
+    /// Local observation timestamp in nanoseconds since UNIX epoch.
+    pub observed_ts_ns: u64,
+}
+
+impl ImmudbState {
+    /// Project the signed-state fields without interpreting or verifying them.
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("db".to_string(), JsonValue::String(self.db.clone()));
+        m.insert("tx_id".to_string(), JsonValue::from(self.tx_id));
+        m.insert(
+            "tx_hash_hex".to_string(),
+            JsonValue::String(self.tx_hash_hex.clone()),
+        );
+        m.insert(
+            "signature_hex".to_string(),
+            JsonValue::String(self.signature_hex.clone()),
+        );
+        m.insert(
+            "observed_ts_ns".to_string(),
+            JsonValue::from(self.observed_ts_ns),
+        );
+        JsonValue::Object(m)
+    }
+}
+
 /// `smallaios/metrics/audit_fingerprint` payload —
-/// `{ ts, hex_fingerprint, record_count }`.
+/// `{ ts, hex_fingerprint, record_count, immudb_state }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditFingerprint {
     /// Timestamp (ns since epoch).
@@ -230,6 +269,9 @@ pub struct AuditFingerprint {
     pub hex_fingerprint: String,
     /// Cumulative count of audit records committed to the chain.
     pub record_count: u64,
+    /// Last verified and persisted remote state, or `None` while export is
+    /// disabled or has not succeeded. The wire representation is JSON `null`.
+    pub immudb_state: Option<ImmudbState>,
 }
 
 impl AuditFingerprint {
@@ -244,6 +286,13 @@ impl AuditFingerprint {
         m.insert(
             "record_count".to_string(),
             JsonValue::from(self.record_count),
+        );
+        m.insert(
+            "immudb_state".to_string(),
+            self.immudb_state
+                .as_ref()
+                .map(ImmudbState::to_json)
+                .unwrap_or(JsonValue::Null),
         );
         JsonValue::Object(m)
     }
@@ -440,6 +489,7 @@ mod tests {
             ts_ns: 100,
             hex_fingerprint: "deadbeef".to_string(),
             record_count: 7,
+            immudb_state: None,
         };
         let back = round_trip(&f.to_json());
         let obj = back.as_object().unwrap();
@@ -448,5 +498,6 @@ mod tests {
             "deadbeef"
         );
         assert_eq!(obj.get("record_count").unwrap().as_int().unwrap(), 7);
+        assert_eq!(obj.get("immudb_state"), Some(&JsonValue::Null));
     }
 }

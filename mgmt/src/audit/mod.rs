@@ -71,6 +71,7 @@ pub use record::{
     AUDIT_FIELD_BEFORE, AUDIT_FIELD_HASH,
 };
 pub use ring::{
-    Ring, RingError, AUDIT_RING_BYTES, AUDIT_RING_CAPACITY, AUDIT_RING_RECORD_BUDGET_BYTES,
+    CommittedRecordSubscriber, Ring, RingError, AUDIT_RING_BYTES, AUDIT_RING_CAPACITY,
+    AUDIT_RING_RECORD_BUDGET_BYTES,
 };
 pub use rotation::{ArchiveEntry, RotationError, RotationOutcome, RotationPolicy, Storage};

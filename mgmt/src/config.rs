@@ -56,6 +56,10 @@ use crate::surface::{ConfigPath, PasswordClassSet, ReloadKind, RoleSet, SurfaceS
 /// [`crate::ApplyEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Provisioned host identity from `system.toml`, absent until the first
+    /// enabled exporter initializes it. Read-only metadata, not a tunable;
+    /// ordinary management writes can never reset it.
+    pub host_id: Option<crate::host_identity::HostId>,
     /// Per-role idle-timeout policy.
     pub idle: IdleConfig,
     /// Password complexity / length policy.
@@ -94,6 +98,7 @@ impl Config {
     /// the `*Config::v1_defaults` constructors.
     pub fn v1_defaults() -> Self {
         Self {
+            host_id: None,
             idle: IdleConfig::v1_defaults(),
             password: PasswordPolicy::v1_defaults(),
             audit: AuditConfig::v1_defaults(),
@@ -396,6 +401,10 @@ impl Config {
     /// any known field.
     pub fn read_path(&self, path: &ConfigPath) -> Result<Value, crate::surface::Error> {
         match path.as_str() {
+            "host.id" => self
+                .host_id
+                .map(|id| Value::String(alloc::string::ToString::to_string(&id)))
+                .ok_or(crate::surface::Error::NotFound),
             // idle.*
             "idle.root_minutes" => Ok(Value::U32(self.idle.root_minutes)),
             "idle.operator_minutes" => Ok(Value::U32(self.idle.operator_minutes)),
@@ -471,6 +480,11 @@ impl Config {
         path: &ConfigPath,
         value: Value,
     ) -> Result<(), crate::surface::Error> {
+        if registry::lookup_read_only(path.as_str()).is_some() {
+            return Err(crate::surface::Error::Permission(
+                "host identity is immutable; explicit gated reset required",
+            ));
+        }
         // Per-field validation lives in `validate.rs`; we call into it
         // before the write so on-disk and in-memory state are
         // synchronised.
@@ -544,7 +558,8 @@ impl Config {
 // ─── Path registry (universal-exposure walker input) ─────────────────────────
 
 pub mod registry {
-    //! Const slice describing every known [`super::Config`] field.
+    //! Separate registries for writable configuration and provisioned,
+    //! intentionally read-only metadata in [`super::Config`].
     //!
     //! The universal-exposure walker (build-time test) iterates this
     //! slice and asserts every entry maps to a writable field on
@@ -599,10 +614,10 @@ pub mod registry {
         pub scope: SurfaceScope,
     }
 
-    /// Every field in the v1 [`super::Config`]. Order does not matter
+    /// Every operator-writable field in [`super::Config`]. Order does not matter
     /// for correctness but is grouped by namespace for readability.
     ///
-    /// **Adding a new `Config` field?** Append a row here. The
+    /// **Adding a new tunable `Config` field?** Append a row here. The
     /// build-time test in `lib.rs` will fail compilation if a field
     /// exists in the struct but not in this registry, and vice versa.
     pub const CONFIG_FIELDS: &[FieldDescriptor] = &[
@@ -833,6 +848,24 @@ pub mod registry {
         },
     ];
 
+    /// Intentionally immutable provisioned metadata. These paths are readable
+    /// on every ConfigSurface after initialization, but never writable through
+    /// the ordinary configuration lifecycle. Missing host.id means not yet
+    /// initialized; it is not an empty or nil UUID. The writable-field walker
+    /// must not mistake this explicit classification for an orphaned tunable.
+    pub const READ_ONLY_FIELDS: &[FieldDescriptor] = &[FieldDescriptor {
+        path: "host.id",
+        kind: FieldType::String,
+        reload: ReloadKind::Boot,
+        scope: SurfaceScope::Universal,
+    }];
+
+    /// Lookup intentionally read-only metadata independently of writable
+    /// configuration so generic write paths cannot acquire reset authority.
+    pub fn lookup_read_only(path: &str) -> Option<&'static FieldDescriptor> {
+        READ_ONLY_FIELDS.iter().find(|field| field.path == path)
+    }
+
     /// Look up a field by canonical path. `O(n)` over the registry —
     /// the registry is small and reads are infrequent compared to
     /// hot-path inference work, so a hash is overkill.
@@ -885,6 +918,37 @@ mod tests {
         let c = Config::default();
         // Sanity: defaults should pass cross-field validation.
         crate::validate::validate_all(&c).expect("v1 defaults validate");
+    }
+
+    #[test]
+    fn host_identity_is_explicitly_read_only_metadata_not_a_missing_tunable() {
+        let path = ConfigPath::new("host.id").unwrap();
+        let mut config = Config::default();
+        assert_eq!(
+            config.read_path(&path),
+            Err(crate::surface::Error::NotFound)
+        );
+        let id = crate::host_identity::HostId::from_random_bytes([0x12; 16]);
+        config.host_id = Some(id);
+        assert!(registry::lookup("host.id").is_none());
+        let descriptor = registry::lookup_read_only("host.id").unwrap();
+        assert_eq!(descriptor.scope, SurfaceScope::Universal);
+        assert_eq!(descriptor.kind, FieldType::String);
+        assert_eq!(
+            config.read_path(&path).unwrap().type_tag(),
+            descriptor.kind.as_value_tag()
+        );
+        for value in [
+            Value::String(alloc::string::String::new()),
+            config.read_path(&path).unwrap(),
+            Value::Bool(false),
+        ] {
+            assert!(matches!(
+                config.write_path(&path, value),
+                Err(crate::surface::Error::Permission(_))
+            ));
+            assert_eq!(config.host_id, Some(id));
+        }
     }
 
     #[test]

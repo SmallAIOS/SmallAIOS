@@ -223,6 +223,9 @@ pub fn value_to_json(v: Value) -> JsonValue {
         Value::U32(n) => JsonValue::from(n),
         Value::U64(n) => JsonValue::from(n),
         Value::String(s) => JsonValue::String(s),
+        Value::StringList(items) => {
+            JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
+        }
         Value::PasswordClasses(p) => JsonValue::from(u64::from(p.0)),
         Value::Roles(r) => JsonValue::from(u64::from(r.0)),
     }
@@ -250,6 +253,16 @@ pub fn json_to_typed(value: &JsonValue, current: &Value) -> Option<Value> {
             Some(Value::U64(n as u64))
         }
         Value::String(_) => value.as_str().map(|s| Value::String(s.to_string())),
+        Value::StringList(_) => {
+            let JsonValue::Array(items) = value else {
+                return None;
+            };
+            items
+                .iter()
+                .map(|v| v.as_str().map(ToString::to_string))
+                .collect::<Option<alloc::vec::Vec<_>>>()
+                .map(Value::StringList)
+        }
         Value::PasswordClasses(_) => {
             let n = value.as_int()?;
             if !(0..=255).contains(&n) {
@@ -410,6 +423,74 @@ mod tests {
         let j = value_to_json(v.clone());
         let back = json_to_typed(&j, &v).unwrap();
         assert_eq!(back, v);
+    }
+
+    #[test]
+    fn string_list_json_wire_round_trip_preserves_all_strings_and_order() {
+        for items in [
+            alloc::vec::Vec::new(),
+            alloc::vec!["".to_string()],
+            alloc::vec!["z#\\\"\n雪".to_string(), "a".to_string(), "a".to_string()],
+        ] {
+            let original = Value::StringList(items.clone());
+            let json = value_to_json(original.clone());
+            assert_eq!(
+                json,
+                JsonValue::Array(items.into_iter().map(JsonValue::String).collect())
+            );
+            let decoded = json_decode(json_encode(&json).as_bytes()).unwrap();
+            assert_eq!(
+                json_to_typed(&decoded, &Value::StringList(alloc::vec!["old".into()])),
+                Some(original)
+            );
+        }
+    }
+
+    #[test]
+    fn string_list_json_rejects_non_arrays_and_any_non_string_member() {
+        let current = Value::StringList(alloc::vec!["old".into()]);
+        for wrong in [
+            JsonValue::Null,
+            JsonValue::Bool(false),
+            JsonValue::Int(1),
+            JsonValue::string("text"),
+        ] {
+            assert_eq!(json_to_typed(&wrong, &current), None);
+        }
+        for wrong in [
+            JsonValue::Null,
+            JsonValue::Bool(false),
+            JsonValue::Int(1),
+            JsonValue::Array(alloc::vec::Vec::new()),
+        ] {
+            // Even an empty nested array fails as a list member. No valid
+            // prefix may be retained when any element has the wrong type.
+            for items in [
+                alloc::vec![wrong.clone(), JsonValue::string("valid")],
+                alloc::vec![JsonValue::string("valid"), wrong.clone()],
+            ] {
+                assert_eq!(json_to_typed(&JsonValue::Array(items), &current), None);
+            }
+        }
+        assert_eq!(current, Value::StringList(alloc::vec!["old".into()]));
+    }
+
+    #[test]
+    fn string_array_and_scalar_string_are_not_interchangeable() {
+        assert_eq!(
+            json_to_typed(
+                &JsonValue::Array(alloc::vec![JsonValue::string("text")]),
+                &Value::String("old".into())
+            ),
+            None
+        );
+        assert_eq!(
+            json_to_typed(
+                &JsonValue::string("text"),
+                &Value::StringList(alloc::vec::Vec::new())
+            ),
+            None
+        );
     }
 
     #[test]

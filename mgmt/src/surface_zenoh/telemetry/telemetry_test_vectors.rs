@@ -107,6 +107,7 @@ pub fn sample_audit_fingerprint() -> AuditFingerprint {
         ts_ns: 1_700_000_000_000_000_000,
         hex_fingerprint: SAMPLE_FINGERPRINT_DEADBEEF_HEX.to_string(),
         record_count: 1024,
+        immudb_state: None,
     }
 }
 
@@ -196,6 +197,7 @@ mod tests {
             ts_ns: 0,
             hex_fingerprint: SAMPLE_FINGERPRINT_ZERO_HEX.to_string(),
             record_count: 0,
+            immudb_state: None,
         };
         let v = fp.to_json();
         let s = crate::surface_zenoh::json::encode(&v);
