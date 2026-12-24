@@ -21,7 +21,7 @@ All seven verbs SHALL participate in the SHA-3-256 hash chain identically to exi
 - **AND** both SHALL appear in the on-disk JSONL within the normal flush window
 
 #### Scenario: Proof failure halts and audits once
-- **WHEN** the verifier rejects a server response with an Ed25519 signature mismatch
+- **WHEN** the verifier rejects a server response with an ECDSA-P256 signature mismatch
 - **THEN** exactly one `audit_export_proof_failure` record SHALL be appended with `extra.failure_reason = "signature"`
 - **AND** no further `audit_export_attempt` records SHALL be emitted until operator ack
 
@@ -32,5 +32,5 @@ Records carrying any of the seven new actions SHALL participate in the local SHA
 #### Scenario: Excluded record still hashed locally
 - **WHEN** `audit_export_attempt` is in `exclude_actions` and one is appended
 - **THEN** the record SHALL participate in the local hash chain
-- **AND** the next `audit_fingerprint` publication SHALL reflect the new chain head
+- **AND** the next coherent audit fingerprint snapshot SHALL reflect the new chain head
 - **AND** the record SHALL NOT be shipped to immudb

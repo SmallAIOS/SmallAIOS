@@ -106,8 +106,11 @@ trust_store_path = "/data/audit_export/anchors.pem"
   (`TrustStoreVerifier::new`) but is not yet an `immudb.toml`
   key; the exporter currently runs with it off.
 - Connection deadlines are fixed constants for now (10 s connect,
-  30 s per read/write — `TLS_TIMEOUTS` in
-  `container::audit_export_runtime::transport`); a timeout
+  30 s per read/write, and 120 s for one whole handshake or one whole
+  RPC — `TLS_TIMEOUTS` and `RPC_DEADLINE` in
+  `container::audit_export_runtime::transport`); a full 4 MiB request
+  therefore needs an uplink of about 0.4 Mbit/s, so lower
+  `exporter.batch_size` on a slower link. A timeout
   surfaces as a transient error and lands in the exporter's
   backoff loop.
 

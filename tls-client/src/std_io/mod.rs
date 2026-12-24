@@ -240,6 +240,32 @@ impl<T: Read + Write> TlsStream<T> {
         })
     }
 
+    /// The transport under the TLS records, for example to adjust its
+    /// deadlines. Reading or writing bytes through it corrupts the stream.
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.sock
+    }
+
+    /// [`TcpTlsStream::connect_with_timeouts`] with the connected socket
+    /// passed through `wrap` before the first handshake byte, so a caller
+    /// can bound the whole handshake and not only each read and write.
+    pub fn connect_wrapped<V: ServerCertVerifier>(
+        host: &str,
+        port: u16,
+        config: ClientConfig<'_>,
+        verifier: &V,
+        timeouts: TlsTimeouts,
+        wrap: impl FnOnce(TcpStream) -> T,
+    ) -> crate::Result<Self> {
+        let sock = dial(host, port, timeouts.connect)?;
+        sock.set_read_timeout(opt_timeout(timeouts.read))
+            .map_err(|_| TlsClientError::TcpConnect)?;
+        sock.set_write_timeout(opt_timeout(timeouts.write))
+            .map_err(|_| TlsClientError::TcpConnect)?;
+        let entropy = os_entropy()?;
+        Self::connect_over(wrap(sock), config, verifier, &entropy)
+    }
+
     /// Seal `data` into one or more application_data records and write
     /// them to the socket.
     fn write_records(&mut self, data: &[u8]) -> io::Result<()> {
@@ -459,13 +485,7 @@ impl TcpTlsStream {
         verifier: &V,
         timeouts: TlsTimeouts,
     ) -> crate::Result<Self> {
-        let sock = dial(host, port, timeouts.connect)?;
-        sock.set_read_timeout(opt_timeout(timeouts.read))
-            .map_err(|_| TlsClientError::TcpConnect)?;
-        sock.set_write_timeout(opt_timeout(timeouts.write))
-            .map_err(|_| TlsClientError::TcpConnect)?;
-        let entropy = os_entropy()?;
-        Self::connect_over(sock, config, verifier, &entropy)
+        Self::connect_wrapped(host, port, config, verifier, timeouts, |sock| sock)
     }
 }
 

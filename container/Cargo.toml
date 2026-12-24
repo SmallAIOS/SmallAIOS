@@ -7,6 +7,11 @@ repository.workspace = true
 description = "SmallAIOS container interface: health checks, metrics, orchestration"
 publish = false
 
+[[example]]
+name = "gen-audit-fixtures"
+path = "../audit-export/tests/scripts/gen_fixtures.rs"
+required-features = ["audit-export"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(smallaios_unikernel)'] }
 
@@ -33,6 +38,8 @@ bus-dds = []
 # code (cargo bloat shows no audit-export symbols).
 audit-export = [
     "dep:smallaios-audit-export",
+    "dep:smallaios-auth",
+    "dep:smallaios-mgmt",
     "dep:smallaios-tls-client",
     "smallaios-net/http2",
 ]
@@ -46,6 +53,8 @@ smallaios-posix = { path = "../posix" }
 smallaios-security = { path = "../security" }
 smallaios-net = { path = "../net" }
 smallaios-audit-export = { path = "../audit-export", optional = true }
+smallaios-auth = { path = "../auth", optional = true }
+smallaios-mgmt = { path = "../mgmt", optional = true }
 # `std` pulls in the std_io adapter (`TcpTlsStream`) that the
 # audit-export transport drives; the tls-client core stays no_std.
 smallaios-tls-client = { path = "../tls-client", optional = true, features = [

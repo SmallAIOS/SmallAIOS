@@ -74,9 +74,9 @@ every commit. A client can request:
 - **Consistency proof** — given two server states `S1` and
   `S2` where `S2.tx_id > S1.tx_id`, prove `S2` strictly
   extends `S1` (no rewrite).
-- **Signed state** — the server signs `S` with an Ed25519
-  key on every reply; the client verifies once and can
-  cache the public key.
+- **Signed state** — when a signing key is configured, the
+  pinned server signs `S` with ECDSA-P256/SHA-256. The client
+  verifies every reply against an independently pinned key.
 
 Transport is gRPC by default; a REST gateway (`immugw`)
 exists. First-party SDKs are Java, Go, .NET, Python,
@@ -105,9 +105,10 @@ on-box log close to what we already have.
     a `setAll` / `verifiableSetAll` over the network.
   - Server's signed state response is recorded in the local
     audit ring (as a `action = "immudb_state"` record) and
-    re-published on `smallaios/metrics/audit_fingerprint`
-    alongside the SHA-3 chain head. Both fingerprints are
-    visible from `console-monitor-v1`.
+    paired in process with the SHA-3 chain head;
+    `zenoh-telemetry-transport-v1` publishes the pair on
+    `smallaios/metrics/audit_fingerprint` (design D25).
+    Both fingerprints are visible from `console-monitor-v1`.
   - The same in-memory ring buffer + exponential-backoff
     pattern as `telemetry-otel-export-v1` applies: bounded,
     drop-oldest, never blocks the audit producer.
@@ -310,13 +311,15 @@ Merkle tree later without re-doing the export side.
   rule (`/data/audit_export/immudb.token`, 0600,
   `Role::Root`-only), role gate, and the rule that the
   exporter is opt-in (default off, no embedded endpoint).
-- `audit-export-fingerprint-cross-binding`: the rule that
-  both the local SHA-3 chain head and the remote immudb
-  signed state are published on
-  `smallaios/metrics/audit_fingerprint`, with stable JSON
-  keys (`local_sha3`, `immudb_state`) so off-box auditors
-  can correlate; and the rule that
+- `audit-export-fingerprint-cross-binding`: the in-process
+  snapshot pairing the local SHA-3 chain head with the
+  latest verified immudb signed state (`immudb_state`),
+  the per-record dual digest, and the rule that
   `console-monitor-v1` surfaces both side-by-side.
+  Network publication on
+  `smallaios/metrics/audit_fingerprint` is added to this
+  capability by `zenoh-telemetry-transport-v1`
+  (design D25).
 
 ### Modified Capabilities
 
@@ -348,7 +351,7 @@ Merkle tree later without re-doing the export side.
       `set` / `verifiableSet` / `currentState` calls
       (~250 LOC).
     - `immudb/verify.rs` — inclusion + dual consistency
-      proof verifier, signed-state Ed25519 check
+      proof verifier, signed-state ECDSA-P256 check
       (~200 LOC).
     - `pipeline.rs` — batching, ring buffer, retry
       (~200 LOC).
@@ -367,7 +370,7 @@ Merkle tree later without re-doing the export side.
     fixture blobs to `audit-export/tests/proof_vectors/`;
     SmallAIOS stays Rust-only — no Go in the repo).
   - Dual consistency proof verifier across ≥10 vectors.
-  - Ed25519 signed-state verifier against the
+  - ECDSA-P256 signed-state verifier against the
     immudb-emitted state JSON.
   - Ring buffer drop-oldest under sustained 10 KHz
     audit writes.
@@ -377,9 +380,10 @@ Merkle tree later without re-doing the export side.
     sidecar in CI, run the exporter against it for
     5 minutes, walk the chain with `immuclient audit`,
     assert zero divergence.
-  - Test count target: 4,143 → ≥4,310 (assumes
-    `management-login-v1` and `telemetry-otel-export-
-    v1` have already landed).
+  - Test floor: per-group `min_tests` in
+    `ci/test-matrix.toml` (`audit-export` group). The
+    original 4,143 → ≥4,310 workspace target was dropped
+    on 2026-12-20 (design D25).
 - **Boot footprint:** ~100 KB code, ~5 MiB live
   including the configurable buffer. Zero CPU when
   `enabled = false`.
@@ -396,9 +400,14 @@ Merkle tree later without re-doing the export side.
 - **Dependencies:**
   - `management-login-v1` — for the audit ring,
     role gate, keyfile convention.
-  - `telemetry-otel-export-v1` — borrows transport
-    plumbing and the keyfile loader pattern (does not
-    *require* OTel to be enabled).
+  - `telemetry-otel-export-v1` — pattern reference only
+    (bounded buffer, backoff, keyfile convention); not a
+    blocking dependency. Its shared host UUID was
+    brought forward here (D17).
+  - `zenoh-telemetry-transport-v1` — owns network
+    publication of the audit fingerprint and its
+    `immudb_state` binding (D25); it builds on this
+    change, not the reverse.
   - `mgmt-config-layout` — for the keyfile + secret-
     redaction rules.
 - **Risks:**
@@ -418,7 +427,7 @@ Merkle tree later without re-doing the export side.
      trailers-only optimization, no stream priority);
      fuzz the parser.
   4. **immudb wire-protocol drift.** Pin to a specific
-     immudb major version (likely v1.9.x) and document
+     immudb release (v1.11.0) and document
      the upgrade path. CI runs against pinned image.
   5. **Sensitive content leakage.** Audit records can
      contain config diffs (`before` / `after` JSON).
