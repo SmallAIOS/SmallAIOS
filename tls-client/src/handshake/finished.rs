@@ -36,10 +36,11 @@ pub fn parse_finished(buf: &[u8], expected_len: usize) -> Result<Vec<u8>> {
 }
 
 /// Verify a received Finished's verify_data in constant time
-/// (task 4.8).
+/// (task 4.8). A mismatch is an authentication failure like a forged record,
+/// so it is `Aead`, never the retryable `BadHandshake`.
 pub fn check_verify_data(received: &[u8], expected: &[u8]) -> Result<()> {
     if received.len() != expected.len() || !ct_eq(received, expected).to_bool() {
-        return Err(TlsClientError::BadHandshake);
+        return Err(TlsClientError::Aead);
     }
     Ok(())
 }
@@ -88,12 +89,15 @@ mod tests {
         bad[31] ^= 1;
         assert_eq!(
             check_verify_data(&bad, &vd).unwrap_err(),
-            TlsClientError::BadHandshake
+            TlsClientError::Aead
         );
     }
 
     #[test]
     fn length_mismatch_rejected() {
-        assert!(check_verify_data(&[0u8; 32], &[0u8; 48]).is_err());
+        assert_eq!(
+            check_verify_data(&[0u8; 32], &[0u8; 48]).unwrap_err(),
+            TlsClientError::Aead
+        );
     }
 }

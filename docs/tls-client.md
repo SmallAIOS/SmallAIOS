@@ -126,7 +126,7 @@ server. The classes come from design decision D9 of the archived
 |---|---|---|
 | `TcpConnect` | Retry | Endpoint down, DNS, firewall. Check `endpoint`. |
 | `Io` | Retry | Connection dropped mid-flight; read/write deadline hit. |
-| `BadHandshake` | Retry | The server closed the connection before the handshake finished, for example a port forwarder or proxy whose server is restarting; any alert except `protocol_version`; malformed or out-of-order handshake message; HRR; a malformed or repeated CertificateRequest; server did not select ALPN `h2` (immudb ≥ 1.11 requires it). Middlebox interference is the classic cause. |
+| `BadHandshake` | Retry | The server closed the connection before the handshake finished, for example a port forwarder or proxy whose server is restarting; any alert except `protocol_version`; malformed or out-of-order handshake message (a wrong Finished MAC is `Aead`); HRR; a malformed or repeated CertificateRequest; server did not select ALPN `h2` (immudb ≥ 1.11 requires it). Middlebox interference is the classic cause. |
 | `BadRecord` | HardFail | Record framing violation (oversized, bad version byte). |
 | `Version` | HardFail | Server negotiated TLS ≤ 1.2, or refused the client with a `protocol_version` alert. Upgrade the server; the client will not downgrade. |
 | `KeyExchange` | HardFail | Key-share math failed — usually a corrupt server share. |
@@ -135,7 +135,7 @@ server. The classes come from design decision D9 of the archived
 | `Expired` | HardFail | Certificate outside its validity window — or the box's clock is wrong. |
 | `NameMismatch` | HardFail | SAN doesn't cover the endpoint host (DNS-ID/iPAddress, RFC 6125 rules). |
 | `PqcDowngrade` | HardFail | `require_pqc = true` but the server chose classical, or asked for a classical share with a HelloRetryRequest. |
-| `Aead` | HardFail | Record decryption failed post-handshake — key desync or tampering. |
+| `Aead` | HardFail | A record did not decrypt, during or after the handshake, or the MAC in the server's Finished message is wrong — key desync or tampering. |
 
 `map_tls_error` converts these for the export pipeline and keeps the
 class: **Retry** errors become `TransportError::ConnectFailed` or `Io`,

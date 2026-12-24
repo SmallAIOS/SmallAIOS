@@ -85,7 +85,8 @@ pub enum TlsClientError {
     NameMismatch,
     /// `require_pqc = true` and peer rejected hybrid.
     PqcDowngrade,
-    /// AEAD decryption / authentication failed.
+    /// AEAD decryption / authentication failed, or the server's Finished
+    /// MAC is wrong.
     Aead,
 }
 

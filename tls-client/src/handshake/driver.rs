@@ -992,7 +992,7 @@ mod tests {
         );
         assert_eq!(
             client.push(&server.records).unwrap_err(),
-            TlsClientError::BadHandshake
+            TlsClientError::Aead
         );
     }
 

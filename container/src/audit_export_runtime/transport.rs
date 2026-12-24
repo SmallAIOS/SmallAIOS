@@ -2023,7 +2023,7 @@ pub(super) mod tests {
         server.join().unwrap();
     }
 
-    fn connect_harness(port: u16) -> Result<ImmudbStream, TransportError> {
+    pub(crate) fn connect_harness(port: u16) -> Result<ImmudbStream, TransportError> {
         ImmudbStream::connect_wrapped(
             "127.0.0.1",
             port,
@@ -2066,6 +2066,34 @@ pub(super) mod tests {
             );
             server.join().unwrap();
         }
+    }
+
+    /// A server that cannot authenticate its own handshake is not a lost
+    /// connection: a wrong Finished MAC halts, like a forged record.
+    #[test]
+    fn wrong_server_finished_mac_halts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let hello = read_tls_record(&mut sock);
+            let flight = harness::server_respond(
+                &hello,
+                tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions {
+                    tamper_finished: true,
+                    ..Default::default()
+                },
+            );
+            sock.write_all(&flight.records).unwrap();
+            let _ = std::io::copy(&mut sock, &mut std::io::sink());
+        });
+        assert_eq!(
+            connect_harness(port).err().unwrap(),
+            TransportError::TlsHandshake
+        );
+        server.join().unwrap();
     }
 
     /// On a real connection: a forged record is tampering and halts, a close
@@ -2190,9 +2218,8 @@ pub(super) mod tests {
     /// Spec scenario "TLS 1.2 handshake rejected": a server
     /// selecting TLS 1.2 aborts the handshake before any
     /// application data moves, and the failure classifies
-    /// `HardFail` (the `audit_export_attempt` record with
-    /// `-EPROTONOSUPPORT` is the pipeline's job, tracked in
-    /// `verifiable-audit-log-v1`).
+    /// `HardFail`, which halts the worker with an
+    /// `audit_export_proof_failure` record.
     #[test]
     fn tls12_selection_aborts_before_any_application_data() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
