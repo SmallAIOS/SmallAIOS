@@ -13,7 +13,7 @@
 //! `http_service_records_reach_immudb_across_restart`, which drives the real
 //! Linux service binary in a second container instead of the included modules,
 //! and `production_export_survives_server_restart`, which stops and starts
-//! that owned immudb container.
+//! that owned immudb container and then replaces the exporter's token file.
 //! Test-only inputs: SMALLAIOS_AUDIT_E2E_PORT (numeric loopback port),
 //! SMALLAIOS_AUDIT_E2E_CA_PEM (public CA), SMALLAIOS_AUDIT_E2E_TLS_PIN
 //! (CA DER SHA-256), SMALLAIOS_AUDIT_E2E_STATE_PIN (uncompressed signing-key
@@ -1783,16 +1783,14 @@ impl Relay {
     }
 }
 
-/// The server stops and starts again in the middle of a steady export. The
-/// exporter must back off through the outage, including connections closed
-/// during the TLS handshake, keep its pending records, authenticate the saved
-/// state again and deliver every record, in one process and without a halt.
-///
-/// This is about the connection, not the credentials. immudb v1.11.0 forgets
-/// its login sessions when it restarts and refuses an older token with gRPC
-/// status 2, which halts export. The operator's part here is therefore a new
-/// token file, selected by a live Root configuration change before the server
-/// is reachable again.
+/// A real server restart in the middle of a steady export, as an operator
+/// sees it. During the outage the exporter backs off, including connections
+/// closed inside the TLS handshake. immudb v1.11.0 forgets its login sessions
+/// when it restarts, so the reconnected exporter halts on gRPC status 2 and
+/// makes no attempt with the old token again. A new token at the same path
+/// then resumes export in the same process, without a configuration change:
+/// it authenticates the saved state and delivers every pending record in FIFO
+/// key order.
 #[test]
 #[ignore = "requires the lifecycle runner's own immudb container, which it restarts"]
 fn production_export_survives_server_restart() {
@@ -1866,11 +1864,24 @@ fn production_export_survives_server_restart() {
     stopper.join().expect("owned server stop");
     let emitted_at_stop = emitted;
     relay.upstream.store(0, Ordering::SeqCst);
+    // The relay accepts and closes every connection, so each attempt fails
+    // inside the TLS handshake.
     wait_status(&mut runtime, |s| s.contains("retry code=-5"));
     let anchor_at_stop = saved(&config, &signing_pin);
+    let started = Instant::now();
+    while relay.refused.load(Ordering::SeqCst) < 2 {
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "exporter keeps reconnecting"
+        );
+        emit(&mut runtime, &mut emitted);
+    }
     for _ in 0..PHASE {
         emit(&mut runtime, &mut emitted);
     }
+    let current = status(&mut runtime);
+    assert!(!current.contains("HALT"), "sanitized status: {current}");
+    let refused = relay.refused.load(Ordering::SeqCst);
 
     docker(&["start"], &server.name);
     let port = server.port();
@@ -1886,44 +1897,67 @@ fn production_export_survives_server_restart() {
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let mut store = NoWrites;
-    let old_token_status = match ImmudbClient::new(
-        &mut transport,
-        &mut store,
-        old_token.clone(),
-        config.database.clone(),
-    )
-    .current_state()
-    {
-        Err(ClientError::Grpc { status, .. }) => status,
-        Err(_) => panic!("restarted server transport; client details withheld"),
-        Ok(_) => 0,
+    let old_token_status = |transport: &mut _| {
+        let mut store = NoWrites;
+        let database = config.database.clone();
+        match ImmudbClient::new(transport, &mut store, old_token.clone(), database).current_state()
+        {
+            Err(ClientError::Grpc { status, .. }) => status,
+            Err(_) => panic!("restarted server transport; client details withheld"),
+            Ok(_) => 0,
+        }
     };
-    assert_eq!(old_token_status, 2, "login tokens do not survive a restart");
+    assert_eq!(old_token_status(&mut transport), 2, "login did not survive");
+
+    // The exporter reaches the server again and halts on its dead login.
+    relay.upstream.store(port, Ordering::SeqCst);
+    let started = Instant::now();
+    while !status(&mut runtime).contains("DecodeFailure") {
+        assert!(started.elapsed() < WAIT_LIMIT, "halt on the dead login");
+        emit(&mut runtime, &mut emitted);
+    }
+    // Longer than two token checks: the unchanged file causes no attempt.
+    let attempts = || {
+        let all = records(data.path());
+        let exporter = all.iter().filter(|(_, row)| {
+            matches!(
+                action(row),
+                "audit_export_attempt" | "audit_export_decode_failure"
+            )
+        });
+        exporter.count()
+    };
+    let attempts_at_halt = attempts();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(2500) {
+        emit(&mut runtime, &mut emitted);
+    }
+    assert_eq!(attempts(), attempts_at_halt, "no retry with the old token");
+    assert!(status(&mut runtime).contains("DecodeFailure"));
+    assert_eq!(saved(&config, &signing_pin), anchor_at_stop);
+
+    // The operator logs in again. From then on immudb answers the old token of
+    // the same user with INTERNAL instead of UNKNOWN.
     let token = fixture_login(&mut transport);
     let token = select_database(&mut transport, &token, &config.database, true);
-    let new_token_path = exporter.join("immudb.token.restarted");
-    private_write(&new_token_path, token.as_bytes());
-    root_config(
-        &mut runtime,
-        &format!("exporter.token_path '{}'", new_token_path.display()),
-    );
-    // The server is up again, but every connection through the relay has been
-    // accepted and closed: each attempt failed inside the TLS handshake.
+    assert_eq!(old_token_status(&mut transport), 13, "old token stays dead");
+
+    // The only step on the box: a new token at the same path.
+    let staged = exporter.join("immudb.token.new");
+    private_write(&staged, token.as_bytes());
+    fs::rename(&staged, &config.token_path).expect("atomic token replacement");
     let started = Instant::now();
-    let refused_before = relay.refused.load(Ordering::SeqCst);
-    while relay.refused.load(Ordering::SeqCst) < refused_before + 2 {
+    loop {
+        let current = status(&mut runtime);
+        if current.contains("success tx=") {
+            break;
+        }
         assert!(
             started.elapsed() < WAIT_LIMIT,
-            "exporter keeps reconnecting"
+            "resume after the new token; sanitized status: {current}"
         );
         emit(&mut runtime, &mut emitted);
     }
-    let refused = relay.refused.load(Ordering::SeqCst);
-    let current = status(&mut runtime);
-    assert!(!current.contains("HALT"), "sanitized status: {current}");
-    assert_eq!(saved(&config, &signing_pin), anchor_at_stop);
-    relay.upstream.store(port, Ordering::SeqCst);
     for _ in 0..PHASE {
         emit(&mut runtime, &mut emitted);
     }
@@ -2034,13 +2068,20 @@ fn production_export_survives_server_restart() {
         all.iter()
             .filter(|(_, row)| action(row) == "audit_export_attempt")
             .all(|(_, row)| matches!(row.get("code").and_then(Json::as_int), Some(0 | -5 | -110))),
-        "no authentication halt"
+        "only lost connections were retried"
     );
+    // One halt, on the dead login. No configuration change ended it.
+    let halts: Vec<_> = all
+        .iter()
+        .filter(|(_, row)| action(row) == "audit_export_decode_failure")
+        .map(|(_, row)| extra_u64(row, "grpc_status"))
+        .collect();
+    assert_eq!(halts, [2]);
     for verb in [
         "audit_export_overflow",
         "audit_export_proof_failure",
         "audit_export_rollback_suspected",
-        "audit_export_decode_failure",
+        "config_write",
     ] {
         assert!(all.iter().all(|(_, row)| action(row) != verb), "{verb}");
     }
@@ -2049,10 +2090,11 @@ fn production_export_survives_server_restart() {
         .iter()
         .all(|(line, _)| !line.contains(&token) && !line.contains(&old_token)));
     println!(
-        "SERVER_RESTART_VERIFIED database={} records={emitted} emitted_before_stop={emitted_at_stop} transactions={} redelivered_entries={} retries={retries} closed_handshakes={refused}",
+        "SERVER_RESTART_VERIFIED database={} records={emitted} emitted_before_stop={emitted_at_stop} transactions={} redelivered_entries={} retries={retries} closed_handshakes={refused} dead_login_halts={}",
         config.database,
         last.tx_id,
-        entries - emitted
+        entries - emitted,
+        halts.len()
     );
 }
 

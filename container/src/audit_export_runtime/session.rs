@@ -195,6 +195,15 @@ impl SessionResources {
         load_trust_store(config)?;
         Ok(())
     }
+
+    /// Keep everything else and connect elsewhere, for scripted servers.
+    #[cfg(test)]
+    pub(super) fn connect_with(
+        &mut self,
+        connect: impl FnMut() -> Result<Connection, TransportError> + Send + 'static,
+    ) {
+        self.transport = ReconnectingTransport::new(Box::new(connect));
+    }
 }
 
 fn connection_factory(
@@ -426,10 +435,10 @@ pub(super) mod tests {
     fn failed_factory(resources: &mut SessionResources) -> Arc<AtomicUsize> {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
-        resources.transport = ReconnectingTransport::new(Box::new(move || {
+        resources.connect_with(move || {
             observed.fetch_add(1, Ordering::SeqCst);
             Err(TransportError::ConnectFailed)
-        }));
+        });
         calls
     }
 

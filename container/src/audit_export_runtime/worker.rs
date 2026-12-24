@@ -512,7 +512,7 @@ pub(super) fn classify(error: &ClientError) -> SendOutcome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::config_surface;
     use super::*;
     use smallaios_audit_export::handoff::{self, AppendOutcome, Producer, FRAME_BYTES};
@@ -1545,7 +1545,7 @@ mod tests {
     }
 
     /// Independent fixed signing pin recorded by the live fixture capture.
-    fn fixture_pin() -> [u8; 32] {
+    pub(crate) fn fixture_pin() -> [u8; 32] {
         let hex = "aab0b0e203c967fe5f821c2e07207416159eacd8703d44cf666543800b42be4d";
         let mut pin = [0; 32];
         for (index, byte) in pin.iter_mut().enumerate() {
