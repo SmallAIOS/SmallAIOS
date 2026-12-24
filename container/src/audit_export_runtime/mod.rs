@@ -33,6 +33,7 @@ mod host_identity;
 pub(crate) mod http_audit;
 mod lifecycle;
 mod local_audit;
+mod log_files;
 mod management;
 mod reconnect;
 pub(crate) mod secure_dir;

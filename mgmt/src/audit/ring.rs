@@ -289,6 +289,20 @@ where
         Ok(head)
     }
 
+    /// Continue a chain whose earlier records are in rotated-out files: the
+    /// next record must link to `head` and becomes number `count + 1`. Only an
+    /// untouched ring can be seeded, and only with a chain that has begun. The
+    /// caller vouches for both values; [`Self::restore_record`] then checks the
+    /// first record against them.
+    pub fn resume_from(&mut self, head: ChainHead, count: u64) -> Result<(), RingError> {
+        if self.record_count != 0 || count == 0 || head == EMPTY_CHAIN_HEAD {
+            return Err(RingError::InvalidHistory);
+        }
+        self.chain_head = head;
+        self.record_count = count;
+        Ok(())
+    }
+
     /// Restore one already-persisted record during exclusive startup replay.
     /// Verifies both links and contents, retains the bounded in-memory tail,
     /// and does not write a duplicate JSONL entry, generate checkpoints, or
@@ -1125,5 +1139,45 @@ mod tests {
         let snap = r.snapshot();
         assert_eq!(snap[0].before, JsonValue::Null);
         assert_eq!(snap[0].after, JsonValue::Null);
+    }
+
+    #[test]
+    fn resumed_ring_continues_the_chain_and_the_count() {
+        let mut first = Ring::in_memory();
+        for _ in 0..3 {
+            first
+                .append(fixtures::sample_config_write_record())
+                .unwrap();
+        }
+        let (head, count) = (first.chain_head(), first.record_count());
+        let next = {
+            first.append(fixtures::sample_login_record()).unwrap();
+            first.latest().unwrap().clone()
+        };
+
+        let mut resumed = Ring::in_memory();
+        resumed.resume_from(head, count).unwrap();
+        resumed.restore_record(next.clone()).unwrap();
+        assert_eq!(resumed.record_count(), 4);
+        assert_eq!(resumed.chain_head(), first.chain_head());
+        assert_eq!(resumed.len(), 1);
+
+        // A record that does not follow the seeded head is refused.
+        let mut wrong = Ring::in_memory();
+        wrong.resume_from([7; 32], count).unwrap();
+        assert_eq!(wrong.restore_record(next), Err(RingError::InvalidHistory));
+    }
+
+    #[test]
+    fn resuming_needs_an_empty_ring_and_a_chain_that_has_begun() {
+        let mut used = Ring::in_memory();
+        used.append(fixtures::sample_login_record()).unwrap();
+        assert_eq!(used.resume_from([1; 32], 5), Err(RingError::InvalidHistory));
+        for (head, count) in [([1; 32], 0), (EMPTY_CHAIN_HEAD, 5)] {
+            assert_eq!(
+                Ring::in_memory().resume_from(head, count),
+                Err(RingError::InvalidHistory)
+            );
+        }
     }
 }

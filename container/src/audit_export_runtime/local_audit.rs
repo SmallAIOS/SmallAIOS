@@ -1,16 +1,19 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Container filesystem adapter and verified boot replay for the local chain.
-use super::{ensure_directory, validate_sensitive_file, SecureDirectory};
+//! Container filesystem adapter, verified boot replay and rotation for the
+//! local chain.
+use super::config_surface;
+use super::log_files::{is_rotation, read_record, rotation_origin, LogFiles, SwitchError, ROTATED};
+use smallaios_mgmt::audit::rotation::evaluate;
 use smallaios_mgmt::audit::{
-    AuditAction, AuditRecord, AuditSurface, Flusher, FlusherError, JsonValue, NoopSigner, Ring,
-    AUDIT_RING_RECORD_BUDGET_BYTES,
+    ArchiveEntry, AuditAction, AuditRecord, AuditSurface, Flusher, FlusherError, JsonValue,
+    NoopSigner, Ring, RotationOutcome, RotationReason, Storage,
 };
 use smallaios_mgmt::surface_zenoh::json::{self, JsonValue as Wire};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,6 +26,18 @@ pub(super) struct DiskFlusher {
     /// later successful sync does not prove that they did, so every later
     /// write and sync is refused.
     unsynced: bool,
+    /// Absent only in tests that write to something other than a log.
+    files: Option<LogFiles>,
+    /// The next file, between its creation and its first line.
+    next: Option<File>,
+    /// Records in the active file.
+    lines: u64,
+    /// The active file begins with a rotation record.
+    rotated: bool,
+    /// Time of the active file's first record, or when it was first seen.
+    since_ns: Option<u64>,
+    /// The last failed rotation: when, and why.
+    failed: Option<(u64, String)>,
     /// Fail the next write after this many bytes reached the file.
     #[cfg(test)]
     pub(super) fail_next_after: Option<usize>,
@@ -40,6 +55,12 @@ impl DiskFlusher {
             file,
             torn: false,
             unsynced: false,
+            files: None,
+            next: None,
+            lines: 0,
+            rotated: false,
+            since_ns: None,
+            failed: None,
             #[cfg(test)]
             fail_next_after: None,
             #[cfg(test)]
@@ -61,6 +82,30 @@ impl DiskFlusher {
         #[cfg(test)]
         self.synced.push(self.file.metadata()?.len());
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn files(&mut self) -> Option<&mut LogFiles> {
+        self.files.as_mut()
+    }
+
+    /// Write the first line of the next file and continue there.
+    fn write_first_line(&mut self, mut next: File, line: &str) -> Result<(), FlusherError> {
+        let files = self.files.as_mut();
+        let files = files.ok_or(FlusherError::Io("audit log cannot rotate"))?;
+        let (error, lost) = match files.switch(&mut next, line) {
+            Ok(()) => {
+                self.file = next;
+                self.lines = 1;
+                self.rotated = true;
+                return Ok(());
+            }
+            Err(SwitchError::Kept(error)) => (error, false),
+            Err(SwitchError::Lost(error)) => (error, true),
+        };
+        self.torn |= lost;
+        self.failed = Some((0, error.to_string()));
+        Err(FlusherError::Io("rotate audit log"))
     }
 
     fn refuse_unsynced(&self) -> Result<(), FlusherError> {
@@ -95,12 +140,16 @@ impl Flusher for DiskFlusher {
             return Err(FlusherError::Io("audit log ends in a partial record"));
         }
         self.refuse_unsynced()?;
+        if let Some(next) = self.next.take() {
+            return self.write_first_line(next, line);
+        }
         let length = self
             .file
             .metadata()
             .map_err(|_| FlusherError::Io("inspect audit log"))?
             .len();
         if self.try_write(line, immediate).is_ok() {
+            self.lines += 1;
             return Ok(());
         }
         if self
@@ -132,49 +181,185 @@ pub(super) fn lock(ring: &SharedRing) -> io::Result<MutexGuard<'_, LocalRing>> {
 }
 
 pub(super) fn open(path: &Path) -> io::Result<LocalRing> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("audit parent missing"))?;
-    ensure_directory(parent).map_err(|_| invalid("audit directory initialization"))?;
-    let dir = SecureDirectory::open(parent)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("audit filename missing"))?;
-    let file = validate_sensitive_file(dir.open_append(name)?, path)
-        .map_err(|_| invalid("audit file permissions/type"))?;
-    // SAFETY: the descriptor is live; flock retains no pointer. Nonblocking
-    // exclusive ownership prevents two console processes from replaying and
-    // extending the same chain concurrently. The file owns the lock lifetime.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::other(format!(
-            "audit log {} is in use by another process: only one enabled container \
-             service or --management-console may own it; stop that process first",
-            path.display()
-        )));
-    }
-    dir.sync()?; // make creation durable before acknowledging a later record
-    let reader = validate_sensitive_file(dir.open_read(name)?, path)
-        .map_err(|_| invalid("audit replay file permissions/type"))?;
-    let mut reader = BufReader::new(reader);
+    let files = LogFiles::claim(path)?;
+    let file = files.open_active()?;
+    let mut reader = BufReader::new(files.read_active()?);
     let mut ring = Ring::new(DiskFlusher::new(file), NoopSigner, 0);
-    loop {
-        let mut line = Vec::new();
-        let read = reader
-            .by_ref()
-            .take((AUDIT_RING_RECORD_BUDGET_BYTES + 2) as u64)
-            .read_until(b'\n', &mut line)?;
-        if read == 0 {
-            break;
+    let first = read_record(&mut reader)?;
+    files.check_continuity(first.as_ref())?;
+    if let Some(record) = &first {
+        // Earlier records are in other files: this one says how many.
+        if is_rotation(record) {
+            rotation_origin(record)
+                .and_then(|count| ring.resume_from(record.prev_hash, count).ok())
+                .ok_or_else(|| invalid("audit rotation record without a valid origin"))?;
         }
-        if read > AUDIT_RING_RECORD_BUDGET_BYTES + 1 || line.pop() != Some(b'\n') {
-            return Err(invalid(
-                "oversized or interrupted audit record; refusing to reset chain",
-            ));
-        }
-        ring.restore_record(decode_record(&line)?)
-            .map_err(|_| invalid("audit history hash-chain mismatch"))?;
+        let flusher = ring.flusher_mut();
+        flusher.rotated = is_rotation(record);
+        flusher.since_ns = Some(record.ts_ns);
     }
+    let mut next = first;
+    let mut lines = 0;
+    while let Some(record) = next {
+        if lines > 0 && is_rotation(&record) {
+            return Err(invalid("audit rotation record inside a file"));
+        }
+        ring.restore_record(record)
+            .map_err(|_| invalid("audit history hash-chain mismatch"))?;
+        lines += 1;
+        next = read_record(&mut reader)?;
+    }
+    let flusher = ring.flusher_mut();
+    flusher.lines = lines;
+    flusher.files = Some(files);
     Ok(ring)
+}
+
+/// How long a failed rotation waits before the next attempt.
+const ROTATION_RETRY_NS: u64 = 10 * 60 * 1_000_000_000;
+
+/// What the policy looks at.
+struct Usage<'a> {
+    active_bytes: u64,
+    age_hours: u32,
+    archives: &'a [ArchiveEntry],
+}
+
+impl Storage for Usage<'_> {
+    fn active_size_bytes(&self) -> u64 {
+        self.active_bytes
+    }
+    fn active_age_hours(&self, _now_unix: u64) -> u32 {
+        self.age_hours
+    }
+    fn archives(&self) -> Vec<ArchiveEntry> {
+        self.archives.to_vec()
+    }
+}
+
+/// Rotate the log and delete old files if a limit is reached. Call it after a
+/// group of records was appended and synced, never while holding the ring. A
+/// failure leaves those records untouched and is reported on stderr.
+pub(super) fn maintain(ring: &SharedRing) {
+    if let Some(line) = maintain_at(ring, config_surface::timestamp_ns()) {
+        // The ring is free again: stderr can block. A closed one is ignored.
+        let _ = writeln!(io::stderr(), "{line}");
+    }
+}
+
+/// [`maintain`] at a given time. Returns a failure that was not reported yet.
+pub(super) fn maintain_at(ring: &SharedRing, now_ns: u64) -> Option<String> {
+    let mut ring = lock(ring).ok()?;
+    let reported = ring.flusher().failed.clone();
+    if let Some((at, _)) = &reported {
+        // A clock that stepped back must not postpone the retry.
+        if now_ns >= *at && now_ns - at < ROTATION_RETRY_NS {
+            return None;
+        }
+    }
+    ring.flusher_mut().failed = None;
+    match apply_limits(&mut ring, now_ns) {
+        Ok(()) => None,
+        Err(reason) => {
+            let repeated = reported.is_some_and(|(_, last)| last == reason);
+            let line = (!repeated).then(|| {
+                let effect = if ring.flusher().torn || ring.flusher().unsynced {
+                    "no further audit record can be written until a restart"
+                } else {
+                    "auditing continues in the current file; retrying in 10 minutes"
+                };
+                format!("audit log rotation failed: {reason}; {effect}")
+            });
+            ring.flusher_mut().failed = Some((now_ns, reason));
+            line
+        }
+    }
+}
+
+fn apply_limits(ring: &mut LocalRing, now_ns: u64) -> Result<(), String> {
+    loop {
+        let flusher = ring.flusher_mut();
+        if flusher.torn || flusher.unsynced {
+            return Ok(()); // already refusing every write
+        }
+        let Some(files) = &mut flusher.files else {
+            return Ok(());
+        };
+        let active_bytes = flusher.file.metadata().map_err(|e| e.to_string())?.len();
+        if flusher.lines == 0 {
+            return Ok(());
+        }
+        // Nothing but its own rotation record: there is nothing to set aside.
+        // This also ends the loop when the size limit is below one record.
+        let fresh = flusher.rotated && flusher.lines == 1;
+        let since_ns = *flusher.since_ns.get_or_insert(now_ns);
+        let age_hours = now_ns.saturating_sub(since_ns) / (3600 * 1_000_000_000);
+        let usage = Usage {
+            active_bytes,
+            age_hours: u32::try_from(age_hours).unwrap_or(u32::MAX),
+            archives: files.archives(),
+        };
+        match evaluate(&usage, &files.policy, now_ns / 1_000_000_000) {
+            RotationOutcome::NoOp => return Ok(()),
+            // Each eviction removes a file, so this ends.
+            RotationOutcome::Evict { archive } => {
+                files.evict(&archive).map_err(|e| e.to_string())?;
+            }
+            RotationOutcome::Rotate { .. } if fresh => return Ok(()),
+            RotationOutcome::Rotate { reason } => rotate(ring, reason, now_ns)?,
+        }
+    }
+}
+
+fn rotate(ring: &mut LocalRing, reason: RotationReason, now_ns: u64) -> Result<(), String> {
+    // The last records must be durable before the file is set aside.
+    ring.flush_now()
+        .map_err(|_| "cannot sync the current file".to_string())?;
+    let previous_records = ring.record_count();
+    let flusher = ring.flusher_mut();
+    if let Some(files) = &mut flusher.files {
+        flusher.next = Some(files.stage().map_err(|e| e.to_string())?);
+    }
+    let record = AuditRecord {
+        surface: AuditSurface::Kernel,
+        ..config_surface::record(
+            now_ns,
+            "kernel".into(),
+            AuditAction::CustomWithExtra {
+                name: ROTATED.into(),
+                extra: BTreeMap::from([
+                    ("previous_records".into(), JsonValue::UInt(previous_records)),
+                    (
+                        "reason".into(),
+                        JsonValue::string(match reason {
+                            RotationReason::SizeThreshold => "size",
+                            RotationReason::AgeThreshold => "age",
+                        }),
+                    ),
+                ]),
+            },
+            JsonValue::Null,
+            JsonValue::Null,
+            0,
+        )
+    };
+    let appended = ring.append(record);
+    let flusher = ring.flusher_mut();
+    flusher.next = None;
+    if appended.is_ok() {
+        flusher.since_ns = Some(now_ns);
+        return Ok(());
+    }
+    // Best effort: the next attempt and the next start remove it as well.
+    if !flusher.torn {
+        if let Some(files) = &mut flusher.files {
+            let _ = files.discard_stage();
+        }
+    }
+    Err(flusher
+        .failed
+        .take()
+        .map_or_else(|| "cannot append the rotation record".into(), |(_, e)| e))
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -301,6 +486,7 @@ fn hex(value: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::audit_export_runtime::config_surface::record;
+    use smallaios_mgmt::audit::AUDIT_RING_RECORD_BUDGET_BYTES;
 
     fn sample(action: AuditAction) -> AuditRecord {
         record(

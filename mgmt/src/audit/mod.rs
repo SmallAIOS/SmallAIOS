@@ -74,4 +74,4 @@ pub use ring::{
     CommittedRecordSubscriber, Ring, RingError, AUDIT_RING_BYTES, AUDIT_RING_CAPACITY,
     AUDIT_RING_RECORD_BUDGET_BYTES,
 };
-pub use rotation::{ArchiveEntry, RotationError, RotationOutcome, RotationPolicy, Storage};
+pub use rotation::{ArchiveEntry, RotationOutcome, RotationPolicy, RotationReason, Storage};

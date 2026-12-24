@@ -80,6 +80,7 @@ impl Management {
             local_audit::lock(&ring)?
                 .flush_now()
                 .map_err(|_| io::Error::other("sync directory initialization audit"))?;
+            local_audit::maintain(&ring);
         }
         let audit = Arc::clone(&ring);
         let config = AuditConfigStore::from_config(
@@ -91,7 +92,10 @@ impl Management {
                 ring.append(record)
                     .map_err(|_| smallaios_mgmt::Error::Io("append config audit"))?;
                 ring.flush_now()
-                    .map_err(|_| smallaios_mgmt::Error::Io("sync config audit"))
+                    .map_err(|_| smallaios_mgmt::Error::Io("sync config audit"))?;
+                drop(ring);
+                local_audit::maintain(&audit);
+                Ok(())
             }),
         );
         let mut runtime = Self {
@@ -240,6 +244,7 @@ impl CommandHandler for Management {
                 0,
             ))
             .map_err(|_| "persist session audit")?;
+        local_audit::maintain(&self.ring);
         Ok(())
     }
 }

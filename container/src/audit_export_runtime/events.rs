@@ -103,7 +103,14 @@ impl RingEventSink {
     }
 
     fn append(&mut self, record: AuditRecord) -> io::Result<()> {
-        append_and_flush(&mut *local_audit::lock(&self.ring)?, record)
+        append_and_flush(&mut *local_audit::lock(&self.ring)?, record)?;
+        local_audit::maintain(&self.ring);
+        Ok(())
+    }
+
+    /// Rotate the local log if it is due, also when nothing is being appended.
+    pub(super) fn maintain(&self) {
+        local_audit::maintain(&self.ring);
     }
 
     pub(super) fn client_failure(&mut self, error: &ClientError) -> io::Result<()> {
@@ -140,7 +147,9 @@ impl EventSink for RingEventSink {
             &mut *local_audit::lock(&self.ring)?,
             &self.remote,
             projected,
-        )
+        )?;
+        local_audit::maintain(&self.ring);
+        Ok(())
     }
 }
 
