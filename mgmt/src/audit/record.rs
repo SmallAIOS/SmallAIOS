@@ -9,6 +9,7 @@
 //!
 //! Each record has the exact field set the spec calls for —
 //! `{ ts, who, surface, action, before, after, code, prev_hash, hash }`.
+//! Caller-defined events may additionally carry a typed `extra` object.
 //! `before` / `after` are typed [`JsonValue`]s so config writes can
 //! capture the old/new value without rendering through the wider
 //! [`crate::surface_zenoh::json`] codec at the audit boundary. `code`
@@ -18,7 +19,8 @@
 //! ## Hash domain
 //!
 //! `hash` is the SHA-3-256 digest of [`serialize_for_hash`] over every
-//! field except `hash`. `prev_hash` is the immediately previous
+//! field except `hash` and `signature`, including typed custom `extra`.
+//! `prev_hash` is the immediately previous
 //! record's `hash` (32 zero bytes for the first record). The chain
 //! verifier replays the same serialiser to detect tampering.
 
@@ -137,6 +139,15 @@ pub enum AuditAction {
     },
     /// Caller-supplied verb. The string SHALL be `[A-Za-z0-9_:]+`.
     Custom(String),
+    /// Caller-supplied verb with authenticated top-level event metadata.
+    /// `name` follows the Custom verb rules and must not name a built-in
+    /// action. Even an empty object is distinct from legacy `Custom`.
+    CustomWithExtra {
+        /// Canonical custom event verb.
+        name: String,
+        /// Sorted, typed event metadata; never substituted into `after`.
+        extra: BTreeMap<String, JsonValue>,
+    },
 }
 
 impl AuditAction {
@@ -162,6 +173,7 @@ impl AuditAction {
             Self::ConfigWrite { path: _ } => "config_write".to_string(),
             Self::ModelLoad { name: _ } => "model_load".to_string(),
             Self::Custom(s) => s.clone(),
+            Self::CustomWithExtra { name, .. } => name.clone(),
         }
     }
 
@@ -195,7 +207,7 @@ impl AuditAction {
 /// writes typically capture scalar `before`/`after` and a small
 /// number of strings; arrays and nested objects are supported for
 /// completeness.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonValue {
     /// JSON `null`.
     Null,
@@ -408,6 +420,9 @@ impl AuditRecord {
         if let AuditAction::ModelLoad { name } = &self.action {
             obj.insert("model".to_string(), JsonValue::string(name.clone()));
         }
+        if let AuditAction::CustomWithExtra { extra, .. } = &self.action {
+            obj.insert("extra".to_string(), JsonValue::Object(extra.clone()));
+        }
         obj.insert(AUDIT_FIELD_BEFORE.to_string(), self.before.clone());
         obj.insert(AUDIT_FIELD_AFTER.to_string(), self.after.clone());
         obj.insert("code".to_string(), JsonValue::Int(self.code as i64));
@@ -485,6 +500,32 @@ mod tests {
             "DENY:system_power"
         );
         assert_eq!(AuditAction::DenyBurst { count: 1 }.render(), "DENY_BURST");
+    }
+
+    #[test]
+    fn custom_extra_is_top_level_typed_sorted_and_not_after() {
+        let mut record = fixtures::sample_login_record();
+        record.action = AuditAction::CustomWithExtra {
+            name: "immudb_state".into(),
+            extra: [
+                ("tx_id".into(), JsonValue::UInt(u64::MAX)),
+                ("db".into(), JsonValue::string("quote\"\n")),
+            ]
+            .into(),
+        };
+        assert_eq!(record.action.render(), "immudb_state");
+        assert!(!record.action.is_auth_event());
+        assert!(!record.action.is_denial());
+        let json = record.to_jsonl();
+        assert!(json.contains("\"extra\":{\"db\":\"quote\\\"\\n\",\"tx_id\":18446744073709551615}"));
+        assert!(json.contains("\"after\":null"));
+        record.action = AuditAction::CustomWithExtra {
+            name: "event".into(),
+            extra: BTreeMap::new(),
+        };
+        assert!(record.to_jsonl().contains("\"extra\":{}"));
+        record.action = AuditAction::Custom("event".into());
+        assert!(!record.to_jsonl().contains("\"extra\":"));
     }
 
     #[test]

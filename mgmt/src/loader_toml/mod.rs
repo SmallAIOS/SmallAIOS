@@ -53,6 +53,7 @@ use core::fmt;
 
 use crate::config::registry::{self, FieldType};
 use crate::config::Config;
+use crate::host_identity::HostId;
 use crate::notify::{BroadcastTx, NotifyEvent, Subscriber};
 use crate::surface::{
     AuditIdentity, ConfigPath, ConfigSurface, Error as SurfaceError, PasswordClassSet, ReloadKind,
@@ -203,7 +204,7 @@ pub struct LayoutEntry {
 /// Coarse mapping of layout files to top-level `Config` namespaces.
 /// `mgmt-config-layout` v1 maps:
 ///
-/// - `system.toml` → `idle.*`, `password.*`, `flash.*`, `fs.*` (cross-cutting).
+/// - `system.toml` → `host.id`, `idle.*`, `password.*`, `flash.*`, `fs.*`.
 /// - `mgmt/policy.toml` → `mgmt.*`, `audit.*`, `metrics.*`, `overlay.*`.
 ///
 /// `mgmt/zenoh.toml`, `network/*.toml`, `update/policy.toml`, and
@@ -237,7 +238,7 @@ impl Namespace {
 /// segment) onto the layout file that owns its keys.
 fn namespace_of_path(top: &str) -> Namespace {
     match top {
-        "idle" | "password" | "fs" | "flash" => Namespace::System,
+        "host" | "idle" | "password" | "fs" | "flash" => Namespace::System,
         "mgmt" | "audit" | "metrics" | "overlay" => Namespace::MgmtPolicy,
         _ => Namespace::System, // unknown — default to system.toml
     }
@@ -303,6 +304,13 @@ pub trait ReadBackend {
 /// `R` is the [`ReadBackend`] (tests use [`InMemoryReadBackend`]; the
 /// kernel will provide an F2FS-backed type). `W` is the
 /// [`AtomicWriter`] used for the rewrite path.
+///
+/// Filesystem adapters MUST serialize the entire system-file read/modify/write
+/// operation with host-identity initialization using the same identity lock.
+/// Locking only inside `write_atomic` is too late: the identity-preservation
+/// reread must also be protected. These generic traits cannot enforce a
+/// cross-process lock; callers must hold it across load/generation, writes and
+/// flushes that can rewrite `system.toml`.
 pub struct TomlLoader<R, W> {
     /// `/data/` prefix — every layout entry is resolved relative to
     /// this. Stored without a trailing `/`.
@@ -406,7 +414,15 @@ where
                     let s = core::str::from_utf8(&b)
                         .map_err(|_| LoaderError::Io("file is not valid UTF-8"))?;
                     let table = toml_parse(s)?;
-                    apply_table_to_config(&table, "", accumulated)?;
+                    apply_table_to_config(&table, "", accumulated, entry.namespace)?;
+                    if entry.namespace == Namespace::System
+                        && self.cached.host_id.is_some()
+                        && self.cached.host_id != accumulated.host_id
+                    {
+                        return Err(LoaderError::Validation(
+                            "persisted host.id changed or disappeared",
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -428,6 +444,9 @@ where
                     //   chmod() it to `entry.declared_mode` after
                     //   creation in a later phase.
                     let bytes: alloc::vec::Vec<u8> = if entry.namespace.is_config_owned() {
+                        if entry.namespace == Namespace::System {
+                            self.preserve_system_host_id(accumulated)?;
+                        }
                         let table = render_namespace_table(accumulated, entry.namespace);
                         let serialized = toml_serialize(&table)?;
                         serialized.into_bytes()
@@ -470,6 +489,36 @@ where
         self.loaded
     }
 
+    /// Merge an identity initialized after this loader's cache was populated.
+    /// A known identity disappearing/changing is corruption, not a reset path.
+    /// The caller must hold the shared filesystem identity lock until commit.
+    fn preserve_system_host_id(&self, candidate: &mut Config) -> Result<(), LoaderError> {
+        let entry = V1_LAYOUT
+            .iter()
+            .find(|entry| entry.namespace == Namespace::System)
+            .ok_or(LoaderError::Io("missing system layout"))?;
+        let path = self.absolute(entry.relative);
+        let bytes = self.reader.read_file(&path).map_err(LoaderError::Io)?;
+        let mode = self.reader.mode_of(&path).map_err(LoaderError::Io)?;
+        let disk_id = match (bytes, mode) {
+            (Some(bytes), Some(mode)) => {
+                check_mode(&path, entry.declared_mode, mode)?;
+                let text = core::str::from_utf8(&bytes)
+                    .map_err(|_| LoaderError::Io("file is not valid UTF-8"))?;
+                system_host_id(&toml_parse(text)?)?
+            }
+            (None, None) => None,
+            _ => return Err(LoaderError::Io("backend inconsistent file metadata")),
+        };
+        if self.cached.host_id.is_some() && self.cached.host_id != disk_id {
+            return Err(LoaderError::Validation(
+                "persisted host.id changed or disappeared",
+            ));
+        }
+        candidate.host_id = disk_id;
+        Ok(())
+    }
+
     /// Force a re-serialise + atomic write of the layout file owning
     /// `namespace`. Used both by the apply lifecycle and by external
     /// callers that need to flush the in-memory config to disk after
@@ -480,11 +529,16 @@ where
             .find(|e| e.namespace == namespace)
             .ok_or(LoaderError::Io("unknown namespace"))?;
         let path = self.absolute(entry.relative);
-        let table = render_namespace_table(&self.cached, namespace);
+        let mut candidate = self.cached.clone();
+        if namespace == Namespace::System {
+            self.preserve_system_host_id(&mut candidate)?;
+        }
+        let table = render_namespace_table(&candidate, namespace);
         let serialized = toml_serialize(&table)?;
         self.writer
             .write_atomic(&path, serialized.as_bytes())
             .map_err(LoaderError::from)?;
+        self.cached.host_id = candidate.host_id;
         Ok(())
     }
 
@@ -512,6 +566,9 @@ where
             .find(|e| e.namespace == ns)
             .ok_or(LoaderError::Io("unknown namespace"))?;
         let abs = self.absolute(entry.relative);
+        if ns == Namespace::System {
+            self.preserve_system_host_id(&mut candidate)?;
+        }
         let mut table_for_disk = render_namespace_table(&candidate, ns);
         // The serialised file always reflects the candidate's value
         // for `path`, regardless of reload kind — operators expect
@@ -523,6 +580,8 @@ where
             .write_atomic(&abs, serialized.as_bytes())
             .map_err(LoaderError::from)?;
         // Step 4 — update in-memory cache iff Live.
+        // Identity is immutable metadata, not a boot-deferred tuning change.
+        self.cached.host_id = candidate.host_id;
         let reload = registry::reload_kind(path.as_str()).unwrap_or(ReloadKind::Live);
         match reload {
             ReloadKind::Live => {
@@ -570,6 +629,9 @@ where
     }
 
     fn write(&mut self, path: &ConfigPath, value: Value, who: &str) -> Result<(), SurfaceError> {
+        if registry::lookup_read_only(path.as_str()).is_some() {
+            return Err(SurfaceError::Permission("configuration field is read-only"));
+        }
         // The TOML surface tags every event with the surface kind via
         // the `who` string. We use a dummy timestamp of 0 because the
         // kernel will install a clock source in a later phase; tests
@@ -706,6 +768,11 @@ fn check_mode(path: &str, declared: u16, actual: u16) -> Result<(), LoaderError>
 /// the namespace mapping.
 pub fn render_namespace_table(cfg: &Config, namespace: Namespace) -> TomlTable {
     let mut out = TomlTable::new();
+    if namespace == Namespace::System {
+        if let Some(id) = cfg.host_id {
+            insert_into_table(&mut out, &["host", "id"], TomlValue::String(id.to_string()));
+        }
+    }
     for f in registry::CONFIG_FIELDS {
         let path = match ConfigPath::new(f.path) {
             Ok(p) => p,
@@ -728,6 +795,42 @@ pub fn render_namespace_table(cfg: &Config, namespace: Namespace) -> TomlTable {
         insert_into_table(&mut out, &segments, toml_v);
     }
     out
+}
+
+/// Parse the shared, immutable host identity from a `system.toml` table.
+/// Missing `[host]` or `host.id` means uninitialized. An explicitly present
+/// value must be a valid UUID-v4 string; malformed tables/types never mean
+/// absence and MUST NOT trigger identity regeneration. Other settings are
+/// deliberately left to their owners to validate.
+pub fn system_host_id(table: &TomlTable) -> Result<Option<HostId>, LoaderError> {
+    if table.contains_key("host.id") {
+        return Err(LoaderError::Validation(
+            "host.id must be nested in the host table",
+        ));
+    }
+    let host = match table.get("host") {
+        None => return Ok(None),
+        Some(TomlValue::Table(host)) => host,
+        Some(other) => {
+            return Err(LoaderError::TypeMismatch {
+                path: "host".to_string(),
+                expected: "table",
+                got: other.type_tag(),
+            });
+        }
+    };
+    match host.get("id") {
+        None => Ok(None),
+        Some(TomlValue::String(value)) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| LoaderError::Validation("host.id must be a valid UUID-v4")),
+        Some(other) => Err(LoaderError::TypeMismatch {
+            path: "host.id".to_string(),
+            expected: "string",
+            got: other.type_tag(),
+        }),
+    }
 }
 
 fn insert_into_table(root: &mut TomlTable, segments: &[&str], value: TomlValue) {
@@ -754,16 +857,30 @@ fn apply_table_to_config(
     table: &TomlTable,
     prefix: &str,
     cfg: &mut Config,
+    namespace: Namespace,
 ) -> Result<(), LoaderError> {
+    if prefix.is_empty() {
+        if namespace == Namespace::System {
+            cfg.host_id = system_host_id(table)?;
+        } else if table.contains_key("host") || table.contains_key("host.id") {
+            return Err(LoaderError::Validation(
+                "host.id is only allowed in system.toml",
+            ));
+        }
+    }
     for (k, v) in table.iter() {
         let dotted = if prefix.is_empty() {
             k.clone()
         } else {
             crate::toml::join_path(prefix, k)
         };
+        if prefix == "host" && k == "id" {
+            // Parsed strictly at the root; ordinary writes remain forbidden.
+            continue;
+        }
         match v {
             TomlValue::Table(sub) => {
-                apply_table_to_config(sub, &dotted, cfg)?;
+                apply_table_to_config(sub, &dotted, cfg, namespace)?;
             }
             scalar => {
                 let descriptor = registry::lookup(&dotted)
@@ -854,6 +971,9 @@ fn config_value_to_toml(value: &Value) -> Option<TomlValue> {
             }
         }
         Value::String(s) => Some(TomlValue::String(s.clone())),
+        Value::StringList(items) => Some(TomlValue::Array(
+            items.iter().cloned().map(TomlValue::String).collect(),
+        )),
         Value::PasswordClasses(p) => {
             let mut items = Vec::new();
             if p.contains(PasswordClassSet::LOWER) {
@@ -1014,6 +1134,368 @@ mod tests {
 
     fn empty_loader() -> TomlLoader<InMemoryReadBackend, TestAtomicWriter> {
         TomlLoader::new(InMemoryReadBackend::new(), TestAtomicWriter::new(), "/data")
+    }
+
+    const HOST_ID: &str = "919108f7-52d1-4320-9bac-f847db4148a8";
+
+    fn seed_system(fs: &SharedFsFixture, config: &Config) {
+        let text = toml_serialize(&render_namespace_table(config, Namespace::System)).unwrap();
+        fs.seed_with_mode("/data/system.toml", text.as_bytes(), 0o600);
+    }
+
+    fn host_loader(
+        id: Option<HostId>,
+    ) -> (
+        SharedFsFixture,
+        TomlLoader<SharedFsFixture, SharedFsFixture>,
+    ) {
+        let fs = SharedFsFixture::new(0o600);
+        let mut config = Config::v1_defaults();
+        config.host_id = id;
+        config.idle.root_minutes = 17;
+        seed_system(&fs, &config);
+        let mut loader = TomlLoader::new(fs.clone(), fs.clone(), "/data");
+        loader.load(FirstBootPolicy::Generate).unwrap();
+        (fs, loader)
+    }
+
+    fn disk_host_id(fs: &SharedFsFixture) -> Option<HostId> {
+        let bytes = fs.read_raw("/data/system.toml").unwrap();
+        let table = toml_parse(core::str::from_utf8(&bytes).unwrap()).unwrap();
+        system_host_id(&table).unwrap()
+    }
+
+    #[test]
+    fn system_host_id_accepts_only_valid_nested_uuid_strings() {
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        for text in [
+            alloc::format!("[host]\nid = \"{HOST_ID}\"\n"),
+            alloc::format!("host.id = \"{}\"\n", HOST_ID.to_uppercase()),
+        ] {
+            assert_eq!(system_host_id(&toml_parse(&text).unwrap()), Ok(Some(id)));
+        }
+        for text in ["", "[host]\n", "[idle]\nroot_minutes = 17\n"] {
+            assert_eq!(system_host_id(&toml_parse(text).unwrap()), Ok(None));
+        }
+        for text in [
+            "host = 7",
+            "host = \"not a table\"",
+            "host = []",
+            "[host]\nid = 7",
+            "[host]\nid = false",
+            "[host]\nid = []",
+            "[host.id]",
+            "[host.id]\nother = 1",
+            "[host]\nid = \"\"",
+            "[host]\nid = \"not-a-uuid\"",
+            "[host]\nid = \"919108f7-52d1-1320-9bac-f847db4148a8\"",
+            "[host]\nid = \"919108f7-52d1-4320-0bac-f847db4148a8\"",
+            "[host]\nid = \" 919108f7-52d1-4320-9bac-f847db4148a8\"",
+            "\"host.id\" = \"919108f7-52d1-4320-9bac-f847db4148a8\"",
+            "[\"host.id\"]",
+        ] {
+            let table = toml_parse(text).unwrap();
+            assert!(system_host_id(&table).is_err(), "{text}");
+            let mut cfg = Config::v1_defaults();
+            assert!(apply_table_to_config(&table, "", &mut cfg, Namespace::System).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_host_identity_load_never_generates_or_mutates_files() {
+        for text in [
+            "host = false",
+            "[host]\nid = 42",
+            "[host]\nid = \"\"",
+            "[host]\nid = \"bad\"",
+            "[host.id]",
+            "[host]\nid = \"bad\"\nid = \"also bad\"",
+        ] {
+            let (fs, mut loader) = host_loader(None);
+            fs.seed_with_mode("/data/system.toml", text.as_bytes(), 0o600);
+            let before = fs.files.borrow().clone();
+            let cached = loader.config().clone();
+            assert!(loader.load(FirstBootPolicy::Generate).is_err(), "{text}");
+            assert_eq!(*fs.files.borrow(), before);
+            assert_eq!(loader.config(), &cached);
+        }
+    }
+
+    #[test]
+    fn host_identity_is_readable_but_surface_writes_always_return_permission() {
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        let path = ConfigPath::new("host.id").unwrap();
+        let descriptor = registry::lookup_read_only(path.as_str()).unwrap();
+        assert_eq!(descriptor.kind, FieldType::String);
+        assert!(registry::lookup(path.as_str()).is_none());
+        for initial in [None, Some(id)] {
+            let (fs, mut loader) = host_loader(initial);
+            assert_eq!(loader.config().host_id, initial);
+            assert_eq!(
+                loader.read(&path),
+                initial
+                    .map(|id| Value::String(id.to_string()))
+                    .ok_or(SurfaceError::NotFound)
+            );
+            let before = fs.files.borrow().clone();
+            for value in [
+                Value::String(HOST_ID.to_string()),
+                Value::String(String::new()),
+                Value::U32(1),
+            ] {
+                assert!(matches!(
+                    loader.write(&path, value, "root@toml"),
+                    Err(SurfaceError::Permission(_))
+                ));
+                assert_eq!(loader.config().host_id, initial);
+                assert!(loader.pending_reboot().is_empty());
+                assert_eq!(*fs.files.borrow(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn host_identity_is_omitted_by_default_and_rendered_only_in_system() {
+        let mut config = Config::v1_defaults();
+        assert!(!render_namespace_table(&config, Namespace::System).contains_key("host"));
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        config.host_id = Some(id);
+        for namespace in [
+            Namespace::System,
+            Namespace::MgmtPolicy,
+            Namespace::MgmtZenoh,
+            Namespace::Network,
+            Namespace::Update,
+            Namespace::Automotive,
+        ] {
+            let table = render_namespace_table(&config, namespace);
+            assert_eq!(
+                system_host_id(&table).unwrap(),
+                (namespace == Namespace::System).then_some(id)
+            );
+        }
+        let table = render_namespace_table(&config, Namespace::System);
+        let mut loaded = Config::v1_defaults();
+        apply_table_to_config(&table, "", &mut loaded, Namespace::System).unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn host_identity_in_management_policy_is_rejected_not_overridden() {
+        for body in [
+            alloc::format!("[host]\nid = \"{HOST_ID}\"\n"),
+            "[host.id]\n".to_string(),
+            "host = 7\n".to_string(),
+            alloc::format!("\"host.id\" = \"{HOST_ID}\"\n"),
+        ] {
+            let (fs, mut loader) = host_loader(None);
+            fs.seed_with_mode("/data/mgmt/policy.toml", body.as_bytes(), 0o600);
+            assert!(matches!(
+                loader.load(FirstBootPolicy::Strict),
+                Err(LoaderError::Validation(_))
+            ));
+            assert_eq!(loader.config().host_id, None);
+        }
+    }
+
+    #[test]
+    fn ordinary_live_boot_and_flush_writes_preserve_identity_and_reload_semantics() {
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        let (fs, mut loader) = host_loader(Some(id));
+        loader
+            .write(
+                &ConfigPath::new("idle.root_minutes").unwrap(),
+                Value::U32(20),
+                "root",
+            )
+            .unwrap();
+        assert_eq!(disk_host_id(&fs), Some(id));
+        assert_eq!(loader.config().idle.root_minutes, 20);
+        loader
+            .write(
+                &ConfigPath::new("fs.boot_watchdog_seconds").unwrap(),
+                Value::U32(30),
+                "root",
+            )
+            .unwrap();
+        assert_eq!(disk_host_id(&fs), Some(id));
+        assert_eq!(loader.config().fs.boot_watchdog_seconds, 60);
+        assert_eq!(loader.pending_reboot().len(), 1);
+        assert_eq!(loader.pending_reboot()[0].value, Value::U32(30));
+        loader.flush_namespace(Namespace::System).unwrap();
+        assert_eq!(disk_host_id(&fs), Some(id));
+        assert_eq!(loader.config().host_id, Some(id));
+        assert_eq!(loader.pending_reboot().len(), 1);
+        let mut restarted = TomlLoader::new(fs.clone(), fs, "/data");
+        assert_eq!(
+            restarted.load(FirstBootPolicy::Strict).unwrap().host_id,
+            Some(id)
+        );
+        assert_eq!(restarted.config().idle.root_minutes, 20);
+    }
+
+    #[test]
+    fn stale_uninitialized_cache_merges_disk_identity_before_every_system_rewrite() {
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        for operation in 0..3 {
+            let (fs, mut loader) = host_loader(None);
+            let mut initialized = loader.config().clone();
+            initialized.host_id = Some(id);
+            seed_system(&fs, &initialized);
+            assert_eq!(loader.config().host_id, None);
+            match operation {
+                0 => loader
+                    .write(
+                        &ConfigPath::new("idle.root_minutes").unwrap(),
+                        Value::U32(20),
+                        "root",
+                    )
+                    .unwrap(),
+                1 => loader
+                    .write(
+                        &ConfigPath::new("fs.boot_watchdog_seconds").unwrap(),
+                        Value::U32(30),
+                        "root",
+                    )
+                    .unwrap(),
+                _ => loader.flush_namespace(Namespace::System).unwrap(),
+            }
+            assert_eq!(disk_host_id(&fs), Some(id));
+            assert_eq!(loader.config().host_id, Some(id));
+            assert_eq!(loader.config().fs.boot_watchdog_seconds, 60);
+            assert_eq!(loader.pending_reboot().len(), usize::from(operation == 1));
+            assert_eq!(
+                loader.config().idle.root_minutes,
+                if operation == 0 { 20 } else { 17 }
+            );
+        }
+    }
+
+    #[test]
+    fn changed_or_deleted_identity_blocks_rewrite_without_changing_cached_state() {
+        let id = HOST_ID.parse::<HostId>().unwrap();
+        for replacement in [None, Some(HostId::from_random_bytes([2; 16]))] {
+            let (fs, mut loader) = host_loader(Some(id));
+            let cached = loader.config().clone();
+            let mut changed = cached.clone();
+            changed.host_id = replacement;
+            seed_system(&fs, &changed);
+            let before = fs.files.borrow().clone();
+            // Reload must not erase the cached identity/mismatch evidence and
+            // thereby let a later ordinary rewrite legitimize a reset.
+            assert!(matches!(
+                loader.load(FirstBootPolicy::Strict),
+                Err(LoaderError::Validation(_))
+            ));
+            assert!(matches!(
+                loader.write(
+                    &ConfigPath::new("idle.root_minutes").unwrap(),
+                    Value::U32(20),
+                    "root"
+                ),
+                Err(SurfaceError::Validation(_))
+            ));
+            assert!(matches!(
+                loader.flush_namespace(Namespace::System),
+                Err(LoaderError::Validation(_))
+            ));
+            assert_eq!(loader.config(), &cached);
+            assert!(loader.pending_reboot().is_empty());
+            assert_eq!(*fs.files.borrow(), before);
+        }
+        let (fs, mut loader) = host_loader(Some(id));
+        fs.files.borrow_mut().remove("/data/system.toml");
+        fs.modes.borrow_mut().remove("/data/system.toml");
+        assert!(matches!(
+            loader.load(FirstBootPolicy::Generate),
+            Err(LoaderError::Validation(_))
+        ));
+        assert!(matches!(
+            loader.flush_namespace(Namespace::System),
+            Err(LoaderError::Validation(_))
+        ));
+        assert!(fs.read_raw("/data/system.toml").is_none());
+        assert_eq!(loader.config().host_id, Some(id));
+    }
+
+    #[test]
+    fn malformed_or_insecure_disk_identity_blocks_stale_cache_rewrites() {
+        for initial in [None, Some(HOST_ID.parse::<HostId>().unwrap())] {
+            for text in [
+                "[host]\nid = \"bad\"",
+                "[host.id]",
+                "host = 1",
+                "[host]\nid = []",
+                "not toml",
+            ] {
+                let (fs, mut loader) = host_loader(initial);
+                fs.seed_with_mode("/data/system.toml", text.as_bytes(), 0o600);
+                let before = fs.files.borrow().clone();
+                let cached = loader.config().clone();
+                assert!(
+                    loader
+                        .write(
+                            &ConfigPath::new("idle.root_minutes").unwrap(),
+                            Value::U32(20),
+                            "root"
+                        )
+                        .is_err(),
+                    "{text}"
+                );
+                assert!(loader.flush_namespace(Namespace::System).is_err(), "{text}");
+                assert_eq!(*fs.files.borrow(), before);
+                assert_eq!(loader.config(), &cached);
+            }
+        }
+        let (fs, mut loader) = host_loader(None);
+        fs.modes
+            .borrow_mut()
+            .insert("/data/system.toml".to_string(), 0o666);
+        assert!(matches!(
+            loader.flush_namespace(Namespace::System),
+            Err(LoaderError::ModeViolation { .. })
+        ));
+        fs.modes.borrow_mut().remove("/data/system.toml");
+        assert!(matches!(
+            loader.flush_namespace(Namespace::System),
+            Err(LoaderError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn failed_write_does_not_commit_a_merged_identity_to_cache() {
+        struct FailingWriter;
+        impl AtomicWriter for FailingWriter {
+            fn write_atomic(&self, _: &str, _: &[u8]) -> Result<(), AtomicWriteError> {
+                Err(AtomicWriteError::Io("injected write failure"))
+            }
+            fn cleanup_orphan_tmp(&self, _: &str) -> Result<(), AtomicWriteError> {
+                Ok(())
+            }
+        }
+        let (fs, _) = host_loader(None);
+        let mut loader = TomlLoader::new(fs.clone(), FailingWriter, "/data");
+        loader.load(FirstBootPolicy::Strict).unwrap();
+        let cached = loader.config().clone();
+        let mut initialized = cached.clone();
+        initialized.host_id = Some(HOST_ID.parse().unwrap());
+        seed_system(&fs, &initialized);
+        let before = fs.files.borrow().clone();
+        assert!(matches!(
+            loader.write(
+                &ConfigPath::new("idle.root_minutes").unwrap(),
+                Value::U32(20),
+                "root"
+            ),
+            Err(SurfaceError::Io("injected write failure"))
+        ));
+        assert!(matches!(
+            loader.flush_namespace(Namespace::System),
+            Err(LoaderError::Io("injected write failure"))
+        ));
+        assert_eq!(loader.config(), &cached);
+        assert!(loader.pending_reboot().is_empty());
+        assert_eq!(*fs.files.borrow(), before);
     }
 
     #[test]
@@ -1330,6 +1812,47 @@ mod tests {
     }
 
     #[test]
+    fn string_list_to_toml_preserves_order_duplicates_empty_and_escaping() {
+        for items in [
+            Vec::new(),
+            alloc::vec!["".to_string()],
+            alloc::vec!["z#\\\"\n雪".to_string(), "a".to_string(), "a".to_string()],
+        ] {
+            let value = Value::StringList(items.clone());
+            let converted = config_value_to_toml(&value).unwrap();
+            assert_eq!(
+                converted,
+                TomlValue::Array(items.iter().cloned().map(TomlValue::String).collect())
+            );
+            let mut table = TomlTable::new();
+            table.insert("strings".into(), converted.clone());
+            let reparsed = toml_parse(&toml_serialize(&table).unwrap()).unwrap();
+            assert_eq!(reparsed.get("strings"), Some(&converted));
+            assert_eq!(value, Value::StringList(items));
+        }
+    }
+
+    #[test]
+    fn generic_loader_does_not_coerce_string_arrays_into_scalar_fields() {
+        // The central mgmt registry currently has no StringList field type;
+        // exporter list input is parsed by its own schema-bound surface.
+        for items in [
+            Vec::new(),
+            alloc::vec![TomlValue::String("text".into())],
+            alloc::vec![TomlValue::String("text".into()), TomlValue::Bool(true)],
+        ] {
+            assert_eq!(
+                toml_to_config_value(&TomlValue::Array(items), FieldType::String, "x"),
+                Err(LoaderError::TypeMismatch {
+                    path: "x".into(),
+                    expected: "string",
+                    got: "array"
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn toml_to_config_value_password_classes_round_trip() {
         let toml_v = TomlValue::Array(alloc::vec![
             TomlValue::String("lower".to_string()),
@@ -1399,7 +1922,7 @@ mod tests {
         let toml_body = "[totp]\nenforced_for_roles = [\"root\",\"operator\"]\n";
         let mut cfg = Config::v1_defaults();
         let parsed = toml_parse(toml_body).expect("parse totp body");
-        apply_table_to_config(&parsed, "", &mut cfg).unwrap();
+        apply_table_to_config(&parsed, "", &mut cfg, Namespace::System).unwrap();
         let v = cfg
             .read_path(&ConfigPath::new("totp.enforced_for_roles").unwrap())
             .unwrap();
@@ -1706,7 +2229,7 @@ mod tests {
         let cfg = Config::v1_defaults();
         let table = render_namespace_table(&cfg, Namespace::System);
         let mut roundtrip = Config::v1_defaults();
-        apply_table_to_config(&table, "", &mut roundtrip).unwrap();
+        apply_table_to_config(&table, "", &mut roundtrip, Namespace::System).unwrap();
         assert_eq!(roundtrip, cfg);
     }
 
@@ -1715,7 +2238,7 @@ mod tests {
         let cfg = Config::v1_defaults();
         let table = render_namespace_table(&cfg, Namespace::MgmtPolicy);
         let mut roundtrip = Config::v1_defaults();
-        apply_table_to_config(&table, "", &mut roundtrip).unwrap();
+        apply_table_to_config(&table, "", &mut roundtrip, Namespace::MgmtPolicy).unwrap();
         assert_eq!(roundtrip, cfg);
     }
 

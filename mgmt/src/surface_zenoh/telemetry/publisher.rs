@@ -57,7 +57,7 @@ pub enum MetricKey {
     /// when records are pending).
     Log,
     /// `smallaios/metrics/audit_fingerprint` — event-driven (republished
-    /// when the chain head changes).
+    /// when the chain head or persisted immudb state changes).
     AuditFingerprint,
 }
 
@@ -210,6 +210,11 @@ pub struct TelemetryPublisher {
     /// Soft cap on log records drained per tick. Prevents a noisy
     /// burst from monopolising the cooperative slot.
     log_drain_max_per_tick: usize,
+    /// A dirty source has not yet reached the sink successfully. Retain only
+    /// the retry obligation, not an old payload: retries must sample the newest
+    /// real fingerprint, including a cleared remote state. Preserved across
+    /// stop/start and per-key disable/enable.
+    audit_retry_pending: bool,
 }
 
 impl TelemetryPublisher {
@@ -223,6 +228,7 @@ impl TelemetryPublisher {
             started_at_ms: 0,
             running: false,
             log_drain_max_per_tick: Self::DEFAULT_LOG_DRAIN_PER_TICK,
+            audit_retry_pending: false,
         }
     }
 
@@ -365,10 +371,15 @@ impl TelemetryPublisher {
         // Iterate a stable order — METRIC_KEYS — to keep test
         // assertions reproducible.
         for &key in METRIC_KEYS.iter() {
-            let due = matches!(
-                self.keys.get(&key),
-                Some(ks) if ks.enabled && ks.next_due_ms <= now_ms
-            );
+            let Some(state) = self.keys.get(&key) else {
+                continue;
+            };
+            // Event-driven keys bypass deadlines, not operator disabling. In
+            // particular, do not drain logs or consume audit_dirty while off.
+            if !state.enabled {
+                continue;
+            }
+            let due = state.next_due_ms <= now_ms;
             if !due && !key.is_event_driven() {
                 continue;
             }
@@ -538,9 +549,14 @@ impl TelemetryPublisher {
         S: MetricsSource,
         K: PublishSink,
     {
-        if !source.audit_dirty() {
+        if !source.audit_dirty() && !self.audit_retry_pending {
             return Ok(0);
         }
+        // audit_dirty consumes the source's notification. Own the retry before
+        // sampling/encoding so a fallible sink cannot lose its only update.
+        // Never restore a captured fingerprint into the source: it may already
+        // contain a newer local head or verified remote state.
+        self.audit_retry_pending = true;
         let Some(fp): Option<AuditFingerprint> = source.audit_fingerprint() else {
             return Ok(0);
         };
@@ -549,6 +565,7 @@ impl TelemetryPublisher {
             keyspace: MetricKey::AuditFingerprint.keyspace(),
             body,
         })?;
+        self.audit_retry_pending = false;
         Ok(1)
     }
 
@@ -591,12 +608,14 @@ impl MetricKey {
 
 #[cfg(test)]
 mod tests {
-    use super::super::schema::{LogLevel, PerCpuUtil};
+    use super::super::schema::{ImmudbState, LogLevel, PerCpuUtil};
     use super::super::source::StubMetricsSource;
     use super::super::DEFAULT_INTERVAL_MS;
     use super::*;
     use crate::config::MetricsConfig;
+    use alloc::rc::Rc;
     use alloc::string::ToString;
+    use core::cell::RefCell;
 
     fn quiet_config() -> MetricsConfig {
         // 1 Hz everywhere so the 1 Hz cadence sanity test is
@@ -607,6 +626,255 @@ mod tests {
         c.network_interval_ms = 1000;
         c.inference_interval_ms = 1000;
         c
+    }
+
+    /// Test-only sharing lets a sink simulate a newer real sample arriving
+    /// during its failing publish call, after the old JSON has been captured.
+    struct SharedSource {
+        source: Rc<RefCell<StubMetricsSource>>,
+        dirty_reads: usize,
+        log_drains: usize,
+    }
+
+    impl SharedSource {
+        fn new() -> Self {
+            Self {
+                source: Rc::new(RefCell::new(StubMetricsSource::new())),
+                dirty_reads: 0,
+                log_drains: 0,
+            }
+        }
+    }
+
+    impl MetricsSource for SharedSource {
+        fn cpu(&self) -> CpuStat {
+            self.source.borrow().cpu()
+        }
+        fn mem(&self) -> MemStat {
+            self.source.borrow().mem()
+        }
+        fn inference(&self) -> Vec<InferenceStat> {
+            self.source.borrow().inference()
+        }
+        fn drain_logs(&mut self, max: usize) -> Vec<LogRecord> {
+            self.log_drains += 1;
+            self.source.borrow_mut().drain_logs(max)
+        }
+        fn audit_fingerprint(&self) -> Option<AuditFingerprint> {
+            self.source.borrow().audit_fingerprint()
+        }
+        fn audit_dirty(&mut self) -> bool {
+            self.dirty_reads += 1;
+            self.source.borrow_mut().audit_dirty()
+        }
+    }
+
+    #[derive(Default)]
+    struct FlakyAuditSink {
+        failures_left: usize,
+        attempted: Vec<PublishRecord>,
+        delivered: CapturingSink,
+        update_during_failure: Option<(Rc<RefCell<StubMetricsSource>>, AuditFingerprint)>,
+    }
+
+    impl PublishSink for FlakyAuditSink {
+        fn publish(&mut self, record: PublishRecord) -> Result<(), TelemetryError> {
+            assert_eq!(record.keyspace, MetricKey::AuditFingerprint.keyspace());
+            self.attempted.push(record.clone());
+            if self.failures_left > 0 {
+                self.failures_left -= 1;
+                if let Some((source, newest)) = self.update_during_failure.take() {
+                    source.borrow_mut().set_audit(newest);
+                }
+                return Err(TelemetryError::SinkError);
+            }
+            self.delivered.publish(record)
+        }
+    }
+
+    fn remote_state(tx_id: u64) -> ImmudbState {
+        ImmudbState {
+            db: "audit".to_string(),
+            tx_id,
+            tx_hash_hex: "ab".repeat(32),
+            signature_hex: "3044".to_string(),
+            observed_ts_ns: tx_id + 100,
+        }
+    }
+
+    fn decode_fingerprint(record: &PublishRecord) -> JsonValue {
+        MetricKey::AuditFingerprint
+            .decode(record.body.as_bytes())
+            .unwrap()
+    }
+
+    #[test]
+    fn one_remote_update_retries_after_repeated_sink_failure_without_new_dirty_event() {
+        let mut publisher = TelemetryPublisher::new();
+        let mut source = StubMetricsSource::new();
+        let mut initial_sink = CapturingSink::new();
+        source.push_audit("local-head", 9);
+        publisher.start(&quiet_config(), 0).unwrap();
+        assert_eq!(publisher.tick(0, &mut source, &mut initial_sink), Ok(1));
+        let remote = remote_state(17);
+        assert!(source.set_immudb_state(Some(remote.clone())));
+        let mut sink = FlakyAuditSink {
+            failures_left: 2,
+            ..Default::default()
+        };
+        for now in [1, 2] {
+            assert_eq!(
+                publisher.tick(now, &mut source, &mut sink),
+                Err(TelemetryError::SinkError)
+            );
+            assert!(sink.delivered.is_empty());
+            assert!(!source.audit_dirty()); // No later source update rescues delivery.
+        }
+        assert_eq!(publisher.tick(3, &mut source, &mut sink), Ok(1));
+        assert_eq!(sink.attempted.len(), 3);
+        assert_eq!(sink.delivered.len(), 1);
+        let json = decode_fingerprint(&sink.delivered.records[0]);
+        assert_eq!(
+            json.get("hex_fingerprint").and_then(JsonValue::as_str),
+            Some("local-head")
+        );
+        assert_eq!(
+            json.get("record_count").and_then(JsonValue::as_u64),
+            Some(9)
+        );
+        assert_eq!(json.get("immudb_state"), Some(&remote.to_json()));
+        assert_eq!(publisher.tick(4, &mut source, &mut sink), Ok(0));
+        assert_eq!(sink.attempted.len(), 3);
+    }
+
+    #[test]
+    fn failed_delivery_retries_newest_source_including_remote_clear_not_stale_payload() {
+        for newest_remote in [Some(remote_state(18)), None] {
+            let mut publisher = TelemetryPublisher::new();
+            let mut source = SharedSource::new();
+            source.source.borrow_mut().set_audit(AuditFingerprint {
+                ts_ns: 1,
+                hex_fingerprint: "old-local-head".to_string(),
+                record_count: 7,
+                immudb_state: Some(remote_state(17)),
+            });
+            let newest = AuditFingerprint {
+                ts_ns: 2,
+                hex_fingerprint: "new-local-head".to_string(),
+                record_count: 8,
+                immudb_state: newest_remote,
+            };
+            let mut sink = FlakyAuditSink {
+                failures_left: 1,
+                update_during_failure: Some((Rc::clone(&source.source), newest.clone())),
+                ..Default::default()
+            };
+            publisher.start(&quiet_config(), 0).unwrap();
+            assert_eq!(
+                publisher.tick(0, &mut source, &mut sink),
+                Err(TelemetryError::SinkError)
+            );
+            assert_eq!(
+                decode_fingerprint(&sink.attempted[0])
+                    .get("hex_fingerprint")
+                    .and_then(JsonValue::as_str),
+                Some("old-local-head")
+            );
+            assert_eq!(publisher.tick(1, &mut source, &mut sink), Ok(1));
+            assert_eq!(
+                decode_fingerprint(&sink.delivered.records[0]),
+                newest.to_json()
+            );
+            assert_eq!(source.audit_fingerprint(), Some(newest));
+            assert_eq!(publisher.tick(2, &mut source, &mut sink), Ok(0));
+            assert_eq!(sink.delivered.len(), 1);
+        }
+    }
+
+    #[test]
+    fn disabled_event_keys_never_drain_logs_or_consume_dirty_fingerprint() {
+        let mut publisher = TelemetryPublisher::new();
+        let mut source = SharedSource::new();
+        source
+            .source
+            .borrow_mut()
+            .push_log(LogLevel::Info, "test", "retained log");
+        source.source.borrow_mut().push_audit("retained-head", 1);
+        let mut sink = CapturingSink::new();
+        publisher.start(&quiet_config(), 0).unwrap();
+        publisher.disable_key(MetricKey::Log);
+        publisher.disable_key(MetricKey::AuditFingerprint);
+        // Even expired event-key deadlines must not consume their sources.
+        publisher.tick(1000, &mut source, &mut sink).unwrap();
+        assert_eq!(source.log_drains, 0);
+        assert_eq!(source.dirty_reads, 0);
+        assert_eq!(source.source.borrow().log_pending(), 1);
+        assert!(sink.for_key(MetricKey::Log.keyspace()).is_empty());
+        assert!(sink
+            .for_key(MetricKey::AuditFingerprint.keyspace())
+            .is_empty());
+        assert_eq!(publisher.next_due_ms(MetricKey::Log), Some(1000));
+        assert_eq!(
+            publisher.next_due_ms(MetricKey::AuditFingerprint),
+            Some(1000)
+        );
+
+        sink.clear();
+        publisher.enable_key(MetricKey::Log, 1001);
+        assert_eq!(publisher.tick(1001, &mut source, &mut sink), Ok(1));
+        assert_eq!(source.log_drains, 1);
+        assert_eq!(source.dirty_reads, 0);
+        assert_eq!(source.source.borrow().log_pending(), 0);
+        assert_eq!(sink.for_key(MetricKey::Log.keyspace()).len(), 1);
+
+        publisher.disable_key(MetricKey::Log);
+        publisher.enable_key(MetricKey::AuditFingerprint, 1002);
+        assert_eq!(publisher.tick(1002, &mut source, &mut sink), Ok(1));
+        assert_eq!(source.log_drains, 1);
+        assert_eq!(source.dirty_reads, 1);
+        let records = sink.for_key(MetricKey::AuditFingerprint.keyspace());
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            decode_fingerprint(records[0])
+                .get("hex_fingerprint")
+                .and_then(JsonValue::as_str),
+            Some("retained-head")
+        );
+    }
+
+    #[test]
+    fn pending_audit_retry_survives_key_disable_and_publisher_stop() {
+        let mut publisher = TelemetryPublisher::new();
+        let mut source = SharedSource::new();
+        source.source.borrow_mut().push_audit("head", 1);
+        let mut sink = FlakyAuditSink {
+            failures_left: 1,
+            ..Default::default()
+        };
+        publisher.start(&quiet_config(), 0).unwrap();
+        assert_eq!(
+            publisher.tick(0, &mut source, &mut sink),
+            Err(TelemetryError::SinkError)
+        );
+        let reads = source.dirty_reads;
+        publisher.disable_key(MetricKey::AuditFingerprint);
+        assert_eq!(publisher.tick(1, &mut source, &mut sink), Ok(0));
+        assert_eq!(source.dirty_reads, reads);
+        assert_eq!(sink.attempted.len(), 1);
+        publisher.enable_key(MetricKey::AuditFingerprint, 2);
+        publisher.stop();
+        assert_eq!(publisher.tick(2, &mut source, &mut sink), Ok(0));
+        assert_eq!(source.dirty_reads, reads);
+        publisher.start(&quiet_config(), 3).unwrap();
+        assert_eq!(publisher.tick(3, &mut source, &mut sink), Ok(1));
+        assert_eq!(sink.delivered.len(), 1);
+        assert_eq!(
+            decode_fingerprint(&sink.delivered.records[0])
+                .get("hex_fingerprint")
+                .and_then(JsonValue::as_str),
+            Some("head")
+        );
+        assert_eq!(publisher.tick(4, &mut source, &mut sink), Ok(0));
     }
 
     #[test]
@@ -980,6 +1248,179 @@ mod tests {
         p.tick(0, &mut src, &mut sink).unwrap();
         let fps = sink.for_key("smallaios/metrics/audit_fingerprint");
         assert_eq!(fps.len(), 1);
+        let parsed = MetricKey::AuditFingerprint
+            .decode(fps[0].body.as_bytes())
+            .unwrap();
+        assert_eq!(parsed.get("immudb_state"), Some(&JsonValue::Null));
+    }
+
+    #[test]
+    fn audit_fingerprint_preserves_v1_fields_with_optional_remote_state() {
+        let remote = ImmudbState {
+            db: "smallaios_audit".to_string(),
+            tx_id: 42,
+            tx_hash_hex: "ab".repeat(32),
+            signature_hex: "3044022001".to_string(),
+            observed_ts_ns: 1_700_000_000_000_000_001,
+        };
+        for immudb_state in [None, Some(remote)] {
+            let mut p = TelemetryPublisher::new();
+            let mut src = StubMetricsSource::new();
+            src.set_audit(AuditFingerprint {
+                ts_ns: 1_700_000_000_000_000_000,
+                hex_fingerprint: "cd".repeat(32),
+                record_count: 17,
+                immudb_state: immudb_state.clone(),
+            });
+            let mut sink = CapturingSink::new();
+            p.start(&quiet_config(), 0).unwrap();
+            p.tick(0, &mut src, &mut sink).unwrap();
+            let fps = sink.for_key(MetricKey::AuditFingerprint.keyspace());
+            assert_eq!(fps.len(), 1);
+            let parsed = MetricKey::AuditFingerprint
+                .decode(fps[0].body.as_bytes())
+                .unwrap();
+            // A v1 consumer reads only its original fields and ignores extras.
+            assert_eq!(
+                parsed.get("ts").and_then(JsonValue::as_int),
+                Some(1_700_000_000_000_000_000)
+            );
+            assert_eq!(
+                parsed.get("hex_fingerprint").and_then(JsonValue::as_str),
+                Some("cd".repeat(32).as_str())
+            );
+            assert_eq!(
+                parsed.get("record_count").and_then(JsonValue::as_int),
+                Some(17)
+            );
+            assert_eq!(parsed.as_object().unwrap().len(), 4);
+            let state = parsed.get("immudb_state").unwrap();
+            if let Some(remote) = immudb_state {
+                assert_eq!(state.as_object().unwrap().len(), 5);
+                assert_eq!(
+                    state.get("db").and_then(JsonValue::as_str),
+                    Some(remote.db.as_str())
+                );
+                assert_eq!(
+                    state.get("tx_id").and_then(JsonValue::as_u64),
+                    Some(remote.tx_id)
+                );
+                assert_eq!(
+                    state.get("tx_hash_hex").and_then(JsonValue::as_str),
+                    Some(remote.tx_hash_hex.as_str())
+                );
+                assert_eq!(
+                    state.get("signature_hex").and_then(JsonValue::as_str),
+                    Some(remote.signature_hex.as_str())
+                );
+                assert_eq!(
+                    state.get("observed_ts_ns").and_then(JsonValue::as_u64),
+                    Some(remote.observed_ts_ns)
+                );
+            } else {
+                assert_eq!(state, &JsonValue::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn audit_fingerprint_remote_state_escapes_strings_and_preserves_max_u64() {
+        let mut p = TelemetryPublisher::new();
+        let mut src = StubMetricsSource::new();
+        let state = ImmudbState {
+            db: "audit\"\\\n\t\u{1}é".to_string(),
+            tx_id: u64::MAX,
+            // The projection is data-only; even invalid hex must be safely
+            // escaped, not interpreted as structure by the JSON encoder.
+            tx_hash_hex: "hash\"\\\n".to_string(),
+            signature_hex: "sig\"},\"injected\":true".to_string(),
+            observed_ts_ns: u64::MAX,
+        };
+        src.push_audit("local", 7);
+        assert!(src.set_immudb_state(Some(state.clone())));
+        let mut sink = CapturingSink::new();
+        p.start(&quiet_config(), 0).unwrap();
+        p.tick(0, &mut src, &mut sink).unwrap();
+        let fps = sink.for_key(MetricKey::AuditFingerprint.keyspace());
+        assert_eq!(fps.len(), 1);
+        assert!(fps[0].body.contains("18446744073709551615"));
+        assert!(!fps[0].body.contains('\n'));
+        let parsed = MetricKey::AuditFingerprint
+            .decode(fps[0].body.as_bytes())
+            .unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 4);
+        let remote = parsed.get("immudb_state").unwrap();
+        assert_eq!(remote.as_object().unwrap().len(), 5);
+        assert_eq!(
+            remote.get("db").and_then(JsonValue::as_str),
+            Some(state.db.as_str())
+        );
+        assert_eq!(
+            remote.get("tx_hash_hex").and_then(JsonValue::as_str),
+            Some(state.tx_hash_hex.as_str())
+        );
+        assert_eq!(
+            remote.get("signature_hex").and_then(JsonValue::as_str),
+            Some(state.signature_hex.as_str())
+        );
+        assert_eq!(
+            remote.get("tx_id").and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            remote.get("observed_ts_ns").and_then(JsonValue::as_u64),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn audit_fingerprint_remote_only_update_and_disable_publish_once_each() {
+        let mut p = TelemetryPublisher::new();
+        let mut src = StubMetricsSource::new();
+        let mut sink = CapturingSink::new();
+        src.push_audit("same-local-head", 9);
+        p.start(&quiet_config(), 0).unwrap();
+        p.tick(0, &mut src, &mut sink).unwrap();
+        sink.clear();
+        let remote = ImmudbState {
+            db: "audit".to_string(),
+            tx_id: 99,
+            tx_hash_hex: "aa".repeat(32),
+            signature_hex: "3044".to_string(),
+            observed_ts_ns: 123,
+        };
+        for state in [Some(remote), None] {
+            assert!(src.set_immudb_state(state.clone()));
+            p.tick(1, &mut src, &mut sink).unwrap();
+            let fps = sink.for_key(MetricKey::AuditFingerprint.keyspace());
+            assert_eq!(fps.len(), 1);
+            let parsed = MetricKey::AuditFingerprint
+                .decode(fps[0].body.as_bytes())
+                .unwrap();
+            assert_eq!(
+                parsed.get("hex_fingerprint").and_then(JsonValue::as_str),
+                Some("same-local-head")
+            );
+            assert_eq!(
+                parsed.get("record_count").and_then(JsonValue::as_int),
+                Some(9)
+            );
+            assert_eq!(
+                parsed.get("immudb_state"),
+                Some(
+                    &state
+                        .as_ref()
+                        .map(ImmudbState::to_json)
+                        .unwrap_or(JsonValue::Null)
+                )
+            );
+            sink.clear();
+            assert!(src.set_immudb_state(state));
+            p.tick(2, &mut src, &mut sink).unwrap();
+            assert!(sink
+                .for_key(MetricKey::AuditFingerprint.keyspace())
+                .is_empty());
+        }
     }
 
     #[test]

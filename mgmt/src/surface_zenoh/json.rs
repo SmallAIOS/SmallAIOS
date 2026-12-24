@@ -28,7 +28,7 @@
 //! ## Scope
 //!
 //! - Decoder: parses RFC 8259 JSON limited to **objects**, **strings**,
-//!   **numbers (signed integers, fits in `i64`)**, **booleans**, and
+//!   **numbers (integers in `i64` or `u64`)**, **booleans**, and
 //!   **null**. Arrays are accepted but only as `Vec<JsonValue>` —
 //!   admin payloads do not currently use them.
 //! - Encoder: emits canonical lowercase booleans, `null`, decimal
@@ -69,10 +69,13 @@ pub enum JsonValue {
     Null,
     /// JSON `true`/`false`.
     Bool(bool),
-    /// JSON number — limited to signed integers fitting in `i64`. The
+    /// JSON number — a signed integer fitting in `i64`. The
     /// decoder rejects fractional or exponent forms with
     /// [`JsonError::Unsupported`] so the codec never silently truncates.
     Int(i64),
+    /// Nonnegative JSON integer above `i64::MAX`, preserving the complete
+    /// `u64` range for transaction IDs. Smaller decoded integers remain `Int`.
+    UInt(u64),
     /// JSON string. Owned so the value outlives the source slice.
     String(String),
     /// JSON array. Permitted but not currently used by admin verbs.
@@ -104,10 +107,19 @@ impl JsonValue {
 
     /// Try to extract an integer.
     pub fn as_int(&self) -> Option<i64> {
-        if let Self::Int(n) = self {
-            Some(*n)
-        } else {
-            None
+        match self {
+            Self::Int(n) => Some(*n),
+            Self::UInt(n) => i64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    /// Try to extract a nonnegative integer without truncation.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(n) => u64::try_from(*n).ok(),
+            Self::UInt(n) => Some(*n),
+            _ => None,
         }
     }
 
@@ -156,14 +168,10 @@ impl From<u32> for JsonValue {
 
 impl From<u64> for JsonValue {
     fn from(n: u64) -> Self {
-        // u64 → i64 lossless for ≤ i64::MAX; on overflow we saturate
-        // because the admin payloads never carry values that high
-        // (timestamps, byte counts in our schema fit in i63).
-        Self::Int(if n > i64::MAX as u64 {
-            i64::MAX
-        } else {
-            n as i64
-        })
+        match i64::try_from(n) {
+            Ok(n) => Self::Int(n),
+            Err(_) => Self::UInt(n),
+        }
     }
 }
 
@@ -198,7 +206,7 @@ pub enum JsonError {
     },
     /// Numeric form not supported (fractions, exponents, NaN, Infinity).
     Unsupported(&'static str),
-    /// Numeric overflow — value did not fit in `i64`.
+    /// Numeric overflow — value is below `i64::MIN` or above `u64::MAX`.
     Overflow,
     /// Trailing non-whitespace data after a complete value.
     TrailingData {
@@ -506,19 +514,20 @@ impl<'a> Parser<'a> {
         }
         let s = core::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| JsonError::Unsupported("non-utf8 number"))?;
-        s.parse::<i64>().map(JsonValue::Int).map_err(|e| {
-            if matches!(
-                e.kind(),
-                core::num::IntErrorKind::PosOverflow | core::num::IntErrorKind::NegOverflow
-            ) {
-                JsonError::Overflow
-            } else {
-                JsonError::Unexpected {
+        match s.parse::<i64>() {
+            Ok(n) => Ok(JsonValue::Int(n)),
+            Err(e) => match e.kind() {
+                core::num::IntErrorKind::PosOverflow => s
+                    .parse::<u64>()
+                    .map(JsonValue::UInt)
+                    .map_err(|_| JsonError::Overflow),
+                core::num::IntErrorKind::NegOverflow => Err(JsonError::Overflow),
+                _ => Err(JsonError::Unexpected {
                     at: start,
                     wanted: "integer",
-                }
-            }
-        })
+                }),
+            },
+        }
     }
 }
 
@@ -539,6 +548,7 @@ pub fn encode_into(value: &JsonValue, out: &mut String) {
         JsonValue::Bool(true) => out.push_str("true"),
         JsonValue::Bool(false) => out.push_str("false"),
         JsonValue::Int(n) => write_int(*n, out),
+        JsonValue::UInt(n) => write_uint(*n, out),
         JsonValue::String(s) => encode_string(s, out),
         JsonValue::Array(items) => {
             out.push('[');
@@ -622,6 +632,22 @@ fn write_int(n: i64, out: &mut String) {
     }
 }
 
+fn write_uint(mut n: u64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut len = 0;
+    loop {
+        buf[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        out.push(buf[i] as char);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,9 +709,35 @@ mod tests {
 
     #[test]
     fn decode_rejects_overflow() {
-        // i64::MAX + 1
-        let err = decode(b"9223372036854775808").unwrap_err();
-        assert!(matches!(err, JsonError::Overflow));
+        for input in [
+            "18446744073709551616",
+            "99999999999999999999999999999999",
+            "-9223372036854775809",
+            "-18446744073709551615",
+        ] {
+            assert_eq!(decode(input.as_bytes()), Err(JsonError::Overflow));
+        }
+    }
+
+    #[test]
+    fn unsigned_integer_boundaries_round_trip_without_saturation() {
+        for n in [0, 1, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let value = JsonValue::from(n);
+            let encoded = encode(&value);
+            assert_eq!(encoded, n.to_string());
+            let decoded = decode(encoded.as_bytes()).unwrap();
+            assert_eq!(decoded, value);
+            assert_eq!(decoded.as_u64(), Some(n));
+            assert_eq!(decoded.as_int(), i64::try_from(n).ok());
+        }
+        assert_eq!(encode(&JsonValue::UInt(0)), "0");
+        assert_eq!(JsonValue::UInt(1).as_int(), Some(1));
+        assert_eq!(JsonValue::Int(-1).as_u64(), None);
+        assert_eq!(JsonValue::Null.as_u64(), None);
+        assert_eq!(
+            decode(b"-9223372036854775808"),
+            Ok(JsonValue::Int(i64::MIN))
+        );
     }
 
     #[test]

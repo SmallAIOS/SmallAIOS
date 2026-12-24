@@ -9,7 +9,8 @@
 //! Requirement "SHA-3-256 hash chain".
 //!
 //! The chain head is the SHA-3-256 digest of the most recently
-//! committed record's serialized form (every field except `hash`).
+//! committed record's serialized form (every field except `hash` and
+//! `signature`, including the explicit custom-event metadata extension).
 //! Each record's `prev_hash` is the previous record's `hash`. The
 //! verifier replays [`serialize_for_hash`] over each JSONL line,
 //! checks the digest, and walks the chain.
@@ -45,6 +46,13 @@ pub const EMPTY_CHAIN_HEAD: ChainHead = [0u8; 32];
 /// `before` (length-prefixed) | `after` (length-prefixed) | `code`
 /// (i32 LE) | `prev_hash` (32 raw bytes).
 ///
+/// Legacy actions retain exactly those bytes, including their existing
+/// discriminator fields. Only `CustomWithExtra` appends
+/// `NUL smallaios.audit.extra.v1 NUL | json_length (u64 LE) | canonical_json`.
+/// The authenticated suffix includes the empty object `{}`; it cannot be
+/// confused with an absent suffix. Existing fields are length-delimited and
+/// the previous hash is fixed-width, so the extension boundary is unambiguous.
+///
 /// The signature field is **not** part of the hash domain (the
 /// signature is computed *after* the chain head, over the chain head
 /// itself, see [`super::checkpoint`]).
@@ -77,6 +85,12 @@ pub fn serialize_for_hash(record: &AuditRecord) -> Vec<u8> {
     push_str(&mut buf, after.as_str());
     buf.extend_from_slice(&record.code.to_le_bytes());
     buf.extend_from_slice(&record.prev_hash);
+    if let AuditAction::CustomWithExtra { extra, .. } = &record.action {
+        let json = super::record::JsonValue::Object(extra.clone()).render();
+        buf.extend_from_slice(b"\0smallaios.audit.extra.v1\0");
+        buf.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        buf.extend_from_slice(json.as_bytes());
+    }
     buf
 }
 
@@ -121,6 +135,124 @@ mod tests {
     #[test]
     fn empty_chain_head_is_all_zeros() {
         assert_eq!(EMPTY_CHAIN_HEAD, [0u8; 32]);
+    }
+
+    #[test]
+    fn legacy_hash_vectors_remain_byte_compatible() {
+        // SHA3-256 oracle: independently assembled pre-extension LE fields,
+        // hashed with OpenSSL 3. These are public synthetic fixture digests.
+        for (record, expected) in [
+            (
+                fixtures::sample_login_record(),
+                "c3f8231098dc03e57be0224a53e3a787e0290e6d52bcb230d4bb779de67afe6e",
+            ),
+            (
+                fixtures::sample_burst_record(190),
+                "3c6e57df14183f3e3d82cc5495cd8613cc352ce9b13ff9b98b3bff61dbb5f215",
+            ),
+            (
+                fixtures::sample_config_write_record(),
+                "038be4000dae766b5729471410973634b5e3af439c18a7bed2866e7c9f46a8b2",
+            ),
+            (
+                fixtures::sample_deny_record("system_power"),
+                "2aeaa5f13f9d91a034fd52651ed26f4c0b2d1419759086d224b757257dd7e08f",
+            ),
+            (
+                fixtures::sample_checkpoint_record(),
+                "3cb8199f8a291b887dbeab2ffbdaa35da1a44805be06eb650e89e706854a8779",
+            ),
+        ] {
+            assert_eq!(
+                super::super::record::fingerprint_hex(&compute_hash(&record)),
+                expected
+            );
+            assert!(!record.to_jsonl().contains("\"extra\":"));
+        }
+    }
+
+    #[test]
+    fn extra_is_a_length_framed_suffix_with_empty_distinct_from_absent() {
+        let mut legacy = fixtures::sample_login_record();
+        legacy.action = AuditAction::Custom("audit_export_overflow".into());
+        let base = serialize_for_hash(&legacy);
+        for (extra, canonical) in [
+            (alloc::collections::BTreeMap::new(), "{}"),
+            (
+                [("dropped".into(), JsonValue::UInt(u64::MAX))].into(),
+                "{\"dropped\":18446744073709551615}",
+            ),
+        ] {
+            let mut extended = legacy.clone();
+            extended.action = AuditAction::CustomWithExtra {
+                name: legacy.action.render(),
+                extra,
+            };
+            let mut expected = base.clone();
+            expected.extend_from_slice(b"\0smallaios.audit.extra.v1\0");
+            expected.extend_from_slice(&(canonical.len() as u64).to_le_bytes());
+            expected.extend_from_slice(canonical.as_bytes());
+            assert_eq!(serialize_for_hash(&extended), expected);
+            assert_ne!(compute_hash(&extended), compute_hash(&legacy));
+        }
+    }
+
+    #[test]
+    fn extra_mutation_rename_or_removal_breaks_the_chain() {
+        let mut original = fixtures::sample_login_record();
+        original.action = AuditAction::CustomWithExtra {
+            name: "immudb_state".into(),
+            extra: [("tx_id".into(), JsonValue::UInt(u64::MAX))].into(),
+        };
+        original.hash = compute_hash(&original);
+        assert_eq!(verify_chain(&[original.clone()]), Ok(()));
+        for action in [
+            AuditAction::CustomWithExtra {
+                name: "immudb_state".into(),
+                extra: [("tx_id".into(), JsonValue::UInt(u64::MAX - 1))].into(),
+            },
+            AuditAction::CustomWithExtra {
+                name: "immudb_state".into(),
+                extra: [("other_id".into(), JsonValue::UInt(u64::MAX))].into(),
+            },
+            AuditAction::CustomWithExtra {
+                name: "immudb_state".into(),
+                extra: Default::default(),
+            },
+            AuditAction::Custom("immudb_state".into()),
+        ] {
+            let mut corrupted = original.clone();
+            corrupted.action = action;
+            assert_eq!(verify_chain(&[corrupted]), Err(0));
+        }
+    }
+
+    #[test]
+    fn extra_hash_is_sorted_typed_and_signature_independent() {
+        let mut original = fixtures::sample_login_record();
+        let entries = [
+            ("b".into(), JsonValue::UInt(u64::MAX)),
+            ("a".into(), JsonValue::string("quote\"\\\n")),
+        ];
+        original.action = AuditAction::CustomWithExtra {
+            name: "event".into(),
+            extra: entries.clone().into(),
+        };
+        let mut reordered = original.clone();
+        reordered.action = AuditAction::CustomWithExtra {
+            name: "event".into(),
+            extra: entries.into_iter().rev().collect(),
+        };
+        reordered.signature = alloc::vec![1, 2, 3];
+        assert_eq!(
+            serialize_for_hash(&original),
+            serialize_for_hash(&reordered)
+        );
+        let AuditAction::CustomWithExtra { extra, .. } = &mut reordered.action else {
+            unreachable!()
+        };
+        extra.insert("b".into(), JsonValue::string("18446744073709551615"));
+        assert_ne!(compute_hash(&original), compute_hash(&reordered));
     }
 
     #[test]
