@@ -21,12 +21,10 @@ before any RPC. The original OpenSSL-captured fixtures retain their original
 provenance. Native fixture generation is separate from the production-pipeline
 qualification described in [the CI guide](audit-export-ci.md).
 
-**An enabled HTTP container does not export any activity of its own yet.**
-Serving HTTP or running inference creates no audit records; the live tests
-above put their records into the runtime directly. Today the exportable records
-come from the management console (logins, password changes, configuration
-writes) while it runs. HTTP service records are the next slice of
-`verifiable-audit-log-v1`.
+An enabled HTTP container exports its own service records: start, model loads,
+ready, per-minute request summaries and stop (see "What the HTTP service
+records"). It does not record individual requests. The management console adds
+logins, password changes and configuration writes while it runs.
 
 This guide assumes you have a SmallAIOS image built with
 `--features audit-export` and an immudb server running off-box.
@@ -64,6 +62,55 @@ the log stays usable once the storage problem is fixed. If the partial line
 cannot be removed, or a sync to disk fails, the process refuses every later
 audit write until it is restarted, because it can no longer know what is on
 disk.
+
+### What the HTTP service records
+
+With export enabled, the normal HTTP container appends these records itself, as
+`who = "kernel"` and `surface = "kernel"`:
+
+| Action | When | Content |
+|--------|------|---------|
+| `container_start` | Before HTTP binds | `extra`: version, GPU and bus backend (`other` when not a known value) |
+| `model_load` | Once per discovered model, after bind | `model`; `code` 0 serving, -22 (`EINVAL`) rejected at discovery, -8 (`ENOEXEC`) accepted but not loadable |
+| `container_ready` | After the last `model_load` | `extra`: `models_discovered`, `models_serving`, `port` (0 when `SMALLAIOS_PORT` is not a port number) |
+| `http_request_summary` | Every 60 seconds, and once more at shutdown for the partial last window, per route and model that had requests | `extra`: `route`, `model`, `window_start_ns`, `window_end_ns`, `ok`, `client_error`, `server_error`, `aborted`, `latency_us_total`, `latency_us_max` |
+| `container_stop` | On SIGTERM or SIGINT, or when HTTP cannot bind | `extra.reason`: `signal` or `bind_failed`; `code` is the negated bind errno |
+
+- Requests are counted, not recorded one by one. The four outcome counts are
+  exclusive, so their sum is the number of requests; `aborted` means the client
+  left before the whole response was written.
+- `route` is the registered method and path prefix, for example
+  `POST /v1/inference`. `unmatched` covers unknown paths and unparsable
+  requests. `/healthz`, `/readyz` and `/metrics` are not counted.
+- Use `window_start_ns` and `window_end_ns` for rates, not a fixed 60 seconds:
+  the window written at shutdown is shorter.
+- `model` is recorded for `POST /v1/inference` requests that name a model
+  accepted at boot (`model_load` code 0 or -8). Requests that name a rejected
+  (-22) or unknown model, or none, and all `/v1/models` requests are recorded
+  as `-`.
+- Request and response bodies, prompts, headers, raw paths, client addresses
+  and error messages are never recorded.
+- The default filters export all of these records. If you set
+  `include_actions`, list the ones you want shipped.
+- Inference over the CAN, Zenoh or DDS runners is not summarised.
+
+If `container_start` cannot be written, the container exits before HTTP binds;
+if `model_load` or `container_ready` cannot, it exits before serving. After
+that, the first failed local append stops HTTP service auditing until the
+container is restarted: stderr shows one `audit-export HALT: local audit append
+failed` line and inference keeps running. Restart the container once the
+storage problem is fixed.
+
+Exporter state changes are also logged to stderr, as `audit-export status: …`
+lines. On shutdown the container waits up to 5 seconds for immudb to acknowledge
+`container_stop`; it does not wait when the exporter is halted or retrying, or
+when the filters exclude the record. Those 5 seconds cover only that wait. An
+exporter blocked on the network, for example by an unreachable endpoint, can
+delay the exit further, until its current call times out (10 seconds to connect,
+30 seconds for a read or write). By then `container_stop` is already in the local
+log, so killing the container does not lose it. A `container_start` with no `container_stop`
+since the previous one means the container was killed, crashed, or stopped
+auditing after a local failure.
 
 Two integrity fingerprints are paired in one in-process snapshot on every box:
 
@@ -410,7 +457,7 @@ Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
 
 At normal disabled startup, one bounded TOML read is allowed to discover this
 setting. No exporter queue, tap, worker, timer, host identity, token/state/trust
-load, or socket follows. Health-check mode bypasses even that read.
+load, socket, or HTTP service record follows. Health-check mode bypasses even that read.
 
 ## Removing the feature entirely
 

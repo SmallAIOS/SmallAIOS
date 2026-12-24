@@ -892,6 +892,47 @@ no tasks. Per-group `min_tests` floors in `ci/test-matrix.toml` replace it. The
 `audit-export` group's floor is checked by the `Unit Tests (audit-export)` job,
 which is not a required status check.
 
+### D26. Service audit events from the normal HTTP container (2026-12-20)
+
+The user made two decisions on 2026-12-20. First, an enabled HTTP/inference
+container produces audit records that the exporter ships. Second, requests are
+recorded as per-minute summaries, not one record each, and inference continues
+after a local append failure instead of stopping. With `audit-export` built and
+`enabled = true`, the container appends, as `who = "kernel"` and
+`surface = kernel`: `container_start` (version and allowlisted backends) before
+HTTP binds; one built-in `model_load` per discovered model after bind (`code` 0
+serving, `-EINVAL` rejected at discovery, `-ENOEXEC` not loadable);
+`container_ready`; one `http_request_summary` per (route, model) slot per fixed
+60 s window, counting ok, client-error, server-error and aborted requests with
+total and maximum latency; and `container_stop` (`signal`, or `bind_failed` with
+the negated bind errno). If `container_start` cannot be appended and flushed,
+startup is refused (D22); if a later boot record fails, the process exits before
+serving. Requests never take the ring lock or touch disk or network: they update
+preallocated atomic counters, and one summary thread appends and flushes once
+per window. Shutdown writes the partial last window. The first local append
+failure stops HTTP-mode auditing for the
+process with one stderr line while inference keeps serving, because a retry
+could extend a torn line and make the log unreplayable at boot. Shutdown waits
+at most 5 s, without the ring lock, for the worker to acknowledge
+`container_stop`. Bodies, prompts, headers, raw paths, client addresses, error
+strings and unknown model names are never recorded. Status goes to stderr only,
+debounced. Disabled and feature-off builds keep D10/D21: no ring, thread,
+observer or allocation. These verbs are not exporter self-records, so the
+default `exclude_actions` keeps them.
+
+Each record and its newline are written with one call, so a process killed
+between two writes cannot leave an unterminated line. A write that fails is
+truncated back to the previous log length, because the ring does not commit it
+and a leftover fragment would stop the next boot replay. If the truncation
+fails, the log accepts no further writes.
+
+Follow-up, outside this change: the OpenAI and Anthropic chat endpoints of
+PR #271 are not on `develop` yet. Their routes will be counted without further
+work, but until their handlers call `note_model` those requests carry the model
+name `-`. A model served only through chat must also count as serving in
+`model_load`, and an SSE client disconnect needs a test that it counts as
+aborted.
+
 ## Resource budget
 
 | Resource | Budget |
@@ -902,6 +943,7 @@ which is not a required status check.
 | Steady-state CPU | <0.1 % of one core at 10 rec/s |
 | Network out | ~17 MiB / day per host at 10 rec/s and default batch policy |
 | On-disk | `last_state.bin` <1 KiB; no other persistent state |
+| HTTP-mode audit records | boot and stop records plus at most one summary per (route, model) per 60 s; one fsync per window |
 | Test floor | per-group `min_tests` in `ci/test-matrix.toml` (`audit-export` group); the original 4,143 → ≥4,310 workspace target was dropped (D25) |
 
 ## Failure modes

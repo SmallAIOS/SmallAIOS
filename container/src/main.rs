@@ -10,6 +10,7 @@
 #[cfg(feature = "audit-export")]
 #[allow(dead_code)]
 mod audit_export_runtime;
+mod audit_hook;
 #[allow(dead_code)]
 mod handlers;
 #[allow(dead_code)]
@@ -59,7 +60,7 @@ fn main() {
     // bounded read of missing/disabled configuration. Unsafe local startup
     // configuration or audit storage refuses service before HTTP binds.
     #[cfg(feature = "audit-export")]
-    let _audit_runtime = match audit_export_runtime::start_configured() {
+    let audit_runtime = match audit_export_runtime::start_configured() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("audit-export startup: {error}");
@@ -80,6 +81,18 @@ fn main() {
         "Config: model_dir={}, port={}, gpu={}, bus_backend={}",
         model_dir, port, gpu_backend, bus_backend
     );
+
+    // HTTP service audit events (D26): inert unless export is enabled. An
+    // unrecordable container_start refuses service before HTTP binds.
+    #[cfg(feature = "audit-export")]
+    let audit = audit_export_runtime::http_audit_for(audit_runtime.as_ref())
+        .map(audit_hook::AuditHandle::new)
+        .unwrap_or_else(|error| audit_hook::refuse_startup(&error));
+    #[cfg(not(feature = "audit-export"))]
+    let audit = audit_hook::AuditHandle;
+    if let Err(error) = audit.container_start(&gpu_backend, &bus_backend) {
+        audit_hook::refuse_startup(&error);
+    }
 
     // Initialize CUDA runtime if requested.
     #[cfg(feature = "cuda")]
@@ -146,6 +159,11 @@ fn main() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("ERROR: failed to bind {}: {}", addr, e);
+            let errno = e.raw_os_error().unwrap_or(libc::EIO);
+            audit.shutdown(audit_hook::StopReason::BindFailed(-errno));
+            // exit() runs no destructors: stop the exporter explicitly.
+            #[cfg(feature = "audit-export")]
+            drop(audit_runtime);
             std::process::exit(1);
         }
     };
@@ -182,6 +200,15 @@ fn main() {
     http.route_fn("GET", "/readyz", move |_req| handlers::handle_ready(&mgr));
     http.route("GET", "/metrics", |_req| handlers::handle_metrics());
 
+    if let Err(error) = audit.begin_service(
+        &mut http,
+        manager.discovered(),
+        |name| http_sessions.contains_key(name),
+        &port,
+    ) {
+        audit_hook::refuse_startup(&error);
+    }
+
     println!("Ready. Listening on {}", addr);
     http.run();
     println!("Shutting down...");
@@ -193,6 +220,7 @@ fn main() {
     for handle in runner_handles {
         let _ = handle.join();
     }
+    audit.shutdown(audit_hook::StopReason::Signal);
 }
 
 /// Load every `ModelInfo` tracked by the manager into an initialised

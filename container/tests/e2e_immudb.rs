@@ -7,9 +7,11 @@
 //! `cargo test -p smallaios-container --features audit-export --test e2e_immudb
 //! production_lifecycle_exports_and_resumes -- --ignored --exact --nocapture`.
 //! `container/tests/scripts/run_immudb_lifecycle.sh` provisions a disposable
-//! owned fixture and runs that test plus the two entry-limit tests
+//! owned fixture and runs that test, the two entry-limit tests
 //! (`production_batches_respect_server_entry_limit`,
-//! `immudb_default_entry_limit_controls`).
+//! `immudb_default_entry_limit_controls`) and
+//! `http_service_records_reach_immudb_across_restart`, which drives the real
+//! Linux service binary in a second container instead of the included modules.
 //! Test-only inputs: SMALLAIOS_AUDIT_E2E_PORT (numeric loopback port),
 //! SMALLAIOS_AUDIT_E2E_CA_PEM (public CA), SMALLAIOS_AUDIT_E2E_TLS_PIN
 //! (CA DER SHA-256), SMALLAIOS_AUDIT_E2E_STATE_PIN (uncompressed signing-key
@@ -48,7 +50,7 @@ use smallaios_audit_export::immudb::verify::{
     merkle_branch, merkle_leaf, verify_signed_state, verify_tx, VerifyError,
 };
 use smallaios_audit_export::immudb::wire::{
-    decode_key, decode_len_delim, encode_key, encode_len_delim, WireType,
+    decode_key, decode_len_delim, decode_varint, encode_key, encode_len_delim, WireType,
 };
 use smallaios_audit_export::immudb::MAX_TX_ENTRIES_PER_REQUEST;
 use smallaios_auth::{ConsoleSink, Role};
@@ -62,6 +64,7 @@ use smallaios_security::sha2::sha256;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -115,19 +118,7 @@ impl DisposableFixture {
     }
 
     fn docker(&self, arguments: &[&str]) -> String {
-        let output = Command::new("docker")
-            .args(arguments)
-            .arg(&self.name)
-            .output()
-            .expect("owned fixture Docker control");
-        assert!(
-            output.status.success(),
-            "owned fixture Docker command failed; details withheld"
-        );
-        String::from_utf8(output.stdout)
-            .expect("Docker control UTF-8")
-            .trim()
-            .to_owned()
+        docker(arguments, &self.name)
     }
 
     fn inspect(&self, format: &str) -> String {
@@ -150,6 +141,23 @@ impl DisposableFixture {
         self.docker(&["stop", "--time", "10"]);
         assert_eq!(self.inspect("{{.State.Running}}"), "false");
     }
+}
+
+/// One Docker command on one owned container.
+fn docker(arguments: &[&str], name: &str) -> String {
+    let output = Command::new("docker")
+        .args(arguments)
+        .arg(name)
+        .output()
+        .expect("owned fixture Docker control");
+    assert!(
+        output.status.success(),
+        "owned fixture Docker command failed; details withheld"
+    );
+    String::from_utf8(output.stdout)
+        .expect("Docker control UTF-8")
+        .trim()
+        .to_owned()
 }
 
 /// Pinned singleapp framing is a four-byte BE metadata length, metadata, then
@@ -474,20 +482,33 @@ fn expected_entry(data: &Path, host: HostId, username: &str) -> (u64, Vec<u8>, V
 }
 
 fn expected_login(ordinal: u64, host: HostId, line: &str, object: &Json) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(object.get("code").and_then(Json::as_int), Some(0));
+    expected_record(ordinal, host, line, object, AuditAction::AuthLogin)
+}
+
+/// Rebuild the record from its parsed fields, require the exact local line and
+/// hash, and derive the key and wrapped value the exporter must have sent.
+fn expected_record(
+    ordinal: u64,
+    host: HostId,
+    line: &str,
+    object: &Json,
+    action: AuditAction,
+) -> (Vec<u8>, Vec<u8>) {
     let record = AuditRecord {
         ts_ns: object.get("ts").and_then(Json::as_u64).unwrap(),
         who: object.get("who").and_then(Json::as_str).unwrap().into(),
         surface: AuditSurface::from_name(object.get("surface").and_then(Json::as_str).unwrap())
             .unwrap(),
-        action: AuditAction::AuthLogin,
+        action,
         before: JsonValue::Null,
         after: JsonValue::Null,
-        code: 0,
+        code: i32::try_from(object.get("code").and_then(Json::as_int).unwrap()).unwrap(),
         prev_hash: digest(object.get("prev_hash").and_then(Json::as_str).unwrap()),
         hash: digest(object.get("hash").and_then(Json::as_str).unwrap()),
         signature: Vec::new(),
     };
-    assert_eq!(record.to_jsonl(), line, "exact canonical login bytes");
+    assert_eq!(record.to_jsonl(), line, "exact canonical record bytes");
     let canonical = serialize_for_hash(&record);
     assert_eq!(sha3_256(&canonical).as_bytes(), &record.hash);
     let key = format!("audit/{host}/{:020}/{ordinal:016x}", record.ts_ns).into_bytes();
@@ -1197,6 +1218,482 @@ fn immudb_default_entry_limit_controls() {
         "ENTRY_LIMIT_VERIFIED database={} accepted_entries={MAX_TX_ENTRIES_PER_REQUEST} rejected_entries={} grpc_status={status} class=HardFail",
         config.database,
         MAX_TX_ENTRIES_PER_REQUEST + 1
+    );
+}
+
+/// The one-operator Relu model of `test_full_inference_e2e.rs`: input `x` and
+/// output `y`, both float32 `[3, 4, 5]`.
+const RELU_MODEL: &[u8] = &[
+    0x08, 0x07, 0x12, 0x0c, 0x62, 0x61, 0x63, 0x6b, 0x65, 0x6e, 0x64, 0x2d, 0x74, 0x65, 0x73, 0x74,
+    0x3a, 0x4b, 0x0a, 0x0c, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x04, 0x52, 0x65, 0x6c, 0x75,
+    0x12, 0x09, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x72, 0x65, 0x6c, 0x75, 0x5a, 0x17, 0x0a, 0x01, 0x78,
+    0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02, 0x08, 0x04,
+    0x0a, 0x02, 0x08, 0x05, 0x62, 0x17, 0x0a, 0x01, 0x79, 0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12,
+    0x0c, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02, 0x08, 0x04, 0x0a, 0x02, 0x08, 0x05, 0x42, 0x04, 0x0a,
+    0x00, 0x10, 0x09,
+];
+
+const SERVICE_ACTIONS: [&str; 5] = [
+    "container_start",
+    "model_load",
+    "container_ready",
+    "http_request_summary",
+    "container_stop",
+];
+
+/// The real `smallaios-container` Linux binary, in the container that
+/// run_immudb_lifecycle.sh created and this test starts and stops.
+struct HttpService {
+    name: String,
+    address: String,
+    data: PathBuf,
+}
+
+impl HttpService {
+    fn from_runner() -> Self {
+        let name = input("SMALLAIOS_AUDIT_HTTP_CONTAINER");
+        let id = name
+            .strip_prefix("smallaios-audit-http-")
+            .expect("lifecycle runner container name");
+        assert_eq!(
+            docker(
+                &[
+                    "inspect",
+                    "--format",
+                    "{{index .Config.Labels \"smallaios.disposable-lifecycle\"}} {{.State.Status}}"
+                ],
+                &name
+            ),
+            format!("{id} created"),
+            "only this run's new container"
+        );
+        let port = input("SMALLAIOS_AUDIT_HTTP_PORT").parse::<u16>().unwrap();
+        Self {
+            address: format!("127.0.0.1:{port}"),
+            data: PathBuf::from(input("SMALLAIOS_AUDIT_HTTP_DATA")),
+            name,
+        }
+    }
+
+    fn start(&self) {
+        docker(&["start"], &self.name);
+        let started = Instant::now();
+        while !self
+            .try_request("GET /healthz", "")
+            .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
+        {
+            assert_eq!(
+                docker(&["inspect", "--format", "{{.State.Running}}"], &self.name),
+                "true",
+                "the enabled service exited during startup"
+            );
+            assert!(started.elapsed() < WAIT_LIMIT, "HTTP service readiness");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// SIGTERM, then the exit code: 137 would mean Docker had to kill it.
+    fn stop(&self) {
+        docker(&["stop", "--time", "20"], &self.name);
+        assert_eq!(
+            docker(
+                &[
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}} {{.State.ExitCode}}"
+                ],
+                &self.name
+            ),
+            "false 0",
+            "graceful service exit"
+        );
+    }
+
+    fn try_request(&self, line: &str, body: &str) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect(&self.address)?;
+        stream.set_read_timeout(Some(WAIT_LIMIT))?;
+        write!(
+            stream,
+            "{line} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer SENTINEL-HEADER\r\n\
+             X-Sentinel: SENTINEL-HEADER\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    fn request(&self, line: &str, body: &str, status: u16) -> String {
+        let response = self.try_request(line, body).expect("HTTP exchange");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{line}: {response}"
+        );
+        response
+    }
+
+    /// Real inference through the executor, carrying a prompt sentinel.
+    fn infer(&self) {
+        let body = format!(
+            r#"{{"model":"relu","prompt":"SENTINEL-PROMPT","inputs":{{"x":{{"shape":[3,4,5],"dtype":"float32","data":[{}]}}}}}}"#,
+            vec!["-1.5,2.5"; 30].join(",")
+        );
+        let response = self.request("POST /v1/inference", &body, 200);
+        assert!(response.contains("[0,2.5,0,2.5,"), "{response}");
+    }
+
+    fn service_records(&self) -> Vec<(u64, String, Json)> {
+        (1..)
+            .zip(records(&self.data))
+            .map(|(ordinal, (line, record))| (ordinal, line, record))
+            .filter(|(_, _, record)| SERVICE_ACTIONS.contains(&action(record)))
+            .collect()
+    }
+}
+
+fn extra_u64(record: &Json, key: &str) -> u64 {
+    let extra = record.get("extra").expect("service record extra");
+    extra.get(key).and_then(Json::as_u64).unwrap()
+}
+
+fn extra_str<'a>(record: &'a Json, key: &str) -> &'a str {
+    let extra = record.get("extra").expect("service record extra");
+    extra.get(key).and_then(Json::as_str).unwrap()
+}
+
+/// `route`, `model`, then requests by outcome; checks the exact field set.
+fn summary(record: &Json) -> (&str, &str, [u64; 4]) {
+    let Some(Json::Object(extra)) = record.get("extra") else {
+        panic!("summary extra");
+    };
+    assert_eq!(
+        extra.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "aborted",
+            "client_error",
+            "latency_us_max",
+            "latency_us_total",
+            "model",
+            "ok",
+            "route",
+            "server_error",
+            "window_end_ns",
+            "window_start_ns"
+        ]
+    );
+    assert!(extra_u64(record, "latency_us_max") <= extra_u64(record, "latency_us_total"));
+    (
+        extra_str(record, "route"),
+        extra_str(record, "model"),
+        ["ok", "client_error", "server_error", "aborted"].map(|key| extra_u64(record, key)),
+    )
+}
+
+fn expected_service_record(
+    ordinal: u64,
+    host: HostId,
+    line: &str,
+    object: &Json,
+) -> (Vec<u8>, Vec<u8>) {
+    assert_eq!(object.get("who").and_then(Json::as_str), Some("kernel"));
+    assert_eq!(object.get("surface").and_then(Json::as_str), Some("kernel"));
+    let action = match object.get("extra") {
+        None => AuditAction::ModelLoad {
+            name: object.get("model").and_then(Json::as_str).unwrap().into(),
+        },
+        Some(Json::Object(extra)) => AuditAction::CustomWithExtra {
+            name: action(object).into(),
+            extra: extra
+                .iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        Json::String(text) => JsonValue::string(text.clone()),
+                        number => JsonValue::UInt(number.as_u64().expect("unsigned count")),
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+        },
+        other => panic!("service record extra: {other:?}"),
+    };
+    expected_record(ordinal, host, line, object, action)
+}
+
+/// Read one stored value back with immudb's plain `Get`.
+fn stored_value(
+    transport: &mut impl GrpcTransport,
+    token: &str,
+    key: &[u8],
+    tx_id: u64,
+) -> Vec<u8> {
+    let mut request = Vec::new();
+    encode_key(1, WireType::Len, &mut request);
+    encode_len_delim(key, &mut request);
+    let mut frame = vec![0];
+    frame.extend_from_slice(&(request.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&request);
+    let response = transport
+        .unary_call(
+            "/immudb.schema.ImmuService/Get",
+            &[
+                Header::new("content-type", "application/grpc"),
+                Header::new("te", "trailers"),
+                Header::new("authorization", format!("Bearer {token}")),
+            ],
+            &frame,
+        )
+        .expect("read-back Get transport");
+    assert_eq!(response.grpc_status(), 0, "read-back Get status");
+    // schema.proto Entry: tx = 1, key = 2, value = 3.
+    let body = &response.body[5..];
+    let mut cursor = 0;
+    assert_eq!(
+        decode_key(body, &mut cursor).unwrap(),
+        (1, WireType::Varint)
+    );
+    assert_eq!(decode_varint(body, &mut cursor).unwrap(), tx_id);
+    assert_eq!(decode_key(body, &mut cursor).unwrap(), (2, WireType::Len));
+    assert_eq!(
+        decode_len_delim(body, &mut cursor, body.len()).unwrap(),
+        key
+    );
+    assert_eq!(decode_key(body, &mut cursor).unwrap(), (3, WireType::Len));
+    decode_len_delim(body, &mut cursor, body.len())
+        .unwrap()
+        .to_vec()
+}
+
+/// Authenticate every transaction of the service's own database up to the
+/// saved anchor. It must hold exactly the local service records, each once,
+/// under its exact key with its exact wrapped value. Returns the anchor.
+fn verify_service_export(
+    config: &Config,
+    port: u16,
+    token: &str,
+    signing_pin: &[u8; 32],
+    service: &HttpService,
+) -> PersistedState {
+    let host = host_id(&service.data);
+    let mut wanted: BTreeMap<Vec<u8>, Vec<u8>> = service
+        .service_records()
+        .iter()
+        .map(|(ordinal, line, record)| expected_service_record(*ordinal, host, line, record))
+        .collect();
+    let anchor = saved(config, signing_pin);
+    let stream = connect_immudb(config).expect("pinned native TLS read-back");
+    let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+    let mut previous_alh = None;
+    for tx_id in 1..=anchor.tx_id {
+        let mut store = NoWrites;
+        let mut oracle = ImmudbClient::new(
+            &mut transport,
+            &mut store,
+            token.to_owned(),
+            config.database.clone(),
+        );
+        if tx_id == 1 {
+            let current = oracle.current_state().expect_sanitized("signed state");
+            verify_signed_state(&current, signing_pin).expect("independent signing pin");
+            assert_eq!(current.tx_id, anchor.tx_id, "no other transaction");
+        }
+        let response = oracle
+            .verifiable_tx_by_id(tx_id, tx_id)
+            .expect_sanitized("read back a service transaction");
+        let tx = response.tx.as_ref().unwrap();
+        let alh = verify_tx(tx).expect("service transaction Eh and ALH");
+        if let Some(previous) = previous_alh.replace(alh.to_vec()) {
+            assert_eq!(tx.header.as_ref().unwrap().prev_alh, previous);
+        }
+        for entry in &tx.entries {
+            let key = entry.key.strip_prefix(&[0]).expect("plain key domain");
+            let value = wanted
+                .remove(key)
+                .expect("a local service record, exported once");
+            let mut encoded = vec![0]; // pinned database plain-value domain
+            encoded.extend_from_slice(&value);
+            assert_eq!(entry.h_value, sha256(&encoded));
+            assert_eq!(entry.v_len as usize, encoded.len());
+            let stored = stored_value(&mut transport, token, key, tx_id);
+            assert_eq!(stored, value, "exact wrapped value");
+            for bytes in [key, &stored] {
+                let text = std::str::from_utf8(bytes).expect("exported UTF-8");
+                assert!(!text.contains("SENTINEL"), "exported request content");
+            }
+        }
+    }
+    assert!(wanted.is_empty(), "every service record reached immudb");
+    assert_eq!(previous_alh.as_deref(), Some(anchor.tx_hash.as_slice()));
+    anchor
+}
+
+/// Task 10.6: the real Linux service binary, enabled with the default filters
+/// and batching, serves real HTTP requests in two consecutive runs over one
+/// `/data`. The binary has no clock override, so the first run waits for one
+/// real 60 s summary window; the second relies on the final partial window.
+#[test]
+#[ignore = "requires the lifecycle runner's immudb fixture and HTTP service container"]
+fn http_service_records_reach_immudb_across_restart() {
+    let port = input("SMALLAIOS_AUDIT_E2E_PORT")
+        .parse::<u16>()
+        .expect("numeric loopback port");
+    assert_ne!(port, 0);
+    let signing_pin = digest(&input("SMALLAIOS_AUDIT_E2E_STATE_PIN"));
+    let service = HttpService::from_runner();
+    let models = PathBuf::from(input("SMALLAIOS_AUDIT_HTTP_MODELS"));
+    private_write(&models.join("relu.onnx"), RELU_MODEL);
+    private_write(&models.join("rejected.onnx"), b"not a model");
+    let exporter = service.data.join("audit_export");
+    audit_export_runtime::ensure_directory(&service.data).unwrap();
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(
+        &trust,
+        &fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA"),
+    );
+    // As this test sees the fixture; the service uses its own paths and port.
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{port}"),
+        database: fresh_database_name("http_service"),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_TLS_PIN"),
+        state_signing_pubkey_fingerprint: input("SMALLAIOS_AUDIT_E2E_STATE_PIN"),
+        ..Config::default()
+    };
+    config.validate().expect("valid real exporter config");
+    let token = {
+        let stream = connect_immudb(&config).expect("pinned native TLS HTTP-service fixture");
+        let mut transport = TlsGrpcTransport::new(stream, format!("localhost:{port}"));
+        let token = fixture_login(&mut transport);
+        create_fresh_database(&mut transport, &token, &config.database)
+    };
+    private_write(Path::new(&config.token_path), token.as_bytes());
+    let service_config = Config {
+        // The service shares the server's network namespace.
+        endpoint: "https://localhost:3322".into(),
+        token_path: "/data/audit_export/immudb.token".into(),
+        state_path: "/data/audit_export/last_state.bin".into(),
+        trust_store_path: "/data/audit_export/ca.pem".into(),
+        ..config.clone()
+    };
+    private_write(
+        &exporter.join("immudb.toml"),
+        service_config.to_toml_string().as_bytes(),
+    );
+
+    service.start();
+    let serving = Instant::now();
+    service.infer();
+    service.infer();
+    service.request("POST /v1/inference", r#"{"model":"SENTINEL-MODEL"}"#, 404);
+    service.request("GET /v1/models/SENTINEL-PATH", "", 404);
+    service.request("GET /SENTINEL-UNMATCHED?q=SENTINEL-QUERY", "", 404);
+    // Count in the raw text: a line may be half written while this reads it.
+    let log = service.data.join("audit/log.jsonl");
+    let summaries = || {
+        let text = fs::read_to_string(&log).unwrap();
+        text.matches("\"http_request_summary\"").count()
+    };
+    while summaries() < 4 {
+        assert!(
+            serving.elapsed() < Duration::from_secs(60) + WAIT_LIMIT,
+            "the first summary window did not close"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    service.infer();
+    service.stop();
+    let first = verify_service_export(&config, port, &token, &signing_pin, &service);
+    let first_run = service.service_records();
+
+    service.start();
+    service.infer();
+    service.stop();
+    let second = verify_service_export(&config, port, &token, &signing_pin, &service);
+    assert!(second.tx_id > first.tx_id);
+    let all = service.service_records();
+    assert_eq!(all[..first_run.len()], first_run, "restart only appends");
+    let second_run = &all[first_run.len()..];
+
+    let relu = |ok| ("POST /v1/inference", "relu", [ok, 0, 0, 0]);
+    let runs: [(&[_], &[_]); 2] = [
+        (
+            &first_run,
+            &[
+                ("POST /v1/inference", "-", [0, 1, 0, 0]),
+                relu(2),
+                ("GET /v1/models/", "-", [0, 1, 0, 0]),
+                ("unmatched", "-", [0, 1, 0, 0]),
+                relu(1),
+            ],
+        ),
+        (second_run, &[relu(1)]),
+    ];
+    for (run, summaries) in runs {
+        let mut actions = vec![
+            "container_start",
+            "model_load",
+            "model_load",
+            "container_ready",
+        ];
+        actions.resize(actions.len() + summaries.len(), "http_request_summary");
+        actions.push("container_stop");
+        let run: Vec<&Json> = run.iter().map(|(_, _, record)| record).collect();
+        assert_eq!(run.iter().map(|r| action(r)).collect::<Vec<_>>(), actions);
+        let code = |record: &Json| record.get("code").and_then(Json::as_int).unwrap();
+        assert_eq!(extra_str(run[0], "version"), env!("CARGO_PKG_VERSION"));
+        assert_eq!(extra_str(run[0], "gpu_backend"), "cpu");
+        assert_eq!(extra_str(run[0], "bus_backend"), "none");
+        for (record, (model, expected)) in run[1..3].iter().zip([("rejected", -22), ("relu", 0)]) {
+            assert_eq!(record.get("model").and_then(Json::as_str), Some(model));
+            assert_eq!(code(record), expected);
+        }
+        assert_eq!(extra_u64(run[3], "models_discovered"), 2);
+        assert_eq!(extra_u64(run[3], "models_serving"), 1);
+        assert_eq!(extra_u64(run[3], "port"), 8080);
+        let counted: Vec<_> = run[4..run.len() - 1].iter().map(|r| summary(r)).collect();
+        assert_eq!(counted, summaries);
+        let stop = run[run.len() - 1];
+        assert_eq!((extra_str(stop, "reason"), code(stop)), ("signal", 0));
+    }
+    // The timer closed the first window; the second one continues it.
+    let window = |index: usize| {
+        let record = &first_run[index].2;
+        ["window_start_ns", "window_end_ns"].map(|key| extra_u64(record, key))
+    };
+    let [opened, closed] = window(4);
+    let window_ms = (closed - opened) / 1_000_000;
+    assert!((59_000..75_000).contains(&window_ms), "{window_ms} ms");
+    assert_eq!(window(8)[0], closed);
+
+    let log = fs::read_to_string(log).unwrap();
+    assert!(!log.contains("SENTINEL"), "request content in local audit");
+    assert!(!log.contains(&token), "no credentials in local audit");
+    let all_local = records(&service.data);
+    for pair in all_local.windows(2) {
+        assert_eq!(pair[1].1.get("prev_hash"), pair[0].1.get("hash"));
+    }
+    // Everything else in the log is an exporter self-record, none a failure.
+    for (_, record) in &all_local {
+        assert!(
+            SERVICE_ACTIONS.contains(&action(record))
+                || [
+                    "audit_export_attempt",
+                    "audit_export_state_init",
+                    "immudb_state"
+                ]
+                .contains(&action(record)),
+            "unexpected local record {}",
+            action(record)
+        );
+    }
+    println!(
+        "HTTP_SERVICE_VERIFIED database={} runs=2 service_records={} transactions={} timer_window_ms={window_ms} binary=x86_64-unknown-linux-musl",
+        config.database,
+        all.len(),
+        second.tx_id
     );
 }
 

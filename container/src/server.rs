@@ -159,6 +159,16 @@ type BoxedHandler = Box<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>;
 /// A registered route: (HTTP method, path prefix, handler).
 type Route = (String, String, BoxedHandler);
 
+/// Observes each request on the server thread: `begin` before it is read, `end`
+/// once the response was written or abandoned.
+#[cfg(feature = "audit-export")]
+pub trait RequestObserver: Send + Sync {
+    fn begin(&self);
+    /// `route` is the matched [`HttpServer::route_table`] position. `completed`
+    /// is false when the response could not be written in full.
+    fn end(&self, route: Option<usize>, status: u16, completed: bool, elapsed: Duration);
+}
+
 /// Minimal HTTP/1.1 server.
 ///
 /// Routes are matched by exact method and path prefix.
@@ -170,6 +180,8 @@ pub struct HttpServer {
     listener: TcpListener,
     routes: Vec<Route>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(feature = "audit-export")]
+    observer: Option<Arc<dyn RequestObserver>>,
 }
 
 impl HttpServer {
@@ -182,7 +194,28 @@ impl HttpServer {
             listener,
             routes: Vec::new(),
             shutdown,
+            #[cfg(feature = "audit-export")]
+            observer: None,
         })
+    }
+
+    /// Observe every request served from now on.
+    #[cfg(feature = "audit-export")]
+    pub fn set_request_observer(&mut self, observer: Arc<dyn RequestObserver>) {
+        self.observer = Some(observer);
+    }
+
+    #[cfg(all(test, feature = "audit-export"))]
+    pub fn has_request_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    /// Registered `(method, path prefix)` pairs, in route-index order.
+    #[cfg(feature = "audit-export")]
+    pub fn route_table(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.routes
+            .iter()
+            .map(|(method, path, _)| (method.as_str(), path.as_str()))
     }
 
     /// Register a plain function pointer as a route handler.
@@ -229,25 +262,36 @@ impl HttpServer {
     }
 
     fn handle_connection(&self, stream: &mut TcpStream) {
-        let request = match parse_request(stream) {
-            Ok(req) => req,
-            Err(_) => {
-                let _ = HttpResponse::text(400, "Bad Request").write_to(stream);
-                return;
-            }
-        };
-
-        let response = self.dispatch(&request);
-        let _ = response.write_to(stream);
+        #[cfg(feature = "audit-export")]
+        if let Some(observer) = &self.observer {
+            observer.begin();
+            let started = std::time::Instant::now();
+            let (route, status, completed) = self.respond(stream);
+            observer.end(route, status, completed, started.elapsed());
+            return;
+        }
+        self.respond(stream);
     }
 
-    fn dispatch(&self, request: &HttpRequest) -> HttpResponse {
-        for (method, path_prefix, handler) in &self.routes {
+    /// Serve one request. Returns the matched route index, the status and
+    /// whether the whole response was written.
+    fn respond(&self, stream: &mut TcpStream) -> (Option<usize>, u16, bool) {
+        let (route, response) = match parse_request(stream) {
+            Ok(request) => self.dispatch(&request),
+            Err(_) => (None, HttpResponse::text(400, "Bad Request")),
+        };
+        // Read the status first: writing may consume the response.
+        let status = response.status;
+        (route, status, response.write_to(stream).is_ok())
+    }
+
+    fn dispatch(&self, request: &HttpRequest) -> (Option<usize>, HttpResponse) {
+        for (index, (method, path_prefix, handler)) in self.routes.iter().enumerate() {
             if request.method == *method && request.path.starts_with(path_prefix) {
-                return handler(request);
+                return (Some(index), handler(request));
             }
         }
-        HttpResponse::json(404, r#"{"error":"not found"}"#)
+        (None, HttpResponse::json(404, r#"{"error":"not found"}"#))
     }
 }
 
@@ -350,6 +394,75 @@ mod tests {
         assert!(resp.contains("not found"));
 
         shutdown.store(true, Ordering::Relaxed);
+    }
+
+    // --- Request observer (audit-export builds only) ---
+
+    #[cfg(feature = "audit-export")]
+    type Observed = (Option<usize>, u16, bool);
+
+    #[cfg(feature = "audit-export")]
+    struct Recorder(std::sync::mpsc::SyncSender<Option<Observed>>);
+
+    #[cfg(feature = "audit-export")]
+    impl RequestObserver for Recorder {
+        fn begin(&self) {
+            self.0.send(None).unwrap();
+        }
+        fn end(&self, route: Option<usize>, status: u16, completed: bool, _: Duration) {
+            self.0.send(Some((route, status, completed))).unwrap();
+        }
+    }
+
+    #[cfg(feature = "audit-export")]
+    #[test]
+    fn observer_sees_route_index_status_and_abandoned_responses() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server = HttpServer::bind("127.0.0.1:0", shutdown.clone()).unwrap();
+        let (closed, client_closed) = std::sync::mpsc::channel::<()>();
+        let client_closed = std::sync::Mutex::new(client_closed);
+        server.route("GET", "/v1/models/", |_| HttpResponse::text(200, "one"));
+        server.route("GET", "/v1/models", |_| HttpResponse::text(200, "all"));
+        server.route_fn("GET", "/large", move |_| {
+            client_closed.lock().unwrap().recv().unwrap();
+            HttpResponse::text(200, &"x".repeat(16 * 1024 * 1024))
+        });
+        assert_eq!(
+            server.route_table().collect::<Vec<_>>(),
+            [
+                ("GET", "/v1/models/"),
+                ("GET", "/v1/models"),
+                ("GET", "/large")
+            ]
+        );
+        let (sender, seen) = std::sync::mpsc::sync_channel(16);
+        server.set_request_observer(Arc::new(Recorder(sender)));
+        let addr = server.local_addr().unwrap();
+        let running = std::thread::spawn(move || server.run());
+        let next = || {
+            let wait = Duration::from_secs(10);
+            assert_eq!(seen.recv_timeout(wait).unwrap(), None, "begin first");
+            seen.recv_timeout(wait).unwrap().expect("then end")
+        };
+
+        send_raw(addr, "GET /v1/models/m HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (Some(0), 200, true));
+        send_raw(addr, "GET /v1/models HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (Some(1), 200, true));
+        send_raw(addr, "GET /unknown HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (None, 404, true));
+        send_raw(addr, "GARBAGE\r\n\r\n");
+        assert_eq!(next(), (None, 400, true));
+
+        // The client leaves while the handler runs, so the write fails.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /large HTTP/1.1\r\n\r\n").unwrap();
+        drop(stream);
+        closed.send(()).unwrap();
+        assert_eq!(next(), (Some(2), 200, false));
+
+        shutdown.store(true, Ordering::Relaxed);
+        running.join().unwrap();
     }
 
     // --- HttpResponse unit tests ---

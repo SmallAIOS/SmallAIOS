@@ -26,9 +26,12 @@ pub(super) struct DiskFlusher {
     /// Fail the next write after this many bytes reached the file.
     #[cfg(test)]
     pub(super) fail_next_after: Option<usize>,
-    /// Fail the next sync.
+    /// Fail the next sync after a write that succeeded.
     #[cfg(test)]
     pub(super) fail_next_sync: bool,
+    /// Log length at each successful sync: what was durable, and when.
+    #[cfg(test)]
+    pub(super) synced: Vec<u64>,
 }
 
 impl DiskFlusher {
@@ -41,6 +44,8 @@ impl DiskFlusher {
             fail_next_after: None,
             #[cfg(test)]
             fail_next_sync: false,
+            #[cfg(test)]
+            synced: Vec::new(),
         }
     }
 
@@ -52,7 +57,10 @@ impl DiskFlusher {
         }
         let result = self.file.sync_all();
         self.unsynced |= result.is_err();
-        result
+        result?;
+        #[cfg(test)]
+        self.synced.push(self.file.metadata()?.len());
+        Ok(())
     }
 
     fn refuse_unsynced(&self) -> Result<(), FlusherError> {
@@ -68,8 +76,9 @@ impl DiskFlusher {
             self.file.write_all(&line.as_bytes()[..bytes])?;
             return Err(io::Error::other("injected partial write"));
         }
-        self.file.write_all(line.as_bytes())?;
-        self.file.write_all(b"\n")?;
+        // One call: a process killed between two writes would leave a line
+        // without its newline, which the next boot refuses to replay.
+        self.file.write_all(format!("{line}\n").as_bytes())?;
         if immediate {
             self.sync()?;
         }
@@ -413,6 +422,17 @@ mod tests {
                 (head, committed)
             );
         }
+    }
+
+    #[test]
+    fn record_and_newline_reach_the_file_in_one_write() {
+        // A datagram socket keeps the boundary of every write call.
+        let (writer, reader) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut flusher = DiskFlusher::new(File::from(std::os::fd::OwnedFd::from(writer)));
+        flusher.write_line("{}", false).unwrap();
+        let mut buffer = [0; 8];
+        let read = reader.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], b"{}\n");
     }
 
     #[test]

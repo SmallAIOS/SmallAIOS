@@ -30,6 +30,7 @@ mod config_surface;
 mod envelope;
 mod events;
 mod host_identity;
+pub(crate) mod http_audit;
 mod lifecycle;
 mod local_audit;
 mod management;
@@ -60,6 +61,14 @@ pub(crate) fn run_management_console() -> io::Result<()> {
 /// before local audit/identity initialization or exporter resource setup.
 pub(crate) fn start_configured() -> io::Result<Option<management::Management>> {
     management::start_configured(Path::new("/data"))
+}
+
+/// HTTP-mode audit producer (D26), or `None` when export is disabled.
+/// `Management` is private to this module, so the binary goes through here.
+pub(crate) fn http_audit_for(
+    runtime: Option<&management::Management>,
+) -> io::Result<Option<std::sync::Arc<http_audit::HttpAudit>>> {
+    runtime.map(management::Management::http_audit).transpose()
 }
 
 /// Test-only path injection; the normal binary has no data-path override.

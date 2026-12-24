@@ -369,7 +369,7 @@ fn lexical_absolute(path: &Path) -> Result<PathBuf, SessionError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use smallaios_audit_export::immudb::state::{PersistedState, StateStore};
     use smallaios_audit_export::immudb::transport::GrpcTransport;
@@ -433,7 +433,7 @@ mod tests {
         calls
     }
 
-    fn valid_trust(config: &mut Config) {
+    pub(crate) fn valid_trust(config: &mut Config) {
         const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let der = include_bytes!("../../../tls-client/tests/corpus/g01_root.der");
         config.server_pubkey_fingerprint =

@@ -55,8 +55,8 @@ execution or notification delivery is claimed. The sidecar qualification is:
 
 | Step                 | What it does                                                                 |
 |----------------------|------------------------------------------------------------------------------|
-| Runner self-test     | `test_immudb_soak_runner.sh`: offline cleanup regressions, plus a static check that every `docker run` in the soak, tamper and lifecycle runners passes `--user`. |
-| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test and the two entry-limit tests. |
+| Runner self-test     | `test_immudb_soak_runner.sh`: offline cleanup regressions, plus a static check that every `docker run` or `docker create` in the soak, tamper and lifecycle runners passes `--user`. |
+| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test, the two entry-limit tests and the HTTP service test. |
 | Soak runner          | `run_immudb_soak.sh`: 10,000 production records over five minutes, checked by the Rust test and by the pinned upstream `immuclient audit-mode --audit-databases smallaios_audit`, which must verify advancing states. |
 
 TLA+ verification and package coverage use their existing CI jobs; this workflow
@@ -172,7 +172,7 @@ bash container/tests/scripts/run_immudb_lifecycle.sh
 The runner follows the tamper runner's pattern: a private temporary directory,
 generated PKI, a new pinned-image container on a loopback-only port, verified
 TLS readiness, and cleanup traps that stop only its own process group and
-container. It runs three ignored tests, one exact test per Cargo invocation,
+containers. It runs four ignored tests, one exact test per Cargo invocation,
 and requires each to report exactly one passed test and its sanitized marker:
 
 - `production_lifecycle_exports_and_resumes` (in `defaultdb`, as above);
@@ -182,15 +182,40 @@ and requires each to report exactly one passed test and its sanitized marker:
 - `immudb_default_entry_limit_controls`: in another new database, a
   `VerifiableSet` of 1,024 entries commits and 1,025 entries fail with gRPC
   status UNKNOWN (2), which the client classifies as a hard failure, without
-  committing anything or changing the saved anchor.
+  committing anything or changing the saved anchor;
+- `http_service_records_reach_immudb_across_restart`: the HTTP service test
+  below.
 
 immudb v1.11.0 creates each database with a 1,024-entry transaction limit,
 fixed at creation, and the exporter therefore never sends more than 1,024
 records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
-before the soak. All three tests passed locally on 2026-12-23 (macOS, emulated
-linux/amd64 server); no hosted pass is claimed here.
+before the soak. All four tests passed locally on 2026-12-23 (macOS, emulated
+linux/amd64 containers); no hosted pass is claimed here.
+
+### HTTP service records
+
+`http_service_records_reach_immudb_across_restart` does not run the service in
+the test process. The runner builds the real
+`smallaios-container` binary (`x86_64-unknown-linux-musl`, debug profile) and
+creates a second owned container for it, with a private `/data` and no
+capabilities. It shares the immudb server's network namespace. The test enables
+export with the default filters and batching and a new `smallaios_http_service_<hex>`
+database, then runs the service twice over the same `/data`, stopping it with
+SIGTERM each time. It sends real requests: inference on a loaded model, an
+unknown model, and unknown paths.
+
+After each stop, the database must hold exactly the local `container_start`,
+`model_load`, `container_ready`, `http_request_summary` and `container_stop`
+records. The test rebuilds every key and wrapped value itself, checks them
+against each authenticated transaction, and reads the stored values back. The
+prompt, header, path, query and unknown-model sentinels it sent must be absent
+from the local log and from every stored key and value.
+
+The binary has no clock override, so the first run waits for one real 60 s
+summary window. The second run is stopped at once and covers the partial window
+written at shutdown.
 
 ## Five-minute production soak and independent auditor
 
@@ -252,7 +277,7 @@ root-run builder holds read-only, root-owned Go module files; clear it once,
 with `sudo` if needed, before reusing it. Docker Desktop on macOS maps
 bind-mount ownership, so a macOS pass does not prove the Linux behaviour; the
 hosted nightly is the Linux evidence. `test_immudb_soak_runner.sh` fails if any
-`docker run` in the soak, tamper or lifecycle runner lacks `--user`, or if the
+`docker run` or `docker create` in the soak, tamper or lifecycle runner lacks `--user`, or if the
 soak starts `immuclient` without `USER`: the static binary cannot look up a uid
 that the image's passwd file lacks, and exits.
 
@@ -337,8 +362,8 @@ startup tests call the real gate with hostile credential/state/trust paths and
 malformed host identity, confirming that none is opened and no runtime is
 constructed after the permitted bounded config read. The
 `container-audit-runtime-off` CI job (in change-gates, not a required check)
-runs these startup/resource/allocation regressions and the feature-on health
-probe. The 10,000-record E2E and local
+runs these startup/resource/allocation regressions, a disabled HTTP service that
+must record nothing, and the feature-on health probe. The 10,000-record E2E and local
 nightly-runner qualification and controlled disposable-tree corruption test pass
 locally. Production Zenoh publication belongs to `zenoh-telemetry-transport-v1`
 (not yet implemented).

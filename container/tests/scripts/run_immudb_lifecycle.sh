@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Copyright 2026 SmallAIOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Production lifecycle and immudb entry-limit E2E against a NEW owned local
-# server. Never targets an existing server or database. Raw logs, generated
+# Production lifecycle, immudb entry-limit and HTTP service E2E against a NEW
+# owned local server. Never targets an existing server or database. Raw logs, generated
 # keys and tokens stay in the private run directory and must never be
 # uploaded; only this script's sanitized stdout is a public report.
 set -euo pipefail
@@ -13,7 +13,9 @@ run_root=$(mktemp -d "${TMPDIR:-/tmp}/smallaios-audit-lifecycle.XXXXXXXX")
 run_root=$(cd "$run_root" && pwd -P)
 id=$(basename "$run_root" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')
 name="smallaios-audit-lifecycle-$id"
+service_name="smallaios-audit-http-$id"
 started=false
+service_created=false
 test_pid=
 cleanup() {
   if [[ -n "$test_pid" ]]; then
@@ -25,6 +27,7 @@ cleanup() {
     if kill -0 -- "-$test_pid" 2>/dev/null; then kill -KILL -- "-$test_pid" 2>/dev/null || true; fi
     wait "$test_pid" 2>/dev/null || true
   fi
+  if "$service_created"; then docker stop --time 10 "$service_name" >/dev/null 2>&1 || true; fi
   if "$started"; then docker stop --time 10 "$name" >/dev/null 2>&1 || true; fi
   printf 'Private lifecycle fixture retained (do not upload): %s\n' "$run_root"
 }
@@ -37,7 +40,14 @@ for tool in docker cargo "$openssl_bin" python3; do command -v "$tool" >/dev/nul
 if ! "$openssl_bin" s_client -help 2>&1 | grep -- '-verify_hostname' >/dev/null; then
   fail 'OpenSSL hostname verification required (SMALLAIOS_SOAK_OPENSSL may select OpenSSL 3)'
 fi
-mkdir "$run_root/pki" "$run_root/server"
+mkdir "$run_root/pki" "$run_root/server" "$run_root/http-data" "$run_root/http-models"
+# The HTTP service test runs the real binary, whose data directory is always
+# /data: a static Linux build, linked by the toolchain's own linker.
+cd "$repo"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked \
+  -p smallaios-container --bin smallaios-container --no-default-features --features audit-export \
+  --target x86_64-unknown-linux-musl >"$run_root/service-build.log" 2>&1 || fail 'HTTP service build'
+cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/debug/smallaios-container" "$run_root/smallaios-container"
 "$openssl_bin" ecparam -name prime256v1 -genkey -noout -out "$run_root/pki/ca-key.pem"
 "$openssl_bin" req -new -x509 -sha256 -days 2 -key "$run_root/pki/ca-key.pem" \
   -out "$run_root/pki/ca.pem" -subj '/CN=SmallAIOS lifecycle test CA' \
@@ -69,7 +79,7 @@ printf 'LIFECYCLE_FIXTURE source_commit=f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc
 # -w /native gives the server a writable working directory.
 started=true
 docker run -d --name "$name" --platform linux/amd64 --user "$(id -u):$(id -g)" \
-  --label "smallaios.disposable-lifecycle=$id" -w /native -p 127.0.0.1::3322 \
+  --label "smallaios.disposable-lifecycle=$id" -w /native -p 127.0.0.1::3322 -p 127.0.0.1::8080 \
   --mount "type=bind,src=$run_root/pki,dst=/pki,readonly" \
   --mount "type=bind,src=$run_root/server,dst=/native" "$SERVER_IMAGE" \
   --certificate /pki/server.pem --pkey /pki/server-key.pem --signingKey /pki/signing-key.pem \
@@ -92,7 +102,21 @@ sys.exit(result.returncode)' "$openssl_bin" s_client -connect "127.0.0.1:$SMALLA
   sleep 1
 done
 "$ready" || fail 'verified TLS readiness timeout'
-cd "$repo"
+# Created here, started and stopped by its test. It shares the server's network
+# namespace, so immudb is on its localhost and its HTTP port is published above.
+# The pinned server image only provides a root filesystem already on this host.
+service_created=true
+docker create --name "$service_name" --platform linux/amd64 --user "$(id -u):$(id -g)" \
+  --label "smallaios.disposable-lifecycle=$id" --network "container:$name" --read-only --cap-drop ALL \
+  --mount "type=bind,src=$run_root/smallaios-container,dst=/smallaios-container,readonly" \
+  --mount "type=bind,src=$run_root/http-data,dst=/data" \
+  --mount "type=bind,src=$run_root/http-models,dst=/models,readonly" \
+  -e SMALLAIOS_PORT=8080 --entrypoint /smallaios-container "$SERVER_IMAGE" \
+  >"$run_root/service.id" 2>"$run_root/service-create.log" || fail 'new owned HTTP service container'
+SMALLAIOS_AUDIT_HTTP_PORT=$(docker port "$name" 8080/tcp | awk -F: '/^127.0.0.1:/ {print $NF}')
+[[ "$SMALLAIOS_AUDIT_HTTP_PORT" =~ ^[0-9]+$ ]] || fail 'loopback-only HTTP port'
+export SMALLAIOS_AUDIT_HTTP_PORT SMALLAIOS_AUDIT_HTTP_CONTAINER="$service_name"
+export SMALLAIOS_AUDIT_HTTP_DATA="$run_root/http-data" SMALLAIOS_AUDIT_HTTP_MODELS="$run_root/http-models"
 # One exact ignored test per invocation, in its own process group so cleanup
 # can stop it. The lifecycle test uses defaultdb; each entry-limit test
 # creates its own new database, so the order is fixed but not load-bearing.
@@ -111,5 +135,6 @@ run_exact() {
 run_exact production_lifecycle_exports_and_resumes 'native TLS lifecycle verified: '
 run_exact production_batches_respect_server_entry_limit 'ENTRY_SPLIT_VERIFIED '
 run_exact immudb_default_entry_limit_controls 'ENTRY_LIMIT_VERIFIED '
+run_exact http_service_records_reach_immudb_across_restart 'HTTP_SERVICE_VERIFIED '
 test "$(docker inspect -f '{{.State.Running}}' "$name")" = true || fail 'server exited during the tests'
-printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 server_platform=linux/amd64\n'
+printf 'LIFECYCLE_PASS lifecycle=1 entry_split=1 entry_limit=1 http_service=1 server_platform=linux/amd64\n'

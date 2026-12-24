@@ -190,6 +190,12 @@ impl Running {
             .map_err(|_| io::Error::other("export status poisoned"))
     }
 
+    /// Live status shared with the HTTP-mode producer. Never lock it while
+    /// holding the ring guard.
+    pub(super) fn status_handle(&self) -> Arc<Mutex<RuntimeStatus>> {
+        Arc::clone(&self.status)
+    }
+
     /// Stop dispatching, detach the tap and join the worker. An issued RPC may
     /// finish first. The transport ends each RPC and each handshake after two
     /// minutes (`transport::RPC_DEADLINE`), so a peer cannot block this join
