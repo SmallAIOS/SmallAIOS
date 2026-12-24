@@ -131,10 +131,14 @@ impl Clock for MonotonicClock {
 }
 
 fn random_salt() -> io::Result<[u8; 16]> {
-    let mut bytes = [0; 16];
+    let mut bytes = Vec::with_capacity(16);
     // The host OS CSPRNG is mandatory. No timestamp/PRNG fallback is allowed.
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes)
+    File::open("/dev/urandom")?
+        .take(16)
+        .read_to_end(&mut bytes)?;
+    bytes
+        .try_into()
+        .map_err(|_| io::Error::other("short read from the system random source"))
 }
 
 fn runtime_params() -> io::Result<Argon2idParams> {
@@ -212,7 +216,9 @@ pub(crate) fn run<H: CommandHandler>(handler: &mut H) -> io::Result<()> {
     )?;
     validate_users(&users)?;
     let salt = random_salt()?;
-    let dummy_phc = password_hash(b"unknown-user dummy password", &salt, params);
+    // Unknown users are checked against this hash so that they cost as much as
+    // known ones. Nobody knows its password: it is random and never kept.
+    let dummy_phc = password_hash(&random_salt()?, &salt, params);
     let mut table = SessionTable::new();
     run_loop(
         &mut source,
@@ -249,6 +255,9 @@ fn bootstrap<S: ConsoleSource, K: ConsoleSink, W: AtomicWriter>(
 }
 
 fn validate_users(users: &[ShadowEntry]) -> io::Result<()> {
+    // Only well-formedness matters below, so the probe is random and the result
+    // of the comparison is ignored.
+    let probe = random_salt()?;
     for (index, user) in users.iter().enumerate() {
         if user.username.len() > smallaios_kernel::auth::MAX_USERNAME_LEN
             || user.username.bytes().any(|b| b.is_ascii_control())
@@ -262,7 +271,7 @@ fn validate_users(users: &[ShadowEntry]) -> io::Result<()> {
         }
         // The shadow parser checks PHC shape only. The real Argon2 parser
         // rejects invalid versions, parameters and encodings before login.
-        argon2id_verify(b"shadow validation", &user.phc)
+        argon2id_verify(&probe, &user.phc)
             .map_err(|_| io::Error::other("corrupt shadow: malformed Argon2id PHC"))?;
     }
     Ok(())
@@ -783,5 +792,7 @@ fn change_password<
     result
 }
 
+#[cfg(test)]
+mod console_test_vectors;
 #[cfg(test)]
 mod tests;

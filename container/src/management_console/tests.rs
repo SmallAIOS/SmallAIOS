@@ -1,6 +1,7 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::console_test_vectors::*;
 use super::*;
 use smallaios_auth::atomic_write::TestAtomicWriter;
 use std::cell::Cell;
@@ -19,7 +20,7 @@ fn params() -> Argon2idParams {
 fn account(name: &str, role: Role, must_change: bool) -> ShadowEntry {
     ShadowEntry {
         username: name.into(),
-        phc: password_hash(b"old-password", &[7; 16], params()),
+        phc: password_hash(OLD_PASSWORD, &ACCOUNT_SALT, params()),
         role,
         flags: if must_change {
             FLAG_MUST_CHANGE_PASSWORD
@@ -195,7 +196,7 @@ fn exercise(
         handler,
         clock,
         params(),
-        &password_hash(b"dummy", &[8; 16], params()),
+        &password_hash(DUMMY_PASSWORD, &DUMMY_SALT, params()),
         policy,
     )
 }
@@ -309,7 +310,7 @@ fn reusable_login_session_is_bound_to_original_shadow_account_index() {
         &mut LockoutMap::new(),
         &LockoutSource::Tty,
         0,
-        &password_hash(b"dummy", &[8; 16], params()),
+        &password_hash(DUMMY_PASSWORD, &DUMMY_SALT, params()),
     );
     let LoginOutcome::Authenticated { session_id, .. } = outcome else {
         panic!("expected real password login");
@@ -361,7 +362,7 @@ fn must_change_blocks_handler_until_atomic_password_rotation_succeeds() {
     assert_eq!(handler.commands.len(), 1);
     assert_eq!(handler.commands[0].3, "audit-export status");
     assert_eq!(users[0].flags & FLAG_MUST_CHANGE_PASSWORD, 0);
-    assert!(argon2id_verify(b"new-password", &users[0].phc).unwrap());
+    assert!(argon2id_verify(NEW_PASSWORD, &users[0].phc).unwrap());
     let persisted = smallaios_auth::shadow::parse_file(
         std::str::from_utf8(&writer.read(TEST_PATH).unwrap()).unwrap(),
     )
@@ -474,7 +475,7 @@ fn first_boot_uses_real_helper_and_persists_only_root_after_confirmation() {
         TEST_PATH,
         None,
         params(),
-        [19; 16],
+        FIRST_BOOT_SALT,
         100,
     )
     .unwrap();
@@ -482,7 +483,7 @@ fn first_boot_uses_real_helper_and_persists_only_root_after_confirmation() {
     assert_eq!(users[0].username, "root");
     assert_eq!(users[0].role, Role::Root);
     assert_eq!(users[0].flags, 0);
-    assert!(argon2id_verify(b"chosen-password", &users[0].phc).unwrap());
+    assert!(argon2id_verify(CHOSEN_PASSWORD, &users[0].phc).unwrap());
     assert_eq!(
         writer.read(TEST_PATH).unwrap(),
         serialize_file(&users).as_bytes()
@@ -502,7 +503,7 @@ fn corrupt_shadow_is_not_reinitialized() {
         TEST_PATH,
         Some(b"not shadow"),
         params(),
-        [19; 16],
+        FIRST_BOOT_SALT,
         100
     )
     .is_err());
@@ -642,7 +643,7 @@ fn password_change_with_uncertain_durability_says_the_new_password_may_be_active
             &mut handler,
             &clock,
             params(),
-            &password_hash(b"dummy", &[9; 16], params()),
+            &password_hash(DUMMY_PASSWORD, &DUMMY_SALT, params()),
             IdlePolicy::defaults(),
         )
         .unwrap_err()
