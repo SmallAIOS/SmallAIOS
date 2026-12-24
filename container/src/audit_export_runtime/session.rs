@@ -10,7 +10,8 @@
 
 use super::reconnect::ReconnectingTransport;
 use super::transport::{
-    connect_immudb, load_trust_store, parse_endpoint, parse_fingerprint, TlsGrpcTransport,
+    connect_immudb, load_trust_store, parse_endpoint, parse_fingerprint, ImmudbStream,
+    TlsGrpcTransport,
 };
 use super::{
     load_keyfile, validate_sensitive_file, FilesystemStateStore, RuntimeError, SecureDirectory,
@@ -20,7 +21,6 @@ use smallaios_audit_export::immudb::client::{ClientError, ImmudbClient};
 use smallaios_audit_export::immudb::state::{StateStore, StateStoreError};
 use smallaios_audit_export::immudb::transport::TransportError;
 use smallaios_audit_export::immudb::verified_write::{verify_saved_anchor, VerifiedWriter};
-use smallaios_tls_client::std_io::TcpTlsStream;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::net::Ipv6Addr;
@@ -28,7 +28,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-type Connection = TlsGrpcTransport<TcpTlsStream>;
+type Connection = TlsGrpcTransport<ImmudbStream>;
 type Factory = Box<dyn FnMut() -> Result<Connection, TransportError> + Send>;
 pub(super) type SessionTransport = ReconnectingTransport<Connection, Factory>;
 pub(super) type SessionWriter<'a> = VerifiedWriter<'a, SessionTransport, FilesystemStateStore>;
@@ -183,7 +183,7 @@ fn connection_factory(
     mut config: Config,
     endpoints: Vec<String>,
     authorities: Vec<String>,
-    mut connect: impl FnMut(&Config) -> Result<TcpTlsStream, TransportError> + Send + 'static,
+    mut connect: impl FnMut(&Config) -> Result<ImmudbStream, TransportError> + Send + 'static,
 ) -> Factory {
     let mut index = 0;
     Box::new(move || {

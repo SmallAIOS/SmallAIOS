@@ -54,10 +54,11 @@ use smallaios_net::http2::{
 };
 use smallaios_tls_client as tls_client;
 use std::io::{self, Read, Write};
-use std::time::Duration;
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 use tls_client::cert::verify::TrustStoreVerifier;
 use tls_client::handshake::driver::ClientConfig;
-use tls_client::std_io::{TcpTlsStream, TlsTimeouts};
+use tls_client::std_io::{TcpTlsStream, TlsStream, TlsTimeouts};
 use tls_client::trust::TrustStore;
 use tls_client::TlsClientError;
 
@@ -87,10 +88,101 @@ const TLS_TIMEOUTS: TlsTimeouts = TlsTimeouts {
     write: Duration::from_secs(30),
 };
 
+/// Longest one TLS handshake or one unary RPC may take in total.
+///
+/// [`TLS_TIMEOUTS`] bounds each socket read and write, so a peer that keeps
+/// sending something (HTTP/2 PING frames, single bytes) could hold an RPC open
+/// forever, and with it `Running::stop`, which joins the worker thread.
+///
+/// Two minutes does not cut off a legitimate slow reply. A server that is
+/// silent for 30 seconds already fails the read timeout, which leaves at least
+/// 90 seconds to move the request. The largest one is 4 MiB, so it needs an
+/// uplink of about 0.4 Mbit/s; the default 100-record batch needs a tenth of
+/// that. An RPC cut off here is retried like any other timeout.
+///
+/// One exporter operation makes at most three RPCs over one new connection.
+const RPC_DEADLINE: Duration = Duration::from_secs(120);
+
+/// A TCP socket whose reads and writes all end by one deadline.
+///
+/// It sits below TLS because the TLS stream itself loops on the socket until
+/// it has a complete record.
+pub struct DeadlineSocket {
+    sock: TcpStream,
+    deadline: Instant,
+    /// Timeouts currently installed on `sock`.
+    read_timeout: Duration,
+    write_timeout: Duration,
+}
+
+impl DeadlineSocket {
+    /// `sock` must already carry the timeouts of [`TLS_TIMEOUTS`].
+    fn new(sock: TcpStream, deadline: Instant) -> Self {
+        Self {
+            sock,
+            deadline,
+            read_timeout: TLS_TIMEOUTS.read,
+            write_timeout: TLS_TIMEOUTS.write,
+        }
+    }
+
+    /// Time the next socket call may block, at most `limit`.
+    fn budget(&self, limit: Duration) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left.min(limit))
+    }
+}
+
+/// Report a socket timeout that the deadline had `shortened` as `TimedOut`.
+fn deadline_error(error: io::Error, shortened: bool) -> io::Error {
+    if shortened && error.kind() == io::ErrorKind::WouldBlock {
+        io::ErrorKind::TimedOut.into()
+    } else {
+        error
+    }
+}
+
+impl Read for DeadlineSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let timeout = self.budget(TLS_TIMEOUTS.read)?;
+        if timeout != self.read_timeout {
+            self.sock.set_read_timeout(Some(timeout))?;
+            self.read_timeout = timeout;
+        }
+        let shortened = timeout < TLS_TIMEOUTS.read;
+        self.sock
+            .read(buf)
+            .map_err(|e| deadline_error(e, shortened))
+    }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let timeout = self.budget(TLS_TIMEOUTS.write)?;
+        if timeout != self.write_timeout {
+            self.sock.set_write_timeout(Some(timeout))?;
+            self.write_timeout = timeout;
+        }
+        let shortened = timeout < TLS_TIMEOUTS.write;
+        self.sock
+            .write(buf)
+            .map_err(|e| deadline_error(e, shortened))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// The exporter's production connection.
+pub type ImmudbStream = TlsStream<DeadlineSocket>;
+
 /// Post-handshake TLS read/write contract.
 ///
-/// The production implementor is
-/// [`tls_client::std_io::TcpTlsStream`]; see the `impl` below.
+/// The production implementor is [`ImmudbStream`]; see the `impl` below.
 ///
 /// Implementors guarantee:
 /// - TLS 1.3 minimum on the wire (TLS 1.2 and below MUST be
@@ -107,6 +199,21 @@ pub trait TlsStreamLike: Read + Write {
     /// underlying transport. After `close`, no further reads
     /// or writes are valid.
     fn close(&mut self) -> io::Result<()>;
+
+    /// Fail every read and write from `deadline` on with `TimedOut`, even if
+    /// the peer keeps sending. The default ignores it: a stream without this
+    /// method has no bound on a whole RPC.
+    fn set_deadline(&mut self, _deadline: Instant) {}
+}
+
+impl TlsStreamLike for ImmudbStream {
+    fn close(&mut self) -> io::Result<()> {
+        ImmudbStream::close(self)
+    }
+
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.get_mut().deadline = deadline;
+    }
 }
 
 /// Bridge the `tls-client` data-phase stream onto the transport's
@@ -352,7 +459,8 @@ pub(super) fn load_trust_store(config: &Config) -> Result<TrustStore, TransportE
 /// endpoint that accepts the TCP connection and then goes silent
 /// fails on the read deadline and is retried under the operator's
 /// `backoff_*_ms` policy, rather than wedging the export pipeline.
-pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
+/// [`RPC_DEADLINE`] bounds the handshake as a whole.
+pub fn connect_immudb(config: &Config) -> Result<ImmudbStream, TransportError> {
     let (host, port) = parse_endpoint(&config.endpoint)?;
 
     let trust = load_trust_store(config)?;
@@ -364,8 +472,10 @@ pub fn connect_immudb(config: &Config) -> Result<TcpTlsStream, TransportError> {
         require_pqc: config.require_pqc,
     };
 
-    TcpTlsStream::connect_with_timeouts(host, port, client_config, &verifier, TLS_TIMEOUTS)
-        .map_err(map_tls_error)
+    ImmudbStream::connect_wrapped(host, port, client_config, &verifier, TLS_TIMEOUTS, |sock| {
+        DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE)
+    })
+    .map_err(map_tls_error)
 }
 
 /// One client-side gRPC connection backed by a single
@@ -378,6 +488,7 @@ pub struct TlsGrpcTransport<S: TlsStreamLike> {
     inbound_max_message_len: u32,
     send_window: i64,
     peer_initial_window: i64,
+    rpc_deadline: Duration,
 }
 
 impl<S: TlsStreamLike> TlsGrpcTransport<S> {
@@ -393,6 +504,7 @@ impl<S: TlsStreamLike> TlsGrpcTransport<S> {
             inbound_max_message_len: DEFAULT_MAX_MESSAGE_LEN,
             send_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
             peer_initial_window: i64::from(DEFAULT_INITIAL_WINDOW_SIZE),
+            rpc_deadline: RPC_DEADLINE,
         }
     }
 
@@ -773,6 +885,7 @@ impl<S: TlsStreamLike> GrpcTransport for TlsGrpcTransport<S> {
         if body.len() > DEFAULT_MAX_MESSAGE_LEN as usize + PREFIX_LEN {
             return Err(TransportError::Http2);
         }
+        self.stream.set_deadline(Instant::now() + self.rpc_deadline);
         self.send_preface().map_err(map_io)?;
 
         let stream_id = self.allocate_stream_id();
@@ -1598,6 +1711,130 @@ mod tests {
         rec.resize(5 + len, 0);
         sock.read_exact(&mut rec[5..]).unwrap();
         rec
+    }
+
+    /// Accept one connection, finish the handshake, read the four request
+    /// records and hand the connection to `reply`.
+    fn serve_rpc(
+        reply: impl FnOnce(&mut std::net::TcpStream, &mut harness::ServerFlight) + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_nodelay(true).unwrap();
+            let hello = read_tls_record(&mut sock);
+            let mut flight = harness::server_respond(
+                &hello,
+                tls_client::record::CipherSuite::ChaCha20Poly1305Sha256,
+                &harness::server_cert_ed25519(),
+                harness::ServerFlightOptions::default(),
+            );
+            sock.write_all(&flight.records).unwrap();
+            let finished = read_tls_record(&mut sock);
+            flight.complete(&finished).unwrap();
+            for _ in 0..4 {
+                let record = read_tls_record(&mut sock);
+                flight.open_app_record(&record).unwrap();
+            }
+            reply(&mut sock, &mut flight);
+        });
+        (port, server)
+    }
+
+    /// The production stream type, with a short whole-RPC deadline.
+    fn deadline_client(port: u16, rpc_deadline: Duration) -> TlsGrpcTransport<ImmudbStream> {
+        let kp = harness::server_cert_ed25519();
+        let stream = ImmudbStream::connect_wrapped(
+            "127.0.0.1",
+            port,
+            ClientConfig {
+                require_alpn_h2: true,
+                server_name: None,
+                require_pqc: false,
+            },
+            &harness::harness_verifier(&kp),
+            TLS_TIMEOUTS,
+            |sock| DeadlineSocket::new(sock, Instant::now() + RPC_DEADLINE),
+        )
+        .unwrap();
+        let mut transport = TlsGrpcTransport::new(stream, "127.0.0.1:3322");
+        transport.rpc_deadline = rpc_deadline;
+        transport
+    }
+
+    const PING: [u8; 8] = *b"stallrpc";
+
+    /// Regression: neither peer ever lets a socket read time out, so only the
+    /// whole-RPC deadline ends the call.
+    #[test]
+    fn peer_that_keeps_the_connection_busy_cannot_outlast_the_rpc_deadline() {
+        let deadline = Duration::from_millis(300);
+        for pings in [true, false] {
+            let (port, server) = serve_rpc(move |sock, flight| {
+                // Runs until the client hangs up, or fails the test after 10 s.
+                let started = Instant::now();
+                let ping = smallaios_net::http2::frame::build_ping(false, PING);
+                // One TLS record sent byte by byte never completes in time.
+                let slow = if pings {
+                    Vec::new()
+                } else {
+                    flight.seal_app_record(&[0; 16_000]).unwrap()
+                };
+                for step in 0.. {
+                    let sent = if pings {
+                        let record = flight.seal_app_record(&ping).unwrap();
+                        sock.write_all(&record)
+                    } else {
+                        sock.write_all(&slow[step..=step])
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(10), "still open");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let mut client = deadline_client(port, deadline);
+            let started = Instant::now();
+            assert_eq!(
+                client.unary_call("/slow", &[], b"ping").unwrap_err(),
+                TransportError::Timeout
+            );
+            let elapsed = started.elapsed();
+            assert!(elapsed >= deadline / 2, "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn slow_reply_within_the_rpc_deadline_succeeds_and_each_rpc_gets_a_new_one() {
+        let (port, server) = serve_rpc(|sock, flight| {
+            for stream_id in [1, 3] {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let ping = smallaios_net::http2::frame::build_ping(true, PING);
+                    let record = flight.seal_app_record(&ping).unwrap();
+                    sock.write_all(&record).unwrap();
+                }
+                let reply = canned_unary_response(stream_id, b"pong", "0");
+                let record = flight.seal_app_record(&reply).unwrap();
+                sock.write_all(&record).unwrap();
+            }
+            // Hold the connection open until the client is done.
+            let _ = std::io::copy(sock, &mut std::io::sink());
+        });
+        let mut client = deadline_client(port, RPC_DEADLINE);
+        for _ in 0..2 {
+            let reply = client.unary_call("/slow", &[], b"ping").unwrap();
+            assert_eq!(reply.body, b"pong");
+            let left = client.stream.get_mut().deadline - Instant::now();
+            assert!(left > RPC_DEADLINE - Duration::from_secs(60), "{left:?}");
+        }
+        drop(client);
+        server.join().unwrap();
     }
 
     /// Task 8.3: full TLS 1.3 handshake + gRPC unary round-trip

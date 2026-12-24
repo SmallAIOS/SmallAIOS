@@ -786,7 +786,8 @@ Loader rules inherit from `mgmt-config-layout`:
 
 Approved by the user: `buffer_bytes` may change only while the exporter
 is disabled. Disabling detaches its tap, stops further dispatch, lets an
-already-issued operation finish, and discards the remaining in-memory
+already-issued operation finish (each RPC is cut off after two minutes, so a
+peer that keeps the connection busy cannot block the join), and discards the remaining in-memory
 export backlog; the durable local audit log is retained. Re-enabling creates
 one reservoir of the new capacity. This never creates a second pending queue
 or pauses audit producers to copy a live reservoir. Batch size, interval and

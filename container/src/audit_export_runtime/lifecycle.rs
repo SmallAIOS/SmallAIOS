@@ -188,6 +188,10 @@ impl Running {
             .map_err(|_| io::Error::other("export status poisoned"))
     }
 
+    /// Stop dispatching, detach the tap and join the worker. An issued RPC may
+    /// finish first. The transport ends each RPC and each handshake after two
+    /// minutes (`transport::RPC_DEADLINE`), so a peer cannot block this join
+    /// forever; the join stays so that state ownership is never reused early.
     pub(super) fn stop(&mut self) -> io::Result<()> {
         if self.thread.is_none() {
             return Ok(());
