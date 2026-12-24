@@ -1,3 +1,7 @@
+## Purpose
+
+Defines how the audit exporter takes committed records from the local audit ring, batches and retries them, and halts or resumes export. The audit producer never blocks and no record is acknowledged before its remote state is verified and saved.
+
 ## ADDED Requirements
 
 ### Requirement: Audit ring fan-out tap
@@ -104,7 +108,11 @@ The buffer SHALL emit a `audit_export_overflow` record back into the audit ring 
 
 ### Requirement: Exponential backoff on transport failure
 
-On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or connection-level errors, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success. A TLS version, certificate, pin or PQC policy failure is not a connection-level error: it SHALL halt export with `audit_export_proof_failure`.
+On gRPC `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, or a connection-level error, the exporter SHALL apply exponential backoff with an initial delay of `backoff_initial_ms` (default 10,000) and a cap of `backoff_cap_ms` (default 300,000). The delay SHALL double on each consecutive failure and reset on the first success.
+
+The connection-level errors are: a connect failure; a socket error or timeout; the peer closing the connection; an interrupted TLS handshake (the peer closes, sends an alert other than `protocol_version`, or breaks the handshake message sequence); an HTTP/2 GOAWAY with any error code; and a reset of the request's own stream. They SHALL back off whenever they occur, including while the connection is idle between batches or before a request is completely sent.
+
+A failure of the TLS version, certificate, pin or PQC policy, or of record or Finished authentication, is not a connection-level error. It SHALL halt export with `audit_export_proof_failure`, during and after the handshake. An HTTP/2 framing violation SHALL halt export with `audit_export_decode_failure`.
 
 `UNAUTHENTICATED` and `PERMISSION_DENIED` SHALL NOT trigger retries. The exporter SHALL emit one `audit_export_attempt` record with `code = -EACCES` and `extra.grpc_status` when it halts, then one `audit_export_attempt` record with `code = -EACCES` per minute, and SHALL NOT attempt new batches until the token file changes or the configuration is reloaded.
 
@@ -123,6 +131,34 @@ These rules SHALL apply to a gRPC status whether it arrives in trailers after a 
 - **THEN** the exporter SHALL NOT retry
 - **AND** SHALL emit one `audit_export_attempt code = -EACCES` record per minute
 - **AND** SHALL resume only when the token file changes or the config is reloaded
+
+#### Scenario: Lost connection backs off
+- **WHEN** the peer closes the connection during the TLS handshake, sends GOAWAY, or resets the request's stream
+- **THEN** the exporter SHALL back off and keep every pending record
+- **AND** SHALL NOT append `audit_export_proof_failure` or `audit_export_decode_failure`
+
+#### Scenario: Forged record halts
+- **WHEN** a TLS record fails authentication on an established connection
+- **THEN** the exporter SHALL halt with `audit_export_proof_failure` and SHALL NOT retry
+
+### Requirement: Resume after a token file change
+
+After an authorization halt (`UNAUTHENTICATED`, `PERMISSION_DENIED` or an unusable token file) or an `audit_export_decode_failure` halt, a change of the configured token file SHALL resume export without a restart or configuration write. The exporter SHALL then load the new token and authenticate the saved state against the server again before it sends any record. Pending records SHALL keep their order, keys and values, subject only to the buffer's drop-oldest limit. While the token file is unchanged, the exporter SHALL NOT retry by itself, and it SHALL NOT interpret the server's error message.
+
+A token file change SHALL NOT clear an `audit_export_proof_failure` or `audit_export_rollback_suspected` halt.
+
+#### Scenario: Restarted immudb no longer knows the token
+- **WHEN** immudb v1.11.0 restarts, forgets its login sessions and answers the old token with gRPC status 2
+- **THEN** the exporter SHALL halt with `audit_export_decode_failure` and `extra.grpc_status = 2`
+- **AND** when the operator replaces the token file with a valid new token, it SHALL authenticate the saved state again and then send the pending records with unchanged keys and values
+
+#### Scenario: Cause was not the token
+- **WHEN** the token file changes after a decode-failure halt whose cause remains
+- **THEN** the exporter SHALL halt again without acknowledging any pending record
+
+#### Scenario: Token change does not clear a verification halt
+- **WHEN** the exporter is halted by `audit_export_proof_failure` or `audit_export_rollback_suspected` and the token file changes
+- **THEN** it SHALL stay halted and SHALL NOT send any request
 
 ### Requirement: Self-feedback loop prevention
 

@@ -1,3 +1,7 @@
+## Purpose
+
+Defines the in-process snapshot that pairs the local audit chain head with the latest verified immudb state, so that the two logs can be checked against each other.
+
 ## ADDED Requirements
 
 ### Requirement: Dual fingerprint snapshot

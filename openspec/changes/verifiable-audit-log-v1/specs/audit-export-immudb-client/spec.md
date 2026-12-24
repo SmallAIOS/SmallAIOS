@@ -26,7 +26,7 @@ Malformed, duplicate and post-handshake requests SHALL be rejected; immudb
 
 ### Requirement: Clean-room immudb gRPC client over HTTP/2 + TLS 1.3
 
-The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library. The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, PRIORITY frames and dynamic-table HPACK on the inbound side. A trailers-only response (one HEADERS frame with `END_STREAM`) SHALL be accepted and its `grpc-status` applied like a trailing one; without an error status it SHALL fail as a decode error.
+The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library. The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, PRIORITY frames and dynamic-table HPACK on the inbound side. A trailers-only response (one HEADERS frame with `END_STREAM`) SHALL be accepted and its `grpc-status` applied like a trailing one; without an error status it SHALL fail as a decode error. A complete trailers-only response SHALL also be applied when it arrives before the request is completely sent; the client SHALL then send no more of that request.
 
 The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc`. The protobuf message subset SHALL be hand-written from a checked-in `schema.proto` snapshot whose source commit SHA is recorded in `audit-export/vendor/IMMUDB_SCHEMA_SHA`.
 
@@ -50,6 +50,11 @@ The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c0
 - **WHEN** the server answers an RPC with one HEADERS frame carrying `END_STREAM` and `grpc-status: 14`
 - **THEN** the exporter SHALL treat it as gRPC `UNAVAILABLE` and back off
 - **AND** SHALL NOT append `audit_export_decode_failure`
+
+#### Scenario: Early trailers-only response ends the request
+- **WHEN** the server sends a complete trailers-only response with `grpc-status: 14` while a large request still waits for flow control
+- **THEN** the client SHALL send no further DATA for that request
+- **AND** the exporter SHALL treat the response as gRPC `UNAVAILABLE` and back off
 
 ### Requirement: Immudb `verifiableSet` write path
 
@@ -115,6 +120,21 @@ Any verification step that fails SHALL cause the exporter to halt, emit an `audi
 - **WHEN** a server presents a valid TLS chain but its state-signing key does not match `verification.state_signing_pubkey_fingerprint`
 - **THEN** state verification SHALL fail with a signing-key fingerprint mismatch
 - **AND** no new state SHALL be persisted
+
+### Requirement: Re-authentication after a transport failure
+
+After an RPC fails without a complete response, the exporter SHALL NOT send any record until it has fetched `currentState` again and authenticated it as at startup: a valid signature by the pinned key, and a state equal to the saved state or a verified extension of it. A server state older than the newest one already authenticated in this process SHALL be treated as a suspected rollback. The records still pending SHALL then be sent with unchanged keys and values, and `proveSinceTx` from the saved state. If the failed request was in fact committed, the server stores a second, identical revision under the same keys.
+
+#### Scenario: Reply lost after commit
+- **WHEN** the server commits a batch but the connection is lost before its reply arrives
+- **THEN** the exporter SHALL authenticate the server's newer state against the saved state before it sends any record
+- **AND** SHALL resend the pending records with unchanged keys and values
+- **AND** SHALL acknowledge them only after the retry's own reply is verified and its state saved
+
+#### Scenario: Server lost history during the outage
+- **WHEN** the first `currentState` after a transport failure reports a lower `txId` than the saved state
+- **THEN** the exporter SHALL halt with `audit_export_rollback_suspected`
+- **AND** SHALL NOT send any record to that server
 
 ### Requirement: Cold-start rollback detection
 

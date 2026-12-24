@@ -42,7 +42,7 @@ The loader SHALL refuse to read any of these files whose mode is laxer than decl
 
 ### Requirement: Token contents never enter audit records
 
-The management surface SHALL NOT read, write or record the contents of `/data/audit_export/immudb.token`. An operator replaces that file directly, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings, never file contents.
+No management command SHALL accept, print, write or record the contents of `/data/audit_export/immudb.token`, and `audit-export status` SHALL NOT read the file. Only the exporter's keyfile loader SHALL read it. An operator replaces that file directly, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings, never file contents.
 
 #### Scenario: Token rotation leaves no token in the audit log
 - **WHEN** an operator replaces `/data/audit_export/immudb.token`

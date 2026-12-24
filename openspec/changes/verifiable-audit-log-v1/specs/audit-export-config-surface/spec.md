@@ -1,3 +1,7 @@
+## Purpose
+
+Defines the exporter's configuration file, token keyfile and saved-state file, and the role-gated console commands and startup rules that control export.
+
 ## ADDED Requirements
 
 ### Requirement: `/data/audit_export/immudb.toml` schema
@@ -84,7 +88,7 @@ The TLS pin retains the certificate-anchor meaning established by `tls-tcp-clien
 
 The bearer-mode authentication token SHALL be stored at `/data/audit_export/immudb.token` with mode 0600 and owned by kernel. The file SHALL contain exactly the token bytes (no leading or trailing whitespace, no newline, no PEM framing). The loader SHALL refuse to read the file if its mode is laxer than 0600.
 
-The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`. No management command SHALL read, accept, print or record token contents. The operator replaces the token file directly on the data volume, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings.
+The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`. No management command SHALL accept, print, write or record token contents, and `audit-export status` SHALL NOT read the token file. Only the exporter's keyfile loader SHALL read it. The operator replaces the token file directly on the data volume, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings.
 
 #### Scenario: Mode 0644 token rejected
 - **WHEN** `/data/audit_export/immudb.token` exists with mode 0644
