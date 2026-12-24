@@ -102,6 +102,21 @@ jobs:
             echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
             exit 1
           fi
+      - name: Verify disabled HTTP service records nothing
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_hook::tests::disabled_http_service_records_nothing_and_installs_no_observer \
+            -- --exact --color never 2>&1 | tee runtime-off-http.log
+          if [ "$(grep -c '^test result:' runtime-off-http.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-http.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
       - name: Build feature-on container and verify health-check startup bypass
         run: |
           cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
