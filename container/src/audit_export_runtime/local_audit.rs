@@ -216,7 +216,7 @@ pub(super) fn open(path: &Path) -> io::Result<LocalRing> {
 }
 
 /// How long a failed rotation waits before the next attempt.
-const ROTATION_RETRY_NS: u64 = 10 * 60 * 1_000_000_000;
+pub(super) const ROTATION_RETRY_NS: u64 = 10 * 60 * 1_000_000_000;
 
 /// What the policy looks at.
 struct Usage<'a> {

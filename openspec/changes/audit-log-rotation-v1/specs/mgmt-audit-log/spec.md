@@ -56,7 +56,7 @@ With `audit-export` built and `enabled = true`, the HTTP container SHALL append 
 
 ### Requirement: Chain and numbering continue across rotated files
 
-The first record of every rotated-in file SHALL be `audit_log_rotated`, with `who = "kernel"`, `prev_hash` equal to the hash of the last record in the previous file, and `extra` holding `previous_records` (the number of records before it since the chain began) and `reason` (`size` or `age`). It SHALL be hashed, counted and offered for export like any other record. Start-up SHALL verify the active file only and SHALL continue the count from `previous_records`.
+The first record of every rotated-in file SHALL be `audit_log_rotated`, with `who = "kernel"`, `prev_hash` equal to the hash of the last record in the previous file, and `extra` holding `previous_records` (the number of records before it since the chain began) and `reason` (`size` or `age`). It SHALL be hashed, counted and offered for export like any other record. Start-up SHALL verify the active file and its link to the newest archive, SHALL NOT read the other archives, and SHALL continue the count from `previous_records`.
 
 #### Scenario: Restart after rotation keeps record numbers
 - **WHEN** a log rotates after 5,000 records, two more records follow the rotation record, and the process restarts

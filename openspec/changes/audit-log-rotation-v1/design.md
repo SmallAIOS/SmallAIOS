@@ -33,7 +33,9 @@ The new file's first line is a normal chained record that states the count befor
 it. Its `prev_hash` is the old head. `mgmt` gains one operation that seeds an
 *empty* ring with a head and count; `open` uses it only when the first record is
 `audit_log_rotated`, then restores that record normally, so its hash is still
-checked. `previous_records` must be at least 1.
+checked. `previous_records` must be at least 1. If `log.1.jsonl` is present, its
+last record must match; only the end of that file is read. A rotation record
+anywhere but on the first line is refused.
 
 *Alternatives:* a side file with head and count (a second file to keep
 consistent across crashes); a non-record header line (breaks every JSONL reader
@@ -46,7 +48,7 @@ exported copy in immudb is what detects that.
 ### D2. Switch-over order
 Everything runs under the ring lock, after a flushed group of records:
 
-1. Delete a leftover `log.jsonl.new`, then create it exclusively (0600).
+1. Delete a leftover `log.jsonl.new`, then create it (0600) and lock it.
 2. Append `audit_log_rotated` through the ring. While a rotation is pending the
    flusher sends that line to the new file and syncs it.
 3. Shift archives from the highest number down, dropping any beyond
@@ -64,7 +66,9 @@ Everything runs under the ring lock, after a flushed group of records:
 | no `log.jsonl`, no valid `.new`, archives exist | not a crash state | refuse |
 | none | first start | create |
 
-A gap in archive numbers after step 3 is harmless; shifting tolerates it. The
+"Valid" means that its first record is a rotation record that continues
+`log.1.jsonl`. A gap in archive numbers after step 3 is harmless; only an
+unbroken run from 1 is shifted. The
 directory syncs between renames stop a later rename from becoming durable first.
 
 *Alternative:* hard-link the old file so `log.jsonl` always exists. The log's
@@ -73,9 +77,11 @@ simpler.
 
 ### D3. Failure handling
 A failure in steps 1–3 deletes the new file and keeps the old one. If step 4
-succeeded and step 5 failed, rename back. If that also fails, set the existing
-`torn` latch: the old handle now points at an archive, so nothing more may be
-written. The ring has not committed the rotation record in any of these cases.
+succeeded and step 5 failed, rename back and sync the directory. If either of
+those fails, set the existing `torn` latch: the old handle now points at an archive, so nothing more may be
+written. The ring has not committed the rotation record in any of these cases. A failure
+of the last directory sync is ignored: a restart would find the state between
+steps 4 and 5 and complete it.
 The caller treats a failed rotation as "try again in 10 minutes", prints one
 line per distinct failure, and does not report the finished append as failed.
 
@@ -89,16 +95,24 @@ The age counts from the timestamp of the file's first record, so it survives
 restarts and copying. If the clock steps back, the age is zero and the size
 limit still applies.
 
-### D5. Ownership lock on the directory
-The current lock belongs to the file, and step 5 replaces that file. `open` will
-lock the audit directory itself, before looking at any name in it, and hold it
-for the life of the log. It still locks the active file, and a new file before
-it becomes visible, so an older build sharing the volume stays locked out.
+### D5. Ownership lock in its own file
+The current lock belongs to the log file, and step 5 replaces that file. `open`
+locks `/data/audit/log.lock` (0600, empty, never removed) before looking at any
+other name, and holds it for the life of the log. It still locks the active
+file, and a new file before it becomes visible, so an older build sharing the
+volume stays locked out.
 
-### D6. Deciding which archive is oldest
-`rotation::evaluate` picks the oldest by file time, which copying or a clock
-change can reorder. `ArchiveEntry` gets the archive number, and the highest is
-the oldest. Nothing outside `mgmt` uses this type.
+*Alternative:* lock the directory itself. An exclusive lock on NFS needs a
+descriptor open for writing, which a directory cannot give, so volumes that work
+today would be refused.
+
+### D6. Policy engine
+`rotation::evaluate` picks the oldest archive by file time, which copying or a
+clock change can reorder. `ArchiveEntry` gets the archive number, and the
+highest is the oldest. It also rotates only after *more than* 24 whole hours,
+which means at 25; it will rotate at 24. `Storage` keeps only the queries that
+`evaluate` uses: moving files needs the ring, so that is up to the log's owner.
+Nothing outside `mgmt` uses these types.
 
 ### D7. Defaults follow the code
 `AuditConfig` and its validation use 16 MiB × (8 + 1) ≤ 256 MiB.

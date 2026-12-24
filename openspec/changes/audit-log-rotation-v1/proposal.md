@@ -43,7 +43,7 @@ None.
 - `mgmt/src/audit/`: resume an empty ring from a verified starting point; pick
   the oldest archive by number instead of by file time; align defaults.
 - `container/src/audit_export_runtime/`: rotation in the local log owner, one
-  scheduled check in the exporter worker, directory-level ownership lock.
+  scheduled check in the exporter worker, an ownership lock that outlives each file.
 - `docs/verifiable-audit-log.md`, `docs/audit-export-ci.md`, and the live
   lifecycle and soak runners.
 - No new dependency. Builds without `audit-export`, and disabled exporters, are

@@ -78,6 +78,13 @@ pub(crate) fn start_configured_at(data: &Path) -> io::Result<Option<management::
     management::start_configured(data)
 }
 
+/// Used by the live rotation test only; see `log_files::TEST_ROTATE_SIZE`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn rotate_logs_at(bytes: u64) {
+    log_files::TEST_ROTATE_SIZE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Errors surfaced by the container-side audit-export plumbing.
 #[derive(Debug)]
 pub enum RuntimeError {

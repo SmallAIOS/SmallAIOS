@@ -67,7 +67,7 @@ impl LogFiles {
             dir,
             path: parent.to_owned(),
             _lock: lock,
-            policy: RotationPolicy::v1_defaults(),
+            policy: policy(),
             archives: Vec::new(),
             #[cfg(test)]
             hook: None,
@@ -308,6 +308,24 @@ impl LogFiles {
     }
 }
 
+#[cfg(not(test))]
+fn policy() -> RotationPolicy {
+    RotationPolicy::v1_defaults()
+}
+
+/// Lets a live test rotate without writing 16 MiB. There is no such override
+/// in a production build.
+#[cfg(test)]
+pub(super) static TEST_ROTATE_SIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(RotationPolicy::v1_defaults().rotate_size_bytes);
+#[cfg(test)]
+fn policy() -> RotationPolicy {
+    RotationPolicy {
+        rotate_size_bytes: TEST_ROTATE_SIZE.load(std::sync::atomic::Ordering::Relaxed),
+        ..RotationPolicy::v1_defaults()
+    }
+}
+
 /// The record count before a rotation record, or `None` for other records.
 pub(super) fn rotation_origin(record: &AuditRecord) -> Option<u64> {
     match &record.action {
@@ -372,7 +390,9 @@ fn invalid(reason: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::local_audit::{lock, maintain_at, open, LocalRing, SharedRing};
+    use super::super::local_audit::{
+        lock, maintain_at, open, LocalRing, SharedRing, ROTATION_RETRY_NS,
+    };
     use super::*;
     use crate::audit_export_runtime::config_surface;
     use std::fs;
@@ -645,8 +665,10 @@ mod tests {
 
             // Not again before the pause is over, then once more, silently.
             if !switched {
-                assert_eq!(log.rotate(8), None);
-                assert_eq!(log.position().1, count);
+                let hook = log.files(|f| f.hook.take());
+                assert_eq!(log.rotate(ROTATION_RETRY_NS), None);
+                assert_eq!(log.position().1, count, "{failing}: too early");
+                log.files(|f| f.hook = hook);
                 assert_eq!(log.rotate(HOUR_NS), None, "{failing}");
                 assert_eq!(log.position().1, count, "{failing}");
                 log.files(|f| f.hook = None);
