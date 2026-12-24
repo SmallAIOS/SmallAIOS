@@ -9,9 +9,11 @@
 //! `container/tests/scripts/run_immudb_lifecycle.sh` provisions a disposable
 //! owned fixture and runs that test, the two entry-limit tests
 //! (`production_batches_respect_server_entry_limit`,
-//! `immudb_default_entry_limit_controls`) and
+//! `immudb_default_entry_limit_controls`),
 //! `http_service_records_reach_immudb_across_restart`, which drives the real
-//! Linux service binary in a second container instead of the included modules.
+//! Linux service binary in a second container instead of the included modules,
+//! and `production_export_survives_server_restart`, which stops and starts
+//! that owned immudb container.
 //! Test-only inputs: SMALLAIOS_AUDIT_E2E_PORT (numeric loopback port),
 //! SMALLAIOS_AUDIT_E2E_CA_PEM (public CA), SMALLAIOS_AUDIT_E2E_TLS_PIN
 //! (CA DER SHA-256), SMALLAIOS_AUDIT_E2E_STATE_PIN (uncompressed signing-key
@@ -64,10 +66,12 @@ use smallaios_security::sha2::sha256;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
@@ -1694,6 +1698,361 @@ fn http_service_records_reach_immudb_across_restart() {
         config.database,
         all.len(),
         second.tx_id
+    );
+}
+
+/// The immudb container of run_immudb_lifecycle.sh, and nothing else.
+struct LifecycleServer {
+    name: String,
+}
+
+impl LifecycleServer {
+    fn from_runner() -> Self {
+        let name = input("SMALLAIOS_AUDIT_RESTART_CONTAINER");
+        let id = name
+            .strip_prefix("smallaios-audit-lifecycle-")
+            .expect("lifecycle runner container name");
+        let server = Self { name: name.clone() };
+        assert_eq!(
+            server.inspect(
+                "{{index .Config.Labels \"smallaios.disposable-lifecycle\"}} {{.Config.Image}} {{.State.Status}}"
+            ),
+            format!("{id} {DISPOSABLE_IMAGE} running"),
+            "only this run's new container"
+        );
+        server
+    }
+
+    fn inspect(&self, format: &str) -> String {
+        docker(&["inspect", "--format", format], &self.name)
+    }
+
+    /// Docker may publish another ephemeral loopback port after a restart.
+    fn port(&self) -> u16 {
+        let address = self.inspect(
+            "{{with index (index .NetworkSettings.Ports \"3322/tcp\") 0}}{{.HostIp}} {{.HostPort}}{{end}}",
+        );
+        let port = address
+            .strip_prefix("127.0.0.1 ")
+            .expect("loopback-only port");
+        port.parse().expect("numeric owned loopback port")
+    }
+}
+
+/// A loopback TCP forwarder with one fixed port in front of the server, like
+/// the port forwarder or TLS-passthrough proxy of a real deployment: while its
+/// upstream port is 0 it accepts every connection and closes it at once.
+struct Relay {
+    port: u16,
+    upstream: Arc<AtomicU16>,
+    refused: Arc<AtomicUsize>,
+}
+
+impl Relay {
+    fn start(upstream: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("relay listener");
+        let relay = Self {
+            port: listener.local_addr().unwrap().port(),
+            upstream: Arc::new(AtomicU16::new(upstream)),
+            refused: Arc::default(),
+        };
+        let (upstream, refused) = (Arc::clone(&relay.upstream), Arc::clone(&relay.refused));
+        // Runs until the test process ends.
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let server = match upstream.load(Ordering::SeqCst) {
+                    0 => None,
+                    port => TcpStream::connect(("127.0.0.1", port)).ok(),
+                };
+                let Some(server) = server else {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+        relay
+    }
+}
+
+/// The server stops and starts again in the middle of a steady export. The
+/// exporter must back off through the outage, including connections closed
+/// during the TLS handshake, keep its pending records, authenticate the saved
+/// state again and deliver every record, in one process and without a halt.
+///
+/// This is about the connection, not the credentials. immudb v1.11.0 forgets
+/// its login sessions when it restarts and refuses an older token with gRPC
+/// status 2, which halts export. The operator's part here is therefore a new
+/// token file, selected by a live Root configuration change before the server
+/// is reachable again.
+#[test]
+#[ignore = "requires the lifecycle runner's own immudb container, which it restarts"]
+fn production_export_survives_server_restart() {
+    const PHASE: usize = 200;
+    let server = LifecycleServer::from_runner();
+    let relay = Relay::start(server.port());
+    let ca = fs::read(input("SMALLAIOS_AUDIT_E2E_CA_PEM")).expect("public fixture CA");
+    let tls_pin = input("SMALLAIOS_AUDIT_E2E_TLS_PIN");
+    let state_pin = input("SMALLAIOS_AUDIT_E2E_STATE_PIN");
+    let _ = digest(&tls_pin);
+    let signing_pin = digest(&state_pin);
+    let data = tempfile::TempDir::new().expect("isolated restart data root");
+    audit_export_runtime::ensure_directory(data.path()).unwrap();
+    let exporter = data.path().join("audit_export");
+    audit_export_runtime::ensure_directory(&exporter).unwrap();
+    let trust = exporter.join("ca.pem");
+    private_write(&trust, &ca);
+    let config = Config {
+        enabled: true,
+        endpoint: format!("https://localhost:{}", relay.port),
+        database: fresh_database_name("server_restart"),
+        token_path: exporter.join("immudb.token").display().to_string(),
+        state_path: exporter.join("last_state.bin").display().to_string(),
+        trust_store_path: trust.display().to_string(),
+        server_pubkey_fingerprint: tls_pin,
+        state_signing_pubkey_fingerprint: state_pin,
+        batch_size: 16,
+        batch_interval_ms: 100,
+        backoff_initial_ms: 100,
+        backoff_cap_ms: 1000,
+        include_actions: vec!["auth_login".into()],
+        ..Config::default()
+    };
+    config.validate().expect("valid real exporter config");
+    let authority = format!("localhost:{}", relay.port);
+    let connect =
+        || connect_immudb(&config).map(|stream| TlsGrpcTransport::new(stream, authority.clone()));
+    let mut transport = connect().expect("pinned native TLS restart fixture");
+    let old_token = fixture_login(&mut transport);
+    let old_token = create_fresh_database(&mut transport, &old_token, &config.database);
+    drop(transport);
+    private_write(Path::new(&config.token_path), old_token.as_bytes());
+    private_write(
+        &exporter.join("immudb.toml"),
+        config.to_toml_string().as_bytes(),
+    );
+
+    let mut runtime = audit_export_runtime::start_configured_at(data.path())
+        .unwrap()
+        .unwrap();
+    let mut emitted = 0;
+    let emit = |runtime: &mut _, emitted: &mut usize| {
+        emit_login(runtime, &format!("restart-{emitted:05}"));
+        *emitted += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    wait_status(&mut runtime, |s| s.contains("last_result=running"));
+    for _ in 0..PHASE {
+        emit(&mut runtime, &mut emitted);
+    }
+    wait_status(&mut runtime, |s| s.contains("success tx="));
+
+    // Stop the server while records keep coming.
+    let stopper = {
+        let name = server.name.clone();
+        std::thread::spawn(move || docker(&["stop", "--time", "10"], &name))
+    };
+    while !stopper.is_finished() {
+        emit(&mut runtime, &mut emitted);
+    }
+    stopper.join().expect("owned server stop");
+    let emitted_at_stop = emitted;
+    relay.upstream.store(0, Ordering::SeqCst);
+    wait_status(&mut runtime, |s| s.contains("retry code=-5"));
+    let anchor_at_stop = saved(&config, &signing_pin);
+    for _ in 0..PHASE {
+        emit(&mut runtime, &mut emitted);
+    }
+
+    docker(&["start"], &server.name);
+    let port = server.port();
+    let direct = Config {
+        endpoint: format!("https://localhost:{port}"),
+        ..config.clone()
+    };
+    let started = Instant::now();
+    let mut transport = loop {
+        match connect_immudb(&direct) {
+            Ok(stream) => break TlsGrpcTransport::new(stream, format!("localhost:{port}")),
+            Err(_) => assert!(started.elapsed() < WAIT_LIMIT, "restarted server readiness"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut store = NoWrites;
+    let old_token_status = match ImmudbClient::new(
+        &mut transport,
+        &mut store,
+        old_token.clone(),
+        config.database.clone(),
+    )
+    .current_state()
+    {
+        Err(ClientError::Grpc { status, .. }) => status,
+        Err(_) => panic!("restarted server transport; client details withheld"),
+        Ok(_) => 0,
+    };
+    assert_eq!(old_token_status, 2, "login tokens do not survive a restart");
+    let token = fixture_login(&mut transport);
+    let token = select_database(&mut transport, &token, &config.database, true);
+    let new_token_path = exporter.join("immudb.token.restarted");
+    private_write(&new_token_path, token.as_bytes());
+    root_config(
+        &mut runtime,
+        &format!("exporter.token_path '{}'", new_token_path.display()),
+    );
+    // The server is up again, but every connection through the relay has been
+    // accepted and closed: each attempt failed inside the TLS handshake.
+    let started = Instant::now();
+    let refused_before = relay.refused.load(Ordering::SeqCst);
+    while relay.refused.load(Ordering::SeqCst) < refused_before + 2 {
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "exporter keeps reconnecting"
+        );
+        emit(&mut runtime, &mut emitted);
+    }
+    let refused = relay.refused.load(Ordering::SeqCst);
+    let current = status(&mut runtime);
+    assert!(!current.contains("HALT"), "sanitized status: {current}");
+    assert_eq!(saved(&config, &signing_pin), anchor_at_stop);
+    relay.upstream.store(port, Ordering::SeqCst);
+    for _ in 0..PHASE {
+        emit(&mut runtime, &mut emitted);
+    }
+
+    // Expected server entries, in local FIFO (ordinal) order.
+    let host = host_id(data.path());
+    let mut expected = BTreeMap::new();
+    let mut last_key = Vec::new();
+    let text = fs::read_to_string(data.path().join("audit/log.jsonl")).unwrap();
+    for (ordinal, line) in (1..).zip(text[..=text.rfind('\n').unwrap()].lines()) {
+        let object = json::decode(line.as_bytes()).unwrap();
+        if action(&object) == "auth_login" {
+            let (key, value) = expected_login(ordinal, host, line, &object);
+            last_key.clone_from(&key);
+            assert!(expected.insert(key, (expected.len(), value)).is_none());
+        }
+    }
+    assert_eq!(expected.len(), emitted);
+
+    let mut store = NoWrites;
+    let mut oracle = ImmudbClient::new(
+        &mut transport,
+        &mut store,
+        token.clone(),
+        config.database.clone(),
+    );
+    let mut next = 0; // FIFO position after the newest record seen so far
+    let mut entries = 0;
+    let mut previous_alh: Option<Vec<u8>> = None;
+    let mut tx_id = 0;
+    let drain_started = Instant::now();
+    let last = loop {
+        let head = saved(&config, &signing_pin);
+        while tx_id < head.tx_id {
+            tx_id += 1;
+            let response = oracle
+                .verifiable_tx_by_id(tx_id, tx_id)
+                .expect_sanitized("read back every transaction");
+            let tx = response.tx.as_ref().unwrap();
+            let alh = verify_tx(tx).expect("transaction Eh and ALH");
+            verify_signed_state(
+                &ImmutableState {
+                    db: config.database.clone(),
+                    tx_id,
+                    tx_hash: alh.to_vec(),
+                    signature: response.signature,
+                },
+                &signing_pin,
+            )
+            .expect("independent signature for every transaction");
+            if let Some(previous) = previous_alh.replace(alh.to_vec()) {
+                assert_eq!(tx.header.as_ref().unwrap().prev_alh, previous);
+            }
+            // Each transaction is one gap-free FIFO run. Only a retry whose
+            // first attempt had committed may repeat positions, and then with
+            // the same keys and values, so no key gets a second meaning.
+            let mut positions = Vec::new();
+            for entry in &tx.entries {
+                let (position, value) = expected
+                    .get(entry.key.strip_prefix(&[0]).expect("plain key domain"))
+                    .expect("only this test's records");
+                let mut encoded = vec![0]; // pinned database plain-value domain
+                encoded.extend_from_slice(value);
+                assert_eq!(entry.h_value, sha256(&encoded));
+                positions.push(*position);
+            }
+            positions.sort_unstable();
+            assert!(positions.windows(2).all(|pair| pair[1] == pair[0] + 1));
+            assert!(positions[0] <= next, "no record was skipped");
+            next = next.max(positions.last().unwrap() + 1);
+            entries += positions.len();
+        }
+        if next == emitted {
+            break head;
+        }
+        let current = status(&mut runtime);
+        assert!(!current.contains("HALT"), "sanitized status: {current}");
+        assert!(
+            drain_started.elapsed() < WAIT_LIMIT,
+            "pending records did not drain; sanitized status: {current}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(runtime);
+    assert_eq!(saved(&config, &signing_pin), last);
+    assert_eq!(previous_alh.as_deref(), Some(last.tx_hash.as_slice()));
+    let current = oracle
+        .current_state()
+        .expect_sanitized("final signed state");
+    assert_eq!(current.tx_id, last.tx_id, "no other transaction");
+    let last_expected = &expected[&last_key].1;
+    assert_eq!(
+        &stored_value(&mut transport, &token, &last_key, last.tx_id),
+        last_expected
+    );
+
+    let all = records(data.path());
+    let count = |verb: &str, code: i64| {
+        all.iter()
+            .filter(|(_, row)| {
+                action(row) == verb && row.get("code").and_then(Json::as_int) == Some(code)
+            })
+            .count()
+    };
+    let retries = count("audit_export_attempt", -5);
+    assert!(retries >= 3, "the outage was retried: {retries}");
+    assert!(
+        all.iter()
+            .filter(|(_, row)| action(row) == "audit_export_attempt")
+            .all(|(_, row)| matches!(row.get("code").and_then(Json::as_int), Some(0 | -5 | -110))),
+        "no authentication halt"
+    );
+    for verb in [
+        "audit_export_overflow",
+        "audit_export_proof_failure",
+        "audit_export_rollback_suspected",
+        "audit_export_decode_failure",
+    ] {
+        assert!(all.iter().all(|(_, row)| action(row) != verb), "{verb}");
+    }
+    assert_eq!(count("audit_export_state_init", 0), 1, "one process");
+    assert!(all
+        .iter()
+        .all(|(line, _)| !line.contains(&token) && !line.contains(&old_token)));
+    println!(
+        "SERVER_RESTART_VERIFIED database={} records={emitted} emitted_before_stop={emitted_at_stop} transactions={} redelivered_entries={} retries={retries} closed_handshakes={refused}",
+        config.database,
+        last.tx_id,
+        entries - emitted
     );
 }
 

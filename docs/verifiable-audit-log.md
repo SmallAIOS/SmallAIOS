@@ -44,7 +44,8 @@ also starts it when the build feature and TOML enablement are both present.
 Invalid local configuration, credentials, saved state or trust storage refuses
 normal startup before HTTP binds; the authenticated console remains available
 to repair an activation failure. Remote connection errors use backoff, while
-proof and authorization failures halt exporting.
+proof, authorization and protocol failures halt exporting (see "Which failures
+are retried").
 
 Console repair requires readable, syntactically valid TOML and a usable local
 audit log; repair those prerequisites offline if they prevent authentication.
@@ -313,6 +314,12 @@ below). With `batch_size` above 1,024, a batch is sent as soon as 1,024 records
 are pending. If your database was created with a smaller limit, set
 `batch_size` at or below it.
 
+`record_filter.exclude_actions` excludes the exporter's own seven record types
+by default. **Warning:** removing any of them makes the exporter ship records
+about itself. Without `audit_export_attempt` or `immudb_state` in the list,
+every batch creates new records to export, which can produce unbounded export
+traffic, especially during sustained failures.
+
 Accounts requiring TOTP fail closed because this console supports
 password authentication only. It provides no physical-presence recovery
 override. Authority comes from the authenticated session, never an
@@ -379,6 +386,43 @@ does not read the SmallAIOS local audit ring; that chain is checked separately b
 the box (every enabled start replays and verifies it). Investigate any failure
 immediately.
 
+## Which failures are retried
+
+A failure of the connection is retried on a new connection after a backoff that
+starts at `backoff_initial_ms`, doubles with every consecutive failure and stops
+at `backoff_cap_ms`. Records keep waiting in the in-memory reservoir, which
+drops the oldest ones only when it is full. Everything else halts export,
+because repeating the request cannot help or would hide tampering.
+
+| Failure | Reaction | Source |
+|---|---|---|
+| DNS, TCP connect, read, write or timeout failure; the server closes the connection, also during the TLS handshake or in the middle of a response | Retry | `verifiable-audit-log-v1` D22 |
+| HTTP/2 GOAWAY with any error code, also one that arrived while the connection was idle between batches | Retry | D22 |
+| HTTP/2 RST_STREAM on the request's stream | Retry | D22 |
+| TLS error | By class: see the table in [the TLS guide](tls-client.md#troubleshooting). Untrusted or expired certificates, name and pin mismatches, TLS 1.2, a PQC downgrade and forged records halt with `audit_export_proof_failure`. | `tls-tcp-client-v1` D9 |
+| gRPC status 14 (UNAVAILABLE), 4 (DEADLINE_EXCEEDED), 8 (RESOURCE_EXHAUSTED) | Retry | `verifiable-audit-log-v1` "Error handling" |
+| gRPC status 16 (UNAUTHENTICATED), 7 (PERMISSION_DENIED) | Halt until the token file changes | "Error handling" |
+| Any other gRPC status | Halt, `audit_export_decode_failure` | D23 addendum |
+| Malformed HTTP/2, server push, a response without a status and a message | Halt, `audit_export_decode_failure` | D22 covers only transport failures; `audit-export-immudb-client` spec |
+| A signature, proof or rollback check fails | Halt | "Failure modes" |
+
+The gRPC status counts wherever the server puts it, including a response that
+is only one HEADERS frame ("trailers-only") and one that arrives before a large
+request is completely sent.
+
+A retry never acknowledges a record. It sends the same keys and values, and
+before that it repeats the startup check on the new connection: the server's
+signed state must extend the last saved state, otherwise export halts and the
+server receives no records. If the failed request was in fact committed, immudb
+stores a second, identical revision under the same keys.
+
+**A restart of immudb v1.11.0 also needs a new token.** The server forgets its
+login sessions when it stops. It refuses an older token with gRPC status 2, not
+16, so the exporter backs off during the outage and then halts with
+`audit_export_decode_failure` and `extra.grpc_status = 2` at the first request
+to the restarted server. Because this is not status 16, replacing the token file
+alone does not resume it: replace the token and follow "Any other halt" below.
+
 ## Halt-class failures: what they mean
 
 | Verb in audit ring          | Reason                                                                  |
@@ -386,7 +430,7 @@ immediately.
 | `audit_export_attempt`      | gRPC PERMISSION_DENIED (7) or UNAUTHENTICATED (16). Rotate the token.   |
 | `audit_export_proof_failure`| Verifier rejected the server's response. Investigate immediately.       |
 | `audit_export_rollback_suspected` | Server's `txId` regressed below our local value. Tampering signal.|
-| `audit_export_decode_failure` | A server response, HTTP/2 frame or saved state failed to decode (likely a version mismatch); or the server returned a non-retryable gRPC status, recorded as `extra.grpc_status` (2, UNKNOWN, can mean a request exceeded the database's per-transaction entry limit); or a request could not be encoded within the wire budget; or the exporter could not be prepared (invalid configuration, endpoint, paths or ownership). The server's error message is never recorded. |
+| `audit_export_decode_failure` | A server response, HTTP/2 frame or saved state failed to decode (likely a version mismatch); or the server returned a non-retryable gRPC status, recorded as `extra.grpc_status` (2, UNKNOWN, can mean that the server restarted and no longer knows the token, or that a request exceeded the database's per-transaction entry limit); or a request could not be encoded within the wire budget; or the exporter could not be prepared (invalid configuration, endpoint, paths or ownership). The server's error message is never recorded. |
 
 Halt-class failures stop the exporter; inference and the local audit chain
 keep running, and records waiting for export stay in the in-memory reservoir
@@ -475,7 +519,8 @@ existing server or database (details in [the CI guide](audit-export-ci.md)):
 
 - `run_immudb_lifecycle.sh`: export, live reconfiguration and restarts, plus
   the entry-limit checks (2,048 records as two 1,024-entry transactions; a
-  1,025-entry request rejected with gRPC status 2).
+  1,025-entry request rejected with gRPC status 2), the HTTP service records
+  and an export that continues while the server is stopped and restarted.
 - `run_immudb_soak.sh`: 10,000 records over five minutes with the upstream
   `immuclient audit-mode` auditor.
 - `run_immudb_tamper.sh --authorized-disposable-fixture`: a deliberate

@@ -119,26 +119,30 @@ trust_store_path = "/data/audit_export/anchors.pem"
 Failure classes below are what the exporter does with the error:
 **Retry** = backoff and try again, **HardFail** = deterministic
 policy failure, retrying cannot help — fix the config or the
-server.
+server. The classes come from design decision D9 of the archived
+`tls-tcp-client-v1` change and hold during and after the handshake.
 
 | Error | Class | Usual cause / fix |
 |---|---|---|
 | `TcpConnect` | Retry | Endpoint down, DNS, firewall. Check `endpoint`. |
 | `Io` | Retry | Connection dropped mid-flight; read/write deadline hit. |
-| `BadHandshake` | Retry | Malformed or out-of-order handshake message; HRR; a malformed or repeated CertificateRequest; server did not select ALPN `h2` (immudb ≥ 1.11 requires it). Middlebox interference is the classic cause. |
+| `BadHandshake` | Retry | The server closed the connection before the handshake finished, for example a port forwarder or proxy whose server is restarting; any alert except `protocol_version`; malformed or out-of-order handshake message; HRR; a malformed or repeated CertificateRequest; server did not select ALPN `h2` (immudb ≥ 1.11 requires it). Middlebox interference is the classic cause. |
 | `BadRecord` | HardFail | Record framing violation (oversized, bad version byte). |
-| `Version` | HardFail | Server negotiated TLS ≤ 1.2. Upgrade the server; the client will not downgrade. |
+| `Version` | HardFail | Server negotiated TLS ≤ 1.2, or refused the client with a `protocol_version` alert. Upgrade the server; the client will not downgrade. |
 | `KeyExchange` | HardFail | Key-share math failed — usually a corrupt server share. |
 | `BadCertificate` | HardFail | Leaf/intermediate failed to parse: v1/v2 cert, SHA-1 signature, missing SAN, unsupported P-384 anchor. |
 | `ChainUntrusted` | HardFail | No path to a trust-store anchor, or pin mismatch. Re-check Step 1 + Step 2. |
 | `Expired` | HardFail | Certificate outside its validity window — or the box's clock is wrong. |
 | `NameMismatch` | HardFail | SAN doesn't cover the endpoint host (DNS-ID/iPAddress, RFC 6125 rules). |
-| `PqcDowngrade` | HardFail | `require_pqc = true` but the server chose classical. |
+| `PqcDowngrade` | HardFail | `require_pqc = true` but the server chose classical, or asked for a classical share with a HelloRetryRequest. |
 | `Aead` | HardFail | Record decryption failed post-handshake — key desync or tampering. |
 
-The lossy mapping onto the pipeline's `TransportError` collapses
-most of these into `TlsHandshake`; the retry class above is what
-`tls_retry_class` reports before that conversion.
+`map_tls_error` converts these for the export pipeline and keeps the
+class: **Retry** errors become `TransportError::ConnectFailed` or `Io`,
+**HardFail** errors become `TransportError::TlsHandshake`, which halts
+export with `audit_export_proof_failure`. The classes of HTTP/2 and gRPC
+failures are in `docs/verifiable-audit-log.md`, "Which failures are
+retried".
 
 ## Testing hooks
 

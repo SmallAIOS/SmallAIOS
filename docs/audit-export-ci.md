@@ -56,7 +56,7 @@ execution or notification delivery is claimed. The sidecar qualification is:
 | Step                 | What it does                                                                 |
 |----------------------|------------------------------------------------------------------------------|
 | Runner self-test     | `test_immudb_soak_runner.sh`: offline cleanup regressions, plus a static check that every `docker run` or `docker create` in the soak, tamper and lifecycle runners passes `--user`. |
-| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test, the two entry-limit tests and the HTTP service test. |
+| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test, the two entry-limit tests, the HTTP service test and the server-restart test. |
 | Soak runner          | `run_immudb_soak.sh`: 10,000 production records over five minutes, checked by the Rust test and by the pinned upstream `immuclient audit-mode --audit-databases smallaios_audit`, which must verify advancing states. |
 
 TLA+ verification and package coverage use their existing CI jobs; this workflow
@@ -172,7 +172,7 @@ bash container/tests/scripts/run_immudb_lifecycle.sh
 The runner follows the tamper runner's pattern: a private temporary directory,
 generated PKI, a new pinned-image container on a loopback-only port, verified
 TLS readiness, and cleanup traps that stop only its own process group and
-containers. It runs four ignored tests, one exact test per Cargo invocation,
+containers. It runs five ignored tests, one exact test per Cargo invocation,
 and requires each to report exactly one passed test and its sanitized marker:
 
 - `production_lifecycle_exports_and_resumes` (in `defaultdb`, as above);
@@ -184,14 +184,16 @@ and requires each to report exactly one passed test and its sanitized marker:
   status UNKNOWN (2), which the client classifies as a hard failure, without
   committing anything or changing the saved anchor;
 - `http_service_records_reach_immudb_across_restart`: the HTTP service test
-  below.
+  below;
+- `production_export_survives_server_restart`: the server-restart test below,
+  last because the server's published port can change.
 
 immudb v1.11.0 creates each database with a 1,024-entry transaction limit,
 fixed at creation, and the exporter therefore never sends more than 1,024
 records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
-before the soak. All four tests passed locally on 2026-12-23 (macOS, emulated
+before the soak. All five tests passed locally on 2026-12-24 (macOS, emulated
 linux/amd64 containers); no hosted pass is claimed here.
 
 ### HTTP service records
@@ -216,6 +218,27 @@ from the local log and from every stored key and value.
 The binary has no clock override, so the first run waits for one real 60 s
 summary window. The second run is stopped at once and covers the partial window
 written at shutdown.
+
+### Server restart during export
+
+`production_export_survives_server_restart` exports a steady stream of records
+in small batches, stops the runner's own immudb container, keeps producing, and
+starts the container again. It refuses any container that does not carry this
+run's name, label and pinned image. The exporter connects through a loopback TCP
+relay in the test process. During the outage the relay accepts connections and
+closes them, so every attempt fails inside the TLS handshake.
+
+immudb v1.11.0 refuses a token from before its restart with gRPC status 2, which
+the test checks. The test therefore logs in again and selects a new token file
+with a live Root `exporter.token_path` change before it lets connections through
+to the server. The test covers the lost connection, not the lost login session.
+
+It passes only if the same exporter process never halts and never overflows, at
+least three retries are recorded, the saved state does not move during the
+outage, and every transaction read back afterwards is a gap-free FIFO run of
+this test's records with exact keys and values, with none missing. The marker
+line reports `redelivered_entries`: entries that immudb had committed although
+their reply was lost, stored again under the same keys (0 in the local runs).
 
 ## Five-minute production soak and independent auditor
 
