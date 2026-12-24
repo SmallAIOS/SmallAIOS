@@ -345,6 +345,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "the full RSA-PSS corpus takes hours under Miri's interpreter; UB coverage comes from the parsing and encoding tests below, and native runs replay every vector"
+    )]
     fn corpus_replays_in_full() {
         let mut executed = 0usize;
         let mut good = 0usize;

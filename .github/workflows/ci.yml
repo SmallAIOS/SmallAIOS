@@ -1279,31 +1279,34 @@ jobs:
           retention-days: 30
 
   miri:
-    name: Miri UB Detection
+    name: Miri UB Detection (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    # Fail visibly well before GitHub's hard 6-hour job cancellation so a
-    # pathologically slow test (e.g. a memory-hard KDF under Miri's
-    # interpreter) shows up as a timeout failure, not a silent cancel.
-    timeout-minutes: 330
+    # One job per crate: a slow crate cannot keep the others from running,
+    # and a job that hits its limit names the crate. The limit is far below
+    # GitHub's 6-hour cancellation, so a test that is too slow for Miri's
+    # interpreter shows up as a failure the same day. `--report-time` prints
+    # each test's duration, which is how such a test is found.
+    timeout-minutes: 150
     permissions:
       contents: read
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [kernel, security, ipc, net, posix, bus, bench]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: miri, rust-src
-      - name: Run Miri on host-testable crates
+      - name: Run Miri on smallaios-${{ matrix.crate }}
         run: >-
           cargo miri test
-          -p smallaios-kernel
-          -p smallaios-security
-          -p smallaios-ipc
-          -p smallaios-net
-          -p smallaios-posix
-          -p smallaios-bus
-          -p smallaios-bench
+          -p smallaios-${{ matrix.crate }}
+          --
+          -Zunstable-options
+          --report-time
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
 
