@@ -262,8 +262,9 @@ because they are absent from the required-check list:
 - **Cyclic Dependency Check** — no crate-level cycles
 - **Semver PR Title Check** / **API Semver Check** — conventional-commit titles; `cargo-semver-checks`
 - **CUDA Feature Check**, **AArch64 QEMU Smoke Test**, **Docker Build (ARM64 / GPU)**
-- **Miri UB Detection**, **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**,
-  **Dependency Analysis**
+- **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**, **Dependency Analysis**
+- **Miri UB Detection (\<crate\>)** — not on PRs: weekly schedule and manual runs only, one job
+  per crate with a 2-hour limit. Tests too slow for Miri carry `#[cfg_attr(miri, ignore = "…")]`
 
 **Advisory by design (`continue-on-error: true` — always report green):**
 - **Dependency Audit (cargo-vet)** — dependency audit trail (DO-178C traceability). Note the

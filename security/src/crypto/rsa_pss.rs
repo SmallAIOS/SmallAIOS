@@ -347,7 +347,7 @@ mod tests {
     #[test]
     #[cfg_attr(
         miri,
-        ignore = "the full RSA-PSS corpus takes hours under Miri's interpreter; UB coverage comes from the parsing and encoding tests below, and native runs replay every vector"
+        ignore = "the full RSA-PSS corpus takes too long under Miri's interpreter; UB coverage comes from single_vectors_verify_and_reject and the parsing and encoding tests below, and native runs replay every vector"
     )]
     fn corpus_replays_in_full() {
         let mut executed = 0usize;
@@ -368,6 +368,20 @@ mod tests {
         assert_eq!(good, 18, "expected 18 good vectors (9 combos × 2 msgs)");
         assert!(CASES.len() >= 30, "corpus must contain >= 30 vectors");
         assert_eq!(KEYS_SPKI_DER.len(), 3, "expected RSA-2048/3072/4096 keys");
+    }
+
+    /// One accepted and one rejected RSA-2048 signature. Unlike the corpus
+    /// replay, this is quick enough for Miri, which would otherwise never run
+    /// a complete verification.
+    #[test]
+    fn single_vectors_verify_and_reject() {
+        let first = |valid| {
+            let mut cases = CASES.iter();
+            let found = cases.find(|c| c.key == 0 && c.valid == valid);
+            found.expect("RSA-2048 vectors of both kinds")
+        };
+        assert_eq!(run_case(first(true)), Ok(()));
+        assert!(run_case(first(false)).is_err());
     }
 
     // Hand-built structural checks: from_components enforces the 2048-bit

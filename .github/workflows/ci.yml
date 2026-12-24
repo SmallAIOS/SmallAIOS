@@ -1284,10 +1284,12 @@ jobs:
     # One job per crate: a slow crate cannot keep the others from running,
     # and a job that hits its limit names the crate. The limit is far below
     # GitHub's 6-hour cancellation, so a test that is too slow for Miri's
-    # interpreter shows up as a failure the same day. `--report-time` prints
-    # each test's duration, which is how such a test is found. The slowest
-    # crate, security, took 43 minutes on 2026-12-24.
-    timeout-minutes: 90
+    # interpreter stops its job the same day. Miri runs the tests one at a
+    # time in name order, so the culprit is the test after the last line
+    # printed; `--report-time` ranks the ones that finished. The slowest
+    # crate, security, took 43 minutes on 2026-12-24, and runners vary by
+    # about half.
+    timeout-minutes: 120
     permissions:
       contents: read
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
