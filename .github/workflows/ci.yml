@@ -455,6 +455,76 @@ jobs:
           grep -q "SmallAIOS" boot.log || { echo "FAIL: 'SmallAIOS' banner missing"; exit 1; }
           grep -q "BSS cleared" boot.log || { echo "FAIL: '[boot] BSS cleared' marker missing — kernel did not reach BSS-clear stage"; exit 1; }
           echo "PASS: AArch64 kernel boots under QEMU virt + GICv3 (Phase 1 path validated under TCG)"
+      # ── Timer interrupt (unikernel-orin-bringup-v1 task 2.15) ──────────
+      # The steps below judge serial logs with scripts/check-aarch64-irq-boot.sh.
+      # Its --self-test feeds it logs it must reject, so a checker that
+      # accepts everything fails here before it is trusted.
+      - name: Check the log checker against known-good and known-bad logs
+        run: scripts/check-aarch64-irq-boot.sh --self-test
+      - name: Timer interrupt is live and keeps time (GICv3, entered at EL1)
+        run: |
+          timeout 12 qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee tick-el1.log || true
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-el1.log
+      - name: Timer interrupt is live after the EL2-to-EL1 drop (GICv3, entered at EL2)
+        run: |
+          # virtualization=on makes QEMU enter the kernel at EL2, the way
+          # firmware on real boards does. --entry-el 2 fails the step if
+          # the run started at EL1 after all.
+          timeout 12 qemu-system-aarch64 \
+            -M virt,gic-version=3,virtualization=on -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee tick-el2.log || true
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 2 tick-el2.log
+      - name: A run that ends too early is rejected (negative control)
+        run: |
+          # The EL1 log from above, cut off after its second heartbeat. The
+          # tick check MUST reject it, and for that reason: an empty log or
+          # a kernel that never booted would also be rejected, and would
+          # say nothing about the heartbeat count.
+          sed '/^\[tick\] heartbeat 3 /,$d' tick-el1.log > tick-short.log
+          if verdict=$(scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-short.log); then
+            echo "FAIL: the tick check passed on a log with two heartbeats"
+            exit 1
+          fi
+          case "$verdict" in
+            *"2 heartbeat(s), need at least"*) echo "Rejected, as it must be: $verdict" ;;
+            *) echo "FAIL: rejected for another reason: $verdict"; exit 1 ;;
+          esac
+      - name: No GICv3 — kernel skips interrupts and still boots
+        run: |
+          # The same kernel on QEMU's default GICv2, entered at EL1 and at
+          # EL2. It must say it is skipping interrupts, reach the ready
+          # banner and print no heartbeat.
+          for run in "1 virt" "2 virt,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
+            timeout 10 qemu-system-aarch64 \
+              -M "$machine" -cpu cortex-a72 -m 1G -nographic \
+              -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+              -serial mon:stdio 2>&1 | tee no-gic.log || true
+            scripts/check-aarch64-irq-boot.sh no-gic --entry-el "$el" no-gic.log
+          done
+      - name: Build AArch64 kernel with the exception self-test
+        run: cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64 --features irq-selftest $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: Registers survive interrupts, svc returns, faults are reported
+        run: |
+          # In this build the interrupt entry overwrites the registers it
+          # is about to restore, and the kernel ends with a deliberate
+          # `brk`. arch/aarch64/src/irq_selftest.rs lists what is compared.
+          # --entry-el fails the run if the kernel was not entered at the
+          # level the machine option is meant to give.
+          for run in "1 virt,gic-version=3" "2 virt,gic-version=3,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
+            timeout 10 qemu-system-aarch64 \
+              -M "$machine" -cpu cortex-a72 -m 1G -nographic \
+              -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+              -serial mon:stdio 2>&1 | tee selftest.log || true
+            scripts/check-aarch64-irq-boot.sh selftest --entry-el "$el" selftest.log
+          done
 
   # ──────────────────────────────────────────────────────────────────────
   # Jetson Orin UEFI build — advisory.

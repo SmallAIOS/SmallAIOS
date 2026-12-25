@@ -21,6 +21,10 @@
 #[cfg(target_os = "none")]
 pub mod boot;
 pub mod console;
+// Exception vectors, bare metal only: the Tegra234 UEFI application runs
+// with UEFI's own vector table installed.
+#[cfg(target_os = "none")]
+pub mod exceptions;
 #[cfg(feature = "tegra-x1")]
 pub mod fb_console;
 #[cfg(feature = "tegra-x1")]
@@ -28,12 +32,18 @@ pub mod gicv2;
 #[cfg(any(feature = "qemu-virt", feature = "tegra234"))]
 pub mod gicv3;
 pub mod interrupts;
+/// Boot-time checks of the exception entry code. Test builds only.
+#[cfg(all(feature = "irq-selftest", target_os = "none"))]
+pub mod irq_selftest;
 pub mod paging;
 pub mod platform;
 /// Speculative-execution silicon detection + profile selection
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
 pub mod syscall;
+/// Timer interrupt and idle-loop heartbeat (QEMU `virt`, bare metal).
+#[cfg(all(feature = "qemu-virt", target_os = "none"))]
+pub mod tick;
 pub mod uart;
 #[cfg(feature = "fs-block-virtio")]
 pub mod virtio_blk;
@@ -105,6 +115,32 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     uart::put_dec((current_el >> 2) & 0x3);
     uart::puts("\n");
 
+    // Bare metal: say which EL the firmware handed over at, and install
+    // the exception vectors before anything else can fault. From here on
+    // a fault prints an `[exc] FATAL` line instead of hanging silently.
+    #[cfg(target_os = "none")]
+    #[cfg_attr(not(feature = "qemu-virt"), allow(unused_variables))]
+    let vectors_installed = {
+        uart::puts("[boot] Entered at EL");
+        uart::put_dec(boot::BOOT_ENTRY_EL.load(core::sync::atomic::Ordering::Relaxed));
+        uart::puts("\n");
+        // SAFETY: early boot, interrupts still masked.
+        match unsafe { exceptions::install() } {
+            Ok(table) => {
+                uart::puts("[boot] Exception vectors at 0x");
+                uart::put_hex(table);
+                uart::puts("\n");
+                true
+            }
+            Err(e) => {
+                uart::puts("[boot] WARN: exception vectors not installed: ");
+                uart::puts(e.name());
+                uart::puts("\n");
+                false
+            }
+        }
+    };
+
     uart::puts("[boot] DTB address: 0x");
     uart::put_hex(dtb_addr);
     uart::puts("\n");
@@ -142,9 +178,16 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
             }
         }
     }
+    // QEMU passes no device tree pointer (x0 = 0) when it loads the kernel
+    // as an ELF. Reading address 0 as a device tree is not valid, and in a
+    // debug build the null-pointer check there panics.
     #[cfg(not(feature = "tegra234"))]
-    unsafe {
-        smallaios_kernel::mem::phys::parse_dtb(dtb_addr as usize, &mut phys_map);
+    if dtb_addr != 0 {
+        unsafe {
+            smallaios_kernel::mem::phys::parse_dtb(dtb_addr as usize, &mut phys_map);
+        }
+    } else {
+        uart::puts("[mem]  No device tree passed (DTB address is 0)\n");
     }
     let region_count = phys_map.count();
     let usable_mib = phys_map.total_usable() / 1024 / 1024;
@@ -181,7 +224,16 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // ── Stage 3: Interrupt controller ────────────────────────────────
     uart::puts("\n[boot] Stage 3: Interrupt controller\n");
     #[cfg(feature = "qemu-virt")]
-    uart::puts("[irq]  GICv3 (QEMU virt)\n");
+    uart::puts("[irq]  QEMU virt: expecting a GICv3\n");
+    #[cfg(all(feature = "qemu-virt", target_os = "none"))]
+    let tick_running = if vectors_installed {
+        // SAFETY: boot CPU, once, with the exception vectors installed.
+        unsafe { tick::start() }
+    } else {
+        uart::puts("[irq]  SKIP reason=no-vectors: nothing could handle an interrupt.\n");
+        uart::puts("[irq]       Interrupts stay off.\n");
+        false
+    };
     #[cfg(feature = "tegra-x1")]
     {
         uart::puts("[irq]  GICv2 GICD @ 0x");
@@ -189,8 +241,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts(", GICC @ 0x");
         uart::put_hex(platform::GICC_BASE as u64);
         uart::puts("\n");
-        uart::puts("[irq]  Timer IRQ (PPI 30) enabled\n");
+        uart::puts("[irq]  Interrupts stay off: no GICv2 interrupt path yet\n");
     }
+    #[cfg(all(feature = "tegra234", not(target_os = "none")))]
+    uart::puts("[irq]  Interrupts stay off: UEFI still owns the exception vectors\n");
+    #[cfg(all(feature = "tegra234", target_os = "none"))]
+    uart::puts("[irq]  Interrupts stay off: the tick is not wired up for Tegra234 yet\n");
 
     // ── Stage 4: PCIe bus (Tegra only) ───────────────────────────────
     #[cfg(feature = "tegra-x1")]
@@ -331,6 +387,14 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     console::puts("  Serial: ttyS0 @ 115200\n");
     console::puts("========================================\n");
     console::puts("\n");
+
+    #[cfg(all(feature = "qemu-virt", target_os = "none"))]
+    if tick_running {
+        #[cfg(feature = "irq-selftest")]
+        irq_selftest::run();
+        #[cfg(not(feature = "irq-selftest"))]
+        tick::idle_loop();
+    }
 
     halt_loop();
 }
