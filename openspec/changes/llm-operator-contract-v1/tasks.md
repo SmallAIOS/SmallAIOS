@@ -2,19 +2,19 @@
 
 ## 1. Contract and boundary types
 
-- [ ] 1.1 Add `compute::contract`: contract version, `KernelCall` for the eight kernels, `WeightEncoding`, shape/parameter types, error type; unit-test signature validation (shape mismatch names kernel and operand)
-- [ ] 1.2 Add `compute::ExecutionBackend` (name, probe, capabilities, `can_run`, `prepare_weight`, `create_cache`, dispatch, `estimated_ns`) and the capability report; verify it is object-safe with a compile test and builds for `aarch64-unknown-none` and `riscv64gc-unknown-none-elf`
-- [ ] 1.3 Make `BackendType` `#[non_exhaustive]` with `Fpga`, `AddInAccelerator`, `Npu`; audit every match in the workspace; verify `just clippy` passes and `just test-group gpu-models` still passes
-- [ ] 1.4 Document `ComputeProvider` as the GPU device building block beneath the boundary in the crate docs; write `docs/llm-operator-contract.md` with the kernel table, signatures and tolerances
-- [ ] 1.5 Write `tools/llm-fixtures/contract_vectors.py` (seeded NumPy generator) and generate `compute/tests/vectors/v1/` with a digest manifest; verify a second run reproduces every file bit for bit and the set is under 2 MiB
+- [x] 1.1 Add `compute::contract`: contract version, `KernelCall` for the eight kernels, `WeightEncoding`, shape/parameter types, error type; unit-test signature validation (shape mismatch names kernel and operand)
+- [x] 1.2 Add `compute::ExecutionBackend` (name, probe, capabilities, `can_run`, `prepare_weight`, `create_cache`, dispatch, `estimated_ns`) and the capability report; verify it is object-safe with a compile test and builds for `aarch64-unknown-none` and `riscv64gc-unknown-none-elf`
+- [x] 1.3 Make `BackendType` `#[non_exhaustive]` with `Fpga`, `AddInAccelerator`, `Npu`; audit every match in the workspace; verify `just clippy` passes and `just test-group gpu-models` still passes
+- [x] 1.4 Document `ComputeProvider` as the GPU device building block beneath the boundary in the crate docs; write `docs/llm-operator-contract.md` with the kernel table, signatures and tolerances
+- [x] 1.5 Write `tools/llm-fixtures/contract_vectors.py` (seeded NumPy generator) and generate `compute/tests/vectors/v1/` with a digest manifest; verify a second run reproduces every file bit for bit and the set is under 2 MiB
 
 ## 2. Scalar reference back end
 
-- [ ] 2.1 Implement scalar `embed`, `linear` (F32, BF16), `rms_norm`, `rope`, `gated_silu`, `add_scaled`, `select` in `compute::cpu` (`no_std`), each with unit tests on hand-computed cases including non-finite inputs and arg-max ties
-- [ ] 2.2 Implement scalar `attention` with a bounded cache (append, causal mask, grouped-query sharing, reset, capacity error leaves cache unchanged); unit-test step-after-prefill equals uncached last row
-- [ ] 2.3 Implement `CpuBackend` (`ExecutionBackend`) with the injected `Parallel` hook and borrowed weight handles; unit-test capability report and inline execution
-- [ ] 2.4 Implement `compute::conformance::run` behind a `conformance` feature and the report type; verify the scalar back end passes every vector, and that a deliberately perturbed kernel fails naming kernel, vector and worst deviation
-- [ ] 2.5 Add a `compute` conformance group to `ci/test-matrix.toml` with a test floor; verify `python3 scripts/test_matrix.py --verify` and `just test-group <name>`
+- [x] 2.1 Implement scalar `embed`, `linear` (F32, BF16), `rms_norm`, `rope`, `gated_silu`, `add_scaled`, `select` in `compute::cpu` (`no_std`), each with unit tests on hand-computed cases including non-finite inputs and arg-max ties
+- [x] 2.2 Implement scalar `attention` with a bounded cache (append, causal mask, grouped-query sharing, reset, capacity error leaves cache unchanged); unit-test step-after-prefill equals uncached last row
+- [x] 2.3 Implement `CpuBackend` (`ExecutionBackend`) with the injected `Parallel` hook and borrowed weight handles; unit-test capability report and inline execution
+- [x] 2.4 Implement `compute::conformance::run` behind a `conformance` feature and the report type; verify the scalar back end passes every vector, and that a deliberately perturbed kernel fails naming kernel, vector and worst deviation
+- [x] 2.5 Add a `compute` conformance group to `ci/test-matrix.toml` with a test floor; verify `python3 scripts/test_matrix.py --verify` and `just test-group <name>`
 
 ## 3. Decoder plan and session
 

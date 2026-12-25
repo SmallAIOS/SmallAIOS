@@ -1,20 +1,38 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unified compute abstraction for GPU backends.
+//! Compute boundary of SmallAIOS.
 //!
-//! Defines the [`ComputeProvider`] trait that captures the common interface
-//! across all GPU vendors (NVIDIA CUDA, AMD ROCm, Intel Level Zero, Apple
-//! Metal). GPU arch crates at Layer 2 implement this trait; the ONNX runtime
-//! and other services at Layer 1 consume it.
+//! [`ExecutionBackend`] is the single interface through which the runtime
+//! hands numerical work to a CPU, GPU, add-in card or FPGA. The work is
+//! expressed as [`KernelCall`]s from the versioned operator contract in
+//! [`contract`]. [`cpu::CpuBackend`] is one implementation of the
+//! interface, and its scalar kernels are the reference for all others;
+//! the `conformance` feature adds the harness that compares them.
 //!
-//! Also provides [`GpuBackend`], an enum-dispatch wrapper that selects the
-//! active backend at runtime via feature flags, avoiding trait objects in
-//! `#![no_std]` environments.
+//! [`ComputeProvider`] is a building block underneath that boundary, not
+//! an alternative to it: the device memory and kernel launch interface
+//! shared by the GPU vendors (NVIDIA CUDA, AMD ROCm, Intel Level Zero,
+//! Apple Metal). GPU arch crates at Layer 2 implement it, and a GPU
+//! execution back end uses it internally. [`GpuBackend`] wraps the
+//! providers in an enum for code that selects one at run time.
 
 #![no_std]
 
 extern crate alloc;
+
+pub mod backend;
+#[cfg(feature = "conformance")]
+pub mod conformance;
+pub mod contract;
+pub mod cpu;
+mod math;
+
+pub use backend::{CacheHandle, CacheSpec, Capabilities, ExecutionBackend, WeightHandle};
+pub use contract::{
+    ContractError, Kernel, KernelCall, Operand, Output, Weight, WeightBytes, WeightEncoding,
+    CONTRACT_VERSION,
+};
 
 use alloc::string::String;
 
@@ -97,8 +115,9 @@ pub struct DeviceInfo {
 // BackendType
 // ---------------------------------------------------------------------------
 
-/// Identifies the GPU backend family.
+/// Identifies the kind of compute device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BackendType {
     /// CPU fallback (no GPU).
     Cpu,
@@ -110,6 +129,12 @@ pub enum BackendType {
     LevelZero,
     /// Apple Metal.
     Metal,
+    /// Memory-mapped FPGA accelerator.
+    Fpga,
+    /// Add-in accelerator card that is not a GPU.
+    AddInAccelerator,
+    /// Neural processing unit.
+    Npu,
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +318,9 @@ mod tests {
         assert_ne!(BackendType::Cuda, BackendType::Rocm);
         assert_ne!(BackendType::Rocm, BackendType::LevelZero);
         assert_ne!(BackendType::LevelZero, BackendType::Metal);
+        assert_ne!(BackendType::Metal, BackendType::Fpga);
+        assert_ne!(BackendType::Fpga, BackendType::AddInAccelerator);
+        assert_ne!(BackendType::AddInAccelerator, BackendType::Npu);
         assert_eq!(BackendType::Cpu, BackendType::Cpu);
     }
 
