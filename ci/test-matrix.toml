@@ -98,6 +98,15 @@ features = ["smallaios-onnx-rt/safetensors", "smallaios-container/safetensors"]
 min_tests = 1300
 
 [[group]]
+# LLM operator contract: the scalar CPU reference against vectors computed
+# independently with NumPy, and the harness against broken back ends.
+name = "compute-conformance"
+crates = ["smallaios-compute"]
+features = ["smallaios-compute/conformance"]
+# 56 observed 2026-12-25
+min_tests = 50
+
+[[group]]
 name = "tools"
 crates = ["smallaios-coverage-probe"]
 features = ["smallaios-coverage-probe/json"]
