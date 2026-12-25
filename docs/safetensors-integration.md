@@ -100,6 +100,147 @@ let outputs = if session.manages_kv_cache_internally() {
 };
 ```
 
+## CPU decoder session (Granite)
+
+Built with `safetensors` alone — no `cuda`, no GPU runtime —
+`smallaios_onnx_rt::model_loader::CpuDecoderSession` loads a model
+directory and runs it on the CPU:
+
+```rust
+use smallaios_onnx_rt::llm::DecoderStep;
+use smallaios_onnx_rt::model_loader::CpuDecoderSession;
+
+let mut session = CpuDecoderSession::open("models/granite")?;
+let logits = session.prefill(&prompt_tokens)?;   // last position, vocab_size values
+let logits = session.step(next_token)?;          // one token, cache reused
+session.reset();
+```
+
+It implements `DecoderStep`, so `llm::GenerationLoop` drives it exactly
+as it drives an ONNX session, and the container's chat endpoints serve
+it (below). It is not a `Session`: there is no tensor-level
+`/v1/inference` access to it.
+
+**What it loads.** `config.json` must declare `GraniteForCausalLM`
+(Granite 3) or a dense, attention-only `GraniteMoeHybridForCausalLM`
+(Granite 4.0 without the "h": `granite-4.0-350m`, `-1b`, `-micro`).
+Models with state-space layers (the "h" variants) or expert layers, the
+`GraniteMoe*` class, biased projections and activations other than SiLU
+are refused with an error that says which.
+Weights are `model.safetensors` or a sharded set with
+`model.safetensors.index.json`, in BF16 or F32. A checkpoint without
+`lm_head.weight` uses the embedding matrix for the output projection.
+
+**Memory.** Embedding and projection matrices are read in place from
+the memory mapping in their stored precision; they are never copied or
+widened. The session materialises only the norm weights, the rotary
+tables and three scalars. Activations are `f32`. Resident memory is the
+mapped pages the kernel keeps plus the key/value cache, which grows by
+`2 × layers × kv_heads × head_dim × 4` bytes per token.
+
+**Key/value cache.** Owned by the session, one pair of tensors per
+layer. `prefill` always starts from an empty cache; `step` extends it.
+A call that would pass `max_position_embeddings` returns
+`DecoderError::ContextOverflow` before anything runs, and a call that
+fails leaves the cache as it was.
+
+**Limits.**
+
+- Scalar kernels, parallel across CPU cores for large projections; no
+  SIMD yet (`llm-operator-contract-v1`). Expect seconds per token on a
+  multi-billion-parameter checkpoint.
+- Each step copies every layer's cache once (the attention operator
+  returns a new, longer tensor), so a step costs time proportional to
+  the tokens already seen.
+- One sequence at a time; the container serialises requests per model.
+- Granite only. Gemma on CPU is not wired.
+
+**Container layout.** A chat-capable safetensors directory holds:
+
+```
+models/granite/
+├── config.json
+├── model.safetensors            (or shards + model.safetensors.index.json)
+├── tokenizer.json
+└── prompt_template.json         (optional; overrides the built-in Granite template)
+```
+
+Build the container with `--features safetensors`. Directories that
+cannot be loaded are logged with the reason and skipped.
+
+**Streaming.** Both chat endpoints (`/v1/chat/completions`,
+`/v1/messages`) answer a request with `"stream": true` as server-sent
+events over chunked transfer encoding, in the OpenAI
+(`chat.completion.chunk` … `data: [DONE]`) or Anthropic
+(`message_start` … `content_block_delta` … `message_stop`) event format.
+Text is sent as it is generated; if the client disconnects, generation
+stops at the next token.
+
+```bash
+curl -N localhost:8080/v1/chat/completions -H 'content-type: application/json' -d '{
+  "model": "granite", "stream": true, "max_tokens": 64,
+  "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+**Memory budget.** At start-up the container compares model weight
+sizes with the memory available to it (on Linux `MemAvailable`, capped
+by the control-group limit) and refuses a model once the total accepted
+so far plus that model would pass 80% of it, logging `model too large: …
+exceeds the … memory budget`. Models are considered in file-name order,
+so the budget is cumulative and the outcome is deterministic. Sizes
+follow symbolic links. Set `SMALLAIOS_MAX_MODEL_MB` to choose the limit
+yourself. A model that fits but whose key/value cache at a full context
+window might not is loaded with a warning.
+
+**Request limits.** A request body larger than 4 MiB is refused with
+`413` before it is read. Writes to a client time out after 10 seconds,
+which cancels a streamed generation whose client has stopped reading.
+The timeout is per write, and the server handles one connection at a
+time, so a slow reader can still hold it for the length of a generation.
+
+**Message content is never control text.** Role markers and other added
+tokens are recognised only in the template's own text. The same
+characters typed inside a message are tokenized as ordinary text, so a
+client cannot forge a system turn or end a turn early. As a side effect,
+a tokenizer that registers ordinary words as added tokens will tokenize
+those words in message content with its normal vocabulary.
+
+**Context window for ONNX chat models.** The limit is read from a
+`config.json` beside the model (`<name>.config.json` or
+`<name>/config.json`; `max_position_embeddings`, `n_positions` or
+`n_ctx`). Without one the prompt length is not checked and start-up says
+so.
+
+**Verification.** `onnx-rt/tests/fixtures/granite-tiny/` is a two-layer
+Granite-shaped model generated by `tools/granite-fixture/generate.py`
+together with the reference implementation's logits. The CPU session
+matches them to about 2e-6 (tolerance 1e-3), and matches its greedy
+continuation of a chat prompt token for token.
+
+The real checkpoint the work is pinned to is
+`ibm-granite/granite-4.0-350m` (352 M parameters, 705 MB, Apache-2.0).
+`onnx-rt/tests/fixtures/granite-4.0-350m/` records its configuration,
+tensor table, reference token ids and reference output; the opt-in
+tests in `onnx-rt/tests/granite_checkpoint.rs` run SmallAIOS against a
+local copy:
+
+```bash
+mkdir granite-4.0-350m && cd granite-4.0-350m
+for f in config.json tokenizer.json model.safetensors; do
+  curl -LO https://huggingface.co/ibm-granite/granite-4.0-350m/resolve/bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2/$f
+done
+cd -
+SMALLAIOS_GRANITE_DIR=$PWD/granite-4.0-350m \
+  cargo test --release -p smallaios-onnx-rt --features safetensors \
+  --test granite_checkpoint -- --ignored --nocapture
+```
+
+Results of the first run — same answer and logits as the reference, a
+few tokens per second on four CPU cores — are in
+`docs/benchmarks/granite-cpu-m0.md`. To chat with it, put the same
+directory under `SMALLAIOS_MODEL_DIR` and start a container built with
+`--features safetensors`; the model name is the directory name.
+
 ## Gemma 4 prompt template
 
 `llm-api-translation-v1` design §D4 lists the Gemma 3 template:

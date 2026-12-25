@@ -87,6 +87,17 @@ features = ["smallaios-audit-export/bearer", "smallaios-container/audit-export"]
 min_tests = 530
 
 [[group]]
+# Safetensors model loader, the Granite graph builder and the CPU
+# decoder session only compile behind `safetensors` (it needs std for
+# file mapping), and so does the container's CPU chat path. Both crates
+# are also in "default", where this code is dark.
+name = "safetensors"
+crates = ["smallaios-onnx-rt", "smallaios-container"]
+features = ["smallaios-onnx-rt/safetensors", "smallaios-container/safetensors"]
+# 1410 observed 2026-12-20; 1513 on 2026-12-24
+min_tests = 1300
+
+[[group]]
 name = "tools"
 crates = ["smallaios-coverage-probe"]
 features = ["smallaios-coverage-probe/json"]

@@ -1,4 +1,4 @@
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: Container HTTP API Surface
 The container's HTTP server SHALL expose two additional endpoints (`/v1/chat/completions` and `/v1/messages`) alongside the existing `/v1/inference`, `/v1/models`, `/healthz`, and `/readyz` endpoints. The existing endpoints MUST remain unchanged in behavior.

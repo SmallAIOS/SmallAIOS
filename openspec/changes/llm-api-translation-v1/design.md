@@ -74,7 +74,7 @@ internal pipeline never sees API-specific field names.
 ### D3: BPE tokenizer from scratch
 
 **Decision.** Implement a minimal BPE tokenizer (~500 LOC) in
-`container/src/tokenizer.rs` that loads HuggingFace `tokenizer.json`
+`onnx-rt/src/llm/tokenizer.rs` (see D10) that loads HuggingFace `tokenizer.json`
 files. The format is well-documented: a JSON object containing
 `model.vocab` (token → ID mapping), `model.merges` (BPE merge rules),
 `added_tokens` (special tokens like `<|begin_of_text|>`), and
@@ -120,7 +120,7 @@ and model-specific avoids that trap.
 ### D5: Generation loop
 
 **Decision.** The generation loop is implemented in
-`container/src/generation.rs` as a host-side loop:
+`onnx-rt/src/llm/generation.rs` (see D10) as a host-side loop:
 
 ```
 1. Apply prompt template → token IDs
@@ -166,6 +166,34 @@ Both formats are emitted from the same generation loop; the
 translation adapter serializes each token into the appropriate
 SSE event shape.
 
+**As built (2026-12-20).** `container/src/sse.rs` holds the chunked
+writer and the event writer; `chat_api::StreamEvents` builds the
+payloads. A route handler returns `HttpResponse::event_stream(body)`
+and the server calls `body` with a chunk-framing writer after sending
+the response head, so each event is one flushed chunk.
+
+- The streams carry the full event sequence clients expect, not only
+  the two events shown above. OpenAI: a first chunk with
+  `delta.role`, one chunk per piece of text, a final chunk with an
+  empty delta and `finish_reason`, then `[DONE]`. Anthropic:
+  `message_start`, `content_block_start`, `content_block_delta`…,
+  `content_block_stop`, `message_delta` (stop reason, output tokens),
+  `message_stop`.
+- An event carries a *piece of text*, not always exactly one token:
+  the generation loop holds text back while it could be the start of a
+  stop sequence or the middle of a multi-byte character (D5).
+- Unknown model and empty prompt are detected before the response
+  starts and are ordinary JSON errors. A failure after that (context
+  overflow, back-end error) is an error event — OpenAI
+  `data: {"error":…}`, Anthropic `event: error` — because the status
+  line has already been sent.
+- The generation callback returns whether to continue. A failed write
+  (client gone) cancels generation before the next token
+  (`FinishReason::Cancelled`), so a dropped connection does not hold
+  the single-threaded server for the rest of `max_tokens`. The chunked
+  body is then left unterminated.
+- OpenAI `stream_options` / usage-in-stream is not implemented.
+
 ### D7: Model selection
 
 **Decision.** The `model` field in the request maps to a loaded model
@@ -175,14 +203,19 @@ model's name or file stem, that model is used. If no match, return
 
 ### D8: File layout
 
+Revised 2026-12-20 by D10: everything that is not HTTP moves out of the
+`std`-only container crate.
+
 ```
+onnx-rt/src/llm/          (NEW module, #![no_std] + alloc)
+├── tokenizer.rs          (BPE tokenizer loading tokenizer.json)
+├── prompt_templates.rs   (model-specific prompt formatting)
+├── sampling.rs           (temperature, top-k, top-p sampling)
+└── generation.rs         (autoregressive loop over the DecoderStep trait)
+
 container/src/
 ├── handlers.rs           (modified: add chat_completions + messages handlers)
 ├── chat_api.rs           (NEW: ChatRequest/ChatResponse + translation adapters)
-├── tokenizer.rs          (NEW: BPE tokenizer loading tokenizer.json)
-├── generation.rs         (NEW: autoregressive generation loop)
-├── sampling.rs           (NEW: temperature, top-k, top-p sampling)
-├── prompt_templates.rs   (NEW: model-specific prompt formatting)
 ├── sse.rs                (NEW: Server-Sent Events chunked response writer)
 └── json.rs               (existing: may need extension for nested parsing)
 ```
@@ -251,6 +284,79 @@ gives a clear error before any allocation happens. The 80% default
 leaves room for the KV cache, the runtime's value maps, and the OS.
 The KV cache estimate is advisory (warns, doesn't reject) because
 the `kv-cache-quantization-v1` compression can reduce it 6x.
+
+**As built (2026-12-20).** `MemoryBudget` and the checks are in
+`container/src/config.rs` (`no_std`); host RAM detection is in
+`container/src/memory.rs` (binary side); `ModelManager::load_directory`
+applies the check at discovery, before any weight is read.
+
+- No `sysinfo` dependency: Linux reads `/proc/meminfo` directly, macOS
+  calls `sysctlbyname("hw.memsize")` through `libc`, and both fall back
+  to `sysconf` page counts.
+- On Linux the figure is also capped by the control-group memory limit
+  (`memory.max`, or v1 `memory.limit_in_bytes`). Inside Docker or
+  Kubernetes `/proc/meminfo` describes the host, so without the cap a
+  container limited to 2 GiB on a 64 GiB host would accept a 40 GiB
+  model.
+- Bare metal: `MemoryBudget::BARE_METAL_RAM_BYTES` re-exports the
+  kernel's page-tracker ceiling (`mem::buddy::MAX_TRACKED_BYTES`). There
+  is no `platform::available_memory_bytes()` yet; M2 wires the real
+  figure when the bare-metal serving path exists.
+- `SMALLAIOS_MAX_MODEL_MB` sets `max_model_bytes` explicitly and wins
+  over the 80% default in both directions.
+- A refused model is listed as failed with the `ModelTooLarge` text and
+  is not served. The ONNX header check now reads 8 bytes instead of the
+  whole file.
+- Revised 2026-12-24 after review: the check is cumulative across the
+  models accepted in one directory scan, taken in file-name order, and
+  `ModelTooLarge` carries a fourth field, `loaded_bytes`. Sizes follow
+  symbolic links.
+- The KV estimate uses `config.json` (`num_hidden_layers`,
+  `num_key_value_heads`, `head_dim` or `hidden_size / heads`,
+  `max_position_embeddings`), so it exists for safetensors directories
+  only. It is the cache at a *full* context window; the CPU session
+  grows its cache with the conversation, so the warning is about long
+  conversations, not about load time.
+
+### D10: Tokenizer, templates, sampling and generation live in `onnx-rt`, not `container`
+
+**Decision.** The four text-side modules are a `no_std` + `alloc` module
+`onnx-rt::llm`. The container keeps only the HTTP translation layer and
+SSE writer.
+
+**Rationale.** The roadmap after M0 runs the same model on bare-metal
+Orin (`orin-baremetal-llm-cpu-v1`), where the `container` crate does not
+exist. Putting the text side in `container` would mean writing it twice.
+`onnx-rt` is already `#![no_std]` and already holds the model loader the
+loop drives.
+
+**Alternative.** A new `smallaios-llm` crate. Rejected for now: it adds a
+workspace member, a test-matrix group and a layering decision for ~1,500
+lines; the module can be split out later without changing its API.
+
+### D11: The loop drives a `DecoderStep` trait, not `Session::run` directly
+
+**Decision.** `GenerationLoop` is generic over a small trait:
+`prefill(tokens) -> logits`, `step(token) -> logits`, `reset()`.
+ONNX sessions implement it by threading `present_*` outputs back into
+`past_*` inputs (the original D5 behaviour). Safetensors CPU sessions
+implement it in `granite-cpu-inference-v1` and own their KV cache.
+
+**Rationale.** The two model sources hold their cache differently, and
+later accelerator back ends (`llm-operator-contract-v1`) will hold it on
+the device. The loop should not know which.
+
+### D12: Granite prompt template and M0 ordering
+
+**Decision.** Add a built-in Granite template to D4's registry:
+`<|start_of_role|>system<|end_of_role|>{system}<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>{user}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>`.
+The exact string is pinned from the chosen checkpoint's
+`tokenizer_config.json` in `granite-cpu-inference-v1` task 1.3 and that
+fixture, not this document, is authoritative.
+
+For milestone M0 the OpenAI non-streaming endpoint ships first; the
+Anthropic endpoint, SSE streaming and the memory budget (D9) follow in
+the same change and do not block the M0 demonstration.
 
 ## Open questions
 

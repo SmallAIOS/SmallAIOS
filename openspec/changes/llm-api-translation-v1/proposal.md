@@ -4,6 +4,8 @@ SmallAIOS can now load and build execution graphs for every major LLM family (Ll
 
 The two APIs are structurally similar — both are request/response over HTTP with JSON bodies, both support streaming via Server-Sent Events, and both model conversations as sequences of role-tagged messages. The differences are in schema naming, system-prompt handling, stop-reason vocabulary, streaming event format, and token-counting conventions. A thin translation layer can support both by mapping to a shared internal representation and routing to the same ONNX execution pipeline.
 
+**Roadmap position (added 2026-12-20).** This change is the text and serving half of milestone M0 — "IBM Granite answers a prompt inside SmallAIOS on CPU". The model half is `granite-cpu-inference-v1`. The text-side modules are placed so the later bare-metal milestone (`orin-baremetal-llm-cpu-v1`) reuses them unchanged.
+
 ## What Changes
 
 - **Add `POST /v1/chat/completions`** — OpenAI-compatible chat completions endpoint. Accepts the standard OpenAI request schema (`model`, `messages[]`, `temperature`, `max_tokens`, `stream`, `stop`, `top_p`, `frequency_penalty`, `presence_penalty`). Returns the standard OpenAI response schema (`choices[]` with `message` and `finish_reason`). Supports both non-streaming and SSE streaming responses.
@@ -15,6 +17,10 @@ The two APIs are structurally similar — both are request/response over HTTP wi
 - **Add a tokenizer abstraction** — LLM chat APIs require tokenization (converting text to token IDs) and detokenization (converting output token IDs back to text). SmallAIOS needs a minimal tokenizer that can load HuggingFace `tokenizer.json` files (the BPE tokenizer format used by Llama, Gemma, GPT-2, etc.). This is a new module — the ONNX runtime works with tensors, not text.
 
 - **Add a generation loop** — the chat completions endpoint needs to run autoregressive token generation: repeatedly call the ONNX model with the current token sequence, sample the next token (temperature, top-k, top-p), append it, and repeat until a stop condition. This uses the Phase 2 `Loop` operator if the model exports it, or an external host loop otherwise.
+
+- **Add a Granite prompt template** to the built-in registry, alongside Llama 3, Gemma, ChatML and GPT-2.
+
+- **Place the tokenizer, prompt templates, sampler and generation loop in a `no_std` `onnx-rt::llm` module** rather than in the container crate, and drive models through a small `DecoderStep` trait so ONNX sessions, safetensors CPU sessions and later accelerator back ends all plug into the same loop.
 
 - **Keep the existing `/v1/inference`** endpoint unchanged for raw tensor I/O.
 
@@ -33,7 +39,8 @@ The two APIs are structurally similar — both are request/response over HTTP wi
 
 **Affected code:**
 - `container/src/handlers.rs` — new handler functions for the two endpoints
-- `container/src/` — new modules: `chat_api.rs` (translation layer), `tokenizer.rs`, `generation.rs`, `sampling.rs`
+- `container/src/` — new modules: `chat_api.rs` (translation layer), `sse.rs`
+- `onnx-rt/src/llm/` — new `no_std` module: `tokenizer.rs`, `prompt_templates.rs`, `sampling.rs`, `generation.rs`
 - `container/src/http.rs` — SSE streaming support (chunked transfer encoding)
 
 **Affected APIs:**

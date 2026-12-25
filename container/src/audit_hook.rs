@@ -373,6 +373,94 @@ mod tests {
     }
 
     #[test]
+    fn chat_requests_are_attributed_to_their_model_without_content() {
+        let data = tempfile::TempDir::new().unwrap();
+        provision_unreachable_exporter(data.path());
+        let runtime = start_configured_at(data.path()).unwrap().unwrap();
+        let audit = AuditHandle::new(http_audit_for(Some(&runtime)).unwrap());
+        let header = [0x08, 0x07, 0x12, 0x04, b't', b'e', b's', b't'];
+        let (_models, manager) = models(&[("tiny.onnx", &header)]);
+        let registry = crate::chat_api::test_support::registry();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut http = HttpServer::bind("127.0.0.1:0", Arc::clone(&shutdown)).unwrap();
+        let chat = Arc::clone(&registry);
+        http.route_fn("POST", "/v1/chat/completions", move |req| {
+            handlers::handle_chat_completions(req, &chat)
+        });
+        let chat = Arc::clone(&registry);
+        http.route_fn("POST", "/v1/messages", move |req| {
+            handlers::handle_messages(req, &chat)
+        });
+        let addr = http.local_addr().unwrap();
+        audit
+            .begin_service(
+                &mut http,
+                manager.discovered(),
+                |name| registry.contains_key(name),
+                "8080",
+            )
+            .unwrap();
+        let running = std::thread::spawn(move || http.run());
+
+        let body = |model: &str, stream: bool| {
+            format!(
+                r#"{{"model":"{model}","max_tokens":2,"stream":{stream},"messages":[{{"role":"user","content":"SENTINEL-PROMPT a"}}]}}"#
+            )
+        };
+        for route in ["/v1/chat/completions", "/v1/messages"] {
+            let line = format!("POST {route}");
+            for stream in [false, true] {
+                let response = request(addr, &line, &body("tiny", stream));
+                assert!(response.contains("200 OK"), "{response}");
+            }
+            assert!(request(addr, &line, &body("SENTINEL-MODEL", false)).contains("404"));
+        }
+        // Refused from its announced length, before any route is matched.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(b"POST /v1/messages HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n")
+            .unwrap();
+        let mut refused = String::new();
+        stream.read_to_string(&mut refused).unwrap();
+        assert!(refused.contains("413"), "{refused}");
+        shutdown.store(true, Ordering::Relaxed);
+        running.join().unwrap();
+        audit.shutdown(StopReason::Signal);
+
+        let log = log(data.path());
+        assert!(!log.contains("SENTINEL"), "{log}");
+        let records = service_records(&log);
+        // Served through the chat registry, so it counts as serving.
+        assert_eq!(text(&records[0], "model"), "tiny");
+        assert_eq!(records[0]["code"].as_int(), Some(0));
+        let mut summaries: Vec<_> = records
+            .iter()
+            .filter(|r| text(r, "action") == "http_request_summary")
+            .map(|r| {
+                let extra = extra(r);
+                let count = |key: &str| extra[key].as_u64().unwrap();
+                (
+                    text(extra, "route"),
+                    text(extra, "model"),
+                    count("ok"),
+                    count("client_error"),
+                )
+            })
+            .collect();
+        summaries.sort_unstable();
+        assert_eq!(
+            summaries,
+            [
+                ("POST /v1/chat/completions", "-", 0, 1),
+                ("POST /v1/chat/completions", "tiny", 2, 0),
+                ("POST /v1/messages", "-", 0, 1),
+                ("POST /v1/messages", "tiny", 2, 0),
+                ("unmatched", "-", 0, 1),
+            ]
+        );
+    }
+
+    #[test]
     fn bind_failure_is_recorded_with_its_errno() {
         let data = tempfile::TempDir::new().unwrap();
         provision_unreachable_exporter(data.path());

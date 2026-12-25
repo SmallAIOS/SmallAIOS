@@ -28,6 +28,7 @@ use super::config::GemmaConfig;
 use super::LoaderError;
 use crate::graph::{topological_sort, ExecutionGraph, ExecutionNode, GraphError, NodeIndex};
 use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
+use crate::tensor::DataType;
 
 #[cfg(feature = "safetensors")]
 use super::safetensors::TensorView;
@@ -179,7 +180,55 @@ impl GraphBuilder {
         self.add_initializer(name, proto)
     }
 
+    /// Declare a weight that stays in its source container.
+    ///
+    /// Records name, dtype and shape but no bytes: the initializer in
+    /// the built graph has empty `raw_data`. An executor that supports
+    /// this (the CPU decoder session) resolves the bytes by name from
+    /// the [`super::WeightSource`] at run time, so multi-gigabyte
+    /// weights are never copied out of the memory mapping. Executors
+    /// that do not support it must be given
+    /// [`GraphBuilder::add_initializer_from_view`] instead.
+    pub fn add_external_initializer(
+        &mut self,
+        name: String,
+        dtype: DataType,
+        dims: Vec<i64>,
+    ) -> Result<(), LoaderError> {
+        let proto = TensorProto {
+            dims,
+            data_type: dtype as i32,
+            name: name.clone(),
+            ..TensorProto::default()
+        };
+        self.add_initializer(name, proto)
+    }
+
     // ── 6.4 Operator helpers ────────────────────────────────────────
+
+    /// Append an arbitrary single-output node and return its output
+    /// tensor name. For operators without a dedicated helper.
+    pub fn node(
+        &mut self,
+        op_type: &str,
+        domain: &str,
+        inputs: Vec<String>,
+        attributes: Vec<AttributeProto>,
+    ) -> String {
+        self.push_node(op_type, domain, inputs, attributes)
+    }
+
+    /// Append an arbitrary node with caller-chosen output names.
+    pub fn node_with_outputs(
+        &mut self,
+        op_type: &str,
+        domain: &str,
+        inputs: Vec<String>,
+        attributes: Vec<AttributeProto>,
+        outputs: Vec<String>,
+    ) {
+        self.push_node_with_outputs(op_type, domain, inputs, attributes, outputs);
+    }
 
     /// Append a node to the builder and record its single output name.
     fn push_node(
@@ -608,7 +657,7 @@ fn int_attr(name: &str, value: i64) -> AttributeProto {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::DataType;
+    // DataType comes from the parent module.
 
     fn dummy_weight(name: &str, dims: Vec<i64>, bytes: usize) -> TensorProto {
         TensorProto {

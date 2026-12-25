@@ -12,15 +12,19 @@
 mod audit_export_runtime;
 mod audit_hook;
 #[allow(dead_code)]
+mod chat_api;
+#[allow(dead_code)]
 mod handlers;
 #[allow(dead_code)]
 mod json;
 #[cfg(feature = "audit-export")]
 mod management_console;
+mod memory;
 #[allow(dead_code)]
 mod model_manager;
 #[allow(dead_code)]
 mod server;
+mod sse;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +133,10 @@ fn main() {
     // Boot phase: discover and validate models.
     println!("Loading models from '{}'...", model_dir);
     let mut manager = model_manager::ModelManager::new(&model_dir);
+    let budget = memory_budget_from_env(std::env::var("SMALLAIOS_MAX_MODEL_MB").ok().as_deref());
+    let available_ram = memory::available_ram_bytes().unwrap_or(0);
+    println!("{}", memory_budget_summary(&budget, available_ram));
+    manager.set_memory_budget(budget, available_ram);
     let count = manager.load_directory();
     println!("Loaded {} model(s)", count);
 
@@ -183,6 +191,20 @@ fn main() {
         });
     }
 
+    // Chat endpoints — OpenAI and Anthropic formats over the same
+    // generation path. Registered even with no chat-capable model so
+    // clients get a structured 404 rather than a bare "not found".
+    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
+    println!("Chat-capable models: {}", chat_registry.len());
+    let chat = Arc::clone(&chat_registry);
+    http.route_fn("POST", "/v1/chat/completions", move |req| {
+        handlers::handle_chat_completions(req, &chat)
+    });
+    let chat = Arc::clone(&chat_registry);
+    http.route_fn("POST", "/v1/messages", move |req| {
+        handlers::handle_messages(req, &chat)
+    });
+
     // Model registry — specific model must be registered before the list
     // route so the longer prefix matches first.
     let mgr = Arc::clone(&manager);
@@ -203,7 +225,7 @@ fn main() {
     if let Err(error) = audit.begin_service(
         &mut http,
         manager.discovered(),
-        |name| http_sessions.contains_key(name),
+        |name| http_sessions.contains_key(name) || chat_registry.contains_key(name),
         &port,
     ) {
         audit_hook::refuse_startup(&error);
@@ -284,10 +306,14 @@ fn load_sessions(
                 }
                 #[cfg(not(all(feature = "cuda", feature = "safetensors")))]
                 {
+                    // No tensor-level session without CUDA. With the
+                    // `safetensors` feature the chat registry loads the
+                    // directory on the CPU instead (`load_chat_registry`).
                     eprintln!(
-                        "  load_sessions: model '{}' is safetensors but this \
-                         container build lacks the `cuda,safetensors` features \
-                         — skipping.",
+                        "  load_sessions: model '{}' is safetensors: no \
+                         /v1/inference session without the `cuda,safetensors` \
+                         features; chat endpoints use the CPU decoder when \
+                         built with `safetensors`.",
                         info.name
                     );
                 }
@@ -295,6 +321,139 @@ fn load_sessions(
         }
     }
     sessions
+}
+
+/// The model memory budget, from the value of `SMALLAIOS_MAX_MODEL_MB`
+/// (megabytes). Unset, empty or `0` keeps the default: 80% of available
+/// memory. A value that is not a number is reported and ignored.
+fn memory_budget_from_env(value: Option<&str>) -> smallaios_container::config::MemoryBudget {
+    let budget = smallaios_container::config::MemoryBudget::default();
+    match value.map(str::trim) {
+        None | Some("") => budget,
+        Some(text) => match text.parse::<u64>() {
+            Ok(mb) => budget.with_max_model_mb(mb),
+            Err(_) => {
+                eprintln!(
+                    "WARNING: ignoring SMALLAIOS_MAX_MODEL_MB='{}': not a number of megabytes",
+                    text
+                );
+                budget
+            }
+        },
+    }
+}
+
+/// The start-up line describing the model memory budget, given
+/// `available_ram` bytes of memory (`0` when unknown).
+///
+/// Decided from the inputs, not from the size of the resulting limit:
+/// a very large explicit limit is still a limit, and is shown as one.
+fn memory_budget_summary(
+    budget: &smallaios_container::config::MemoryBudget,
+    available_ram: u64,
+) -> String {
+    if available_ram == 0 {
+        if budget.max_model_bytes == 0 {
+            return "Model memory budget: none (available memory unknown)".to_string();
+        }
+        return format!(
+            "Model memory budget: {} MiB (available memory unknown)",
+            budget.model_budget(available_ram) >> 20
+        );
+    }
+    format!(
+        "Model memory budget: {} MiB ({} MiB available)",
+        budget.model_budget(available_ram) >> 20,
+        available_ram >> 20
+    )
+}
+
+/// Build the chat registry: every loaded session that also has a
+/// `tokenizer.json` (see [`chat_api::load_text_side`] for where it is
+/// looked up). Models without one stay tensor-only; text-side files
+/// that fail to parse are logged and the model is skipped.
+fn load_chat_registry(
+    manager: &model_manager::ModelManager,
+    sessions: &Arc<BTreeMap<String, Session>>,
+) -> chat_api::ChatRegistry {
+    let mut registry = chat_api::ChatRegistry::new();
+    for info in manager.list_models() {
+        if !sessions.contains_key(&info.name) {
+            // No tensor-level session. A safetensors directory can
+            // still serve chat through the CPU decoder.
+            if info.kind == model_manager::ModelKind::Safetensors {
+                load_cpu_chat_model(info, &mut registry);
+            }
+            continue;
+        }
+        match chat_api::load_text_side(std::path::Path::new(&info.file_path), &info.name, None) {
+            Ok(Some((tokenizer, template))) => {
+                println!(
+                    "  Chat ready: {} [{:?} template, {} tokens]",
+                    info.name,
+                    template.kind,
+                    tokenizer.vocab_size()
+                );
+                let mut backend = chat_api::OnnxChatBackend::new(Arc::clone(sessions), &info.name);
+                // Without a limit an over-long prompt fails inside the
+                // model instead of being refused as a client error.
+                match chat_api::load_context_length(
+                    std::path::Path::new(&info.file_path),
+                    &info.name,
+                ) {
+                    Ok(Some(max_context)) => {
+                        println!("    context window: {} tokens", max_context);
+                        backend = backend.with_max_context(max_context);
+                    }
+                    Ok(None) => println!(
+                        "    context window: unknown (no config.json naming one); \
+                         prompts are not length-checked"
+                    ),
+                    Err(e) => {
+                        eprintln!("  load_chat_registry: skipping '{}': {}", info.name, e);
+                        continue;
+                    }
+                }
+                registry.insert(
+                    info.name.clone(),
+                    chat_api::ChatModel::new(tokenizer, template, Box::new(backend)),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("  load_chat_registry: skipping '{}': {}", info.name, e),
+        }
+    }
+    registry
+}
+
+/// Load a safetensors directory on the CPU and register it for chat.
+/// A directory that cannot be loaded is logged and skipped.
+fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api::ChatRegistry) {
+    #[cfg(feature = "safetensors")]
+    match chat_api::load_cpu_chat_model(std::path::Path::new(&info.file_path), &info.name) {
+        Ok(model) => {
+            println!(
+                "  Chat ready: {} [CPU/safetensors, {:?} template, {} tokens]",
+                info.name,
+                model.template.kind,
+                model.tokenizer.vocab_size()
+            );
+            registry.insert(info.name.clone(), model);
+        }
+        Err(reason) => eprintln!(
+            "  load_chat_registry: skipping safetensors model '{}': {}",
+            info.name, reason
+        ),
+    }
+    #[cfg(not(feature = "safetensors"))]
+    {
+        let _ = registry;
+        eprintln!(
+            "  load_chat_registry: model '{}' is safetensors but this container \
+             build lacks the `safetensors` feature — skipping.",
+            info.name
+        );
+    }
 }
 
 /// Load a single ONNX session from a `ModelInfo` of kind `Onnx`.
@@ -819,6 +978,171 @@ mod tests {
             !sessions.contains_key("gemma-fake"),
             "safetensors model must be skipped without a CudaRuntime"
         );
+    }
+
+    /// A Granite safetensors directory gets no tensor-level session
+    /// without CUDA, but with the `safetensors` feature it is loaded on
+    #[test]
+    fn memory_budget_env_values() {
+        use smallaios_container::config::MemoryBudget;
+        assert_eq!(memory_budget_from_env(None), MemoryBudget::default());
+        assert_eq!(memory_budget_from_env(Some("")), MemoryBudget::default());
+        assert_eq!(memory_budget_from_env(Some("0")), MemoryBudget::default());
+        assert_eq!(
+            memory_budget_from_env(Some("lots")),
+            MemoryBudget::default()
+        );
+        assert_eq!(
+            memory_budget_from_env(Some(" 4096 ")).max_model_bytes as u64,
+            4 << 30
+        );
+    }
+
+    #[test]
+    fn memory_budget_summary_names_the_real_cause() {
+        use smallaios_container::config::MemoryBudget;
+        const GIB: u64 = 1 << 30;
+        let default = MemoryBudget::default();
+        assert_eq!(
+            memory_budget_summary(&default, 10 * GIB),
+            "Model memory budget: 8192 MiB (10240 MiB available)"
+        );
+        assert_eq!(
+            memory_budget_summary(&default, 0),
+            "Model memory budget: none (available memory unknown)"
+        );
+        // An explicit limit is reported whether or not memory is known.
+        assert_eq!(
+            memory_budget_summary(&default.with_max_model_mb(64), 0),
+            "Model memory budget: 64 MiB (available memory unknown)"
+        );
+        // A limit so large that it saturates is not "memory unknown".
+        let saturated = memory_budget_from_env(Some("17592186044416"));
+        let line = memory_budget_summary(&saturated, 16 * GIB);
+        assert!(!line.contains("unknown"), "{}", line);
+        assert!(line.contains("(16384 MiB available)"), "{}", line);
+    }
+
+    /// the CPU and registered for chat. A directory that cannot be
+    /// loaded is skipped, and the other models still load.
+    #[test]
+    fn safetensors_directories_serve_chat_on_cpu() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("relu.onnx"), minimal_relu_onnx_bytes())
+            .expect("write relu");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../onnx-rt/tests/fixtures/granite-tiny");
+        let granite = root.path().join("granite-tiny");
+        std::fs::create_dir_all(&granite).expect("mkdir");
+        for file in ["config.json", "model.safetensors", "tokenizer.json"] {
+            std::fs::copy(fixture.join(file), granite.join(file)).expect("copy fixture");
+        }
+
+        let broken = root.path().join("gemma-fake");
+        std::fs::create_dir_all(&broken).expect("mkdir");
+        std::fs::write(broken.join("config.json"), b"{}").expect("config");
+        std::fs::write(broken.join("model.safetensors"), b"hello").expect("weights");
+
+        let mut mgr = model_manager::ModelManager::new(root.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 3, "all three models are discovered");
+
+        let sessions = Arc::new(load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        ));
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), ["relu"]);
+
+        let registry = Arc::new(load_chat_registry(&mgr, &sessions));
+        // relu has no tokenizer and gemma-fake cannot be loaded.
+        assert!(!registry.contains_key("relu"));
+        assert!(!registry.contains_key("gemma-fake"));
+        #[cfg(feature = "safetensors")]
+        {
+            assert_eq!(registry.keys().collect::<Vec<_>>(), ["granite-tiny"]);
+            let req = server::HttpRequest {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                headers: vec![],
+                body: br#"{"model":"granite-tiny","temperature":0,"max_tokens":8,
+                    "messages":[{"role":"system","content":"be brief."},
+                                {"role":"user","content":"hi there"}]}"#
+                    .to_vec(),
+            };
+            let resp = handlers::handle_chat_completions(&req, &registry);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let body = json::JsonValue::parse(core::str::from_utf8(&resp.body).unwrap()).unwrap();
+            let reference = json::JsonValue::parse(
+                &std::fs::read_to_string(fixture.join("reference.json")).unwrap(),
+            )
+            .unwrap();
+            let choice = &body.get("choices").unwrap().as_array().unwrap()[0];
+            assert_eq!(
+                choice
+                    .get("message")
+                    .unwrap()
+                    .get("content")
+                    .unwrap()
+                    .as_str(),
+                reference
+                    .get("chat")
+                    .unwrap()
+                    .get("generated_text")
+                    .unwrap()
+                    .as_str()
+            );
+            assert_eq!(
+                choice.get("finish_reason").unwrap().as_str(),
+                Some("length")
+            );
+        }
+        #[cfg(not(feature = "safetensors"))]
+        assert!(registry.is_empty());
+    }
+
+    /// An ONNX chat model takes its context window from `config.json`,
+    /// so an over-long prompt is a client error and never reaches the
+    /// model.
+    #[test]
+    fn onnx_chat_models_take_their_context_window_from_config() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("relu.onnx"), minimal_relu_onnx_bytes())
+            .expect("write relu");
+        std::fs::write(
+            root.path().join("relu.tokenizer.json"),
+            chat_api::test_support::TOKENIZER_JSON,
+        )
+        .expect("tokenizer");
+        std::fs::write(root.path().join("relu.config.json"), r#"{"n_positions":2}"#)
+            .expect("config");
+
+        let mut mgr = model_manager::ModelManager::new(root.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 1);
+        let sessions = Arc::new(load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        ));
+        let registry = Arc::new(load_chat_registry(&mgr, &sessions));
+        assert!(registry.contains_key("relu"));
+
+        let req = server::HttpRequest {
+            method: "POST".into(),
+            path: "/v1/chat/completions".into(),
+            headers: vec![],
+            body: br#"{"model":"relu","messages":[{"role":"user","content":"abcd"}]}"#.to_vec(),
+        };
+        let resp = handlers::handle_chat_completions(&req, &registry);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 400, "{}", body);
+        assert!(body.contains("context window"), "{}", body);
+
+        // A config that names a nonsensical limit keeps the model out
+        // of the chat registry rather than serving it unchecked.
+        std::fs::write(root.path().join("relu.config.json"), r#"{"n_positions":0}"#)
+            .expect("config");
+        assert!(load_chat_registry(&mgr, &sessions).is_empty());
     }
 
     #[test]

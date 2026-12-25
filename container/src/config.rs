@@ -99,6 +99,158 @@ pub struct MetricsConfig {
 }
 
 // ---------------------------------------------------------------------------
+// MemoryBudget
+// ---------------------------------------------------------------------------
+
+/// How much memory models may use.
+///
+/// Checked before a model is loaded, so a model that cannot fit is
+/// refused with a clear error instead of the process being killed for
+/// running out of memory part-way through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemoryBudget {
+    /// Largest model accepted, in bytes. `0` derives the limit from the
+    /// available memory and `headroom_fraction`.
+    pub max_model_bytes: usize,
+    /// Largest key/value cache expected, in bytes. Advisory: exceeding
+    /// it is a warning. `0` means no separate limit.
+    pub max_kv_cache_bytes: usize,
+    /// Share of available memory kept free for the key/value cache, the
+    /// runtime and the operating system.
+    pub headroom_fraction: f32,
+}
+
+impl Default for MemoryBudget {
+    /// No explicit limits; models may use 80% of available memory.
+    fn default() -> Self {
+        MemoryBudget {
+            max_model_bytes: 0,
+            max_kv_cache_bytes: 0,
+            headroom_fraction: 0.2,
+        }
+    }
+}
+
+/// A key/value cache that may not fit, reported as a warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvCacheWarning {
+    /// Size of the model's weights, in bytes.
+    pub model_size: u64,
+    /// Estimated size of a full key/value cache, in bytes.
+    pub kv_cache_bytes: u64,
+    /// The limit the estimate exceeds, in bytes.
+    pub limit: u64,
+}
+
+impl MemoryBudget {
+    /// Memory ceiling of a bare-metal build: what the kernel's physical
+    /// memory manager can track (1 GiB, or 64 GiB with the kernel's
+    /// `large-memory` feature).
+    pub const BARE_METAL_RAM_BYTES: u64 = smallaios_kernel::mem::buddy::MAX_TRACKED_BYTES;
+
+    /// A budget with an explicit model limit in mebibytes, as given in
+    /// `SMALLAIOS_MAX_MODEL_MB`. `0` keeps the default (a share of
+    /// available memory).
+    pub fn with_max_model_mb(mut self, mb: u64) -> Self {
+        self.max_model_bytes = usize::try_from(mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
+        self
+    }
+
+    /// Most a model may occupy, given `available_ram` bytes of memory.
+    ///
+    /// An explicit `max_model_bytes` wins. Otherwise the budget is
+    /// `available_ram × (1 − headroom_fraction)`. When the available
+    /// memory is unknown (`0`) and no explicit limit is set there is
+    /// nothing to check against and the result is `u64::MAX`.
+    pub fn model_budget(&self, available_ram: u64) -> u64 {
+        if self.max_model_bytes != 0 {
+            return self.max_model_bytes as u64;
+        }
+        if available_ram == 0 {
+            return u64::MAX;
+        }
+        // Work in parts per million so that 0.2 reserves exactly a fifth
+        // (an `f32` 0.2 is slightly more than 0.2).
+        let reserved_ppm = (self.headroom_fraction.clamp(0.0, 1.0) * 1_000_000.0 + 0.5) as u128;
+        let reserved = u128::from(available_ram) * reserved_ppm / 1_000_000;
+        available_ram - reserved as u64
+    }
+
+    /// Refuses a model of `model_size` bytes that exceeds the budget.
+    pub fn check_model(&self, model_size: u64, available_ram: u64) -> Result<(), ContainerError> {
+        self.check_model_with_loaded(model_size, 0, available_ram)
+    }
+
+    /// Refuses a model of `model_size` bytes that, together with the
+    /// `loaded_bytes` of models already accepted, exceeds the budget.
+    ///
+    /// The budget is one figure for the whole process: every accepted
+    /// model stays in memory, so each further model has only what the
+    /// earlier ones left.
+    pub fn check_model_with_loaded(
+        &self,
+        model_size: u64,
+        loaded_bytes: u64,
+        available_ram: u64,
+    ) -> Result<(), ContainerError> {
+        let budget = self.model_budget(available_ram);
+        if loaded_bytes.saturating_add(model_size) > budget {
+            return Err(ContainerError::ModelTooLarge {
+                model_size,
+                budget,
+                available_ram,
+                loaded_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Size in bytes of a full `f32` key/value cache for a decoder:
+    /// one key and one value tensor per layer, each
+    /// `kv_heads × head_dim` values per position.
+    pub fn kv_cache_estimate(
+        num_layers: u64,
+        num_kv_heads: u64,
+        head_dim: u64,
+        max_seq_len: u64,
+    ) -> u64 {
+        num_layers
+            .saturating_mul(2)
+            .saturating_mul(num_kv_heads)
+            .saturating_mul(head_dim)
+            .saturating_mul(max_seq_len)
+            .saturating_mul(4)
+    }
+
+    /// Checks an estimated key/value cache against the budget.
+    ///
+    /// Returns a warning when the cache alone exceeds
+    /// `max_kv_cache_bytes`, or when the model plus the cache exceed
+    /// the model budget. Never an error: a cache only grows to its full
+    /// size when a conversation fills the context window.
+    pub fn check_kv_cache(
+        &self,
+        model_size: u64,
+        kv_cache_bytes: u64,
+        available_ram: u64,
+    ) -> Option<KvCacheWarning> {
+        let warning = |limit| KvCacheWarning {
+            model_size,
+            kv_cache_bytes,
+            limit,
+        };
+        if self.max_kv_cache_bytes != 0 && kv_cache_bytes > self.max_kv_cache_bytes as u64 {
+            return Some(warning(self.max_kv_cache_bytes as u64));
+        }
+        let budget = self.model_budget(available_ram);
+        if model_size.saturating_add(kv_cache_bytes) > budget {
+            return Some(warning(budget));
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ContainerConfig
 // ---------------------------------------------------------------------------
 
@@ -119,6 +271,8 @@ pub struct ContainerConfig {
     pub metrics: MetricsConfig,
     /// Maximum heap memory in megabytes.
     pub max_memory_mb: u64,
+    /// Limits on model and key/value cache memory.
+    pub memory_budget: MemoryBudget,
     /// Number of worker tasks.
     pub num_workers: u32,
     /// Address of an external policy blob (0 = no external blob).
@@ -155,6 +309,7 @@ impl Default for ContainerConfig {
                 path: String::from("/metrics"),
             },
             max_memory_mb: 512,
+            memory_budget: MemoryBudget::default(),
             num_workers: 4,
             #[cfg(feature = "formal-gate")]
             policy_blob_address: 0,
@@ -215,6 +370,8 @@ impl ContainerConfig {
 /// - `SMALLAIOS_WORKERS` — sets `num_workers`
 /// - `SMALLAIOS_GPU` — sets `inference.enable_gpu` ("true" / "false")
 /// - `SMALLAIOS_MAX_MEMORY` — sets `max_memory_mb`
+/// - `SMALLAIOS_MAX_MODEL_MB` — sets `memory_budget.max_model_bytes`
+///   (`0` restores the default of 80% of available memory)
 ///
 /// Unknown keys are silently ignored.
 pub fn parse_env_override(config: &mut ContainerConfig, key: &str, value: &str) {
@@ -244,6 +401,11 @@ pub fn parse_env_override(config: &mut ContainerConfig, key: &str, value: &str) 
         "SMALLAIOS_MAX_MEMORY" => {
             if let Some(m) = parse_u64(value) {
                 config.max_memory_mb = m;
+            }
+        }
+        "SMALLAIOS_MAX_MODEL_MB" => {
+            if let Some(mb) = parse_u64(value) {
+                config.memory_budget = config.memory_budget.with_max_model_mb(mb);
             }
         }
         _ => { /* unknown key — ignore */ }
@@ -357,6 +519,189 @@ mod tests {
                 "listen_port must be > 0"
             )))
         );
+    }
+
+    // --- MemoryBudget ---
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn budget_defaults_to_80_percent_of_available_memory() {
+        let budget = MemoryBudget::default();
+        assert_eq!(budget.max_model_bytes, 0);
+        assert_eq!(budget.max_kv_cache_bytes, 0);
+        assert_eq!(budget.model_budget(10 * GIB), 8 * GIB);
+    }
+
+    #[test]
+    fn budget_allows_a_model_within_it() {
+        let budget = MemoryBudget::default();
+        assert_eq!(budget.check_model(5 * GIB, 16 * GIB), Ok(()));
+        // Exactly at the limit still fits.
+        let limit = budget.model_budget(16 * GIB);
+        assert_eq!(budget.check_model(limit, 16 * GIB), Ok(()));
+    }
+
+    #[test]
+    fn budget_rejects_an_oversized_model() {
+        let budget = MemoryBudget::default();
+        let limit = budget.model_budget(16 * GIB);
+        let err = budget.check_model(140 * GIB, 16 * GIB).unwrap_err();
+        assert_eq!(
+            err,
+            ContainerError::ModelTooLarge {
+                model_size: 140 * GIB,
+                budget: limit,
+                available_ram: 16 * GIB,
+                loaded_bytes: 0,
+            }
+        );
+        let text = alloc::format!("{}", err);
+        assert!(text.contains("143360 MiB"), "{}", text);
+        assert!(text.contains("16384 MiB available"), "{}", text);
+        assert!(text.contains("SMALLAIOS_MAX_MODEL_MB"), "{}", text);
+        assert!(budget.check_model(limit + 1, 16 * GIB).is_err());
+    }
+
+    #[test]
+    fn budget_counts_models_already_accepted() {
+        let budget = MemoryBudget::default();
+        let limit = budget.model_budget(10 * GIB); // 8 GiB
+        assert_eq!(
+            budget.check_model_with_loaded(3 * GIB, 5 * GIB, 10 * GIB),
+            Ok(())
+        );
+        // 7 GiB fits on its own but not after 5 GiB of other models.
+        assert_eq!(budget.check_model(7 * GIB, 10 * GIB), Ok(()));
+        let err = budget
+            .check_model_with_loaded(7 * GIB, 5 * GIB, 10 * GIB)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ContainerError::ModelTooLarge {
+                model_size: 7 * GIB,
+                budget: limit,
+                available_ram: 10 * GIB,
+                loaded_bytes: 5 * GIB,
+            }
+        );
+        let text = alloc::format!("{}", err);
+        assert!(
+            text.contains("5120 MiB of models already accepted"),
+            "{}",
+            text
+        );
+        // The running total cannot wrap round to a small number.
+        assert!(budget
+            .check_model_with_loaded(u64::MAX, u64::MAX, 10 * GIB)
+            .is_err());
+        // No limit at all: nothing to refuse.
+        assert_eq!(budget.check_model_with_loaded(GIB, u64::MAX, 0), Ok(()));
+    }
+
+    #[test]
+    fn explicit_model_limit_overrides_the_default() {
+        let budget = MemoryBudget::default().with_max_model_mb(1024);
+        assert_eq!(budget.max_model_bytes as u64, GIB);
+        assert_eq!(budget.model_budget(64 * GIB), GIB);
+        assert!(budget.check_model(GIB + 1, 64 * GIB).is_err());
+        // An explicit limit can also raise the ceiling above the default.
+        let generous = MemoryBudget::default().with_max_model_mb(15 * 1024);
+        assert_eq!(generous.check_model(14 * GIB, 16 * GIB), Ok(()));
+        // Zero means "no explicit limit".
+        let reset = budget.with_max_model_mb(0);
+        assert_eq!(reset, MemoryBudget::default());
+    }
+
+    #[test]
+    fn unknown_available_memory_means_no_limit_unless_explicit() {
+        let budget = MemoryBudget::default();
+        assert_eq!(budget.model_budget(0), u64::MAX);
+        assert_eq!(budget.check_model(500 * GIB, 0), Ok(()));
+        let explicit = budget.with_max_model_mb(1);
+        assert!(explicit.check_model(2 << 20, 0).is_err());
+    }
+
+    #[test]
+    fn headroom_fraction_is_clamped() {
+        let all = MemoryBudget {
+            headroom_fraction: -1.0,
+            ..MemoryBudget::default()
+        };
+        assert_eq!(all.model_budget(GIB), GIB);
+        let none = MemoryBudget {
+            headroom_fraction: 2.0,
+            ..MemoryBudget::default()
+        };
+        assert_eq!(none.model_budget(GIB), 0);
+    }
+
+    #[test]
+    fn kv_cache_estimate_follows_the_formula() {
+        // 40 layers × (key + value) × 8 heads × 64 dims × 4096 positions × 4 bytes.
+        assert_eq!(
+            MemoryBudget::kv_cache_estimate(40, 8, 64, 4096),
+            40 * 2 * 8 * 64 * 4096 * 4
+        );
+        assert_eq!(MemoryBudget::kv_cache_estimate(0, 8, 64, 4096), 0);
+        assert_eq!(
+            MemoryBudget::kv_cache_estimate(u64::MAX, 8, 64, 4096),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn kv_cache_estimate_warns_but_does_not_reject() {
+        let budget = MemoryBudget::default();
+        let limit = budget.model_budget(16 * GIB);
+        // The model fits on its own…
+        assert_eq!(budget.check_model(10 * GIB, 16 * GIB), Ok(()));
+        // …a small cache is fine…
+        assert_eq!(budget.check_kv_cache(10 * GIB, GIB, 16 * GIB), None);
+        // …and a cache that pushes the total over the budget is a warning.
+        assert_eq!(
+            budget.check_kv_cache(10 * GIB, 4 * GIB, 16 * GIB),
+            Some(KvCacheWarning {
+                model_size: 10 * GIB,
+                kv_cache_bytes: 4 * GIB,
+                limit,
+            })
+        );
+        // A separate cache limit is checked first.
+        let capped = MemoryBudget {
+            max_kv_cache_bytes: (GIB / 2) as usize,
+            ..MemoryBudget::default()
+        };
+        assert_eq!(
+            capped.check_kv_cache(GIB, GIB, 64 * GIB),
+            Some(KvCacheWarning {
+                model_size: GIB,
+                kv_cache_bytes: GIB,
+                limit: GIB / 2,
+            })
+        );
+        assert_eq!(capped.check_kv_cache(GIB, GIB / 4, 64 * GIB), None);
+    }
+
+    #[test]
+    fn bare_metal_ceiling_matches_the_kernel_page_tracker() {
+        const {
+            assert!(
+                MemoryBudget::BARE_METAL_RAM_BYTES == GIB
+                    || MemoryBudget::BARE_METAL_RAM_BYTES == 64 * GIB
+            )
+        };
+    }
+
+    #[test]
+    fn env_override_sets_the_model_limit() {
+        let mut cfg = ContainerConfig::default();
+        parse_env_override(&mut cfg, "SMALLAIOS_MAX_MODEL_MB", "2048");
+        assert_eq!(cfg.memory_budget.max_model_bytes as u64, 2 * GIB);
+        parse_env_override(&mut cfg, "SMALLAIOS_MAX_MODEL_MB", "lots");
+        assert_eq!(cfg.memory_budget.max_model_bytes as u64, 2 * GIB);
+        parse_env_override(&mut cfg, "SMALLAIOS_MAX_MODEL_MB", "0");
+        assert_eq!(cfg.memory_budget, MemoryBudget::default());
     }
 
     #[test]

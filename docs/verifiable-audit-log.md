@@ -130,8 +130,11 @@ With export enabled, the normal HTTP container appends these records itself, as
   requests. `/healthz`, `/readyz` and `/metrics` are not counted.
 - Use `window_start_ns` and `window_end_ns` for rates, not a fixed 60 seconds:
   the window written at shutdown is shorter.
-- `model` is recorded for `POST /v1/inference` requests that name a model
-  accepted at boot (`model_load` code 0 or -8). Requests that name a rejected
+- `model` is recorded for `POST /v1/inference`, `POST /v1/chat/completions` and
+  `POST /v1/messages` requests that name a model accepted at boot (`model_load`
+  code 0 or -8). A streamed chat response counts as `ok` once it was written in
+  full, even if generation failed part-way and the stream ended with an error
+  event. Requests that name a rejected
   (-22) or unknown model, or none, and all `/v1/models` requests are recorded
   as `-`.
 - Request and response bodies, prompts, headers, raw paths, client addresses

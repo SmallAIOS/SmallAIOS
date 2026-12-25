@@ -27,6 +27,11 @@ The container SHALL apply model-specific prompt templates to convert chat messag
 - **WHEN** a chat request targets a Llama model
 - **THEN** the prompt MUST use Llama 3's `<|begin_of_text|>...<|eot_id|>` format
 
+#### Scenario: Granite prompt format
+- **WHEN** a chat request targets a Granite model
+- **THEN** the prompt MUST use Granite's `<|start_of_role|>{role}<|end_of_role|>{content}<|end_of_text|>` turn format
+- **AND** end with an open assistant turn so the model generates the reply
+
 #### Scenario: Gemma prompt format
 - **WHEN** a chat request targets a Gemma model
 - **THEN** the prompt MUST use Gemma's `<start_of_turn>...<end_of_turn>` format
@@ -34,3 +39,11 @@ The container SHALL apply model-specific prompt templates to convert chat messag
 #### Scenario: Custom prompt template
 - **WHEN** a `prompt_template.json` file exists alongside the model
 - **THEN** it MUST override the built-in template for that model
+
+### Requirement: Text-side components usable without an operating system
+The tokenizer, prompt templates, sampler and generation loop SHALL be usable in a build with no standard library, so that bare-metal targets can generate text without the container.
+
+#### Scenario: Bare-metal build
+- **WHEN** the runtime is built for a bare-metal target with no standard library
+- **THEN** tokenization, prompt templating, sampling and the generation loop MUST be available
+- **AND** MUST NOT require the container HTTP server

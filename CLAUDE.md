@@ -203,22 +203,26 @@ Each active branch gets its own worktree for parallel development. Worktrees liv
 
 ## OpenSpec Changes
 
-Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Reference specs in `openspec/smallaios-kernel/`. **`openspec/changes/` is the source of truth — this snapshot (2026-07-16) goes stale.**
+Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Reference specs in `openspec/smallaios-kernel/`. **`openspec/changes/` is the source of truth — this snapshot (2026-12-20) goes stale.**
 
 Implementation in flight (per each change's `tasks.md`):
 
 | Change | Tasks | Focus |
 |--------|-------|-------|
-| `verifiable-audit-log-v1` | 59/76 | immudb audit-export bridge — remaining: live-immudb proof fixtures, ALH recomputation, e2e + CI follow-ons |
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
 | `unikernel-orin-bringup-v1` | 30/43 | Jetson Orin bare-metal boot — IRQ vectors + timer tick run under QEMU; remaining: turn them on in the Tegra234 UEFI build (on-hardware session), Phase 2 PR |
-| `tls-tcp-client-v1` | 42/66 | TLS 1.3-over-TCP client crate — real-CA ECDSA-P256/RSA-PSS chain + CertificateVerify verification landed (#231); remaining: 5.8 cross-vectors, 7.6 real-endpoint e2e (now unblocked), phases 8–11 |
+| `granite-cpu-inference-v1` | 27/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring. **M0 demonstrated 2026-12-20** with `ibm-granite/granite-4.0-350m` (`docs/benchmarks/granite-cpu-m0.md`); ready for verify/archive |
+| `llm-api-translation-v1` | 61/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints with SSE streaming; model memory budget. Remaining: Llama tokenizer reference test (gated model) and a real DistilGPT-2 ONNX generation test |
+| `llm-operator-contract-v1` | 0/43 | LLM roadmap M1 — planned 2026-12-20, not started: contract of eight decoder kernels, one `ExecutionBackend` boundary in `compute`, scalar/NEON/RVV CPU kernels, 8-bit and 4-bit weights, conformance harness |
+| `structural-coverage-v1` | 0/30 | Planned 2026-12-20, not started: condition-coverage measurement in CI, safety-critical scope manifest, MC/DC evidence method for the pinned toolchain (which has no MC/DC instrumentation) |
 
 ~33 further changes sit at proposal stage (DO-178C DAL A / confidential-AI-edge roadmap, PRs #200–#204): boot-root-of-trust, op-tee-bridge, remote-attestation, confidential-compute, tegra-smmu-isolation, aarch64-mte-pac-hardening, ecc-scrubbing, deterministic-scheduling, watchdog-lockstep, dynamic-batching, llm-api-translation, the fpga-* series, and more — many gated on hardware access or prerequisite changes. 60 changes are archived (most recently the 2026-07-16 batch: `security-ecdsa-p256-v1`, `security-rsa-pss-v1`, `session-config-eager-validation-v1`, `crypto-validation-strategy-v1`, `ci-test-gates-v1` — main specs now carry `security-ecdsa-p256-verify`, `security-rsa-pss-verify`, `crypto-validation-policy`, `ci-test-matrix`).
 
-Use OpenSpec skills to manage changes. Start a change with `/opsx:propose` (scaffolds the change and generates every artifact in one step) or step through it with `/opsx:new` + `/opsx:continue`; then `/opsx:apply`, `/opsx:verify`, `/opsx:archive`. `/opsx:update` revises an in-flight change's artifacts and keeps them coherent; `/opsx:sync` syncs delta specs into main specs without archiving; `/opsx:bulk-archive` archives several completed changes at once. The workflow is: proposal → design → specs → tasks → implementation → verification → archive.
+**LLM roadmap (planned 2026-12-20):** M0 Granite answers a prompt on CPU in the container (the two changes above) → M1 `llm-operator-contract-v1` (one back-end boundary, NEON + RVV kernels, quantized weights) → M2 `orin-baremetal-llm-cpu-v1` (bare-metal Orin, CPU only) → M3 `orin-ga10b-compute-v1` (clean-room Orin GPU driver, no Linux CUDA stack) → later back ends (Tenstorrent Blackhole, FPGA NPU, custom RISC-V) behind the M1 boundary. M1 has full planning artifacts; M2–M3 are proposal-only.
 
-Generated skills come from the `openspec` CLI — regenerate them with `openspec update` after upgrading it (`npm install -g @fission-ai/openspec@latest`). The workflow set is a global CLI setting, not a repo one; this project expects the full 12-workflow profile.
+Use OpenSpec skills to manage changes. Start a change with the `openspec-propose` skill (scaffolds the change and generates every artifact in one step) or step through it with `openspec-new-change` + `openspec-continue-change`; then `openspec-apply-change`, `openspec-verify-change`, `openspec-archive-change`. `openspec-update-change` revises an in-flight change's artifacts and keeps them coherent; `openspec-sync-specs` syncs delta specs into main specs without archiving; `openspec-bulk-archive-change` archives several completed changes at once. The workflow is: proposal → design → specs → tasks → implementation → verification → archive. Planning skills stop after writing artifacts; implementation starts only on an explicit apply request.
+
+OpenSpec skills are **not stored in this repository**. Each machine installs them once, for every project, from the `openspec` CLI (2.4.2 as of 2026-12-24): `npm install -g @fission-ai/openspec@2.4.2`, then `openspec init --scope global --tools claude` (add other tool ids as needed), and `openspec update` after each CLI upgrade. They land in `~/.agents/skills/` with symlinks from `~/.claude/skills/`. Do not commit `.agents/skills/`, `.claude/skills/openspec*` or the retired `/opsx:*` command files. The workflow set is also a global CLI setting (`openspec config profile`); this project expects the full 12-workflow profile. Cloud sessions get the same install from their environment's setup script. Keep every machine on the same CLI version: a newer CLI can tighten `openspec validate` rules.
 
 ## CI/CD
 
@@ -295,6 +299,7 @@ from environment variables:
 | `SMALLAIOS_MODEL_DIR` | path | Directory of ONNX models to load at boot |
 | `SMALLAIOS_PORT` | port | HTTP listen port (default `8080`) |
 | `SMALLAIOS_GPU_BACKEND` | `cpu`, `cuda`, ... | Inference backend |
+| `SMALLAIOS_MAX_MODEL_MB` | megabytes | Memory budget for model weights at load, cumulative across models (default: 80% of available memory; `0` = default) |
 | `SMALLAIOS_BUS_BACKEND` | `none`, `zenoh`, `dds`, `can` | Optional bus-backed dataflow runner |
 | `SMALLAIOS_CAN_DEVICE` | `loopback`, `mcp2515:<path>`, `axi:<addr>` | CAN controller for `bus_backend=can` |
 | `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference |
@@ -306,9 +311,9 @@ See `docs/can-inference.md` for the CAN bus inference bridge and
 
 - `kernel`: `verbose-boot`, `no-global-alloc`, `large-memory` (64 GiB page tracking; default 1 GiB), `verified-boot` (boot integrity verification + measurement log)
 - `security`: `pqc-hybrid` (default), `pqc-only`, `classical-only`, `formal-gate`, `verified-boot` (boot signature verification APIs)
-- `onnx-rt`: `cpu` (default), `cuda`, `formal-gate`, `verified-boot` (model signature verification at load time), `gpu-profile` (per-op timing + memcpy byte counters for the hybrid GPU executor; dumps a summary to stderr at `CudaRuntime::drop`; off by default — production builds pay zero overhead)
+- `onnx-rt`: `cpu` (default), `cuda`, `formal-gate`, `verified-boot` (model signature verification at load time), `gpu-profile` (per-op timing + memcpy byte counters for the hybrid GPU executor; dumps a summary to stderr at `CudaRuntime::drop`; off by default — production builds pay zero overhead); `safetensors` (HuggingFace model directories; with `cuda` the GPU-resident Gemma session, without it the CPU decoder session for IBM Granite — `model_loader::CpuDecoderSession`). The `llm` module (tokenizer, prompt templates, sampling, generation loop, ONNX decoder adapter) is always built and `no_std`
 - `net`: `ipv4`, `ipv6` (both default), `http2` (off; enables the HTTP/2 + gRPC subset used by `audit-export`)
-- `container`: `nvidia_gpu`, `formal-gate`, `bus-zenoh`, `bus-dds` (pub/sub dataflow runner placeholders — see `docs/inference-bus.md`)
+- `container`: `nvidia_gpu`, `formal-gate`, `bus-zenoh`, `bus-dds` (pub/sub dataflow runner placeholders — see `docs/inference-bus.md`); `safetensors` (serve Granite safetensors directories on CPU through the chat endpoints; add `cuda` for the GPU session)
 - `ipc`: `formal-gate`, `onnx` (opt-in ONNX runtime integration for the dataflow runner)
 - `audit-export`: `bearer` (default v1 auth), `mtls` (v2 stub — refused by config validator), `formal-gate`. Compile-time opt-in to immudb verifiable-audit-log export (`verifiable-audit-log-v1`); when off, zero code is linked.
 - `tls-client`: `std` (std-IO adapter `TcpTlsStream`; activated transitively by `container`'s `audit-export` feature), `mtls` (v2 stub), `formal-gate`, `test-harness` (mock TLS 1.3 server for downstream full-handshake tests — dev-dependencies only, never production). Core stays `#![no_std]` with no features.

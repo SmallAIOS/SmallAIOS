@@ -350,6 +350,9 @@ pub struct Session {
     pub input_names: Vec<String>,
     /// Names of expected model outputs, in order.
     pub output_names: Vec<String>,
+    /// Declared shapes of the model inputs, parallel to `input_names`
+    /// (`-1` marks a symbolic dimension).
+    pub input_shapes: Vec<Vec<i64>>,
     /// Model initializer tensors (weights, biases).
     pub initializers: Vec<TensorProto>,
     /// Whether the session has been fully initialized with a model.
@@ -632,6 +635,7 @@ impl Session {
             graph: None,
             input_names: Vec::new(),
             output_names: Vec::new(),
+            input_shapes: Vec::new(),
             initializers: Vec::new(),
             is_initialized: false,
             #[cfg(feature = "gpu")]
@@ -745,6 +749,7 @@ impl Session {
         self.model_name = graph.name.clone();
         self.input_names = graph.input.iter().map(|vi| vi.name.clone()).collect();
         self.output_names = graph.output.iter().map(|vi| vi.name.clone()).collect();
+        self.input_shapes = graph.input.iter().map(|vi| vi.shape.clone()).collect();
         self.initializers = graph.initializer.clone();
         self.graph = Some(exec_graph);
         self.is_initialized = true;
@@ -1270,6 +1275,13 @@ impl Session {
     /// Returns the names of the model's expected inputs.
     pub fn input_names(&self) -> &[String] {
         &self.input_names
+    }
+
+    /// Returns the declared shapes of the model's inputs, parallel to
+    /// [`Session::input_names`]. Symbolic dimensions are `-1`. Empty for
+    /// sessions not built from an ONNX graph.
+    pub fn input_shapes(&self) -> &[Vec<i64>] {
+        &self.input_shapes
     }
 
     /// Returns the names of the model's expected outputs.
