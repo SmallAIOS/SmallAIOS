@@ -303,7 +303,7 @@ The same job also checks the timer interrupt:
 |-----|---------|-----------|
 | Tick, entered at EL1 | `virt,gic-version=3` | five bring-up steps, three or more heartbeats in step with the counter, at least one interrupt per four ticks |
 | Tick, entered at EL2 | `virt,gic-version=3,virtualization=on` | the same, after the kernel's EL2-to-EL1 drop |
-| Stopped after two seconds | `virt,gic-version=3` | the tick check must *fail* on this log (too few heartbeats) |
+| The EL1 log cut after two heartbeats | (no new run) | the tick check must *fail* on it, because of the heartbeat count |
 | No GICv3 (twice: EL1, EL2) | `virt` | `SKIP reason=no-gicv3`, the ready banner, no heartbeat |
 | Self-test build (twice: EL1, EL2) | `virt,gic-version=3` | registers survive interrupts, `svc` returns, a deliberate `brk` is reported |
 

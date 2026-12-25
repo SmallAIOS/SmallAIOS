@@ -480,19 +480,19 @@ jobs:
           scripts/check-aarch64-irq-boot.sh tick --entry-el 2 tick-el2.log
       - name: A run that ends too early is rejected (negative control)
         run: |
-          # The same kernel on the same machine, stopped after two seconds:
-          # at most two heartbeats can have been printed. The tick check
-          # MUST fail on this log. If it passes, the two steps above prove
-          # nothing.
-          timeout 2 qemu-system-aarch64 \
-            -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
-            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
-            -serial mon:stdio 2>&1 | tee tick-short.log || true
-          if verdict=$(scripts/check-aarch64-irq-boot.sh tick tick-short.log); then
-            echo "FAIL: the tick check passed on a two-second run"
+          # The EL1 log from above, cut off after its second heartbeat. The
+          # tick check MUST reject it, and for that reason: an empty log or
+          # a kernel that never booted would also be rejected, and would
+          # say nothing about the heartbeat count.
+          sed '/^\[tick\] heartbeat 3 /,$d' tick-el1.log > tick-short.log
+          if verdict=$(scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-short.log); then
+            echo "FAIL: the tick check passed on a log with two heartbeats"
             exit 1
           fi
-          echo "Tick check rejects this log, as it must (${verdict#FAIL: })"
+          case "$verdict" in
+            *"2 heartbeat(s), need at least"*) echo "Rejected, as it must be: $verdict" ;;
+            *) echo "FAIL: rejected for another reason: $verdict"; exit 1 ;;
+          esac
       - name: No GICv3 — kernel skips interrupts and still boots
         run: |
           # The same kernel on QEMU's default GICv2, entered at EL1 and at
