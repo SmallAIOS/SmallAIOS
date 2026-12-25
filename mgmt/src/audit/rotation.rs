@@ -4,10 +4,9 @@
 //! Hybrid (size OR age) audit-log rotation with hard `audit.max_total_disk_bytes`
 //! failsafe.
 //!
-//! Phase 10 ships the policy engine + storage trait; the production-
-//! side `KernelStorage` adapter that operates on `/data/audit/log.jsonl`
-//! and `log.<n>.jsonl.gz` archives lands when the audit ring's
-//! production sink is wired.
+//! This is the policy engine and the storage trait. The container implements
+//! the trait over `/data/audit/log.jsonl` and its plain `log.<n>.jsonl`
+//! archives, where `log.1.jsonl` is the newest.
 
 extern crate alloc;
 use alloc::string::String;
@@ -16,24 +15,25 @@ use alloc::vec::Vec;
 /// Rotation policy parameters from `mgmt/policy.toml audit.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotationPolicy {
-    /// Rotate the active log at this size (bytes). Default 64 MiB.
+    /// Rotate the active log at this size (bytes). Default 16 MiB.
     pub rotate_size_bytes: u64,
     /// Rotate the active log at this age (hours). Default 24.
     pub rotate_age_hours: u32,
     /// Number of archives to retain after rotation. Default 8.
     pub keep_archives: u32,
-    /// Hard failsafe — total disk usage cap. Default 512 MiB. Eviction
+    /// Hard failsafe — total disk usage cap. Default 256 MiB. Eviction
     /// of oldest archive when exceeded, regardless of `keep_archives`.
     pub max_total_disk_bytes: u64,
 }
 
 impl RotationPolicy {
+    /// The same limits as [`crate::config::AuditConfig::v1_defaults`].
     pub const fn v1_defaults() -> Self {
         Self {
-            rotate_size_bytes: 64 * 1024 * 1024,
+            rotate_size_bytes: 16 * 1024 * 1024,
             rotate_age_hours: 24,
             keep_archives: 8,
-            max_total_disk_bytes: 512 * 1024 * 1024,
+            max_total_disk_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -49,7 +49,9 @@ impl Default for RotationPolicy {
 pub struct ArchiveEntry {
     pub name: String,
     pub size_bytes: u64,
-    pub mtime_unix: u64,
+    /// Archive number: 1 is the newest, the highest is the oldest. File times
+    /// are not used, because copying or a clock change can reorder them.
+    pub number: u32,
 }
 
 /// Result of a rotation evaluation.
@@ -69,20 +71,12 @@ pub enum RotationReason {
     AgeThreshold,
 }
 
-/// Pluggable storage abstraction; production implementation operates
-/// on `/data/audit/`. Test implementations use in-memory state.
+/// What [`evaluate`] needs to know about the files. Carrying out its decision
+/// is up to the owner of the log, which must keep the hash chain intact.
 pub trait Storage {
     fn active_size_bytes(&self) -> u64;
     fn active_age_hours(&self, now_unix: u64) -> u32;
     fn archives(&self) -> Vec<ArchiveEntry>;
-    fn rotate_active(&mut self) -> Result<(), RotationError>;
-    fn evict_archive(&mut self, name: &str) -> Result<(), RotationError>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RotationError {
-    StorageUnavailable,
-    UnknownArchive,
 }
 
 /// Decide what to do given the current storage state and policy.
@@ -95,12 +89,7 @@ pub fn evaluate<S: Storage>(
     let total: u64 =
         storage.active_size_bytes() + storage.archives().iter().map(|a| a.size_bytes).sum::<u64>();
     if total > policy.max_total_disk_bytes {
-        if let Some(oldest) = storage
-            .archives()
-            .iter()
-            .min_by_key(|a| a.mtime_unix)
-            .cloned()
-        {
+        if let Some(oldest) = storage.archives().iter().max_by_key(|a| a.number).cloned() {
             return RotationOutcome::Evict {
                 archive: oldest.name,
             };
@@ -113,7 +102,7 @@ pub fn evaluate<S: Storage>(
             reason: RotationReason::SizeThreshold,
         };
     }
-    if storage.active_age_hours(now_unix) > policy.rotate_age_hours {
+    if storage.active_age_hours(now_unix) >= policy.rotate_age_hours {
         return RotationOutcome::Rotate {
             reason: RotationReason::AgeThreshold,
         };
@@ -142,19 +131,6 @@ mod tests {
         }
         fn archives(&self) -> Vec<ArchiveEntry> {
             self.archives.clone()
-        }
-        fn rotate_active(&mut self) -> Result<(), RotationError> {
-            self.active_size = 0;
-            self.active_age_h = 0;
-            Ok(())
-        }
-        fn evict_archive(&mut self, name: &str) -> Result<(), RotationError> {
-            let before = self.archives.len();
-            self.archives.retain(|a| a.name != name);
-            if self.archives.len() == before {
-                return Err(RotationError::UnknownArchive);
-            }
-            Ok(())
         }
     }
 
@@ -187,6 +163,23 @@ mod tests {
     }
 
     #[test]
+    fn age_threshold_is_reached_after_exactly_that_many_hours() {
+        let at = |active_age_h| MockStorage {
+            active_size: 1,
+            active_age_h,
+            archives: Vec::new(),
+        };
+        let policy = RotationPolicy::v1_defaults();
+        assert_eq!(evaluate(&at(23), &policy, 0), RotationOutcome::NoOp);
+        assert_eq!(
+            evaluate(&at(24), &policy, 0),
+            RotationOutcome::Rotate {
+                reason: RotationReason::AgeThreshold
+            }
+        );
+    }
+
+    #[test]
     fn age_threshold_rotates() {
         let s = MockStorage {
             active_size: 1,
@@ -208,23 +201,44 @@ mod tests {
             active_age_h: 0,
             archives: alloc::vec![
                 ArchiveEntry {
-                    name: "log.1.jsonl".to_string(),
-                    size_bytes: 600 * 1024 * 1024,
-                    mtime_unix: 100
+                    name: "log.2.jsonl".to_string(),
+                    size_bytes: 300 * 1024 * 1024,
+                    number: 2,
                 },
                 ArchiveEntry {
-                    name: "log.2.jsonl".to_string(),
+                    name: "log.1.jsonl".to_string(),
                     size_bytes: 1,
-                    mtime_unix: 200
+                    number: 1,
                 },
             ],
         };
-        // 600 MiB + 1 byte > 512 MiB cap → evict oldest.
+        // 300 MiB + 1 byte > 256 MiB cap → evict the highest number,
+        // whatever order the storage lists them in.
         assert_eq!(
             evaluate(&s, &RotationPolicy::v1_defaults(), 0),
             RotationOutcome::Evict {
-                archive: "log.1.jsonl".to_string()
+                archive: "log.2.jsonl".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn defaults_match_the_audit_configuration_and_pass_its_rules() {
+        let policy = RotationPolicy::v1_defaults();
+        let config = crate::config::AuditConfig::v1_defaults();
+        assert_eq!(
+            policy,
+            RotationPolicy {
+                rotate_size_bytes: config.rotate_size_bytes,
+                rotate_age_hours: config.rotate_age_hours,
+                keep_archives: config.keep_archives,
+                max_total_disk_bytes: config.max_total_disk_bytes,
+            }
+        );
+        // The rule `validate` enforces: every kept file fits the failsafe.
+        assert!(
+            policy.rotate_size_bytes * u64::from(policy.keep_archives + 1)
+                <= policy.max_total_disk_bytes
         );
     }
 }

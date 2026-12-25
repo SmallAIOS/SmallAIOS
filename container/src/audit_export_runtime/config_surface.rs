@@ -201,6 +201,11 @@ impl ConfigSurface for SessionSurface<'_> {
         candidate
             .validate()
             .map_err(|_| Error::Validation("invalid audit-export configuration"))?;
+        super::log_files::reject_paths_beside_log(&candidate, &self.store.path).map_err(|_| {
+            Error::Validation(
+                "token, state and trust-store files cannot be in the audit log directory",
+            )
+        })?;
         if self.store.config.enabled && candidate.buffer_bytes != self.store.config.buffer_bytes {
             return Err(Error::Validation(
                 "disable export before changing buffer capacity",

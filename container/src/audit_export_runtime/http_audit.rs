@@ -512,8 +512,9 @@ impl HttpAudit {
                 .map_err(|_| io::Error::other("sync service audit records"))?;
             Ok(ring.record_count())
         })();
-        if result.is_err() {
-            self.local_failed.store(true, Ordering::Relaxed);
+        match &result {
+            Ok(_) => local_audit::maintain(&self.ring),
+            Err(_) => self.local_failed.store(true, Ordering::Relaxed),
         }
         result
     }
@@ -1093,6 +1094,64 @@ pub(crate) mod tests {
             .expect("request path waited for the audit ring");
         drop(guard);
         request.join().unwrap();
+    }
+
+    #[test]
+    fn requests_finish_during_a_rotation() {
+        let fixture = fixture();
+        let audit = Arc::clone(&fixture.audit);
+        let served = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&served);
+        {
+            let mut ring = local_audit::lock(&fixture.audit.ring).unwrap();
+            let files = ring.flusher_mut().files().unwrap();
+            files.policy.rotate_size_bytes = 1;
+            files.hook = Some(Box::new(move |_| {
+                let audit = Arc::clone(&audit);
+                let (done, finished) = std::sync::mpsc::channel();
+                thread::spawn(move || {
+                    audit.begin();
+                    note_model("alpha");
+                    audit.end(Some(0), 200, true, US);
+                    done.send(()).unwrap();
+                });
+                finished
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("request path waited for the rotation");
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+        }
+        // The rotation follows this append and does not turn it into a failure.
+        let ordinal = fixture
+            .audit
+            .append(vec![event(1, "sample", 0, BTreeMap::new())]);
+        assert_eq!(ordinal.unwrap(), 1);
+        assert!(served.load(Ordering::Relaxed) >= 8);
+        assert!(fixture.path.with_file_name("log.1.jsonl").exists());
+        local_audit::lock(&fixture.audit.ring)
+            .unwrap()
+            .flusher_mut()
+            .files()
+            .unwrap()
+            .hook = None;
+    }
+
+    #[test]
+    fn failed_rotation_does_not_stop_service_auditing() {
+        let fixture = fixture();
+        {
+            let mut ring = local_audit::lock(&fixture.audit.ring).unwrap();
+            let files = ring.flusher_mut().files().unwrap();
+            files.policy.rotate_size_bytes = 1;
+            files.hook = Some(Box::new(|_| Err(io::Error::other("disk full"))));
+        }
+        for ordinal in 1..=3 {
+            let records = vec![event(1, "sample", 0, BTreeMap::new())];
+            assert_eq!(fixture.audit.append(records).unwrap(), ordinal);
+        }
+        assert!(!fixture.audit.local_failed.load(Ordering::Relaxed));
+        assert!(!fixture.path.with_file_name("log.1.jsonl").exists());
     }
 
     #[test]

@@ -56,7 +56,7 @@ delivery has not been checked. The workflow runs:
 | Step                 | What it does                                                                 |
 |----------------------|------------------------------------------------------------------------------|
 | Runner self-test     | `test_immudb_soak_runner.sh`: offline cleanup regressions, plus a static check that every `docker run` or `docker create` in the soak, tamper and lifecycle runners passes `--user`. |
-| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test, the two entry-limit tests, the HTTP service test and the server-restart test. |
+| Lifecycle runner     | `run_immudb_lifecycle.sh`: a new owned pinned `immudb` v1.11.0 server runs the `container/tests/e2e_immudb.rs` lifecycle test, the two entry-limit tests, the HTTP service test, the log-rotation test and the server-restart test. |
 | Soak runner          | `run_immudb_soak.sh`: 10,000 production records over five minutes, checked by the Rust test and by the pinned upstream `immuclient audit-mode --audit-databases smallaios_audit`, which must verify advancing states. |
 
 TLA+ verification and package coverage use their existing CI jobs; this workflow
@@ -66,7 +66,7 @@ notifications; delivery follows repository/account notification settings.
 
 ### Hosted runs
 
-All three runs were started manually on 2026-12-24 (`workflow_dispatch`, GitHub-hosted
+All four runs were started manually on 2026-12-24 (`workflow_dispatch`, GitHub-hosted
 Linux, rootful Docker) and passed:
 
 | Run | Commit | Covered |
@@ -74,6 +74,7 @@ Linux, rootful Docker) and passed:
 | [51512493961](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51512493961) | `d3ec3fd` | Runner self-test, lifecycle test, both entry-limit tests, 10,000-record soak with the upstream auditor |
 | [51515403812](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51515403812) | `5f6023c` | The same, plus the HTTP service test |
 | [51532051659](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51532051659) | `f917a83` | The same, plus the server-restart test |
+| [51625429867](https://github.com/SmallAIOS/SmallAIOS/actions/runs/51625429867) | `5dde2f2` | The same, plus the log-rotation test |
 
 The tamper test is not part of the workflow.
 
@@ -186,7 +187,7 @@ bash container/tests/scripts/run_immudb_lifecycle.sh
 The runner follows the tamper runner's pattern: a private temporary directory,
 generated PKI, a new pinned-image container on a loopback-only port, verified
 TLS readiness, and cleanup traps that stop only its own process group and
-containers. It runs five ignored tests, one exact test per Cargo invocation,
+containers. It runs six ignored tests, one exact test per Cargo invocation,
 and requires each to report exactly one passed test and its sanitized marker:
 
 - `production_lifecycle_exports_and_resumes` (in `defaultdb`, as above);
@@ -199,6 +200,10 @@ and requires each to report exactly one passed test and its sanitized marker:
   committing anything or changing the saved anchor;
 - `http_service_records_reach_immudb_across_restart`: the HTTP service test
   below;
+- `rotated_log_exports_every_record_once`: with a test-only size limit of
+  40 KiB, the local log rotates several times while 500 logins are exported, with
+  an exporter restart in between. Every login and every rotation record must
+  reach a new database once, with the number and value of the local files;
 - `production_export_survives_server_restart`: the server-restart test below,
   last because the server's published port can change.
 
@@ -207,8 +212,8 @@ fixed at creation, and the exporter therefore never sends more than 1,024
 records per request (design D23 addendum). The entry-limit tests create
 databases named `smallaios_entry_split_<hex>` and `smallaios_entry_limit_<hex>`
 without `ifNotExists`, so they always start empty. The runner is a nightly step
-before the soak. All five tests passed locally on 2026-12-24 (macOS, emulated
-linux/amd64 containers); all five also passed in the latest hosted run above.
+before the soak. All six tests passed locally on 2026-12-24 (macOS, emulated
+linux/amd64 containers), and in the latest hosted run above.
 
 ### HTTP service records
 

@@ -28,6 +28,11 @@ required-features = ["tegra234"]
 [features]
 default = ["qemu-virt"]
 qemu-virt = []
+# Boot-time checks of the exception entry/exit code: the interrupt entry
+# overwrites the registers it is about to restore, and the kernel ends boot
+# with a deliberate fault instead of the idle loop. Used by the
+# `aarch64-qemu-smoke` CI job. Never enable it in a build meant to run.
+irq-selftest = ["qemu-virt"]
 # Tegra X1 (Cortex-A57, GICv2, NS16550A) — Jetson Nano. Userspace CUDA path
 # lives in `arch/nvidia` under its own `tegra-orin` feature flag.
 tegra-x1 = ["smallaios-onnx-rt", "smallaios-arch-nvidia"]

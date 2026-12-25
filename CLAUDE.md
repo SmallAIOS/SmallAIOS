@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 SmallAIOS is a minimal, secure, Rust-based OS kernel purpose-built for AI inference workloads. It boots directly to ONNX inference with ~46 syscalls (vs Linux ~450). Targets x86-64, ARM64, and RISC-V. Deploys as either a container (Docker/K8s) or bare-metal/VM via QEMU.
 
-**Current state:** Prototype phase — ~9,300 test executions passing across the CI matrix (`just test-all`, 2026-07-03; 6,917 in the default group, the rest in feature-gated groups that were dark before `ci-test-gates-v1`). Production-quality networking (IPv4/IPv6/TCP/ARP/NDP), QUIC/HTTP3 with TLS 1.3, protobuf parser, ONNX runtime with 29+ real operators, full PQC crypto stack (SHA-3, AES-256-GCM, ML-KEM-768, ML-DSA-65, Ed25519, X25519), capability system. NVIDIA CUDA container path validated on Jetson Orin NX (compute 8.7) via `Dockerfile.jetson` — cuDNN-backed Conv, cuBLAS-backed GEMM, captured CUDA Graphs, multi-stream overlap. AMD and Intel GPU crates remain architectural stubs. Jetson Orin **unikernel** path: Phase 1 (`unikernel-orin-bringup-v1`) lands a KVM-on-L4T smoke-test workflow — `just run-jetson-kvm SSH_HOST=user@orin` cross-builds the AArch64 kernel from any host and boots it under `qemu-system-aarch64 -accel kvm -cpu host` on the Orin's Cortex-A78AE cores; CI gate `aarch64-qemu-smoke` validates the same path under TCG. Phase 2 (Tegra234 UEFI boot) is in progress — ExitBootServices → `kernel_main` handoff verified on Orin NX hardware, GICv3 driver extracted and feature-gated, OVMF QEMU smoke job in CI; the AArch64 IRQ exception path + Generic Timer tick remain (paired with an on-hardware session).
+**Current state:** Prototype phase — ~9,300 test executions passing across the CI matrix (`just test-all`, 2026-07-03; 6,917 in the default group, the rest in feature-gated groups that were dark before `ci-test-gates-v1`). Production-quality networking (IPv4/IPv6/TCP/ARP/NDP), QUIC/HTTP3 with TLS 1.3, protobuf parser, ONNX runtime with 29+ real operators, full PQC crypto stack (SHA-3, AES-256-GCM, ML-KEM-768, ML-DSA-65, Ed25519, X25519), capability system. NVIDIA CUDA container path validated on Jetson Orin NX (compute 8.7) via `Dockerfile.jetson` — cuDNN-backed Conv, cuBLAS-backed GEMM, captured CUDA Graphs, multi-stream overlap. AMD and Intel GPU crates remain architectural stubs. Jetson Orin **unikernel** path: Phase 1 (`unikernel-orin-bringup-v1`) lands a KVM-on-L4T smoke-test workflow — `just run-jetson-kvm SSH_HOST=user@orin` cross-builds the AArch64 kernel from any host and boots it under `qemu-system-aarch64 -accel kvm -cpu host` on the Orin's Cortex-A78AE cores; CI gate `aarch64-qemu-smoke` validates the same path under TCG. Phase 2 (Tegra234 UEFI boot) is in progress — ExitBootServices → `kernel_main` handoff verified on Orin NX hardware, GICv3 driver extracted and feature-gated, OVMF QEMU smoke job in CI. The AArch64 exception vectors and a 1000 Hz Generic Timer tick now run under QEMU (`aarch64-qemu-smoke` checks the heartbeat, entered at EL1 and at EL2); wiring them into the Tegra234 UEFI build, which still runs at EL2 under UEFI's vectors, remains for an on-hardware session.
 
 ## Build Commands
 
@@ -209,9 +209,8 @@ Implementation in flight (per each change's `tasks.md`):
 
 | Change | Tasks | Focus |
 |--------|-------|-------|
-| `verifiable-audit-log-v1` | 59/76 | immudb audit-export bridge — remaining: live-immudb proof fixtures, ALH recomputation, e2e + CI follow-ons |
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
-| `unikernel-orin-bringup-v1` | 30/38 | Jetson Orin bare-metal boot — remaining: AArch64 IRQ exception path + Generic Timer tick (on-hardware session), Phase 2 PR |
+| `unikernel-orin-bringup-v1` | 30/43 | Jetson Orin bare-metal boot — IRQ vectors + timer tick run under QEMU; remaining: turn them on in the Tegra234 UEFI build (on-hardware session), Phase 2 PR |
 | `granite-cpu-inference-v1` | 27/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring. **M0 demonstrated 2026-12-20** with `ibm-granite/granite-4.0-350m` (`docs/benchmarks/granite-cpu-m0.md`); ready for verify/archive |
 | `llm-api-translation-v1` | 61/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints with SSE streaming; model memory budget. Remaining: Llama tokenizer reference test (gated model) and a real DistilGPT-2 ONNX generation test |
 | `llm-operator-contract-v1` | 0/43 | LLM roadmap M1 — planned 2026-12-20, not started: contract of eight decoder kernels, one `ExecutionBackend` boundary in `compute`, scalar/NEON/RVV CPU kernels, 8-bit and 4-bit weights, conformance harness |
@@ -267,8 +266,9 @@ because they are absent from the required-check list:
 - **Cyclic Dependency Check** — no crate-level cycles
 - **Semver PR Title Check** / **API Semver Check** — conventional-commit titles; `cargo-semver-checks`
 - **CUDA Feature Check**, **AArch64 QEMU Smoke Test**, **Docker Build (ARM64 / GPU)**
-- **Miri UB Detection**, **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**,
-  **Dependency Analysis**
+- **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**, **Dependency Analysis**
+- **Miri UB Detection (\<crate\>)** — not on PRs: weekly schedule and manual runs only, one job
+  per crate with a 2-hour limit. Tests too slow for Miri carry `#[cfg_attr(miri, ignore = "…")]`
 
 **Advisory by design (`continue-on-error: true` — always report green):**
 - **Dependency Audit (cargo-vet)** — dependency audit trail (DO-178C traceability). Note the
@@ -317,5 +317,6 @@ See `docs/can-inference.md` for the CAN bus inference bridge and
 - `ipc`: `formal-gate`, `onnx` (opt-in ONNX runtime integration for the dataflow runner)
 - `audit-export`: `bearer` (default v1 auth), `mtls` (v2 stub — refused by config validator), `formal-gate`. Compile-time opt-in to immudb verifiable-audit-log export (`verifiable-audit-log-v1`); when off, zero code is linked.
 - `tls-client`: `std` (std-IO adapter `TcpTlsStream`; activated transitively by `container`'s `audit-export` feature), `mtls` (v2 stub), `formal-gate`, `test-harness` (mock TLS 1.3 server for downstream full-handshake tests — dev-dependencies only, never production). Core stays `#![no_std]` with no features.
+- `arch/aarch64`: `qemu-virt` (default), `tegra-x1`, `tegra234`, `fs-block-virtio` (virtio-blk MMIO block device), `irq-selftest` (test builds only: the interrupt entry overwrites the registers it is about to restore and boot ends in a deliberate fault — used by the `aarch64-qemu-smoke` CI job)
 - `arch/nvidia`: `cc_53` through `cc_100` (CUDA compute capabilities)
 - `peripheral`: `i2c`, `spi`, `gpio`, `uart`, `camera-csi`, `audio-i2s`. Bundles: `sensor-io`, `vision`, `audio`, `full-peripheral`. All default OFF.

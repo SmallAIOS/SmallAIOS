@@ -51,7 +51,7 @@ are retried").
 Console repair requires readable, syntactically valid TOML and a usable local
 audit log; repair those prerequisites offline if they prevent authentication.
 Only one process may own the local audit log: each runtime takes an exclusive,
-non-blocking `flock` on `/data/audit/log.jsonl` for its whole lifetime. While a
+non-blocking `flock` on `/data/audit/log.lock` for its whole lifetime. While a
 normal container with an enabled exporter is running, `--management-console`
 on the same data volume exits with a message that names the log and says to
 stop the process that owns it. While the console runs, an enabled normal
@@ -65,10 +65,49 @@ cannot be removed, or a sync to disk fails, the process refuses every later
 audit write until it is restarted, because it can no longer know what is on
 disk.
 
-The container does not rotate `/data/audit/log.jsonl`. It grows without limit,
-and every enabled start reads and verifies all of it, so watch the free space on
-the data volume. Do not truncate, move or rotate the file with other tools: the
-hash chain and the record numbers in the export keys continue from it.
+### Log files and rotation
+
+The container starts a new `/data/audit/log.jsonl` when the current one exceeds
+16 MiB or is 24 hours old, and renames the old one to `log.1.jsonl`. Older files
+move up to `log.2.jsonl` and so on. It keeps 8 of them, and deletes the oldest
+earlier if all files together exceed 256 MiB. These limits are fixed in this
+version.
+
+- Each new file begins with an `audit_log_rotated` record that links to the last
+  record of the file before it and states how many records came before. The hash
+  chain and the record numbers in the export keys therefore continue, and a
+  start reads only `log.jsonl` and the end of `log.1.jsonl`.
+- **Old files are deleted even if immudb never received their records**, for
+  example after a long outage. Copy or move `log.<n>.jsonl` files elsewhere if
+  you need them for longer. Do that while the service is stopped, or copy, so
+  that a rotation does not rename a file under you.
+- To check the whole history, read the files from the highest number down, then
+  `log.jsonl`.
+- Leave `log.jsonl` alone. Do not edit, truncate, move or rotate it with other
+  tools. If it is missing or does not continue `log.1.jsonl`, the container
+  refuses to start and names the file, because a new chain would repeat record
+  numbers that immudb already has.
+- If a rotation fails, for example on a full disk, stderr shows one
+  `audit log rotation failed: …` line, records keep going to the current file,
+  and it is tried again after 10 minutes. The current file can grow past the
+  limits for as long as that lasts.
+- If that line says that no further audit record can be written until a restart,
+  waiting does not help: fix the storage problem and restart the service.
+- An interrupted rotation is completed or undone at the next start. A rotation
+  record completed that way is in the local log but is not sent to immudb.
+- `/data/audit` belongs to the log. The container refuses a token, state or
+  trust-store path in it.
+- `log.lock` marks the running owner. It is empty; leave it in place.
+- A build without rotation refuses a log that has been rotated. Do not run two
+  versions on one data volume. Before going back to such a build, stop this one
+  cleanly; if it was killed, start and stop it once more first.
+- **Before upgrading** a volume whose `log.jsonl` is larger than 256 MiB, copy
+  the file elsewhere. The first rotation archives it, and the total limit then
+  deletes it.
+
+To begin a new chain on purpose, stop the service, move every `log*.jsonl` file
+and `log.jsonl.new`, if present, out of `/data/audit`, and point the exporter at a new immudb database with a new
+`state_path`.
 
 ### What the HTTP service records
 
