@@ -27,6 +27,7 @@ mod pl011 {
     const UARTCR: usize = 0x030;
     const UARTIMSC: usize = 0x038;
 
+    const FR_BUSY: u32 = 1 << 3;
     const FR_TXFF: u32 = 1 << 5;
 
     #[inline(always)]
@@ -61,6 +62,14 @@ mod pl011 {
                 core::hint::spin_loop();
             }
             write_reg(UARTDR, byte as u32);
+        }
+    }
+
+    pub fn flush() {
+        unsafe {
+            while (read_reg(UARTFR) & FR_BUSY) != 0 {
+                core::hint::spin_loop();
+            }
         }
     }
 }
@@ -115,6 +124,30 @@ pub fn putc(byte: u8) {
     ns16550a::putc(byte);
     #[cfg(feature = "tegra234")]
     crate::tegra234_uart::putc(byte);
+}
+
+/// Wait until everything written so far has left the machine, as far as
+/// that can be known. Call it before a step that might hang: output still
+/// queued at that moment may never be seen.
+pub fn flush() {
+    #[cfg(feature = "qemu-virt")]
+    pl011::flush();
+    #[cfg(feature = "tegra234")]
+    crate::tegra234_uart::flush();
+}
+
+/// Write one byte with a single store: no wait, no state, no other call.
+/// For the first instruction after a risky step. Follows a [`flush`].
+///
+/// # Safety
+/// The console registers must be mapped as device memory.
+#[cfg(target_os = "uefi")]
+pub unsafe fn breadcrumb(byte: u8) {
+    #[cfg(feature = "tegra234")]
+    let word = crate::tegra234_uart::message(byte);
+    #[cfg(not(feature = "tegra234"))]
+    let word = byte as u32;
+    core::ptr::write_volatile(crate::platform::UART_BASE as *mut u32, word);
 }
 
 /// Write a string to UART, converting `\n` to `\r\n`.

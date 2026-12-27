@@ -126,18 +126,18 @@ interrupt, then idles and prints one line a second:
 …
 [boot] Stage 3: Interrupt controller
 [irq]  QEMU virt: expecting a GICv3
-[irq]  1/5 distributor on
-[irq]  2/5 redistributor awake, INTID 27 enabled in group 1
-[irq]  3/5 CPU interface on
-[irq]  4/5 virtual timer armed: counter 62500000 Hz, tick 1000 Hz, interval 62500
-[irq]  5/5 first tick taken
+[irq]  1/5 distributor ... on
+[irq]  2/5 redistributor ... awake, INTID 27 enabled
+[irq]  3/5 CPU interface ... on
+[irq]  4/5 virtual timer ... armed: counter 62500000 Hz, tick 1000 Hz, interval 62500
+[irq]  5/5 first tick ... taken
 
 ========================================
   SmallAIOS 0.2.1 ready
 ========================================
 
-[tick] heartbeat 1 ticks=1000 irqs=984 uptime_ms=1001 spurious=0 unexpected=0
-[tick] heartbeat 2 ticks=2000 irqs=1968 uptime_ms=2000 spurious=0 unexpected=0
+[tick] heartbeat 1 ticks=1000 irqs=984 uptime_ms=1001 early=0 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=1968 uptime_ms=2000 early=0 spurious=0 unexpected=0
 ```
 
 How to read a heartbeat line:
@@ -154,10 +154,12 @@ How to read a heartbeat line:
   `irqs` comes out lower. Under emulation expect about nine interrupts
   for every ten ticks on an idle host and as few as five on a busy one;
   the CI check accepts one for every four.
+- `early` counts timer interrupts taken again before the line had time to
+  fall. Hardware may show a few; they do no harm and are not ticks.
 - `spurious` and `unexpected` should stay at 0.
 
-Each bring-up step prints a line before the next one starts, so if the
-boot stops, the last `[irq]` line names the step. A step that fails prints
+Each bring-up step prints its name before it starts, so if the boot stops,
+the last `[irq]` line names the step. A step that fails prints
 `[irq]  FAIL step=N reason=…`, turns the timer off and lets the boot
 finish without a tick. On a machine without a GICv3 (QEMU `virt` without
 `gic-version=3`) the kernel prints `[irq]  SKIP reason=no-gicv3` and does

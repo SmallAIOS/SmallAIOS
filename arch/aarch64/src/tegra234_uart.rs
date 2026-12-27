@@ -41,12 +41,24 @@ const MBOX_FLUSH: u32 = 1 << 26;
 const MBOX_COUNT_SHIFT: u32 = 24;
 
 /// How long to wait for the SPE to empty the mailbox, as a fraction of a
-/// second: 1/20 s, the 50 ms TF-A allows. A byte takes about 87 us on the
-/// wire at 115200 baud.
+/// second: 1/20 s, or 50 ms. A byte takes about 87 us on the wire at 115200
+/// baud. TF-A gives up far sooner, after 0xC000 counter ticks (about 1.6 ms
+/// on this board). Waiting longer costs little, because only the first byte
+/// after the SPE stops answering waits at all: see [`STALLED`].
 const TIMEOUT_DIVISOR: u64 = 20;
 
+/// How long [`flush`] waits for a full mailbox, in whole seconds. Linux
+/// also allows one. It is called a few times per boot, just before a step
+/// that might hang, so it is worth waiting for.
+const FLUSH_TIMEOUT_SECONDS: u64 = 1;
+
+/// How long [`flush`] gives the SPE to put its queue on the wire, as a
+/// fraction of a second: 1/100 s, or about 115 bytes. The SPE does not say
+/// when it has finished.
+const DRAIN_DIVISOR: u64 = 100;
+
 /// The mailbox word that sends one byte.
-const fn message(byte: u8) -> u32 {
+pub(crate) const fn message(byte: u8) -> u32 {
     MBOX_FULL | MBOX_FLUSH | (1 << MBOX_COUNT_SHIFT) | byte as u32
 }
 
@@ -55,6 +67,14 @@ const _: () = assert!(message(b'A') == 0x8500_0041);
 static MAILBOX_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Bytes given up on because the SPE did not empty the mailbox in time.
 static DROPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Printed where bytes went missing, once the SPE takes output again.
+const LOST_MARKER: &[u8] = b"[lost]";
+
+/// The SPE stopped emptying the mailbox. Until it is seen empty again,
+/// bytes are dropped without waiting, so that a dead console slows the
+/// kernel down once and not for every byte.
+static STALLED: AtomicBool = AtomicBool::new(false);
 
 /// Why the mailbox cannot be used.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,14 +170,38 @@ fn counter_frequency() -> u64 {
 /// # Safety
 /// The mailbox must be mapped as device memory.
 unsafe fn wait_empty() -> bool {
+    let limit = if STALLED.load(Ordering::Relaxed) {
+        0
+    } else {
+        counter_frequency() / TIMEOUT_DIVISOR
+    };
+    unsafe { wait_empty_for(limit) }
+}
+
+/// Wait up to `limit` counter ticks, stalled or not.
+///
+/// # Safety
+/// As for [`wait_empty`].
+unsafe fn wait_empty_for(limit: u64) -> bool {
     let mbox = platform::UART_BASE as *const u32;
     let start = counter();
-    let limit = counter_frequency() / TIMEOUT_DIVISOR;
     while unsafe { core::ptr::read_volatile(mbox) } & MBOX_FULL != 0 {
-        if counter().wrapping_sub(start) > limit {
+        if counter().wrapping_sub(start) >= limit {
+            STALLED.store(true, Ordering::Relaxed);
             return false;
         }
         core::hint::spin_loop();
+    }
+    if STALLED.load(Ordering::Relaxed) {
+        STALLED.store(false, Ordering::Relaxed);
+        for &byte in LOST_MARKER {
+            // The flag is clear now, so this does not come back here
+            // unless the SPE stalls again, and then it gives up.
+            if !unsafe { mailbox_putc(byte) } {
+                return false;
+            }
+        }
+        return unsafe { wait_empty() };
     }
     true
 }
@@ -197,6 +241,23 @@ pub unsafe fn enable_mailbox() -> Result<(), MailboxError> {
     }
     MAILBOX_ENABLED.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// Wait for the mailbox to empty, then give the SPE time to send what it
+/// has queued. Does nothing while output still goes through UEFI.
+pub fn flush() {
+    if !MAILBOX_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `enable_mailbox` checked the mapping.
+    if !unsafe { wait_empty_for(counter_frequency() * FLUSH_TIMEOUT_SECONDS) } {
+        return;
+    }
+    let start = counter();
+    let limit = counter_frequency() / DRAIN_DIVISOR;
+    while counter().wrapping_sub(start) < limit {
+        core::hint::spin_loop();
+    }
 }
 
 /// How many bytes were lost to mailbox timeouts.

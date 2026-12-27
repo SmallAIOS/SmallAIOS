@@ -684,7 +684,91 @@ jobs:
             echo "FAIL: efi_main banner missing — PE/COFF load or UEFI entry regressed under emulated UEFI"
             exit 1
           }
+          # QEMU is not a Tegra234, so the kernel must stay inside UEFI and
+          # leave the firmware's exception vectors alone.
+          grep -qF "Exception vectors: left to UEFI" boot.log || {
+            echo "FAIL: kernel did not leave the firmware's vectors alone"
+            exit 1
+          }
+          if grep -aqF "TEST BUILD" target/aarch64-unknown-uefi/release/smallaios-uefi.efi; then
+            echo "FAIL: the shipping file contains test-build code"
+            exit 1
+          fi
           echo "PASS: smallaios-uefi.efi boots under emulated UEFI; efi_main banner observed"
+
+  # The rest of the Orin's boot path, on QEMU: leave UEFI, drop from EL2 to
+  # EL1 with the MMU on, install the exception vectors, run the tick. The
+  # job above cannot get that far because the shipping file refuses to leave
+  # UEFI on anything but a Tegra234. `smallaios-uefi-virt-test` is the same
+  # code with QEMU's addresses and console.
+  #
+  # `acpi=off` matters: with ACPI tables this firmware hides the device
+  # tree, and the kernel then refuses the machine. The last boot relies on
+  # that to check the refusal.
+  aarch64-uefi-tick-smoke:
+    name: AArch64 UEFI Tick Smoke (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Install QEMU + AArch64 UEFI firmware + mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
+      - name: Build the normal and the self-test image
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in tick selftest; do
+            features=uefi-virt-test
+            [ "$name" = tick ] || features=uefi-virt-test,irq-selftest
+            cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+              --no-default-features --features "$features" $BUILD_STD
+            img=build/$name.img
+            dd if=/dev/zero of="$img" bs=1M count=64 status=none
+            mformat -F -v SMALLAIOS -i "$img" ::
+            mmd -i "$img" ::/EFI ::/EFI/BOOT
+            mcopy -i "$img" target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi ::/EFI/BOOT/BOOTAA64.EFI
+          done
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Boot at EL2, at EL1, with the self-test, and on the wrong machine
+        run: |
+          set -uo pipefail
+          boot() { # <image> <machine options> <log>
+            cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
+            cp "build/$1.img" "$3.img"
+            timeout 90 qemu-system-aarch64 \
+              -M "virt,gic-version=3$2" -cpu cortex-a76 -m 1G -display none -nic none \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file="$3.vars" \
+              -drive if=none,format=raw,file="$3.img",id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial "file:$3" -monitor none -no-reboot || true
+          }
+          boot tick     ,acpi=off,virtualization=on el2.log &
+          boot tick     ,acpi=off                   el1.log &
+          boot selftest ,acpi=off,virtualization=on selftest.log &
+          boot tick     ,virtualization=on          wrong.log &
+          wait
+          for log in el2 el1 selftest wrong; do echo "=== $log"; cat "$log.log"; done
+          fail=0
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
+          scripts/check-aarch64-irq-boot.sh selftest --entry-el 2 selftest.log || fail=1
+          if ! grep -aqF "wrong machine" wrong.log || grep -aqF "Calling ExitBootServices" wrong.log; then
+            echo "FAIL: the test build did not refuse a machine without the expected device tree"
+            fail=1
+          fi
+          exit "$fail"
 
   image-size:
     name: Image Size Check (<15 MB)

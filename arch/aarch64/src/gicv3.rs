@@ -51,15 +51,22 @@ const GICR_BASE: usize = platform::GICR_BASE;
 // ─── Distributor (GICD) registers ────────────────────────────────────────────
 
 const GICD_CTLR: usize = 0x000;
+const GICD_TYPER: usize = 0x004;
+const GICD_IIDR: usize = 0x008;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
 // SPI priority (`GICD_IPRIORITYR`) is intentionally not configured: no
 // SPIs are exercised in Phase 2 (LPI/ITS/MSI out of scope), and the
 // timer PPI's priority is set in the redistributor (see `init_gicr`).
 
-// `GICD_CTLR` bits used here: EnableGrp0 (0), EnableGrp1NS (1),
-// ARE_NS (4 — Affinity Routing Enable, required for GICv3 SPI routing).
-const GICD_CTLR_ENABLE_ARE: u32 = (1 << 0) | (1 << 1) | (1 << 4);
+// `GICD_CTLR` bits. Which bit does what depends on the view. With one
+// security state (QEMU): EnableGrp0 (0), EnableGrp1 (1), ARE (4). The
+// non-secure view on hardware with two: EnableGrp1 (0, reserved once ARE_NS
+// is set), EnableGrp1A (1), ARE_NS (4). The same values suit both.
+/// Affinity routing on, every group off.
+const GICD_CTLR_ARE: u32 = 1 << 4;
+/// Affinity routing on, groups enabled.
+const GICD_CTLR_ENABLE_ARE: u32 = (1 << 0) | (1 << 1) | GICD_CTLR_ARE;
 /// `GICD_CTLR.RWP` (bit 31): a write that disables something is still
 /// taking effect.
 const GICD_CTLR_RWP: u32 = 1 << 31;
@@ -79,7 +86,11 @@ const GICR_IGROUPR0: usize = 0x10080;
 const GICR_ISENABLER0: usize = 0x10100;
 const GICR_ICENABLER0: usize = 0x10180;
 const GICR_ISPENDR0: usize = 0x10200;
+const GICR_ICPENDR0: usize = 0x10280;
+const GICR_ICACTIVER0: usize = 0x10380;
 const GICR_IPRIORITYR0: usize = 0x10400;
+/// Trigger mode of INTID 16-31, two bits each. The upper one means edge.
+const GICR_ICFGR1: usize = 0x10C04;
 
 /// Priority given to the tick timer. Lower numbers are more urgent; this
 /// is well inside the range `ICC_PMR_EL1 = 0xFF` lets through.
@@ -125,20 +136,23 @@ unsafe fn gicr_write(offset: usize, value: u32) {
 
 /// Initialize the GICv3 distributor.
 ///
-/// Disables the distributor, then re-enables it with affinity routing
-/// (`ARE_NS`) plus Group 0 / Group 1 NS. SPI enable/priority is done
-/// per-IRQ via [`enable_irq`]; SGI/PPI live in the redistributor (see
-/// [`init_gicr`]).
+/// Turns every interrupt group off with affinity routing on, then turns the
+/// groups on. SPI enable/priority is done per-IRQ via [`enable_irq`];
+/// SGI/PPI live in the redistributor (see [`init_gicr`]).
+///
+/// Affinity routing is never switched off on the way. Changing it while a
+/// group is enabled is unpredictable, and firmware may have left either on.
 ///
 /// # Safety
 /// Must be called once on the boot CPU, with GICD mapped, before
 /// enabling interrupts.
 pub unsafe fn init_gicd() {
-    gicd_write(GICD_CTLR, 0);
-    // The architecture asks software to let the disable finish before it
+    gicd_write(GICD_CTLR, GICD_CTLR_ARE);
+    // The architecture asks software to let a disable finish before it
     // writes the register again. QEMU finishes at once; hardware may not.
     wait_distributor_write();
     gicd_write(GICD_CTLR, GICD_CTLR_ENABLE_ARE);
+    wait_distributor_write();
 }
 
 fn wait_distributor_write() {
@@ -166,6 +180,10 @@ pub enum GicError {
     RedistributorMismatch,
     /// The redistributor did not leave its sleep state.
     RedistributorAsleep,
+    /// The interrupt would not enable. Either it does not exist or secure
+    /// firmware has kept it for itself: writes to such an interrupt are
+    /// ignored and it reads as zero.
+    PpiNotOwned,
     /// `ICC_SRE_EL1.SRE` would not stay set: a higher exception level has
     /// not opened the system-register interface to EL1.
     SystemRegistersRefused,
@@ -177,6 +195,7 @@ impl GicError {
         match self {
             Self::RedistributorMismatch => "redistributor-mismatch",
             Self::RedistributorAsleep => "redistributor-asleep",
+            Self::PpiNotOwned => "ppi-secure-or-missing",
             Self::SystemRegistersRefused => "system-registers-refused",
         }
     }
@@ -239,8 +258,14 @@ fn redistributor_is_ours() -> bool {
 /// Initialize this CPU's GICv3 redistributor and enable one PPI.
 ///
 /// Wakes the redistributor (clears `ProcessorSleep`, waits for
-/// `ChildrenAsleep` to clear), then puts `ppi` in interrupt Group 1,
-/// gives it priority [`TIMER_PRIORITY`] and enables it.
+/// `ChildrenAsleep` to clear), disables every private interrupt and drops
+/// whatever firmware left pending or active, then puts `ppi` in interrupt
+/// Group 1, gives it priority [`TIMER_PRIORITY`] and enables it.
+///
+/// On hardware with two security states the wake and group registers
+/// belong to secure firmware: they read as zero here and ignore writes.
+/// Whether the interrupt is ours therefore only shows in the enable bit,
+/// which is read back.
 ///
 /// # Safety
 /// Must be called on each CPU after [`init_gicd`], with GICR mapped.
@@ -261,6 +286,11 @@ pub unsafe fn init_gicr(ppi: u32) -> Result<(), GicError> {
         core::hint::spin_loop();
     }
 
+    gicr_write(GICR_ICENABLER0, u32::MAX);
+    wait_redistributor_write();
+    gicr_write(GICR_ICACTIVER0, u32::MAX);
+    gicr_write(GICR_ICPENDR0, u32::MAX);
+
     // Interrupts reset into Group 0 on QEMU. Group 0 is signalled as FIQ
     // and is not acknowledged through `ICC_IAR1_EL1`, and `init_icc`
     // enables Group 1 only, so without this the PPI never arrives.
@@ -271,8 +301,58 @@ pub unsafe fn init_gicr(ppi: u32) -> Result<(), GicError> {
     let prio_offset = GICR_IPRIORITYR0 + (ppi as usize);
     let ptr = (GICR_BASE + prio_offset) as *mut u8;
     core::ptr::write_volatile(ptr, TIMER_PRIORITY);
+    // The timers hold their line up until they are served: level-sensitive.
+    let edge = 1 << ((ppi - 16) * 2 + 1);
+    gicr_write(GICR_ICFGR1, gicr_read(GICR_ICFGR1) & !edge);
+
     gicr_write(GICR_ISENABLER0, 1 << ppi);
-    Ok(())
+    let enabled = gicr_read(GICR_ISENABLER0) & (1 << ppi) != 0;
+    asm!("dsb sy", options(nostack, preserves_flags));
+    if enabled {
+        Ok(())
+    } else {
+        Err(GicError::PpiNotOwned)
+    }
+}
+
+/// Registers worth seeing before anything is changed.
+pub struct Snapshot {
+    pub gicd_ctlr: u32,
+    pub gicd_typer: u32,
+    pub gicd_iidr: u32,
+}
+
+/// Read the distributor's identification registers.
+///
+/// # Safety
+/// GICD must be mapped as device memory.
+pub unsafe fn distributor_snapshot() -> Snapshot {
+    Snapshot {
+        gicd_ctlr: gicd_read(GICD_CTLR),
+        gicd_typer: gicd_read(GICD_TYPER),
+        gicd_iidr: gicd_read(GICD_IIDR),
+    }
+}
+
+/// Which of the private interrupts in `mask` this security state may
+/// enable. Tries each one and leaves them all disabled.
+///
+/// # Safety
+/// GICR must be mapped as device memory, and interrupts masked.
+pub unsafe fn probe_ppi_ownership(mask: u32) -> u32 {
+    gicr_write(GICR_ISENABLER0, mask);
+    let owned = gicr_read(GICR_ISENABLER0) & mask;
+    gicr_write(GICR_ICENABLER0, mask);
+    wait_redistributor_write();
+    owned
+}
+
+/// `GICR_TYPER` of the first redistributor frame.
+///
+/// # Safety
+/// GICR must be mapped as device memory.
+pub unsafe fn redistributor_typer() -> u64 {
+    (gicr_read(GICR_TYPER) as u64) | (gicr_read(GICR_TYPER + 4) as u64) << 32
 }
 
 /// Whether `ppi` is pending in this CPU's redistributor. For diagnosing
@@ -291,6 +371,7 @@ pub fn ppi_pending(ppi: u32) -> bool {
 //   ICC_BPR1_EL1   = S3_0_C12_C12_3   (Binary Point, Group 1)
 //   ICC_IAR1_EL1   = S3_0_C12_C12_0   (Interrupt Acknowledge, Group 1)
 //   ICC_EOIR1_EL1  = S3_0_C12_C12_1   (End Of Interrupt, Group 1)
+//   ICC_AP1R0_EL1  = S3_0_C12_C9_0    (Active Priorities, Group 1)
 //   ICC_SGI1R_EL1  = S3_0_C12_C11_5   (SGI Group 1 generate)
 
 /// Initialize the GICv3 CPU interface for this core.
@@ -299,7 +380,8 @@ pub fn ppi_pending(ppi: u32) -> bool {
 /// all priorities (`ICC_PMR_EL1 = 0xFF`), sets the Group 1 binary point
 /// to 0 (no sub-priority grouping), makes one write to `ICC_EOIR1_EL1`
 /// both drop the priority and deactivate the interrupt
-/// (`ICC_CTLR_EL1.EOImode = 0`), and enables Group 1 interrupts
+/// (`ICC_CTLR_EL1.EOImode = 0`), forgets any interrupt firmware left half
+/// handled (`ICC_AP1R0_EL1 = 0`), and enables Group 1 interrupts
 /// (`ICC_IGRPEN1_EL1 = 1`).
 ///
 /// # Safety
@@ -324,6 +406,8 @@ pub unsafe fn init_icc() -> Result<(), GicError> {
     let ctlr: u64;
     asm!("mrs {}, S3_0_C12_C12_4", out(reg) ctlr, options(nomem, nostack));
     asm!("msr S3_0_C12_C12_4, {}", in(reg) ctlr & !ICC_CTLR_EOIMODE, options(nomem, nostack));
+    asm!("msr S3_0_C12_C9_0, xzr", options(nomem, nostack));
+    asm!("isb", options(nomem, nostack));
     asm!("msr S3_0_C12_C12_7, {}", in(reg) 1u64, options(nomem, nostack));
     asm!("isb", options(nomem, nostack));
     Ok(())
@@ -358,6 +442,9 @@ pub fn icc_iar() -> u32 {
     let irq: u64;
     unsafe {
         asm!("mrs {}, S3_0_C12_C12_0", out(reg) irq, options(nomem, nostack));
+        // The acknowledge has to reach the interrupt controller before the
+        // handler touches the device. QEMU does not need this.
+        asm!("dsb sy", options(nostack, preserves_flags));
     }
     irq as u32
 }
@@ -489,6 +576,9 @@ mod tests {
         assert_eq!(GICR_ISENABLER0, 0x10100);
         assert_eq!(GICR_ICENABLER0, 0x10180);
         assert_eq!(GICR_ISPENDR0, 0x10200);
+        assert_eq!(GICR_ICPENDR0, 0x10280);
+        assert_eq!(GICR_ICACTIVER0, 0x10380);
         assert_eq!(GICR_IPRIORITYR0, 0x10400);
+        assert_eq!(GICR_ICFGR1, 0x10C04);
     }
 }

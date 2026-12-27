@@ -12,16 +12,20 @@
 //! 3. If the DTB says this is a Tegra234, move console output to the TCU
 //!    mailbox (`tegra234_uart`), which does not depend on UEFI.
 //! 4. Leave UEFI: `GetMemoryMap` + `ExitBootServices`.
-//! 5. Jump to `kernel_main(dtb_addr)`.
+//! 5. Drop from EL2 to EL1 (`uefi_el1`).
+//! 6. Jump to `kernel_main(dtb_addr)`.
 //!
-//! If step 3 fails, step 4 is skipped and the kernel runs with boot
+//! If step 3 fails, steps 4 and 5 are skipped and the kernel runs with boot
 //! services still alive, because that is the only console it has. That is
-//! also what happens under OVMF in CI, which is not a Tegra234.
+//! also what happens under OVMF in CI, which is not a Tegra234. If step 5
+//! refuses, the kernel runs at EL2 without a tick.
 //!
-//! Either way the kernel still runs at the exception level, with the page
-//! tables and with the exception vectors that UEFI set up.
+//! The page tables and the stack stay the ones UEFI set up.
+//!
+//! The `uefi-virt-test` feature builds the same path for QEMU's `virt`
+//! machine, where CI can run steps 4 to 6.
 
-#![cfg(feature = "tegra234")]
+#![cfg(feature = "uefi")]
 
 use crate::uart;
 use crate::uefi::{
@@ -201,6 +205,10 @@ static mut MEMORY_MAP_BUF: MemoryMapBuf = MemoryMapBuf([0; MEMORY_MAP_BUF_SIZE])
 /// and surface verbatim to the caller, so we don't enumerate them here.
 const EFI_INVALID_PARAMETER: usize = 0x8000_0000_0000_0002;
 
+/// `EFI_UNSUPPORTED`.
+#[cfg(not(feature = "tegra234"))]
+const EFI_UNSUPPORTED: usize = 0x8000_0000_0000_0003;
+
 /// Leave UEFI: `GetMemoryMap` then `ExitBootServices`, retrying once if the
 /// memory map changed between the two calls. On success the machine is
 /// ours, and [`efi_memory_region`] describes memory as UEFI left it.
@@ -236,11 +244,17 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
     status
 }
 
-/// Whether the device tree describes a Tegra234.
+/// The root `compatible` string of the machine this build is for.
+#[cfg(feature = "tegra234")]
+const MACHINE: &str = "nvidia,tegra234";
+#[cfg(not(feature = "tegra234"))]
+const MACHINE: &str = "linux,dummy-virt";
+
+/// Whether the device tree describes [`MACHINE`].
 ///
 /// # Safety
 /// `dtb` must be null or the device tree UEFI published.
-unsafe fn is_tegra234(dtb: *const c_void) -> bool {
+unsafe fn is_our_machine(dtb: *const c_void) -> bool {
     /// Larger than any real device tree.
     const MAX_DTB: usize = 16 * 1024 * 1024;
     if dtb.is_null() {
@@ -254,7 +268,7 @@ unsafe fn is_tegra234(dtb: *const c_void) -> bool {
         return false;
     }
     let blob = unsafe { core::slice::from_raw_parts(dtb as *const u8, size) };
-    smallaios_kernel::fdt::root_is_compatible(blob, "nvidia,tegra234")
+    smallaios_kernel::fdt::root_is_compatible(blob, MACHINE)
 }
 
 /// UEFI image entry point. Called by the firmware after `LoadImage` +
@@ -320,21 +334,20 @@ pub unsafe extern "efiapi" fn efi_main(
         }
     }
 
+    crate::el2::BOOT_ENTRY_EL.store(crate::interrupts::current_el(), Ordering::Relaxed);
+
     // Leaving UEFI takes `con_out` away, so only do it with a console of
     // our own. The device tree check comes first: on any other machine the
-    // mailbox address is something else.
-    if !unsafe { is_tegra234(dtb) } {
-        uart::puts("[uart] Not a Tegra234: staying on the UEFI console\n");
-    } else if let Err(e) = unsafe { crate::tegra234_uart::enable_mailbox() } {
-        uart::puts("[uart] TCU mailbox unusable: ");
-        uart::puts(e.name());
-        uart::puts(" par=0x");
-        uart::put_hex(e.par());
-        uart::puts("; staying on the UEFI console\n");
-    } else {
-        uart::puts("[uart] TCU mailbox @ 0x");
-        uart::put_hex(crate::platform::UART_BASE as u64);
-        uart::puts(": console no longer uses UEFI\n");
+    // console's address is something else.
+    let ours = unsafe { is_our_machine(dtb) };
+    #[cfg(not(feature = "tegra234"))]
+    if !ours {
+        // This build's console driver writes to QEMU's UART directly, so
+        // it cannot even print here.
+        unsafe { print(system_table, "TEST BUILD - QEMU ONLY: wrong machine\r\n") };
+        return Status(EFI_UNSUPPORTED);
+    }
+    if unsafe { take_console(ours) } {
         // `con_out` also drives the HDMI console, which gets nothing after
         // this. Say so, or the screen looks like a hang.
         unsafe {
@@ -357,9 +370,57 @@ pub unsafe extern "efiapi" fn efi_main(
         uart::puts("[boot] UEFI boot services exited: ");
         uart::put_dec(efi_memory_region_count() as u64);
         uart::puts(" conventional region(s)\n");
+
+        // SAFETY: boot services are gone and the machine is the right one.
+        #[cfg(target_os = "uefi")]
+        unsafe {
+            crate::uefi_el1::enter(dtb as u64, first_heap_address());
+        }
     }
 
     crate::kernel_main(dtb as u64);
+}
+
+/// Move the console off UEFI. Returns whether it is independent now.
+///
+/// # Safety
+/// `ours` must be the result of [`is_our_machine`].
+#[cfg(feature = "tegra234")]
+unsafe fn take_console(ours: bool) -> bool {
+    if !ours {
+        uart::puts("[uart] Not a Tegra234: staying on the UEFI console\n");
+        return false;
+    }
+    if let Err(e) = unsafe { crate::tegra234_uart::enable_mailbox() } {
+        uart::puts("[uart] TCU mailbox unusable: ");
+        uart::puts(e.name());
+        uart::puts(" par=0x");
+        uart::put_hex(e.par());
+        uart::puts("; staying on the UEFI console\n");
+        return false;
+    }
+    uart::puts("[uart] TCU mailbox @ 0x");
+    uart::put_hex(crate::platform::UART_BASE as u64);
+    uart::puts(": console no longer uses UEFI\n");
+    true
+}
+
+/// As above, for QEMU: the UART is ours for the taking.
+#[cfg(not(feature = "tegra234"))]
+unsafe fn take_console(ours: bool) -> bool {
+    if ours {
+        uart::init();
+        uart::puts("[boot] TEST BUILD - QEMU ONLY\n");
+    }
+    ours
+}
+
+/// Where `kernel_main` will start the heap, if the first region has room.
+#[cfg(target_os = "uefi")]
+fn first_heap_address() -> Option<u64> {
+    let region = efi_memory_region(0)?;
+    let offset = crate::HEAP_OFFSET as u64;
+    (region.size > offset).then_some(region.base + offset)
 }
 
 static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
