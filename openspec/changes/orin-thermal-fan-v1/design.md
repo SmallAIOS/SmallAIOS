@@ -12,13 +12,26 @@ Facts, and how sure we are:
 | More duty means a faster fan | Inferred: a stopped PWM gives a still fan, and NVIDIA's names agree. Must be seen on the board |
 | Temperature comes only from the power controller (BPMP): message `MRQ_THERMAL` 27, `GET_TEMP` 1, zone 8 = hottest point, answer in thousandths of a degree | Linux ABI header |
 | Shared memory `0x40070000` (to BPMP) and `0x40071000` (from BPMP), 4 KiB each, Device memory, aligned access only | Linux device tree and commit messages. Older sources give `0x4004E000`, which is wrong for this chip |
-| The doorbell is inside the block at `0x03C00000`; its place is computed from register `0x380` | Linux and UEFI. Expected `0x03C90000`, published only for the previous chip |
+| The doorbell is inside the block at `0x03C00000`; its place is computed from register `0x380` | Linux and UEFI. Published for the previous chip as `0x03C90000`; confirmed here, see below |
 | Fan speed signal: `0x039C0000`, clock 152, reset 95, 1,010,526 Hz counter, 2 pulses per turn | NVIDIA's kernel driver for this chip |
 | Orin NX limits: software slow-down 99.0, hardware slow-down 103.0, software shutdown 104.5, hardware cut-off 105.0 °C | NVIDIA developer guide. The software limits need an operating system, so they do not apply to our kernel. The boot log shows the cut-off being enabled; that it works under our kernel is untested, and whether it resets or switches off is not known |
 | The firmware's 5-minute boot watchdog does not run after the handover | UEFI source. Our longest run was 355 s |
 | A still fan on a cold board is normal under L4T (quiet profile: 0 at 35 °C) | NVIDIA developer guide |
 
-Not known: whether these pages are mapped once we run at EL1, what state UEFI leaves the message channel in, whether messages need a checksum, the fan's lowest working speed, and how hot the board gets.
+**Measured on the board, 2026-12-27** (firmware 36.4.7, read-only probe, task 1.5):
+
+| Question | Answer |
+|---|---|
+| Does the fan stop at the handover? | Yes. Someone watched it: still about 40 s after our kernel took over, picture on the screen unchanged. Before the handover the PWM register held `0x80800000`, UEFI's half speed |
+| Shared memory | `0x40070000` and `0x40071000`, from the board's own device tree |
+| Doorbell | `0x03C90300`, as computed from register `0x380` = `0x8A228`; the enable register `0xC0060002` lets the CPU ring |
+| Mapped as Device memory, before and at EL1 | both BPMP pages, the doorbell block, PWM3 |
+| **Not mapped** | fan speed signal `0x039C0000`, both pin-setting registers |
+| Channel state after the handover | established, all four counters `0x2AA`, no unread reply |
+| Checksum needed? | Not through UEFI's service, which sends none |
+| Temperature zones, zone 8, cut-off, fan clock | 9; 40.25 °C; 105.0 °C; 19.2 MHz |
+
+Still not known: the pin settings (UEFI drives the fan through them, so they are right for output), the fan's lowest working speed, the round-trip time, and how hot the board gets with the fan stopped.
 
 ## Goals / Non-Goals
 
@@ -94,7 +107,7 @@ An operator that legitimately runs longer than 30 seconds would trigger this. `o
 Safety power-offs share one path: refuse work, fan full if ready, at most 1 second for an audit record, then PSCI `SYSTEM_OFF`, which has never been tried on this board. If the call returns, say so, keep refusing work and keep monitoring. `system-power-control-v1` limits *requested* shutdowns to Root users; this one has no requester, so that rule does not apply. When that change lands, both use the same firmware call.
 
 ### 8. Check every address before touching it, and announce it
-As with the serial console: ask the MMU whether each page is mapped to its own address as writable Device memory, print a `>>` line, then make the first access. The MMU cannot predict a firewall error, which goes to EL3 and kills the boot silently; the last `>>` line then names the culprit. UEFI itself uses the BPMP pages, the doorbell and the PWM from the same security state, so those should be allowed. The fan speed signal has no such precedent and is probably not mapped, so it is a separate step that can fail without affecting the fan.
+As with the serial console: ask the MMU whether each page is mapped to its own address as writable Device memory, print a `>>` line, then make the first access. The MMU cannot predict a firewall error, which goes to EL3 and kills the boot silently; the last `>>` line then names the culprit. UEFI itself uses the BPMP pages, the doorbell and the PWM from the same security state, so those should be allowed. The fan speed signal has no such precedent and is not mapped, so it is a separate step that can fail without affecting the fan.
 
 ### 9. Logic in `kernel`, registers in `arch/aarch64`
 The aarch64 crate has no host tests. As with `fdt.rs`, message encoding, the handshake, divider arithmetic, limits and freshness live in `kernel` over a small register interface, and are tested against a simulated BPMP. QEMU has no BPMP; it is used only to test wiring, with a fake one in ordinary memory.
