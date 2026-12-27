@@ -1,0 +1,102 @@
+# Design: boot screen and brand identity
+
+## Context
+
+What is known, and how:
+
+| Fact | Evidence |
+|---|---|
+| On this board and firmware (36.4.7) Linux took over a working framebuffer after `ExitBootServices`: base `0x47de00000`, 8 MiB, 1280x1024, `x8r8g8b8`, 8192 bytes per line | Serial log of the L4T boot, lines 1027 and 1358-1361 |
+| That address is outside every RAM range Linux listed, so our heap would not take it | Same log |
+| The line length is **not** width x 4 (5120) | Same log |
+| The firmware keeps the display on at exit only if the handoff mode allows it. In the default "Auto" mode that needs a screen connected at boot and a filled-in `simple-framebuffer` node in the device tree | NVIDIA's public UEFI source, r36.4.4 and r36.4.5; there is no public 36.4.7 branch |
+| The firmware splash is built into the UEFI image | NVIDIA developer guide |
+| Our kernel keeps UEFI's identity-mapped page tables at EL1 | `arch/aarch64/src/uefi_el1.rs` |
+
+Not known: whether the picture survives when **our** image exits (NVIDIA's Linux launcher can load a different device tree, so ours may lack the framebuffer node), what memory type the framebuffer is mapped with, and which pixel format the graphics service reports. The log shows that a Linux driver attached; it does not prove pixels were visible.
+
+Existing code: `fb_console.rs` (Tegra X1 only) has an 8x16 font and a text console. Its glyph drawing uses aligned 32-bit writes and can be reused. Its clear and scroll use bulk memory operations that can fault on Device memory, and its font lacks 23 printable characters, including `j`, `k`, `q` and `%`. `tegra_dc.rs`, `tegra_sor.rs` and `tegra_edid.rs` are for the X1 and are not needed.
+
+## Goals / Non-Goals
+
+**Goals**
+- A person at the screen can tell that SmallAIOS is running, and which version.
+- One logo source, used everywhere.
+- The screen can never make the board less safe or stop it booting.
+
+**Non-Goals**
+- Changing the firmware splash. NVIDIA's logo will still appear for a few seconds before ours, untouched.
+- A display driver, hot-plug, mode setting, scrolling console, animation.
+- Being an operator's safety display. Serial and telemetry carry the real state.
+
+## Decisions
+
+### 1. Use the firmware's graphics service first, direct writes second
+Before exit, find the graphics output protocol on the console-out handle (as NVIDIA's own logo driver does), then fall back to a system-wide lookup. Fill the whole screen, then copy the logo and text to it with the protocol's own block copy. This works without knowing the memory type or pixel order.
+
+The console-out handle is a virtual screen. It reports a real framebuffer address only when there is exactly one physical output, and address 0 otherwise. So for the address, list every graphics output and take the one with a non-zero address that matches the device tree.
+
+After drawing, nothing more goes to UEFI's text console, because it would write over the picture. Those messages go to serial. Direct writes start only after exit, and only if every check in decision 3 passes.
+
+*Alternatives:* a native driver (large, and the hardware is already set up for us); text only through the firmware console (keeps NVIDIA's logo behind our text).
+
+### 2. Draw the logo from shapes; store the wordmark as a small mask
+The mark is six dots and six thick lines, so the kernel draws it at any size from a table of integer coordinates, with integer-only edge smoothing. The wordmark is letters, so a script turns it into a small coverage mask that is checked in. There is no PNG, BMP, SVG or font decoder in the kernel: less code, and nothing that parses outside data.
+
+The table and the SVG must match. A generator writes both the SVGs and the Rust table from one list of coordinates, and CI fails if the checked-in files differ from its output.
+
+The wordmark font must have a licence that allows embedding and redistribution; Inter (SIL Open Font License) is the candidate. The licence is recorded next to the asset.
+
+*Alternatives:* a full bitmap (256 KiB at 256x256, fixed size); loading a file from the USB stick (would sit outside the measured kernel image).
+
+### 3. Treat the framebuffer description as untrusted input
+Width, height, line length, format, base and size come from firmware. Before any direct write:
+- the device tree has a `simple-framebuffer` node that is `okay`, and it agrees with what the graphics service reported;
+- the format is a known 32-bit one;
+- line length >= width x 4 and is a multiple of 4; height x line length does not overflow and fits the size;
+- the range does not overlap RAM the kernel uses, its image, or its page tables;
+- **every** page is mapped 1:1 and writable at EL1, and its memory type is Device or Normal non-cacheable.
+
+The console's existing address check accepts Device or Normal write-back, so this needs its own rule. Write-back is refused here, because without cache cleaning the picture would be corrupt.
+
+Direct writes are aligned 32-bit volatile stores followed by a barrier. No bulk copy, bulk fill or reading back.
+
+### 4. The panel must not look alive when the kernel is not
+A frozen screen that says "ready" is worse than a blank one. After exit the panel shows uptime that changes every second. Before exit the picture says "starting", never "ready". When the kernel stops on purpose it tries to say so on screen as the very last step, after the serial report and after the fan is set to full speed. It skips the screen if the fault happened while drawing. If direct writes are refused, the last picture says the console has moved to serial.
+
+### 5. Redraw from the idle loop, in small pieces
+Uncached writes may be slow and nobody has measured them here. The panel redraws only the characters that changed, from the idle loop, never from an interrupt handler. A full-screen fill happens only before exit, before the timer runs.
+
+### 6. Drawing code lives in `kernel`, hardware access in `arch/aarch64`
+As with `fdt.rs` and the timer arithmetic, the parts with real logic (geometry checks, shape drawing, text) are pure functions over a "put pixel" interface, and run in the default test group on a PC. The font moves with them so the X1 console and this screen share one copy.
+
+### 7. On by default for Tegra234, with a compile-time off switch
+A `boot-screen` feature, on in the Orin build. A safety build beside a critical system can leave it out, and then no graphics call or framebuffer access is linked. Under `smallaios-guest-containment-v1`, the display is not given to a contained guest unless that plan says so.
+
+### 8. Colours: ink `#0D1220`, pale `#EEF1F7`, slate `#5B6B8C`, signal orange `#FF6A3D`
+These are the colours of the chosen concept. They stay well away from NVIDIA's green. The docs theme's teal accents stay as they are; only the logo is added there. The mark must also work in one colour, because the output dot is larger than the others.
+
+## Risks / Trade-offs
+
+- **The picture may not survive our exit** → measure first (task group 4). Phase 1 is useful alone.
+- **No screen connected at power-on** → the firmware shuts the display down. Later writes are refused or invisible; boot goes on. Documented, not solved.
+- **Graphics calls may allocate memory and invalidate the memory map** → all of them finish before the final memory map is read.
+- **A bad write looks like a hang** → each new step is announced on serial first, and direct writes begin only once our exception handlers work.
+- **The firmware may change** → r36.5 restructured NVIDIA's display code. Nothing is hard-coded, and every mismatch means "no panel".
+- **A screen invites people to leave the board running** → `orin-thermal-fan-v1` comes first (the live panel waits until its fan step has passed on the board), and the panel shows "unknown" rather than a blank for temperature.
+- **Similar logos exist** → small-network marks are common. Do a basic search before using it publicly; a legal opinion is the owner's call.
+- **QEMU cannot prove the Orin path** → CI covers the protocol, the drawing and the refusals; handoff needs the board.
+
+## Migration Plan
+
+1. Brand assets, README and docs. No kernel change.
+2. Picture before exit. Safe to ship alone.
+3. Read-only measurement on the board.
+4. Live panel, only if step 3 passes.
+
+To undo: build without `boot-screen`, or revert; no stored state or firmware is changed.
+
+## Open Questions
+
+- Does the picture survive our exit, and with what memory type and pixel format? Task group 4 answers it and decides whether group 5 is done or dropped.
+- Should a later change replace the firmware splash? It needs a tested recovery path for the QSPI flash, so it is not decided here.
