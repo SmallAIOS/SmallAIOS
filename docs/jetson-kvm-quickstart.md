@@ -277,7 +277,7 @@ cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64
 
 - **Tegra234-specific hardware.** The unikernel sees QEMU virt: PL011
   UART at `0x09000000`, GICv3, virtio devices. Tegra234's Combined UART
-  (TCU at `0x0c280000`), GICv3 with LPI/ITS, host1x, GPU (Ampere GA10B),
+  (TCU mailbox at `0x0c168000`), GICv3 with LPI/ITS, host1x, GPU (Ampere GA10B),
   PCIe controllers, etc. — all absent. Phase 2 of the
   `unikernel-orin-bringup-v1` change adds those.
 - **Bare-metal boot.** The kernel boots from an in-memory ELF loaded by

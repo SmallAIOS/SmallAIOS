@@ -535,9 +535,9 @@ jobs:
   # entry regressions even without a self-hosted Jetson runner.
   #
   # `continue-on-error: true` keeps this advisory while Phase 2 is still
-  # in interim mode (`efi_main` skips ExitBootServices; the kernel-side
-  # post-EBS UART driver is a follow-up sub-PR). Once that lands and the
-  # whole boot path is "real," promote this to a gate by removing
+  # being brought up: the kernel exits UEFI and has its own serial console,
+  # but still has no timer tick on hardware (task 2.16). Once the whole
+  # boot path is "real," promote this to a gate by removing
   # `continue-on-error` and adding the job to `change-gates.needs`.
   #
   # Notes:
@@ -595,13 +595,13 @@ jobs:
   # regressions in CI without a self-hosted Jetson runner — the on-J4012
   # boot is task 2.16 (a later on-hardware sub-PR).
   #
-  # Why this is meaningful even though the kernel is interim-mode:
+  # Why this is meaningful although QEMU virt is not a Tegra234 (so the
+  # kernel stays on the UEFI console here and does not exit UEFI):
   # `efi_main` prints "Hello, world from SmallAIOS on Tegra234" via UEFI
   # `con_out` *before* DTB lookup / GetMemoryMap / ExitBootServices and
   # before any Tegra234 MMIO. OVMF routes con_out to the serial line, so
   # the assertion exercises firmware → PE loader → our `efi_main`
-  # independent of the firewalled-MMIO post-EBS quirks that gate
-  # real-hardware output (tasks 2.10/2.11).
+  # independent of the Tegra234 serial mailbox.
   #
   # Design decisions resolved for this sub-PR (the task left these open):
   #   - OVMF source: the `qemu-efi-aarch64` Ubuntu package (AAVMF) —
@@ -615,9 +615,9 @@ jobs:
   #     silicon-agnostic and a76 is the newest core reliably supported
   #     across the QEMU TCG versions on `ubuntu-latest`.
   #
-  # `continue-on-error: true` keeps this advisory while Phase 2 is in
-  # interim mode. Promote to a gate (remove continue-on-error + add to
-  # `change-gates.needs`) once the post-EBS UART lands and the whole
+  # `continue-on-error: true` keeps this advisory while Phase 2 is
+  # being brought up. Promote to a gate (remove continue-on-error + add to
+  # `change-gates.needs`) once the whole
   # boot path is "real" — same promotion seam as build-jetson-orin-uefi.
   jetson-orin-ovmf-smoke:
     name: Jetson Orin OVMF Smoke (advisory)

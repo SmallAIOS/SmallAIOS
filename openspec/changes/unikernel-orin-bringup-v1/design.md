@@ -76,7 +76,7 @@ arch/aarch64/
   src/
     boot_uefi.rs         ← UEFI efi_main entry — gets RAM map + DTB pointer from system table, exits boot services, jumps into kernel main
     gicv3.rs             ← GICv3 distributor + redistributor + ITS (Orin uses GICv3 LPIs but Phase 2 only needs SGIs/PPIs)
-    tegra234_uart.rs     ← Tegra Combined UART (TCU) at 0x0c280000 (Tegra234 base) — different MMIO from X1
+    tegra234_uart.rs     ← Tegra Combined UART (TCU) mailbox at 0x0c168000 — a mailbox to the SPE, not a UART register block
     tegra234_platform.rs ← memory-map descriptor, SoC ID, A78AE specific tweaks
   linker-tegra234.ld     ← Tegra234 DRAM at 0x80000000+, image base for UEFI loadable PE/COFF
   dts/tegra234-smallaios.dts  ← extracted from upstream L4T tegra234.dtsi, trimmed to UART + GIC + timer + memory only

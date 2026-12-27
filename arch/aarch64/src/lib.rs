@@ -244,7 +244,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("[irq]  Interrupts stay off: no GICv2 interrupt path yet\n");
     }
     #[cfg(all(feature = "tegra234", not(target_os = "none")))]
-    uart::puts("[irq]  Interrupts stay off: UEFI still owns the exception vectors\n");
+    if boot_uefi::boot_services_exited() {
+        uart::puts("[irq]  Interrupts stay off: still using UEFI's exception vectors\n");
+    } else {
+        uart::puts("[irq]  Interrupts stay off: UEFI still owns the exception vectors\n");
+    }
     #[cfg(all(feature = "tegra234", target_os = "none"))]
     uart::puts("[irq]  Interrupts stay off: the tick is not wired up for Tegra234 yet\n");
 

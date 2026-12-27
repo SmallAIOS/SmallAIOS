@@ -7,26 +7,28 @@
 //! `aarch64-unknown-uefi` bin target (`smallaios-uefi`).
 //!
 //! Flow:
-//! 1. Print banner via UEFI's `SimpleTextOutputProtocol` (`con_out`).
-//! 2. Walk `system_table.configuration_table[]` to find the DTB via
-//!    `EFI_DTB_TABLE_GUID` and capture it.
-//! 3. Call `GetMemoryMap` + `ExitBootServices` (re-fetching the memory
-//!    map if the first ExitBootServices fails with INVALID_PARAMETER —
-//!    the spec-mandated retry shape).
-//! 4. Jump to `kernel_main(dtb_addr)`. After this point UEFI's services
-//!    are gone; output flows through the kernel-side `tegra234_uart`
-//!    driver which writes to the TCU directly.
+//! 1. Print a banner through UEFI's `con_out`.
+//! 2. Find the DTB in `system_table.configuration_table[]`.
+//! 3. If the DTB says this is a Tegra234, move console output to the TCU
+//!    mailbox (`tegra234_uart`), which does not depend on UEFI.
+//! 4. Leave UEFI: `GetMemoryMap` + `ExitBootServices`.
+//! 5. Jump to `kernel_main(dtb_addr)`.
 //!
-//! Sub-PR 2d (the predecessor) handled steps 1-2 and stopped at a
-//! `wfi` halt before ExitBootServices. This sub-PR (2e) adds steps 3
-//! and 4 and the matching `tegra234_uart.rs` driver.
+//! If step 3 fails, step 4 is skipped and the kernel runs with boot
+//! services still alive, because that is the only console it has. That is
+//! also what happens under OVMF in CI, which is not a Tegra234.
+//!
+//! Either way the kernel still runs at the exception level, with the page
+//! tables and with the exception vectors that UEFI set up.
 
 #![cfg(feature = "tegra234")]
 
+use crate::uart;
 use crate::uefi::{
     ConfigurationTable, Handle, MemoryDescriptor, Status, SystemTable, EFI_DTB_TABLE_GUID,
 };
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Devicetree blob pointer captured during `efi_main`.
 ///
@@ -35,18 +37,12 @@ use core::ffi::c_void;
 /// boot-services environment (single-threaded, identity-mapped).
 static mut DTB_PTR: *const c_void = core::ptr::null();
 
-/// System-table pointer captured during `efi_main`. The kernel-side
-/// UART driver (`crate::tegra234_uart`) reads this to reach
-/// `con_out.output_string` for the **interim "kernel uses UEFI con_out
-/// for output"** mode. This is set unconditionally; whether the kernel
-/// actually uses it depends on whether `tegra234_uart::putc` is built
-/// in DRAM-stash or con_out mode.
+/// System-table pointer captured during `efi_main`, used by
+/// `crate::tegra234_uart` to print through `con_out`.
 ///
 /// # Safety
-/// Only written from `efi_main`, only once. Used after kernel_main is
-/// called; the system table remains valid as long as we don't call
-/// `ExitBootServices`. If we ever do call ExitBootServices and then
-/// keep using this pointer, the read becomes UB.
+/// Only written by `efi_main`. Valid only while boot services are running,
+/// so it is cleared once `ExitBootServices` is called.
 pub(crate) static mut SYSTEM_TABLE: *const SystemTable = core::ptr::null();
 
 /// Memory regions harvested from UEFI's `GetMemoryMap` and exposed
@@ -205,94 +201,60 @@ static mut MEMORY_MAP_BUF: MemoryMapBuf = MemoryMapBuf([0; MEMORY_MAP_BUF_SIZE])
 /// and surface verbatim to the caller, so we don't enumerate them here.
 const EFI_INVALID_PARAMETER: usize = 0x8000_0000_0000_0002;
 
-/// Call `GetMemoryMap` then `ExitBootServices`, retrying once if the
-/// first `ExitBootServices` fails with `INVALID_PARAMETER` (which means
-/// the memory map changed between the two calls). Returns the final
-/// `Status` from `ExitBootServices` — `Status::SUCCESS` means UEFI
-/// boot services have torn down and the caller now owns the machine.
+/// Leave UEFI: `GetMemoryMap` then `ExitBootServices`, retrying once if the
+/// memory map changed between the two calls. On success the machine is
+/// ours, and [`efi_memory_region`] describes memory as UEFI left it.
 ///
-/// Emits diagnostic breadcrumbs via `con_out` between each call so we
-/// can see exactly which firmware call faults if anything goes wrong.
+/// Prints nothing between the two calls: the map must not change there.
 ///
 /// # Safety
-/// Caller must guarantee the system table pointer + image handle are
-/// the ones UEFI handed `efi_main`. After this returns success the
-/// system table's `boot_services` pointer is invalid; callers must
-/// not dereference it.
+/// `image_handle` and `system_table` must be the ones UEFI gave
+/// `efi_main`. The console must already be independent of UEFI, because
+/// `con_out` may not be used after the first attempt even if it fails.
 unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTable) -> Status {
-    let st = unsafe { &*system_table };
-    let bs = unsafe { &*st.boot_services };
+    let bs = unsafe { &*(*system_table).boot_services };
+    unsafe { SYSTEM_TABLE = core::ptr::null() };
 
-    // The UEFI ExitBootServices retry pattern: first try, if it returns
-    // INVALID_PARAMETER, refresh the memory map and try once more.
-    for attempt in 0..2 {
-        unsafe {
-            print(system_table, "[boot]   attempt ");
-            print_hex64(system_table, attempt as u64);
-            print(system_table, " — calling GetMemoryMap\r\n");
-        }
-        let mut map_size: usize = MEMORY_MAP_BUF_SIZE;
-        let mut map_key: usize = 0;
-        let mut desc_size: usize = 0;
-        let mut desc_version: u32 = 0;
-        // SAFETY: MEMORY_MAP_BUF is a static mut owned by us; we serialize
-        // calls (single-threaded, called only from efi_main). Use the
-        // raw-pointer form so we don't create an aliasing reference to
-        // the static (Rust 2024 `static_mut_refs` lint). The
-        // `MemoryMapBuf` wrapper guarantees 8-byte alignment so the
-        // `*mut MemoryDescriptor` cast doesn't violate alignment.
-        let buf_ptr = (&raw mut MEMORY_MAP_BUF) as *mut u8 as *mut MemoryDescriptor;
-        let gmm_status = unsafe {
-            (bs.get_memory_map)(
-                &mut map_size,
-                buf_ptr,
-                &mut map_key,
-                &mut desc_size,
-                &mut desc_version,
-            )
+    let mut status = Status(EFI_INVALID_PARAMETER);
+    for _ in 0..2 {
+        let map = match unsafe { get_memory_map(system_table) } {
+            Ok(map) => map,
+            Err(e) => return e,
         };
-        unsafe {
-            print(system_table, "[boot]   GetMemoryMap returned 0x");
-            print_hex64(system_table, gmm_status.0 as u64);
-            print(system_table, ", map_size=");
-            print_hex64(system_table, map_size as u64);
-            print(system_table, ", desc_size=");
-            print_hex64(system_table, desc_size as u64);
-            print(system_table, ", map_key=");
-            print_hex64(system_table, map_key as u64);
-            print(system_table, "\r\n");
+        status = unsafe { (bs.exit_boot_services)(image_handle, map.key) };
+        if status.is_success() {
+            // UEFI used interrupts for its own timer. Nothing here can
+            // handle one yet.
+            unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
+            unsafe { record_regions(&map) };
+            return status;
         }
-        if !gmm_status.is_success() {
-            // Buffer too small or some other issue — bail. Caller will
-            // see the non-success Status and halt with a breadcrumb.
-            return gmm_status;
+        if status.0 != EFI_INVALID_PARAMETER {
+            break;
         }
-
-        unsafe {
-            print(system_table, "[boot]   calling ExitBootServices(map_key=");
-            print_hex64(system_table, map_key as u64);
-            print(system_table, ")\r\n");
-        }
-        let ebs_status = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
-        // Note: if ebs succeeded, `con_out` is now invalid — printing
-        // anything else here would be undefined behavior. We only print
-        // on the *failure* path, before returning.
-        if ebs_status.is_success() {
-            return ebs_status;
-        }
-        unsafe {
-            print(system_table, "[boot]   ExitBootServices returned 0x");
-            print_hex64(system_table, ebs_status.0 as u64);
-            print(system_table, "\r\n");
-        }
-        if ebs_status.0 != EFI_INVALID_PARAMETER {
-            // Some other failure — give up.
-            return ebs_status;
-        }
-        // INVALID_PARAMETER → memory map changed; loop and retry once.
     }
-    // Two attempts wasn't enough — return the last error code shape.
-    Status(EFI_INVALID_PARAMETER)
+    status
+}
+
+/// Whether the device tree describes a Tegra234.
+///
+/// # Safety
+/// `dtb` must be null or the device tree UEFI published.
+unsafe fn is_tegra234(dtb: *const c_void) -> bool {
+    /// Larger than any real device tree.
+    const MAX_DTB: usize = 16 * 1024 * 1024;
+    if dtb.is_null() {
+        return false;
+    }
+    // The header gives the size, so read that much first.
+    let header = unsafe { core::slice::from_raw_parts(dtb as *const u8, 8) };
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if magic != smallaios_kernel::fdt::FDT_MAGIC || size > MAX_DTB {
+        return false;
+    }
+    let blob = unsafe { core::slice::from_raw_parts(dtb as *const u8, size) };
+    smallaios_kernel::fdt::root_is_compatible(blob, "nvidia,tegra234")
 }
 
 /// UEFI image entry point. Called by the firmware after `LoadImage` +
@@ -308,7 +270,7 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
 /// `system_table` set per UEFI 2.10 §4.1.
 #[no_mangle]
 pub unsafe extern "efiapi" fn efi_main(
-    _image_handle: Handle,
+    image_handle: Handle,
     system_table: *const SystemTable,
 ) -> Status {
     unsafe {
@@ -358,110 +320,135 @@ pub unsafe extern "efiapi" fn efi_main(
         }
     }
 
-    // ── INTERIM: skip ExitBootServices ──────────────────────────────
-    //
-    // Sub-PR 2e demonstrated ExitBootServices works (silent halt
-    // confirmed). But the kernel-side UART path post-EBS is firewalled
-    // on Tegra234 and we don't yet have a working post-EBS output
-    // mechanism (see `tegra234_uart.rs` for the failed attempts and
-    // the candidate follow-up paths).
-    //
-    // Until we sort that out, we **don't** call ExitBootServices here.
-    // We tail-call `kernel_main` while UEFI's services (specifically
-    // `con_out`) are still alive, so `tegra234_uart::putc` can route
-    // through `SYSTEM_TABLE.con_out` and produce visible output on the
-    // J-class carrier's TTL header.
-    //
-    // This is **not a real kernel boot** — UEFI services persist and
-    // we're effectively a fancy UEFI app. But it lets us validate the
-    // rest of the kernel logic (memory detection, heap allocator,
-    // banner, etc.) on real hardware and gives us a visible
-    // proof-of-life that's a real kernel-side print, not a UEFI
-    // bootloader print.
-    //
-    // The follow-up sub-PR will reinstate the ExitBootServices call
-    // alongside a working post-EBS UART driver.
-    unsafe {
-        print(
-            system_table,
-            "[boot] skipping ExitBootServices (interim mode); calling kernel_main\r\n",
-        );
+    // Leaving UEFI takes `con_out` away, so only do it with a console of
+    // our own. The device tree check comes first: on any other machine the
+    // mailbox address is something else.
+    if !unsafe { is_tegra234(dtb) } {
+        uart::puts("[uart] Not a Tegra234: staying on the UEFI console\n");
+    } else if let Err(e) = unsafe { crate::tegra234_uart::enable_mailbox() } {
+        uart::puts("[uart] TCU mailbox unusable: ");
+        uart::puts(e.name());
+        uart::puts(" par=0x");
+        uart::put_hex(e.par());
+        uart::puts("; staying on the UEFI console\n");
+    } else {
+        uart::puts("[uart] TCU mailbox @ 0x");
+        uart::put_hex(crate::platform::UART_BASE as u64);
+        uart::puts(": console no longer uses UEFI\n");
+        // `con_out` also drives the HDMI console, which gets nothing after
+        // this. Say so, or the screen looks like a hang.
+        unsafe {
+            print(
+                system_table,
+                "[boot] Console continues on serial only (115200 8N1)\r\n",
+            );
+        }
+        uart::puts("[boot] Calling ExitBootServices\n");
+        let status = unsafe { exit_boot_services(image_handle, system_table) };
+        if !status.is_success() {
+            // Boot services may be half shut down: not safe to go on, and
+            // not safe to return to the firmware.
+            uart::puts("[boot] FATAL: could not leave UEFI, status=0x");
+            uart::put_hex(status.0 as u64);
+            uart::puts("\n");
+            crate::halt_loop();
+        }
+        BOOT_SERVICES_EXITED.store(true, Ordering::Relaxed);
+        uart::puts("[boot] UEFI boot services exited: ");
+        uart::put_dec(efi_memory_region_count() as u64);
+        uart::puts(" conventional region(s)\n");
     }
-    let kernel_main: extern "C" fn(u64) -> ! = crate::kernel_main;
-    kernel_main(dtb as u64);
+
+    crate::kernel_main(dtb as u64);
 }
 
-/// Silence dead-code warning for the still-correct `exit_boot_services`
-/// helper. The interim mode above doesn't call it; the follow-up
-/// sub-PR will reinstate the real handoff.
-#[allow(dead_code)]
-fn _keep_exit_boot_services_alive() {
-    let _ = exit_boot_services;
+static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the kernel has left UEFI. `false` means it is running as a UEFI
+/// application, printing through the firmware.
+pub fn boot_services_exited() -> bool {
+    BOOT_SERVICES_EXITED.load(Ordering::Relaxed)
 }
 
-/// Walk UEFI's memory map and record `EfiConventionalMemory` regions
-/// into [`EFI_REGIONS`]. Called from `efi_main` before `kernel_main`,
-/// while UEFI's boot services (and the memory map) are still valid.
-/// On Tegra234 this is the firmware-blessed source of truth for
-/// usable RAM (DTB `/memory@…` nodes are absent on this firmware);
-/// the kernel reads from [`efi_memory_regions`] in lieu of FDT
-/// memory parsing.
+/// What `GetMemoryMap` returned. The descriptors are in `MEMORY_MAP_BUF`.
+struct MemoryMap {
+    size: usize,
+    key: usize,
+    desc_size: usize,
+}
+
+/// Fetch UEFI's memory map into `MEMORY_MAP_BUF`.
 ///
 /// # Safety
-/// `system_table` must be a valid UEFI system table pointer with
-/// boot services still alive (i.e. before `ExitBootServices`). The
-/// caller is responsible for serializing access to the static
-/// `MEMORY_MAP_BUF` and `EFI_REGIONS` arrays — this is single-
-/// threaded boot code so that's a non-issue.
-unsafe fn harvest_efi_memory_map(system_table: *const SystemTable) -> Status {
-    let st = unsafe { &*system_table };
-    let bs = unsafe { &*st.boot_services };
-
-    let mut map_size: usize = MEMORY_MAP_BUF_SIZE;
-    let mut map_key: usize = 0;
-    let mut desc_size: usize = 0;
+/// Boot services must be running, and nothing else may be using
+/// `MEMORY_MAP_BUF`.
+unsafe fn get_memory_map(system_table: *const SystemTable) -> Result<MemoryMap, Status> {
+    let bs = unsafe { &*(*system_table).boot_services };
+    let mut map = MemoryMap {
+        size: MEMORY_MAP_BUF_SIZE,
+        key: 0,
+        desc_size: 0,
+    };
     let mut desc_version: u32 = 0;
-    let buf_ptr = (&raw mut MEMORY_MAP_BUF) as *mut u8 as *mut MemoryDescriptor;
     let status = unsafe {
         (bs.get_memory_map)(
-            &mut map_size,
-            buf_ptr,
-            &mut map_key,
-            &mut desc_size,
+            &mut map.size,
+            (&raw mut MEMORY_MAP_BUF) as *mut MemoryDescriptor,
+            &mut map.key,
+            &mut map.desc_size,
             &mut desc_version,
         )
     };
-    if !status.is_success() || desc_size == 0 {
-        return status;
+    if !status.is_success() {
+        return Err(status);
     }
+    if map.desc_size < core::mem::size_of::<MemoryDescriptor>() {
+        return Err(Status(EFI_INVALID_PARAMETER));
+    }
+    Ok(map)
+}
 
-    let count = map_size / desc_size;
+/// Record the `EfiConventionalMemory` regions of `map` in [`EFI_REGIONS`].
+/// On Tegra234 this is the only description of usable RAM: this firmware's
+/// DTB has no `/memory@…` nodes.
+///
+/// # Safety
+/// `map` must describe the current contents of `MEMORY_MAP_BUF`.
+/// Single-threaded boot code only.
+unsafe fn record_regions(map: &MemoryMap) {
     let mut written: usize = 0;
-    let buf_bytes = (&raw mut MEMORY_MAP_BUF) as *mut u8;
-    for i in 0..count {
-        // Walk descriptors using `desc_size` as the stride — UEFI may
-        // return descriptors larger than `MemoryDescriptor` (extra
-        // implementation-defined fields). Reading via the smaller
-        // struct is fine because the spec-defined prefix matches.
-        let desc_ptr = unsafe { buf_bytes.add(i * desc_size) } as *const MemoryDescriptor;
-        let desc = unsafe { &*desc_ptr };
-        if desc.typ == EFI_CONVENTIONAL_MEMORY && desc.number_of_pages > 0 {
-            if written < EFI_MAX_REGIONS {
-                let size = desc.number_of_pages * 4096;
-                unsafe {
-                    EFI_REGIONS[written] = EfiMemRegion {
-                        base: desc.physical_start,
-                        size,
-                    };
-                }
-                written += 1;
+    let buf = (&raw const MEMORY_MAP_BUF) as *const u8;
+    for i in 0..map.size / map.desc_size {
+        // Step by `desc_size`: UEFI's descriptors may be larger than ours.
+        let desc = unsafe { &*(buf.add(i * map.desc_size) as *const MemoryDescriptor) };
+        if desc.typ == EFI_CONVENTIONAL_MEMORY
+            && desc.number_of_pages > 0
+            && written < EFI_MAX_REGIONS
+        {
+            unsafe {
+                EFI_REGIONS[written] = EfiMemRegion {
+                    base: desc.physical_start,
+                    size: desc.number_of_pages * 4096,
+                };
             }
+            written += 1;
         }
     }
-    unsafe {
-        EFI_REGION_COUNT = written;
+    unsafe { EFI_REGION_COUNT = written };
+}
+
+/// Fetch the memory map and record its usable regions.
+///
+/// # Safety
+/// As for [`get_memory_map`].
+unsafe fn harvest_efi_memory_map(system_table: *const SystemTable) -> Status {
+    match unsafe { get_memory_map(system_table) } {
+        Ok(map) => {
+            unsafe { record_regions(&map) };
+            Status::SUCCESS
+        }
+        Err(e) => e,
     }
-    Status::SUCCESS
 }
 
 /// Iterator-style access to the harvested EFI memory regions. Returns
