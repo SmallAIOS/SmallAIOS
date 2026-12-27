@@ -740,30 +740,40 @@ jobs:
           done
         env:
           RUSTFLAGS: "-D warnings"
-      - name: Boot at EL2, at EL1, with the self-test, and on the wrong machine
+      - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
-          boot() { # <image> <machine options> <log>
+          # Current firmware turns on HCR_EL2.E2H when the CPU has VHE, and
+          # the kernel then stays at EL2 on purpose. So the EL2 boots use a
+          # CPU without VHE, and one more boot checks that fallback.
+          boot() { # <image> <machine options> <log> <cpu>
             cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
             cp "build/$1.img" "$3.img"
             timeout 90 qemu-system-aarch64 \
-              -M "virt,gic-version=3$2" -cpu cortex-a76 -m 1G -display none -nic none \
+              -M "virt,gic-version=3$2" -cpu "$4" -m 1G -display none -nic none \
               -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
               -drive if=pflash,format=raw,file="$3.vars" \
               -drive if=none,format=raw,file="$3.img",id=hd0 \
               -device virtio-blk-pci,drive=hd0 \
               -serial "file:$3" -monitor none -no-reboot || true
           }
-          boot tick     ,acpi=off,virtualization=on el2.log &
-          boot tick     ,acpi=off                   el1.log &
-          boot selftest ,acpi=off,virtualization=on selftest.log &
-          boot tick     ,virtualization=on          wrong.log &
+          boot tick     ,acpi=off,virtualization=on el2.log      cortex-a72 &
+          boot tick     ,acpi=off                   el1.log      cortex-a76 &
+          boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
+          boot tick     ,acpi=off,virtualization=on vhe.log      cortex-a76 &
+          boot tick     ,virtualization=on          wrong.log    cortex-a72 &
           wait
-          for log in el2 el1 selftest wrong; do echo "=== $log"; cat "$log.log"; done
+          for log in el2 el1 selftest vhe wrong; do echo "=== $log"; cat "$log.log"; done
           fail=0
           scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
           scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
           scripts/check-aarch64-irq-boot.sh selftest --entry-el 2 selftest.log || fail=1
+          if grep -aqF "reason=hcr-e2h-set" vhe.log && grep -aqE "SmallAIOS .* ready" vhe.log; then
+            echo "PASS: with VHE on, the kernel stays at EL2 and finishes booting"
+          else
+            echo "FAIL: the kernel did not fall back cleanly with VHE on"
+            fail=1
+          fi
           if ! grep -aqF "wrong machine" wrong.log || grep -aqF "Calling ExitBootServices" wrong.log; then
             echo "FAIL: the test build did not refuse a machine without the expected device tree"
             fail=1
