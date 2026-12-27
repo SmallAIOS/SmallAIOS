@@ -42,6 +42,8 @@ pub mod platform;
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
 pub mod syscall;
+#[cfg(all(feature = "thermal-probe", target_os = "uefi"))]
+pub mod thermal_probe;
 /// Timer interrupt and idle-loop heartbeat (QEMU `virt` on bare metal, and
 /// the UEFI builds).
 #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
@@ -382,6 +384,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     console::puts("  Serial: ttyS0 @ 115200\n");
     console::puts("========================================\n");
     console::puts("\n");
+
+    #[cfg(all(feature = "thermal-probe", target_os = "uefi"))]
+    if vectors_installed && boot_uefi::boot_services_exited() {
+        // SAFETY: `dtb_addr` is the device tree UEFI published.
+        unsafe { thermal_probe::after_exit(dtb_addr as *const core::ffi::c_void) };
+    }
 
     // A console that lost output looks like a kernel that skipped steps.
     #[cfg(feature = "tegra234")]

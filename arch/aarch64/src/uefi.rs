@@ -140,10 +140,13 @@ pub struct MemoryDescriptor {
 ///   UninstallProtocolInterface, HandleProtocol, Reserved,
 ///   RegisterProtocolNotify, LocateHandle, LocateDevicePath,
 ///   InstallConfigurationTable, LoadImage, StartImage, Exit,
-///   UnloadImage, **ExitBootServices**, ... (more after).
+///   UnloadImage, **ExitBootServices**, GetNextMonotonicCount, Stall,
+///   SetWatchdogTimer, ConnectController, DisconnectController,
+///   OpenProtocol, CloseProtocol, OpenProtocolInformation,
+///   ProtocolsPerHandle, **LocateHandleBuffer**, **LocateProtocol**,
+///   ... (more after).
 ///
-/// We stop at `ExitBootServices` (slot #27 after Hdr) because nothing
-/// past that point is reached before we leave UEFI.
+/// We stop at `LocateProtocol` because nothing past it is used.
 #[repr(C)]
 pub struct BootServices {
     pub header: TableHeader,
@@ -177,7 +180,11 @@ pub struct BootServices {
     pub install_protocol_interface: usize,
     pub reinstall_protocol_interface: usize,
     pub uninstall_protocol_interface: usize,
-    pub handle_protocol: usize,
+    pub handle_protocol: unsafe extern "efiapi" fn(
+        handle: Handle,
+        protocol: *const Guid,
+        interface: *mut *mut c_void,
+    ) -> Status,
     pub _reserved: usize,
     pub register_protocol_notify: usize,
     pub locate_handle: usize,
@@ -191,6 +198,111 @@ pub struct BootServices {
     pub unload_image: usize,
     pub exit_boot_services:
         unsafe extern "efiapi" fn(image_handle: Handle, map_key: usize) -> Status,
+
+    // Miscellaneous, driver support and protocol services (9 slots).
+    pub get_next_monotonic_count: usize,
+    pub stall: usize,
+    pub set_watchdog_timer: usize,
+    pub connect_controller: usize,
+    pub disconnect_controller: usize,
+    pub open_protocol: usize,
+    pub close_protocol: usize,
+    pub open_protocol_information: usize,
+    pub protocols_per_handle: usize,
+    pub locate_handle_buffer: unsafe extern "efiapi" fn(
+        search_type: u32,
+        protocol: *const Guid,
+        search_key: *const c_void,
+        count: *mut usize,
+        handles: *mut *mut Handle,
+    ) -> Status,
+    pub locate_protocol: unsafe extern "efiapi" fn(
+        protocol: *const Guid,
+        registration: *const c_void,
+        interface: *mut *mut c_void,
+    ) -> Status,
+}
+
+/// `LocateHandleBuffer` search type: handles that have a protocol.
+pub const SEARCH_BY_PROTOCOL: u32 = 2;
+
+// The firmware's table is an array of pointers after a 24-byte header, so a
+// missing or extra slot would call the wrong function.
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(BootServices, get_memory_map) == 56);
+    assert!(offset_of!(BootServices, handle_protocol) == 152);
+    assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
+    assert!(offset_of!(BootServices, locate_protocol) == 320);
+};
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID` (UEFI 2.10 §12.9).
+pub const GRAPHICS_OUTPUT_GUID: Guid = Guid {
+    a: 0x9042_a9de,
+    b: 0x23dc,
+    c: 0x4a38,
+    d: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`. Only `mode` is used.
+#[repr(C)]
+pub struct GraphicsOutput {
+    pub query_mode: usize,
+    pub set_mode: usize,
+    pub blt: usize,
+    pub mode: *const GraphicsMode,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
+#[repr(C)]
+pub struct GraphicsMode {
+    pub max_mode: u32,
+    pub mode: u32,
+    pub info: *const GraphicsModeInfo,
+    pub size_of_info: usize,
+    pub frame_buffer_base: u64,
+    pub frame_buffer_size: usize,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`.
+#[repr(C)]
+pub struct GraphicsModeInfo {
+    pub version: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 0 is RGB, 1 is BGR, 2 is described by `masks`, 3 has no framebuffer.
+    pub pixel_format: u32,
+    pub masks: [u32; 4],
+    pub pixels_per_scan_line: u32,
+}
+
+/// `NVIDIA_BPMP_IPC_PROTOCOL_GUID`, from `edk2-nvidia` r36.4.5
+/// `Silicon/NVIDIA/Include/Protocol/BpmpIpc.h`.
+pub const BPMP_IPC_GUID: Guid = Guid {
+    a: 0x2b56_0a1f,
+    b: 0x8e7b,
+    c: 0x45a0,
+    d: [0x96, 0x8f, 0x7c, 0xa8, 0x2b, 0xd2, 0xb5, 0x99],
+};
+
+/// `NVIDIA_BPMP_IPC_PROTOCOL`: send the BPMP a message through UEFI.
+///
+/// With a null `token` the call waits for the answer, **without a time
+/// limit**. It exists only while boot services are running.
+#[repr(C)]
+pub struct BpmpIpc {
+    pub communicate: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        token: *mut c_void,
+        bpmp_phandle: u32,
+        message: u32,
+        tx: *const c_void,
+        tx_size: usize,
+        rx: *mut c_void,
+        rx_size: usize,
+        message_error: *mut i32,
+    ) -> Status,
 }
 
 /// `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` (UEFI 2.10 §12.4). The

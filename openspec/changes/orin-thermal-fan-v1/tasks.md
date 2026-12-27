@@ -4,12 +4,12 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 1. Read-only probe
 
-- [ ] 1.1 Extend `kernel/src/fdt.rs` to find a node by path or phandle and read its values; verify with tests on good, truncated and corrupt blobs
-- [ ] 1.2 Build a probe image that prints, before leaving UEFI: the BPMP, fan and framebuffer nodes; the mapping of every page this change uses; the doorbell register `0x380` and the computed address; the PWM and pin registers while UEFI still has the clock on; every graphics output's mode and address. Verify in QEMU that a wrong machine makes none of these accesses
-- [ ] 1.3 Add, as the last step before leaving UEFI, a ping, zone count, zone 8 temperature and clock 107 rate through UEFI's own BPMP service; verify the image can also be built without this step, because that service can wait forever
-- [ ] 1.4 After leaving UEFI, print the mappings again and both channel headers, reading only; verify no fan register is read after the handover
-- [ ] 1.5 Run it on the board with a screen attached; verify by eye that the fan turns during the NVIDIA logo and stops at the handover, photograph the screen at once and after 30 seconds, and keep the serial log
-- [ ] 1.6 Write the results into `design.md` and correct any constant; verify every "not known" item has an answer or a reason it is still open
+- [x] 1.1 Extend `kernel/src/fdt.rs` to find a node by path or phandle and read its values; verify with tests on good, truncated and corrupt blobs
+- [x] 1.2 Build a probe image that prints, before leaving UEFI: the BPMP, fan and framebuffer nodes; the mapping of every page this change uses; the doorbell register `0x380` and the computed address; the PWM and pin registers while UEFI still has the clock on; every graphics output's mode and address. Verify in QEMU that a wrong machine makes none of these accesses
+- [x] 1.3 Add, as the last step before leaving UEFI, a ping, zone count, zone 8 temperature and clock 107 rate through UEFI's own BPMP service; verify the image can also be built without this step, because that service can wait forever
+- [x] 1.4 After leaving UEFI, print the mappings again and both channel headers, reading only; verify no fan register is read after the handover
+- [x] 1.5 Run it on the board with a screen attached; verify by eye that the fan turns during the NVIDIA logo and stops at the handover, photograph the screen at once and after 30 seconds, and keep the serial log. **Done 2026-12-27:** one photo, and the watcher confirmed the same picture and a still fan after about 45 seconds. The probe missed the framebuffer's mapping, because the graphics outputs report no address; fixed for the next build
+- [x] 1.6 Write the results into `design.md` and correct any constant; verify every "not known" item has an answer or a reason it is still open
 
 ## 2. BPMP client
 

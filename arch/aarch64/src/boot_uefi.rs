@@ -255,20 +255,28 @@ const MACHINE: &str = "linux,dummy-virt";
 /// # Safety
 /// `dtb` must be null or the device tree UEFI published.
 unsafe fn is_our_machine(dtb: *const c_void) -> bool {
+    unsafe { dtb_blob(dtb) }
+        .is_some_and(|blob| smallaios_kernel::fdt::root_is_compatible(blob, MACHINE))
+}
+
+/// The device tree as bytes, if it looks like one.
+///
+/// # Safety
+/// As for [`is_our_machine`], and nothing may write to it afterwards.
+pub(crate) unsafe fn dtb_blob(dtb: *const c_void) -> Option<&'static [u8]> {
     /// Larger than any real device tree.
     const MAX_DTB: usize = 16 * 1024 * 1024;
     if dtb.is_null() {
-        return false;
+        return None;
     }
     // The header gives the size, so read that much first.
     let header = unsafe { core::slice::from_raw_parts(dtb as *const u8, 8) };
     let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if magic != smallaios_kernel::fdt::FDT_MAGIC || size > MAX_DTB {
-        return false;
+        return None;
     }
-    let blob = unsafe { core::slice::from_raw_parts(dtb as *const u8, size) };
-    smallaios_kernel::fdt::root_is_compatible(blob, MACHINE)
+    Some(unsafe { core::slice::from_raw_parts(dtb as *const u8, size) })
 }
 
 /// UEFI image entry point. Called by the firmware after `LoadImage` +
@@ -356,6 +364,11 @@ pub unsafe extern "efiapi" fn efi_main(
                 "[boot] Console continues on serial only (115200 8N1)\r\n",
             );
         }
+        // SAFETY: boot services are running and the console is our own.
+        #[cfg(feature = "thermal-probe")]
+        unsafe {
+            crate::thermal_probe::before_exit(system_table, dtb)
+        };
         uart::puts("[boot] Calling ExitBootServices\n");
         let status = unsafe { exit_boot_services(image_handle, system_table) };
         if !status.is_success() {

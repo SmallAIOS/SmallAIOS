@@ -53,6 +53,13 @@ tegra234 = ["uefi"]
 uefi = []
 # QEMU `virt` booted through UEFI. Exists to test the Tegra234 path.
 uefi-virt-test = ["qemu-virt", "uefi"]
+# Bring-up only: print what the firmware leaves behind for the fan, the
+# temperature sensors and the screen, before and after leaving UEFI. Reads
+# and asks, changes nothing. See `thermal_probe.rs`.
+thermal-probe = ["uefi"]
+# Also ask the power controller through UEFI. That call has no time limit,
+# so it can be left out if it ever hangs.
+thermal-probe-bpmp = ["thermal-probe"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]
