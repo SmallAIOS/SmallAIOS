@@ -35,7 +35,7 @@ A missing, unusable or failing display SHALL NOT stop boot, change what the kern
 - **THEN** leaving UEFI succeeds as it does without the picture
 
 ### Requirement: Framebuffer description checked before direct writes
-After leaving UEFI the kernel SHALL write to display memory only if the device tree describes an enabled framebuffer that agrees with the graphics service, in a known 32-bit format, whose line length and height fit its stated size without overflow. If a check fails, the kernel SHALL make no write and SHALL name the failed check on serial.
+After leaving UEFI the kernel SHALL write to display memory only if the device tree describes an enabled framebuffer whose width, height and line length agree with the graphics service, in a known 32-bit format, whose line length and height fit its stated size without overflow. If a check fails, the kernel SHALL make no write and SHALL name the failed check on serial.
 
 #### Scenario: Line length larger than the visible width
 - **WHEN** the framebuffer is 1280 pixels wide with 8192 bytes per line
@@ -46,8 +46,12 @@ After leaving UEFI the kernel SHALL write to display memory only if the device t
 - **THEN** no write is made and the reason is printed on serial
 
 #### Scenario: Descriptions disagree
-- **WHEN** the device tree and the graphics service give different addresses, sizes or formats
+- **WHEN** the device tree and the graphics service give different dimensions, or the service gives a different address
 - **THEN** no write is made and both descriptions are printed on serial
+
+#### Scenario: Graphics service gives no address
+- **WHEN** the graphics service reports "block copy only" and address 0, and the dimensions agree
+- **THEN** the address from the device tree is used
 
 ### Requirement: Framebuffer memory checked before direct writes
 The kernel SHALL write to display memory only if the range does not overlap memory the kernel uses, and every page is mapped to its own address, writable, as Device or Normal non-cacheable memory. Otherwise it SHALL make no write and SHALL name the reason on serial.

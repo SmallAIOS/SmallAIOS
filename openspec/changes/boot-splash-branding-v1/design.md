@@ -13,7 +13,9 @@ What is known, and how:
 | The firmware splash is built into the UEFI image | NVIDIA developer guide |
 | Our kernel keeps UEFI's identity-mapped page tables at EL1 | `arch/aarch64/src/uefi_el1.rs` |
 
-Not known: whether the picture survives when **our** image exits (NVIDIA's Linux launcher can load a different device tree, so ours may lack the framebuffer node), what memory type the framebuffer is mapped with, and which pixel format the graphics service reports. The log shows that a Linux driver attached; it does not prove pixels were visible.
+**Measured with our own kernel, 2026-12-27** (the read-only probe of `orin-thermal-fan-v1`): the picture stayed on the screen, unchanged, about 45 seconds after our kernel left UEFI. Our device tree has an enabled `simple-framebuffer` node with the same values as Linux saw. Both graphics outputs report 1280x1024 with 2048 pixels per line, format "block copy only" and **no framebuffer address**, so the address can come only from the device tree.
+
+Not known: what memory type the framebuffer is mapped with, and whether our own writes to it show.
 
 Existing code: `fb_console.rs` (Tegra X1 only) has an 8x16 font and a text console. Its glyph drawing uses aligned 32-bit writes and can be reused. Its clear and scroll use bulk memory operations that can fault on Device memory, and its font lacks 23 printable characters, including `j`, `k`, `q` and `%`. `tegra_dc.rs`, `tegra_sor.rs` and `tegra_edid.rs` are for the X1 and are not needed.
 
@@ -34,7 +36,7 @@ Existing code: `fb_console.rs` (Tegra X1 only) has an 8x16 font and a text conso
 ### 1. Use the firmware's graphics service first, direct writes second
 Before exit, find the graphics output protocol on the console-out handle (as NVIDIA's own logo driver does), then fall back to a system-wide lookup. Fill the whole screen, then copy the logo and text to it with the protocol's own block copy. This works without knowing the memory type or pixel order.
 
-The console-out handle is a virtual screen. It reports a real framebuffer address only when there is exactly one physical output, and address 0 otherwise. So for the address, list every graphics output and take the one with a non-zero address that matches the device tree.
+The graphics outputs on this board give no framebuffer address, so the address comes from the device tree. The outputs still give the width, height and pixels per line, which must agree with it.
 
 After drawing, nothing more goes to UEFI's text console, because it would write over the picture. Those messages go to serial. Direct writes start only after exit, and only if every check in decision 3 passes.
 
@@ -51,7 +53,7 @@ The wordmark font must have a licence that allows embedding and redistribution; 
 
 ### 3. Treat the framebuffer description as untrusted input
 Width, height, line length, format, base and size come from firmware. Before any direct write:
-- the device tree has a `simple-framebuffer` node that is `okay`, and it agrees with what the graphics service reported;
+- the device tree has a `simple-framebuffer` node that is `okay`, and its width, height and line length agree with what the graphics service reported, and its address too where the service gives one;
 - the format is a known 32-bit one;
 - line length >= width x 4 and is a multiple of 4; height x line length does not overflow and fits the size;
 - the range does not overlap RAM the kernel uses, its image, or its page tables;
@@ -78,7 +80,7 @@ These are the colours of the chosen concept. They stay well away from NVIDIA's g
 
 ## Risks / Trade-offs
 
-- **The picture may not survive our exit** → measure first (task group 4). Phase 1 is useful alone.
+- **Our own writes may not show** → measure first (task group 4). The picture itself survives our exit. Phase 1 is useful alone.
 - **No screen connected at power-on** → the firmware shuts the display down. Later writes are refused or invisible; boot goes on. Documented, not solved.
 - **Graphics calls may allocate memory and invalidate the memory map** → all of them finish before the final memory map is read.
 - **A bad write looks like a hang** → each new step is announced on serial first, and direct writes begin only once our exception handlers work.
@@ -98,5 +100,5 @@ To undo: build without `boot-screen`, or revert; no stored state or firmware is 
 
 ## Open Questions
 
-- Does the picture survive our exit, and with what memory type and pixel format? Task group 4 answers it and decides whether group 5 is done or dropped.
+- With what memory type is the framebuffer mapped, and do our writes show? The picture survives our exit. Task group 4 answers it and decides whether group 5 is done or dropped.
 - Should a later change replace the firmware splash? It needs a tested recovery path for the QSPI flash, so it is not decided here.

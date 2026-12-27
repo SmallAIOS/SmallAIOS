@@ -24,7 +24,7 @@ Groups 1 and 2 need no board. Group 4 decides whether group 5 is done or dropped
 
 - [ ] 3.1 Extend `BootServices` in `uefi.rs` through `LocateProtocol` and add the graphics output types; verify with offset tests against the UEFI specification
 - [ ] 3.2 Add the `boot-screen` feature and draw the picture through the firmware before the final memory map is read; verify in QEMU with OVMF and a display device, by comparing a screen dump with the expected picture
-- [ ] 3.3 Send all messages after the drawing to serial only, and find the framebuffer address by listing every graphics output; verify in the QEMU screen dump that no text overlaps it
+- [ ] 3.3 Send all messages after the drawing to serial only, and read the screen's dimensions from the graphics outputs; verify in the QEMU screen dump that no text overlaps it
 - [ ] 3.4 Handle no graphics service, failing calls and no direct framebuffer; verify in QEMU without a display device that boot reaches the heartbeat with one explanatory serial line
 - [ ] 3.5 Add these boots, with a display device, to the `aarch64-uefi-tick-smoke` job, which is advisory for now, and put the 64 KiB comparison in the enforcing `Image Size Check` job; verify each check fails when the picture is missing or the image is too large
 - [ ] 3.6 Update `docs/jetson-orin-uefi-boot.md` with what the screen shows and what a missing picture means; verify against a real boot in 4.1
