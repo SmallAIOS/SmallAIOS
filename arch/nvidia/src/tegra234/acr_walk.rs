@@ -360,7 +360,7 @@ mod tests {
     extern crate std;
 
     use super::super::acr_files::tests::StandIns;
-    use super::super::acr_image::tests::{descriptor, image};
+    use super::super::acr_image::tests::{agrees_with_the_reference, descriptor, image};
     use super::super::netlist::tests::write;
     use super::super::{firmware, netlist::Netlist};
     use super::*;
@@ -600,6 +600,7 @@ mod tests {
             let right = look(&content(&files, at, wpr1), &files, at, wpr1) == Ok(());
             assert!(right, "the image is refused");
         }
+        agrees_with_the_reference(&all);
         let (_, wpr1) = PLACES[0];
         let mut hash = Sha256::new();
         hash.update(&image(&files, wpr1.0)[..0x41100]);

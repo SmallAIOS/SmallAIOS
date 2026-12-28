@@ -246,6 +246,7 @@ fn has_hex(code: &str) -> bool {
 fn numbers_are_only_where_they_are_compared() {
     let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tegra234");
     let tests = [
+        "acr_reference.rs",
         "prepare_tests.rs",
         "regs.rs",
         "simulator.rs",

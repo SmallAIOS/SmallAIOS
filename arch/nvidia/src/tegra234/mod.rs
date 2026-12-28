@@ -35,6 +35,8 @@ pub mod regs;
 pub mod steps;
 pub mod window;
 
+#[cfg(test)]
+mod acr_reference;
 #[cfg(all(test, unix))]
 mod prepare_tests;
 #[cfg(test)]

@@ -268,7 +268,8 @@ pub fn build(pieces: &mut Pieces, files: &Files<'_>, wpr1: u64) -> Result<(), &'
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::acr_files::tests::StandIns;
-    use super::super::netlist::Program;
+    use super::super::acr_reference as reference;
+    use super::super::{firmware, netlist::Program};
     use super::*;
     use alloc::{vec, vec::Vec};
 
@@ -414,5 +415,55 @@ pub(super) mod tests {
         assert_eq!(pieces.image.bytes(), image(&files, WPR1));
         let own = descriptor(pieces.image.address(), pieces.pmu_descriptor.address());
         assert_eq!(pieces.descriptor.bytes(), own);
+    }
+
+    /// Compare all three pieces, field by field, with what a second person
+    /// made of NVIDIA's source.
+    pub fn agrees_with_the_reference(all: &StandIns) {
+        let files = all.check().ok().expect("a file is refused");
+        let get = |name| all.get(name).unwrap();
+        let theirs = reference::Files {
+            pmu_image: get(firmware::PMU_IMAGE),
+            pmu_descriptor: get(firmware::PMU_DESCRIPTOR),
+            pmu_signature: get(firmware::PMU_SIGNATURE),
+            gpccs_loader: get(firmware::GPCCS_BOOT),
+            gpccs_signature: get(firmware::GPCCS_SIGNATURE),
+            fecs_loader: get(firmware::FECS_BOOT),
+            fecs_signature: get(firmware::FECS_SIGNATURE),
+            netlist: get(firmware::NETLIST),
+        };
+        let (mut region, _memory) = super::super::region::tests::here(0);
+        for wpr1 in [WPR1, 0x2_7d00_0000, 0xf000_0000] {
+            let mut pieces = Pieces::take(&mut region).unwrap();
+            build(&mut pieces, &files, wpr1).unwrap();
+            let addresses = reference::Addresses {
+                wpr1,
+                image: pieces.image.address(),
+                pmu_descriptor: pieces.pmu_descriptor.address(),
+                descriptor: pieces.descriptor.address(),
+            };
+            let wanted = reference::build(&theirs, &addresses).unwrap();
+            for (rows, wanted, found) in [
+                (reference::IMAGE, wanted.image, &mut pieces.image),
+                (
+                    reference::PMU_DESCRIPTOR,
+                    wanted.pmu_descriptor,
+                    &mut pieces.pmu_descriptor,
+                ),
+                (
+                    reference::DESCRIPTOR,
+                    wanted.descriptor,
+                    &mut pieces.descriptor,
+                ),
+            ] {
+                let difference = reference::first_difference(rows, &wanted, found.bytes());
+                assert_eq!(difference, None);
+            }
+        }
+    }
+
+    #[test]
+    fn two_builders_agree() {
+        agrees_with_the_reference(&StandIns::new());
     }
 }
