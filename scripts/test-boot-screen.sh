@@ -115,8 +115,14 @@ boot() {
 }
 
 # With `llm`, the picture has room for a prompt and its answer.
-talk=()
-[ -z "$model" ] || { : > "$work/nothing-said"; talk=(--talk "$work/nothing-said"); }
+# Without a model it says so there, once it has a live panel.
+silent=() talk=()
+if [ -n "$model" ]; then
+    : > "$work/nothing-said"
+    silent=(--talk "$work/nothing-said")
+    echo 'kNo model, no answer. The serial port says why' > "$work/no-model"
+    talk=(--talk "$work/no-model")
+fi
 
 failed=0
 fail() { echo "FAIL $1: $2"; failed=1; }
@@ -141,7 +147,7 @@ shows() {
     version=$(sed -nE 's/^  SmallAIOS ([0-9][^ ]*)$/\1/p' "$log")
     [ -z "${2:-}" ] || [ "$size" = "$2" ] || fail "$name" "screen is '$size', not '$2'"
     # shellcheck disable=SC2086 # two numbers
-    "$picture" "${talk[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
+    "$picture" "${silent[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
         Machine linux,dummy-virt Status starting '' '' '' '' '' '' > "$logs/$name-expected.ppm" ||
         { fail "$name" "no expected picture"; return; }
     if cmp -s "$logs/$name.ppm" "$logs/$name-expected.ppm"; then
@@ -285,10 +291,16 @@ refused wrong 'device tree and graphics service disagree about the line length' 
 
 boots=16
 if [ -n "$model" ]; then
-    boots=18
+    boots=19
     boot answer ramfb screen-uncached,llm-tiny,llm-slow none 'Highest temperature' "$good" &
     boot refuse ramfb screen-uncached,llm-tiny none 'heartbeat 4 ' "$good" 90000 &
+    # The same with a prompt that cannot be used.
+    whole=$model
+    cp -rL "$model" "$work/bad-prompt" && : > "$work/bad-prompt/prompt.txt"
+    model=$work/bad-prompt
+    boot badprompt ramfb screen-uncached,llm-tiny none 'heartbeat 4 ' "$good" 90000 &
     wait
+    model=$whole
     in_order answer 'Live panel on' '^\[llm\]  Prompt: ' 'heartbeat 3 ' '^\[llm\] [|>] ' 'heartbeat 5 '
     # What serial says, the screen must show: prompt, answer and speed.
     answer=$(sed -n '/End of answer/,$p' "$logs/answer.log" | sed -n 's/^\[llm\] | //p' | head -1)
@@ -302,6 +314,8 @@ if [ -n "$model" ]; then
     panel answer answer-later - "$beat|$((beat + 1))"
     printf 'k\nkNo answer: refused, too-hot\n' > "$work/said"
     panel refuse refuse-later - '4|5'
+    printf 'kprompt.txt: empty; the usual question is asked\nk\nkNo answer: refused, too-hot\n' > "$work/said"
+    panel badprompt badprompt-later - '4|5'
 fi
 
 [ $failed = 0 ] || exit 1

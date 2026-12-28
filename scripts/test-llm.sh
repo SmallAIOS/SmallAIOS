@@ -188,6 +188,9 @@ prompt() { local name=$1; shift; copy "$name"; "$@" > "$work/from-$name/prompt.t
 prompt own printf '\357\273\277 hi there\r\n'
 prompt empty printf ' \r\n'
 prompt utf16 printf '\377\376h\000i\000'
+# The usual question on two lines, and with the line ends of Windows.
+prompt unix printf 'hi\nthere'
+prompt windows printf 'hi\r\nthere\r\n'
 prompt odd printf 'h\303\251 \033[2J\n[tick]'
 prompt long python3 -c 'print("hi there " * 300)'
 end='Highest temperature'
@@ -214,6 +217,8 @@ wait
 boot own   "$work/from-own" 60 "$end" &
 boot empty "$work/from-empty" 60 "$end" &
 boot utf16 "$work/from-utf16" 60 "$end" &
+boot unix  "$work/from-unix" 60 "$end" &
+boot windows "$work/from-windows" 60 "$end" &
 boot odd   "$work/from-odd" 60 "$end" &
 boot long  "$work/from-long" 60 "$end" &
 wait
@@ -223,6 +228,10 @@ tiny=$fixtures/granite-tiny/reference.json
 has own 'prompt.txt: 8 bytes used$' 'Prompt: hi there$' 'End of answer' && same own "$tiny" 1000
 has empty 'prompt.txt: empty; the usual question is asked' 'End of answer' && same empty "$tiny" 1000
 has utf16 'prompt.txt: not UTF-8 text; the usual question is asked' 'End of answer' && same utf16 "$tiny" 1000
+has unix 'Prompt: hi\?there$' 'End of answer'
+has windows 'Prompt: hi\?there$' 'End of answer'
+both=$(grep -ahE '^\[llm\]  (Prompt|Answer) tokens' "$logs/unix.log" "$logs/windows.log" | sort | uniq -c | awk '{ print $1 }' | tr '\n' ' ')
+[ "$both" = '2 2 ' ] || fail windows "not the tokens of the same text with plain line ends"
 has odd 'prompt.txt: 15 bytes used$' 'Prompt: h\? \?\[2J\?\[tick\]$' 'End of answer' 'heartbeat' '!^\[tick\]$' '!PANIC'
 has long 'prompt.txt: 2000 bytes used, the rest is cut off' 'Prompt: hi there' \
     'only its first [0-9]+ bytes are used' 'End of answer' 'heartbeat' '!PANIC'
@@ -253,4 +262,4 @@ has hot 'Work is accepted' 'WARNING: all work stops, too-hot' 'Answer ended earl
     'Highest temperature: 96\.0 C' 'heartbeat .*work=too-hot' '!End of answer'
 
 [ ! -e "$work/failed" ] || exit 1
-echo "PASS: language model, 20 boots"
+echo "PASS: language model, 22 boots"

@@ -788,18 +788,6 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
       # orin-baremetal-llm-cpu-v1
-      - name: Test the NEON dot product with emulated instructions
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu
-          rustup target add aarch64-unknown-linux-gnu
-          cargo test --target aarch64-unknown-linux-gnu -p smallaios-onnx-rt \
-            --features safetensors --lib -- model_loader | tee neon.log
-          grep -q 'dot::tests::equals_the_plain_sum_for_every_length ... ok' neon.log
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
-          RUSTFLAGS: "-C target-feature=+crt-static"
       - name: Read a model beside the kernel, and refuse damaged ones
         run: |
           set -euo pipefail
@@ -877,6 +865,32 @@ jobs:
       - name: Show the logs of a failed boot screen test
         if: failure()
         run: tail -n 40 screen-logs/*.log
+
+  # The unit tests above run on x86 and see only the portable version. Not in
+  # the advisory job: this one must be able to fail.
+  neon-kernels:
+    name: NEON Kernel Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          targets: aarch64-unknown-linux-gnu
+      - name: Test the NEON dot product with emulated instructions
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu
+          cargo test --target aarch64-unknown-linux-gnu -p smallaios-onnx-rt \
+            --features safetensors --lib -- model_loader | tee neon.log
+          grep -q 'dot::tests::equals_the_plain_sum_for_every_length ... ok' neon.log
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
+          RUSTFLAGS: "-C target-feature=+crt-static"
 
   # Needs no QEMU and must not be able to pass by accident, so it is not part
   # of the advisory job above.

@@ -66,6 +66,16 @@ pub fn prompt() -> Option<(&'static str, bool)> {
 #[cfg(feature = "llm")]
 static mut PROMPT: Option<(&str, bool)> = None;
 
+/// Why the owner's prompt is not used, if there is one.
+#[cfg(feature = "llm")]
+pub fn prompt_refused() -> Option<&'static str> {
+    // SAFETY: as in `prompt`.
+    unsafe { PROMPT_REFUSED }
+}
+
+#[cfg(feature = "llm")]
+static mut PROMPT_REFUSED: Option<&str> = None;
+
 /// Look for the owner's prompt. Whatever is wrong with it, the model stays.
 #[cfg(feature = "llm")]
 unsafe fn read_prompt(directory: &Opened) {
@@ -76,6 +86,8 @@ unsafe fn read_prompt(directory: &Opened) {
         Ok(file) => file,
         Err(Status::NOT_FOUND) => return uart::puts(": none, so the usual question is asked\n"),
         Err(status) => {
+            // SAFETY: nothing reads it yet.
+            unsafe { PROMPT_REFUSED = Some("opening failed") };
             uart::puts(": opening failed, status=0x");
             uart::put_hex(status.0 as u64);
             return uart::puts("; the usual question is asked\n");
@@ -96,7 +108,11 @@ unsafe fn read_prompt(directory: &Opened) {
             put(&[&": ", &(prompt.len() as u64), &" bytes used"]);
             uart::puts(if cut { ", the rest is cut off\n" } else { "\n" });
         }
-        Err(why) => put(&[&": ", &why, &"; the usual question is asked\n"]),
+        Err(why) => {
+            // SAFETY: nothing reads it yet.
+            unsafe { PROMPT_REFUSED = Some(why) };
+            put(&[&": ", &why, &"; the usual question is asked\n"]);
+        }
     }
 }
 

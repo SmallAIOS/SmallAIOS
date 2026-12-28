@@ -199,7 +199,9 @@ fn heap_needed(tokenizer: usize, config: &GraniteConfig) -> Option<usize> {
 
 /// The conversation, and the longest answer to it.
 fn messages() -> (Vec<ChatMessage>, usize) {
-    let own = model::prompt().map(|(text, _)| text);
+    // Some editors end lines with two characters.
+    let own = model::prompt().map(|(text, _)| text.replace("\r\n", "\n"));
+    let own = own.as_deref();
     // The recorded conversation of the tiny test model, which knows only a
     // few characters and 64 positions.
     #[cfg(feature = "cooling-test")]
@@ -435,7 +437,15 @@ unsafe fn call_with_stack(top: *mut u8, f: extern "C" fn()) {
 pub fn run() {
     if model::files().is_empty() {
         uart::puts("[llm]  No model, no answer\n");
+        show(
+            Voice::Kernel,
+            "No model, no answer. The serial port says why",
+        );
         return;
+    }
+    if let Some(why) = model::prompt_refused() {
+        let text = alloc::format!("prompt.txt: {why}; the usual question is asked\n");
+        show(Voice::Kernel, &text);
     }
     let free = free_bytes();
     // SAFETY: the size is not zero.
