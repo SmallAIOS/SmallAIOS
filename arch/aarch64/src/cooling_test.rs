@@ -264,6 +264,8 @@ impl FakeBpmp {
             _ if has("refuses") => (-22, 0),
             #[cfg(feature = "orin-gpu")]
             (27, _) if crate::gpu_test::since_power("gpu-blind") => (-22, 0),
+            #[cfg(feature = "orin-gpu")]
+            (27, 1) if crate::gpu_test::is_hot() => (0, 96_000),
             (27, 1) if word(3) == 8 => match temperature() {
                 Some(answer) => answer,
                 None => {

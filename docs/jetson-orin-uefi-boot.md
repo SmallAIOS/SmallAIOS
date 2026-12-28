@@ -551,7 +551,7 @@ sync && umount "$STICK"
 
 `step.txt` is the switch. Without it, or with anything but a permitted number in
 it, the GPU stays untouched. `0`: untouched. `1`: ask the power controller, read
-no GPU register. `2`: all of this sheet. `3`: also the next one.
+no GPU register. `2`: all of this sheet. `3` and `4`: also the next ones.
 
 ### Step 0, in L4T
 
@@ -736,6 +736,108 @@ NVIDIA's file.
 
 ---
 
+## NVIDIA's signed loader: the visit sheet for step 4
+
+For step 4 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
+minutes. Steps 1 to 3 run as before. Then the kernel starts the first closed
+program on this board: NVIDIA's signed loader, called ACR. It copies three more
+signed programs into the protected memory and checks them. None of those is
+started. **This step has not run on a board yet.**
+
+The terms of the first sheet apply in full: **this step runs NVIDIA's firmware.**
+It is your own copy, unmodified, under the licence of your L4T release, and not
+to be passed on. It and this kernel must not be used beside any more critical
+system. The kernel repeats this right before the start.
+
+**Every failure in this step switches the board off. That is intended.** The
+loader is started once in a boot and never again: a second try would only blur
+what the first one found.
+
+> **If the board does not go off after a failure in step 4, or `[power] STILL ON`
+> appears, cut the power at once.** Do not wait and do not read on: the closed
+> program may still be running and knows addresses in memory. The log is on the
+> PC already.
+
+### Prepare the stick on the PC
+
+It needs all eleven files in `gpu/firmware`, from step 0 of the first visit or
+from the package, as on the sheet for step 3.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+echo 4 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
+```
+
+### Start
+
+**A real cold start: ten seconds without power,** then stick in, log running,
+plug in. Not a restart, not out of L4T, and also not right after a step 4 that
+passed: the loader does not run twice without that.
+
+Before `Calling ExitBootServices` these must appear:
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  Step limit 4, from \gpu\step.txt` | The file was read |
+| `>> [gpu]  Reading the firmware for steps up to 4 …`, then eleven times `checksum right` | The files are the ones we know |
+| `…: step limit 2 instead of 4` | A file is missing or another one; the line names it. Only steps 1 and 2 will run. Put it right and start again |
+
+Then steps 1 to 3 as on their sheets.
+
+### Step 4
+
+It should take about two seconds.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 4: NVIDIA's signed loader (ACR), started once. …` | It begins. Up to `write 0x070000` it only reads |
+| `[gpu]  GSP: RISC-V core 0x…` | The processor for the loader is there |
+| `[gpu]  PMU: reset 0x0, state …`, `[gpu]  PMU: core …` | The loader needs the PMU. We only look at it. Note the three lines about PMU and GSP: nobody has seen them on this board |
+| `… FAILED: the PMU is in reset or does not answer …` | The loader was **not** started. An important finding, not a mistake of yours |
+| `… FAILED: … the PMU's core was started already …` | Not a cold start, most likely. Ten seconds without power, then once more |
+| `[gpu]  10 files ok. Image 266496 bytes at 0x…, checksum begins …` | What the loader will read was built and checked. If `wpr1` began at `0x47d000000` in step 2, the checksum begins with `7eaf98d54b34910e` |
+| `>> [gpu]  write 0x070000 twice: memory flush` | The first change of this step |
+| `>> [gpu]  reset the GSP with 0x1103c0 …`, `[gpu]  GSP state: … after … us` | A few error answers are normal here |
+| `[gpu]  GSP: … bytes for code, … for data …` | Note them down |
+| `>> [gpu]  write ACR's code …`, `data`, `manifest` | The loader goes into the GSP's own memory |
+| `[gpu]  ACR is in the GSP, no write was refused` | |
+| `[gpu]  NVIDIA's signed GPU firmware runs next, …` | The terms, once per boot |
+| `>> [gpu]  start ACR: write 0x111388. From here closed code runs on the GPU` | **The riskiest moment.** The next line must come within about 5 seconds |
+| `[gpu]  GSP boot ROM result: 0x3 after … us` | The chip accepts NVIDIA's signature. `… error answers …` in this line is no failure |
+| `[gpu]  GSP core: 0x… after … us` | The loader has ended |
+| `[gpu]  ACR has stopped: mailboxes 0x0 0x2 …` | The first number is the result: 0 is good. Note both |
+| `[gpu]  0x110600 GSP memory access: …`, five lines | How the loader reached memory. Any value is good; note them down |
+| `[gpu]  our copy of the image is unchanged` | `NOTE: our copy of the image has changed …` is a finding, not a failure |
+| `[gpu]  the 4 MiB behind the image are unchanged`, `[gpu]  guard bands unchanged` | It wrote nothing where we looked and it should not have |
+| `[gpu]  GPU step 4 of 4 done` | **Passed** |
+| `[gpu]  Step 4 has failed: …` | The reason. Then follow about 40 lines `0x… name: value`, a report for the next attempt |
+| `[gpu]  guards and image NOT KNOWN: …` | The GPU did not write its cache to memory. No pass, whatever stood before |
+| `[gpu]  GPU step 4 of 4 FAILED: …`, then `The board switches itself off. This is intended` | The power goes off within a few seconds |
+| `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
+
+After `done`, let it run for two more minutes. `temp_c` should behave as after
+step 3. Then switch off, and leave the power off for ten seconds.
+
+### When to cut the power
+
+The list of the first sheet applies, and:
+
+- **At once** if the board stays on after a failure, or `[power] STILL ON` appears.
+- If nothing new appears for 15 seconds after `start ACR`, not even a heartbeat.
+- If any other line that begins with `>>` stays the last one for ten seconds. Note
+  that line.
+
+Cutting the power is safe at any line. Nothing permanent is written to the board.
+
+**Do not repeat a failed step 4.** Set `step.txt` to `0` and bring back the whole
+serial log. It holds registers, sizes and a checksum, and nothing out of
+NVIDIA's files.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -753,7 +855,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No computing on the GPU (only the two visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No computing on the GPU (only the three visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

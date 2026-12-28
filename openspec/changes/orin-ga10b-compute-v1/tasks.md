@@ -30,15 +30,15 @@ No signed firmware, no GPU memory access.
 
 ## 3. Signed loader: step 4 (G2)
 
-- [ ] 3.1 Build the firmware image for the loader; verify layout, sizes and that every address lies in the GPU region, with the owner's files and with damaged ones
+- [x] 3.1 Build the firmware image for the loader; verify layout, sizes, that the three addresses handed over lie in the GPU region and the four loader addresses in WPR1, with a separate walker, with a second builder written by somebody else from the tables, with the owner's files and with damaged ones. (2026-12-28: both builders agreed at the first comparison, field by field, with stand-ins and with the owner's files)
 - [x] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU. (Done with group 2, before 2.5: step 3 gives the GPU its first memory. QEMU has no caches, so there only the instructions are tried, and the script checks which memory the kernel cleans and invalidates, and that the image holds `dc civac`. That it works on the board's caches is not shown)
-- [ ] 3.3 Flush the path to memory twice (0x70000), then write the loader start with its single retry and the terms-of-use line; verify each result code, a boot ROM failure, lockdown that never ends and a loader that never halts in the simulator
+- [x] 3.3 Flush the path to memory twice (0x70000), then write the loader start, once in a boot and without a retry (design decision 18), and the terms-of-use line; verify in the simulator each result code, a boot ROM failure, error answers that look like a pass, every wait that never ends, a second start that cannot happen, writes that show only after the flush, and a full report after every failure; verify the same on the real page tables in QEMU
 - [ ] 3.4 Independent review: which memory can the firmware reach, and is any of it ever reused; verify findings are fixed before the visit
-- [ ] 3.5 On the board, attended: step 4; verify boot ROM pass, result zero and intact guards; record the time. On failure record both tries
+- [ ] 3.5 On the board, attended, from a real cold start (ten seconds without power): step 4; verify boot ROM pass, result zero and intact guards; record the times, mailbox 1, the sizes of the GSP's memories, its state before the reset, how it reached memory, and whether our copy of the image changed. On failure record the whole report
 
 ## 4. PMU, FECS and GPCCS: step 5 (G3)
 
-- [ ] 4.1 Set the cache management bits (0x17e2b4) and the atomic mode, allowed only after the loader; write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer
+- [ ] 4.1 Set the cache management bits (0x17e2b4) and the atomic mode, allowed only after the loader; write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer, and a lockdown that never ends
 - [ ] 4.2 Write the start of FECS and GPCCS; verify order and failure codes in the simulator
 - [ ] 4.3 On the board, attended: step 5; verify the ready signals and record log text and times
 

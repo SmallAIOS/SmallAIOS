@@ -30,6 +30,13 @@ The kernel SHALL hold the name, size and SHA-256 value of each firmware file, an
 - **WHEN** the limit is 2 and there is no firmware on the stick
 - **THEN** steps 1 and 2 run as usual
 
+### Requirement: Firmware files are checked for their form as well
+Before anything is built from the ten files of the signed loader, the kernel SHALL check the length of each and every field of its header that it relies on. It SHALL refuse a file that does not fit, and SHALL NOT repair one.
+
+#### Scenario: Two signature files swapped
+- **WHEN** the signature of one program lies under the name of another
+- **THEN** the file is refused by the number of the program in it, and the loader is not started
+
 ### Requirement: Our GPU kernels are reproducible and stay with their builder
 The source of every GPU kernel SHALL be our own and in the repository, in Rust unless a recorded reason names why one kernel cannot be. A script SHALL compile it with pinned versions of the Rust compiler and NVIDIA's assembler and write a manifest with checksums of source and image, tool versions and options. Compiled images SHALL NOT be committed or published while the right to pass them on is not settled.
 

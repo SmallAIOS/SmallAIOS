@@ -365,6 +365,11 @@ fn reset<B: Board>(
             "the boot ROM says 'pass' before the start, so a pass would prove nothing",
         ));
     }
+    going.next(format_args!(
+        "read the GSP's memory errors {:#08x} and sizes {:#08x}",
+        regs::GSP_ECC.offset(),
+        regs::GSP_SIZES.offset()
+    ))?;
     let memory_errors = window.read_unjudged(regs::GSP_ECC)?;
     let sizes = window.read_quietly(regs::GSP_SIZES)?;
     let code_bytes = (sizes & regs::CORE_SIZE_MASK) * regs::CORE_SIZE_UNIT;

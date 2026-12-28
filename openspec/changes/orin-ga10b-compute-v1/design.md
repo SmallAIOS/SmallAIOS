@@ -15,12 +15,13 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | Inside a powered GPU, a register that does not answer reads 0xbadfxxxx | SLM-OS, on boards |
 | UEFI's driver for GPU, HDA and similar blocks switches the GPU's power on, enables its clocks, pulses its reset, and leaves them on when UEFI ends | `edk2-nvidia` r36.4.0, .4, .5: `TegraControllerEnableDxe.c` |
 | On an Orin Nano with firmware 36.4.7 the GPU's identity register answered before anyone asked for power | SLM-OS boot log |
-| The GPU's compute front end starts only through three signed programs in turn: the loader ACR on the GSP core, then the PMU's program, which starts FECS and GPCCS. ACR alone ends in halt code 0x98 | NVIDIA's driver; both projects, on boards |
+| The GPU's compute front end starts only through three signed programs in turn: the loader ACR on the GSP core, then the PMU's program, which starts FECS and GPCCS. Without the PMU's program in ACR's image, ACR itself passes, and FECS later halts with 0x98 in its mailbox 6 | NVIDIA's driver; both projects, on boards |
 | The GPU has no system MMU in front of it | Device tree: no `iommus` |
 
 **What is not known**
 - Whether the GPU has power on **our** board after UEFI. The driver only acts if UEFI connects it on a normal boot. The power controller's own answer is a hint at best: its interface describes "get state" as the last state *requested*, not the physical one.
-- Whether signed firmware runs again after a failed try without a reset.
+- Whether signed firmware runs again after a failed try without a power cycle. We do not try it (decision 18). EwokOS saw ACR's error 0x1b when it ran twice.
+- Whether ACR passes at our low clocks (memory 204 MHz, GPC 306 MHz) and writes a WPR1 above 16 GiB. NVIDIA's driver does the second on this module; no open project shows it.
 - Whether the GPU sees the CPU's caches. The device tree says yes; both projects act as if not.
 - Whether the GPU reaches memory above 0x280000000. Both projects ran on 8 GB boards or did not say. Our model files lie near 0x434000000.
 - How warm the chip gets and how much power the board draws under GPU load. The supply gives 19 V and 2.34 A, about 44 W. The kernel cannot measure power.
@@ -41,7 +42,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **1. Look** | Reads the device tree; asks the MMU about the window; asks the power controller questions. Touches no GPU register, writes nothing | `gpu node ok`, `window: unmapped`, power, clock and memory rates | Trees with a wrong, missing and disabled node; message encoding; refusals | Very low. Uses paths already proven on this board | 100 ms per question, 2 s in all | Nothing to undo |
 | **2. Power and identify** | Power on; clocks; maps the window; identity, fuses; starts the register ring; reads the layout and WPR1 | `chip 17b`, `secure 1`, `gpcs`, `tpcs`, `wpr1 start+size` | Full simulator: refusal at each request, wrong chip, 0xffffffff, 0xbadfxxxx, ring that never ends or fails | **Medium.** The first register read stops the board if power or clock is missing after all | 100 ms per request, 30 ms for the ring, 3 s in all | No further access. GPU stays powered and idle. Fan and monitor go on |
 | **3. Prepare** | Checks the netlist file and the device table; bus errors; three pages for the memory unit; graphics engine reset; four register lists | Device table, page addresses, for each list whether a write was refused, times | Netlist parser with cut and altered files; every address checked against permitted blocks; order; a simulator in which refusals come late and a part in reset must not be touched | Medium. Many writes, all inside the GPU | 100 ms per wait, 1 s for the engine to become idle, 5 s in all | Before the first write: nothing to undo, the board runs on. After it: stop writing, switch the board off, also when only a write was refused (decision 17) |
-| **4. Signed loader (ACR)** | Flushes the path to memory twice (0x70000); builds the firmware image in reserved memory; runs ACR on the GSP core | Boot ROM result, both mailboxes, time | Image layout and bounds against the owner's files; each error code; never finishing | **Medium-high.** Closed code gets addresses and writes memory | 1 s (NVIDIA's driver: 100 ms) | Memory is never reused; switch the board off |
+| **4. Signed loader (ACR)** | Checks PMU, GSP and files; builds the firmware image in reserved memory and checks it there; flushes the path to memory twice (0x70000); runs ACR on the GSP core, **once in a boot** | Image checksum, boot ROM result, both mailboxes, times; after a failure a report of about 40 registers | Image layout and bounds against the owner's files and a second builder; each error code; each wait that never ends; GPU writes that show only after the flush | **Medium-high.** Closed code gets addresses and writes memory | Boot ROM 1 s, halt 3 s, 10 s in all (NVIDIA's driver: 100 ms each; the projects up to 10 s) | Memory is never reused; every failure switches the board off |
 | **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
 | **6. Copy** | Own page tables; sets up the runlists it uses; one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
 | **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
@@ -61,7 +62,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | Gate | After | Question |
 |---|---|---|
 | G1 | step 2 | Does the GPU answer, is the chip as expected, is WPR1 set? WPR1 at zero would come close to ending this route: only closed boot firmware sets it |
-| G2 | step 4 | Does the signed loader finish with "pass" and mailbox 0 at zero? |
+| G2 | step 4 | Does the boot ROM say "pass", does the signed loader halt with mailbox 0 at zero, and is there no memory error? |
 | G3 | step 5 | Does the PMU start FECS and GPCCS? |
 
 A failure at G2 or G3 is most likely our fault if step 0 shows the GPU working in L4T with the same files.
@@ -135,9 +136,9 @@ Before leaving UEFI, and only if the limit is 3 or more, the kernel reserves one
 
 The programs are closed, so the right column is what NVIDIA's driver implies, not a guarantee. This is a reason for the exclusion in the proposal.
 
-ACR gets its own check before it starts: every address in the image and in its descriptor points into our region, and each size is within the file it came from.
+ACR gets its own check before it starts. The three addresses we hand over (image, copy of the PMU's descriptor, ACR's descriptor) are pieces of our region. The four loader addresses *inside* the image point into WPR1, because ACR copies the image there first. A walker that shares no value with the builder reads the finished image from memory, follows every address, and demands that each byte is what the files say, or zero. The start takes only an image that passed it.
 
-**Retry:** one retry after a failed ACR on the same boot, with both results printed, because that answers an open question. No retry after a success. If the retry fails, the board is switched off.
+**No retry.** An earlier version of this decision had one, to answer an open question. It was dropped: ACR is made to run once in a power cycle and NVIDIA's driver never tries again, so a second result would say more about the first try's leavings than about its cause. There is one try with a full report, then the board switches off. The right to start is a value that exists once in a boot and is used up by the start (decision 18).
 
 ### 9. GPU page tables: the only fence there is
 - One builder makes every entry. It takes a type that only our region, a model file or a buffer registered as GPU memory can produce, not a bare number, and checks start and end.
@@ -220,14 +221,16 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **The lists.** NVIDIA's headers name at least 40 of the 429 registers in them. What pins the lists is the checksum of the file. The permitted blocks are a second fence, and the registers that NVIDIA's header names as holding a memory address are refused whatever the blocks say (`sources.md`).
 
-**Left out, and the first suspects if step 4 or 5 fails.** NVIDIA does these before ACR or beside it, or one of the projects does, and we do not. The first three are the first to look at if step 4 fails:
+**If step 4 fails,** what no passing run of others covers comes first, in this order, with one change per run: our low clocks (memory 204 MHz, GPC 306 MHz), WPR1 above 16 GiB, the image, and what earlier software left (a real cold start rules that out). After ACR's error 0x1b, a register it could not reach, the PMU comes first. Only then the table.
+
+**Left out.** NVIDIA does these before ACR or beside it, or one of the projects does, and we do not. The first three and FIFO are weak suspects for step 4. Its report prints the registers that show the first three:
 
 | Left out | Why |
 |---|---|
 | Cache set-up, 0x17e39c bits 7 and 29, and the cache's interrupt enables | NVIDIA says the cache set-up must come before ACR. Both projects pass without it |
 | Performance monitor, stays in reset | NVIDIA takes it out |
 | 0xcc8c, a time stamp setting | Not needed as far as we know |
-| Flush of the path to memory, 0x70000 | Is the first action of step 4 |
+| Channel unit (FIFO) and runlists | NVIDIA sets them up before ACR; nothing says that ACR needs them. Step 6 |
 | Runlist + 0x300 and + 0x28 | Belong to step 6 |
 | Engine clock control set to "run" | We only look at it. If the graphics engine's clock is stopped, step 3 ends before its first write |
 | 0x400160, routing of interrupts | We use none |
@@ -236,6 +239,25 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 **The first thing to add if step 5 fails:** a comparison that reads back the 423 registers that the lists write exactly once, and prints for each list how many differ and which entries. It was planned as the end of step 3 and is not written: some registers will differ on a good chip, so a difference alone decides nothing. There is a reference for it: NVIDIA's MIT file `os/posix/mock-registers.c` holds a GA10B's graphics registers after set-up (how it was taken is not said). There 390 of the 429 registers hold the last value that the lists write, and 39 differ. The comparison should print which differ on our board beside those 39. The reference stays outside the repository; only positions are compared.
 
 *Alternative for failures:* let the board run on when writes were refused but the engine is idle. It would spare a boot. But the state would be known only as far as our own reading goes.
+
+### 18. Step 4 starts ACR once, and believes only what it can prove
+**Once.** The region hands out one value that permits the start, and the start consumes it. The region exists once in a boot, so no path, not even running the steps again, can start the core twice. NVIDIA's driver has the same rule by not trying again.
+
+**The PMU must be awake, and we do not wake it.** ACR reaches into the PMU. NVIDIA's driver writes nothing to the PMU before ACR on this path, and does not say that it relies on it being out of reset (`sources.md`, "The PMU before ACR"). So step 4 reads its reset and state first. If it is in reset or silent, ACR is not started, and the failure says so. Adding a write to the PMU would then be a decision of its own.
+
+**An error answer is never a result.** While a core runs or is locked, its registers may read 0xbadfxxxx, whose last bits can look like "passed" or "halted". The wait counts such answers as "not yet", never looks at a bit of them, and prints how many there were. It looks once more after its limit and calls that value late. A failure word that was there before the start is believed only at the limit; a pass that was there before the start ends the step.
+
+**Refused writes come before curiosity.** Between the first mailbox write and the look at the error flags only the mailboxes and the data pointer are read, which prove a write. A refused read would look like a refused write. If any write was refused, ACR is not started.
+
+**A pass** is: boot ROM passed, core halted, mailbox 0 at zero, no memory error of the GSP, no new bus error of the PMU, no fault of the ring, the GPU's cache written back, guards unchanged, and the 4 MiB behind our image still zero. If our copy of the image changed, that is a finding, not a failure: ACR may write its states back.
+
+**What the GPU wrote may still be in its cache.** So after every start, also after a failure or a timeout, come 0x70000, 0x70010 and 0x70000, NVIDIA's order, then the CPU's clean and invalidate, and only then the look at guards and image. If a flush does not finish, serial says `guards and image NOT KNOWN`, and that is no pass.
+
+**The report** after a failure has no reason that skips it: also a closed work gate or the end of the time. It only reads. The registers we know best come first and those never read on this board last, each with its own line, and all is sent after each group. Between the groups and in the check of the image the temperature monitor gets its turn; if that one switches the board off, it wins.
+
+**The end.** Every failure switches the board off. If it stays on, closed code may still be running with addresses of ours: the power must be cut at once, and the last line on serial says so. The next visit needs a real cold start, also after a passed step 4.
+
+*What a pass does not prove:* that PMU, FECS and GPCCS run. The PMU's own boot ROM in step 5 is the first proof of that. The CPU never reads WPR1.
 
 ## Risks / Trade-offs
 
@@ -246,7 +268,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 - **EwokOS and SLM-OS may be wrong in places** → they already contradict each other on the reset, on caches and on what UEFI leaves. NVIDIA's own MIT files decide; where those are silent, the board does.
 - **The supply cuts out under load** → the board goes dark or resets, and with it the fan; rates rise one at a time and only after a measurement, 35 W ceiling.
 - **Rust moves a barrier, or a nightly update breaks a kernel** → the rules in decision 13, a pinned compiler, tests on the PC's GPU, `nvcc` for a kernel that cannot be saved.
-- **The licences exclude or disclaim critical use** → exclusion recorded here and in the board guide; the kernel prints it once when the step limit is above 3.
+- **The licences exclude or disclaim critical use** → exclusion recorded here and in the board guide; the kernel prints it once per boot, right before it starts the first signed program.
 - **The kernel spends long in the GPU steps** → every wait runs the temperature check; total limits per step.
 - **The mapper changes the live page tables** → only empty to valid, all checked first, tested in QEMU.
 

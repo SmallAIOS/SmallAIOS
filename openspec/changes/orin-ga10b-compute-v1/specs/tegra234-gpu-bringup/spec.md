@@ -128,9 +128,9 @@ A failure in step 1 or 2, or in step 3 before its first write, SHALL leave the G
 - **WHEN** the work gate closes at the last check before the first write of step 3
 - **THEN** nothing is written and the board runs on
 
-#### Scenario: Loader fails twice
-- **WHEN** the signed loader fails, and fails again on its single retry
-- **THEN** both results are on serial and the board switches off
+#### Scenario: Loader fails
+- **WHEN** the signed loader reports an error, is refused by the boot ROM, or does not end in time
+- **THEN** the result and the report are on serial, the loader is not started again, and the board switches off
 
 ### Requirement: A crash after the first change switches the board off
 A fatal error of the kernel after the first write of step 3 SHALL switch the board off once its report is on serial, whether the fan runs or not.
@@ -169,18 +169,73 @@ A fault of the register ring itself SHALL end the step if it is found after a re
 - **THEN** all lists are written, and before `done` serial says that it was not a clean pass
 
 ### Requirement: Signed firmware starts in order and is believed only on proof
-The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass and its result is zero. It SHALL then start the PMU program, and go on only when the context switch processors report that they are ready. It SHALL NOT start the loader again after a success.
+The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass, its core has halted, its result is zero, and neither a memory error of its core nor a new bus error of the PMU is reported. An error answer of a register SHALL never count as a pass, a halt or a result. The kernel SHALL then start the PMU program, and go on only when the context switch processors report that they are ready.
 
 #### Scenario: Loader refuses a signature
 - **WHEN** the loader reports an error code
 - **THEN** serial shows the code, its meaning if known, and which program it concerns
 
+#### Scenario: Error answer that looks like a pass
+- **WHEN** the register with the boot ROM's result reads 0xbadf0003 until the limit
+- **THEN** the step fails and serial says that there were only error answers
+
 #### Scenario: PMU writes to its log
 - **WHEN** the PMU program fills its log
 - **THEN** the kernel reads and acknowledges it, so that the program does not stall
 
+### Requirement: The signed loader is started once in a boot
+The kernel SHALL start the signed loader at most once in a boot, whether it succeeds, fails or does not end. It SHALL NOT start it if the PMU is in reset or does not answer, if the PMU's core was started before, or if a write was refused while the loader was handed over.
+
+#### Scenario: The steps are run again
+- **WHEN** the steps are run a second time in the same boot
+- **THEN** step 4 fails and the loader is not started
+
+#### Scenario: PMU in reset
+- **WHEN** the PMU's reset register says that it is held
+- **THEN** serial says so, nothing of the PMU is written, the loader is not started, and the board switches off
+
+### Requirement: The loader's image is checked in memory before it is used
+A check that shares no value with the builder SHALL read the finished image and both descriptors from memory. Every byte SHALL be what the firmware files and the documented layout say, or zero. Without this check the loader SHALL NOT be started.
+
+#### Scenario: Loader address outside the protected memory
+- **WHEN** an address inside the image does not lie in the protected memory
+- **THEN** the image is refused, the loader is not started, and the board switches off
+
+#### Scenario: Programs in another order
+- **WHEN** the list in the image names the programs in another order than NVIDIA's driver
+- **THEN** the image is refused
+
+#### Scenario: Image larger than the protected memory
+- **WHEN** the image is longer than the protected memory
+- **THEN** the image is refused
+
+### Requirement: What signed firmware wrote is looked at after it has reached memory
+After every start of the signed loader, however it ended, the kernel SHALL have the GPU write its cache to memory before it looks at the guard bands, the image and at least 4 MiB of memory behind it that nobody was given. A change in the guard bands or in that memory SHALL switch the board off. If the GPU does not finish, serial SHALL say that guards and image are not known, and the step SHALL fail.
+
+#### Scenario: Flush does not finish
+- **WHEN** the loader reports success and the flush after it does not finish
+- **THEN** serial says that guards and image are not known, the step fails, and the board switches off
+
+#### Scenario: Write behind the image
+- **WHEN** a byte behind the image is no longer zero
+- **THEN** serial names its address, the step fails, and the board switches off
+
+### Requirement: A failed loader leaves a full report
+After any failure in step 4 the kernel SHALL print the state of GSP, PMU, register ring and memory unit by reads only, also when no more work is permitted. The temperature check SHALL go on meanwhile.
+
+#### Scenario: Too hot while the loader runs
+- **WHEN** the work gate closes while the kernel waits for the loader
+- **THEN** the report is still printed, the memory is still looked at, and the board switches off
+
+### Requirement: Memory of signed firmware is never reused
+Memory whose address was given to signed firmware SHALL NOT be written by the CPU or given to another use in that boot, whether the firmware succeeded or not.
+
+#### Scenario: Loader never ends
+- **WHEN** the loader does not halt in time
+- **THEN** its memory stays reserved until the board is off
+
 ### Requirement: Not beside anything more critical
-GPU support SHALL be a build option that is off by default. The documentation SHALL say that it must not be used beside any system more critical than itself, flight control being one example, and why. An image that runs signed GPU firmware SHALL print this once per boot before it does so.
+GPU support SHALL be a build option that is off by default. The documentation SHALL say that it must not be used beside any system more critical than itself, flight control being one example, and why. An image that runs signed GPU firmware SHALL print this once per boot, right before it starts the first signed program.
 
 #### Scenario: Ordinary build
 - **WHEN** the kernel is built without the option

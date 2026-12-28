@@ -25,11 +25,14 @@
 //! | `gpu-refused`, `gpu-flags-stay` | one write of the second list is refused; and its flag cannot be cleared |
 //! | `gpu-panic` | the kernel panics in the middle of the second list |
 //! | `gpu-busy` | the graphics engine never becomes idle |
+//! | `gpu-wpr-small` | the protected memory is smaller than the image for ACR |
+//! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` after the start; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
 //! are printed when the kernel waits for the engine to be idle, and the script
-//! compares them with its netlist file.
+//! compares them with its netlist file. The same is done with what goes into
+//! the memories of the GSP before ACR is started there.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
 //! their list is `gpu_test_firmware.list`.
@@ -228,16 +231,23 @@ pub fn damage_guard(region: Option<&Region>) {
         ("end", end - 1),
     ] {
         if has_parts("gpu-guard@", name) {
-            // SAFETY: in memory that is the GPU's alone.
-            unsafe {
-                let byte = address as *mut u8;
-                byte.write_volatile(byte.read_volatile() ^ 1);
-            }
-            uart::puts("[test] changed a byte at 0x");
-            uart::put_hex(address);
-            uart::puts("\n");
+            // SAFETY: a guard band is the GPU's alone.
+            unsafe { change_byte(address) };
         }
     }
+}
+
+/// # Safety
+/// The byte must be in the memory of the GPU or its guards.
+unsafe fn change_byte(address: u64) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let byte = address as *mut u8;
+        byte.write_volatile(byte.read_volatile() ^ 1);
+    }
+    uart::puts("[test] changed a byte at 0x");
+    uart::put_hex(address);
+    uart::puts("\n");
 }
 
 /// With a window that is partly mapped, ask for it to be mapped: it must be
@@ -314,6 +324,106 @@ fn show_list_writes() {
     }
 }
 
+/// Whether a flag asks for this fault of the GSP or of ACR.
+fn acr(what: &str) -> bool {
+    has_parts("gpu-acr@", what)
+}
+
+/// The GSP: its mailboxes, where the next word goes in each memory, a sum over
+/// all that was written there, and how often its core was started.
+static MAILBOXES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static PLACES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static GSP_SUM: AtomicU32 = AtomicU32::new(0);
+static GSP_WORDS: AtomicU32 = AtomicU32::new(0);
+static STARTS: AtomicU32 = AtomicU32::new(0);
+static GSP_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Whether the temperature monitor must read a chip that is too hot.
+pub fn is_hot() -> bool {
+    STARTS.load(Relaxed) > 0 && acr("hot")
+}
+
+fn gsp_read(offset: u32) -> Option<u32> {
+    let started = STARTS.load(Relaxed) > 0;
+    Some(match offset {
+        0x82_0AFC => u32::from(!acr("no-core")),
+        0x10_A3C0 => u32::from(acr("pmu-held")),
+        0x07_0000 => u32::from(started && acr("flush-stuck")),
+        0x11_00F4 if GSP_RESET.load(Relaxed) && acr("scrub-stuck") => 0x1000,
+        0x11_0108 => 256 << 9 | 256,
+        0x11_0040 if started => 0x0B * u32::from(acr("signature")),
+        0x11_0044 if started && acr("signature") => 13,
+        0x11_0040 => MAILBOXES[0].load(Relaxed),
+        0x11_0044 => MAILBOXES[1].load(Relaxed),
+        0x11_01C0 => PLACES[1].load(Relaxed),
+        0x11_165C if !started => 0,
+        0x11_165C if acr("boot-fails") => 2,
+        0x11_165C if acr("boot-stuck") => 1,
+        // Its last two bits are those of a pass.
+        0x11_165C if acr("false-pass") => 0xBADF_0003,
+        0x11_165C => 3,
+        0x11_1388 if started && (acr("halt-stuck") || acr("hot")) => 0,
+        0x11_1388 => 0x10,
+        _ => return None,
+    })
+}
+
+fn gsp_write(offset: u32, value: u32) {
+    let port = match offset {
+        0x11_0180 | 0x11_0184 => 0,
+        _ => 1,
+    };
+    match offset {
+        0x11_03C0 => GSP_RESET.store(true, Relaxed),
+        0x11_0040 => MAILBOXES[0].store(value, Relaxed),
+        0x11_0044 => MAILBOXES[1].store(value, Relaxed),
+        0x11_0180 | 0x11_01C0 => PLACES[port].store(value, Relaxed),
+        0x11_0184 | 0x11_01C4 => {
+            let place = PLACES[port].fetch_add(4, Relaxed);
+            let sum = [offset, place, value]
+                .into_iter()
+                .fold(GSP_SUM.load(Relaxed), |sum, word| {
+                    (sum ^ word).wrapping_mul(0x0100_0193)
+                });
+            GSP_SUM.store(sum, Relaxed);
+            GSP_WORDS.fetch_add(1, Relaxed);
+        }
+        0x11_1388 => gsp_start(),
+        _ => {}
+    }
+}
+
+fn gsp_start() {
+    uart::puts("[test] GSP started, ");
+    uart::put_dec(u64::from(STARTS.fetch_add(1, Relaxed)));
+    uart::puts(" times before, words ");
+    uart::put_dec(u64::from(GSP_WORDS.load(Relaxed)));
+    uart::puts(", sum ");
+    uart::put_dec(u64::from(GSP_SUM.load(Relaxed)));
+    uart::puts("\n");
+    let [low, high] = [&MAILBOXES[0], &MAILBOXES[1]].map(|half| u64::from(half.load(Relaxed)));
+    let descriptor = high << 32 | low;
+    let region = REGION.load(Relaxed);
+    if (region..region + SIZE).contains(&descriptor) {
+        uart::puts("[test] ACR's descriptor:");
+        for i in 0..24 {
+            uart::puts(" ");
+            // SAFETY: inside the GPU's memory, and the address was just given
+            // to the GPU for that.
+            let word = unsafe { (descriptor as *const u32).add(i).read_volatile() };
+            uart::put_hex(u64::from(word));
+        }
+        uart::puts("\n");
+    }
+    if acr("guard") {
+        // SAFETY: the first byte of the second guard.
+        unsafe { change_byte(region + SIZE) };
+    }
+    if acr("panic") {
+        panic!("asked for by the test");
+    }
+}
+
 pub struct Gpu(());
 
 impl Gpu {
@@ -338,6 +448,9 @@ impl Registers for Gpu {
             let wrong = u32::from(offset == 0x10_0CC8 && has("gpu-page"));
             return value.load(Relaxed) ^ wrong;
         }
+        if let Some(value) = gsp_read(offset) {
+            return value;
+        }
         match offset {
             0 if has("gpu-chip") => 0xB7A0_00A1,
             0 => 0xB7B0_00A1,
@@ -359,7 +472,8 @@ impl Registers for Gpu {
                 } else {
                     0x47_F000
                 };
-                (start as u32 + if offset == 0x1F_A820 { 0x7E0 } else { 0 }) << 4
+                let size = if has("gpu-wpr-small") { 0x20 } else { 0x7E0 };
+                (start as u32 + if offset == 0x1F_A820 { size } else { 0 }) << 4
             }
             // A device table with a copy engine and the graphics engine.
             0x02_24FC => 0x0060_0002,
@@ -391,6 +505,8 @@ impl Registers for Gpu {
             register.store(value, Relaxed);
         } else if (0x40_0000..0x50_0000).contains(&offset) {
             list_write(offset, value);
+        } else if (0x11_0000..0x11_2000).contains(&offset) {
+            gsp_write(offset, value);
         } else if (offset, value) == (0x12_004C, 2) && !has("gpu-flags-stay") {
             REFUSED.store(0, Relaxed);
         }

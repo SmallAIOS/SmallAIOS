@@ -4,7 +4,7 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 3, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 4, with stand-ins for NVIDIA's
 # firmware files). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
@@ -81,14 +81,59 @@ for region in LISTS:
 print(f"{sum(len(words) // 2 for words in lists.values())}, sum {total}")
 PY
 ) || { echo "FAIL: no netlist"; exit 1; }
+# The ten files of step 4: names, sizes and headers of NVIDIA's, from sources.md,
+# and an invented content.
+mkdir "$work/files-acr"
+python3 -I - "$work/files-acr" <<'PY' || { echo "FAIL: no files for step 4"; exit 1; }
+import pathlib, struct, sys
+def invented(seed, size):
+    state, out = seed * 0x9E3779B1 & 0xFFFFFFFF | 1, bytearray()
+    while len(out) < size:
+        state = state * 1664525 + 1013904223 & 0xFFFFFFFF
+        out.append(state >> 24 | 1)
+    return out
+def words(seed, size, at):
+    file = invented(seed, size)
+    for place, value in at.items():
+        struct.pack_into("<I", file, place, value)
+    return file
+def signature(seed, program, version):
+    file = words(seed, 2248, {0: 0x20001, 4: 2248, 8: program, 12: 1, 16: 512, 2168: 0,
+                              2176: version, 2184: 1})
+    for start in (404, 916, 1428, 1940):
+        file[start:start + 128] = bytes(128)
+    return file
+def boot(seed, place):
+    return words(seed, 272, {0: 0, 4: 256, 8: place, 12: place})
+files = {
+    "acr-gsp.manifest.encrypt.bin.out.bin.prod": invented(1, 2048),
+    "acr-gsp.text.encrypt.bin.prod": invented(2, 28672),
+    "acr-gsp.data.encrypt.bin.prod": invented(3, 9472),
+    "gpmu_ucode_next_prod_image.bin": invented(4, 155648),
+    "gpmu_ucode_next_prod_desc.bin": struct.pack("<19I", 4, 0x7000, 0xFF0, 0x7FF0, 0x10, 0x8000,
+        0x1D568, 7, 0, 0x800, 0x800, 0x1E00, 0x2600, 0x4200, 1, 0, 0, 0, 0),
+    "pmu_pkc_prod_sig.bin": signature(5, 13, 1),
+    "fecs_encrypt_prod.bin": boot(6, 0x9E00),
+    "fecs_pkc_sig_encrypt.bin": signature(7, 2, 0),
+    "gpccs_encrypt_prod.bin": boot(8, 0x3800),
+    "gpccs_pkc_sig_encrypt.bin": signature(9, 3, 0),
+}
+for name, file in files.items():
+    (pathlib.Path(sys.argv[1]) / name).write_bytes(file)
+PY
 fw() { mkdir -p "$work/files-$1"; cp "$work/netlist" "$work/files-$1/$one"; }
-for c in good extra changed short long missing; do fw $c; done
-stand_in 5 5000 > "$work/files-extra/stand-in-4.bin"
+for c in acr good extra changed short long missing; do fw $c; done
+four=gpmu_ucode_next_prod_image.bin
+for c in changed short missing; do cp -r "$work/files-acr" "$work/files-acr-$c"; done
+printf 'X' | dd of="$work/files-acr-changed/$four" bs=1 seek=100000 conv=notrunc status=none
+truncate -s -1 "$work/files-acr-short/$four"
+rm "$work/files-acr-missing/$four"
+stand_in 5 5000 > "$work/files-extra/$four"
 stand_in 6 3000000 > "$work/files-extra/OTHER.BIN"
 printf 'X' | dd of="$work/files-changed/$one" bs=1 seek=100000 conv=notrunc status=none
 truncate -s -1 "$work/files-short/$one"
 truncate -s +1 "$work/files-long/$one"
-rm "$work/files-missing/$one"; stand_in 4 5000 > "$work/files-missing/stand-in-4.bin"
+rm "$work/files-missing/$one"; stand_in 4 5000 > "$work/files-missing/$four"
 mkdir "$work/model"
 stand_in 7 3000000 > "$work/model/weights.bin"
 stand_in 8 100 > "$work/model/config.json"
@@ -222,7 +267,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run four          '4'        good none "$beat"
+run five          '5'        good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -245,6 +290,17 @@ done
 for what in page stuck refused flags-stay busy panic; do
     fw=good run $what          "$three" good gpu-$what "$forever"
 done
+# Step 4: the board goes off after every failure.
+fours='4\r\n' done4='GPU step 4 of 4 done'
+fw=acr run acr-good            "$fours" good none "$done4" 5
+for what in changed short missing; do
+    fw=acr-$what run acr-$what "$fours" good none 'step 1 of 2'
+done
+for what in no-core pmu-held scrub-stuck boot-fails boot-stuck false-pass halt-stuck signature \
+    flush-stuck hot guard panic; do
+    fw=acr run acr-$what       "$fours" good gpu-acr@$what "$forever"
+done
+fw=acr run acr-wpr-small       "$fours" good gpu-wpr-small "$forever"
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -254,7 +310,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 3: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 4: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -320,7 +376,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect four        'it says 4, and this image knows steps up to 3: step limit 0' "$beat" "$untouched" "$never"
+expect five        'it says 5, and this image knows steps up to 4: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -338,8 +394,8 @@ expect fw-good     "${start3[@]}" 'device table: 6 rows, graphics engine 0 has r
     'list 48: 133 written, refused: no' 'list 49: 370 written, refused: no' 'list 50: 75 written, refused: no' \
     'list 51: 4 written, refused: no' "test. list writes: $list_writes\$" 'memory cleared after .*idle after' \
     'in all 582 writes from the lists, refused: no' 'guard bands unchanged' "$done3" \
-    'heartbeat .*work=accepted' "$never" '!FAILED|stand-in-4|instead of|NOTE'
-expect fw-extra    "${start3[@]}" "$done3" "$never" '!FAILED|stand-in-4|OTHER|instead of'
+    'heartbeat .*work=accepted' "$never" "!FAILED|$four|instead of|NOTE|step 4"
+expect fw-extra    "${start3[@]}" "$done3" "$never" "!FAILED|$four|OTHER|instead of|step 4"
 expect table       "${start3[@]}" 'step 3 of 3 FAILED: graphics engine 0 has the rows .*wanted an engine with reset number 12' \
     "${after[@]}" "!$first"
 expect clock-stopped "${start3[@]}" "step 3 of 3 FAILED: the graphics engine's clock is stopped" "${after[@]}" "!$first"
@@ -386,6 +442,111 @@ sys.exit(not (made and told and int(made[1], 16) == int(told[1], 16)))
 PY
 done
 
+# Step 4.
+prepared4=('Step limit 4, from' 'Reading the firmware for steps up to 4' "$four: 155648 bytes" 'checksum right'
+    'Memory for the GPU: 64 MiB at 0x' 'Calling ExitBootServices' 'step 3 of 4 done'
+    "GPU step 4: NVIDIA's signed loader .ACR., started once" "${next}read the protected memory's bounds")
+terms="NVIDIA's signed GPU firmware runs next"
+started=("$terms, unmodified, from your own L4T copy and under NVIDIA's licence. Do not pass it on"
+    "${next}start ACR: write 0x111388. From here closed code runs on the GPU" 'GSP started, 0 times before')
+expect acr-good    "${prepared4[@]}" 'PMU: reset 0x0, state 0x0' '10 files ok. Image 266496 bytes at 0x' \
+    "${next}write 0x070000 twice" "${next}reset the GSP with 0x1103c0" 'GSP: 65536 bytes for code, 65536 for data' \
+    "${next}write the GSP's mailboxes" "${next}write ACR's code, 28672 bytes" 'no write was refused' "${started[@]}" \
+    'boot ROM result: 0x3 after' 'GSP core: 0x10 after' 'ACR has stopped: mailboxes 0x0' "${next}write 0x070000, 0x070010" \
+    'our copy of the image is unchanged' 'the 4 MiB behind the image are unchanged' 'guard bands unchanged' "$done4" \
+    'heartbeat .*work=accepted' "$never" '!FAILED|has failed|NOTE|GSP started, 1|ERROR FLAGS'
+for what in changed short missing; do
+    expect acr-$what 'Reading the firmware for steps up to 4' "firmware $four: .*: step limit 2 instead of 4" \
+        "${fallen[@]}" "!step 3|step 4"
+done
+report=("${next}read GSP and PMU, from 0x111388" '0x110878 memory errors of the GSP' "${next}read more of the GSP" \
+    "${next}read fences, error flags" "${next}read memory faults" "${next}read cache settings, from 0x17e39c" \
+    "${next}read unit enables" "${next}read time stamp control, from 0x00cc8c")
+cut='If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE'
+unknown4=('guard bands unchanged' "Nobody knows the GPU's state now" "$cut" "${unknown[@]:1}")
+no_start() { # <name> <reason>
+    expect acr-$1 "${prepared4[@]}" "Step 4 has failed: $2" "${report[@]}" "step 4 of 4 FAILED: $2" "${unknown4[@]}" \
+        "!$terms|GSP started|step 4 of 4 done"
+}
+after_start() { # <name> <reason>
+    expect acr-$1 "${prepared4[@]}" "${started[@]}" "Step 4 has failed: $2" "${report[@]}" \
+        "${next}write 0x070000, 0x070010" 'our copy of the image is unchanged' "step 4 of 4 FAILED: $2" \
+        "${unknown4[@]}" '!GSP started, 1|step 4 of 4 done'
+}
+no_start no-core     'fuse GSP has a RISC-V core at 0x820afc reads 0x0, wanted not 0'
+no_start pmu-held    'the PMU is in reset or does not answer .reset 0x1'
+no_start wpr-small   'the image for the signed loader is wrong: image, byte 221220: an address outside'
+no_start scrub-stuck 'GSP state at 0x1100f4 did not get there in 100 ms: its last value is 0x1000'
+after_start boot-fails 'the boot ROM did not accept the signed loader, result 0x2'
+after_start boot-stuck 'GSP boot ROM result at 0x11165c did not get there in 1000 ms: its last value is 0x1'
+after_start false-pass 'GSP boot ROM result at 0x11165c did not get there in 1000 ms: it gave only error answers'
+after_start halt-stuck 'GSP core at 0x111388 did not get there in 3000 ms: its last value is 0x0'
+after_start signature "the signed loader reports error 0xb: it does not accept the signature of the PMU's program"
+after_start hot      'told to stop: the chip is too hot'
+expect acr-flush-stuck "${started[@]}" 'ACR has stopped: mailboxes 0x0' 'guards and image NOT KNOWN' \
+    'step 4 of 4 FAILED: memory flush at 0x070000 did not get there in time' "$cut" \
+    'Switching off: a GPU step failed, and what the GPU wrote is not known' 'PSCI SYSTEM_OFF' \
+    '\[host\] switched-off' "$never" '!step 4 of 4 done|image is unchanged|The board runs on'
+expect acr-guard   "${started[@]}" 'changed a byte at 0x' 'our copy of the image is unchanged' \
+    'step 4 of 4 FAILED: a guard band has changed' "$cut" "Switching off: a write outside the GPU's memory" \
+    'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 4 of 4 done|The board runs on'
+expect acr-panic   "${started[@]}" 'PANIC' 'Switching off: a fatal error after the GPU was changed' 'PSCI SYSTEM_OFF' \
+    '\[host\] switched-off' '!GPU REGISTER WITHOUT|Switch off by hand|STILL ON|The board runs on|ACR has stopped'
+
+# A second builder of the image for ACR, written from the tables in sources.md:
+# the kernel must print the same checksum. And what it loaded into the GSP, and
+# the descriptor that it gave to ACR.
+python3 -I - "$work/files-acr" "$logs/acr-good.log" <<'PY' || fail acr-good "not the image we expect"
+import hashlib, pathlib, re, struct, sys
+file = lambda name: (pathlib.Path(sys.argv[1]) / name).read_bytes()
+log = open(sys.argv[2], errors="replace").read()
+netlist = file("NETC_img_prod_encrypted.bin")
+fecs_data, fecs_code, gpccs_data, gpccs_code = (
+    netlist[at:at + size] for _, size, at in struct.iter_unpack("<III", netlist[8:56]))
+wpr1 = int(re.search(r"wpr1 0x(\w+) to", log)[1], 16)
+image = bytearray(0x41100)
+def put(at, *parts):
+    for part in parts:
+        part = part if isinstance(part, bytes) else struct.pack("<I", part)
+        image[at:at + len(part)] = part
+        at += len(part)
+put(0, 13, 0x100, 1, 0, 1, 1)
+put(24, 3, 0x2F100, 1, 1, 0, 1)
+put(48, 2, 0x36100, 1, 1, 0, 1)
+put(72, 0xFFFFFFFF)
+put(0x100, file("pmu_pkc_prod_sig.bin"), 0x1000, 0x8000, 0x1E000, 0, 0, 0x27000, 0x100)
+put(0x1000, file("gpmu_ucode_next_prod_image.bin"))
+put(0x2F100, file("gpccs_pkc_sig_encrypt.bin"), 0x30000, 0x5000, 0x1000, 0x100, 0x3800, 0x36000, 0x100,
+    0x100, 0x4F00, 0x5000, 0x1000, 8)
+put(0x30000, file("gpccs_encrypt_prod.bin")[16:], gpccs_code)
+put(0x35000, gpccs_data)
+put(0x36024, struct.pack("<QII12xQIII", wpr1 + 0x30100, 0, 0x4F00, wpr1 + 0x35000, 0x1000, 1, 0))
+put(0x36100, file("fecs_pkc_sig_encrypt.bin"), 0x37000, 0x8A00, 0x1600, 0x100, 0x9E00, 0x41000, 0x100,
+    0x100, 0x8900, 0x8A00, 0x1600, 0)
+put(0x37000, file("fecs_encrypt_prod.bin")[16:], fecs_code)
+put(0x3FA00, fecs_data)
+put(0x41024, struct.pack("<QII12xQIII", wpr1 + 0x37100, 0, 0x8900, wpr1 + 0x3FA00, 0x1600, 1, 0))
+assert len(image) == 0x41100
+size, at, told, pmu, own = re.search(
+    r"Image (\d+) bytes at 0x(\w+), checksum begins (\w+)\. PMU's descriptor at 0x(\w+), ACR's at 0x(\w+)\.",
+    log).groups()
+assert (int(size), told) == (len(image), hashlib.sha256(image).hexdigest()[:16]), (size, told)
+descriptor = [int(word, 16) for word in re.search(r"ACR's descriptor:((?: \w+){24})", log)[1].split()]
+at, pmu = int(at, 16), int(pmu, 16)
+halves = lambda address: [address & 0xFFFFFFFF, address >> 32]
+assert descriptor == [0, 0, 1] + [0] * 14 + [0x41100] + halves(at) + halves(pmu) + [0, 0], descriptor
+count = total = 0
+for name, port, place in (("text.encrypt", 0x110184, 0x11000000), ("data.encrypt", 0x1101C4, 0x01000000),
+                          ("manifest.encrypt.bin.out", 0x1101C4, 0x0100F800)):
+    for (word,) in struct.iter_unpack("<I", file(f"acr-gsp.{name}.bin.prod")):
+        for part in (port, place, word):
+            total = (total ^ part) * 0x01000193 & 0xFFFFFFFF
+        place += 4
+        count += 1
+assert f"words {count}, sum {total}\n" in log, (count, total)
+print("PASS acr-good: image, descriptor and loader are those of the second builder")
+PY
+
 # QEMU has no caches, so nothing it does shows whether they are looked after.
 # But the kernel says what it cleaned and invalidated: both guard bands in each
 # of the three looks at them, and before the first change each of the three
@@ -418,7 +579,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything; do
+for name in fw-good high everything acr-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -443,7 +604,7 @@ for n, size, at in files:
 if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
-assert len(files) == (3 if sys.argv[1] == "everything" else 1), files
+assert len(files) == {"everything": 3, "acr-good": 11}.get(sys.argv[1], 1), files
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
 assert not inside, inside
 print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
@@ -454,4 +615,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 3, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 4, $(find "$logs" -name '*.log' | wc -l) boots"
