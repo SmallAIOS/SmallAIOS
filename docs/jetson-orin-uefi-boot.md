@@ -599,6 +599,7 @@ follows the step limit:
 | `>> [gpu]  ask …`, `>> [gpu]  read 0x…`, `>> [gpu]  write 0x…` | What happens **next**. If the board stops, the last of these lines names the culprit. If that is `read 0x000000, identity`, suspect the GPU's reset first: the kernel neither asks for its state nor touches it |
 | `[gpu]  chip 17b, …` | The GPU answered, and it is the right one |
 | `[gpu]  secure …`, `gpcs off: …` | Its fuses |
+| `[gpu]  clock GPC 0: off, set to …`, then `on, …` | The clock was slowed down before it was switched on. `OLD ORDER` instead: the power controller takes a rate only for a clock that is on, so it ran at its preset 918 MHz for a moment. Note it down; the step goes on |
 | `[gpu]  register ring up, …` | The way to its inner units works |
 | `[gpu]  wpr1 …` | Memory that is protected for the GPU, and that it is apart from ours |
 | `[gpu]  gpcs …, tpcs …` | How many units it has. `tpcs unknown: no answer` is a finding, not a failure |
