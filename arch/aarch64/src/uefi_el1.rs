@@ -795,5 +795,5 @@ extern "C" fn el2_fatal(slot: u64, lr: u64) -> ! {
         show(" lr", lr);
         uart::puts("\n[el2] halted\n");
     }
-    crate::halt_loop()
+    crate::cooling::end_fatal()
 }

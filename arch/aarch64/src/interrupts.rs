@@ -313,6 +313,24 @@ pub unsafe fn set_vbar(vbar: u64) {
 // ─── PSCI (Power State Coordination Interface) ──────────────────────────────
 
 const PSCI_CPU_ON: u64 = 0xC400_0003;
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+
+/// Ask the firmware to switch the machine off (PSCI 1.1, 5.10). Does not
+/// return if it works. `hvc` is for machines whose device tree says that a
+/// hypervisor answers, not the firmware.
+pub fn psci_system_off(hvc: bool) -> i64 {
+    let mut x0 = PSCI_SYSTEM_OFF;
+    // SAFETY: a firmware call. By its calling convention it may change
+    // x0-x17 and keeps everything else.
+    unsafe {
+        if hvc {
+            asm!("hvc #0", inout("x0") x0, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack));
+        } else {
+            asm!("smc #0", inout("x0") x0, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack));
+        }
+    }
+    x0 as i64
+}
 
 /// Start an application processor using PSCI CPU_ON.
 ///

@@ -13,24 +13,24 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 2. BPMP client
 
-- [ ] 2.1 Encode and decode the permitted messages in `kernel`, with the source of each constant beside it; verify against byte layouts written out by hand from the ABI description
-- [ ] 2.2 Write the channel handshake and request logic over a small register interface; verify against a simulated BPMP for every starting state, leftover counters, an unread reply, a late reply, error replies and silence
-- [ ] 2.3 Add a small TLA+ model of reset, timeout and late reply to `formal/tla` and to the CI list; verify that it passes and that removing the reset after a timeout makes it fail
-- [ ] 2.4 Refuse unlisted messages, clocks, resets and zones; verify with tests that nothing is written to shared memory
-- [ ] 2.5 Add the register side in `arch/aarch64` with mapping checks, `>>` lines, barriers and time limits; verify in QEMU with a fake BPMP that answers, stays silent and returns errors
-- [ ] 2.6 On the board, send 1,000 pings; verify none fails, record the longest round trip, and set the time limit to at least 10 times that, at most 100 ms including a reset
+- [x] 2.1 Encode and decode the permitted messages in `kernel`, with the source of each constant beside it; verify against byte layouts written out by hand from the ABI description
+- [x] 2.2 Write the channel handshake and request logic over a small register interface; verify against a simulated BPMP for every starting state, leftover counters, an unread reply, a late reply, error replies and silence
+- [x] 2.3 Add a small TLA+ model of reset, timeout and late reply to `formal/tla` and to the CI list; verify that it passes and that removing the reset after a timeout makes it fail
+- [x] 2.4 Refuse unlisted messages, clocks, resets and zones; verify with tests that nothing is written to shared memory
+- [x] 2.5 Add the register side in `arch/aarch64` with mapping checks, `>>` lines, barriers and time limits; verify in QEMU with a fake BPMP that answers, stays silent and returns errors
+- [x] 2.6 On the board, send 1,000 pings; verify none fails, record the longest round trip, and set the time limit to at least 10 times that, at most 100 ms including a reset. **Done 2026-12-27:** 0 of 1,000 failed, average 0.075 ms, longest 0.27 ms, first one with the channel reset 0.15 ms. The limit stays at 100 ms
 
 ## 3. Fan at full speed
 
-- [ ] 3.1 Compute the PWM divider from the clock rate that was read back; verify with tests at 19.2 MHz, 408 MHz, zero and absurd rates
-- [ ] 3.2 Add the shared safety power-off path (PSCI `SYSTEM_OFF`, 1-second audit limit) and the counter-based countdown; verify in QEMU with a call that works, one that returns, and an audit log that never finishes
-- [ ] 3.3 Start the fan right after the exception handlers are proven, with retries during the countdown, and set `fan ready` only after read-back; verify in QEMU with the fake BPMP: normal, silent (no PWM access, power-off) and slow (countdown cancelled)
-- [ ] 3.4 Handle staying inside UEFI, staying at EL2 and a timer that does not start; verify with one forced-refusal build for each that it follows the table in `design.md` decision 3
-- [ ] 3.5 In the panic, exception and EL2 fatal paths, set full speed if `fan ready`, else power off; verify with the deliberate-fault builds before and after the fan starts, including a fault inside the fatal path
-- [ ] 3.6 In a board test build, run 100 %, 50 %, 100 %; verify by eye that more duty is faster, and record it
-- [ ] 3.7 On the board, use a build that pretends the BPMP is silent; verify the countdown and that the board really switches off
+- [x] 3.1 Compute the PWM divider from the clock rate that was read back; verify with tests at 19.2 MHz, 408 MHz, zero and absurd rates
+- [x] 3.2 Add the shared safety power-off path (PSCI `SYSTEM_OFF`, 1-second audit limit) and the counter-based countdown; verify in QEMU with a call that works, one that returns, and an audit log that never finishes
+- [x] 3.3 Start the fan right after the exception handlers are proven, with retries during the countdown, and set `fan ready` only after read-back; verify in QEMU with the fake BPMP: normal, silent (no PWM access, power-off) and slow (countdown cancelled)
+- [x] 3.4 Handle staying inside UEFI, staying at EL2 and a timer that does not start; verify with one forced-refusal build for each that it follows the table in `design.md` decision 3
+- [x] 3.5 In the panic, exception and EL2 fatal paths, set full speed if `fan ready`, else power off; verify with the deliberate-fault builds before and after the fan starts, including a fault inside the fatal path
+- [x] 3.6 In a board test build, run 100 %, 50 %, 100 %; verify by eye that more duty is faster, and record it. **Done 2026-12-27:** the watcher saw the fan slow down at 50 %
+- [x] 3.7 On the board, use a build that pretends the BPMP is silent; verify the countdown and that the board really switches off. **Done 2026-12-27:** 60 s countdown, then the firmware logged "Shutting down system"; the watcher saw the screen go black and no lights on the board
 - [ ] 3.8 Boot the board five times; verify the fan is at full speed within 2 seconds of the handover each time
-- [ ] 3.9 Update `docs/jetson-orin-uefi-boot.md` with the fan, the countdown and the remaining hang hazard; verify that the ban on unattended use and use near other equipment stands before the run instructions
+- [x] 3.9 Update `docs/jetson-orin-uefi-boot.md` with the fan, the countdown and the remaining hang hazard; verify that the ban on unattended use and use near other equipment stands before the run instructions
 
 ## 4. Temperature and limits
 

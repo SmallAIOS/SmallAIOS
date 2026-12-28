@@ -4,6 +4,9 @@
 //! Bring-up probe for fan, temperature and screen on Tegra234 (OpenSpec
 //! `orin-thermal-fan-v1`, task group 1). Only in `thermal-probe` builds.
 //!
+//! The kernel around it is the normal one, which starts the fan after leaving
+//! UEFI. The probe itself is what this file describes.
+//!
 //! It answers the questions the fan driver depends on, and changes nothing:
 //! it reads registers, asks the MMU, reads the device tree, and with
 //! `thermal-probe-bpmp` asks the power controller through UEFI.
@@ -24,6 +27,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::boot_uefi::dtb_blob;
+use crate::mmio::{is_device, translate};
 use crate::uart;
 use crate::uefi::{
     BootServices, GraphicsOutput, Handle, SystemTable, GRAPHICS_OUTPUT_GUID, SEARCH_BY_PROTOCOL,
@@ -104,7 +108,7 @@ pub unsafe fn before_exit(system_table: *const SystemTable, dtb: *const c_void) 
         line("BPMP questions left out of this build");
     }
 
-    line("LOOK AT THE FAN NOW: it should be turning. It should stop after the countdown");
+    line("LOOK AT THE FAN NOW: it should be turning. It may dip after the countdown, then run at full speed");
     for left in (1..=LOOK_SECONDS).rev() {
         uart::puts("[probe] ");
         uart::put_dec(left);
@@ -125,6 +129,7 @@ pub unsafe fn after_exit(dtb: *const c_void) {
     };
     show_pages();
     if bpmp_pages_match(&fdt) {
+        line("the channel as our own fan start left it, not the firmware");
         for (name, page) in [("we send", BPMP_TX), ("we receive", BPMP_RX)] {
             uart::puts("[probe] channel 0, page where ");
             uart::puts(name);
@@ -351,38 +356,6 @@ unsafe fn show_graphics_outputs(bs: &BootServices) {
 
 // ─── MMU ─────────────────────────────────────────────────────────────────────
 
-/// How the MMU would translate a write, as `PAR_EL1` reports it. Makes no
-/// access, so it cannot fault.
-fn translate(va: u64) -> u64 {
-    let par: u64;
-    // SAFETY: address translation instructions only write PAR_EL1. The EL2
-    // form is used only at EL2, where it is defined.
-    unsafe {
-        if crate::interrupts::current_el() == 2 {
-            asm!("at s1e2w, {}", in(reg) va, options(nostack, preserves_flags));
-        } else {
-            asm!("at s1e1w, {}", in(reg) va, options(nostack, preserves_flags));
-        }
-        asm!("isb", "mrs {}, par_el1", out(reg) par, options(nostack, preserves_flags));
-    }
-    par
-}
-
-/// Whether `par` says `va` is mapped at its own address as Device memory.
-const fn is_device(par: u64, va: u64) -> bool {
-    const PAGE: u64 = 0x000F_FFFF_FFFF_F000;
-    par & 1 == 0 && par & PAGE == va & PAGE && par >> 60 == 0
-}
-
-const _: () = {
-    assert!(is_device(PWM3, PWM3));
-    assert!(is_device(0x0400_0000_0243_D000, PIN_PWM));
-    assert!(!is_device(0x032A_0001, 0x032A_0000)); // faults
-    assert!(!is_device(0x032B_0000, 0x032A_0000)); // elsewhere
-    assert!(!is_device(0xFF00_0000_032A_0000, 0x032A_0000)); // cached
-    assert!(!is_device(0x4400_0000_032A_0000, 0x032A_0000)); // normal
-};
-
 fn show_translation(name: &str, va: u64) {
     let par = translate(va);
     uart::puts("[probe] mmu ");
@@ -549,7 +522,7 @@ unsafe fn ask_bpmp(bs: &BootServices, phandle: Option<u32>) {
     if let Some([low, high]) = ask(
         "fan clock rate, Hz",
         soc::MRQ_CLK,
-        &[soc::clk_get_rate(soc::CLK_PWM3)],
+        &[soc::clk_command(soc::CLK_GET_RATE, soc::CLK_PWM3)],
         2,
     ) {
         put_signed(((high as u64) << 32 | low as u64) as i64);

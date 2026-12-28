@@ -721,8 +721,8 @@ jobs:
       - name: Install QEMU + AArch64 UEFI firmware + mtools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
-      - name: Build the normal and the self-test image
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      - name: Build the normal, the self-test and the cooling-test image
         run: |
           set -euo pipefail
           mkdir -p build
@@ -738,6 +738,10 @@ jobs:
             mmd -i "$img" ::/EFI ::/EFI/BOOT
             mcopy -i "$img" target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi ::/EFI/BOOT/BOOTAA64.EFI
           done
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cooling.efi
         env:
           RUSTFLAGS: "-D warnings"
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
@@ -779,6 +783,11 @@ jobs:
             fail=1
           fi
           exit "$fail"
+      - name: Orin cooling, with one failure per boot
+        run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
+      - name: Show the logs of a failed cooling test
+        if: failure()
+        run: tail -n 40 cooling-logs/*.log
 
   image-size:
     name: Image Size Check (<15 MB)
@@ -869,6 +878,7 @@ jobs:
             XhciTransferRing
             IQRingBuffer
             AuditExport
+            BpmpChannel
           )
           failed=()
           timed_out=()
@@ -893,6 +903,20 @@ jobs:
             fi
           done
           echo ""
+          # Each of these leaves one rule out. TLC must find what goes wrong
+          # (exit code 12), or the model proves nothing about the rule.
+          for cfg in BpmpChannelNoReset BpmpChannelNoWithdraw; do
+            rc=0
+            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
+              formal/tla/BpmpChannel.tla -config "formal/tla/$cfg.cfg" \
+              -workers auto -deadlock -noGenerateSpecTE > /dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 12 ]; then
+              echo "OK: $cfg goes wrong, as it must"
+            else
+              echo "FAIL: $cfg should have violated an invariant (exit code $rc)"
+              failed+=("$cfg")
+            fi
+          done
           echo "=== TLA+ Summary ==="
           echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
           echo "Failed (${#failed[@]}): ${failed[*]:-none}"

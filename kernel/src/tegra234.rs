@@ -1,15 +1,20 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Facts and arithmetic for the Tegra234's power controller (BPMP).
+//! Facts and arithmetic for the Tegra234's power controller (BPMP), and what
+//! is built on them: the [`bpmp`] client and the [`fan`] start.
 //!
 //! No register access here, so all of it is tested on a PC. The numbers come
 //! from public descriptions of the interface: the Linux v6.12 header
 //! `include/soc/tegra/bpmp-abi.h`, its device tree bindings, and NVIDIA's
 //! BSD-licensed UEFI (`edk2-nvidia`, r36.4.5).
 
+pub mod bpmp;
+pub mod fan;
+
 /// Message types.
 pub const MRQ_PING: u32 = 0;
+pub const MRQ_RESET: u32 = 20;
 pub const MRQ_CLK: u32 = 22;
 pub const MRQ_THERMAL: u32 = 27;
 
@@ -21,13 +26,23 @@ pub const THERMAL_GET_THERMTRIP: u32 = 4;
 /// The virtual zone that reports the hottest of all sensors.
 pub const ZONE_TJ_MAX: u32 = 8;
 
-/// The clock behind the fan's PWM.
+/// The clock behind the fan's PWM (`dt-bindings/clock/tegra234-clock.h`),
+/// and the rate the board's firmware uses for it, measured 2026-12-27.
 pub const CLK_PWM3: u32 = 107;
+pub const CLK_PWM3_HZ: u64 = 19_200_000;
+/// That PWM's reset line (`dt-bindings/reset/tegra234-reset.h`).
+pub const RESET_PWM3: u32 = 70;
+/// First word of an `MRQ_RESET` request: into reset and out again.
+pub const RESET_MODULE: u32 = 3;
 
-/// First word of an `MRQ_CLK` request that reads a clock's rate.
-pub const fn clk_get_rate(clock: u32) -> u32 {
-    const GET_RATE: u32 = 1;
-    GET_RATE << 24 | clock & 0x00FF_FFFF
+/// `MRQ_CLK` commands.
+pub const CLK_GET_RATE: u32 = 1;
+pub const CLK_SET_RATE: u32 = 2;
+pub const CLK_ENABLE: u32 = 7;
+
+/// First word of an `MRQ_CLK` request.
+pub const fn clk_command(command: u32, clock: u32) -> u32 {
+    command << 24 | clock & 0x00FF_FFFF
 }
 
 /// What the BPMP answers to a ping.
@@ -100,7 +115,7 @@ mod tests {
 
     #[test]
     fn request_words() {
-        assert_eq!(clk_get_rate(CLK_PWM3), 0x0100_006B);
+        assert_eq!(clk_command(CLK_GET_RATE, CLK_PWM3), 0x0100_006B);
         assert_eq!(ping_reply(0x1234_5678), 0x2468_ACF0);
     }
 }

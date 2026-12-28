@@ -39,7 +39,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// # Safety
 /// Only written from `efi_main`, only once, while still under UEFI's
 /// boot-services environment (single-threaded, identity-mapped).
-static mut DTB_PTR: *const c_void = core::ptr::null();
+pub(crate) static mut DTB_PTR: *const c_void = core::ptr::null();
 
 /// System-table pointer captured during `efi_main`, used by
 /// `crate::tegra234_uart` to print through `con_out`.
@@ -377,9 +377,22 @@ pub unsafe extern "efiapi" fn efi_main(
             uart::puts("[boot] FATAL: could not leave UEFI, status=0x");
             uart::put_hex(status.0 as u64);
             uart::puts("\n");
+            // UEFI may already have stopped the fan.
+            #[cfg(target_os = "uefi")]
+            {
+                // SAFETY: `dtb` is what UEFI published.
+                unsafe { crate::cooling::take_charge(dtb) };
+                crate::cooling::end_fatal();
+            }
+            #[cfg(not(target_os = "uefi"))]
             crate::halt_loop();
         }
         BOOT_SERVICES_EXITED.store(true, Ordering::Relaxed);
+        // SAFETY: `dtb` is what UEFI published.
+        #[cfg(target_os = "uefi")]
+        unsafe {
+            crate::cooling::take_charge(dtb)
+        };
         uart::puts("[boot] UEFI boot services exited: ");
         uart::put_dec(efi_memory_region_count() as u64);
         uart::puts(" conventional region(s)\n");
@@ -424,6 +437,11 @@ unsafe fn take_console(ours: bool) -> bool {
     if ours {
         uart::init();
         uart::puts("[boot] TEST BUILD - QEMU ONLY\n");
+    }
+    // A console that needs UEFI, as on a Jetson with a different firmware.
+    #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
+    if crate::cooling_test::has("stay-in-uefi") {
+        return false;
     }
     ours
 }

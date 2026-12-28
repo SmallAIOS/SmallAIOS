@@ -21,6 +21,11 @@
 #[cfg(target_os = "none")]
 pub mod boot;
 pub mod console;
+/// The Orin's fan, and switching the board off when it cannot be cooled.
+#[cfg(all(feature = "uefi", target_os = "uefi"))]
+pub mod cooling;
+#[cfg(all(feature = "cooling-test", target_os = "uefi"))]
+mod cooling_test;
 pub mod el2;
 // Exception vectors. In the UEFI builds they are installed only after the
 // kernel has left UEFI.
@@ -36,6 +41,8 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
+#[cfg(target_os = "uefi")]
+pub(crate) mod mmio;
 pub mod paging;
 pub mod platform;
 /// Speculative-execution silicon detection + profile selection
@@ -145,6 +152,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     uart::put_hex(dtb_addr);
     uart::puts("\n");
 
+    // Before anything that takes time or could go wrong: leaving UEFI
+    // stopped the fan.
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    cooling::start(vectors_installed);
+
     // Speculative-execution silicon detection + profile selection.
     // OpenSpec `spec-exec-mitigations-v1` (Phase 3 — aarch64). Runs before
     // the syscall path is reachable so the dispatch barrier profile is
@@ -233,6 +245,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("[irq]       Interrupts stay off.\n");
         false
     };
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    let tick_running = cooling::after_timer(tick_running);
     #[cfg(feature = "tegra-x1")]
     {
         uart::puts("[irq]  GICv2 GICD @ 0x");
@@ -470,5 +484,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         uart::put_dec(location.line() as u64);
     }
     uart::puts("\n");
+    // Where the kernel has a fan to look after, that comes first.
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    cooling::end_fatal();
+    #[cfg(not(all(feature = "uefi", target_os = "uefi")))]
     halt_loop();
 }

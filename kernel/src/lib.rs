@@ -24,6 +24,7 @@ pub mod spec_exec;
 pub mod state;
 pub mod syscall;
 pub mod tegra234;
+pub mod work_gate;
 
 #[cfg(feature = "verified-boot")]
 pub mod boot_integrity;

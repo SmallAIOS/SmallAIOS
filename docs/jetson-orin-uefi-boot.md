@@ -21,6 +21,39 @@ hardware, no L4T involvement.
 
 ---
 
+## ⚠️ Stay with the board, and keep it away from other equipment
+
+**Never leave the board running this kernel unattended, and do not run it
+next to equipment that matters.** Leaving UEFI stops the fan. The kernel
+starts it again at full speed, but nothing recovers a kernel that hangs:
+
+- **A hang before the fan starts** leaves the board without cooling and
+  without a way to switch itself off.
+- **A hang at any later time** leaves the fan at full speed, and the board on.
+- **The kernel does not read the temperature yet.** The firmware's own
+  cut-off at 105 °C is the only protection against heat, and it has not been
+  tried under this kernel.
+
+This stays so until a hardware watchdog covers both start-up and run time.
+Stay within reach of the power plug and check that the fan turns.
+
+What the kernel does by itself after leaving UEFI. The first two rows were
+tried on an Orin NX on 2026-12-27, the second with a build that pretends the
+power controller is silent. The others were tested only in QEMU, with a
+stand-in for the fan:
+
+| Situation | What happens |
+|---|---|
+| Normal boot | Fan at full speed right after the exception handlers work. It stays there: there is no quieter mode |
+| The fan does not start | No work is accepted. It tries again for 60 seconds, then switches the board off |
+| The kernel stays at EL2, or its timer does not start | No work is accepted. The board switches off after 60 seconds |
+| Fatal error, fan running | The error on serial, then full speed. Switch off by hand |
+| Fatal error, fan not running | The error on serial, then the board switches off after 10 seconds |
+| The kernel stays inside UEFI because its own serial console is not usable | UEFI keeps running the fan. No work is accepted |
+| UEFI refuses to let go (`FATAL: could not leave UEFI`) | The fan may have stopped. The board switches off after 10 seconds. *Not tested, not even in QEMU* |
+
+---
+
 ## Prerequisites
 
 ### Hardware
@@ -199,6 +232,10 @@ If the boot stops, the last such line is the step that hung.
 | `[el1] Staying at EL2: reason=…` | A check before the move to EL1 failed. The kernel carries on at EL2 without a tick |
 | `[el2] FATAL …` | Something trapped to EL2: a mistake in the move, or an `hvc` |
 | `[exc] FATAL …` | A fault at EL1, with the syndrome and addresses |
+| `[fan]  Full speed: …` | The fan's clock runs and its register took the setting. **It does not prove that the fan turns**: look at it |
+| `[fan]  Not started: …` | What failed. The countdown follows |
+| `[power] …` | The countdown, and why the board switches off |
+| `[power] FAILED …`, `STILL ON` | The firmware did not switch the board off. Do it by hand |
 | `[lost]` | The serial mailbox was full for a while and output is missing here |
 
 After `ready` the kernel sleeps between timer interrupts and prints one
@@ -206,9 +243,8 @@ heartbeat a second. `docs/jetson-kvm-quickstart.md` explains the fields.
 `irqs` trails `ticks` by a constant here (11), the periods that passed during
 start-up before interrupts were let in.
 
-**Do not leave the board running unattended.** The kernel has no fan control
-and does not read the temperature. The fan was seen standing still while the
-kernel ran. To return to L4T,
+The log above was taken before the kernel started the fan; the `[fan]` lines
+now follow `DTB address`. To return to L4T,
 power-cycle the Orin with the USB stick removed (UEFI falls through to
 the eMMC/NVMe boot entry).
 
@@ -333,7 +369,8 @@ above is the acceptance evidence.
 
 ## What this does NOT do
 
-- No fan control and no temperature reading. See the warning above.
+- No temperature reading, and no recovery from a hang. See the warning at
+  the top.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.

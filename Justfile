@@ -376,7 +376,7 @@ fmt-check:
 # === TLA+ Formal Verification ===
 
 tla_dir := "formal/tla"
-tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport"
+tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport BpmpChannel"
 
 # Verify all TLA+ models with TLC
 tla-verify:
