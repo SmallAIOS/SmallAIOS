@@ -296,7 +296,8 @@ pub fn uptime_ms() -> u64 {
     (cycles / frequency) * 1000 + (cycles % frequency) * 1000 / frequency
 }
 
-/// Print the heartbeat line if another second has passed.
+/// Print the heartbeat line if another second has passed, and show the same on
+/// the screen if there is one.
 pub fn heartbeat_if_due() {
     static BEATS: AtomicU64 = AtomicU64::new(0);
     // Interrupt count first, tick count second. A tick that lands
@@ -308,6 +309,8 @@ pub fn heartbeat_if_due() {
     if due > BEATS.load(Ordering::Relaxed) {
         BEATS.store(due, Ordering::Relaxed);
         heartbeat(due, ticks, irqs);
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        crate::live_panel::refresh(due);
     }
 }
 

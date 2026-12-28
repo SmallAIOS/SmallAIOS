@@ -85,8 +85,8 @@ soak-board-test = ["tegra234"]
 # it, because that would stop the fan. See `contained.rs`.
 contained = ["uefi"]
 # Our logo and a few facts on an attached screen, drawn through UEFI before
-# leaving it. On in the normal Orin image; leave it out for a build that
-# must not touch the display. See `boot_screen.rs`.
+# leaving it, and then kept up to date in display memory. On in the normal Orin image; leave it out for a build that
+# must not touch the display. See `boot_screen.rs` and `live_panel.rs`.
 boot-screen = ["uefi"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.

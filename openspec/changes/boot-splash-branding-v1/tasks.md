@@ -38,12 +38,12 @@ Groups 1 and 2 need no board. Group 4 decides whether group 5 is done or dropped
 
 ## 5. Live panel after leaving UEFI (only if 4.4 says so, and after the fan step of `orin-thermal-fan-v1` has passed on the board)
 
-- [ ] 5.1 Read the `simple-framebuffer` node from the device tree; verify with tests on well-formed, disabled, truncated and malformed blobs
-- [ ] 5.2 Add the pre-write checks with their own memory type rule; verify a test for each refusal, and a QEMU boot with one deliberately wrong value that makes no write
-- [ ] 5.3 Draw the panel with aligned 32-bit stores and a barrier, announced on serial first and only after our exception handlers work; verify in a QEMU screen dump at two different uptimes
-- [ ] 5.4 Refresh changed characters from the idle loop; verify on the board for 10 minutes that heartbeats stay within the timing seen without the panel and that no early or missed ticks are added
-- [ ] 5.5 Show temperature and fan state from `orin-thermal-fan-v1`, with "unknown" and "not monitored"; verify by forcing a failed reading
-- [ ] 5.6 Change the panel to "stopped" on fatal errors, last of all, after serial and the fan; verify with the deliberate-fault test build, including a fault inside a display write that must still leave the fan at full speed
+- [x] 5.1 Read the `simple-framebuffer` node from the device tree; verify with tests on well-formed, disabled, truncated and malformed blobs
+- [x] 5.2 Add the pre-write checks with their own memory type rule; verify a test for each refusal, and a QEMU boot with one deliberately wrong value that makes no write
+- [x] 5.3 Draw the panel with aligned 32-bit stores and a barrier, announced on serial first and only after our exception handlers work; verify in a QEMU screen dump at two different uptimes
+- [x] 5.4 Refresh changed characters from the idle loop; verify on the board for 10 minutes that heartbeats stay within the timing seen without the panel and that no early or missed ticks are added
+- [x] 5.5 Show temperature and fan state from `orin-thermal-fan-v1`, with "unknown" and "not monitored"; verify by forcing a failed reading
+- [x] 5.6 Change the panel to "stopped" on fatal errors, last of all, after serial and the fan; verify with the deliberate-fault test build, including a fault inside a display write that must still leave the fan at full speed
 
 ## 6. Finish
 

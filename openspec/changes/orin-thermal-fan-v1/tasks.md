@@ -39,7 +39,7 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 - [x] 4.3 Read zone 8 once a second in the idle loop and at operator boundaries, and add temperature and fan state to the heartbeat; verify the boot-log checker accepts the new line and still accepts builds without it
 - [x] 4.4 Give the scheduler a "work allowed" check and a stop at the next operator boundary; verify with host tests that refused and stopped work reports heat as the reason and does not resume by itself
 - [x] 4.5 Add the memory-only check in the timer interrupt; verify in QEMU that an operator that never yields leads to power-off within 31 seconds, and that a normal run never triggers it
-- [ ] 4.6 On the board, compare the first reading with the one taken before the handover; verify they differ by no more than 3 °C, and that readings rise under a CPU loop and fall afterwards
+- [x] 4.6 On the board, compare the first reading with the one taken before the handover; verify they differ by no more than 3 °C, and that readings rise under a CPU loop and fall afterwards. **Done:** 31.468 °C before and 31.5 °C after leaving UEFI (2026-12-27); with one core busy up from 35.4 to 36.2 °C in three minutes, and back to 35.3 °C four minutes after the load ended (2026-12-28)
 - [x] 4.7 On the board, use a build with limits lowered to the idle temperature (one core hardly warms the chip with the fan at full speed: 0.4 °C, measured 2026-12-27); verify warn, stop and power-off happen in order without heating the board
 - [x] 4.8 Make readings fail on purpose in a test build; verify the 3-second and 30-second behaviour on the board
 
@@ -51,9 +51,9 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 6. Soak test
 
-- [ ] 6.1 Run 30 minutes idle and 30 minutes under CPU load, attended; verify no lost ticks, no failed readings, a steady temperature below 85 °C and no reset, and stop the load at 90 °C
-- [ ] 6.2 Use the idle run to close task 2.16 of `unikernel-orin-bringup-v1`; verify its checker passes on the log
-- [ ] 6.3 Allow longer attended runs in the board guide; verify the text names the run that supports it and still forbids unattended use and use near other equipment until a hardware watchdog covers boot and run time
+- [x] 6.1 Run 30 minutes idle and 30 minutes under CPU load, attended; verify no lost ticks, no failed readings, a steady temperature below 85 °C and no reset, and stop the load at 90 °C. **Done 2026-12-28**, attended, no screen: 3,852 heartbeats without a gap; the 11 ticks taken together before the first one never became more; no early, spurious or unexpected interrupt, no failed reading, no reset. At most 36.5 °C idle and 36.7 °C busy, fan at 6,166 to 6,296 rpm. The test build held the load back at 70 °C already, which was never reached
+- [x] 6.2 Use the idle run to close task 2.16 of `unikernel-orin-bringup-v1`; verify its checker passes on the log. **Done 2026-12-28:** it passes on the whole run
+- [x] 6.3 Allow longer attended runs in the board guide; verify the text names the run that supports it and still forbids unattended use and use near other equipment until a hardware watchdog covers boot and run time
 
 ## 7. Telemetry and neighbours
 

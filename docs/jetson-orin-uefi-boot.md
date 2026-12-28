@@ -4,7 +4,7 @@
 > kernel leaves UEFI (`ExitBootServices`), prints through its own serial
 > driver, drops from EL2 to EL1, installs its own exception vectors and runs
 > a 1000 Hz timer tick. It still uses UEFI's page tables. The longest run so
-> far is ten minutes, with the fan running (2026-12-27).
+> far is 64 minutes, with someone beside it (2026-12-28).
 
 This document covers booting the SmallAIOS unikernel directly from a USB
 stick on a Jetson Orin family devkit. The Orin's UEFI firmware loads the
@@ -36,6 +36,12 @@ starts it again at full speed, but nothing recovers a kernel that hangs:
 
 This stays so until a hardware watchdog covers both start-up and run time.
 Stay within reach of the power plug and check that the fan turns.
+
+**With someone beside it, runs of about an hour are fine.** On 2026-12-28 an
+Orin NX ran for 64 minutes: 30 idle, 30 with one core busy, then idle again. No
+tick was lost, no temperature reading failed, and the chip never got above
+36.7 °C with the fan at full speed. That run used one CPU core and no GPU, so it
+says nothing about heavier loads. It does not change the rule above.
 
 What the kernel does by itself after leaving UEFI. The first two rows were
 tried on an Orin NX on 2026-12-27, the second with a build that pretends the
@@ -75,7 +81,9 @@ is never shown.
 | Inference does not end within 10 s, or nobody looked at the temperature for 30 s | The timer interrupt switches the board off |
 
 New inference is accepted again only below 80 °C. This table was tested in
-QEMU with made-up readings, not yet on the board.
+QEMU with made-up readings. On an Orin NX (2026-12-27) warning, stop and
+switching off were tried with limits lowered to idle temperature, and the rows
+about an unknown temperature with a sensor that was made silent.
 
 `rpm` only tells whether the fan turns. The signal is known to show up to
 twice the real speed. If the signal cannot be read, the heartbeat says
@@ -100,9 +108,26 @@ With a screen connected at power-on:
 3. The SmallAIOS picture: logo, version, the machine's name from the device
    tree, `starting`, and `Console continues on serial, 115200 8N1`.
 
-**The picture then never changes.** It is drawn just before the kernel leaves
-UEFI, so it says nothing about what came after: a kernel that has stopped
-leaves the same picture as one that runs. Look at the serial heartbeat.
+4. Once the kernel has left UEFI, the fan runs and the timer ticks, it writes
+   the live panel into the picture: status, uptime, temperature and fan, once a
+   second, the same as in the serial heartbeat. Tried on
+   an Orin NX for ten minutes on 2026-12-28; `STOPPED` and the refusals below
+   only in QEMU.
+
+| Panel | Meaning |
+|---|---|
+| Status `running` | The kernel runs and accepts work |
+| Status `no work accepted` | It runs, but refuses work. The serial port says why |
+| Status `STOPPED` | A fatal error. The report is on the serial port |
+| Temperature `unknown` | The last reading failed or is too old |
+| Fan `NOT TURNING` | Its speed signal shows no rotation |
+| Fan `full, unchecked` | Told to run at full speed; nobody can read its speed signal, or nobody looks any more |
+| `not monitored` | This kernel does not look after the board's cooling |
+
+**Trust the uptime, not the word.** If it stands still, so does the kernel, or
+it has been busy with one piece of work for a long time. If the status is still
+`starting`, there is no live panel, and the picture says nothing about what came
+after it. Either way, look at the serial heartbeat.
 
 The serial port shows `>> [scrn] Clearing the screen` before the banner and
 `>> [scrn] Drawing the picture` before step 3. If the boot stops at one of
@@ -116,6 +141,13 @@ one of these:
 | `[scrn] No picture: cannot use a screen of …` | Smaller than 640x480, or a size that makes no sense |
 | `[scrn] No picture: a graphics call failed, status=…` | The firmware refused; the note about the serial console and part of the rest may be there |
 | `[scrn] No picture: drawing took too long` | Given up after 2 seconds |
+
+The live panel needs display memory that the device tree and UEFI's graphics
+service describe alike, that nothing else uses, and that is mapped uncached.
+The serial port shows both descriptions, then `>> [scrn] First write to display
+memory` and `[scrn] Live panel on, …`, or `[scrn] No live panel: …` with the
+reason; then nothing was written. If the serial port ends at the `>>` line, the
+first write hung the chip: build without `boot-screen` and report it.
 
 The boot goes on in every case. Only a graphics call that never returns would
 hold it up; the firmware offers no way to limit one, and it still runs the fan
@@ -135,7 +167,7 @@ not touch the display, and its text appears over the firmware's logo.
 
 - Jetson Orin family devkit. Tested on Orin NX 16 GB (P3767-0000 + P3768-0000 carrier, JetPack 6.2.1 / L4T R36.4.7).
 - USB stick, ≥ 256 MB. The image we produce is fixed at 256 MB by default; the actual `.efi` is ~1.9 MB.
-- USB-to-TTL serial cable connected to the J-class carrier's UART header. **The screen shows one still picture** ([What the screen shows](#what-the-screen-shows)); everything the kernel has to say is on the serial port.
+- USB-to-TTL serial cable connected to the J-class carrier's UART header. **The screen shows only a picture with a few facts** ([What the screen shows](#what-the-screen-shows)); everything the kernel has to say is on the serial port.
 - A way to read the TTL on your build host: `picocom` or `screen` at **115200 8N1**.
 
 ### Build host

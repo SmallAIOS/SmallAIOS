@@ -18,9 +18,9 @@ pub const MAX_SIDE: u32 = 8192;
 pub const MAX_ROWS: usize = 6;
 
 /// Characters for the names of the facts, with the space after them.
-const LABEL_COLUMNS: usize = 13;
+pub(super) const LABEL_COLUMNS: usize = 13;
 /// Narrowest space for the facts themselves, so that short ones stand still.
-const MIN_VALUE_COLUMNS: usize = 16;
+pub(super) const MIN_VALUE_COLUMNS: usize = 16;
 
 /// A named fact, such as "Version" and "0.2.1".
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +102,24 @@ impl Layout {
     /// console should be there.
     pub fn parts(&self) -> [Area; 4] {
         [self.note, self.rows, self.wordmark, self.mark]
+    }
+
+    /// The place of one character of a row. Column 0 is the label's first.
+    pub(super) fn character(&self, row: usize, column: usize) -> Area {
+        let (width, height) = (font::WIDTH * self.scale, font::HEIGHT * self.scale);
+        Area::new(
+            self.rows.x + column as i32 * width,
+            self.rows.y + row as i32 * row_height(self.scale),
+            width,
+            height,
+        )
+    }
+
+    /// Draw one character at a place from [`Self::character`].
+    pub(super) fn letter(&self, tile: &mut Tile, place: Area, letter: u8, colour: u32) {
+        let text = [letter];
+        let text = core::str::from_utf8(&text).unwrap_or("?");
+        tile.text(place.x, place.y, self.scale, text, colour);
     }
 
     /// Draw what falls into `tile`, which has the background colour already.

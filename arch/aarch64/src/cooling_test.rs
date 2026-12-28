@@ -27,6 +27,9 @@
 //! | `slow-ops` | operators of 3 s |
 //! | `tach-far` | its page needs more new page tables |
 //! | `screen-fails`, `screen-slow`, `screen-hold` | with `boot-screen`: graphics calls fail after a few, take 300 ms each; 4 s to look at the picture |
+//! | `screen-uncached` | display memory is mapped as uncached, as on the Orin; without it the live panel must refuse |
+//! | `screen-one-page` | as well, but one page in the middle is read-only |
+//! | `screen-bad-write` | a write to the screen faults, 4 s after the timer started |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -63,7 +66,9 @@ fn has_parts(first: &str, second: &str) -> bool {
 }
 
 /// Fail here if a flag asks for it. Points: `before-fan`, `after-fan`,
-/// `in-report` (while a fault is being printed), `in-fatal` (after that).
+/// `in-report` (while a fault is being printed), `in-fatal` (after that),
+/// `panel` (4 s after the timer started, between writes to the screen),
+/// `panel-late` (10 s, when a stopped fan is known).
 pub fn point(name: &str) {
     if has_parts("panic@", name) {
         panic!("asked for by the device tree");

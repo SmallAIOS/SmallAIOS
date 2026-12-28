@@ -5,7 +5,8 @@
 //! the kernel leaves it (OpenSpec boot-splash-branding-v1).
 //!
 //! Uses only the firmware's graphics service: no display driver, and no
-//! access to display memory. Nothing here can stop the boot, except a call
+//! access to display memory; `live_panel` does that, once UEFI is gone. Nothing
+//! here can stop the boot, except a call
 //! that never returns: UEFI offers no way to limit one. Between calls the
 //! time is limited to [`LIMIT_MS`].
 
@@ -14,7 +15,9 @@
 use core::ffi::c_void;
 
 use smallaios_kernel::sched::timer::read_cntfrq;
-use smallaios_kernel::screen::picture::{Layout, Picture, Row, BACKGROUND};
+use smallaios_kernel::screen::framebuffer::Service;
+use smallaios_kernel::screen::panel::rows_before;
+use smallaios_kernel::screen::picture::{Layout, Picture, BACKGROUND};
 use smallaios_kernel::screen::{Area, Tile};
 
 use crate::uefi::{
@@ -27,9 +30,13 @@ const LIMIT_MS: u64 = 2000;
 
 const TILE_WIDTH: usize = 256;
 const TILE_HEIGHT: usize = 64;
-static mut TILE: [u32; TILE_WIDTH * TILE_HEIGHT] = [0; TILE_WIDTH * TILE_HEIGHT];
+/// For [`picture`], and for `live_panel` after it.
+pub(crate) static mut TILE: [u32; TILE_WIDTH * TILE_HEIGHT] = [0; TILE_WIDTH * TILE_HEIGHT];
 
 const BLACK: u32 = 0;
+
+/// The finished picture, and the screen it is on. `None` if there is none.
+pub(crate) static mut SHOWN: Option<(Service, Layout)> = None;
 
 enum Failure {
     NoService,
@@ -123,7 +130,21 @@ impl Screen {
         unsafe { self.put(BLT_VIDEO_FILL, &[colour], Area::new(0, 0, width, height)) }
     }
 
-    unsafe fn draw(&self, picture: &Picture) -> Result<(), Failure> {
+    /// What the service says about display memory, for later.
+    unsafe fn describe(&self) -> Service {
+        // SAFETY: `open` found both.
+        let mode = unsafe { &*(*self.service).mode };
+        let info = unsafe { &*mode.info };
+        Service {
+            width: self.width,
+            height: self.height,
+            pixels_per_line: info.pixels_per_scan_line,
+            format: info.pixel_format,
+            base: mode.frame_buffer_base,
+        }
+    }
+
+    unsafe fn draw(&self, picture: &Picture) -> Result<Layout, Failure> {
         let layout = Layout::new(self.width, self.height, picture)
             .ok_or(Failure::Size(self.width, self.height))?;
         unsafe { self.fill(BACKGROUND)? };
@@ -139,7 +160,7 @@ impl Screen {
                 }
             }
         }
-        Ok(())
+        Ok(layout)
     }
 }
 
@@ -163,29 +184,16 @@ pub unsafe fn blank(system_table: *const SystemTable) {
 /// be UEFI's, and the console must no longer use UEFI.
 pub unsafe fn picture(system_table: *const SystemTable, model: Option<&str>) {
     let picture = Picture {
-        rows: &[
-            Row {
-                label: "Version",
-                value: smallaios_kernel::VERSION,
-            },
-            Row {
-                label: "Machine",
-                value: model.unwrap_or("unknown"),
-            },
-            // The last word on this screen comes before the kernel has
-            // started, so it must not promise more.
-            Row {
-                label: "Status",
-                value: "starting",
-            },
-        ],
+        rows: &rows_before(smallaios_kernel::VERSION, model.unwrap_or("unknown")),
         note: "Console continues on serial, 115200 8N1",
     };
     // Should a call never return, this is the last line on serial.
     uart::puts(">> [scrn] Drawing the picture\n");
     uart::flush();
     let result = unsafe { Screen::open(system_table) }.and_then(|screen| {
-        unsafe { screen.draw(&picture)? };
+        let layout = unsafe { screen.draw(&picture)? };
+        // SAFETY: the only place that writes it, and it runs once.
+        unsafe { SHOWN = Some((screen.describe(), layout)) };
         Ok((screen.width, screen.height, screen.elapsed_ms()))
     });
     uart::puts("[scrn] ");
@@ -215,7 +223,10 @@ pub unsafe fn picture(system_table: *const SystemTable, model: Option<&str>) {
         }
     }
     #[cfg(feature = "cooling-test")]
-    test::after_picture();
+    // SAFETY: as for this function.
+    unsafe {
+        test::after_picture(system_table)
+    };
 }
 
 fn size(width: u32, height: u32) {
@@ -227,9 +238,11 @@ fn size(width: u32, height: u32) {
 /// TEST BUILDS ON QEMU ONLY: failures the firmware there does not have.
 #[cfg(feature = "cooling-test")]
 mod test {
-    use super::{interrupts, read_cntfrq, Failure};
+    use super::{c_void, interrupts, read_cntfrq, Failure, SystemTable, SHOWN};
     use crate::cooling_test::has;
+    use crate::uefi::{Guid, Status};
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use smallaios_kernel::screen::framebuffer::PAGE;
 
     fn wait_ms(ms: u64) {
         let began = interrupts::vcounter();
@@ -251,11 +264,54 @@ mod test {
         Ok(())
     }
 
+    /// `EFI_CPU_ARCH_PROTOCOL` (UEFI Platform Initialization 1.8, vol. 2,
+    /// 12.3), up to the function used here.
+    #[repr(C)]
+    struct CpuArch {
+        before: [usize; 7],
+        set_memory_attributes:
+            unsafe extern "efiapi" fn(*mut Self, base: u64, length: u64, attributes: u64) -> Status,
+    }
+    const CPU_ARCH_GUID: Guid = Guid {
+        a: 0x26ba_ccb1,
+        b: 0x6f42,
+        c: 0x11d4,
+        d: [0xbc, 0xe7, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+    };
+
     /// Time to take a screenshot: some of QEMU's screens go dark when UEFI
-    /// ends.
-    pub fn after_picture() {
+    /// ends. Then map display memory as the Orin does.
+    ///
+    /// # Safety
+    /// As for `picture`.
+    pub unsafe fn after_picture(system_table: *const SystemTable) {
         if has("screen-hold") {
             wait_ms(4000);
+        }
+        // QEMU's display memory is ordinary cached memory, which the live
+        // panel refuses. This asks the firmware to change that.
+        const NOT_CACHED: u64 = 0x2; // EFI_MEMORY_WC
+        const READ_ONLY: u64 = 0x2_0000; // EFI_MEMORY_RO
+        let Some((service, _)) = (unsafe { SHOWN }) else {
+            return;
+        };
+        if service.base == 0 || !has("screen-uncached") {
+            return;
+        }
+        let bytes = u64::from(service.pixels_per_line) * 4 * u64::from(service.height);
+        let middle = service.base + bytes / 2 / PAGE * PAGE;
+        let mut cpu: *mut c_void = core::ptr::null_mut();
+        unsafe {
+            let bs = &*(*system_table).boot_services;
+            let found = (bs.locate_protocol)(&CPU_ARCH_GUID, core::ptr::null(), &mut cpu);
+            assert!(found.is_success() && !cpu.is_null());
+            let cpu = cpu as *mut CpuArch;
+            let set = (*cpu).set_memory_attributes;
+            let all = set(cpu, service.base, bytes.next_multiple_of(PAGE), NOT_CACHED);
+            assert!(all.is_success());
+            if has("screen-one-page") {
+                assert!(set(cpu, middle, PAGE, NOT_CACHED | READ_ONLY).is_success());
+            }
         }
     }
 }

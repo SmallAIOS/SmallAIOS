@@ -246,6 +246,8 @@ fn count_down(why: &str, mut retry: impl FnMut() -> bool) {
 pub fn power_off(why: &str) -> ! {
     ask_for_power_off(why);
     // Still here. Keep it cool as well as we can, and keep saying so.
+    #[cfg(feature = "boot-screen")]
+    crate::live_panel::stopped(FAN_READY.load(Relaxed));
     loop {
         wait_seconds(10);
         uart::puts("[power] STILL ON: ");
@@ -339,6 +341,8 @@ pub fn end_fatal() -> ! {
     interrupts::irq_mask();
     crate::tick::stop();
     if !IN_CHARGE.load(Relaxed) {
+        #[cfg(feature = "boot-screen")]
+        crate::live_panel::stopped(false);
         crate::halt_loop();
     }
     // Plain load and store: one core, interrupts masked.
@@ -350,6 +354,8 @@ pub fn end_fatal() -> ! {
             if full_speed_if_ready() {
                 FAN_TOLD.store(true, Relaxed);
                 uart::puts("\n[fan]  Full speed, and nothing else runs. Switch off by hand\n");
+                #[cfg(feature = "boot-screen")]
+                crate::live_panel::stopped(true);
             } else {
                 #[cfg(feature = "cooling-test")]
                 crate::cooling_test::point("in-fatal");

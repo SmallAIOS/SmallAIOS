@@ -5,6 +5,9 @@
 # test-boot-screen.sh — boot the kernel in QEMU with different screens and
 # compare what they show, pixel by pixel, with the picture the kernel's
 # drawing code makes on this computer (OpenSpec boot-splash-branding-v1).
+# Also checks the live panel that the kernel writes into display memory after
+# leaving UEFI, that it is refused when anything is odd about that memory, and
+# what it shows after a fatal error.
 #
 # Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory]
 #
@@ -50,20 +53,34 @@ with socket.socket(socket.AF_UNIX) as monitor:
     answer()
 PY
 
-# boot <name> <screen device or "none"> <flags> <serial text to take the
-#      screenshot after, or "none">    The boot ends at the third heartbeat.
+# boot <name> <screen device or "none"> <flags; "-" before them for a machine
+#      that is no Orin> <serial text to take the screenshot after, or "none">
+#      [serial text to end the boot after, default the third heartbeat]
+#      [display memory for the device tree: address, width, height, bytes per
+#      line] [temperatures] [fan speeds]
+# A second screenshot, <name>-later, is taken at the end if there is one.
 boot() {
-    local name=$1 device=$2 flags=$3 shoot=$4
+    local name=$1 device=$2 flags=$3 shoot=$4 until=${5:-heartbeat 3 }
+    local memory=${6:-} temperatures=${7:-40250} speeds=${8:-5000} orin=', "nvidia,tegra234"'
+    [ "$flags" = "${flags#-}" ] || { orin=''; flags=${flags#-}; }
     local d=$work/$name log=$logs/$name.log
     mkdir -p "$d"
-    sed 's/compatible = "linux,dummy-virt";/compatible = "linux,dummy-virt", "nvidia,tegra234";/
+    sed 's/compatible = "linux,dummy-virt";/compatible = "linux,dummy-virt"'"$orin"';/
          $d' "$work/virt.dts" > "$d/test.dts"
-    printf 'smallaios-test { flags = "%s"; };\n};\n' "$flags" >> "$d/test.dts"
+    printf 'smallaios-test { flags = "%s"; temperatures = "%s"; speeds = "%s"; };\n' \
+        "${flags//,/\", \"}" "${temperatures//,/\", \"}" "${speeds//,/\", \"}" >> "$d/test.dts"
+    if [ -n "$memory" ]; then
+        # shellcheck disable=SC2086 # four numbers
+        printf 'framebuffer { compatible = "simple-framebuffer"; status = "okay";
+                reg = <0 %s 0 0x800000>; width = <%s>; height = <%s>; stride = <%s>;
+                format = "x8r8g8b8"; };\n' $memory >> "$d/test.dts"
+    fi
+    echo '};' >> "$d/test.dts"
     dtc -q -I dts -O dtb "$d/test.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
     cp "$img" "$d/img"
     : > "$log"
-    rm -f "$logs/$name.ppm"
+    rm -f "$logs/$name.ppm" "$logs/$name-later.ppm"
     local screen=()
     [ "$device" = none ] || screen=(-device "$device")
     timeout 60 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m 1G \
@@ -80,7 +97,13 @@ boot() {
             python3 "$work/screenshot.py" "$d/monitor" "$logs/$name.ppm" >>"$d/err" 2>&1
             shoot=none
         fi
-        ! grep -aqE 'heartbeat 3 ' "$log" || kill "$qemu" 2>/dev/null
+        if grep -aqF -- "$until" "$log" && kill -0 "$qemu" 2>/dev/null; then
+            if [ "$until" != 'heartbeat 3 ' ]; then
+                sleep 0.5
+                python3 "$work/screenshot.py" "$d/monitor" "$logs/$name-later.ppm" >>"$d/err" 2>&1
+            fi
+            kill "$qemu" 2>/dev/null
+        fi
     done
     wait "$qemu" 2>/dev/null
     cat "$d/err" >> "$log"
@@ -94,11 +117,12 @@ fail() { echo "FAIL $1: $2"; failed=1; }
 # exactly one result about the screen, and announce both steps before.
 check() {
     local log=$logs/$1.log order
-    order=$(grep -aoE 'Clearing the screen|Hello, world|Drawing the picture|^\[scrn\]|Calling Exit' "$log" | tr '\n' ,)
+    order=$(sed '/Calling Exit/q' "$log" |
+        grep -aoE 'Clearing the screen|Hello, world|Drawing the picture|^\[scrn\]|Calling Exit' | tr '\n' ,)
     [ "$order" = 'Clearing the screen,Hello, world,Drawing the picture,[scrn],Calling Exit,' ] ||
         fail "$1" "steps out of order: $order"
     grep -aqE 'heartbeat 3 ' "$log" || fail "$1" "did not reach the third heartbeat"
-    [ "$(grep -ac '^\[scrn\]' "$log")" = 1 ] || fail "$1" "not one [scrn] line"
+    [ "$(sed '/Calling Exit/q' "$log" | grep -ac '^\[scrn\]')" = 1 ] || fail "$1" "not one [scrn] line"
     grep -aqE -- "$2" "$log" || fail "$1" "no '$2': $(grep -a '^\[scrn\]' "$log")"
 }
 
@@ -110,13 +134,72 @@ shows() {
     [ -z "${2:-}" ] || [ "$size" = "$2" ] || fail "$name" "screen is '$size', not '$2'"
     # shellcheck disable=SC2086 # two numbers
     "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
-        Machine linux,dummy-virt Status starting > "$logs/$name-expected.ppm" ||
+        Machine linux,dummy-virt Status starting '' '' '' '' '' '' > "$logs/$name-expected.ppm" ||
         { fail "$name" "no expected picture"; return; }
     if cmp -s "$logs/$name.ppm" "$logs/$name-expected.ppm"; then
         echo "PASS $name: the screen shows exactly the picture ($size)"
     else
         fail "$name" "the screen differs: compare $name.ppm and $name-expected.ppm in $logs"
     fi
+}
+
+# panel <name> <screenshot> <status, or "-" for what serial says> <second>
+#       The screenshot is the picture with a panel that says the same as the
+# heartbeat of that second. Taking it takes time, so for a running kernel the
+# next second is as good.
+panel() {
+    local name=$1 shot=$2 status=$3 only=$4 log=$logs/$1.log size version
+    size=$(sed -nE 's/^\[scrn\] SmallAIOS picture shown: ([0-9]+)x([0-9]+) .*/\1 \2/p' "$log")
+    version=$(sed -nE 's/^  SmallAIOS ([0-9][^ ]*)$/\1/p' "$log")
+    local beat line temperature fan state
+    while read -r line; do
+        beat=$(sed -E 's/.*heartbeat ([0-9]+) .*/\1/' <<<"$line")
+        temperature="not monitored" fan="not monitored" state=running
+        case $line in
+            *temp_c=unknown*) temperature=unknown ;;
+            *temp_c=*) temperature="$(sed -E 's/.*temp_c=([^ ]+).*/\1/' <<<"$line") C" ;;
+        esac
+        case $line in
+            *rotation=turning*rpm=*) fan="full, $(sed -E 's/.*rpm=([0-9]+).*/\1/' <<<"$line") rpm" ;;
+            *rotation=turning*) fan=full ;;
+            *rotation=not-checked*) fan="full, unchecked" ;;
+            *rotation=stopped*) fan="NOT TURNING" ;;
+        esac
+        case $line in *work=accepted*) ;; *work=*) state="no work accepted" ;; esac
+        if [ "$status" = STOPPED ]; then
+            state=STOPPED
+            [ "$temperature" = "not monitored" ] || temperature=unknown
+            case $fan in full*) fan="full, unchecked" ;; esac
+        fi
+        # shellcheck disable=SC2086 # two numbers
+        "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
+            Machine linux,dummy-virt Status "$state" Uptime "0:00:$(printf %02d "$beat")" \
+            Temperature "$temperature" Fan "$fan" > "$work/$name.ppm"
+        if cmp -s "$logs/$shot.ppm" "$work/$name.ppm"; then
+            echo "PASS $shot: $state, 0:00:$(printf %02d "$beat"), $temperature, fan $fan"
+            return
+        fi
+    done < <(grep -aE "^\[tick\] heartbeat ($only) " "$log")
+    cp "$work/$name.ppm" "$logs/$shot-expected.ppm" 2>/dev/null
+    fail "$name" "$shot.ppm does not show the state of heartbeat $only"
+}
+
+# refused <name> <reason>   No write was made, and the picture is as before.
+refused() {
+    grep -aqE -- "^\[scrn\] No live panel: $2.*Nothing was written" "$logs/$1.log" ||
+        fail "$1" "no refusal '$2': $(grep -a '^\[scrn\] No live' "$logs/$1.log")"
+    ! grep -aq 'First write to display' "$logs/$1.log" || fail "$1" "it was written to"
+}
+
+# in_order <name> <pattern>...   These appear on serial, in this order.
+in_order() {
+    local name=$1 from=1 line p
+    shift
+    for p in "$@"; do
+        line=$(tail -n "+$from" "$logs/$name.log" | grep -anE -m1 -- "$p" | cut -d: -f1)
+        [ -n "$line" ] || { fail "$name" "no '$p' after line $from"; return; }
+        from=$((from + line))
+    done
 }
 
 # ramfb is plain memory and keeps its picture after UEFI. virtio-gpu is like
@@ -146,5 +229,51 @@ else
 fi
 check slow 'No picture: drawing took too long; boot goes on'
 
+refused ramfb 'no enabled framebuffer in the device tree'
+
+# The live panel. The first boot said where ramfb's memory is; it is the same
+# in each boot, and if not, the kernel notices.
+memory=$(sed -nE 's/^\[scrn\] Graphics service: ([0-9]+)x([0-9]+), pixels per line ([0-9]+), format 1, address (0x[0-9A-F]+)$/\4 \1 \2 \3/p' "$logs/ramfb.log")
+[ -n "$memory" ] || { echo "FAIL: no display memory in ramfb.log"; exit 1; }
+read -r address width height line <<<"$memory"
+good="$address $width $height $((line * 4))"
+boot live   ramfb screen-uncached 'heartbeat 3 ' 'heartbeat 6 ' "$good" &
+boot unread ramfb screen-uncached 'heartbeat 2 ' 'heartbeat 6 ' "$good" 40250,40250,40250,refuse &
+boot nofan  ramfb -screen-uncached 'heartbeat 2 ' 'heartbeat 4 ' "$good" &
+boot stop   ramfb screen-uncached,brk@panel 'heartbeat 2 ' 'Panel to STOPPED' "$good" &
+wait
+# A fan that stands still, then a crash; and a chip that is too hot on a board
+# that cannot be switched off.
+boot still  ramfb screen-uncached,brk@panel-late none 'Panel to STOPPED' "$good" 40250 5000,0 &
+boot hot    ramfb screen-uncached,off-returns none 'Panel to STOPPED' "$good" 40250,40250,40250,40250,101000 &
+boot stuck  ramfb screen-uncached,screen-bad-write none 'Panel left as it is' "$good" &
+boot cached ramfb none 'heartbeat 2 ' '' "$good" &
+boot page   ramfb screen-uncached,screen-one-page 'heartbeat 2 ' '' "$good" &
+boot wrong  ramfb screen-uncached 'heartbeat 2 ' '' "$address $width $height $((line * 4 + 4))" &
+wait
+
+for name in live unread nofan stop stuck; do
+    in_order $name 'Exception vectors at' '\[scrn\] Graphics service' '\[scrn\] Device tree' \
+        '>> \[scrn\] First write' '\[scrn\] Live panel on' 'heartbeat 1 '
+done
+panel live live - '3|4'
+panel live live-later - '6|7'
+! cmp -s "$logs/live.ppm" "$logs/live-later.ppm" || fail live "the uptime does not change"
+panel unread unread-later - '6|7'
+[ "$(grep -acE 'heartbeat [67] .*temp_c=[0-9]' "$logs/unread.log")" = 0 ] || fail unread "the reading did not fail"
+panel nofan nofan-later - '4|5'
+panel stop stop-later STOPPED 4
+in_order stop 'heartbeat 4 ' 'FATAL .*brk' 'fan register' 'Switch off by hand' 'Panel to STOPPED'
+panel still still-later STOPPED 10
+grep -aqE 'heartbeat 10 .*rotation=stopped' "$logs/still.log" || fail still "the fan did not fail"
+last=$(sed -nE 's/^\[tick\] heartbeat ([0-9]+) .*/\1/p' "$logs/hot.log" | tail -1)
+panel hot hot-later STOPPED "$last"
+in_order hot 'CRITICAL: too-hot' 'fan register' 'PSCI SYSTEM_OFF' 'FAILED: the firmware returned' 'Panel to STOPPED'
+panel stuck stuck-later - 3
+in_order stuck 'heartbeat 4 ' 'FATAL .*data-abort' 'fan register' 'Switch off by hand' 'Panel left as it is'
+refused cached 'a page is mapped as cached memory' && shows cached
+refused page 'a page is not mapped for writing' && shows page
+refused wrong 'device tree and graphics service disagree about the line length' && shows wrong
+
 [ $failed = 0 ] || exit 1
-echo "PASS: boot screen, 6 boots"
+echo "PASS: boot screen, 16 boots"

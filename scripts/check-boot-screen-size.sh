@@ -17,7 +17,7 @@ for file in "$@"; do
     [ -s "$file" ] || { echo "FAIL: $file is missing or empty"; exit 1; }
 done
 limit=$((64 * 1024))
-code='11boot_screen|8?smallaios_kernel6screen|boot_screen::|smallaios_kernel::screen::'
+code='11boot_screen|10live_panel|live_panel::|8?smallaios_kernel6screen|boot_screen::|smallaios_kernel::screen::'
 
 failed=0
 added=$(( $(stat -c %s "$1") - $(stat -c %s "$3") ))

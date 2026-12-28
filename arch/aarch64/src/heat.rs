@@ -256,6 +256,18 @@ fn show(reading: Reading) {
     }
 }
 
+/// Temperature, rotation and turns per minute, if this board is ours to cool.
+#[cfg(feature = "boot-screen")]
+pub fn readings() -> Option<(Reading, Rotation, Option<u32>)> {
+    SENSOR.with(|sensor| {
+        (
+            sensor.monitor.reading(counter()),
+            sensor.rotation(),
+            sensor.fan.as_ref().and_then(|fan| fan.speed.rpm()),
+        )
+    })
+}
+
 /// The heartbeat's fields, if this board is ours to cool.
 pub fn heartbeat_fields() {
     let _ = SENSOR.with(|sensor| {

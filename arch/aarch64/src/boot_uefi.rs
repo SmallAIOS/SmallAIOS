@@ -236,6 +236,10 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
             // handle one yet.
             unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
             unsafe { record_regions(&map) };
+            #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+            unsafe {
+                FINAL_MAP = Some(map)
+            };
             return status;
         }
         if status.0 != EFI_INVALID_PARAMETER {
@@ -520,10 +524,32 @@ pub fn boot_services_exited() -> bool {
 }
 
 /// What `GetMemoryMap` returned. The descriptors are in `MEMORY_MAP_BUF`.
+#[derive(Clone, Copy)]
 struct MemoryMap {
     size: usize,
     key: usize,
     desc_size: usize,
+}
+
+/// The map UEFI left behind. Nothing writes to its buffer after this is set.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+static mut FINAL_MAP: Option<MemoryMap> = None;
+
+/// All of the memory map as UEFI left it: type, first address and number of
+/// pages. Empty while UEFI is running.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub fn final_memory_map() -> impl Iterator<Item = (u32, u64, u64)> {
+    // SAFETY: set once, before anything calls this.
+    let (count, step) = match unsafe { FINAL_MAP } {
+        Some(map) => (map.size / map.desc_size, map.desc_size),
+        None => (0, 0),
+    };
+    let buffer = (&raw const MEMORY_MAP_BUF) as *const u8;
+    (0..count).map(move |i| {
+        // SAFETY: as in `record_regions`; the buffer does not change now.
+        let entry = unsafe { &*(buffer.add(i * step) as *const MemoryDescriptor) };
+        (entry.typ, entry.physical_start, entry.number_of_pages)
+    })
 }
 
 /// Fetch UEFI's memory map into `MEMORY_MAP_BUF`.

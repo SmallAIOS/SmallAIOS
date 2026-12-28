@@ -101,6 +101,28 @@ What the checks before direct writes will meet, from the probe of 2026-12-27: no
 
 **Decision (task 4.4): do group 5.** The picture and its memory survive leaving UEFI, the mapping is of an allowed type, and the fan step of `orin-thermal-fan-v1` has passed on the board. Still unknown: whether our own writes to that memory show. The first board run of the panel answers that.
 
+### 11. Settled while building group 5
+- **The picture keeps three empty rows** for uptime, temperature and fan, so that the panel can be added without moving anything.
+- **The panel changes with the serial heartbeat**, in the same function, so both always say the same. During one long operator neither changes.
+- **UEFI's last memory map decides what is in use.** The kernel's image, stack, page tables and heap all come from it. Display memory must be reserved, a device, or not listed; an empty map is a refusal.
+- **After a fatal error** the panel says `STOPPED`, temperature `unknown` and fan `full, unchecked`: the fan has its order, but nobody looks any more. If it was known not to turn, `NOT TURNING` stays.
+- **The same applies when switching off fails**, because that kernel does nothing else either.
+- **QEMU's display memory is ordinary cached memory**, which the kernel must refuse. The test build asks the firmware to map it uncached, so the real rule is tested both ways.
+- **Size:** 42 KiB in all.
+
+### 12. Live panel on the board, 2026-12-28 (Orin NX, firmware 36.4.7)
+Our own writes show. All checks passed, the first drawing took 2.5 ms, and the owner saw the uptime count and temperature and fan change.
+
+| First 631 heartbeats | With the panel | Without (the soak run, same day) |
+|---|---|---|
+| Missing | 0 | 0 |
+| Printed after the tick | 1 ms, all of them | 1 ms, all of them |
+| Ticks taken together (all before the first heartbeat) | 11 | 11 |
+| Early, spurious, unexpected | 0 | 0 |
+| Temperature | 35.7 to 37.8 °C | 35.7 to 36.5 °C |
+
+The run with the panel also had a screen connected; whether that or the room made it warmer was not looked into. A refusal or a fatal error was not tried on the board, only in QEMU.
+
 **Similar logos** (task 1.5, three web searches on 2026-12-27; not a legal search): small-network marks are common in stock art. No company was found with this 3-2-1 arrangement and one larger orange dot. Nearest records: NEURALSTUDIO.AI (US registration 5597454, machine learning software, a dotted lattice beside the name) and Neuro Inversionista (US application 99138883, a network above a circle). From memory, not looked up: n8n, a workflow automation company, uses connected dots in a pink-red. Image databases and the design-code search of trademark offices were not used. The owner saw this result, searched as well and accepted the logo on 2026-12-28.
 
 ## Risks / Trade-offs

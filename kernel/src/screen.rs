@@ -7,10 +7,14 @@
 //! Shapes and text are drawn into a [`Tile`], a small piece of the screen in
 //! ordinary memory. The caller copies finished tiles to the display. Display
 //! memory may be slow or unsafe to read, and smooth edges need to know the
-//! colour below them. [`picture`] is what the boot screen shows.
+//! colour below them. [`picture`] is what the boot screen shows, [`panel`]
+//! the part of it that changes, and [`framebuffer`] decides whether that part
+//! may be written.
 
 pub mod brand;
 pub mod font;
+pub mod framebuffer;
+pub mod panel;
 pub mod picture;
 
 /// A rectangle of pixels. `x` grows to the right and `y` downwards.
@@ -73,6 +77,10 @@ impl<'a> Tile<'a> {
         let pixels = pixels.get_mut(..width.checked_mul(height)?)?;
         pixels.fill(colour);
         Some(Self { area, pixels })
+    }
+
+    pub fn area(&self) -> Area {
+        self.area
     }
 
     /// Rows one after another, each `area.width` long.
@@ -346,6 +354,11 @@ impl Surface {
             line_bytes,
             format,
         })
+    }
+
+    /// Bytes from the first line to the end of the last one.
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.height) * u64::from(self.line_bytes)
     }
 
     pub fn format(&self) -> Format {

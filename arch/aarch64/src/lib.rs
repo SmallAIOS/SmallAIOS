@@ -29,6 +29,9 @@ pub mod contained;
 /// The Orin's fan, and switching the board off when it cannot be cooled.
 #[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
 pub mod cooling;
+/// Status, uptime, temperature and fan on that picture, after leaving UEFI.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub mod live_panel;
 #[cfg(all(feature = "contained", target_os = "uefi"))]
 use contained as cooling;
 #[cfg(all(feature = "contained", target_os = "uefi"))]
@@ -439,6 +442,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
 
     #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
     if tick_running {
+        // With a running tick UEFI is gone and faults are caught. The fan
+        // runs, too, if that is our job.
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        live_panel::start();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
         #[cfg(all(

@@ -372,3 +372,467 @@ fn text_that_is_too_long_is_cut_and_odd_characters_are_marked() {
     };
     assert!(odd == draw(screen, |tile| layout.draw(&picture, tile)));
 }
+
+// ── Display memory ──────────────────────────────────────────────────────
+
+mod memory {
+    use super::super::framebuffer::*;
+    use super::*;
+    use crate::fdt::Fdt;
+
+    /// A blob with these nodes under the root. Numbers in properties are
+    /// 32-bit cells.
+    #[derive(Default)]
+    struct Tree {
+        structure: Vec<u8>,
+        strings: Vec<u8>,
+    }
+
+    impl Tree {
+        fn word(&mut self, w: u32) {
+            self.structure.extend(w.to_be_bytes());
+        }
+        fn open(&mut self, name: &str) {
+            self.word(1);
+            self.structure.extend(name.as_bytes());
+            self.structure.push(0);
+            self.align();
+        }
+        fn close(&mut self) {
+            self.word(2);
+        }
+        fn align(&mut self) {
+            while self.structure.len() % 4 != 0 {
+                self.structure.push(0);
+            }
+        }
+        fn property(&mut self, name: &str, value: &[u8]) {
+            self.word(3);
+            self.word(value.len() as u32);
+            self.word(self.strings.len() as u32);
+            self.strings.extend(name.as_bytes());
+            self.strings.push(0);
+            self.structure.extend(value);
+            self.align();
+        }
+        fn cells(&mut self, name: &str, cells: &[u32]) {
+            let bytes: Vec<u8> = cells.iter().flat_map(|c| c.to_be_bytes()).collect();
+            self.property(name, &bytes);
+        }
+        fn blob(mut self) -> Vec<u8> {
+            self.word(9);
+            let (structure, strings) = (self.structure.len() as u32, self.strings.len() as u32);
+            let header = [0xD00D_FEED, 40 + structure + strings, 40, 40 + structure];
+            let mut blob: Vec<u8> = header.iter().flat_map(|w| w.to_be_bytes()).collect();
+            blob.resize(40, 0);
+            blob.extend(self.structure);
+            blob.extend(self.strings);
+            blob
+        }
+    }
+
+    /// The Orin's tree, reduced to what matters here. `edit` may change or
+    /// drop a property of the framebuffer node; `copies` is how often that
+    /// node is there.
+    fn orin(copies: usize, edit: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>) -> Vec<u8> {
+        let cell = |v: u32| v.to_be_bytes().to_vec();
+        let mut t = Tree::default();
+        t.open("");
+        t.cells("#address-cells", &[2]);
+        t.cells("#size-cells", &[2]);
+        t.open("reserved-memory");
+        t.cells("#address-cells", &[2]);
+        t.cells("#size-cells", &[2]);
+        t.property("ranges", b"");
+        t.open("framebuffer@4,7DE00000");
+        t.cells("reg", &[4, 0x7DE0_0000, 0, 0x80_0000]);
+        t.cells("phandle", &[0x1F4]);
+        t.close();
+        t.close();
+        for _ in 0..copies {
+            t.open("framebuffer");
+            for (name, value) in [
+                ("compatible", b"simple-framebuffer\0".to_vec()),
+                ("status", b"okay\0".to_vec()),
+                ("memory-region", cell(0x1F4)),
+                ("width", cell(1280)),
+                ("height", cell(1024)),
+                ("stride", cell(8192)),
+                ("format", b"x8r8g8b8\0".to_vec()),
+            ] {
+                if let Some(value) = edit(name, value) {
+                    t.property(name, &value);
+                }
+            }
+            t.close();
+        }
+        t.close();
+        t.blob()
+    }
+
+    const ORIN: Description = Description {
+        base: 0x4_7DE0_0000,
+        size: 0x80_0000,
+        width: 1280,
+        height: 1024,
+        line_bytes: 8192,
+        format: "x8r8g8b8",
+    };
+    const SERVICE: Service = Service {
+        width: 1280,
+        height: 1024,
+        pixels_per_line: 2048,
+        format: 3,
+        base: 0,
+    };
+
+    fn find(blob: &[u8]) -> Result<Description<'_>, Refusal> {
+        Description::find(&Fdt::new(blob).ok_or(Refusal::NoNode)?)
+    }
+
+    #[test]
+    fn the_orins_framebuffer_is_found() {
+        assert_eq!(find(&orin(1, |_, v| Some(v))), Ok(ORIN));
+    }
+
+    #[test]
+    fn missing_disabled_and_doubled_nodes_are_refused() {
+        assert_eq!(find(&orin(0, |_, v| Some(v))), Err(Refusal::NoNode));
+        assert_eq!(find(&orin(2, |_, v| Some(v))), Err(Refusal::SeveralNodes));
+        for status in [&b"disabled\0"[..], b"", b"okayish\0"] {
+            let blob = orin(1, |n, v| {
+                Some(if n == "status" { status.to_vec() } else { v })
+            });
+            assert_eq!(find(&blob), Err(Refusal::NoNode));
+        }
+    }
+
+    #[test]
+    fn missing_and_malformed_properties_are_refused() {
+        for (name, bad) in [
+            ("width", "width"),
+            ("height", "height"),
+            ("stride", "stride"),
+            ("format", "format"),
+            ("memory-region", "address"),
+        ] {
+            let missing = orin(1, |n, v| (n != name).then_some(v));
+            assert_eq!(find(&missing), Err(Refusal::Property(bad)));
+            let short = orin(1, |n, v| Some(if n == name { v[..3].to_vec() } else { v }));
+            assert_eq!(find(&short), Err(Refusal::Property(bad)));
+        }
+        let not_text = orin(1, |n, v| {
+            Some(if n == "format" { vec![0xFF, 0] } else { v })
+        });
+        assert_eq!(find(&not_text), Err(Refusal::Property("format")));
+        let dangling = orin(1, |n, v| {
+            Some(if n == "memory-region" { vec![0; 4] } else { v })
+        });
+        assert_eq!(find(&dangling), Err(Refusal::Property("address")));
+    }
+
+    #[test]
+    fn a_tree_that_is_cut_off_gives_the_truth_or_nothing() {
+        let blob = orin(1, |_, v| Some(v));
+        for length in (0..blob.len()).step_by(if cfg!(miri) { 37 } else { 1 }) {
+            // As it is, and with a header that claims to be whole.
+            assert!(find(&blob[..length]).is_err());
+            let mut cut = blob[..length].to_vec();
+            if length >= 8 {
+                cut[4..8].copy_from_slice(&(length as u32).to_be_bytes());
+            }
+            assert!(find(&cut).is_ok_and(|d| d == ORIN) || find(&cut).is_err());
+        }
+    }
+
+    #[test]
+    fn what_agrees_is_accepted() {
+        let surface = ORIN.check(&SERVICE).unwrap();
+        assert_eq!(surface.bytes(), 0x80_0000);
+        let with_address = Service {
+            base: ORIN.base,
+            format: 1,
+            ..SERVICE
+        };
+        assert_eq!(ORIN.check(&with_address), Ok(surface));
+    }
+
+    #[test]
+    fn every_disagreement_is_refused() {
+        let service = |edit: fn(&mut Service)| {
+            let mut s = SERVICE;
+            edit(&mut s);
+            ORIN.check(&s).unwrap_err()
+        };
+        assert_eq!(service(|s| s.width = 1920), Refusal::Disagree("width"));
+        assert_eq!(service(|s| s.height = 1080), Refusal::Disagree("height"));
+        let line = Refusal::Disagree("line length");
+        assert_eq!(service(|s| s.pixels_per_line = 1280), line);
+        // Times four this would wrap around to the right value.
+        assert_eq!(service(|s| s.pixels_per_line = 2048 + (1 << 30)), line);
+        assert_eq!(service(|s| s.base = 4096), Refusal::Disagree("address"));
+        for format in [0, 2, 4] {
+            let mut s = SERVICE;
+            s.format = format;
+            assert_eq!(ORIN.check(&s), Err(Refusal::Disagree("pixel format")));
+        }
+    }
+
+    #[test]
+    fn descriptions_that_make_no_sense_are_refused() {
+        let check = |edit: fn(&mut Description)| {
+            let mut d = ORIN;
+            edit(&mut d);
+            let service = Service {
+                width: d.width,
+                height: d.height,
+                pixels_per_line: d.line_bytes / 4,
+                ..SERVICE
+            };
+            d.check(&service).unwrap_err()
+        };
+        use SurfaceError::*;
+        assert_eq!(check(|d| d.size -= 1), Refusal::Surface(TooSmall));
+        assert_eq!(check(|d| d.width = 0), Refusal::Surface(Empty));
+        assert_eq!(check(|d| d.line_bytes = 5116), Refusal::Surface(LineLength));
+        assert_eq!(
+            check(|d| d.format = "r5g6b5"),
+            Refusal::Surface(UnknownFormat)
+        );
+        assert_eq!(
+            check(|d| (d.line_bytes, d.size) = (1 << 20, 1 << 40)),
+            Refusal::Surface(LineLength)
+        );
+        assert_eq!(check(|d| d.base = 0), Refusal::Address);
+        assert_eq!(check(|d| d.base += 4), Refusal::Address);
+        assert_eq!(check(|d| d.base = (1 << 48) - 4096), Refusal::Address);
+        assert_eq!(check(|d| d.base = u64::MAX - 4095), Refusal::Address);
+    }
+
+    #[test]
+    fn memory_in_use_is_refused() {
+        let (base, size) = (0x8000_0000, 0x1_0000);
+        let check =
+            |kind, start, pages| check_unused(base, size, [(kind, start, pages)].into_iter());
+        // Loader (our image), boot services (page tables, stack),
+        // conventional (heap), runtime services, ACPI.
+        for kind in [1, 2, 3, 4, 5, 6, 7, 9, 10] {
+            for (start, pages) in [
+                (base, 16),
+                (base - 4096, 2),
+                (base + size - 4096, 100),
+                (base + 4096, 1),
+                (0, u64::MAX),
+            ] {
+                assert_eq!(check(kind, start, pages), Err(Refusal::InUse(kind, start)));
+            }
+            assert_eq!(check(kind, base - 4096, 1), Ok(()));
+            assert_eq!(check(kind, base + size, 1), Ok(()));
+        }
+        assert_eq!(check(0, base, 16), Ok(()));
+        let empty = check_unused(base, size, [].into_iter());
+        assert_eq!(empty, Err(Refusal::NoMemoryMap));
+        assert_eq!(check(11, base, 16), Ok(()));
+    }
+
+    #[test]
+    fn one_bad_page_is_enough() {
+        const DEVICE: u64 = 0xB00;
+        const NOT_CACHED: u64 = 0x44 << 56 | 0xB80;
+        // Fewer pages under Miri, which is slow.
+        let size = if cfg!(miri) { 0x1_0000 } else { ORIN.size };
+        let base = ORIN.base;
+        assert_eq!(check_pages(base, size, |va| va | DEVICE), Ok(()));
+        assert_eq!(check_pages(base, size, |va| va | NOT_CACHED), Ok(()));
+        for bad in [base, base + size / 2, base + size - 4096] {
+            let check =
+                |par: u64| check_pages(base, size, |va| if va == bad { par } else { va | DEVICE });
+            assert_eq!(check(0x80F), Err(Refusal::NotWritable(bad)));
+            assert_eq!(
+                check((bad + 4096) | DEVICE),
+                Err(Refusal::MappedElsewhere(bad))
+            );
+            // Write-back, write-through, and cached in one place only.
+            for cached in [0xFF, 0xBB, 0x4F, 0xF4] {
+                assert_eq!(check(cached << 56 | bad), Err(Refusal::Cached(bad)));
+            }
+        }
+    }
+}
+
+// ── Live panel ──────────────────────────────────────────────────────────
+
+mod live {
+    use super::super::panel::*;
+    use super::*;
+    use crate::thermal::{Reading, Rotation, Unknown};
+
+    const NOTE: &str = "Console continues on serial, 115200 8N1";
+    const FACTS: Facts = Facts {
+        status: Status::Running,
+        uptime_s: 59,
+        temperature: Some(Reading::Known(36_040, 0)),
+        fan: Fan::Full(Rotation::Turning, Some(6247)),
+    };
+
+    struct Screen {
+        size: (i32, i32),
+        pixels: Vec<u32>,
+        written: usize,
+    }
+
+    impl Screen {
+        fn put(&mut self, tile: &Tile) {
+            let area = tile.area();
+            let screen = Area::new(0, 0, self.size.0, self.size.1);
+            assert_eq!(area.within(&screen), Some(area));
+            for (i, &pixel) in (0..).zip(tile.pixels()) {
+                let (x, y) = (area.x + i % area.width, area.y + i / area.width);
+                self.pixels[(y * self.size.0 + x) as usize] = pixel;
+                self.written += 1;
+            }
+        }
+    }
+
+    fn start(size: (i32, i32), machine: &str) -> (Screen, Panel) {
+        let rows = rows_before("0.2.1", machine);
+        let picture = Picture {
+            rows: &rows,
+            note: NOTE,
+        };
+        let layout = Layout::new(size.0 as u32, size.1 as u32, &picture).unwrap();
+        let all = Area::new(0, 0, size.0, size.1);
+        let screen = Screen {
+            size,
+            pixels: draw(all, |t| layout.draw(&picture, t)),
+            written: 0,
+        };
+        (screen, Panel::new(layout))
+    }
+
+    /// The same picture drawn at once.
+    fn expected(size: (i32, i32), machine: &str, values: [&str; 4]) -> Vec<u32> {
+        let labels = [
+            "Version",
+            "Machine",
+            "Status",
+            "Uptime",
+            "Temperature",
+            "Fan",
+        ];
+        let values = [&["0.2.1", machine], &values[..]].concat();
+        let rows: Vec<Row> = labels
+            .iter()
+            .zip(values)
+            .map(|(label, value)| Row { label, value })
+            .collect();
+        let picture = Picture {
+            rows: &rows,
+            note: NOTE,
+        };
+        let layout = Layout::new(size.0 as u32, size.1 as u32, &picture).unwrap();
+        draw(Area::new(0, 0, size.0, size.1), |t| {
+            layout.draw(&picture, t)
+        })
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "whole screens are too slow")]
+    fn the_panel_looks_like_the_picture_drawn_at_once() {
+        let long = "NVIDIA Jetson Orin NX Engineering Reference Developer Kit";
+        for (size, machine) in [((1280, 1024), long), ((640, 480), "x"), ((800, 600), long)] {
+            let (mut screen, mut panel) = start(size, machine);
+            // A buffer smaller than a character.
+            let mut buffer = vec![0; 100];
+            panel.update(&FACTS, &mut buffer, |t| screen.put(t));
+            let first = ["running", "0:00:59", "36.0 C", "full, 6247 rpm"];
+            assert!(screen.pixels == expected(size, machine, first));
+
+            let later = Facts {
+                status: Status::NoWork,
+                uptime_s: 36_000,
+                temperature: Some(Reading::Unknown(Unknown::TooOld)),
+                fan: Fan::Full(Rotation::Stopped, Some(0)),
+            };
+            panel.update(&later, &mut buffer, |t| screen.put(t));
+            let then = ["no work accepted", "10:00:00", "unknown", "NOT TURNING"];
+            assert!(screen.pixels == expected(size, machine, then));
+        }
+    }
+
+    #[test]
+    fn only_changed_characters_are_drawn() {
+        let rows = rows_before("0.2.1", "x");
+        let picture = Picture {
+            rows: &rows,
+            note: NOTE,
+        };
+        let mut panel = Panel::new(Layout::new(640, 480, &picture).unwrap());
+        // What is below the panel does not matter here.
+        let mut screen = Screen {
+            size: (640, 480),
+            pixels: vec![0; 640 * 480],
+            written: 0,
+        };
+        let mut buffer = vec![0; 128];
+        panel.update(&FACTS, &mut buffer, |t| screen.put(t));
+        screen.written = 0;
+        panel.update(&FACTS, &mut buffer, |t| screen.put(t));
+        assert_eq!(screen.written, 0);
+        // 0:00:59 to 0:01:00 changes three digits.
+        let next = Facts {
+            uptime_s: 60,
+            ..FACTS
+        };
+        panel.update(&next, &mut buffer, |t| screen.put(t));
+        assert_eq!(screen.written, 3 * 8 * 16);
+    }
+
+    #[test]
+    fn no_value_is_cut_off_and_none_is_invented() {
+        use Rotation::*;
+        let text = |facts: Facts| {
+            facts
+                .lines()
+                .map(|l| String::from(core::str::from_utf8(&l).unwrap().trim_end()))
+        };
+        let with = |temperature, fan| {
+            let [_, _, t, f] = text(Facts {
+                temperature,
+                fan,
+                ..FACTS
+            });
+            (t, f)
+        };
+        let pair = |a: &str, b: &str| (String::from(a), String::from(b));
+        assert_eq!(
+            with(None, Fan::NotMonitored),
+            pair("not monitored", "not monitored")
+        );
+        for why in [Unknown::TooOld, Unknown::Implausible, Unknown::NotSupplied] {
+            let unknown = Some(Reading::Unknown(why));
+            assert_eq!(
+                with(unknown, Fan::Full(Stopped, None)),
+                pair("unknown", "NOT TURNING")
+            );
+        }
+        assert_eq!(
+            with(Some(Reading::Known(-5_250, 0)), Fan::Full(NotChecked, None)),
+            pair("-5.2 C", "full, unchecked")
+        );
+        assert_eq!(
+            with(
+                Some(Reading::Known(104_990, 0)),
+                Fan::Full(Turning, Some(99_999))
+            ),
+            pair("104.9 C", "full, 99999 rpm")
+        );
+        assert_eq!(with(None, Fan::Full(Turning, None)).1, "full");
+        let status = |status| text(Facts { status, ..FACTS })[0].clone();
+        assert_eq!(status(Status::NoWork), "no work accepted");
+        assert_eq!(status(Status::Stopped), "STOPPED");
+        // Ten years.
+        let uptime_s = 315_360_000 + 61;
+        assert_eq!(text(Facts { uptime_s, ..FACTS })[1], "87600:01:01");
+    }
+}
