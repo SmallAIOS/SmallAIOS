@@ -13,6 +13,7 @@ use smallaios_kernel::work_gate::Reason;
 use super::access::{Powered, Window};
 use super::acr_files::tests::StandIns;
 use super::acr_simulator::Gsp;
+use super::netlist::Netlist;
 use super::region::{self, tests::lend};
 use super::regs;
 use super::simulator::Event::{self, Announced, Cleaned, Flushed, Read, Said, Wrote};
@@ -242,9 +243,10 @@ fn a_good_run_does_exactly_this() {
     wanted.push(START);
     wanted.extend(reads(&[0x11_165c; 5]));
     wanted.extend(reads(&[0x11_1388; 6]));
+    wanted.extend(FLAGS);
     wanted.extend(reads(&[
-        0x11_0040, 0x11_0044, 0x11_0878, 0x10_a7b0, 0x11_00f4, 0x11_0600, 0x11_0604, 0x11_0608,
-        0x11_060c, 0x11_0610,
+        0x11_0040, 0x11_0044, 0x11_0878, 0x10_a7b0, 0x11_00f4, 0x10_b388, 0x10_b65c, 0x10_a0f4,
+        0x11_0600, 0x11_0604, 0x11_0608, 0x11_060c, 0x11_0610,
     ]));
     wanted.extend(FLAGS);
     for offset in [0x7_0000, 0x7_0010, 0x7_0000] {
@@ -283,7 +285,10 @@ fn a_good_run_does_exactly_this() {
     // And all of it again, and the guards, after the last flush.
     assert_eq!(cleaned(&events[first..last]), []);
     assert_eq!(cleaned(&events[last..])[..4], ranges);
-    assert_eq!(cleaned(&events[last..]).len(), 6);
+    // Those once in the step, and once more after it.
+    let after = &cleaned(&events[last..])[4..];
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[..2], after[2..]);
 }
 
 #[test]
@@ -313,7 +318,9 @@ fn what_a_good_run_says() {
         ">> start ACR: write 0x111388. From here closed code runs on the GPU",
         "GSP boot ROM result: 0x3 after ",
         "GSP core: 0x10 after ",
+        "flags left by ACR: ring 0x0 0x0, bus 0x0",
         "ACR has stopped: mailboxes 0x0 0x",
+        "PMU after ACR: core 0x0, boot ROM 0x0, state 0x0",
         "0x110600 GSP memory access: 0x00000005, system memory through the CPU's caches, physical",
         ">> write 0x070000, 0x070010 and the first again",
         "our copy of the image is unchanged",
@@ -414,7 +421,11 @@ fn an_error_answer_is_never_a_result() {
 #[test]
 fn every_wait_has_its_end() {
     let flush = "memory flush at 0x070000 did not get there in time";
-    no_start(&gsp(|gsp| gsp.flush_busy = EVER), flush);
+    let result = gsp(|gsp| gsp.flush_busy = EVER);
+    no_start(&result, flush);
+    let looks = flush_looks(&result.0, 0x7_0000);
+    assert_eq!(looks.len(), 2000);
+    assert!(looks[1999] - looks[0] >= 9995, "{looks:?}");
     let state = "GSP state at 0x1100f4 did not get there in 100 ms: ";
     no_start(
         &gsp(|gsp| gsp.silent = EVER),
@@ -433,10 +444,35 @@ fn every_wait_has_its_end() {
     );
     has(&result.0, "A program that was started may still be running");
 
+    // Running is anything without the bit for halted.
+    for value in [0x80, 0x1, 0xffff_ffef] {
+        let result = gsp(|gsp| {
+            gsp.halt = EVER;
+            gsp.not_yet[1] = value;
+        });
+        let why = format!(
+            "GSP core at 0x111388 did not get there in 3000 ms: its last value is {value:#x}"
+        );
+        after_start(&result, &why);
+    }
+    for value in [0x90, 0xffff_ffdf] {
+        passed(&gsp(|gsp| gsp.stopped = value));
+    }
+
     // While it waits, the temperature monitor gets its turns.
     let looks = &result.0.boundaries;
     let gaps = looks.windows(2).map(|pair| pair[1] - pair[0]);
     assert!(gaps.max().unwrap() < SECOND / 10);
+}
+
+/// When the register of a flush was read.
+fn flush_looks(board: &Orin, register: u32) -> Vec<u64> {
+    let events: Vec<_> = board.events().into_iter().filter(is_access).collect();
+    let chip = board.chip.borrow();
+    assert_eq!(events.len(), chip.times.len());
+    let looks = events.iter().zip(&chip.times);
+    let looks = looks.filter(|(event, _)| **event == Read(register));
+    looks.map(|(_, time)| *time).collect()
 }
 
 /// The value that comes with the very last look counts, and is called late.
@@ -467,9 +503,22 @@ fn after_the_limit_there_is_one_more_look() {
 #[test]
 fn the_boot_roms_answer() {
     let refused = "the boot ROM did not accept the signed loader, result 0x";
-    after_start(&gsp(|gsp| gsp.results = [0, 2]), refused);
-    after_start(&gsp(|gsp| gsp.results = [0, 0x8002]), refused);
-    after_start(&gsp(|gsp| gsp.results = [0x4002, 0x8002]), refused);
+    // A new failure ends the wait at once.
+    for results in [[0, 2], [0, 0x8002], [0x4002, 0x8002]] {
+        let result = gsp(|gsp| gsp.results = results);
+        after_start(&result, refused);
+        let text = result.0.text();
+        let mut lines = text.lines();
+        let line = lines.find(|l| l.starts_with("GSP boot ROM result: "));
+        let line = line.expect("no line about the boot ROM");
+        let (_, rest) = line.split_once(" after ").unwrap();
+        let (took, late) = rest.split_once(" us").unwrap();
+        assert!(took.parse::<u32>().unwrap() < 100_000 && late.is_empty());
+    }
+    // More bits than the two change nothing. And what looks like a pass from
+    // before the start, but is an error answer, is none.
+    passed(&gsp(|gsp| gsp.results = [0, 0x4003]));
+    passed(&gsp(|gsp| gsp.results = [0xbadf_0003, 3]));
     // The same word as before the start: only believed at the end.
     let result = gsp(|gsp| gsp.results = [2, 2]);
     after_start(&result, refused);
@@ -529,16 +578,13 @@ fn errors_of_the_gsps_memories_and_the_pmus_bus() {
         } else {
             passed(&result);
         }
+        // NVIDIA's driver takes no bit here, known or not.
         let result = gsp(|gsp| gsp.after.push((0x10_a7b0, 1 << bit)));
-        if [0, 1, 2, 3, 30, 31].contains(&bit) {
-            let why = format!(
-                "the PMU had a bus error, {:#x}, and 0x0 before",
-                1u32 << bit
-            );
-            after_start(&result, &why);
-        } else {
-            passed(&result);
-        }
+        let why = format!(
+            "the PMU had a bus error, {:#x}, and 0x0 before",
+            1u32 << bit
+        );
+        after_start(&result, &why);
     }
     after_start(
         &value(0x11_0878, 0x100),
@@ -548,12 +594,138 @@ fn errors_of_the_gsps_memories_and_the_pmus_bus() {
     let result = value(0x10_a7b0, 4);
     passed(&result);
     has(&result.0, "bus error 0x4");
-    let result = value(0x10_a7b0, 0xbadf_1100);
-    passed(&result);
-    has(
-        &result.0,
-        "NOTE: whether the PMU had a bus error is not known",
-    );
+    passed(&with(|chip| {
+        chip.values.push((0x10_a7b0, 4));
+        chip.gsp.as_mut().unwrap().after.push((0x10_a7b0, 4));
+    }));
+    let result = with(|chip| {
+        chip.values.push((0x10_a7b0, 4));
+        chip.bad_read = Some((bus_error_read(1), 0x104));
+    });
+    after_start(&result, "the PMU had a bus error, 0x104, and 0x4 before");
+    // No answer: before and after, only after, only before. And then an error
+    // after it may be old or new.
+    let unknown = "NOTE: whether the PMU had a bus error is not known";
+    for result in [
+        value(0x10_a7b0, 0xbadf_1100),
+        gsp(|gsp| gsp.after.push((0x10_a7b0, 0xbadf_1100))),
+        with(|chip| chip.bad_read = Some((bus_error_read(0), 0xbadf_1100))),
+        with(|chip| {
+            chip.values.push((0x10_a7b0, 4));
+            chip.bad_read = Some((bus_error_read(0), 0xbadf_1100));
+        }),
+    ] {
+        passed(&result);
+        has(&result.0, unknown);
+    }
+    has_not(&go(|_| {}).0, unknown);
+}
+
+/// Which of all reads in a good run is that of the PMU's bus error, before the
+/// start or after it.
+fn bus_error_read(which: usize) -> usize {
+    let events = go(|_| {}).0.events();
+    let reads = events.iter().filter(|e| matches!(e, Read(_)));
+    let mut ours = (1..).zip(reads).filter(|(_, e)| **e == Read(0x10_a7b0));
+    ours.nth(which).unwrap().0
+}
+
+/// Whether ACR starts the PMU's program is not known, so a change is told.
+#[test]
+fn a_change_of_the_pmu_is_told_after_a_success() {
+    let note = "NOTE: THE PMU IS NOT AS BEFORE. NVIDIA's program may be running on it";
+    has_not(&go(|_| {}).0, note);
+    for (register, value) in [
+        (0x10_b388, 0x80),
+        (0x10_b65c, 3),
+        (0x10_a0f4, 0x2000),
+        (0x10_b65c, 0xbadf_0003),
+    ] {
+        let result = gsp(|gsp| gsp.after.push((register, value)));
+        passed_with(&result, note);
+        has(&result.0, "PMU after ACR: core ");
+        has(&result.0, &format!("{value:#x}"));
+    }
+}
+
+/// A read of ours that is refused must not hide what ACR was refused.
+#[test]
+fn what_acr_left_is_read_first() {
+    let changes: [fn(&mut Gsp); 4] = [
+        |gsp| gsp.report = Some([0x1b, 0]),
+        |gsp| gsp.halt = EVER,
+        |gsp| gsp.results = [0, 2],
+        |_| {},
+    ];
+    for change in changes {
+        let (board, end) = with(|chip| {
+            // The refusal comes with the start, and stands for one of ACR's.
+            chip.refuse.push((0x11_1388, [0x100, 0, 0]));
+            change(chip.gsp.as_mut().unwrap());
+        });
+        has(
+            &board,
+            "flags left by ACR: ring 0x100 0x0, bus 0x0\nthe system part refused 0x111388, code",
+        );
+        let accesses = accesses(&board);
+        let start = accesses.iter().position(|e| *e == START).unwrap();
+        let waits = [Read(0x11_165c), Read(0x11_1388)];
+        let mut after = accesses[start + 1..]
+            .iter()
+            .skip_while(|e| waits.contains(e));
+        for wanted in FLAGS.iter().chain(&reads_of_refusal()) {
+            assert_eq!(after.next(), Some(wanted));
+        }
+        if end == End::RunOn {
+            has(&board, "NOTE: flags were set, and are cleared now");
+        }
+    }
+}
+
+fn reads_of_refusal() -> [Event; 2] {
+    [Read(0x12_2120), Read(0x12_212c)]
+}
+
+/// In one boot nobody can look at the note of step 3 before step 4.
+#[test]
+fn it_is_not_started_after_a_step_3_that_was_not_clean() {
+    for bit in 0..5 {
+        let result = with(|chip| chip.flags_by_reset = [1 << bit, 0, 0]);
+        has(&result.0, "NOT A CLEAN PASS");
+        let why = "the signed loader: it is not started, because step 3 was not a clean pass";
+        no_start(&result, why);
+        assert!(!accesses(&result.0).iter().any(|e| matches!(e, Wrote(..))));
+    }
+    // A refusal that the reset left is none.
+    passed(&with(|chip| chip.flags_by_reset = [0x100, 1, 8]));
+}
+
+/// All of it together has a limit, too.
+#[test]
+fn the_step_takes_ten_seconds_at_most() {
+    let (board, _) = go(|_| {});
+    let begin = {
+        let before = board.events().len() - step_4(&board).len();
+        let accesses = board.events()[..before]
+            .iter()
+            .filter(|e| is_access(e))
+            .count();
+        // The last access of step 3.
+        board.chip.borrow().times[accesses - 1]
+    };
+    // Those in the last look at the image are not judged.
+    let judged = board.boundaries.iter().filter(|t| **t > begin).count() as u64 - 4;
+    for (all_ms, fits) in [(9_500, true), (10_100, false)] {
+        let result = go(|board| {
+            board.boundary_slow_from = begin + 1;
+            board.boundary_takes = all_ms * 1000 / judged;
+        });
+        if fits {
+            passed(&result);
+        } else {
+            after_start(&result, "it took longer than 10000 ms");
+        }
+    }
 }
 
 #[test]
@@ -572,6 +744,9 @@ fn it_is_not_started_on_a_chip_that_is_not_ready() {
         ),
         (0x10_a3c0, 1, away),
         (0x10_a3c0, 0xbadf_1201, away),
+        // Without the bit for "in reset".
+        (0x10_a3c0, 0xbadf_5040, away),
+        (0x10_a3c0, 0xbad0_0000, away),
         (0x10_a0f4, 0xbadf_1201, away),
         (0x10_a0f4, EVER, away),
         (
@@ -582,6 +757,11 @@ fn it_is_not_started_on_a_chip_that_is_not_ready() {
         (
             0x10_b65c,
             3,
+            "the signed loader: the PMU's core was started already",
+        ),
+        (
+            0x10_b65c,
+            0x4003,
             "the signed loader: the PMU's core was started already",
         ),
         // 128 KiB of it, and 256 bytes less than the image.
@@ -635,14 +815,20 @@ fn it_is_not_started_on_a_chip_that_is_not_ready() {
     ] {
         no_start(&value(offset, bad), why);
     }
-    // Locked, the result is the boot ROM's of the unlocked core, or no answer.
-    for (offset, value) in [(0x10_a0f4, 0x2000), (0x10_a0f4, 0)] {
-        let result = with(|chip| {
-            chip.values.push((offset, value));
-            let boot = if value == 0 { 0xbadf_0003 } else { 3 };
-            chip.values.push((0x10_b65c, boot));
-        });
+    // A pass counts whether the PMU is locked or not.
+    let locked = with(|chip| chip.values.extend([(0x10_a0f4, 0x2000), (0x10_b65c, 3)]));
+    no_start(
+        &locked,
+        "the signed loader: the PMU's core was started already",
+    );
+    passed(&value(0x10_a0f4, 0x2000));
+    // An error answer is no pass. And after a failure no program runs there.
+    let note = "NOTE: the PMU does not say whether its core was started";
+    passed_with(&value(0x10_b65c, 0xbadf_0003), note);
+    for boot in [1, 2] {
+        let result = value(0x10_b65c, boot);
         passed(&result);
+        has_not(&result.0, note);
     }
 }
 
@@ -708,35 +894,51 @@ fn flags_after_a_success() {
 fn what_acr_writes_to_our_memory_is_found() {
     const PAGE: u64 = 4096;
     let image = 3 * PAGE;
-    // Its own copy may change: that is told.
-    let result = gsp(|gsp| gsp.writes = vec![image + 20, image + 0x41000]);
-    passed_with(
-        &result,
-        "NOTE: our copy of the image has changed, first image, byte 20: ",
+    // Its own copy may change: that is told, of each piece, and the states
+    // hide nothing.
+    let states =
+        "NOTE: the states in our copy of the image have changed: PMU 0x0, GPCCS 0x1, FECS 0x1";
+    let result = gsp(|gsp| gsp.writes = vec![image + 20]);
+    passed_with(&result, states);
+    has_not(&result.0, "our copy has changed");
+    has_not(&result.0, "our copy of the image is unchanged");
+    let changes = vec![image + 20, image + 0x41000, image + 67 * PAGE + 8];
+    let result = gsp(|gsp| gsp.writes = changes);
+    passed_with(&result, states);
+    has(
+        &result.0,
+        "NOTE: our copy has changed, first image, byte 266240: ",
     );
-    has(&result.0, "States: PMU 0x0, GPCCS 0x1, FECS 0x1");
-    let result = gsp(|gsp| gsp.writes = vec![image + 67 * PAGE + 8]);
-    passed_with(
-        &result,
-        "NOTE: our copy of the image has changed, first descriptor, byte 8: ",
+    has(
+        &result.0,
+        "NOTE: our copy has changed, first descriptor, byte 8: ",
     );
+    has_not(&result.0, "our copy of the image is unchanged");
 
-    // Nobody was given the rest.
+    // Nobody was given the rest, and that begins right behind the image, also
+    // if a state was changed. The full report comes with it.
     let behind = image + 68 * PAGE;
-    for at in [behind, behind + (4 << 20) - 1] {
-        let (board, end) = gsp(|gsp| gsp.writes = vec![at]);
-        assert_eq!(end, STRAY);
-        has(
-            &board,
-            "GPU step 4 of 4 FAILED: memory that nobody was given has changed, first at",
-        );
-        has(&board, "CUT THE POWER AT ONCE");
+    let nobodys = "memory that nobody was given has changed, first at";
+    for at in [
+        image + 0x41100,
+        image + 0x41800,
+        image + 66 * PAGE + 60,
+        image + 67 * PAGE + 2000,
+        behind,
+        behind + (4 << 20) - 1,
+    ] {
+        let result = gsp(|gsp| gsp.writes = vec![image + 20, at]);
+        failed(&result, nobodys, STRAY, 1);
+        has_not(&result.0, "behind the image are unchanged");
+        has(&result.0, "guard bands unchanged");
     }
     let guard = gsp(|gsp| gsp.writes = vec![region::SIZE + 5]);
-    assert_eq!(guard.1, STRAY);
-    has(&guard.0, "GPU step 4 of 4 FAILED: a guard band has changed");
-    has(&guard.0, "CUT THE POWER AT ONCE");
+    failed(&guard, "a guard band has changed", STRAY, 1);
     has_not(&guard.0, "step 4 of 4 done");
+    has_not(&guard.0, "guard bands unchanged\nGPU step 4");
+    let both = gsp(|gsp| gsp.writes = vec![behind, region::SIZE + 5]);
+    failed(&both, nobodys, STRAY, 1);
+    has(&both.0, "also: a guard band has changed");
 
     // After a failure, too.
     let result = gsp(|gsp| {
@@ -754,36 +956,45 @@ fn passed_with(result: &(Orin, End), note: &str) {
 
 #[test]
 fn without_the_last_flush_nothing_is_known() {
-    // Whatever ACR said: a pass, or not.
+    // Whatever ACR said: a pass, or not. And whichever of the three it is.
+    let memory = "memory flush at 0x070000 did not get there in time";
+    let cache = "flush of the GPU's cache at 0x070010 did not get there in time";
     for report in [[0, 0], [0x66, 0]] {
-        let result = gsp(|gsp| {
-            gsp.report = Some(report);
-            gsp.flush_busy_after = EVER;
-            gsp.writes = vec![region::SIZE + 5];
-        });
-        let (board, end) = &result;
-        assert_eq!(*end, NOT_WRITTEN);
-        has(
-            board,
-            "guards and image NOT KNOWN: the GPU may still hold what it wrote",
-        );
-        has_not(board, "step 4 of 4 done");
-        assert!(!step_text(&board.text()).contains("unchanged"));
-        has(board, "CUT THE POWER AT ONCE");
-        if report[0] == 0 {
-            has(board, "GPU step 4 of 4 FAILED: memory flush at 0x070000");
-        } else {
-            failed(
-                &result,
-                "the signed loader reports error 0x66",
-                NOT_WRITTEN,
-                1,
-            );
+        for (busy, why) in [
+            ([EVER, 2, 2], memory),
+            ([2, EVER, 2], cache),
+            ([2, 2, EVER], memory),
+        ] {
+            let result = gsp(|gsp| {
+                gsp.report = Some(report);
+                gsp.flush_busy_after = busy;
+                gsp.writes = vec![region::SIZE + 5];
+            });
             has(
-                board,
-                "also: memory flush at 0x070000 did not get there in time",
+                &result.0,
+                "guards and image NOT KNOWN: the GPU may still hold what it wrote",
             );
+            has_not(&result.0, "step 4 of 4 done");
+            if report[0] == 0 {
+                failed(&result, why, NOT_WRITTEN, 1);
+            } else {
+                let acr = "the signed loader reports error 0x66";
+                failed(&result, acr, NOT_WRITTEN, 1);
+                has(&result.0, &format!("also: {why}"));
+            }
         }
+    }
+    // Either bit means "not yet", and an error answer says nothing.
+    for (stuck, why) in [
+        (1, cache),
+        (2, cache),
+        (3, cache),
+        (
+            0xbadf_1201,
+            "flush of the GPU's cache at 0x070010 does not answer",
+        ),
+    ] {
+        failed(&value(0x7_0010, stuck), why, NOT_WRITTEN, 1);
     }
 }
 
@@ -938,6 +1149,10 @@ fn nothing_gets_past_the_list() {
             let no = Err(Failure::NotListed(register));
             assert_eq!(window.read_unjudged(register), no);
         }
+        // Nor a register list, however good.
+        let netlist = Netlist::parse(files()[0].1).unwrap();
+        let no = Err(Failure::BadEntry(48, 0));
+        assert_eq!(window.write_entry(&netlist.lists[0], 0), no);
         assert_eq!(chip.borrow().reads_and_writes, before);
     };
     let (_, end) = go_and(|_| {}, then);

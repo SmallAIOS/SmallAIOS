@@ -230,6 +230,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 | Cache set-up, 0x17e39c bits 7 and 29, and the cache's interrupt enables | NVIDIA says the cache set-up must come before ACR. Both projects pass without it |
 | Performance monitor, stays in reset | NVIDIA takes it out |
 | 0xcc8c, a time stamp setting | Not needed as far as we know |
+| Clock gating of the GSP: 0x110134, 0x110674, 0x110e28, 0x11083c | NVIDIA writes them right after the reset of the GSP, so inside step 4. SLM-OS passes ACR before it writes them. The same goes for the clock gating of other units |
 | Channel unit (FIFO) and runlists | NVIDIA sets them up before ACR; nothing says that ACR needs them. Step 6 |
 | Runlist + 0x300 and + 0x28 | Belong to step 6 |
 | Engine clock control set to "run" | We only look at it. If the graphics engine's clock is stopped, step 3 ends before its first write |
@@ -245,15 +246,19 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **The PMU must be awake, and we do not wake it.** ACR reaches into the PMU. NVIDIA's driver writes nothing to the PMU before ACR on this path, and does not say that it relies on it being out of reset (`sources.md`, "The PMU before ACR"). So step 4 reads its reset and state first. If it is in reset or silent, ACR is not started, and the failure says so. Adding a write to the PMU would then be a decision of its own.
 
+**Is the PMU's program running after a pass?** The sources disagree (`sources.md`, "The PMU after ACR"). So after ACR has halted the kernel reads the PMU's core, boot ROM result and state again and prints them. If one differs from before the start, serial says `THE PMU IS NOT AS BEFORE`. That is no failure, but then closed code may be running that nobody has given its arguments, and guards and image are not looked at again. *Until the owner decides otherwise,* the person at the board cuts the power right after `done` in that case, and does not let it run on.
+
+**Not after an unclean step 3.** Step 3 passes over a ring fault that the reset may have left, and says `NOT A CLEAN PASS`. Somebody has to look at that before closed code runs, and within one boot nobody can. So step 4 changes nothing, prints its report, and the board switches off.
+
 **An error answer is never a result.** While a core runs or is locked, its registers may read 0xbadfxxxx, whose last bits can look like "passed" or "halted". The wait counts such answers as "not yet", never looks at a bit of them, and prints how many there were. It looks once more after its limit and calls that value late. A failure word that was there before the start is believed only at the limit; a pass that was there before the start ends the step.
 
-**Refused writes come before curiosity.** Between the first mailbox write and the look at the error flags only the mailboxes and the data pointer are read, which prove a write. A refused read would look like a refused write. If any write was refused, ACR is not started.
+**Refused writes come before curiosity.** Between the first mailbox write and the look at the error flags only the mailboxes and the data pointer are read, which prove a write. A refused read would look like a refused write. If any write was refused, ACR is not started. After the halt or the end of a wait the flags and the refused address are printed before anything else is read, for the same reason: they are the best trace of what ACR could not reach.
 
-**A pass** is: boot ROM passed, core halted, mailbox 0 at zero, no memory error of the GSP, no new bus error of the PMU, no fault of the ring, the GPU's cache written back, guards unchanged, and the 4 MiB behind our image still zero. If our copy of the image changed, that is a finding, not a failure: ACR may write its states back.
+**A pass** is: boot ROM passed, core halted, mailbox 0 at zero, no memory error of the GSP, no new bit in the PMU's bus error register, known or not, no fault of the ring, the GPU's cache written back, guards unchanged, and the 4 MiB behind our image still zero. The zeros behind the image and the two descriptors, up to the end of their pages, count as such memory, too. If our copy of the image itself changed, that is a finding, not a failure: ACR may write its states back. The states are compared apart from the rest and each piece by itself, so that one change does not hide another.
 
 **What the GPU wrote may still be in its cache.** So after every start, also after a failure or a timeout, come 0x70000, 0x70010 and 0x70000, NVIDIA's order, then the CPU's clean and invalidate, and only then the look at guards and image. If a flush does not finish, serial says `guards and image NOT KNOWN`, and that is no pass.
 
-**The report** after a failure has no reason that skips it: also a closed work gate or the end of the time. It only reads. The registers we know best come first and those never read on this board last, each with its own line, and all is sent after each group. Between the groups and in the check of the image the temperature monitor gets its turn; if that one switches the board off, it wins.
+**The report** after a failure has no reason that skips it: also a closed work gate, the end of the time, a flush that does not finish, or a stray write found after a good result. It only reads. The registers we know best come first and those never read on this board last, each with its own line, and all is sent after each group. Between the groups and in the check of the image the temperature monitor gets its turn; if that one switches the board off, it wins.
 
 **The end.** Every failure switches the board off. If it stays on, closed code may still be running with addresses of ours: the power must be cut at once, and the last line on serial says so. The next visit needs a real cold start, also after a passed step 4.
 

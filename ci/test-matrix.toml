@@ -116,7 +116,7 @@ min_tests = 470
 name = "orin-gpu"
 crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
 features = ["smallaios-arch-nvidia/tegra234"]
-min_tests = 1088
+min_tests = 1095
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist

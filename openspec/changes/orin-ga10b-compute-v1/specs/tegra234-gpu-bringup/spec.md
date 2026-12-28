@@ -184,7 +184,7 @@ The kernel SHALL run the signed loader first, and go on only if its boot ROM rep
 - **THEN** the kernel reads and acknowledges it, so that the program does not stall
 
 ### Requirement: The signed loader is started once in a boot
-The kernel SHALL start the signed loader at most once in a boot, whether it succeeds, fails or does not end. It SHALL NOT start it if the PMU is in reset or does not answer, if the PMU's core was started before, or if a write was refused while the loader was handed over.
+The kernel SHALL start the signed loader at most once in a boot, whether it succeeds, fails or does not end. It SHALL NOT start it if the PMU is in reset or does not answer, if the PMU's core was started before, if a write was refused while the loader was handed over, or if step 3 of the same boot was not a clean pass.
 
 #### Scenario: The steps are run again
 - **WHEN** the steps are run a second time in the same boot
@@ -193,6 +193,14 @@ The kernel SHALL start the signed loader at most once in a boot, whether it succ
 #### Scenario: PMU in reset
 - **WHEN** the PMU's reset register says that it is held
 - **THEN** serial says so, nothing of the PMU is written, the loader is not started, and the board switches off
+
+#### Scenario: Step 3 was not a clean pass
+- **WHEN** the ring had a fault up to the reset in step 3 and the limit is 4
+- **THEN** step 4 changes nothing, the loader is not started, and the board switches off
+
+#### Scenario: PMU after a pass
+- **WHEN** the loader has passed and the PMU's core, boot ROM result or state is not as before the start
+- **THEN** serial shows all three and says that a program may be running on the PMU
 
 ### Requirement: The loader's image is checked in memory before it is used
 A check that shares no value with the builder SHALL read the finished image and both descriptors from memory. Every byte SHALL be what the firmware files and the documented layout say, or zero. Without this check the loader SHALL NOT be started.
@@ -221,7 +229,11 @@ After every start of the signed loader, however it ended, the kernel SHALL have 
 - **THEN** serial names its address, the step fails, and the board switches off
 
 ### Requirement: A failed loader leaves a full report
-After any failure in step 4 the kernel SHALL print the state of GSP, PMU, register ring and memory unit by reads only, also when no more work is permitted. The temperature check SHALL go on meanwhile.
+After any failure in step 4 the kernel SHALL print the state of GSP, PMU, register ring and memory unit by reads only, also when no more work is permitted, and also when the loader passed and only the look at memory failed. Once the loader has halted or its time is over, the error flags and the refused address SHALL be read before any other register. The temperature check SHALL go on meanwhile.
+
+#### Scenario: Stray write after a good result
+- **WHEN** the loader reports success and a guard band has changed
+- **THEN** the report is printed before the board switches off
 
 #### Scenario: Too hot while the loader runs
 - **WHEN** the work gate closes while the kernel waits for the loader

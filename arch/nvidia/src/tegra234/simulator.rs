@@ -109,6 +109,8 @@ pub struct Chip {
     pub ring_busy: u32,
     pub temperatures: Vec<u64>,
     pub reads_and_writes: usize,
+    /// When each of them was.
+    pub times: Vec<u64>,
     power: bool,
     clocks: Vec<u32>,
     rates: Vec<(u32, u64)>,
@@ -356,6 +358,7 @@ impl Chip {
     fn count(&mut self, offset: u32) {
         self.must_be_awake(offset);
         self.reads_and_writes += 1;
+        self.times.push(self.time);
         if let Some((at, address)) = self.stray {
             if at == self.reads_and_writes {
                 self.strayed.push(address);
@@ -587,6 +590,8 @@ pub struct Orin {
     pub refuse_at: Option<(u64, Reason)>,
     /// Time each boundary takes, for the total limits.
     pub boundary_takes: u64,
+    /// From this time on.
+    pub boundary_slow_from: u64,
     pub boundaries: Vec<u64>,
 }
 
@@ -600,6 +605,7 @@ impl Orin {
             ring_busy: 3,
             temperatures: Vec::new(),
             reads_and_writes: 0,
+            times: Vec::new(),
             power: false,
             clocks: Vec::new(),
             rates: Vec::new(),
@@ -680,6 +686,7 @@ impl Orin {
             stop_at: None,
             refuse_at: None,
             boundary_takes: 0,
+            boundary_slow_from: 0,
             boundaries: Vec::new(),
         }
     }
@@ -782,7 +789,9 @@ impl Board for Orin {
             let mut chip = self.chip.borrow_mut();
             // It may print and take its time, and the GPC is held for 20 us.
             assert_ne!(chip.engines & 1 << 12, 0, "a boundary during the reset");
-            chip.time += self.boundary_takes;
+            if chip.time >= self.boundary_slow_from {
+                chip.time += self.boundary_takes;
+            }
             chip.time
         };
         self.boundaries.push(now);

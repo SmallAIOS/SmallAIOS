@@ -707,7 +707,7 @@ It should take about two seconds.
 | `[gpu]  memory cleared after … us and … us, idle after … us` | Times nobody knows yet |
 | `[gpu]  in all 582 writes from the lists, refused: no` | |
 | `[gpu]  guard bands unchanged` | Nothing was written beside the GPU's memory |
-| `[gpu]  NOTE: NOT A CLEAN PASS. The ring had a fault …` | The register ring reported a fault of its own up to the reset. It was cleared and did not come back, so the step goes on to `done`. Do not go on to step 4 before somebody has looked at it |
+| `[gpu]  NOTE: NOT A CLEAN PASS. The ring had a fault …` | The register ring reported a fault of its own up to the reset. It was cleared and did not come back, so the step goes on to `done`. Somebody has to look at it before step 4: with a limit of 4 the kernel refuses that step in this boot and switches the board off |
 | `[gpu]  GPU step 3 of 3 done` | **Passed**, unless the line above is there |
 | `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board runs on` | It failed before the first change. The GPU is as after step 2 |
 | `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board switches itself off. This is intended` | It failed after it. The power goes off within a few seconds |
@@ -741,8 +741,9 @@ NVIDIA's file.
 For step 4 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
 minutes. Steps 1 to 3 run as before. Then the kernel starts the first closed
 program on this board: NVIDIA's signed loader, called ACR. It copies three more
-signed programs into the protected memory and checks them. None of those is
-started. **This step has not run on a board yet.**
+signed programs into the protected memory and checks them. We start none of
+those; whether the loader starts the one for the PMU is not known, and the line
+`PMU after ACR` is there to show it. **This step has not run on a board yet.**
 
 The terms of the first sheet apply in full: **this step runs NVIDIA's firmware.**
 It is your own copy, unmodified, under the licence of your L4T release, and not
@@ -797,6 +798,7 @@ It should take about two seconds.
 | `[gpu]  GSP: RISC-V core 0x…` | The processor for the loader is there |
 | `[gpu]  PMU: reset 0x0, state …`, `[gpu]  PMU: core …` | The loader needs the PMU. We only look at it. Note the three lines about PMU and GSP: nobody has seen them on this board |
 | `… FAILED: the PMU is in reset or does not answer …` | The loader was **not** started. An important finding, not a mistake of yours |
+| `… FAILED: … step 3 was not a clean pass …` | The loader was **not** started. See `NOT A CLEAN PASS` on the sheet for step 3; bring back the log |
 | `… FAILED: … the PMU's core was started already …` | Not a cold start, most likely. Ten seconds without power, then once more |
 | `[gpu]  10 files ok. Image 266496 bytes at 0x…, checksum begins …` | What the loader will read was built and checked. If `wpr1` began at `0x47d000000` in step 2, the checksum begins with `7eaf98d54b34910e` |
 | `>> [gpu]  write 0x070000 twice: memory flush` | The first change of this step |
@@ -808,9 +810,12 @@ It should take about two seconds.
 | `>> [gpu]  start ACR: write 0x111388. From here closed code runs on the GPU` | **The riskiest moment.** The next line must come within about 5 seconds |
 | `[gpu]  GSP boot ROM result: 0x3 after … us` | The chip accepts NVIDIA's signature. `… error answers …` in this line is no failure |
 | `[gpu]  GSP core: 0x… after … us` | The loader has ended |
+| `[gpu]  flags left by ACR: ring 0x0 0x0, bus 0x0` | Another number is a finding: a register the loader could not reach. The line after it names the register |
 | `[gpu]  ACR has stopped: mailboxes 0x0 0x2 …` | The first number is the result: 0 is good. Note both |
+| `[gpu]  PMU after ACR: core …, boot ROM …, state …` | Note all three |
+| `[gpu]  NOTE: THE PMU IS NOT AS BEFORE. …` | A finding, not a failure: NVIDIA's program for the PMU may be running. **Cut the power as soon as `done` is there** |
 | `[gpu]  0x110600 GSP memory access: …`, five lines | How the loader reached memory. Any value is good; note them down |
-| `[gpu]  our copy of the image is unchanged` | `NOTE: our copy of the image has changed …` is a finding, not a failure |
+| `[gpu]  our copy of the image is unchanged` | `NOTE: the states in our copy …` and `NOTE: our copy has changed …` are findings, not failures |
 | `[gpu]  the 4 MiB behind the image are unchanged`, `[gpu]  guard bands unchanged` | It wrote nothing where we looked and it should not have |
 | `[gpu]  GPU step 4 of 4 done` | **Passed** |
 | `[gpu]  Step 4 has failed: …` | The reason. Then follow about 40 lines `0x… name: value`, a report for the next attempt |
@@ -818,17 +823,18 @@ It should take about two seconds.
 | `[gpu]  GPU step 4 of 4 FAILED: …`, then `The board switches itself off. This is intended` | The power goes off within a few seconds |
 | `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
 
-After `done`, let it run for two more minutes. `temp_c` should behave as after
-step 3. Then switch off, and leave the power off for ten seconds.
+After `done`, and only without `THE PMU IS NOT AS BEFORE`, let it run for two
+more minutes. `temp_c` should behave as after step 3. Then switch off, and leave
+the power off for ten seconds.
 
 ### When to cut the power
 
 The list of the first sheet applies, and:
 
 - **At once** if the board stays on after a failure, or `[power] STILL ON` appears.
-- If nothing new appears for 15 seconds after `start ACR`, not even a heartbeat.
-- If any other line that begins with `>>` stays the last one for ten seconds. Note
-  that line.
+- As soon as `done` appears, if `THE PMU IS NOT AS BEFORE` stood before it.
+- If nothing new appears for ten seconds, neither a `[gpu]` line nor a heartbeat,
+  also after `start ACR`. Note the last line.
 
 Cutting the power is safe at any line. Nothing permanent is written to the board.
 

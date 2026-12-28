@@ -515,6 +515,14 @@ pub(super) mod tests {
                 Refusal::Row(list, "a register list of another length")
             );
         }
+        for (region, bytes) in [(0, 5632), (1, 35_072), (2, 4096), (3, 20_224)] {
+            for wrong in [bytes - 4, bytes + 4] {
+                assert_eq!(
+                    with(&[(field(row_of(region), 1), wrong)]),
+                    Refusal::Row(row_of(region), "a program of another length")
+                );
+            }
+        }
         for (region, wrong) in [(48, 1068), (18, 0), (18, 6), (4, 7484), (5, 1)] {
             assert_eq!(
                 with(&[(field(row_of(region), 1), wrong)]),

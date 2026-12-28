@@ -589,9 +589,9 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
         if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
         }
-        // Also after a failure, unless there is no telling.
+        // Also after a failure, unless there is no telling, or it was told.
         let guards = match result {
-            Err((_, MEMORY_UNKNOWN)) => Ok(()),
+            Err((_, MEMORY_UNKNOWN) | (Failure::GuardChanged(_), _)) => Ok(()),
             _ => check_guards(board),
         };
         if let Err(why) = guards {
@@ -634,17 +634,22 @@ fn warn_before_off<B: Board>(board: &mut B, step: u32) {
 /// and not at the CPU's caches: see [`super::region`]. Without such memory
 /// there is nothing to look at. Takes a few milliseconds.
 pub fn check_guards<B: Board>(board: &mut B) -> Result<(), Failure> {
-    let Some(guards) = board.region().map(|region| region.guards()) else {
+    if board.region().is_none() {
         return Ok(());
-    };
-    for guard in guards {
-        board.clean_and_invalidate(guard);
     }
-    if let Some(address) = board.region().and_then(|region| region.first_change()) {
+    if let Some(address) = guard_change(board) {
         return Err(Failure::GuardChanged(address));
     }
     board.say(format_args!("guard bands unchanged"));
     Ok(())
+}
+
+/// The same without a word: the address of the first changed byte.
+pub(super) fn guard_change<B: Board>(board: &mut B) -> Option<u64> {
+    for guard in board.region()?.guards() {
+        board.clean_and_invalidate(guard);
+    }
+    board.region()?.first_change()
 }
 
 const CLOCKS: [(&str, u32); 5] = [

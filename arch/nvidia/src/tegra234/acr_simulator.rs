@@ -23,14 +23,16 @@ pub struct Gsp {
     pub files: [&'static [u8]; 3],
     /// How many reads each takes. `u32::MAX`: for ever.
     pub flush_busy: u32,
-    /// The same for the flushes after the start.
-    pub flush_busy_after: u32,
+    /// The same for each of the three flushes after the start.
+    pub flush_busy_after: [u32; 3],
     pub silent: u32,
     pub clearing: u32,
     pub boot: u32,
     pub halt: u32,
     /// What is read while waiting for the boot ROM, and for the halt.
     pub not_yet: [u32; 2],
+    /// What is read from the core once ACR has halted.
+    pub stopped: u32,
     /// The boot ROM's word before the start, and after it.
     pub results: [u32; 2],
     /// What ACR leaves in the mailboxes. `None`: nothing.
@@ -48,6 +50,7 @@ pub struct Gsp {
     ready: bool,
     busy: [u32; 2],
     flushes: u32,
+    flushes_after: usize,
     mailboxes: [u32; 2],
     configured: bool,
     code: Vec<u32>,
@@ -63,7 +66,9 @@ impl Gsp {
         Self {
             files,
             flush_busy: 2,
-            flush_busy_after: 2,
+            flush_busy_after: [2; 3],
+            flushes_after: 0,
+            stopped: 0x10,
             silent: 2,
             clearing: 3,
             boot: 4,
@@ -103,8 +108,16 @@ impl Gsp {
         }
         let started = self.starts > 0;
         Some(match offset {
-            0x7_0000 => 3 * u32::from(waits(&mut self.busy[0])),
-            0x7_0010 => u32::from(waits(&mut self.busy[1])),
+            0x7_0000 | 0x7_0010 => {
+                let busy = &mut self.busy[usize::from(offset == 0x7_0010)];
+                // First pending and outstanding, at last only outstanding.
+                let last = *busy == 1;
+                match waits(busy) {
+                    true if last => 2,
+                    true => 3,
+                    false => 0,
+                }
+            }
             0x11_00f4 => {
                 let lock = u32::from(self.locked) << 13;
                 if self.flushes < 2 || self.ready {
@@ -118,7 +131,7 @@ impl Gsp {
                 u32::from(clearing) << 12 | lock
             }
             0x11_1388 => match started {
-                true if self.boot == 0 && !waits(&mut self.halt) => 0x10,
+                true if self.boot == 0 && !waits(&mut self.halt) => self.stopped,
                 true => self.not_yet[1],
                 false => 0x10,
             },
@@ -200,9 +213,10 @@ impl Gsp {
         true
     }
 
-    fn busy_for(&self) -> u32 {
+    fn busy_for(&mut self) -> u32 {
         if self.starts > 0 {
-            self.flush_busy_after
+            self.flushes_after += 1;
+            self.flush_busy_after[self.flushes_after - 1]
         } else {
             self.flush_busy
         }

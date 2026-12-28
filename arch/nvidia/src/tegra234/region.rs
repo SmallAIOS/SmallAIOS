@@ -368,18 +368,35 @@ pub(super) mod tests {
     }
 
     /// Lend a new region, on memory of [`Low`] that is used again later. `work`
-    /// must not keep the region.
+    /// must not keep the region. There is room for only so many below the
+    /// limit, so on a machine with many cores some tests wait here.
     #[cfg(unix)]
     pub fn lend<T>(work: impl FnOnce(Region) -> T) -> T {
         extern crate std;
-        use std::sync::Mutex;
-        static FREE: Mutex<Vec<Low>> = Mutex::new(Vec::new());
-        let free = FREE.lock().unwrap().pop();
-        let low = free.unwrap_or_else(Low::new);
+        use std::sync::{Condvar, Mutex};
+        const MOST: usize = 16;
+        /// Those that are free, and how many are lent.
+        static LOWS: Mutex<(Vec<Low>, usize)> = Mutex::new((Vec::new(), 0));
+        static BACK: Condvar = Condvar::new();
+        /// Comes back also when the test fails, or others would wait for ever.
+        struct Lent(Option<Low>);
+        impl Drop for Lent {
+            fn drop(&mut self) {
+                let mut lows = LOWS.lock().unwrap();
+                lows.0.extend(self.0.take());
+                lows.1 -= 1;
+                BACK.notify_one();
+            }
+        }
+        let free = {
+            let lows = LOWS.lock().unwrap();
+            let mut lows = BACK.wait_while(lows, |lows| lows.1 >= MOST).unwrap();
+            lows.1 += 1;
+            lows.0.pop()
+        };
+        let low = Lent(Some(free.unwrap_or_else(Low::new)));
         // SAFETY: whoever had this memory before has dropped its region.
-        let result = work(unsafe { low.region() });
-        FREE.lock().unwrap().push(low);
-        result
+        work(unsafe { low.0.as_ref().unwrap().region() })
     }
 
     /// Memory of this process below the limit, where the real region lies, so
@@ -430,6 +447,36 @@ pub(super) mod tests {
             // SAFETY: mapped above for ever, and as the caller promises.
             unsafe { Region::new(self.0, ASK) }.unwrap()
         }
+    }
+
+    /// More at once than there is room for.
+    #[test]
+    #[cfg(unix)]
+    fn many_can_borrow_at_once() {
+        extern crate std;
+        std::thread::scope(|scope| {
+            for _ in 0..40 {
+                scope.spawn(|| {
+                    lend(|region| {
+                        assert_eq!(region.rest_change(), None);
+                        std::thread::sleep(core::time::Duration::from_millis(20));
+                    });
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_view_ends_with_its_memory() {
+        // What lies behind it is there, so that a slip is seen and not a crash.
+        let bytes = [7; 16];
+        let view = View::of(&bytes[..8]);
+        assert_eq!((view.byte(7), view.byte(8)), (Some(7), None));
+        assert_eq!((view.word(4), view.word(5)), (Some(0x0707_0707), None));
+        assert_eq!(view.word(usize::MAX), None);
+        assert_eq!(view.difference(0, &bytes[..8]), None);
+        assert_eq!(view.difference(0, &bytes[..9]), Some(8));
+        assert_eq!(View::of(&[0; 16][..8]).not_zero(0..16), Some(8));
     }
 
     #[test]

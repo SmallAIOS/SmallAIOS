@@ -258,10 +258,8 @@ smallaios_kernel::sourced! {
     ACR_WATCHDOG: u32 = 0x66;
     ACR_EXCEPTION: u32 = 0x84;
 
-    /// In [`GSP_ECC`]: errors that could not be corrected, and in
-    /// [`PMU_BUS_ERROR`]: any error.
+    /// In [`GSP_ECC`]: errors that could not be corrected.
     GSP_ECC_ERRORS: u32 = 0x3b00;
-    PMU_BUS_ERRORS: u32 = 0xc000_000f;
     /// How many of [`GSP_DMA`] we look at.
     GSP_DMA_SLOTS: u32 = 5;
     /// In each: which memory (0 the GPU's own, 1 through the CPU's

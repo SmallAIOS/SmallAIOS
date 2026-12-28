@@ -28,11 +28,12 @@ use super::acr_files::Files;
 use super::acr_image::{build, Pieces};
 use super::acr_walk::{Bounds, Walked};
 use super::netlist::Netlist;
-use super::prepare::{no_ring_fault, refused, Prepared};
+use super::prepare::{no_ring_fault, refused, show_flags, Prepared};
 use super::region::OneStart;
 use super::regs::{self, Register};
 use super::steps::{
-    protected_memory, Board, End, Failure, Going, MEMORY_UNKNOWN, STATE_UNKNOWN, STRAY_WRITE,
+    guard_change, protected_memory, Board, End, Failure, Going, MEMORY_UNKNOWN, STATE_UNKNOWN,
+    STRAY_WRITE,
 };
 
 const STEP_4_MS: u64 = 10_000;
@@ -41,6 +42,8 @@ const TERMS: &str = "NVIDIA's signed GPU firmware runs next, unmodified, from yo
                      and under NVIDIA's licence. Do not pass it on. Do not use this system beside \
                      anything more critical, flight control for example";
 
+const NOT_CLEAN: Failure =
+    Failure::Loader("it is not started, because step 3 was not a clean pass: see that note above");
 const STARTED: Failure = Failure::Loader("it was started in this boot already");
 
 /// Files and image, checked, and the protected memory they were made for.
@@ -48,9 +51,18 @@ struct Ready {
     files: Files<'static>,
     image: Walked,
     wpr1: Bounds,
-    /// The PMU's bus errors from before. `None` if it did not say.
-    pmu_errors: Option<u32>,
+    pmu: Pmu,
 }
+
+/// The PMU before ACR.
+struct Pmu {
+    /// Its core, its boot ROM's result and its state, whatever they read.
+    looks: [u32; 3],
+    /// `None` if it did not say.
+    errors: Option<u32>,
+}
+
+const PMU_LOOKS: [Register; 3] = [regs::PMU_CPU, regs::PMU_BOOT_RESULT, regs::PMU_STATE];
 
 /// Step 4.
 pub(super) fn load<B: Board>(
@@ -63,7 +75,12 @@ pub(super) fn load<B: Board>(
         "GPU step 4: NVIDIA's signed loader (ACR), started once. Any failure switches the board \
          off"
     ));
-    let (ready, start) = match check(window, going, &gpu.netlist, gpu.wpr1) {
+    let checked = match gpu.ring_fault {
+        0 => check(window, going, &gpu.netlist, gpu.wpr1),
+        // The two steps are in one boot, so nobody has looked at it yet.
+        _ => Err(NOT_CLEAN),
+    };
+    let (ready, start) = match checked {
         Ok(checked) => checked,
         Err(why) => {
             diagnose(window, going.board, why);
@@ -81,7 +98,12 @@ pub(super) fn load<B: Board>(
         None => look_after(window, going, &ready),
     };
     match (result, after) {
-        (Ok(()), after) => after,
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err((why, end))) => {
+            // There is no second try, so this may explain it or nothing will.
+            diagnose(window, going.board, why);
+            Err((why, end))
+        }
         (Err(why), Ok(())) => Err((why, STATE_UNKNOWN)),
         (Err(why), Err((too, end))) => {
             going.board.say(format_args!("also: {too}"));
@@ -118,7 +140,7 @@ fn check<B: Board>(
     if riscv == 0 {
         return Err(Failure::Fuse(regs::GSP_RISCV_ON, riscv, "not 0"));
     }
-    let pmu_errors = check_pmu(window, going)?;
+    let pmu = check_pmu(window, going)?;
     show_core(window, going, "before the reset")?;
     // One of these reads may have left a flag.
     tell_flags(window, going)?;
@@ -152,18 +174,17 @@ fn check<B: Board>(
         files,
         image,
         wpr1,
-        pmu_errors,
+        pmu,
     };
     Ok((ready, start))
 }
 
 /// ACR needs the PMU, and nobody says so but its error code: NVIDIA's driver
-/// takes for granted that it is out of reset. We never write to it. Returns
-/// its bus errors, if it says.
+/// takes for granted that it is out of reset. We never write to it.
 fn check_pmu<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
-) -> Result<Option<u32>, Failure> {
+) -> Result<Pmu, Failure> {
     going.next(format_args!(
         "read the PMU, {:#08x}, {:#08x}, then its core and bus error",
         regs::PMU_RESET.offset(),
@@ -189,9 +210,10 @@ fn check_pmu<B: Board>(
     going.board.say(format_args!(
         "PMU: core {core:#x}, boot ROM {boot:#x}, bus error {errors:#x}"
     ));
-    let locked = state >> regs::CORE_LOCKED_BIT & 1 == 1;
     match answered(regs::PMU_BOOT_RESULT, boot) {
-        Ok(boot) if boot & regs::BOOT_RESULT_MASK == regs::BOOT_PASSED && !locked => {
+        // Also while it is locked: NVIDIA's driver sees the pass first, and
+        // the lock go after it.
+        Ok(boot) if boot & regs::BOOT_RESULT_MASK == regs::BOOT_PASSED => {
             return Err(Failure::Loader(
                 "the PMU's core was started already. ACR has run in this power cycle: it needs \
                  ten seconds without power",
@@ -202,7 +224,10 @@ fn check_pmu<B: Board>(
             "NOTE: the PMU does not say whether its core was started"
         )),
     }
-    Ok(answered(regs::PMU_BUS_ERROR, errors).ok())
+    Ok(Pmu {
+        looks: [core, boot, state],
+        errors: answered(regs::PMU_BUS_ERROR, errors).ok(),
+    })
 }
 
 /// Print the state of the GSP's core. Returns the boot ROM's result, if it is
@@ -265,17 +290,33 @@ fn change<B: Board>(
     ))?;
     let once = start.take().ok_or(STARTED)?;
     window.start(once, &ready.image)?;
+    let ended = until_it_halts(window, going, gsp.boot);
+    // Before all else, however it ended: a read of ours that is refused would
+    // set the same flags, and might replace the address that ACR was refused.
+    show_flags(window, going.board, "ACR")?;
+    ended?;
+    judge(window, going, ready, gsp.memory_errors)?;
+    // Its accesses may be refused, too. That is told, and a fault of the ring
+    // is a failure.
+    tell_flags(window, going)
+}
 
+/// The boot ROM checks ACR, then ACR runs. `old` is the boot ROM's result from
+/// before the start.
+fn until_it_halts<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+    old: Option<u32>,
+) -> Result<(), Failure> {
     let result = |value| value & regs::BOOT_RESULT_MASK;
-    // A failure from before the start says nothing about ours, as long as the
-    // word stays the same.
-    let old = gsp.boot;
     let boot = wait(
         window,
         going,
         regs::GSP_BOOT_RESULT,
         |value| match result(value) {
             regs::BOOT_PASSED => true,
+            // One from before the start says nothing about ours, as long as
+            // the word stays the same.
             regs::BOOT_FAILED => Some(value) != old,
             _ => false,
         },
@@ -290,11 +331,7 @@ fn change<B: Board>(
         Err(why) => return Err(why),
     }
     let halted = |value| value >> regs::CORE_HALTED_BIT & 1 == 1;
-    wait(window, going, regs::GSP_CPU, halted, regs::GSP_HALT_MS)?;
-    judge(window, going, ready, gsp.memory_errors)?;
-    // Its accesses may be refused, too. That is told, and a fault of the ring
-    // is a failure.
-    tell_flags(window, going)
+    wait(window, going, regs::GSP_CPU, halted, regs::GSP_HALT_MS).map(drop)
 }
 
 fn flush<B: Board>(
@@ -468,6 +505,21 @@ fn judge<B: Board>(
         given as u32,
         given >> 32
     ));
+    let mut looks = [0; 3];
+    for (look, register) in looks.iter_mut().zip(PMU_LOOKS) {
+        *look = window.read_unjudged(register)?;
+    }
+    let [core, boot, state] = looks;
+    going.board.say(format_args!(
+        "PMU after ACR: core {core:#x}, boot ROM {boot:#x}, state {state:#x}"
+    ));
+    if looks != ready.pmu.looks {
+        // The sources disagree on whether ACR starts it.
+        going.board.say(format_args!(
+            "NOTE: THE PMU IS NOT AS BEFORE. NVIDIA's program may be running on it: do not let \
+             the board run on"
+        ));
+    }
     for slot in (0..regs::GSP_DMA_SLOTS).filter_map(|i| regs::GSP_DMA.row(i)) {
         let value = window.read_unjudged(slot)?;
         going.board.say(format_args!("{}", Seen(slot, value)));
@@ -486,10 +538,9 @@ fn judge<B: Board>(
         return Err(Failure::GspMemory(memory, old_memory_errors));
     }
     let now = answered(regs::PMU_BUS_ERROR, pmu).ok();
-    match now.zip(ready.pmu_errors) {
-        Some((now, old)) if now & !old & regs::PMU_BUS_ERRORS != 0 => {
-            Err(Failure::PmuBusError(now, old))
-        }
+    match now.zip(ready.pmu.errors) {
+        // Also a bit that has no name: NVIDIA's driver takes none.
+        Some((now, old)) if now & !old != 0 => Err(Failure::PmuBusError(now, old)),
         Some(_) => Ok(()),
         None => {
             going.board.say(format_args!(
@@ -525,31 +576,50 @@ fn look_after<B: Board>(
     for memory in ready.image.pieces().each().map(|piece| piece.memory()) {
         board.clean_and_invalidate(memory);
     }
-    let again = ready.image.again(&ready.files, ready.wpr1, &mut || {
+    let after = ready.image.after(&ready.files, ready.wpr1, &mut || {
         let _ = board.boundary();
     });
     let [pmu, gpccs, fecs] = ready.image.states();
-    match again {
-        Ok(()) => board.say(format_args!("our copy of the image is unchanged")),
-        Err(wrong) => board.say(format_args!(
-            "NOTE: our copy of the image has changed, first {wrong}. States: PMU {pmu:#x}, GPCCS \
+    let same = [pmu, gpccs, fecs] == [regs::IMAGE_STATE_COPY; 3];
+    if !same {
+        board.say(format_args!(
+            "NOTE: the states in our copy of the image have changed: PMU {pmu:#x}, GPCCS \
              {gpccs:#x}, FECS {fecs:#x}"
-        )),
+        ));
     }
-    let Some(rest) = board.region().map(|region| region.rest()) else {
+    for wrong in after.changed.iter().flatten() {
+        board.say(format_args!(
+            "NOTE: our copy has changed, first {wrong}. What follows in this piece was not \
+             compared"
+        ));
+    }
+    if same && after.changed == [None; 3] {
+        board.say(format_args!("our copy of the image is unchanged"));
+    }
+
+    let behind = after.stray.map(Failure::RestChanged);
+    if let Some(rest) = board.region().map(|region| region.rest()) {
+        board.clean_and_invalidate(rest);
+    }
+    let rest = board.region().and_then(|region| region.rest_change());
+    if behind.is_none() && rest.is_none() {
+        board.say(format_args!(
+            "the {} MiB behind the image are unchanged",
+            regs::WATCHED_MIB
+        ));
+    }
+    // Here and not only after the step, so that a change gets its report.
+    let guard = guard_change(board).map(Failure::GuardChanged);
+    let mut strays = [behind, rest.map(Failure::RestChanged), guard]
+        .into_iter()
+        .flatten();
+    let Some(first) = strays.next() else {
         return Ok(());
     };
-    board.clean_and_invalidate(rest);
-    match board.region().and_then(|region| region.rest_change()) {
-        Some(address) => Err((Failure::RestChanged(address), STRAY_WRITE)),
-        None => {
-            board.say(format_args!(
-                "the {} MiB behind the image are unchanged",
-                regs::WATCHED_MIB
-            ));
-            Ok(())
-        }
+    for other in strays {
+        board.say(format_args!("also: {other}"));
     }
+    Err((first, STRAY_WRITE))
 }
 
 /// What explains a failure, in groups: those we know best come first. The

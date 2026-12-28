@@ -42,6 +42,9 @@ pub(super) struct Prepared<R> {
     pub window: Window<R>,
     pub netlist: Netlist<'static>,
     pub wpr1: Bounds,
+    /// Faults of the ring that were there up to the reset, and were cleared.
+    /// Not 0: not a clean pass, and somebody has to look at it first.
+    pub ring_fault: u32,
 }
 
 pub(super) fn prepare<B: Board>(
@@ -56,11 +59,13 @@ pub(super) fn prepare<B: Board>(
         netlist,
         pages,
     } = check(going, gpu).map_err(|why| (why, End::RunOn))?;
-    change(going, &mut window, &netlist, &pages).map_err(|why| (why, STATE_UNKNOWN))?;
+    let ring_fault =
+        change(going, &mut window, &netlist, &pages).map_err(|why| (why, STATE_UNKNOWN))?;
     Ok(Prepared {
         window,
         netlist,
         wpr1,
+        ring_fault,
     })
 }
 
@@ -241,12 +246,13 @@ fn look<B: Board>(
 }
 
 /// Everything from the first write on. The line about that is out already.
+/// Returns the faults that the ring had up to the reset.
 fn change<B: Board>(
     going: &mut Going<'_, B>,
     window: &mut Window<B::Registers>,
     netlist: &Netlist<'_>,
     pages: &[Piece; 3],
-) -> Result<(), Failure> {
+) -> Result<u32, Failure> {
     going.board.changes_now();
     window.write_quietly(regs::BUS_ERRORS_ON, regs::BUS_ERROR_KINDS)?;
     let kinds = window.read_quietly(regs::BUS_ERRORS_ON)?;
@@ -365,7 +371,7 @@ fn change<B: Board>(
              cleared and did not come back"
         ));
     }
-    Ok(())
+    Ok(fault)
 }
 
 /// Reset the graphics engine and its GPC. From the first write to the last
@@ -486,37 +492,7 @@ pub(super) fn refused<B: Board>(
     going.board.say(format_args!(
         "ERROR FLAGS: ring {ring:#x} {gpcs:#x}, bus {bus:#x}"
     ));
-    let parts: [(bool, &str, Register, Register); 2] = [
-        (
-            ring >> regs::REFUSED_SYS_BIT & 1 == 1,
-            "the system part",
-            regs::REFUSED_SYS_ADDRESS,
-            regs::REFUSED_SYS_CODE,
-        ),
-        (
-            gpcs >> regs::REFUSED_GPC0_BIT & 1 == 1,
-            "GPC 0",
-            regs::REFUSED_GPC0_ADDRESS,
-            regs::REFUSED_GPC0_CODE,
-        ),
-    ];
-    for (_, part, address, code) in parts.into_iter().filter(|(set, ..)| *set) {
-        // The code looks like "no such register". That is what it is for.
-        let address = window.read_unjudged(address)?;
-        let code = window.read_unjudged(code)?;
-        let from = lists
-            .iter()
-            .find_map(|list| Some((list.id(), list.position(address)?)));
-        match from {
-            Some((list, entry)) => going.board.say(format_args!(
-                "{part} refused {address:#x}, code {code:#010x}: list {list}, entry {entry}"
-            )),
-            None => going.board.say(format_args!(
-                "{part} refused {address:#x}, code {code:#010x}{}",
-                if lists.is_empty() { "" } else { ": in no list" }
-            )),
-        }
-    }
+    show_refused(window, going.board, lists, [ring, gpcs])?;
     going.board.flush();
 
     if ring != 0 || gpcs != 0 {
@@ -544,4 +520,68 @@ pub(super) fn refused<B: Board>(
         return Err(Failure::FlagsStay(still));
     }
     Ok(Some(Refused { ring }))
+}
+
+/// Print the flags as they are, and what was refused. Judges and clears
+/// nothing, and goes on when no more work is permitted.
+pub(super) fn show_flags<B: Board>(
+    window: &mut Window<B::Registers>,
+    board: &mut B,
+    whose: &str,
+) -> Result<(), Failure> {
+    board.announce(format_args!(
+        "read the fences {:#08x} and {:#08x}, then the error flags",
+        regs::FENCE_SYS.offset(),
+        regs::FENCE_GPCS.offset()
+    ));
+    window.read_unjudged(regs::FENCE_SYS)?;
+    window.read_unjudged(regs::FENCE_GPCS)?;
+    let ring = window.read_unjudged(regs::RING_ERROR)?;
+    let gpcs = window.read_unjudged(regs::RING_ERROR_GPCS)?;
+    let bus = window.read_unjudged(regs::BUS_ERRORS)?;
+    board.say(format_args!(
+        "flags left by {whose}: ring {ring:#x} {gpcs:#x}, bus {bus:#x}"
+    ));
+    show_refused(window, board, &[], [ring, gpcs])
+}
+
+/// The refused addresses that these flags speak of.
+fn show_refused<B: Board>(
+    window: &mut Window<B::Registers>,
+    board: &mut B,
+    lists: &[RegisterList<'_>],
+    [ring, gpcs]: [u32; 2],
+) -> Result<(), Failure> {
+    let parts: [(bool, &str, Register, Register); 2] = [
+        (
+            ring >> regs::REFUSED_SYS_BIT & 1 == 1,
+            "the system part",
+            regs::REFUSED_SYS_ADDRESS,
+            regs::REFUSED_SYS_CODE,
+        ),
+        (
+            gpcs >> regs::REFUSED_GPC0_BIT & 1 == 1,
+            "GPC 0",
+            regs::REFUSED_GPC0_ADDRESS,
+            regs::REFUSED_GPC0_CODE,
+        ),
+    ];
+    for (_, part, address, code) in parts.into_iter().filter(|(set, ..)| *set) {
+        // The code looks like "no such register". That is what it is for.
+        let address = window.read_unjudged(address)?;
+        let code = window.read_unjudged(code)?;
+        let from = lists
+            .iter()
+            .find_map(|list| Some((list.id(), list.position(address)?)));
+        match from {
+            Some((list, entry)) => board.say(format_args!(
+                "{part} refused {address:#x}, code {code:#010x}: list {list}, entry {entry}"
+            )),
+            None => board.say(format_args!(
+                "{part} refused {address:#x}, code {code:#010x}{}",
+                if lists.is_empty() { "" } else { ": in no list" }
+            )),
+        }
+    }
+    Ok(())
 }

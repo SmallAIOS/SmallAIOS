@@ -38,6 +38,17 @@ impl fmt::Display for Wrong {
     }
 }
 
+/// What is no longer as it was in the three pieces.
+#[derive(Debug, PartialEq, Eq)]
+pub struct After {
+    /// The first change in each piece. The three states in the image's list
+    /// are not looked at: see [`Walked::states`].
+    pub changed: [Option<Wrong>; 3],
+    /// Address of the first byte that is not zero behind what ACR was given of
+    /// each: nobody may write there.
+    pub stray: Option<u64>,
+}
+
 /// First byte, and first byte after it, of the protected memory.
 pub type Bounds = (u64, u64);
 
@@ -52,30 +63,43 @@ impl Walked {
     /// so that this sees what the GPU will.
     pub fn check(pieces: Pieces, files: &Files<'_>, wpr1: Bounds) -> Result<Self, Wrong> {
         let walked = Self { pieces };
-        walked.again(files, wpr1, &mut || ())?;
+        walk(&walked.found(), files, wpr1)?;
         Ok(walked)
     }
 
-    /// The same once more, for after ACR has run. Calls `between` before each
-    /// part: a part takes less than a millisecond.
-    pub fn again(
-        &self,
-        files: &Files<'_>,
-        wpr1: Bounds,
-        between: &mut dyn FnMut(),
-    ) -> Result<(), Wrong> {
+    /// Look at the three pieces once more, after ACR has run. Calls `between`
+    /// before each part: a part takes less than a millisecond.
+    pub fn after(&self, files: &Files<'_>, wpr1: Bounds, between: &mut dyn FnMut()) -> After {
+        let found = self.found();
+        let [at_image, at_pmu, _] = found.addresses;
+        let image = walk_image(found.image, files, wpr1, false, between);
+        between();
+        let copy = walk_copy(found.pmu_descriptor, files);
+        let own = walk_own(found.descriptor, at_image, at_pmu);
+        let views = [found.image, found.pmu_descriptor, found.descriptor];
+        let tails = views.into_iter().zip(LENGTHS).zip(found.addresses);
+        After {
+            changed: [image.err(), copy.err(), own.err()],
+            stray: tails
+                .filter_map(|((view, from), address)| {
+                    Some(address + view.not_zero(from..view.length())? as u64)
+                })
+                .next(),
+        }
+    }
+
+    fn found(&self) -> Found<'_> {
         let Pieces {
             image,
             pmu_descriptor,
             descriptor,
         } = &self.pieces;
-        let found = Found {
+        Found {
             image: image.view(),
             pmu_descriptor: pmu_descriptor.view(),
             descriptor: descriptor.view(),
             addresses: self.pieces.each().map(|piece| piece.address()),
-        };
-        walk(&found, files, wpr1, between)
+        }
     }
 
     pub const fn pieces(&self) -> &Pieces {
@@ -184,15 +208,59 @@ impl Walk<'_> {
 
 const GAP: &str = "bytes that should be zero";
 
-fn walk(
-    found: &Found<'_>,
+/// How much of each piece ACR is given: image, copy of the PMU's descriptor,
+/// its own descriptor. The rest of their pages is zero.
+const LENGTHS: [usize; 3] = [266_496, 60, 96];
+
+/// Everything, before ACR is started.
+fn walk(found: &Found<'_>, files: &Files<'_>, wpr1: Bounds) -> Result<(), Wrong> {
+    let [at_image, at_pmu, at_descriptor] = found.addresses;
+    walk_image(found.image, files, wpr1, true, &mut || ())?;
+    walk_copy(found.pmu_descriptor, files)?;
+    walk_own(found.descriptor, at_image, at_pmu)?;
+    let views = [found.image, found.pmu_descriptor, found.descriptor];
+    for ((view, at), piece) in views.into_iter().zip(LENGTHS).zip(NAMES) {
+        Walk { piece, view, at }.zeros(view.length(), "bytes behind it that should be zero")?;
+    }
+
+    let own = Walk {
+        piece: NAMES[2],
+        view: found.descriptor,
+        at: 0,
+    };
+    // ACR reports in the register that this half came in: 0 is "done".
+    let right = at_descriptor << 32 != 0;
+    own.demand(right, 0, "its address could be taken for a success")?;
+
+    // The three lie apart from each other and from the protected memory.
+    let mut ranges = [wpr1; 4];
+    for ((range, start), view) in ranges.iter_mut().zip(found.addresses).zip(views) {
+        *range = (start, start.saturating_add(view.length() as u64));
+        own.demand(start.is_multiple_of(4096), 0, "a piece is not at a page")?;
+    }
+    for (i, (start, end)) in ranges.iter().enumerate() {
+        for (other, its_end) in &ranges[..i] {
+            let apart = end <= other || its_end <= start;
+            own.demand(apart, 0, "two pieces overlap")?;
+        }
+    }
+    Ok(())
+}
+
+const NAMES: [&str; 3] = ["image", "copy of the PMU's descriptor", "descriptor"];
+
+/// The image without what lies behind it. `fresh`: nobody has used it yet, so
+/// its states must be as we left them.
+fn walk_image(
+    view: View<'_>,
     files: &Files<'_>,
     wpr1: Bounds,
+    fresh: bool,
     between: &mut dyn FnMut(),
 ) -> Result<(), Wrong> {
     let mut image = Walk {
-        piece: "image",
-        view: found.image,
+        piece: NAMES[0],
+        view,
         at: 0,
     };
     // Its list: PMU, GPCCS, FECS, end.
@@ -209,7 +277,9 @@ fn walk(
         image.words(&[later], "ACR would start it itself, or not start it")?;
         let version = word(signature, 2176).ok_or(image.wrong(image.at, "no version"))?;
         image.words(&[version], "not the version of its signature")?;
-        image.words(&[1], "its state is not 'to be copied'")?;
+        let at = image.at;
+        let state = image.word()?;
+        image.demand(!fresh || state == 1, at, "its state is not 'to be copied'")?;
     }
     image.words(&[u32::MAX, 0, 0, 0, 0, 0], "the list does not end")?;
 
@@ -223,54 +293,36 @@ fn walk(
     image.go_to(headers[2], 256, "FECS's header is elsewhere")?;
     walk_falcon(&mut image, &files.fecs, 40_448, 0, wpr1)?;
     let length = image.at;
-    image.demand(length == 266_496, length, "another length than known")?;
+    image.demand(length == LENGTHS[0], length, "another length than known")?;
     let fits = length as u64 <= wpr1.1.saturating_sub(wpr1.0);
-    image.demand(fits, length, "it is longer than the protected memory")?;
-    image.zeros(image.view.length(), "bytes behind the image")?;
+    image.demand(fits, length, "it is longer than the protected memory")
+}
 
-    between();
-    let [at_image, at_pmu, at_descriptor] = found.addresses;
+fn walk_copy(view: View<'_>, files: &Files<'_>) -> Result<(), Wrong> {
     let mut copy = Walk {
-        piece: "copy of the PMU's descriptor",
-        view: found.pmu_descriptor,
+        piece: NAMES[1],
+        view,
         at: 0,
     };
-    let used = files.pmu.descriptor.get(..60);
-    copy.bytes(used.ok_or(copy.wrong(0, "the file is cut off"))?, "changed")?;
-    copy.zeros(copy.view.length(), GAP)?;
+    let used = files.pmu.descriptor.get(..LENGTHS[1]);
+    copy.bytes(used.ok_or(copy.wrong(0, "the file is cut off"))?, "changed")
+}
 
+fn walk_own(view: View<'_>, at_image: u64, at_pmu: u64) -> Result<(), Wrong> {
     let mut own = Walk {
-        piece: "descriptor",
-        view: found.descriptor,
+        piece: NAMES[2],
+        view,
         at: 0,
     };
     own.words(&[0, 0], "not the whole protected memory")?;
     own.words(&[1], "not one region")?;
     own.words(&[0; 14], "the regions are not empty")?;
-    own.words(&[length as u32], "not the image's length")?;
+    own.words(&[LENGTHS[0] as u32], "not the image's length")?;
     let right = own.address()? == at_image;
     own.demand(right, 72, "not the image's address")?;
     let right = own.address()? == at_pmu;
     own.demand(right, 80, "not the address of the PMU's descriptor")?;
-    own.zeros(own.view.length(), GAP)?;
-    // ACR reports in the register that this half came in: 0 is "done".
-    let right = at_descriptor << 32 != 0;
-    own.demand(right, 0, "its address could be taken for a success")?;
-
-    // The three lie apart from each other and from the protected memory.
-    let views = [found.image, found.pmu_descriptor, found.descriptor];
-    let mut ranges = [wpr1; 4];
-    for ((range, start), view) in ranges.iter_mut().zip(found.addresses).zip(views) {
-        *range = (start, start.saturating_add(view.length() as u64));
-        own.demand(start.is_multiple_of(4096), 0, "a piece is not at a page")?;
-    }
-    for (i, (start, end)) in ranges.iter().enumerate() {
-        for (other, its_end) in &ranges[..i] {
-            let apart = end <= other || its_end <= start;
-            own.demand(apart, 0, "two pieces overlap")?;
-        }
-    }
-    Ok(())
+    own.words(&[0; 2], "a field that ACR does not use")
 }
 
 /// The PMU: header, program, an empty slot, a reserve.
@@ -365,6 +417,7 @@ mod tests {
     use super::super::{firmware, netlist::Netlist};
     use super::*;
     use alloc::{string::ToString, vec, vec::Vec};
+    use core::ops::Range;
 
     /// Where the three pieces are, and the protected memory: as on our board,
     /// as on a small one, and below 4 GiB.
@@ -400,7 +453,7 @@ mod tests {
             descriptor: View::of(descriptor),
             addresses: at,
         };
-        walk(&found, files, wpr1, &mut || ())
+        walk(&found, files, wpr1)
     }
 
     #[test]
@@ -431,19 +484,31 @@ mod tests {
             0x100 + 2248..0x100 + 2296,
             0x2f100 + 2248..0x2f100 + 2296,
             0x30000..0x30100,
-            0x36000..0x36060,
+            0x36000..0x36100,
             0x36100 + 2248..0x36100 + 2296,
             0x37000..0x37100,
-            0x41000..0x41060,
+            0x41000..0x41100,
+        ];
+        // What must be zero in the image: the first and the last word of each.
+        let zeros = [
+            0x60..0x100,
+            0x9f8..0x1000,
+            0x27000..0x2f100,
+            0x2f9f8..0x30000,
+            0x369f8..0x37000,
+            0x41100..0x42000,
         ];
         let signatures = [0x100, 0x2f100, 0x36100].map(|start| start..start + 2248);
         let mut found = 0;
         for piece in 0..3 {
             for i in (part..content[piece].len()).step_by(parts) {
                 let field = if piece == 0 {
-                    fields.iter().any(|field| field.contains(&i))
+                    let edge = |z: &Range<usize>| {
+                        (z.start..z.start + 4).contains(&i) || (z.end - 4..z.end).contains(&i)
+                    };
+                    fields.iter().any(|field| field.contains(&i)) || zeros.iter().any(edge)
                 } else {
-                    i < 100
+                    !(100..4092).contains(&i)
                 };
                 let signature = piece == 0 && signatures.iter().any(|s| s.contains(&i));
                 let bits = match (field, signature || i % 251 == 0) {
@@ -484,11 +549,13 @@ mod tests {
             look(&content, &files, at, wpr1).unwrap_err().to_string()
         };
         #[rustfmt::skip]
-        let cases: [(&[(usize, usize, u32)], &str); 13] = [
+        let cases: [(&[(usize, usize, u32)], &str); 14] = [
             // GPCCS and FECS in the other order.
             (&[(0, 24, 2), (0, 48, 3)], "image, byte 24: another program"),
             (&[(0, 0x100 + 2268, 0)], "image, byte 159744: the PMU's slot is elsewhere"),
             (&[(0, 0x100 + 2272, 0)], "image, byte 2528: not the size of a slot"),
+            // Code and data of the right length together, and each wrong.
+            (&[(0, 0x100 + 2252, 0x8100), (0, 0x100 + 2256, 0x1df00)], "not the size of the PMU's loader"),
             (&[(0, 60, 0)], "image, byte 60: ACR would start it itself"),
             (&[(0, 0x2f100 + 2292, 0)], "not how it is loaded"),
             // The address of our own copy, a lost high half, an offset.
@@ -539,6 +606,15 @@ mod tests {
             let mut content = good.clone();
             content[2] = descriptor(at[0], at[1]);
             assert!(look(&content, &files, at, wpr1).is_err(), "{at:x?}");
+        }
+        // In the middle of a page, and wrong for no other reason.
+        for piece in 0..3 {
+            let mut at = [0x2_7be0_0000, 0x2_7bf0_0000, 0x2_7bff_0000];
+            at[piece] += 256;
+            let mut content = good.clone();
+            content[2] = descriptor(at[0], at[1]);
+            let why = look(&content, &files, at, wpr1).unwrap_err();
+            assert_eq!(why.what, "a piece is not at a page");
         }
         for piece in 0..3 {
             let mut short = good.clone();
@@ -610,6 +686,49 @@ mod tests {
             [0x7e, 0xaf, 0x98, 0xd5, 0x4b, 0x34, 0x91, 0x0e]
         );
         std::println!("{} changes found", each_change(&files));
+    }
+
+    /// After ACR has run: every piece is looked at, whatever was found before.
+    #[test]
+    fn afterwards_each_change_is_told_apart() {
+        let all = StandIns::new();
+        let files = all.check().unwrap();
+        let wpr1 = PLACES[0].1;
+        let (mut region, _memory) = super::super::region::tests::here(0);
+        let mut pieces = Pieces::take(&mut region).unwrap();
+        super::super::acr_image::build(&mut pieces, &files, wpr1.0).unwrap();
+        let mut walked = Walked::check(pieces, &files, wpr1).unwrap();
+        let bases = walked.pieces.each().map(|piece| piece.address());
+        fn flip(pieces: &mut Pieces, changes: &[(usize, usize)]) {
+            for (piece, at) in changes {
+                let memory = match piece {
+                    0 => &mut pieces.image,
+                    1 => &mut pieces.pmu_descriptor,
+                    _ => &mut pieces.descriptor,
+                };
+                memory.bytes()[*at] ^= 1;
+            }
+        }
+        let mut with = |changes: &[(usize, usize)]| {
+            flip(&mut walked.pieces, changes);
+            let after = walked.after(&files, wpr1, &mut || ());
+            flip(&mut walked.pieces, changes);
+            let at = after.changed.map(|wrong| wrong.map(|wrong| wrong.at));
+            (at, after.stray)
+        };
+        let nothing = [None; 3];
+        assert_eq!(with(&[]), (nothing, None));
+        // The states hide nothing that comes after them.
+        assert_eq!(with(&[(0, 20), (0, 44), (0, 68)]), (nothing, None));
+        let changes = [(0, 20), (0, 0x1000), (1, 5), (2, 88)];
+        assert_eq!(with(&changes), ([Some(0x1000), Some(5), Some(88)], None));
+        for (piece, first) in [(0, 0x4_1100), (1, 60), (2, 96)] {
+            let last = if piece == 0 { 0x4_1fff } else { 4095 };
+            for at in [first, last] {
+                let address = bases[piece] + at as u64;
+                assert_eq!(with(&[(piece, at)]), (nothing, Some(address)));
+            }
+        }
     }
 
     #[test]
