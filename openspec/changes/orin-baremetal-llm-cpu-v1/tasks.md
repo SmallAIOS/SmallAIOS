@@ -1,0 +1,46 @@
+## 1. Runtime without an operating system
+
+- [ ] 1.1 Make the safetensors reader generic over its bytes and split the `safetensors` feature into a core without `std` and the file part; verify that all existing loader and Granite tests pass unchanged
+- [ ] 1.2 Give `CpuDecoderSession` a path from byte slices; verify with the tiny Granite that logits from files and from memory are identical
+- [ ] 1.3 Build it for `aarch64-unknown-uefi` and `aarch64-unknown-none`; verify in CI that both build without `std` and `memmap2`
+
+## 2. Model files
+
+- [ ] 2.1 Write the script that makes the model directory for Granite 4.0 350M, 1B and Micro: pinned revision, published checksum, manifest, licence, files below 4 GiB; verify a wrong checksum fails
+- [ ] 2.2 Add the UEFI file protocols and read the directory into loader memory, in pieces, with progress and the boot watchdog set again; verify in QEMU with the tiny model
+- [ ] 2.3 Check the SHA-256 manifest before parsing anything; verify against published test vectors, and in QEMU with a damaged file, a short file, a missing file, no directory and too little memory that the kernel boots on without a model
+- [ ] 2.4 Put the heap into the largest free region; verify in QEMU that it never overlaps the model, the kernel or display memory
+- [ ] 2.5 On the board, attended, with a build that only reads and checks: verify Granite 350M arrives undamaged, and record the reading speed and how the fan behaves meanwhile
+
+## 3. First answer
+
+- [ ] 3.1 Run tokenizer, chat template and greedy generation after boot, with the answer on serial as it is produced; verify in QEMU that the tiny model gives its reference tokens
+- [ ] 3.2 Keep heartbeat, temperature check and panel going between operators, and end cleanly when work is refused or stopped; verify in QEMU with the pretend sensor
+- [ ] 3.3 Print tokens, times, speed, cores and highest temperature; verify the arithmetic with tests
+- [ ] 3.4 Run the real Granite 350M in QEMU; verify the answer to the reference prompt equals the recorded tokens
+- [ ] 3.5 Independent review of groups 2 and 3; verify every confirmed finding is fixed before the board run
+
+## 4. Demonstration on the board
+
+- [ ] 4.1 Show prompt, answer and speed on the screen; verify with tests at every edge of the area and with a QEMU screen comparison
+- [ ] 4.2 Take the prompt from `prompt.txt`; verify with an empty, a too long and a non-ASCII file
+- [ ] 4.3 On the board, attended: Granite 350M answers the reference prompt correctly with no Linux present; record speed, longest operator, temperature and memory in `docs/benchmarks`
+- [ ] 4.4 Write the steps to repeat the demonstration; verify the owner can follow them alone
+
+## 5. Faster
+
+- [ ] 5.1 Build `onnx-rt` for speed in this image; verify image size stays within its limit, and measure on the board
+- [ ] 5.2 Add the NEON kernel for matrix products; verify against the plain one for all lengths up to 130 and random values, and that the reference tokens still match; measure on the board
+- [ ] 5.3 Start further cores for computing only, with time limits and a clean end on faults; verify in QEMU with 1, 2, 4 and 8 cores, one that does not start and one that faults
+- [ ] 5.4 Independent review of 5.3, then on the board one core more at a time, attended; record speed and temperature for each count
+
+## 6. Larger Granite
+
+- [ ] 6.1 Granite 1B on the board; verify its answer against a reference made with the reference implementation, and record speed and memory
+- [ ] 6.2 Granite Micro (3B) from several files; verify as in 6.1
+
+## 7. Finish
+
+- [ ] 7.1 Update the board guide, `CLAUDE.md`, the roadmap and the `llm-operator-contract-v1` notes on the NEON kernel; verify the documentation builds
+- [ ] 7.2 Run formatting, lints, the default test group and all QEMU boots; verify all pass and a build without the feature is unchanged
+- [ ] 7.3 Run `openspec validate orin-baremetal-llm-cpu-v1 --strict`; verify it reports valid
