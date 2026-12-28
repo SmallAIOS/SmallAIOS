@@ -137,6 +137,7 @@ for what in power gpusys gpc rate; do
     run silent-$what "$two"  good gpu-silent@$what "$failed"
 done
 run refuse-fuse   "$two"     good gpu-refuse@fuse "$done2"
+run rate-needs-on "$two"     good gpu-rate-needs-on "$done2"
 run fast          "$two"     good gpu-fast "$failed"
 run chip          "$two"     good gpu-chip "$failed"
 run badf          "$two"     good gpu-badf "$failed"
@@ -177,6 +178,7 @@ expect good      'Step limit 2, from' 'Work is accepted' 'gpu node ok: 0x1700000
     'step 1 of 2 done' '>> .gpu.  GPU power-up in 20 s. Cut the power now to stop' 'heartbeat' \
     'GPU power-up in 10 s' 'heartbeat' 'GPU power-up in 1 s' "switch the GPU's power on" 'GPUSYS clock on' \
     'FUSE clock on' 'map the register window' "$reads 0x000000" 'chip 17b' "$reads 0x820434" 'secure 0x1' \
+    'clock GPC 0: off, set to 306000000 Hz' 'GPC clock switched on at 306000000 Hz' \
     'clock GPC 0: on, 306000000 Hz' '>> .gpu.  write 0xb81610' '>> .gpu.  write 0x12004c' 'register ring up' \
     'wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000' 'apart from all memory' 'gpcs 1, tpcs 4' "$done2" \
     'heartbeat .*temp_c=40.2 fan=full rotation=turning .*work=accepted' 'heartbeat' "$never" '!FAILED'
@@ -200,6 +202,10 @@ for name in gpc rate; do
     expect refuse-$name "$reads 0x820c1c" 'step 2 of 2 FAILED: the power controller refused' "${after[@]}" '!>> .gpu.  write'
     expect silent-$name "$reads 0x820c1c" 'step 2 of 2 FAILED: no answer .*timeout' "${after[@]}" '!>> .gpu.  write'
 done
+expect rate-needs-on 'rate refused while off, error -22. OLD ORDER' 'GPC clock switched on at 918000000 Hz' \
+    'clock GPC 0: on, 306000000 Hz' "$done2" "$never"
+expect refuse-rate 'rate refused while off' 'GPC clock switched on'
+expect silent-rate '!GPC clock switched on'
 expect refuse-fuse 'FUSE clock refused, error -22. Going on' "$done2" "$never"
 expect fast        'FAILED: the GPC 0 clock runs at 918000000 Hz' "${after[@]}" '!>> .gpu.  write'
 expect chip        'FAILED: unexpected chip, identity 0xb7a000a1' "${after[@]}" "!$reads 0x82"

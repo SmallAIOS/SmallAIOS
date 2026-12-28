@@ -51,11 +51,16 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Treatment {
     Refuse(i32),
+    /// Only for a clock that is off, or only for one that is on.
+    RefuseOff(i32),
+    RefuseOn(i32),
     Silent,
     /// Its message counter jumps.
     Miscount,
     /// Answers with these words.
     Answer([u32; 2]),
+    /// The same, only for a clock that is on.
+    AnswerOn([u32; 2]),
 }
 
 pub struct Chip {
@@ -72,6 +77,8 @@ pub struct Chip {
     power: bool,
     clocks: Vec<u32>,
     rates: Vec<(u32, u64)>,
+    /// GPC clocks, and the rate each had when it was switched on.
+    pub gpcs_started_at: Vec<(u32, u64)>,
     ring_started: bool,
     // The shared pages of the channel.
     send: [u32; 64],
@@ -146,10 +153,18 @@ impl Chip {
         } else {
             self.events.push(Event::Asked(message));
         }
+        let is_on = self.clocks.contains(&(message[1] & 0xff_ffff));
+        let treatment = treatment.filter(|treatment| match treatment {
+            Treatment::RefuseOff(_) => !is_on,
+            Treatment::RefuseOn(_) | Treatment::AnswerOn(_) => is_on,
+            _ => true,
+        });
         let (error, data) = match treatment {
             Some(Treatment::Silent) => return,
-            Some(Treatment::Refuse(error)) => (error, [0; 2]),
-            Some(Treatment::Answer(data)) => (0, data),
+            Some(
+                Treatment::Refuse(error) | Treatment::RefuseOff(error) | Treatment::RefuseOn(error),
+            ) => (error, [0; 2]),
+            Some(Treatment::Answer(data) | Treatment::AnswerOn(data)) => (0, data),
             Some(Treatment::Miscount) => {
                 self.receive[WRITE_COUNT / 4] += 1;
                 (0, [0; 2])
@@ -166,7 +181,13 @@ impl Chip {
         let clock = first & 0xff_ffff;
         let rate_of = |chip: &Self| {
             let found = chip.rates.iter().rev().find(|(c, _)| *c == clock);
-            found.map_or(204_000_000, |(_, rate)| *rate)
+            // What our board showed for a GPC clock nobody had set.
+            let preset = if matches!(clock, 41 | 236) {
+                918_000_000
+            } else {
+                204_000_000
+            };
+            found.map_or(preset, |(_, rate)| *rate)
         };
         match (number, first >> 24) {
             (27, 0) => [40_250, 0],
@@ -178,6 +199,9 @@ impl Chip {
             // Claims "on" whatever the truth is.
             (66, 0) if first == 2 => [1, 0],
             (22, 7) => {
+                if matches!(clock, 41 | 236) {
+                    self.gpcs_started_at.push((clock, rate_of(self)));
+                }
                 self.clocks.push(clock);
                 [0; 2]
             }
@@ -288,6 +312,7 @@ impl Orin {
             power: false,
             clocks: Vec::new(),
             rates: Vec::new(),
+            gpcs_started_at: Vec::new(),
             ring_started: false,
             send: [0; 64],
             receive: [0; 64],

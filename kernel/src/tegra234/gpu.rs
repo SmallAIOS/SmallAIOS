@@ -39,7 +39,7 @@ sourced! {
     CLK_EMC: u32 = 31;
     /// Highest rate this kernel may ask for.
     GPC_MAX_MHZ: u32 = 408;
-    /// The rate a GPC clock gets as soon as it is on.
+    /// The rate a GPC clock gets before it is switched on.
     GPC_FIRST_MHZ: u32 = 306;
 }
 

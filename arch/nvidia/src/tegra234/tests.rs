@@ -124,8 +124,9 @@ fn a_good_run_does_exactly_this() {
         Read(0x820684),
         Read(0x821040),
         Read(0x820c1c),
-        Asked([CLK, ENABLE | 41, 0, 0, 0]),
         Asked([CLK, SET_RATE | 41, 0, 306_000_000, 0]),
+        Asked([CLK, GET_RATE | 41, 0, 0, 0]),
+        Asked([CLK, ENABLE | 41, 0, 0, 0]),
         Asked([CLK, GET_RATE | 41, 0, 0, 0]),
         Wrote(0xb81610, 0xffff_ffff),
         Wrote(0x12004c, 4),
@@ -150,6 +151,7 @@ fn a_good_run_does_exactly_this() {
         ">> GPU power-up in 1 s. Cut the power now to stop.",
         "chip 17b, identity 0xb7b000a1",
         "secure 0x1, isolation 0x1, protected memory 0x1, auto-fetch off 0x0, debug 0x0",
+        "clock GPC 0: off, set to 306000000 Hz",
         "clock GPC 0: on, 306000000 Hz",
         "gpcs 1, tpcs 4 in GPC 0 (register 0x4)",
         "wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000",
@@ -283,7 +285,6 @@ fn a_failed_request_is_followed_by_no_access() {
         (PG, 1, "switch the GPU's power on"),
         (CLK, ENABLE | 304, "switch the GPUSYS clock on"),
         (CLK, ENABLE | 41, "switch a GPC clock on"),
-        (CLK, SET_RATE | 41, "set a GPC clock's rate"),
     ] {
         let before = accesses_before(first);
         assert_eq!(
@@ -338,6 +339,105 @@ fn only_the_fuse_clock_may_be_refused() {
     assert_eq!(accesses(&board), 0);
 }
 
+/// Everything about the clock of GPC 0 after the questions of step 1.
+fn gpc_requests(board: &Orin) -> Vec<Event> {
+    tidy(board.deeds())
+        .split_off(questions().len())
+        .into_iter()
+        .filter(|e| matches!(e, Asked([CLK, first, ..]) if first & 0xff_ffff == 41))
+        .collect()
+}
+
+const SET: Event = Asked([CLK, SET_RATE | 41, 0, 306_000_000, 0]);
+const GET: Event = Asked([CLK, GET_RATE | 41, 0, 0, 0]);
+const ON: Event = Asked([CLK, ENABLE | 41, 0, 0, 0]);
+
+#[test]
+fn a_gpc_clock_never_starts_above_the_limit() {
+    let board = go(Orin::new(), 2);
+    assert_eq!(gpc_requests(&board), [SET, GET, ON, GET]);
+    let started = board.chip.borrow().gpcs_started_at.clone();
+    assert_eq!(started, [(41, 306_000_000)]);
+    assert!(!board.text().contains("OLD ORDER"));
+}
+
+/// The one refusal that does not end the step: a rate for a clock that is off.
+#[test]
+fn a_rate_refused_while_off_is_asked_for_again_once_it_is_on() {
+    let refusing = || Orin::new().treat(CLK, SET_RATE | 41, Treatment::RefuseOff(-22));
+    let board = go(refusing(), 2);
+    has(
+        &board,
+        "clock GPC 0: rate refused while off, error -22. OLD ORDER",
+    );
+    has(&board, "clock GPC 0: on, 306000000 Hz");
+    has(&board, "GPU step 2 of 2 done");
+    assert_eq!(gpc_requests(&board), [SET, ON, SET, GET]);
+    // This is what the new order avoids.
+    let started = board.chip.borrow().gpcs_started_at.clone();
+    assert_eq!(started, [(41, 918_000_000)]);
+
+    // Refused again: nothing more is tried.
+    let board = go(
+        Orin::new().treat(CLK, SET_RATE | 41, Treatment::Refuse(-13)),
+        2,
+    );
+    failed(
+        &board,
+        2,
+        "the power controller refused to set a GPC clock's rate: error -13",
+    );
+    assert_eq!(gpc_requests(&board), [SET, ON, SET]);
+    assert_eq!(accesses(&board), 7);
+
+    // Every other failure in the old order ends it, too.
+    let too_fast = Treatment::AnswerOn([918_000_000, 0]);
+    for (first, treatment, why, requests) in [
+        (
+            ENABLE,
+            Treatment::Refuse(-13),
+            "refused to switch a GPC clock on",
+            2,
+        ),
+        (
+            GET_RATE,
+            Treatment::RefuseOn(-13),
+            "refused to read a GPC clock's rate",
+            4,
+        ),
+        (
+            GET_RATE,
+            too_fast,
+            "the GPC 0 clock runs at 918000000 Hz",
+            4,
+        ),
+    ] {
+        let board = go(refusing().treat(CLK, first | 41, treatment), 2);
+        failed(&board, 2, "");
+        has(&board, why);
+        assert_eq!(gpc_requests(&board).len(), requests, "{why}");
+        assert_eq!(accesses(&board), 7);
+    }
+}
+
+#[test]
+fn no_answer_about_the_rate_ends_it_with_the_clock_off() {
+    for (treatment, name) in [
+        (Treatment::Silent, "timeout"),
+        (Treatment::Miscount, "channel-broken"),
+    ] {
+        let board = go(Orin::new().treat(CLK, SET_RATE | 41, treatment), 2);
+        failed(
+            &board,
+            2,
+            "no answer to the request to set a GPC clock's rate while it is off",
+        );
+        has(&board, name);
+        assert_eq!(gpc_requests(&board), [SET]);
+        assert_eq!(accesses(&board), 7);
+    }
+}
+
 #[test]
 fn a_gpc_clock_that_is_too_fast_or_stands_still_ends_it_before_the_ring() {
     let first = GET_RATE | 41;
@@ -349,13 +449,32 @@ fn a_gpc_clock_that_is_too_fast_or_stands_still_ends_it_before_the_ring() {
         ([306_000_000, 1], false),
         ([u32::MAX, u32::MAX], false),
     ] {
-        let board = go(Orin::new().treat(CLK, first, Treatment::Answer(words)), 2);
+        // Read back wrong while it is off: it is never switched on.
+        let off = go(Orin::new().treat(CLK, first, Treatment::Answer(words)), 2);
+        // And only once it is on.
+        let on = go(Orin::new().treat(CLK, first, Treatment::AnswerOn(words)), 2);
         if good {
-            has(&board, "GPU step 2 of 2 done");
-        } else {
+            has(&off, "GPU step 2 of 2 done");
+            has(&on, "GPU step 2 of 2 done");
+            continue;
+        }
+        for (board, requests) in [(off, &[SET, GET][..]), (on, &[SET, GET, ON, GET])] {
             failed(&board, 2, "the GPC 0 clock runs at");
+            assert_eq!(gpc_requests(&board), requests);
             assert_eq!(accesses(&board), 7);
         }
+    }
+    for (treatment, requests) in [
+        (Treatment::Refuse(-13), &[SET, GET][..]),
+        (Treatment::RefuseOn(-13), &[SET, GET, ON, GET]),
+    ] {
+        let board = go(Orin::new().treat(CLK, first, treatment), 2);
+        failed(
+            &board,
+            2,
+            "the power controller refused to read a GPC clock's rate",
+        );
+        assert_eq!(gpc_requests(&board), requests);
     }
 }
 
@@ -365,13 +484,14 @@ fn a_second_gpc_gets_its_clock() {
     has(&board, "gpcs 2, tpcs 4");
     let deeds = tidy(board.deeds());
     let at = |event: Event| deeds.iter().position(|e| *e == event).unwrap();
-    let on = at(Asked([CLK, ENABLE | 236, 0, 0, 0]));
+    let set = at(Asked([CLK, SET_RATE | 236, 0, 306_000_000, 0]));
     assert_eq!(
-        deeds[on + 1],
-        Asked([CLK, SET_RATE | 236, 0, 306_000_000, 0])
+        deeds[set + 1..set + 4],
+        [GET_RATE, ENABLE, GET_RATE].map(|c| Asked([CLK, c | 236, 0, 0, 0]))
     );
-    assert_eq!(deeds[on + 2], Asked([CLK, GET_RATE | 236, 0, 0, 0]));
-    assert!(on < at(Wrote(0x12004c, 4)));
+    assert!(set < at(Wrote(0x12004c, 4)));
+    let started = board.chip.borrow().gpcs_started_at.clone();
+    assert_eq!(started, [(41, 306_000_000), (236, 306_000_000)]);
     for treatment in [Treatment::Refuse(-1), Treatment::Silent] {
         let board = Orin::new().value(0x820c1c, 0);
         let board = go(board.treat(CLK, ENABLE | 236, treatment), 2);

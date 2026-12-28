@@ -438,21 +438,53 @@ fn power_up<B: Board>(going: &mut Going<'_, B>) -> Result<Powered, Failure> {
     Ok(Powered::granted())
 }
 
-/// Switch a GPC's clock on, slow it down at once, and see that it obeyed.
+/// Read a GPC clock's rate back. Above our limit the step ends.
+fn gpc_rate<B: Board>(
+    going: &mut Going<'_, B>,
+    name: &'static str,
+    clock: u32,
+) -> Result<u64, Failure> {
+    let rate = hertz(going.request("read a GPC clock's rate", Request::ClockRate(clock))?);
+    if rate == 0 || rate > gpu::GPC_MAX_HZ {
+        return Err(Failure::Rate(name, rate));
+    }
+    Ok(rate)
+}
+
+/// Slow a GPC's clock down, then switch it on, and see each time that it
+/// obeyed. The order matters: its preset rate is far above our limit.
+///
+/// Nobody knows whether the power controller takes a rate for a clock that is
+/// off. If it refuses, and only then, the clock is switched on first and runs
+/// at its preset until the next request, as on the first visit.
 fn start_gpc_clock<B: Board>(
     going: &mut Going<'_, B>,
     name: &'static str,
     clock: u32,
 ) -> Result<(), Failure> {
+    let slow_down = Request::SetClockRate(clock, gpu::GPC_FIRST_HZ);
+    let refused = match going.request("set a GPC clock's rate while it is off", slow_down) {
+        Ok(_) => {
+            let rate = gpc_rate(going, name, clock)?;
+            going
+                .board
+                .say(format_args!("clock {name}: off, set to {rate} Hz"));
+            false
+        }
+        Err(Failure::Request(_, Error::Refused(code))) => {
+            going.board.say(format_args!(
+                "clock {name}: rate refused while off, error {code}. OLD ORDER: on first, at its \
+                 preset rate for a moment, then the rate"
+            ));
+            true
+        }
+        Err(why) => return Err(why),
+    };
     going.request("switch a GPC clock on", Request::ClockEnable(clock))?;
-    going.request(
-        "set a GPC clock's rate",
-        Request::SetClockRate(clock, gpu::GPC_FIRST_HZ),
-    )?;
-    let rate = hertz(going.request("read a GPC clock's rate", Request::ClockRate(clock))?);
-    if rate == 0 || rate > gpu::GPC_MAX_HZ {
-        return Err(Failure::Rate(name, rate));
+    if refused {
+        going.request("set a GPC clock's rate", slow_down)?;
     }
+    let rate = gpc_rate(going, name, clock)?;
     going.board.say(format_args!("clock {name}: on, {rate} Hz"));
     Ok(())
 }

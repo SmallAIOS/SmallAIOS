@@ -7,6 +7,7 @@
 //! | Flag | Effect |
 //! |---|---|
 //! | `gpu-refuse@R`, `gpu-silent@R` | the power controller refuses request R or never answers it: `state`, `power`, `gpusys`, `fuse`, `gpc`, `rate` |
+//! | `gpu-rate-needs-on` | the rate of a GPC clock is refused as long as the clock is off |
 //! | `gpu-mute` | from the request for GPU power on, the power controller takes and answers nothing at all |
 //! | `gpu-blind` | from then on it refuses to tell the temperature |
 //! | `gpu-no-units` | the units of the GPC read 0xbadf1201 |
@@ -36,6 +37,9 @@ static ON: AtomicU32 = AtomicU32::new(0);
 const POWER: u32 = 1;
 const GPUSYS: u32 = 2;
 const GPC: u32 = 8;
+
+/// The rate of a GPC clock. The preset is the one of our board.
+static GPC_HZ: AtomicU32 = AtomicU32::new(918_000_000);
 
 /// Whether the GPU's power was asked for.
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -68,15 +72,26 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
     if since_power("gpu-mute") || has_parts("gpu-silent@", name) {
         return Some(None);
     }
-    if has_parts("gpu-refuse@", name) {
+    let waits = name == "rate" && ON.load(Relaxed) & GPC == 0 && has("gpu-rate-needs-on");
+    if waits || has_parts("gpu-refuse@", name) {
         return Some(Some((-22, 0)));
     }
     ON.fetch_or(bit, Relaxed);
+    if bit == GPC {
+        uart::puts("[test] GPC clock switched on at ");
+        uart::put_dec(u64::from(GPC_HZ.load(Relaxed)));
+        uart::puts(" Hz\n");
+    }
     let low = match (number, first >> 24) {
         (66, _) => 1,
         (22, 6) => u32::from(clock == 31),
         (22, 1) if has("gpu-fast") && ON.load(Relaxed) & GPC != 0 => 918_000_000,
-        (22, 1) => 306_000_000,
+        (22, 1) if matches!(clock, 41 | 236) => GPC_HZ.load(Relaxed),
+        (22, 1) => 204_000_000,
+        (22, 2) => {
+            GPC_HZ.store(third, Relaxed);
+            third
+        }
         _ => third,
     };
     Some(Some((0, low)))
