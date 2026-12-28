@@ -56,6 +56,8 @@ mod heat_test;
 pub mod one_page;
 // Exception vectors. In the UEFI builds they are installed only after the
 // kernel has left UEFI.
+#[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
+pub mod cache;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod exceptions;
 #[cfg(feature = "tegra-x1")]

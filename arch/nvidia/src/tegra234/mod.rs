@@ -21,6 +21,7 @@
 
 pub mod access;
 pub mod firmware;
+pub mod lines;
 pub mod node;
 pub mod region;
 pub mod regs;

@@ -233,8 +233,8 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 7,
-        "access, firmware, mod, node, region, steps, window"
+        looked_at, 8,
+        "access, firmware, lines, mod, node, region, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/tegra234/gpu.rs");
