@@ -42,7 +42,7 @@ boot() {
     shift 3
     local d=$work/$name log=$logs/$name.log
     mkdir -p "$d"
-    dd if=/dev/zero of="$d/img" bs=1M count=64 status=none
+    truncate -s 128M "$d/img"
     mformat -F -v SMALLAIOS -i "$d/img" ::
     mmd -i "$d/img" ::/EFI ::/EFI/BOOT
     mcopy -i "$d/img" "$efi" ::/EFI/BOOT/BOOTAA64.EFI
@@ -82,6 +82,15 @@ check() {
     fi
 }
 
+# With 32 MiB more in the weights, memory that is not given back, and a heap
+# that lies over a file, show in the numbers below.
+cp -rL "$model" "$work/padded"
+model=$work/padded
+head -c $((32 * 1024 * 1024)) /dev/zero >> "$model/model.safetensors"
+# They come first, so that a file missing after them costs that memory.
+(cd "$model" && sha256sum model.safetensors config.json tokenizer.json > "$work/sums")
+mv "$work/sums" "$model/SHA256SUMS"
+
 copy() { rm -rf "$work/from-$1"; cp -rL "$model" "$work/from-$1"; }
 weights=model.safetensors
 size=$(stat -Lc %s "$model/$weights")
@@ -94,7 +103,8 @@ with open(sys.argv[1], "r+b") as f:
     f.seek(-1, 2); b = f.read(1)[0]; f.seek(-1, 2); f.write(bytes([b ^ 1]))
 PY
 copy short && truncate -s -1 "$work/from-short/$weights"
-copy missing && rm "$work/from-missing/config.json"
+last=$(sed -n '$s/^[0-9a-f]* [ *]//p' "$model/SHA256SUMS")
+copy missing && rm "$work/from-missing/$last"
 copy unlisted && rm "$work/from-unlisted/SHA256SUMS"
 copy badlist && echo "../../EFI/BOOT/BOOTAA64.EFI" >> "$work/from-badlist/SHA256SUMS"
 copy extra && echo "not for the kernel" > "$work/from-extra/LICENSE"
@@ -128,7 +138,7 @@ done
 check none     "No directory 'model' on this volume; boot goes on without a model"
 check damaged  "No model: $weights: damaged, the checksum differs"
 check short    "No model: $weights: damaged, the checksum differs"
-check missing  "No model: config.json: opening failed, status=0x800000000000000E"
+check missing  "No model: $last: opening failed, status=0x800000000000000E"
 check unlisted "No model: SHA256SUMS: opening failed, status=0x800000000000000E"
 check badlist  "No model: SHA256SUMS: a line is too short"
 check liar     "No model: WEIGHTS.BIN: (ends before its stated size|reading failed)"

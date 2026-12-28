@@ -377,6 +377,8 @@ pub(super) fn parse_json_object(input: &str) -> Result<Vec<(String, JsonValue)>,
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Arrays and objects around the current position.
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -384,6 +386,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -424,8 +427,8 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<JsonValue, LoaderError> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.nested(Self::parse_object),
+            Some(b'[') => self.nested(Self::parse_array),
             Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
             Some(b't') | Some(b'f') => self.parse_bool(),
             Some(b'n') => self.parse_null(),
@@ -438,6 +441,24 @@ impl<'a> JsonParser<'a> {
                 "unexpected EOF in JSON value".to_string(),
             )),
         }
+    }
+
+    /// Every level takes stack, and a kernel's stack has nothing behind it
+    /// that would catch an overflow.
+    fn nested(
+        &mut self,
+        parse: fn(&mut Self) -> Result<JsonValue, LoaderError>,
+    ) -> Result<JsonValue, LoaderError> {
+        if self.depth == crate::llm::json::MAX_DEPTH {
+            return Err(LoaderError::InvalidHeader(format!(
+                "nesting too deep at byte {}",
+                self.pos
+            )));
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, LoaderError> {
@@ -658,6 +679,20 @@ pub(crate) mod tests {
         // Best-effort cleanup; file handle is held by the mmap on Linux.
         let _ = std::fs::remove_file(&path);
         mm
+    }
+
+    #[test]
+    fn refuses_deep_nesting() {
+        let nested = |n: usize| format!("{{\"x\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        let most = crate::llm::json::MAX_DEPTH - 1;
+        assert!(parse_json_object(&nested(most)).is_ok());
+        for n in [most + 1, 100_000] {
+            let error = parse_json_object(&nested(n)).unwrap_err();
+            assert!(format!("{error}").contains("nesting too deep"), "{error}");
+        }
+        // Side by side is no nesting.
+        let wide = format!("{{\"x\":[{}[]]}}", "[],".repeat(1000));
+        assert!(parse_json_object(&wide).is_ok());
     }
 
     #[test]

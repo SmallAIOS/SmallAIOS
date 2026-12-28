@@ -94,11 +94,12 @@ has() {
     echo "PASS $name"
 }
 
-# same <name> <reference.json>   Prompt, tokens and text are the reference's,
+# same <name> <reference.json> <ms>   Prompt, tokens and text are the reference's,
 # the text both as it was produced and in one piece, and every line of the
-# console is whole.
+# console is whole. The monitor was really away for some time, and never for
+# more than <ms>.
 same() {
-    python3 -I - "$logs/$1.log" "$2" <<'PY' || fail "$1" "not the reference answer"
+    python3 -I - "$logs/$1.log" "$2" "$3" <<'PY' || fail "$1" "not the reference answer"
 import json, re, sys
 log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 reference = json.load(open(sys.argv[2]))
@@ -119,6 +120,8 @@ assert text(produced) == reference["generated_text"], ("produced", text(produced
 assert text(whole) == reference["generated_text"], ("whole", text(whole))
 steps, ms = map(int, re.search(r"Answer: \d+ tokens, (\d+) steps in (\d+) ms", log).groups())
 assert steps == len(reference["generated_ids"]) - 1, "steps"
+longest = re.search(r"Longest time between two checks: (\d+) ms while loading, (\d+) ms while", log).groups()
+assert all(0 < int(ms) <= int(sys.argv[3]) for ms in longest), ("longest", longest)
 started = log[log.index("[llm]  Tokenizer read"):]
 for line in started.splitlines():
     assert re.match(r"$|\[(llm|tick|temp|fan|test|scrn)\]|qemu-system", line), ("broken line", line)
@@ -129,8 +132,8 @@ PY
 if [ "$kind" = real ]; then
     boot real "$model" 900 'Highest temperature'
     has real 'Model in memory' 'Prompt: What is' 'End of answer: the model ended it' 'Highest temperature: not known' 'heartbeat'
-    same real "$fixtures/granite-4.0-350m/reference.json"
-    # Heartbeats go on during the answer: none is missing.
+    same real "$fixtures/granite-4.0-350m/reference.json" 10000
+    # Heartbeats go on during the answer: at most one in a row is missing.
     grep -aoE 'heartbeat [0-9]+' "$logs/real.log" | awk '{ if ($2 > last + 2) gap = 1; last = $2 } END { exit gap }' ||
         fail real "heartbeats are missing"
     [ ! -e "$work/failed" ] || exit 1
@@ -150,12 +153,39 @@ PY
 }
 change other config.json GraniteForCausalLM SomethingElse
 change broken tokenizer.json '"model"' '"modell"'
-# Spaces after the end are still JSON, and need memory like the rest.
-copy huge && head -c 100000000 /dev/zero | tr '\0' ' ' >> "$work/from-huge/tokenizer.json" && sums huge "$work/sums-huge"
+# nested <name> <file>   Put many brackets into a file.
+nested() { copy "$1" && python3 -I - "$work/from-$1/$2" <<'PY' && sums "$1" "$work/sums-$1"
+import json, struct, sys
+path, deep = sys.argv[1], b'{"x":' + b"[" * 200000 + b"]" * 200000 + b","
+data = open(path, "rb").read()
+if path.endswith(".safetensors"):
+    (n,), body = struct.unpack("<Q", data[:8]), data[8:]
+    header = deep + body[:n].lstrip()[1:]
+    data = struct.pack("<Q", len(header)) + header + body[n:]
+else:
+    data = deep + data.lstrip()[1:]
+open(path, "wb").write(data)
+PY
+}
+nested deep-config config.json
+nested deep-tokens tokenizer.json
+nested deep-header model.safetensors
+copy long-header && python3 -I - "$work/from-long-header/model.safetensors" <<'PY' && sums long-header "$work/sums-long-header"
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+n, = struct.unpack("<Q", data[:8])
+open(sys.argv[1], "wb").write(struct.pack("<Q", n + 2**20) + data[8:8 + n] + b" " * 2**20 + data[8 + n:])
+PY
+# A name that would look like a line of the kernel, and clear the screen.
+change forged config.json GraniteForCausalLM '\n[tick] forged\u001b[2J'"$(printf 'x%.0s' $(seq 1000))"
+# A cache of many layers and wide rows.
+copy huge && sed -i -E 's/("num_hidden_layers":) 2,/\1 1024,/; s/("hidden_size":) 32,/\1 4096,/; s/("max_position_embeddings":) 64,/\1 1024,/' \
+    "$work/from-huge/config.json" && sums huge "$work/sums-huge"
+copy over && head -c 17000000 /dev/zero | tr '\0' ' ' >> "$work/from-over/tokenizer.json" && sums over "$work/sums-over"
 
 end='Highest temperature'
 boot plain  "$model" 60 "$end" &
-boot orin   "$model" 60 "$end" 40250 llm-slow &
+boot orin   "$model" 60 "$end" 40250,40250,40250,50000,40250 llm-slow &
 boot warm   "$model" 60 "$end" 86000 &
 boot nobody "$model" 60 "$end" refuse &
 wait
@@ -164,11 +194,31 @@ boot broken "$work/from-broken" 60 "$end" &
 boot huge   "$work/from-huge" 60 "$end" &
 boot hot    "$model" 60 "$end" 40250,40250,40250,96000 llm-slow &
 wait
+boot over        "$work/from-over" 60 "$end" &
+boot forged      "$work/from-forged" 60 "$end" &
+boot deep-config "$work/from-deep-config" 60 "$end" &
+boot deep-tokens "$work/from-deep-tokens" 60 "$end" &
+wait
+boot deep-header "$work/from-deep-header" 60 "$end" &
+boot long-header "$work/from-long-header" 60 "$end" &
+boot stack       "$model" 20 "$end" "" llm-stack &
+wait
 
 tiny=$fixtures/granite-tiny/reference.json
-has plain 'End of answer' 'Highest temperature: not known' 'heartbeat' && same plain "$tiny"
-has orin 'Work is accepted' 'End of answer' 'Highest temperature: 40\.2 C' 'heartbeat .*work=accepted' && same orin "$tiny"
+has plain 'End of answer' 'Highest temperature: not known' 'heartbeat' && same plain "$tiny" 1000
+has orin 'Work is accepted' 'End of answer' 'Highest temperature: 50\.0 C' 'heartbeat .*work=accepted' && same orin "$tiny" 1000
 grep -aqE '^\[llm\] > ' "$logs/orin.log" || fail orin "no heartbeat in the middle of the answer"
+# 20 ms before every operator are part of the measured time.
+slow=$(sed -nE 's/^\[llm\]  Prompt: [0-9]+ tokens in ([0-9]+) ms.*/\1/p' "$logs/orin.log")
+[ "${slow:-0}" -ge 2000 ] || fail orin "the prompt took only $slow ms"
+has over "No answer: tokenizer.json has [0-9]+ bytes, more than 16777216" 'heartbeat' '!PANIC'
+has forged "No answer: .*architecture '\?\[tick\] forged\?\[2Jx+\.\.\.$" 'heartbeat' '!PANIC' '!^\[tick\] forged'
+[ "$(grep -a 'No answer' "$logs/forged.log" | wc -c)" -lt 350 ] || fail forged "the line is too long"
+for name in deep-config deep-tokens deep-header; do
+    has $name 'No answer: .*nesting too deep' 'heartbeat' '!PANIC|EXCEPTION'
+done
+has long-header 'No answer: .*the header of model.safetensors has [0-9]+ bytes, more than 1048576' 'heartbeat' '!PANIC'
+has stack 'PANIC: arch.aarch64.src.llm.rs:' '!Prompt tokens'
 has warm 'WARNING: no new work, too-hot' 'No answer: refused, too-hot' 'heartbeat' '!\[llm\] \|'
 has nobody 'No answer: refused, temperature-unknown' 'heartbeat' '!\[llm\] \|'
 has other "No answer: .*architecture 'SomethingElse'" 'heartbeat' '!PANIC'
@@ -180,4 +230,4 @@ has hot 'Work is accepted' 'WARNING: all work stops, too-hot' 'Answer ended earl
     'Highest temperature: 96\.0 C' 'heartbeat .*work=too-hot' '!End of answer'
 
 [ ! -e "$work/failed" ] || exit 1
-echo "PASS: language model, 8 boots"
+echo "PASS: language model, 15 boots"

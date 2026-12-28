@@ -50,8 +50,8 @@ use alloc::vec::Vec;
 use std::path::Path;
 
 use super::granite::{
-    build_granite_graph, past_key_name, past_value_name, present_key_name, present_value_name,
-    FINAL_NORM, INPUT_IDS, LOGITS,
+    build_granite_graph_watched, past_key_name, past_value_name, present_key_name,
+    present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
@@ -129,31 +129,76 @@ impl CpuDecoderSession {
         config_json: &str,
         files: &[(&str, &'static [u8])],
     ) -> Result<Self, LoaderError> {
+        Self::from_files_watched(config_json, files, &mut || true)
+    }
+
+    /// Most bytes of a `config.json`, a shard index or the header of a shard
+    /// that [`Self::from_files_watched`] takes. Real ones have less than a
+    /// tenth of this, and parsing takes many times their size in memory.
+    pub const MAX_DESCRIPTION: usize = 1 << 20;
+
+    /// As [`Self::from_files`], for a caller with little memory and something
+    /// to look after meanwhile: refuses descriptions longer than
+    /// [`Self::MAX_DESCRIPTION`], calls `go_on` again and again, and ends with
+    /// [`LoaderError::Cancelled`] when it returns `false`.
+    pub fn from_files_watched(
+        config_json: &str,
+        files: &[(&str, &'static [u8])],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, LoaderError> {
+        let short = |what: &str, bytes: u64| {
+            if bytes > Self::MAX_DESCRIPTION as u64 {
+                return Err(LoaderError::InvalidHeader(format!(
+                    "{what} has {bytes} bytes, more than {}",
+                    Self::MAX_DESCRIPTION
+                )));
+            }
+            Ok(())
+        };
+        short("config.json", config_json.len() as u64)?;
         let config = granite_config(config_json)?;
         let find = |name: &str| {
             let (_, bytes) = files.iter().find(|(n, _)| *n == name)?;
             Some(*bytes)
         };
-        let shard = |name: &str| {
+        let mut shard = |name: &str| {
             let bytes = find(name).ok_or_else(|| LoaderError::MissingShard(name.to_string()))?;
+            if let Some(length) = bytes.first_chunk::<8>() {
+                short(
+                    &format!("the header of {name}"),
+                    u64::from_le_bytes(*length),
+                )?;
+            }
+            if !go_on() {
+                return Err(LoaderError::Cancelled);
+            }
             Safetensors::from_bytes(bytes)
         };
         let weights: Weights = match find("model.safetensors.index.json") {
             Some(index) => {
+                short("the index", index.len() as u64)?;
                 let index = core::str::from_utf8(index).map_err(|e| {
                     LoaderError::InvalidHeader(format!("index not valid UTF-8: {e}"))
                 })?;
-                Box::new(ShardedSafetensors::from_index(index, shard)?)
+                Box::new(ShardedSafetensors::from_index(index, &mut shard)?)
             }
             None => Box::new(shard("model.safetensors")?),
         };
-        Self::from_granite(&config, weights)
+        Self::from_granite_watched(&config, weights, go_on)
     }
 
     /// Build a session from an already parsed Granite configuration
     /// and an open weight source.
     pub fn from_granite(config: &GraniteConfig, weights: Weights) -> Result<Self, LoaderError> {
-        let graph = build_granite_graph(config, weights.as_ref())?;
+        Self::from_granite_watched(config, weights, &mut || true)
+    }
+
+    fn from_granite_watched(
+        config: &GraniteConfig,
+        weights: Weights,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, LoaderError> {
+        let graph = build_granite_graph_watched(config, weights.as_ref(), go_on)?;
         let mut constants = BTreeMap::new();
         for init in &graph.initializers {
             if init.raw_data.is_empty() {
@@ -459,9 +504,8 @@ impl DecoderStep for CpuDecoderSession {
         self.check_tokens(0, tokens)?;
         let _work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.reset();
-        let last = (tokens.len() - 1) / self.prefill_chunk * self.prefill_chunk;
-        let (first, last) = tokens.split_at(last);
-        for chunk in first.chunks(self.prefill_chunk) {
+        let (first, last) = pieces(tokens, self.prefill_chunk);
+        for chunk in first {
             if let Err(e) = self.run(chunk, Head::None) {
                 self.reset();
                 return Err(e);
@@ -487,6 +531,14 @@ impl DecoderStep for CpuDecoderSession {
             *slot = None;
         }
     }
+}
+
+/// Cut a prompt into pieces of at most `most` tokens; the last one is given
+/// apart.
+fn pieces(tokens: &[u32], most: usize) -> (core::slice::Chunks<'_, u32>, &[u32]) {
+    let last = tokens.len().saturating_sub(1) / most * most;
+    let (first, last) = tokens.split_at(last);
+    (first.chunks(most), last)
 }
 
 /// Parse `config.json`, if it is of an architecture that runs here.
@@ -871,6 +923,81 @@ mod tests {
             got = stepped.step(t).unwrap();
         }
         assert!(max_abs_diff(&got, &expected) <= 1e-4);
+    }
+
+    #[test]
+    fn loading_from_memory_can_be_watched_and_limits_descriptions() {
+        let dir = fixture_dir();
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let config = String::from_utf8(read("config.json")).unwrap();
+        let weights: &'static [u8] = read("model.safetensors").leak();
+        let load = |config: &str, files: &[(&str, &'static [u8])], end: usize| {
+            let mut calls = 0;
+            let result = CpuDecoderSession::from_files_watched(config, files, &mut || {
+                calls += 1;
+                calls != end
+            });
+            (calls, result.err())
+        };
+        let good = [("model.safetensors", weights)];
+        // One for the file and one for each of two layers. The tables of 64
+        // positions are too short for one; with 600 there are two.
+        assert_eq!(load(&config, &good, 0), (3, None));
+        let long = config.replace(
+            "\"max_position_embeddings\": 64",
+            "\"max_position_embeddings\": 600",
+        );
+        assert_eq!(load(&long, &good, 0), (5, None));
+        for end in 1..=5 {
+            assert_eq!(load(&long, &good, end), (end, Some(LoaderError::Cancelled)));
+        }
+
+        let refused = |config: &str, files: &[(&str, &'static [u8])], what: &str| {
+            let error = load(config, files, 0).1.expect(what).to_string();
+            assert!(
+                error.contains(what) && error.contains("more than"),
+                "{error}"
+            );
+        };
+        let most = CpuDecoderSession::MAX_DESCRIPTION;
+        let padded = |n: usize| format!("{config}{}", " ".repeat(n - config.len()));
+        assert_eq!(load(&padded(most), &good, 0).1, None);
+        refused(&padded(most + 1), &good, "config.json");
+        let index: &'static [u8] = vec![b' '; most + 1].leak();
+        refused(
+            &config,
+            &[("model.safetensors.index.json", index)],
+            "the index",
+        );
+        let mut header = vec![b' '; most + 20];
+        header[..8].copy_from_slice(&(most as u64 + 1).to_le_bytes());
+        refused(
+            &config,
+            &[("model.safetensors", header.leak())],
+            "the header of model.safetensors",
+        );
+        let empty: &'static [u8] = &[1, 2];
+        assert!(load(&config, &[("model.safetensors", empty)], 0)
+            .1
+            .is_some());
+    }
+
+    #[test]
+    fn no_piece_of_a_prompt_is_longer_than_asked() {
+        let tokens: Vec<u32> = (0..50).collect();
+        for n in 1..tokens.len() {
+            for most in [1, 2, 7, 16, 49, 50, usize::MAX] {
+                let (first, last) = pieces(&tokens[..n], most);
+                assert!((1..=most).contains(&last.len()), "{n} {most}");
+                let mut all = Vec::new();
+                for piece in first {
+                    assert_eq!(piece.len(), most, "{n}");
+                    all.extend_from_slice(piece);
+                }
+                all.extend_from_slice(last);
+                assert_eq!(all, tokens[..n], "{most}");
+            }
+        }
     }
 
     #[test]

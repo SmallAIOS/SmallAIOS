@@ -444,6 +444,21 @@ impl GraniteConfig {
         Ok(cfg)
     }
 
+    /// How many tokens of a prompt to give the model at once, from 1 to 16,
+    /// where something has to be looked after between two operators.
+    ///
+    /// The output head always computes one row of `vocab_size` products of
+    /// `hidden_size`; the widest matrix of a layer computes one of up to
+    /// `2 * intermediate_size` for each token. So many tokens that a layer
+    /// takes no longer than the head make no operator longer than it is
+    /// anyway. Models with a small head are fast enough for some more.
+    pub fn prefill_chunk(&self) -> usize {
+        const FAST_ENOUGH: usize = 1 << 25;
+        let head = self.vocab_size.saturating_mul(self.hidden_size);
+        let token = self.intermediate_size.saturating_mul(self.hidden_size);
+        (head.max(FAST_ENOUGH) / token.saturating_mul(2).max(1)).clamp(1, 16)
+    }
+
     /// Most decoder layers a configuration may declare.
     pub const MAX_LAYERS: usize = 1024;
     /// Largest `hidden_size`, `intermediate_size` or `vocab_size`.
@@ -704,6 +719,8 @@ fn parse_config_object(input: &str) -> Result<ConfigMap, LoaderError> {
 struct ConfigJsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// Arrays and objects around the current position.
+    depth: usize,
 }
 
 impl<'a> ConfigJsonParser<'a> {
@@ -711,6 +728,7 @@ impl<'a> ConfigJsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -751,8 +769,8 @@ impl<'a> ConfigJsonParser<'a> {
     fn parse_value(&mut self) -> Result<JsonValue, LoaderError> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.nested(Self::parse_object),
+            Some(b'[') => self.nested(Self::parse_array),
             Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
             Some(b't') | Some(b'f') => self.parse_bool(),
             Some(b'n') => self.parse_null(),
@@ -765,6 +783,24 @@ impl<'a> ConfigJsonParser<'a> {
                 "unexpected EOF in JSON value".to_string(),
             )),
         }
+    }
+
+    /// Every level takes stack, and a kernel's stack has nothing behind it
+    /// that would catch an overflow.
+    fn nested(
+        &mut self,
+        parse: fn(&mut Self) -> Result<JsonValue, LoaderError>,
+    ) -> Result<JsonValue, LoaderError> {
+        if self.depth == crate::llm::json::MAX_DEPTH {
+            return Err(LoaderError::InvalidConfig(format!(
+                "nesting too deep at byte {}",
+                self.pos
+            )));
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, LoaderError> {
@@ -1045,6 +1081,38 @@ mod tests {
         "bos_token_id": 128000,
         "eos_token_id": 128001
     }"#;
+
+    #[test]
+    fn prompt_pieces_fit_the_model() {
+        let mut cfg = GraniteConfig::from_json(GRANITE_FIXTURE).unwrap();
+        for (hidden, intermediate, vocab, expected) in [
+            (1024, 2048, 100_352, 16),   // Granite 4.0 350M
+            (2560, 8192, 100_352, 6),    // Granite 4.0 Micro
+            (32, 64, 64, 16),            // the tiny test model
+            (4096, 1 << 20, 100_352, 1), // nothing fits
+            (usize::MAX, usize::MAX, usize::MAX, 1),
+            (0, 0, 0, 16),
+        ] {
+            cfg.hidden_size = hidden;
+            cfg.intermediate_size = intermediate;
+            cfg.vocab_size = vocab;
+            assert_eq!(cfg.prefill_chunk(), expected, "{hidden} {intermediate}");
+        }
+    }
+
+    #[test]
+    fn refuses_deep_nesting() {
+        let nested = |n: usize| format!("{{\"x\":{}{}}}", "[".repeat(n), "]".repeat(n));
+        let most = crate::llm::json::MAX_DEPTH - 1;
+        assert!(parse_config_object(&nested(most)).is_ok());
+        for n in [most + 1, 100_000] {
+            let error = parse_config_object(&nested(n)).unwrap_err();
+            assert!(format!("{error}").contains("nesting too deep"), "{error}");
+        }
+        // Side by side is no nesting.
+        let wide = format!("{{\"x\":[{}[]]}}", "[],".repeat(1000));
+        assert!(parse_config_object(&wide).is_ok());
+    }
 
     #[test]
     fn detects_gemma3_architecture() {

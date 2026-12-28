@@ -106,6 +106,17 @@ pub fn build_granite_graph(
     config: &GraniteConfig,
     weights: &dyn WeightSource,
 ) -> Result<BuiltGraph, LoaderError> {
+    build_granite_graph_watched(config, weights, &mut || true)
+}
+
+/// As [`build_granite_graph`], calling `go_on` for every layer and every
+/// few hundred positions of the rotary tables. Ends with
+/// [`LoaderError::Cancelled`] when it returns `false`.
+pub(super) fn build_granite_graph_watched(
+    config: &GraniteConfig,
+    weights: &dyn WeightSource,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<BuiltGraph, LoaderError> {
     config.validate()?;
     let hidden = config.hidden_size as i64;
     let kv_width = (config.num_key_value_heads * config.head_dim) as i64;
@@ -144,6 +155,9 @@ pub fn build_granite_graph(
     let mut x = b.mul(&embedded, "granite.embedding_multiplier");
 
     for layer in 0..config.num_hidden_layers {
+        if !go_on() {
+            return Err(LoaderError::Cancelled);
+        }
         let p = format!("model.layers.{layer}");
         let name = |suffix: &str| format!("{p}.{suffix}");
 
@@ -308,7 +322,12 @@ pub fn build_granite_graph(
     // The rotary tables are sized by the configuration alone, so they
     // are built last: by now every weight has matched the configuration.
     let half = config.head_dim / 2;
-    let (cos, sin) = rope_tables(config.max_position_embeddings, half, config.rope_theta)?;
+    let (cos, sin) = rope_tables(
+        config.max_position_embeddings,
+        half,
+        config.rope_theta,
+        go_on,
+    )?;
     let table_dims = vec![config.max_position_embeddings as i64, half as i64];
     b.add_initializer("rope.cos".to_string(), f32_tensor(table_dims.clone(), &cos))?;
     b.add_initializer("rope.sin".to_string(), f32_tensor(table_dims, &sin))?;
@@ -459,6 +478,7 @@ fn rope_tables(
     max_positions: usize,
     half: usize,
     theta: f32,
+    go_on: &mut dyn FnMut() -> bool,
 ) -> Result<(Vec<f32>, Vec<f32>), LoaderError> {
     let entries = max_positions.checked_mul(half).ok_or_else(|| {
         LoaderError::InvalidConfig(format!(
@@ -471,6 +491,9 @@ fn rope_tables(
         .map(|i| 1.0 / math::pow(f64::from(theta), i as f64 / half as f64))
         .collect();
     for pos in 0..max_positions {
+        if pos % 256 == 255 && !go_on() {
+            return Err(LoaderError::Cancelled);
+        }
         for f in &inv_freq {
             let (s, c) = math::sin_cos(pos as f64 * f);
             cos.push(c as f32);
@@ -906,14 +929,14 @@ pub(crate) mod tests {
         ));
         // Table sizes that do not fit are an error, not an overflow.
         assert!(matches!(
-            rope_tables(usize::MAX, 2, 10000.0),
+            rope_tables(usize::MAX, 2, 10000.0, &mut || true),
             Err(LoaderError::InvalidConfig(_))
         ));
     }
 
     #[test]
     fn rope_tables_match_the_closed_form() {
-        let (cos, sin) = rope_tables(4, 2, 10000.0).unwrap();
+        let (cos, sin) = rope_tables(4, 2, 10000.0, &mut || true).unwrap();
         // Position 0 is the identity rotation.
         assert_eq!(&cos[..2], [1.0, 1.0]);
         assert_eq!(&sin[..2], [0.0, 0.0]);

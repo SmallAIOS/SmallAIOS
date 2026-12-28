@@ -65,9 +65,11 @@ The work gate already calls the temperature check between operators. The same ho
 
 Three things follow from how the board is watched:
 
-- **A prompt goes through the model 16 tokens at a time.** One operator over a whole prompt takes as long as the prompt is long, and the monitor waits for it. In pieces, no operator grows with the prompt except the attention over the cache. The logits are bit for bit the same.
+- **A prompt goes through the model at most 16 tokens at a time.** One operator over a whole prompt takes as long as the prompt is long, and the monitor waits for it. In pieces, no operator grows with the prompt except the attention over the cache. The logits are bit for bit the same. How many tokens follows from the model's sizes: no layer may take longer than the output head, which always computes one row. That is 16 for 350M and 6 for Micro.
+- **Loading is watched too.** The tokenizer calls the monitor every 4,096 entries, the model for every layer and every 256 positions of its rotary tables. Without that, 350M kept the monitor away for 2.2 s in QEMU; with it, for 0.2 s.
 - **Generation has a stack of its own**, 1 MiB, filled with a pattern. UEFI's stack is small and has no guard page. The end of ours is checked before every operator; the first runs used 11 KiB.
-- **Memory is checked before, not during.** The runtime cannot report a failed allocation; it panics. So the kernel works out from the model's sizes how much heap an answer may need, and refuses if there is less.
+- **Memory is checked before, not during.** The runtime cannot report a failed allocation; it panics. So the kernel works out from the model's sizes how much heap an answer may need, and refuses if there is less. For the tokenizer this is a measured factor, so a file made for it could still end in a panic.
+- **Files are parsed within limits.** `config.json`, the shard index and the header of the weights may have 1 MiB each, `tokenizer.json` 16 MiB, and all parsers stop at 64 levels of nesting. Without the last, a short file of brackets would overflow the stack between two checks. A reason that quotes a file is cut to 300 printable characters.
 
 The answer goes to serial as it is produced. Any other output gets a line of its own, and control characters show as "?", so a model cannot pretend to be the kernel. At the end the answer is repeated in one piece.
 

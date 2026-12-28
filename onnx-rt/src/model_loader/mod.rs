@@ -79,6 +79,8 @@ pub enum LoaderError {
     /// A HuggingFace `config.json` failed to parse or validate
     /// (missing required field, wrong type, or inconsistent values).
     InvalidConfig(String),
+    /// The caller of [`CpuDecoderSession::from_files_watched`] ended it.
+    Cancelled,
 }
 
 impl fmt::Display for LoaderError {
@@ -90,6 +92,7 @@ impl fmt::Display for LoaderError {
             LoaderError::TensorNotFound(name) => write!(f, "tensor not found: {name}"),
             LoaderError::MissingShard(name) => write!(f, "missing safetensors shard: {name}"),
             LoaderError::InvalidConfig(msg) => write!(f, "invalid config.json: {msg}"),
+            LoaderError::Cancelled => f.write_str("loading the model was cancelled"),
         }
     }
 }

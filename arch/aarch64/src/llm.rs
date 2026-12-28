@@ -19,13 +19,14 @@ extern crate alloc;
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_kernel::mem::{global::global_allocator, PAGE_SIZE_4K};
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::work_gate::{self, Reason};
-use smallaios_onnx_rt::llm::report::{Rate, Speed};
+use smallaios_onnx_rt::llm::report::{Foreign, Rate, Speed};
 use smallaios_onnx_rt::llm::{
     ChatMessage, ChatRole, DecoderError, DecoderStep, FinishReason, GenerationConfig,
     GenerationLoop, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
@@ -42,9 +43,8 @@ const PROMPT: &str = "What is the capital of France?";
 const MAX_PROMPT: usize = 512;
 /// Longest answer, in tokens.
 const MAX_TOKENS: usize = 128;
-/// Tokens of the prompt that go through the model at once. More would make
-/// single operators longer, and the monitor waits for each.
-const PREFILL_CHUNK: usize = 16;
+/// Longest `tokenizer.json`. That of Granite has 7 MB.
+const MAX_TOKENIZER: usize = 16 * 1024 * 1024;
 
 const STACK: Layout = match Layout::from_size_align(1024 * 1024, PAGE_SIZE_4K) {
     Ok(layout) => layout,
@@ -161,6 +161,10 @@ fn free_bytes() -> usize {
 /// Heap that an answer needs. The runtime cannot report a failed allocation,
 /// it panics, so this is asked before anything is allocated.
 ///
+/// The factor for the tokenizer is measured, not proven. A file made for it
+/// can need more, and then the kernel ends with a panic. Its checksum was
+/// right, so it comes from whoever made the model directory.
+///
 /// `None` if the configuration makes no sense.
 fn heap_needed(tokenizer: usize, config: &GraniteConfig) -> Option<usize> {
     // Allocations are rounded up to a power of two pages.
@@ -205,10 +209,19 @@ fn answer() -> Result<(), Failure> {
         let (_, bytes) = files.iter().find(|(n, _)| *n == name)?;
         core::str::from_utf8(bytes).ok()
     };
-    let text = |name| {
-        find(name).ok_or_else(|| Failure::Other(alloc::format!("no {name}, or it is not text")))
+    let text = |name, most| {
+        let text = find(name)
+            .ok_or_else(|| Failure::Other(alloc::format!("no {name}, or it is not text")))?;
+        if text.len() > most {
+            return Err(Failure::Other(alloc::format!(
+                "{name} has {} bytes, more than {most}",
+                text.len()
+            )));
+        }
+        Ok(text)
     };
-    let (config, tokenizer) = (text("config.json")?, text("tokenizer.json")?);
+    let config = text("config.json", CpuDecoderSession::MAX_DESCRIPTION)?;
+    let tokenizer = text("tokenizer.json", MAX_TOKENIZER)?;
     let sizes =
         GraniteConfig::from_json(config).map_err(|e| Failure::Other(alloc::format!("{e}")))?;
     let needed = heap_needed(tokenizer.len(), &sizes)
@@ -220,14 +233,25 @@ fn answer() -> Result<(), Failure> {
 
     let work = work_gate::begin().map_err(Failure::Refused)?;
     let boundary = || work.boundary().map_err(Failure::Stopped);
+    // Loading asks this again and again whether to go on. If not, the reason
+    // is here, and its own error says no more than that.
+    let stopped = Cell::new(None);
+    let mut go_on = || {
+        stopped.set(work.boundary().err());
+        stopped.get().is_none()
+    };
+    let failed = |why| match stopped.get() {
+        Some(reason) => Failure::Stopped(reason),
+        None => Failure::Other(why),
+    };
     let start = vcounter();
-    let tokenizer =
-        Tokenizer::from_json(tokenizer).map_err(|e| Failure::Other(alloc::format!("{e}")))?;
+    let tokenizer = Tokenizer::from_json_watched(tokenizer, &mut go_on)
+        .map_err(|e| failed(alloc::format!("{e}")))?;
     boundary()?;
     let read = vcounter();
-    let mut session = CpuDecoderSession::from_files(config, files)
-        .map_err(|e| Failure::Other(alloc::format!("{e}")))?
-        .with_prefill_chunk(PREFILL_CHUNK);
+    let mut session = CpuDecoderSession::from_files_watched(config, files, &mut go_on)
+        .map_err(|e| failed(alloc::format!("{e}")))?
+        .with_prefill_chunk(sizes.prefill_chunk());
     boundary()?;
     let speed = Speed {
         ticks_per_second: read_cntfrq(),
@@ -318,11 +342,18 @@ fn say_end(failure: &Failure) {
             needed >> 20,
             free >> 20
         ),
-        Failure::Other(why) => say!("No answer: {why}"),
+        Failure::Other(why) => say!("No answer: {}", Foreign(why)),
     }
 }
 
 extern "C" fn on_own_stack() {
+    #[cfg(feature = "cooling-test")]
+    if crate::cooling_test::has("llm-stack") {
+        // As if the stack had grown to its last page.
+        let end = STACK_END.load(Relaxed) as *mut u64;
+        // SAFETY: `run` reserved it, and it is unused.
+        unsafe { end.add(MARGIN - 1).write_volatile(0) };
+    }
     if let Err(failure) = answer() {
         say_end(&failure);
     }

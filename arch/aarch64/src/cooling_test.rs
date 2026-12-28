@@ -31,6 +31,7 @@
 //! | `screen-one-page` | as well, but one page in the middle is read-only |
 //! | `screen-bad-write` | a write to the screen faults, 4 s after the timer started |
 //! | `llm-tiny`, `llm-slow` | with `llm`: the prompt of the tiny test model; 20 ms more before every operator |
+//! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!

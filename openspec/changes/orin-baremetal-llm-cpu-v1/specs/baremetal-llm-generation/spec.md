@@ -20,11 +20,15 @@ With a checked model in memory, the kernel SHALL encode a prompt with the model'
 - **THEN** the reason is on serial and the kernel goes on to its idle loop with the fan running
 
 ### Requirement: Inference obeys the temperature rules
-Generation SHALL start only when the work gate accepts work, and SHALL end at the next operator when it is told to stop. The heartbeat, the temperature check and the live panel SHALL go on during generation. No single operator SHALL take longer than 2 seconds on the board.
+Generation SHALL start only when the work gate accepts work, and SHALL end at the next operator when it is told to stop. The heartbeat, the temperature check and the live panel SHALL go on while the model is loaded and during generation. No single operator, and no part of loading between two checks, SHALL take longer than 2 seconds on the board.
 
 #### Scenario: Chip gets too hot
 - **WHEN** the monitor orders work to stop during generation
 - **THEN** the answer ends with the reason on serial, and nothing restarts it by itself
+
+#### Scenario: Chip gets too hot while loading
+- **WHEN** the monitor orders work to stop while tokenizer or model are loaded
+- **THEN** loading ends within 2 seconds, with the reason on serial
 
 #### Scenario: Heartbeat during generation
 - **WHEN** generation takes longer than a second

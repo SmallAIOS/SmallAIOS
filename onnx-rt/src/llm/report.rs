@@ -56,6 +56,28 @@ impl Speed {
     }
 }
 
+/// Text of unknown origin in one short line: at most [`Self::MOST`]
+/// characters, and `?` for each that is not printable ASCII.
+pub struct Foreign<'a>(pub &'a str);
+
+impl Foreign<'_> {
+    pub const MOST: usize = 300;
+}
+
+impl fmt::Display for Foreign<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        for c in self.0.chars().take(Self::MOST) {
+            let printable = c == ' ' || c.is_ascii_graphic();
+            f.write_char(if printable { c } else { '?' })?;
+        }
+        if self.0.chars().nth(Self::MOST).is_some() {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
+}
+
 /// A rate in hundredths as `12.34`, or `unknown`.
 pub struct Rate(pub Option<u64>);
 
@@ -75,6 +97,19 @@ mod tests {
 
     /// The Orin's counter.
     const HZ: u64 = 31_250_000;
+
+    #[test]
+    fn foreign_text_stays_in_one_short_line() {
+        let show = |s: &str| std::format!("{}", Foreign(s));
+        assert_eq!(show("plain 'text' ~"), "plain 'text' ~");
+        assert_eq!(
+            show("a\r\n[tick]\u{1b}[2J\u{9b}\u{202e}\u{e9}\u{7f}"),
+            "a??[tick]?[2J????"
+        );
+        let most = "x".repeat(Foreign::MOST);
+        assert_eq!(show(&most), most);
+        assert_eq!(show(&(most.clone() + "y")), most + "...");
+    }
 
     #[test]
     fn rates_and_times() {
