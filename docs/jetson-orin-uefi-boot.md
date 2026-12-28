@@ -111,7 +111,7 @@ one of these:
 
 | Line | Meaning |
 |---|---|
-| `[scrn] SmallAIOS picture shown: 1280x1024 in 84 ms` | Drawn |
+| `[scrn] SmallAIOS picture shown: 1280x1024 in 251 ms` | Drawn |
 | `[scrn] No picture: the firmware offers no graphics (no screen?)` | Usually no screen was connected at power-on |
 | `[scrn] No picture: cannot use a screen of …` | Smaller than 640x480, or a size that makes no sense |
 | `[scrn] No picture: a graphics call failed, status=…` | The firmware refused; the note about the serial console and part of the rest may be there |
@@ -122,7 +122,8 @@ hold it up; the firmware offers no way to limit one, and it still runs the fan
 at that point. If the kernel stays inside UEFI (see above), there is no
 picture and the text goes on.
 
-Tested in QEMU, not yet on the board. To build without it, leave out
+Tested on an Orin NX on 2026-12-28, with and without a screen. A wide monitor
+may stretch the picture: the firmware chose 1280x1024 there. To build without it, leave out
 `boot-screen` from the features in `just build-kernel-uefi`; that kernel does
 not touch the display, and its text appears over the firmware's logo.
 

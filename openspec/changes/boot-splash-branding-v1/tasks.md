@@ -27,14 +27,14 @@ Groups 1 and 2 need no board. Group 4 decides whether group 5 is done or dropped
 - [x] 3.3 Send all messages after the drawing to serial only, and read the screen's dimensions from the graphics outputs; verify in the QEMU screen dump that no text overlaps it. Also clear the screen before our first line of text, so that it is not written over the firmware's logo
 - [x] 3.4 Handle no graphics service, failing calls and no direct framebuffer; verify in QEMU without a display device that boot reaches the heartbeat with one explanatory serial line
 - [x] 3.5 Add these boots, with a display device, to the `aarch64-uefi-tick-smoke` job, which is advisory for now, and put the 64 KiB comparison in the enforcing `Image Size Check` job; verify each check fails when the picture is missing or the image is too large
-- [ ] 3.6 Update `docs/jetson-orin-uefi-boot.md` with what the screen shows and what a missing picture means; verify against a real boot in 4.1
+- [x] 3.6 Update `docs/jetson-orin-uefi-boot.md` with what the screen shows and what a missing picture means; verify against a real boot in 4.1
 
 ## 4. Measure on the board (someone present, short run)
 
-- [ ] 4.1 Boot with a screen attached; record a photo before and after leaving UEFI, and verify NVIDIA's logo is fully gone and boot reaches the heartbeat
-- [ ] 4.2 Reuse the results of the probe in `orin-thermal-fan-v1` task 1.5 if it has run. Otherwise print, without writing to display memory, the graphics mode, the device tree node, and the mapping of the first, middle and last framebuffer page before exit and at EL1; verify each check in the `orin-boot-screen` spec has a recorded answer
-- [ ] 4.3 Boot with no screen attached; verify boot reaches the heartbeat and the serial log explains the missing display
-- [ ] 4.4 Write the results into `design.md` and decide on group 5; verify the decision names the evidence. If the framebuffer does not survive, mark group 5 as dropped and remove the live-panel requirements from the spec
+- [x] 4.1 Boot with a screen attached; record a photo before and after leaving UEFI, and verify NVIDIA's logo is fully gone and boot reaches the heartbeat
+- [x] 4.2 Reuse the results of the probe in `orin-thermal-fan-v1` task 1.5 if it has run. Otherwise print, without writing to display memory, the graphics mode, the device tree node, and the mapping of the first, middle and last framebuffer page before exit and at EL1; verify each check in the `orin-boot-screen` spec has a recorded answer
+- [x] 4.3 Boot with no screen attached; verify boot reaches the heartbeat and the serial log explains the missing display
+- [x] 4.4 Write the results into `design.md` and decide on group 5; verify the decision names the evidence. If the framebuffer does not survive, mark group 5 as dropped and remove the live-panel requirements from the spec
 
 ## 5. Live panel after leaving UEFI (only if 4.4 says so, and after the fan step of `orin-thermal-fan-v1` has passed on the board)
 

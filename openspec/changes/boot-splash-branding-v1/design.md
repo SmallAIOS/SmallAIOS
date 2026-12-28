@@ -88,6 +88,19 @@ Muted `#8C9ABA` is added for secondary text on the boot screen. These are the co
 - **The docs use Furo's `light_logo` and `dark_logo`**, not `html_logo`, which has only one version and would show next to them.
 - **Size:** 32 KiB, of which 17 are the wordmark's mask.
 
+### 10. Board results, 2026-12-28 (Orin NX, firmware 36.4.7)
+
+| Boot | Serial | Seen |
+|---|---|---|
+| Screen attached | `SmallAIOS picture shown: 1280x1024 in 251 ms`, left UEFI, 195 heartbeats without an error, fan at full speed 244 ms after leaving | Photo taken while the kernel ran: the whole picture, nothing left of NVIDIA's logo, no text over ours |
+| No screen | `No picture: the firmware offers no graphics (no screen?)`, then the same boot, fan after 245 ms | - |
+
+There is no photo from before leaving UEFI: that follows the drawing at once. The monitor is wider than 5:4 and stretches the picture, so circles look oval on it.
+
+What the checks before direct writes will meet, from the probe of 2026-12-27: node `framebuffer@4,7DE00000` enabled, 1280x1024, 8192 bytes per line, `x8r8g8b8`, 8 MiB; the graphics service agrees on all it states and gives no address; first, middle and last page mapped 1:1 as Device memory before and after leaving UEFI; the range is outside all RAM that Linux listed.
+
+**Decision (task 4.4): do group 5.** The picture and its memory survive leaving UEFI, the mapping is of an allowed type, and the fan step of `orin-thermal-fan-v1` has passed on the board. Still unknown: whether our own writes to that memory show. The first board run of the panel answers that.
+
 **Similar logos** (task 1.5, three web searches on 2026-12-27; not a legal search): small-network marks are common in stock art. No company was found with this 3-2-1 arrangement and one larger orange dot. Nearest records: NEURALSTUDIO.AI (US registration 5597454, machine learning software, a dotted lattice beside the name) and Neuro Inversionista (US application 99138883, a network above a circle). From memory, not looked up: n8n, a workflow automation company, uses connected dots in a pink-red. Image databases and the design-code search of trademark offices were not used. The owner saw this result, searched as well and accepted the logo on 2026-12-28.
 
 ## Risks / Trade-offs

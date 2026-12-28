@@ -29,7 +29,7 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 - [x] 3.5 In the panic, exception and EL2 fatal paths, set full speed if `fan ready`, else power off; verify with the deliberate-fault builds before and after the fan starts, including a fault inside the fatal path
 - [x] 3.6 In a board test build, run 100 %, 50 %, 100 %; verify by eye that more duty is faster, and record it. **Done 2026-12-27:** the watcher saw the fan slow down at 50 %
 - [x] 3.7 On the board, use a build that pretends the BPMP is silent; verify the countdown and that the board really switches off. **Done 2026-12-27:** 60 s countdown, then the firmware logged "Shutting down system"; the watcher saw the screen go black and no lights on the board
-- [ ] 3.8 Boot the board five times; verify the fan is at full speed within 2 seconds of the handover each time
+- [x] 3.8 Boot the board five times; verify the fan is at full speed within 2 seconds of the handover each time
 - [x] 3.9 Update `docs/jetson-orin-uefi-boot.md` with the fan, the countdown and the remaining hang hazard; verify that the ban on unattended use and use near other equipment stands before the run instructions
 
 ## 4. Temperature and limits
