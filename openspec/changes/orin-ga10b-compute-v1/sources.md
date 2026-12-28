@@ -73,7 +73,7 @@ Offsets from 0x17000000. "Early" registers are read by NVIDIA's driver before it
 | Ring result | 0x120050 | bit 0 = 1 | same, `:68`, `:69` | both | `RING_RESULT` 0x120050, `RING_CONNECTED_BIT` 0 |
 | Ring error status | 0x120058 | read on failure | same, `:70` | | `RING_ERROR` 0x120058 |
 | Ring wait | 60 times 500 µs | | `hal/priv_ring/priv_ring_gm20b_fusa.c:41`, `:42` | | `RING_ROUNDS` 60, `RING_ROUND_US` 500 |
-| TPCs in GPC 0 | 0x502608 | reported: value & 0x1f | `hw/hw_gr_ga10b.h:694`, `:695` | 4, Nano | `GPC0_UNITS` 0x502608, `TPCS_MASK` 0x1f |
+| TPCs in GPC 0 | 0x502608 | reported: value & 0x1f | `hw/hw_gr_ga10b.h:694`, `:695` | 4, Nano, read after the graphics engine reset (`slm-os`, `ewokos`). Before it: nobody; no answer is reported, not a failure | `GPC0_UNITS` 0x502608, `TPCS_MASK` 0x1f |
 | Protected memory (WPR1) start, end | 0x1fa81c, 0x1fa820 | address = ((value >> 4) & 0xfffffff) << 12 | `hw/hw_fb_ga10b.h:305` to `:310`; `hal/fb/fb_ga10b_fusa.c`, `ga10b_fb_read_wpr_info` | differs per board; 0x7e0000 long, Nano | `WPR1_START` 0x1fa81c, `WPR1_END` 0x1fa820, `WPR_SHIFT` 4, `WPR_MASK` 0xfffffff, `WPR_UNIT_SHIFT` 12 |
 | "No register here" answer | 0xbadfxxxx | treated as an error | `slm-os`, `ga10b_cold.h` | Nano | `NO_REGISTER` 0xbadf |
 

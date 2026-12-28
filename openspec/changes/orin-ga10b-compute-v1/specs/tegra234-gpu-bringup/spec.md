@@ -53,7 +53,7 @@ The kernel SHALL send the power controller only GPU requests from a fixed list, 
 - **THEN** no access takes place and the step fails
 
 ### Requirement: The GPU is identified before it is used
-Step 2 SHALL check the chip identity and the security fuses, start the register ring, and report the number of GPCs and TPCs and the bounds of the protected memory. An unexpected chip, all bits set, a "no register" answer, an unexpected fuse, a ring that does not start, protected memory of size zero, or protected memory that overlaps memory the kernel uses SHALL end the GPU work with the value on serial.
+Step 2 SHALL check the chip identity and the security fuses, start the register ring, and report the number of GPCs and TPCs and the bounds of the protected memory. An unexpected chip, all bits set or a "no register" answer (the TPC count apart), an unexpected fuse, a ring that does not start, protected memory of size zero, or protected memory that overlaps memory the kernel uses SHALL end the GPU work with the value on serial.
 
 #### Scenario: Good chip
 - **WHEN** all values are as expected
@@ -62,6 +62,13 @@ Step 2 SHALL check the chip identity and the security fuses, start the register 
 #### Scenario: Protected memory not set
 - **WHEN** the bounds read as zero
 - **THEN** the step fails, says that the signed loader cannot work, and no later step runs
+
+### Requirement: The TPC count comes last and may stay unknown
+Step 2 SHALL check the protected memory before it reads the number of TPCs. If the register with that number gives no answer, serial SHALL say so with the value read, and the step SHALL go on: nobody has seen it read before the graphics engine was reset.
+
+#### Scenario: TPC count not readable yet
+- **WHEN** the register with the TPC count reads 0xbadf1201
+- **THEN** serial shows the bounds of the protected memory, then that the TPC count is unknown and the value read, and the step passes
 
 ### Requirement: Mapping the register window is safe
 The kernel SHALL add the register window to its page tables only where nothing is mapped, as device memory that cannot be executed. If any part is mapped in another way, it SHALL change nothing and end the step.
@@ -80,6 +87,24 @@ Before each first access to a new part of the GPU, serial SHALL show a line that
 #### Scenario: GPU does not answer in time
 - **WHEN** a wait passes its limit
 - **THEN** the step fails with the register, the wanted and the last value, and the fault registers known at that step
+
+### Requirement: The gate is asked again before the first change
+Right before the request for GPU power, the kernel SHALL ask the work gate again as for new work, and SHALL NOT send the request if the gate refuses.
+
+#### Scenario: Too warm during the countdown
+- **WHEN** the chip reaches 90 °C, or its temperature has been unknown for 3 seconds, at the end of the countdown
+- **THEN** the GPU's power is not requested, and serial says why
+
+### Requirement: With GPU power, a lost temperature switches the board off
+Once GPU power was requested in a boot, whatever the answer, 30 seconds without a known temperature SHALL switch the board off, also if it was cool before. Kernels without GPU support SHALL NOT change their behaviour.
+
+#### Scenario: Power controller falls silent
+- **WHEN** the power controller stops answering at the request for GPU power
+- **THEN** the step fails, no GPU register is accessed, and the board switches off 30 seconds after the last known temperature
+
+#### Scenario: Only the temperature is lost
+- **WHEN** GPU power was requested and only the requests for the temperature fail from then on
+- **THEN** the board switches off 30 seconds after the last known temperature
 
 ### Requirement: A failed step leaves the board safe
 A failure in step 1 or 2 SHALL leave the GPU idle and the board running with fan and temperature check. After a failure in step 3 or later, the kernel SHALL print the result and switch the board off, because GPU programs may still be writing to memory. A wrong result alone, with the GPU known to be idle and the guard bands intact, SHALL end the step without switching off. It SHALL NOT switch the GPU's power off by itself.

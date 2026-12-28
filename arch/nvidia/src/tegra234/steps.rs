@@ -48,6 +48,9 @@ pub trait Board {
     /// Look after temperature, fan and heartbeat if it is time, then say
     /// whether work may go on.
     fn boundary(&mut self) -> Result<(), Reason>;
+    /// Whether new work may begin now. Stricter than [`Board::boundary`],
+    /// which lets work go on that began before the chip got warm.
+    fn may_begin(&mut self) -> Result<(), Reason>;
     /// Whether the register window is mapped already, or could be. Changes
     /// nothing.
     fn look_at_window(&mut self) -> Result<bool, &'static str>;
@@ -60,9 +63,19 @@ pub trait Board {
     fn frequency(&self) -> u64;
     /// Nothing to do for about a millisecond.
     fn idle(&mut self);
-    /// A line for the serial port that is out before this returns.
-    fn announce(&mut self, line: fmt::Arguments<'_>);
     fn say(&mut self, line: fmt::Arguments<'_>);
+    /// The same with the mark for something that comes next.
+    fn say_next(&mut self, line: fmt::Arguments<'_>);
+    /// Wait until the serial port has sent what it was given.
+    fn flush(&mut self);
+
+    /// A line that is out before this returns. The port tells only roughly
+    /// when it is done, so what waits before the line goes out first.
+    fn announce(&mut self, line: fmt::Arguments<'_>) {
+        self.flush();
+        self.say_next(line);
+        self.flush();
+    }
 }
 
 /// Why a step ended early.
@@ -74,6 +87,8 @@ pub enum Failure {
     Request(&'static str, Error),
     /// The gate for work was closed.
     Stopped(Reason),
+    /// The gate takes no new work, right before the first change.
+    NotAccepted(Reason),
     /// The step took longer than this many milliseconds.
     TimeUp(u64),
     /// Not on this step's list. No access was made.
@@ -110,6 +125,7 @@ impl fmt::Display for Failure {
                 write!(f, "no answer to the request to {what} ({})", error.name())
             }
             Self::Stopped(why) => write!(f, "told to stop: {why}"),
+            Self::NotAccepted(why) => write!(f, "no new work is accepted: {why}"),
             Self::TimeUp(limit) => write!(f, "it took longer than {limit} ms"),
             Self::NotListed(register) => {
                 write!(f, "{} is not on this step's list", register.name())
@@ -219,6 +235,10 @@ impl<'a, B: Board> Going<'a, B> {
     /// Something the step cannot do without.
     fn request(&mut self, what: &'static str, request: Request) -> Result<[u32; 2], Failure> {
         self.check()?;
+        if matches!(request, Request::SetPower(..)) {
+            // The first change to the GPU, so this is where its work begins.
+            self.board.may_begin().map_err(Failure::NotAccepted)?;
+        }
         self.board
             .announce(format_args!("ask the power controller to {what}"));
         self.board
@@ -466,13 +486,22 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<(), Failure> {
     window.write(regs::INTERRUPTS_OFF, u32::MAX, going)?;
     start_ring(&mut window, going)?;
 
-    let tpcs = window.read(regs::GPC0_UNITS, going)?;
-    going.board.say(format_args!(
-        "gpcs {}, tpcs {} in GPC 0 (register {tpcs:#x})",
-        1 + u32::from(second_gpc),
-        tpcs & regs::TPCS_MASK
-    ));
+    // The protected memory decides whether there is a way on, so it comes
+    // first. The units may answer only after the graphics engine was reset,
+    // which is for a later step.
     check_protected_memory(&mut window, going)?;
+    let gpcs = 1 + u32::from(second_gpc);
+    match window.read(regs::GPC0_UNITS, going) {
+        Ok(units) => going.board.say(format_args!(
+            "gpcs {gpcs}, tpcs {} in GPC 0 (register {units:#x})",
+            units & regs::TPCS_MASK
+        )),
+        Err(Failure::NoAnswer(_, value)) => going.board.say(format_args!(
+            "gpcs {gpcs}, tpcs unknown: no answer, the register reads {value:#010x}. It may need \
+             the graphics reset of a later step"
+        )),
+        Err(why) => return Err(why),
+    }
     going.board.say(format_args!(
         "The GPU stays powered and idle. Nothing runs on it"
     ));

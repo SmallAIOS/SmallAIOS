@@ -77,7 +77,7 @@ A failure at G2 or G3 is most likely our fault if step 0 shows the GPU working i
 
 No signed firmware runs and no GPU memory access happens in this visit. The owner saw an Ubuntu login on this board during these sessions, so step 0 is taken as possible. If it does not start, the visit goes on without it: the checksums are already in `sources.md`, and steps 1 and 2 do not need it. Only the "does this GPU work at all" answer is then missing.
 
-**Worst cases:** the board stops at a `>>` line (cut the power; nothing permanent is written anywhere); the power controller stops answering (the temperature is then unknown, work is refused after 3 s and the board switches itself off after 30 s, as built and tested for the fan).
+**Worst cases:** the board stops at a `>>` line (cut the power; nothing permanent is written anywhere); the power controller stops answering (the temperature is then unknown, work is refused after 3 s, and after 30 s the board switches itself off as if it were too hot. That is a rule of the GPU build only, from the request for GPU power on: without it, a board that was cool and whose fan turns only stops work and stays on. The person does not wait for it but cuts the power after about 5 s).
 
 ## Decisions
 
@@ -98,7 +98,7 @@ The limit stays 100 ms per request: UEFI's own driver uses the same for the same
 *Alternative:* a second channel. The board has one for us, and two users of it would break both.
 
 ### 4. Always request power, and never trust the answer to "is it on?"
-Order for step 2: power on, clock GPUSYS on, clock FUSE on, wait 1 ms, map, read identity, read fuses, then GPC clocks for the GPCs that exist, mask interrupts, start the ring, read layout and WPR1. **Any refusal of power, GPUSYS or a GPC clock ends the step before the next register access.** Only FUSE may be refused, because SLM-OS reads the same GPU fuses without asking for it.
+Order for step 2: power on, clock GPUSYS on, clock FUSE on, wait 1 ms, map, read identity, read fuses, then GPC clocks for the GPCs that exist, mask interrupts, start the ring, read and check WPR1, and last read the TPC count. **Any refusal of power, GPUSYS or a GPC clock ends the step before the next register access.** The work gate is asked as for new work right before the power request, because running work may go on at temperatures where none may begin. The TPC count comes last and may stay unanswered: SLM-OS and EwokOS both read it only after they had reset the graphics engine, which is step 3 here. Only FUSE may be refused, because SLM-OS reads the same GPU fuses without asking for it.
 
 The GPC clock is switched on and at once set to 306 MHz, the rate at which SLM-OS idles, then read back. This is the order SLM-OS uses on our firmware. If the rate is above 408 MHz, the step ends before the ring starts. The GPUSYS and memory rates are only reported.
 

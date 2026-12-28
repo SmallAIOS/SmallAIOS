@@ -26,17 +26,20 @@ const ROUND_RATE: u32 = 3 << 24;
 fn go(mut board: Orin, limit: u32) -> Orin {
     run(&mut board, limit);
     let events = board.events();
-    // Each register access has its line just before it. Repeated reads of
-    // the one register that is waited for share theirs.
+    // Each register access has its line just before it, and that line had
+    // the serial port for itself. Repeated reads of the one register that is
+    // waited for share theirs.
     let mut last_offset = None;
     for (i, event) in events.iter().enumerate() {
         let (Read(offset) | Wrote(offset, _)) = event else {
             continue;
         };
-        match &events[i - 1] {
-            Event::Announced(line) => assert!(line.contains(&format!("{offset:#08x}")), "{line}"),
-            Read(before) => assert_eq!((before, Some(*offset)), (offset, last_offset)),
-            other => panic!("{event:?} right after {other:?}"),
+        match &events[..i] {
+            [.., Event::Flushed, Event::Announced(line), Event::Flushed] => {
+                assert!(line.contains(&format!("{offset:#08x}")), "{line}")
+            }
+            [.., Read(before)] => assert_eq!((before, Some(*offset)), (offset, last_offset)),
+            other => panic!("{event:?} right after {:?}", other.last()),
         }
         last_offset = Some(*offset);
     }
@@ -131,9 +134,9 @@ fn a_good_run_does_exactly_this() {
         Read(0x12004c),
         Read(0x12004c),
         Read(0x120050),
-        Read(0x502608),
         Read(0x1fa81c),
         Read(0x1fa820),
+        Read(0x502608),
     ]);
     assert_eq!(tidy(board.deeds()), wanted);
     for line in [
@@ -401,23 +404,39 @@ const READ_BY_STEP_2: [(u32, usize); 12] = [
     (0x820c1c, 7),
     (0x12004c, 10),
     (0x120050, 14),
-    (0x502608, 15),
-    (0x1fa81c, 16),
-    (0x1fa820, 17),
+    (0x1fa81c, 15),
+    (0x1fa820, 16),
+    (0x502608, 17),
 ];
 
 #[test]
 fn a_register_that_does_not_answer_ends_it() {
-    for (offset, count) in READ_BY_STEP_2 {
+    for (offset, count) in &READ_BY_STEP_2[..11] {
         for value in [u32::MAX, 0xbadf_0000, 0xbadf_1201, 0xbadf_ffff] {
-            let board = go(Orin::new().value(offset, value), 2);
+            let board = go(Orin::new().value(*offset, value), 2);
             failed(&board, 2, "");
             has(
                 &board,
                 &format!("at {offset:#08x} does not answer, it reads {value:#010x}"),
             );
-            assert_eq!(accesses(&board), count, "{offset:#x}");
+            assert_eq!(accesses(&board), *count, "{offset:#x}");
         }
+    }
+}
+
+/// Nobody has seen this one read before the graphics engine was reset.
+#[test]
+fn units_that_do_not_answer_are_only_reported() {
+    for value in [u32::MAX, 0xbadf_1201] {
+        let board = go(Orin::new().value(0x502608, value), 2);
+        has(&board, "wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000");
+        has(&board, "wpr1 is apart from all memory in use");
+        has(
+            &board,
+            &format!("gpcs 1, tpcs unknown: no answer, the register reads {value:#010x}"),
+        );
+        assert!(board.text().ends_with("GPU step 2 of 2 done"));
+        assert_eq!(accesses(&board), 17);
     }
 }
 
@@ -565,6 +584,34 @@ fn work_that_is_told_to_stop_stops() {
         assert!(board.boundaries.last().unwrap() - stop < SECOND / 10);
         assert!(accesses(&board) < 17);
     }
+}
+
+/// Too warm for new work, but not so that running work must end.
+#[test]
+fn a_gate_that_closes_in_the_countdown_keeps_the_power_off() {
+    // The countdown ends 20 s after step 1, which takes next to nothing.
+    let power_at = {
+        let mut board = Orin::new();
+        run(&mut board, 1);
+        board.now() + 20 * SECOND
+    };
+    for (from, reason) in [
+        (6 * SECOND, Reason::TooHot),
+        (6 * SECOND, Reason::TemperatureUnknown),
+        (power_at, Reason::TooHot),
+    ] {
+        let mut board = Orin::new();
+        board.refuse_at = Some((from, reason));
+        let board = go(board, 2);
+        failed(&board, 2, &format!("no new work is accepted: {reason}"));
+        has(&board, "GPU power-up in 1 s");
+        assert_eq!(tidy(board.deeds()), questions());
+        assert!(!board.text().contains("ask the power controller"));
+    }
+    // Once it has begun, it may finish.
+    let mut board = Orin::new();
+    board.refuse_at = Some((power_at + SECOND / 100, Reason::TooHot));
+    has(&go(board, 2), "GPU step 2 of 2 done");
 }
 
 #[test]

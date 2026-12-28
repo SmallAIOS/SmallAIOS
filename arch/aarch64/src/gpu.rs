@@ -49,10 +49,8 @@ fn say(line: fmt::Arguments<'_>) {
     let _ = writeln!(Console, "[gpu]  {line}");
 }
 
-/// A line that is out before what it announces begins.
-fn announce(line: fmt::Arguments<'_>) {
+fn say_next(line: fmt::Arguments<'_>) {
     let _ = writeln!(Console, ">> [gpu]  {line}");
-    uart::flush();
 }
 
 /// Read the step file. Without one, or with anything wrong, the limit stays 0.
@@ -61,7 +59,8 @@ fn announce(line: fmt::Arguments<'_>) {
 /// Boot services must be running, `image` and `system_table` be UEFI's, and
 /// the console must no longer use UEFI.
 pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
-    announce(format_args!("Looking for \\gpu\\step.txt"));
+    say_next(format_args!("Looking for \\gpu\\step.txt"));
+    uart::flush();
     let mut buffer = [0; MAX_LIMIT_FILE + 1];
     let mut read = || -> Result<usize, CallError> {
         // SAFETY: as the caller promises.
@@ -170,6 +169,10 @@ impl Board for Orin {
         result
     }
 
+    fn may_begin(&mut self) -> Result<(), Reason> {
+        work_gate::begin().map(drop)
+    }
+
     fn look_at_window(&mut self) -> Result<bool, &'static str> {
         // SAFETY: the kernel runs on UEFI's tables, mapped one to one.
         unsafe { gpu_window::is_mapped(hardware::window(), LIKE) }
@@ -221,12 +224,16 @@ impl Board for Orin {
         idle();
     }
 
-    fn announce(&mut self, line: fmt::Arguments<'_>) {
-        announce(line);
-    }
-
     fn say(&mut self, line: fmt::Arguments<'_>) {
         say(line);
+    }
+
+    fn say_next(&mut self, line: fmt::Arguments<'_>) {
+        say_next(line);
+    }
+
+    fn flush(&mut self) {
+        uart::flush();
     }
 }
 

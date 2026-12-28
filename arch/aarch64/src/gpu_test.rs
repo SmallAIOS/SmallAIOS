@@ -7,6 +7,9 @@
 //! | Flag | Effect |
 //! |---|---|
 //! | `gpu-refuse@R`, `gpu-silent@R` | the power controller refuses request R or never answers it: `state`, `power`, `gpusys`, `fuse`, `gpc`, `rate` |
+//! | `gpu-mute` | from the request for GPU power on, the power controller takes and answers nothing at all |
+//! | `gpu-blind` | from then on it refuses to tell the temperature |
+//! | `gpu-no-units` | the units of the GPC read 0xbadf1201 |
 //! | `gpu-fast` | the GPC clock reads back 918 MHz |
 //! | `gpu-chip`, `gpu-badf`, `gpu-ones` | another chip; a fuse that reads 0xbadf1201; all bits set |
 //! | `gpu-ring-stuck`, `gpu-ring-fails` | the register ring never finishes, or does not connect |
@@ -17,7 +20,7 @@
 
 #![cfg(all(feature = "cooling-test", feature = "orin-gpu", target_os = "uefi"))]
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Registers;
 use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
@@ -33,6 +36,14 @@ static ON: AtomicU32 = AtomicU32::new(0);
 const POWER: u32 = 1;
 const GPUSYS: u32 = 2;
 const GPC: u32 = 8;
+
+/// Whether the GPU's power was asked for.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the power controller has this fault by now.
+pub fn since_power(flag: &str) -> bool {
+    ASKED.load(Relaxed) && has(flag)
+}
 
 /// The power controller's answer to a request about the GPU: `None` for all
 /// others, `Some(None)` for silence.
@@ -51,7 +62,10 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
     if number == 66 && second != 35 {
         return None;
     }
-    if has_parts("gpu-silent@", name) {
+    if name == "power" {
+        ASKED.store(true, Relaxed);
+    }
+    if since_power("gpu-mute") || has_parts("gpu-silent@", name) {
         return Some(None);
     }
     if has_parts("gpu-refuse@", name) {
@@ -133,6 +147,7 @@ impl Registers for Gpu {
             0x12_004C => 4 * u32::from(ring),
             0x12_0050 => u32::from(!has("gpu-ring-fails")),
             0x12_0058 => u32::from(ring || has("gpu-ring-fails")),
+            0x50_2608 if has("gpu-no-units") => 0xBADF_1201,
             0x50_2608 => 4,
             0x1F_A81C | 0x1F_A820 if has("gpu-no-wpr") => 0,
             0x1F_A81C | 0x1F_A820 => {

@@ -237,6 +237,10 @@ impl FakeBpmp {
         if has("silent") || slow {
             return;
         }
+        #[cfg(feature = "orin-gpu")]
+        if crate::gpu_test::since_power("gpu-mute") {
+            return;
+        }
         let ours = RECEIVE[STATE / 4].load(Relaxed);
         let next = match (ours, SEND[STATE / 4].load(Relaxed)) {
             (_, SYNC) => ACK,
@@ -258,6 +262,8 @@ impl FakeBpmp {
         let word = |i: usize| SEND[MESSAGE / 4 + i].load(Relaxed);
         let (error, low): (i32, u32) = match (word(0), word(2)) {
             _ if has("refuses") => (-22, 0),
+            #[cfg(feature = "orin-gpu")]
+            (27, _) if crate::gpu_test::since_power("gpu-blind") => (-22, 0),
             (27, 1) if word(3) == 8 => match temperature() {
                 Some(answer) => answer,
                 None => {

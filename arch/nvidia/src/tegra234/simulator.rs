@@ -43,6 +43,8 @@ pub enum Event {
     Mapped,
     Announced(String),
     Said(String),
+    /// Waited for the serial port.
+    Flushed,
 }
 
 /// How the power controller treats one kind of message.
@@ -266,6 +268,8 @@ pub struct Orin {
     pub memory: Vec<Memory>,
     /// Work is told to stop at this time.
     pub stop_at: Option<(u64, Reason)>,
+    /// New work is refused from this time on.
+    pub refuse_at: Option<(u64, Reason)>,
     /// Time each boundary takes, for the total limits.
     pub boundary_takes: u64,
     pub boundaries: Vec<u64>,
@@ -302,6 +306,7 @@ impl Orin {
             .map(|(name, start, end)| Memory { name, start, end })
             .to_vec(),
             stop_at: None,
+            refuse_at: None,
             boundary_takes: 0,
             boundaries: Vec::new(),
         }
@@ -345,7 +350,7 @@ impl Orin {
     pub fn deeds(&self) -> Vec<Event> {
         self.events()
             .into_iter()
-            .filter(|e| !matches!(e, Event::Said(_) | Event::Announced(_)))
+            .filter(|e| !matches!(e, Event::Said(_) | Event::Announced(_) | Event::Flushed))
             .collect()
     }
 }
@@ -384,6 +389,14 @@ impl Board for Orin {
         }
     }
 
+    fn may_begin(&mut self) -> Result<(), Reason> {
+        let now = self.now();
+        match self.refuse_at {
+            Some((time, reason)) if now >= time => Err(reason),
+            _ => Ok(()),
+        }
+    }
+
     fn look_at_window(&mut self) -> Result<bool, &'static str> {
         window::plan(&self.entries, 0x1700_0000, LIKE).map(|plan| plan == window::Plan::Mapped)
     }
@@ -414,7 +427,11 @@ impl Board for Orin {
         self.chip.borrow_mut().time += SECOND / 1000;
     }
 
-    fn announce(&mut self, line: fmt::Arguments<'_>) {
+    fn flush(&mut self) {
+        self.chip.borrow_mut().events.push(Event::Flushed);
+    }
+
+    fn say_next(&mut self, line: fmt::Arguments<'_>) {
         let line = Event::Announced(line.to_string());
         self.chip.borrow_mut().events.push(line);
     }

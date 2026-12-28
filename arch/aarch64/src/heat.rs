@@ -275,7 +275,12 @@ pub fn readings() -> Option<(Reading, Rotation, Option<u32>)> {
 #[cfg(feature = "orin-gpu")]
 pub fn ask_for_gpu(request: Request) -> Result<[u32; 2], Error> {
     SENSOR
-        .with(|sensor| sensor.client.request_for_gpu(request))
+        .with(|sensor| {
+            if matches!(request, Request::SetPower(..)) {
+                sensor.monitor.gpu_was_asked_for();
+            }
+            sensor.client.request_for_gpu(request)
+        })
         // Nobody watches the temperature: then nobody may use the GPU.
         .unwrap_or(Err(Error::NotPermitted))
 }

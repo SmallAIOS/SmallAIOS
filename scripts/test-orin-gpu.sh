@@ -81,7 +81,8 @@ boot() {
             break
         fi
     done
-    wait "$qemu" 2>/dev/null
+    # `timeout` gives 124 when it had to end QEMU, and 0 when that ended itself.
+    wait "$qemu" 2>/dev/null && [ "$ended" = timeout ] && ended=switched-off
     printf '\n[host] %s\n' "$ended" >> "$log"
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
@@ -147,6 +148,16 @@ run wpr-heap      "$two"     good gpu-wpr-heap "$failed"
 # Work is refused from the start; and it is told to stop in the countdown.
 run hot           "$two"     good none:90000 'Not started'
 run gets-hot      "$two"     good none:40000,40000,40000,40000,40000,40000,96000 "$failed"
+# Too warm for new work, or no temperature, in the countdown only. The second
+# goes on until 30 s without one have passed: without GPU power that stops
+# work, and the board stays on.
+cool=40000,40000,40000,40000,40000,40000,40000
+run gets-warm     "$two"     good none:$cool,90000 "$failed"
+run lost          "$two"     good none:$cool,refuse 'heartbeat 42 '
+# With GPU power it switches the board off.
+run mute          "$two"     good gpu-mute 'nothing ends this run'
+run blind         "$two"     good gpu-blind 'nothing ends this run'
+run no-units      "$two"     good gpu-no-units "$done2"
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -167,7 +178,7 @@ expect good      'Step limit 2, from' 'Work is accepted' 'gpu node ok: 0x1700000
     'GPU power-up in 10 s' 'heartbeat' 'GPU power-up in 1 s' "switch the GPU's power on" 'GPUSYS clock on' \
     'FUSE clock on' 'map the register window' "$reads 0x000000" 'chip 17b' "$reads 0x820434" 'secure 0x1' \
     'clock GPC 0: on, 306000000 Hz' '>> .gpu.  write 0xb81610' '>> .gpu.  write 0x12004c' 'register ring up' \
-    'gpcs 1, tpcs 4' 'wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000' 'apart from all memory' "$done2" \
+    'wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000' 'apart from all memory' 'gpcs 1, tpcs 4' "$done2" \
     'heartbeat .*temp_c=40.2 fan=full rotation=turning .*work=accepted' 'heartbeat' "$never" '!FAILED'
 for name in no-node disabled elsewhere window-partial ask-silent; do
     expect $name 'GPU step 1 of 2 FAILED' 'No further GPU access in this boot. The board runs on' \
@@ -201,6 +212,21 @@ expect wpr-heap    'FAILED: the protected memory .*too close to memory in use, f
 expect hot         'Not started, the GPU stays untouched: no work is accepted, the chip is too hot' "$untouched" "$never"
 expect gets-hot    'power-up in 20 s' 'all work stops, too-hot' 'step 2 of 2 FAILED: told to stop: the chip is too hot' \
     'heartbeat' "!$reads" "!switch the GPU's power on" "$never"
+closed=("!$reads" "!switch the GPU's power on" '!all work stops' "$never")
+expect gets-warm   'power-up in 20 s' 'no new work, too-hot' 'power-up in 1 s' \
+    'step 2 of 2 FAILED: no new work is accepted: the chip is too hot' 'heartbeat' "${closed[@]}"
+expect lost        'power-up in 20 s' 'no new work, temperature-unknown' 'power-up in 1 s' \
+    "step 2 of 2 FAILED: no new work is accepted: the chip's temperature is not known" \
+    'all work stops, temperature-unknown' 'heartbeat 42 .*temp_c=unknown' 'stopped-by-test' \
+    "!$reads" "!switch the GPU's power on" '!CRITICAL|\[power\]' "$never"
+# The last reading is from second 20 or 21.
+off=('heartbeat 48 .*temp_c=unknown' 'CRITICAL: temperature-unknown' 'Switching off: the temperature was unknown' \
+    'PSCI SYSTEM_OFF' '\[host\] switched-off' '!heartbeat 5[4-9]' "$never")
+expect mute        "switch the GPU's power on" 'step 2 of 2 FAILED: no answer .*timeout' \
+    'no new work, temperature-unknown' "${off[@]}" "!$reads"
+expect blind       "switch the GPU's power on" "$done2" 'no new work, temperature-unknown' "${off[@]}"
+expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
+    'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
 if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
