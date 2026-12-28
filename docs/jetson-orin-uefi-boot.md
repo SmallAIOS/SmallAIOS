@@ -76,7 +76,7 @@ is never shown.
 | 95 °C or more | Running inference ends at the next operator and is reported as failed |
 | 100 °C or more, three readings without a lower one between them | The board switches off |
 | Unknown for 3 s | New inference is refused |
-| Unknown for 30 s | Inference ends. The board also switches off if it was last at 95 °C or more, or if there never was a reading |
+| Unknown for 30 s | Inference ends. The board also switches off if it was last at 95 °C or more, if there never was a reading, or if this boot asked for the GPU's power (only in the [GPU kernel](#first-look-at-the-gpu-the-visit-sheet)) |
 | The fan does not turn for 5 s (`rotation=stopped`), noticed at the next operator | Inference ends and none is accepted until it has turned for 5 s. If the temperature is unknown as well, the board switches off after 30 s |
 | Inference does not end within 10 s, or nobody looked at the temperature for 30 s | The timer interrupt switches the board off |
 
@@ -572,24 +572,37 @@ Good: it ends with `Done.`
 
 ### Steps 1 and 2, in SmallAIOS
 
-Shut L4T down, start the log, and boot from the stick. After the usual start-up:
+Shut L4T down, start the log, and boot from the stick. **The first line about the
+GPU comes early,** before `[boot] Calling ExitBootServices`:
+`[gpu]  Step limit 2, from \gpu\step.txt`. The file was read. Any other text there
+means that the GPU stays untouched, and says why. If there is no `[gpu]` line at
+all before `Calling ExitBootServices`, the wrong kernel is on the stick.
+
+The rest comes after the usual start-up, a few seconds later. If no `[gpu]` line
+follows the step limit:
+
+- Look for `[temp] …. Work is accepted` and heartbeats with `work=accepted`.
+  The GPU work waits for them, 30 seconds at most, and then says
+  `Not started, the GPU stays untouched:` and why.
+- No heartbeats either: the start-up stopped. The last line says where. The GPU
+  was not touched. Cut the power.
 
 | Line | Meaning |
 |---|---|
-| `[gpu]  Step limit 2, from \gpu\step.txt` | The file was read. Anything else here means that the GPU stays untouched |
 | `[gpu]  GPU step 1: look. Changes nothing` | Questions to the power controller only |
 | `[gpu]  gpu node ok: 0x17000000, 16 MiB` | The device tree describes the GPU we expect |
 | `[gpu]  window: …` | Whether UEFI had mapped the GPU's registers. Both answers are good |
 | `[gpu]  power: …`, `[gpu]  clock …` | What was found. Any value is good; a refusal is only noted |
 | `>> [gpu]  GPU power-up in 20 s. Cut the power now to stop.` | **The last chance to stop before the GPU is touched.** Check that the heartbeats go on, with `rotation=turning` and `work=accepted` |
 | `[gpu]  GPU step 2: power and identify` | It begins, and takes at most about 3 seconds |
-| `>> [gpu]  ask …`, `>> [gpu]  read 0x…`, `>> [gpu]  write 0x…` | What happens **next**. If the board stops, the last of these lines names the culprit |
+| `>> [gpu]  ask …`, `>> [gpu]  read 0x…`, `>> [gpu]  write 0x…` | What happens **next**. If the board stops, the last of these lines names the culprit. If that is `read 0x000000, identity`, suspect the GPU's reset first: the kernel neither asks for its state nor touches it |
 | `[gpu]  chip 17b, …` | The GPU answered, and it is the right one |
-| `[gpu]  secure …`, `gpcs off: …`, `gpcs …, tpcs …` | Its fuses, and how many units it has |
+| `[gpu]  secure …`, `gpcs off: …` | Its fuses |
 | `[gpu]  register ring up, …` | The way to its inner units works |
 | `[gpu]  wpr1 …` | Memory that is protected for the GPU, and that it is apart from ours |
+| `[gpu]  gpcs …, tpcs …` | How many units it has. `tpcs unknown: no answer` is a finding, not a failure |
 | `[gpu]  GPU step 2 of 2 done` | **Passed** |
-| `[gpu]  GPU step … FAILED: …` | It says why. The GPU is not touched again in this boot, and the kernel runs on |
+| `[gpu]  GPU step … FAILED: …` | It says why. The GPU is not touched again in this boot, and the kernel runs on. `no new work is accepted` means that the chip got too warm or its temperature unknown during the countdown: the GPU was not touched |
 
 After `done` or `FAILED`, let it run for two more minutes. The heartbeats must go
 on once a second with a normal temperature, about 35 to 45 °C. The GPU stays
@@ -602,12 +615,15 @@ Pull the plug at once if
 - nothing new appears for 10 seconds, neither a `[gpu]` line nor a heartbeat;
 - the firmware reports an exception, for example `Unhandled Exception in EL3`;
 - the fan stops, or the heartbeat says `rotation=stopped`;
+- the heartbeat says `temp_c=unknown` for more than about 5 seconds;
 - the temperature reaches 60 °C, or climbs steadily while the board is idle;
 - you see, hear or smell anything unusual.
 
 Cutting the power is safe at any line: nothing permanent is written to the
-board. If the power controller falls silent, the heartbeat says
-`temp_c=unknown`, and the board switches itself off after about 30 seconds.
+board. Do not wait for the board to switch itself off. This kernel does so when
+the temperature stays unknown for 30 seconds, but only after it has asked for the
+GPU's power, and that was tried only in QEMU. Before that request it only stops
+work and stays on.
 
 **Do not repeat a failed step 2.** Set `step.txt` to `0`, and bring back the
 whole serial log and `gpu/baseline` from the stick. Then put the normal kernel

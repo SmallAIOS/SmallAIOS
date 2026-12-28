@@ -27,9 +27,9 @@ if [ "${1:-}" = --recorded ] && [ $# -eq 3 ]; then
     shift 2
 fi
 [ $# -eq 1 ] || { sed -n '/^# Usage/,/^# Needs orin/p' "$0"; exit 2; }
-stick=$1
 die() { echo "ERROR: $*" >&2; exit 1; }
-[ -d "$stick" ] || die "$stick is not a directory. Is the stick mounted?"
+stick=$(cd -- "$1" 2>/dev/null && pwd) || die "$1 is not a directory. Is the stick mounted?"
+here=$(cd -- "$(dirname -- "$0")" && pwd)
 if [ -z "$recorded" ] && [ "$(stat -c %d -- "$stick")" = "$(stat -c %d /)" ]; then
     die "$stick is on the board's own disk, not on a stick. Nothing was written"
 fi
@@ -40,6 +40,15 @@ n=1
 while [ -e "$stick/gpu/baseline/report-$n.txt" ]; do n=$((n + 1)); done
 report=$stick/gpu/baseline/report-$n.txt
 : > "$report" || die "cannot write to $stick"
+
+# The stick is mounted below the login name, which is not for the report.
+anonymous() {
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line//"$stick"/<stick>}
+        printf '%s\n' "${line//"$here"/<scripts>}"
+    done
+}
 
 title() { printf '\n== %s\n' "$*" >> "$report"; }
 
@@ -100,8 +109,8 @@ for wanted in 'nv_tegra_release: ' '_mask: ' 'cur_freq: '; do
 done
 
 title "Firmware"
-bash "$(dirname -- "$0")/orin-gpu-firmware.sh" "$root/lib/firmware/nvidia/ga10b" "$stick" 2>&1 |
-    tee -a "$report"
+bash "$here/orin-gpu-firmware.sh" "$root/lib/firmware/nvidia/ga10b" "$stick" 2>&1 |
+    anonymous | tee -a "$report"
 firmware=${PIPESTATUS[0]}
 sync -f "$stick"
 [ "$firmware" = 0 ] || die "no firmware was copied; the report is written"

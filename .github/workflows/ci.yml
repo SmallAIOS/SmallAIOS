@@ -935,6 +935,14 @@ jobs:
           done
           scripts/check-contained-image.sh build/contained.efi build/contained.map \
             build/normal.efi build/normal.map
+      # orin-ga10b-compute-v1. QEMU tests another binary, with stand-ins.
+      - name: The board's kernel with the first look at the GPU builds
+        run: |
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-gpu $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings"
 
   image-size:
     name: Image Size Check (<15 MB)

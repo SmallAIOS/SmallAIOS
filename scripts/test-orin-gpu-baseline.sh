@@ -55,26 +55,31 @@ snapshot() { (cd "$work" && find system* scripts home tmp package* 2>/dev/null |
     [ -f "$f" ] && sha256sum "$f" || echo "$f"; done); }
 mkdir "$work/home" "$work/tmp"
 sound() { HOME=$work/home TMPDIR=$work/tmp bash "$work/scripts/$1" "${@:2}" > "$work/out" 2>&1 < /dev/null; }
-stick() { rm -rf "$work/stick"; mkdir "$work/stick"; }
-copied() { ls "$work/stick/gpu/firmware" 2>/dev/null | wc -l; }
+# Ubuntu mounts it below the login name.
+user=alice-example
+stick=$work/media/$user/SMALLAIOS
+stick() { rm -rf "$stick"; mkdir -p "$stick"; }
+copied() { ls "$stick/gpu/firmware" 2>/dev/null | wc -l; }
 right() { while read -r sum _ name; do
-    [ "$(sha256sum < "$work/stick/gpu/firmware/$name" | cut -d' ' -f1)" = "$sum" ] || return 1
+    [ "$(sha256sum < "$stick/gpu/firmware/$name" | cut -d' ' -f1)" = "$sum" ] || return 1
 done < "$1"; }
 list=$work/scripts/orin-gpu-firmware.list
 
 before=$(snapshot)
 stick
-if sound orin-gpu-baseline.sh --recorded "$system" "$work/stick" && [ "$(copied)" = 11 ] && right "$list"; then
+if sound orin-gpu-baseline.sh --recorded "$system" "$stick" && [ "$(copied)" = 11 ] && right "$list"; then
     pass "a recorded system: 11 files"
 else fail "a recorded system: $(cat "$work/out")"; fi
-report=$work/stick/gpu/baseline/report-1.txt
+report=$stick/gpu/baseline/report-1.txt
 for wanted in 'REVISION: 4.7' 'nvidia-l4t-core 36.4.7' 'Jetson Orin NX' 'gpc_fs_mask: 0x1' 'tpc_fs_mask: 0xf' \
     'cur_freq: 306000000' 'emc/rate: 204000000' 'nvgpu_acr_wait' 'Copied 11 files'; do
     grep -qF -- "$wanted" "$report" || fail "no '$wanted' in the report"
 done
-! grep -qE 'usb 1-1|secret|'"$work" <(grep -v 'Copied' "$report") || fail "the report has more than it should"
+private='usb 1-1|secret|'$user'|'$work
+! grep -E "$private" "$report" || fail "the report has more than it should"
+grep -qxF 'Copied 11 files to <stick>/gpu/firmware' "$report" || fail "the report does not say where the files are"
 sum=$(sha256sum < "$report")
-sound orin-gpu-baseline.sh --recorded "$system" "$work/stick" && [ -f "$work/stick/gpu/baseline/report-2.txt" ] &&
+sound orin-gpu-baseline.sh --recorded "$system" "$stick" && [ -f "$stick/gpu/baseline/report-2.txt" ] &&
     [ "$(sha256sum < "$report")" = "$sum" ] && pass "a second run keeps the first report" || fail "a second run"
 
 [ "$(snapshot)" = "$before" ] || fail "something outside the stick changed"
@@ -83,15 +88,30 @@ sound orin-gpu-baseline.sh --recorded "$system" "$work/stick" && [ -f "$work/sti
 mkdir -p "$work/system-bare/lib/firmware/nvidia"; cp -r "$firmware" "$work/system-bare/lib/firmware/nvidia/"
 before=$(snapshot)
 stick
-sound orin-gpu-baseline.sh --recorded "$work/system-bare" "$work/stick" && [ "$(copied)" = 11 ] &&
+sound orin-gpu-baseline.sh --recorded "$work/system-bare" "$stick" && [ "$(copied)" = 11 ] &&
     grep -q 'NOT FOUND: nv_tegra_release' "$work/out" && pass "a system without facts" || fail "a system without facts"
+
+# Run as on the board: scripts and list on the stick, started from there. A
+# missing list, and no room for the files, are said without the path.
+for fault in none list room; do
+    stick
+    mkdir "$stick/gpu"; cp "$work"/scripts/* "$stick/gpu/"
+    [ $fault != list ] || rm "$stick/gpu/orin-gpu-firmware.list"
+    [ $fault != room ] || : > "$stick/gpu/firmware"
+    (cd "$stick/gpu" && HOME=$work/home TMPDIR=$work/tmp bash orin-gpu-baseline.sh --recorded "$system" .. \
+        > "$work/out" 2>&1 < /dev/null)
+    status=$? report=$stick/gpu/baseline/report-1.txt
+    if [ $fault = none ]; then [ $status = 0 ]; else [ $status != 0 ] && grep -qE '<(stick|scripts)>' "$report"; fi &&
+        [ -s "$report" ] && ! grep -E "$user" "$report" && pass "no login name in the report, fault: $fault" ||
+        fail "the report with fault $fault: $(cat "$work/out")"
+done
 
 one=$(cut -d' ' -f3 "$list" | sed -n 5p)
 reject() { # <what> <message> <source>
     stick
-    if sound orin-gpu-firmware.sh "$3" "$work/stick"; then fail "$1 was accepted"
+    if sound orin-gpu-firmware.sh "$3" "$stick"; then fail "$1 was accepted"
     elif ! grep -qE -- "$2" "$work/out"; then fail "$1: $(cat "$work/out")"
-    elif [ -n "$(ls -A "$work/stick")" ]; then fail "$1: something was copied"
+    elif [ -n "$(ls -A "$stick")" ]; then fail "$1: something was copied"
     else pass "$1: $(grep -E -- "$2" "$work/out" | cut -c1-70)"; fi
 }
 [ "$(snapshot)" = "$before" ] || fail "something outside the stick changed"
@@ -120,14 +140,14 @@ reject "a package without a file" "MISSING +$one" "$work/package-missing.deb"
 reject "half a package" "ERROR" "$work/package-cut.deb"
 reject "no such source" "neither" "$work/nothing"
 stick
-sound orin-gpu-firmware.sh "$work/package-good.deb" "$work/stick" && [ "$(copied)" = 11 ] && right "$list" &&
+sound orin-gpu-firmware.sh "$work/package-good.deb" "$stick" && [ "$(copied)" = 11 ] && right "$list" &&
     pass "a package: 11 files" || fail "a package: $(cat "$work/out")"
 sound orin-gpu-firmware.sh "$firmware" "$work/no-stick" && fail "a stick that is not there"
 [ ! -e "$work/no-stick" ] || fail "a stick that is not there was made up"
 stick
 cp -r "$work/system-changed" "$work/broken-system"
-sound orin-gpu-baseline.sh "$work/stick" && fail "a target on the system's own disk"
-grep -q 'own disk' "$work/out" && [ -z "$(ls -A "$work/stick")" ] && pass "a target on the system's own disk is refused" ||
+sound orin-gpu-baseline.sh "$stick" && fail "a target on the system's own disk"
+grep -q 'own disk' "$work/out" && [ -z "$(ls -A "$stick")" ] && pass "a target on the system's own disk is refused" ||
     echo "NOTE: / and $work are different file systems, so that refusal was not tried"
 if [ "$(snapshot)" = "$before" ]; then pass "nothing outside the stick changed"; else
     fail "something outside the stick changed"; diff <(echo "$before") <(snapshot); fi
@@ -135,7 +155,7 @@ if [ "$(snapshot)" = "$before" ]; then pass "nothing outside the stick changed";
 if [ $# = 1 ]; then
     stick
     cp "$here/orin-gpu-firmware.list" "$list"
-    sound orin-gpu-firmware.sh "$1" "$work/stick" && [ "$(copied)" = 11 ] && right "$work/table" &&
+    sound orin-gpu-firmware.sh "$1" "$stick" && [ "$(copied)" = 11 ] && right "$work/table" &&
         pass "NVIDIA's package with the real list" || fail "NVIDIA's package: $(cat "$work/out")"
 fi
 [ $failed = 0 ] || exit 1
