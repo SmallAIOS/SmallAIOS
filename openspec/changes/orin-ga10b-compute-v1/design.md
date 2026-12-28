@@ -102,6 +102,8 @@ Order for step 2: power on, clock GPUSYS on, clock FUSE on, wait 1 ms, map, read
 
 The GPC clock is switched on and at once set to 306 MHz, the rate at which SLM-OS idles, then read back. This is the order SLM-OS uses on our firmware. If the rate is above 408 MHz, the step ends before the ring starts. The GPUSYS and memory rates are only reported.
 
+**Seen on the board, 2026-12-28:** the GPC clock's preset rate is 918 MHz. In this order the clock therefore runs at up to 918 MHz between two requests, before 306 MHz applies. That is the module's rated speed and the GPU was idle; the temperature did not move. Still, it is above our own limit of 408 MHz. Before step 3 the order is to become: set the rate, read it back, then enable. Whether the power controller accepts a rate for a clock that is off is unknown; if it refuses, the old order stays and the exception is written into the limit.
+
 ### 5. Leave the reset alone
 UEFI's driver pulses the GPU's reset, EwokOS tries to and goes on if it is refused, SLM-OS and NVIDIA's driver do not. A reset at the wrong moment is a new way to hang; nothing shows that it is needed. If step 2 fails with a powered GPU that does not answer, this is the first thing to reconsider.
 

@@ -510,8 +510,9 @@ plugged in and macOS is still mounting it, wait a moment.
 For steps 0 to 2 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of
 about half an hour. The kernel switches the GPU's power on, reads who it is and
 how it is set up, and leaves it idle. Nothing runs on the GPU, no firmware is
-loaded, and the GPU does not touch memory. **This has not been tried on a board
-yet**, only in QEMU, which has no such GPU: a stand-in answered.
+loaded, and the GPU does not touch memory. **It passed on an
+Orin NX 16 GB with firmware 36.4.7 on 2026-12-28**: chip 17b, one GPC with four
+TPCs, 41 °C for two minutes afterwards.
 
 ### Terms, before you start
 
