@@ -1,0 +1,87 @@
+# Tasks
+
+Each board run is attended by a person who can cut the power. The details of every step (limits, risk, stop action) are in the ladder in `design.md`. A later group starts on the board only after the group before it has passed there.
+
+## 1. First board visit: steps 0 to 2
+
+No signed firmware, no GPU memory access.
+
+- [ ] 1.1 Add the module `arch/nvidia/src/tegra234` with the register trait, the lists of permitted registers for step 2, and the check that compares constants with `sources.md` in both directions; add its tests to the CI test matrix; verify the check fails for a missing row, a changed value and an unused row
+- [ ] 1.2 Extend the power controller client: GPU power on, power state, rounded rate, is-enabled, and the GPU clocks and rates of design decision 3; verify with host tests each message word by word, and that power off, clock off, GPU reset and rates above 408 MHz are refused without sending
+- [ ] 1.3 Lend the monitor's client to the GPU code, one request at a time; verify with host tests that temperature readings go on between requests and that a broken channel ends the GPU step
+- [ ] 1.4 Write steps 1 and 2 as hardware-independent code with a simulator of power controller and registers; verify every refusal, all bits set, 0xbadfxxxx, wrong chip, each wrong fuse, a ring that fails or never ends, WPR1 zero or overlapping, and that no register is accessed before power and clocks were granted
+- [ ] 1.5 Map the 16 MiB window; verify the entry arithmetic with host tests (all empty, all mapped, mixed, block, table below), and in QEMU that a device window gets mapped and a partly mapped one is left alone
+- [ ] 1.6 Read `\gpu\step.txt` before leaving UEFI; verify with host tests for missing, empty, too long, "2x", "-1" and "99", and in QEMU that no file means no GPU work
+- [ ] 1.7 Wire it into the Tegra234 image behind a build feature that is off by default: start after work is accepted, `>>` lines, 20-second countdown, 3-second total for step 2; verify in QEMU, where no GPU node exists, that step 1 says so and the kernel boots on; verify an image without the feature is unchanged in size and behaviour
+- [ ] 1.8 Write the baseline script for L4T: L4T version, driver log, GPC and TPC layout, GPU rates, and the firmware copy with checksums; verify against a recorded directory, a changed file, a missing file and a `.deb`; verify it writes nothing outside the target directory
+- [ ] 1.9 Independent review of 1.2 to 1.7 with the question "which access could come before its power, clock or mapping?"; verify every confirmed finding is fixed before the visit
+- [ ] 1.10 Write the visit sheet in the board guide: what to bring, what each line means, when to cut the power, licence terms and the exclusion; verify the owner can follow it
+- [ ] 1.11 **On the board, attended, one visit:** step 0 in L4T if it is still installed, then one SmallAIOS boot with the limit at 2; verify chip identity, fuses, layout and WPR1 on serial, then two minutes of heartbeats with normal temperature; record all values and add a "seen on our board" column to `sources.md`
+
+## 2. Firmware files and preparation: step 3
+
+- [ ] 2.1 Make the UEFI file reader general in directory and file list, and read the firmware against checksums in the kernel; verify in QEMU with stand-in files: good, one changed byte, short, missing, extra file
+- [ ] 2.2 Add the CI check that no firmware file is in the repository, by name and by checksum; verify with a renamed stand-in
+- [ ] 2.3 Reserve the GPU memory region with guard bands below 0x280000000; verify in QEMU that heap, model, kernel and display memory never overlap it, and that a changed guard is found
+- [ ] 2.4 Write the netlist parser; verify with the owner's file on the PC, and with cut, altered and random input that it never reads outside the file or yields an address outside the permitted blocks
+- [ ] 2.5 Write step 3 with rows in `sources.md` for each new register; verify order, limits and poisoned read-backs in the simulator, and by review against NVIDIA's MIT files
+- [ ] 2.6 On the board, attended: step 3; verify the read-backs, and record the ones that differ
+
+## 3. Signed loader: step 4 (G2)
+
+- [ ] 3.1 Build the firmware image for the loader; verify layout, sizes and that every address lies in the GPU region, with the owner's files and with damaged ones
+- [ ] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU
+- [ ] 3.3 Write the loader start with its single retry and the terms-of-use line; verify each result code, a boot ROM failure, lockdown that never ends and a loader that never halts in the simulator
+- [ ] 3.4 Independent review: which memory can the firmware reach, and is any of it ever reused; verify findings are fixed before the visit
+- [ ] 3.5 On the board, attended: step 4; verify boot ROM pass, result zero and intact guards; record the time. On failure record both tries
+
+## 4. PMU, FECS and GPCCS: step 5 (G3)
+
+- [ ] 4.1 Write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer
+- [ ] 4.2 Write the start of FECS and GPCCS; verify order and failure codes in the simulator
+- [ ] 4.3 On the board, attended: step 5; verify the ready signals and record log text and times
+
+## 5. Copy: step 6
+
+- [ ] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found
+- [ ] 5.2 Write channel, runlist and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
+- [ ] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator
+- [ ] 5.4 Independent review of 5.1 to 5.3; verify findings are fixed before the visit
+- [ ] 5.5 On the board, attended, one boot each: copy in low memory; copy without cache cleaning; copy from above 0x280000000; verify data and guards and record the two open answers
+
+## 6. Compute channel: step 7
+
+- [ ] 6.1 Write context buffers and the first context image; verify sizes and layout with host tests
+- [ ] 6.2 On the board, attended: step 7; verify context size and a ready channel
+
+## 7. First kernel: steps 8 and 8b
+
+- [ ] 7.1 Get the owner's confirmation of `nvcc` at build time for our own source; record it in `proposal.md`
+- [ ] 7.2 Write the kernel build script with pinned version and manifest, and `vectorAdd`; verify two builds give the same checksum and a wrong version is refused
+- [ ] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header
+- [ ] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests
+- [ ] 7.5 On the board, attended: `vectorAdd`, then the long kernel that writes last; verify all results over 100 launches
+- [ ] 7.6 On the board, attended: the endless kernel; verify it stops within 10 seconds and `vectorAdd` works afterwards, or record that it does not and that the board switched off
+
+## 8. Matrix product: step 9
+
+- [ ] 8.1 Get carrier board and power supply data from the owner; verify the expected load stays within both ratings
+- [ ] 8.2 Write the BF16 matrix-vector kernel; verify against the CPU in L4T, or on the board if there is no L4T
+- [ ] 8.3 On the board, attended: 60 seconds with the gate between launches at 306, then 408 MHz; verify the error limit and record speed and temperature
+
+## 9. Granite: steps 10 and 11
+
+- [ ] 9.1 Write the remaining kernels, with vectors shared with the CPU; verify each alone on the board
+- [ ] 9.2 Write the direct Granite session on the GPU, behind the boundary of `llm-operator-contract-v1` if it exists by then; verify one layer against the CPU within the tolerance
+- [ ] 9.3 On the board, attended: Granite 350M answers the reference prompt; verify the tokens equal the reference and record speed, rates and temperature in `docs/benchmarks`
+
+## 10. Speed: step 12
+
+- [ ] 10.1 Extend the power controller client for the memory rate message; verify its encoding and that only listed rates are sent
+- [ ] 10.2 On the board, attended, one change per run: memory rate, GPU rate up to 918 MHz, batched prompt; verify tokens still match and temperature stays below 85 °C
+
+## 11. Finish
+
+- [ ] 11.1 Update board guide, `CLAUDE.md` and the roadmap; verify the documentation builds
+- [ ] 11.2 Run formatting, lints, the default test group and all QEMU boots; verify all pass
+- [ ] 11.3 Run `openspec validate orin-ga10b-compute-v1 --strict`; verify it reports valid

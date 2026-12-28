@@ -1,4 +1,9 @@
-<!-- Research of 2026-12-28 for the design of this change. No decision in it has been made by the owner yet. -->
+> **Status.** Research of 2026-12-28, kept as written. The owner has decided since; `proposal.md` has the decisions and `design.md` is the plan. Where they differ from this file, they win. The container fallback in section 4 is not part of this change.
+>
+> **Checked again while writing the design:**
+> - The file reading this text calls "not ticked" is done, and read 712 MB undamaged on our board on 2026-12-28.
+> - The GPU's identity register answered before any power request on an Orin Nano with our firmware (SLM-OS boot log). This fits UEFI's driver, which switches the GPU on and leaves it on. SLM-OS's own statement that UEFI leaves the GPU unpowered is therefore at least partly wrong. We still request power first.
+> - SLM-OS reads the GPU fuse register without asking for the FUSE clock.
 
 # Route to Granite on the bare Orin's GPU
 

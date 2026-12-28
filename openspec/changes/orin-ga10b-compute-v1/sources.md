@@ -1,0 +1,125 @@
+# Where every constant comes from
+
+Rules:
+
+- A GPU, power controller or launch constant enters the code only with a row here. A script compares the two in both directions (task 1.1).
+- A row gives the primary source as file and line, its licence, and who else uses the same value. "Seen" means somebody read it on a board, and says which board. **Nothing here has been read on our board yet.**
+- EwokOS follows NVIDIA's driver closely, so it is not an independent witness for a register's address. It is a witness that the value worked on a board.
+- We take addresses, bit positions and order. We copy no code, no comments and no tables of values. SLM-OS's traced set-up table is not used at all.
+- If two sources differ, the row says so and the code follows neither until it is settled.
+
+## Sources
+
+| Short name | What | Licence | How used |
+|---|---|---|---|
+| `nvgpu` | NVIDIA's kernel driver in L4T r36.4.4 `public_sources.tbz2` (SHA-256 begins `cd4fa3bd`); same as OE4T `linux-nvgpu`, branch rel-36, `a4145c7b`. Paths below start at `drivers/gpu/nvgpu/`; `hw/` means `include/nvgpu/hw/ga10b/` | MIT, checked per file. All 33 `hw/` headers carry the MIT text | Primary for registers. Files with a GPL header are used for facts only |
+| `open-gpu-doc` | NVIDIA `open-gpu-doc` `9fdf5c40`, `classes/compute/clc7c0.h`, `clc7c0qmd.h` | MIT | Primary for launch methods |
+| `linux` | Linux v6.12: `bpmp-abi.h`, `dt-bindings/{clock,power,reset,memory}/tegra234-*.h` | GPL-2.0 | Numbers and message layout only |
+| `t23x-dts` | OE4T `t23x-public-dts`, l4t-r36.4.4: `tegra234-soc-overlay.dtsi`, `tegra234-p3767-0000.dtsi` | GPL-2.0 | Facts only |
+| `edk2-nvidia` | r36.4.0, .4 and .5; there is no r36.4.7 tag | BSD-2-Clause-Patent | What UEFI does |
+| `ewokos` | `ewokos.hardwares` `c0a6ec46` | Apache-2.0 | Order, traps, boards |
+| `slm-os` | `7d639d1b` | MIT | Order, traps, boards |
+
+## Power controller (steps 1 and 2)
+
+Layout from `linux` `bpmp-abi.h`: message numbers 317 to 342, clock commands 1099 to 1106, power commands 1500 to 1530, states 1555 to 1560, request 1622.
+
+| Constant | Value | Primary | Also |
+|---|---|---|---|
+| Message "power domain" | 66 | `bpmp-abi.h:326` | both projects |
+| Set state, get state | 1, 2 | `bpmp-abi.h:1519`, `:1530` | both |
+| State on | 1 | `bpmp-abi.h:1559` | both |
+| Power request layout | words: command, domain, state | `bpmp-abi.h:1622` | both |
+| Power domain GPU | 35 | `tegra234-powergate.h:36` | both |
+| Clock "round rate", "is enabled" | 3, 6 | `bpmp-abi.h:1101`, `:1104` | |
+| Clock GPUSYS | 304 | `tegra234-clock.h:560` | both |
+| Clock GPC0 | 41 | `tegra234-clock.h:100` | both |
+| Clock GPC1 | 236 | `tegra234-clock.h:449` | both; only if fuses show a second GPC |
+| Clock FUSE | 40 | `tegra234-clock.h:98` | `ewokos` enables it. `slm-os` reads the same GPU fuse without it. The device tree node does not list it |
+| Clock EMC (memory), read only | 31 | `tegra234-clock.h:80` | |
+| Reset GPU: **not used** | 19 | `tegra234-reset.h:31` | see design decision 5 |
+
+## Device tree (step 1)
+
+| Fact | Value | Primary |
+|---|---|---|
+| Node, compatible | `gpu@17000000`, `nvidia,ga10b` | `tegra234-soc-overlay.dtsi:311` |
+| Register window | 0x17000000, 16 MB | same, `:313` |
+| Second window: not used | 0x18000000, 16 MB | same |
+| Third window: purpose unknown, not touched | 0x03b41000, 4 KB | same |
+| Interrupts: not enabled | SPI 67, 68, 70, 71 | same, `:317` |
+| No `iommus` entry; `dma-coherent` present | | same, `:311` to `:334` |
+| Enabled for the NX 16 GB | `status = "okay"` | `tegra234-p3767-0000.dtsi:18` |
+
+## GPU registers, step 2
+
+Offsets from 0x17000000. "Early" registers are read by NVIDIA's driver before it starts the register ring (`hal/init/hal_ga10b.c:1990` for the fuses).
+
+| Constant | Offset | Expect | Primary | Seen |
+|---|---|---|---|---|
+| Chip identity | 0x000000 | (value >> 20) & 0x1ff = 0x17b | `hw/hw_mc_ga10b.h:62` to `:64` | 0xb7b000a1, Nano, `slm-os` |
+| Secure mode on | 0x820434 | not 0 | `hw/hw_fuse_ga10b.h:86` | 1, Nano |
+| Source isolation | 0x820410 | not 0 | `hw/hw_fuse_ga10b.h:88` | passed `ewokos` check, Nano |
+| Protected memory allowed | 0x8205ec | bit 0 = 1 | `hw/hw_fuse_ga10b.h:83` | same |
+| Video memory auto-fetch off | 0x820684 | bit 0 = 0 | `hw/hw_fuse_ga10b.h:81` | same |
+| Debug mode | 0x821040 | reported, not judged | `hw/hw_fuse_ga10b.h:85` | |
+| GPCs switched off | 0x820c1c | reported | `hw/hw_fuse_ga10b.h:62` | 0x2, Nano: one GPC |
+| Interrupt master, clear | 0xb80000 + 0x1610 | written all ones | `hw/hw_func_ga10b.h:62`, `:67` | `ewokos` |
+| Ring command | 0x12004c | write 4, wait for 0 | `hw/hw_pri_ringmaster_ga10b.h:62`, `:67` | both |
+| Ring result | 0x120050 | bit 0 = 1 | same, `:68`, `:69` | both |
+| Ring error status | 0x120058 | read on failure | same, `:70` | |
+| Ring wait | 60 times 500 µs | | `hal/priv_ring/priv_ring_gm20b_fusa.c:41`, `:42` | |
+| TPCs in GPC 0 | 0x502608 | reported | `hw/hw_gr_ga10b.h:694` | 4, Nano |
+| Protected memory (WPR1) start, end | 0x1fa81c, 0x1fa820 | address = ((value >> 4) & 0xfffffff) << 12 | `hw/hw_fb_ga10b.h:305` to `:310`; `hal/fb/fb_ga10b_fusa.c`, `ga10b_fb_read_wpr_info` | differs per board; 0x7e0000 long, Nano |
+| "No register here" answer | 0xbadfxxxx | treated as an error | `slm-os`, `ga10b_cold.h` | Nano |
+
+## GPU registers, steps 3 to 8
+
+Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.
+
+| Constant | Value | Primary | Step |
+|---|---|---|---|
+| Bus error interrupts | 0x1140 | `hw/hw_bus_ga10b.h:99`; value 0x9c0001fc in both projects | 3 |
+| Block enable, device enable | 0x200, 0x600 | `hw/hw_mc_ga10b.h:67`, `:73` | 3 |
+| Memory flush page | 0x100c10 | `hw/hw_fb_ga10b.h:202` | 3 |
+| Memory unit debug pages | 0x100cc8, 0x100ccc | `hw/hw_fb_ga10b.h:87`, `:94` | 3 |
+| GSP core base, RISC-V base, reset | 0x110000, 0x111000, 0x1103c0 | `hw/hw_pgsp_ga10b.h:63`, `:62`, `:64` | 4 |
+| GSP lockdown state | 0x1100f4 bit 13 | `hw/hw_pgsp_ga10b.h:127`; `hw/hw_falcon_ga10b.h:123` | 4 |
+| Mailboxes 0 and 1 | base + 0x40, + 0x44 | `hw/hw_falcon_ga10b.h:70`, `:71` | 4, 5 |
+| RISC-V control, boot result, boot configuration | base + 0x388, + 0x65c, + 0x668 | `hw/hw_priscv_ga10b.h:62`, `:65`, `:69` | 4, 5 |
+| Boot result: pass, fail | low bits 3, 2 | `hw/hw_priscv_ga10b.h:68`, `:67` | 4 |
+| PMU mailbox 1, lockdown state, reset | 0x10a044, 0x10a0f4, 0x10a3c0 | `hw/hw_pwr_ga10b.h:108`, `:115`, `:264` | 5 |
+| PMU log ring read position | 0x10a83c | `hw/hw_pwr_ga10b.h:162`, queue 7; `ewokos` notes | 5 |
+| PMU address prefix | 0x8060000000000000 | both projects | 5 |
+| FECS signed mark | 0x409280 reads 0xaf88 | `ewokos` only | 5 |
+| FECS control, mailbox | 0x409130, 0x409800 | `hw/hw_gr_ga10b.h:472`, `:571` | 5 |
+| Page table entry bits: valid 1, memory type 6, volatile 8, read-only 0x40 | | `hw/hw_gmmu_ga10b.h` | 6 |
+| Page table invalidate | 0x100cb8, 0x100cbc | `hw/hw_fb_ga10b.h:77`, `:81` | 6 |
+| GPU cache: flush, invalidate, flush dirty | 0x70000, 0x70004, 0x70010 | `hw/hw_flush_ga10b.h:80`, `:62`, `:68` | 6 |
+| Device table size, rows | 0x224fc, 0x22800 | `hw/hw_top_ga10b.h:80`, `:84` | 6 |
+| Channel memory: instance block 4 KB, fixed part 512 B | | `hw/hw_ram_ga10b.h:116`, `:117` | 6 |
+| Doorbell | 0xb80000 + 0x30090 | `hw/hw_func_ga10b.h:62`, `:63` | 6 |
+| Runlist submit, preempt, disable | runlist base + 0x80 to 0x88, 0x98, 0x94 | `hw/hw_runlist_ga10b.h:138` to `:155` | 6 |
+| Memory fault: address, information, status | 0x100e4c to 0x100e60 | `hw/hw_fb_ga10b.h:228` to `:249` | 6 |
+| Graphics engine status, interrupts, exceptions | 0x400700, 0x400100, 0x400108 | `hw/hw_gr_ga10b.h:134`, `:66`, `:94` | 7 |
+| Shader fault and its address | 0x504730, 0x504738 | `hw/hw_gr_ga10b.h:974`, `:996` | 8 |
+| Launch: descriptor address, start | 0x02b4, 0x02c0 | `clc7c0.h:441`, `:456` | 8 |
+| Wait for idle, invalidate caches, report | 0x0110, 0x021c, 0x0168 | `clc7c0.h:52`, `:299`, `:121` | 8 |
+
+## Firmware files
+
+From `nvidia-l4t-firmware` 36.4.7-20250918154033, SHA-256 of the package `38dc5a85b4519a6ba1ff2792ae1e00baabbf12e1b7438b9aefdce424da154acb`, directory `/lib/firmware/nvidia/ga10b/`. Computed on 2026-12-28 from that package. The files themselves are not in this repository.
+
+| File | Bytes | SHA-256 | Step |
+|---|---|---|---|
+| `NETC_img_prod_encrypted.bin` | 136048 | `2a6abd45ac9a3e3045fb311edcb4f85d140716a4c3d4633586370ce06723cf05` | 3 |
+| `acr-gsp.manifest.encrypt.bin.out.bin.prod` | 2048 | `03f3ecc6c1fa2be3a1f5c1ca4d13442a17c9f69958eb3fba492990626dee2320` | 4 |
+| `acr-gsp.text.encrypt.bin.prod` | 28672 | `ceeae9ec72ef80f24c70473f9fff02588d1ab56a30d18b688469c331370ce12a` | 4 |
+| `acr-gsp.data.encrypt.bin.prod` | 9472 | `e5cd6c6af29929e2944c3a63e4074b6c94d5c2345103566253450d6fa0cb2492` | 4 |
+| `gpmu_ucode_next_prod_image.bin` | 155648 | `98a233c71c6cb3191bff1c269850d3040654841830ce3a8952ee7a485f9ae77a` | 4 |
+| `gpmu_ucode_next_prod_desc.bin` | 76 | `aedb7b8db0ad98ac55f6c593075babb245299a56663e57fc85fd7410fdd38e93` | 4 |
+| `pmu_pkc_prod_sig.bin` | 2248 | `70e611a1b4be49c96a1c5d9311b485388057421576bd76fe5466816c2b0fdd82` | 4 |
+| `fecs_encrypt_prod.bin` | 272 | `95243fbddb9cbc0a26528210cbd8676784d2fa87c4f34c3547373cddc62ceefe` | 4 |
+| `fecs_pkc_sig_encrypt.bin` | 2248 | `2a42546ea510744d8a8df87116ba3b05ccb5eaf7dfadcaf66d6eee528ba33416` | 4 |
+| `gpccs_encrypt_prod.bin` | 272 | `800c86ab37a64f2ab246d15239e8b24f292618a7c978c9504cb8165f38ef526b` | 4 |
+| `gpccs_pkc_sig_encrypt.bin` | 2248 | `09f1f52493b53bae4fa61cfb409e3ae7e92b60ad69192a9f44f861f390f27a51` | 4 |

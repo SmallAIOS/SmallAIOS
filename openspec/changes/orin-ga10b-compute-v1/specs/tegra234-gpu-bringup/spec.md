@@ -1,0 +1,107 @@
+## Purpose
+
+Defines how the kernel finds, powers, identifies and starts the Orin's GPU on the bare board, one numbered step at a time, and how it stops without harm when a step does not go as expected.
+
+## ADDED Requirements
+
+### Requirement: The person at the board sets how far the GPU work goes
+The kernel SHALL take the highest permitted step from a text file in the directory `gpu` on the volume it was started from. If the file is missing, empty, unreadable, not a decimal number, or names a step the image does not have, the limit SHALL be 0 and no GPU register SHALL be accessed. Steps SHALL run in order, and none after one that failed.
+
+#### Scenario: No file
+- **WHEN** the stick has no step file
+- **THEN** the board boots as without GPU support, and one line says that the GPU stays untouched
+
+#### Scenario: Limit reached
+- **WHEN** the limit is 2 and steps 1 and 2 succeed
+- **THEN** the kernel stops there, says so, and goes on with heartbeat, fan and temperature check
+
+#### Scenario: Nonsense in the file
+- **WHEN** the file holds "2x" or "99"
+- **THEN** the limit is 0 and serial shows why
+
+### Requirement: Looking changes nothing
+Step 1 SHALL report the GPU's device tree node, whether its register window is mapped, and the power controller's answers about power, clocks and memory rate. It SHALL NOT access a GPU register, change a clock or power state, or change a page table. If the node is missing, disabled, of another kind or at another address, step 2 SHALL NOT start.
+
+#### Scenario: Unexpected device tree
+- **WHEN** the GPU node names another address than the driver knows
+- **THEN** serial shows both and the GPU work ends
+
+### Requirement: Power and clocks before the first access
+The kernel SHALL request GPU power and every needed clock before the first GPU register access of a boot, whatever earlier state queries answered. If the power controller refuses or does not answer one of these requests, no further GPU register SHALL be accessed in that boot. The only exception is the fuse clock, whose refusal SHALL be reported. A 20-second countdown on serial SHALL come before the power request.
+
+#### Scenario: Power refused
+- **WHEN** the power controller refuses to switch the GPU on
+- **THEN** serial names the request and the error, no GPU register is accessed, and the board goes on with its fan and temperature check
+
+#### Scenario: Controller claims the GPU is on
+- **WHEN** the state query in step 1 answered "on"
+- **THEN** power and clocks are still requested before the first access
+
+#### Scenario: Person wants to stop
+- **WHEN** the power is cut during the countdown
+- **THEN** nothing has been changed on the GPU
+
+### Requirement: Only listed requests and registers
+The kernel SHALL send the power controller only GPU requests from a fixed list, which SHALL NOT include switching GPU power or a clock off, or resetting the GPU. Each step SHALL access only registers on its own list, and write only those marked for writing. Anything else SHALL be refused before the access is made.
+
+#### Scenario: Request not on the list
+- **WHEN** code asks for the GPU's power to be switched off
+- **THEN** nothing is sent and an error is returned
+
+#### Scenario: Register of a later step
+- **WHEN** step 2 tries to access a register that belongs to step 4
+- **THEN** no access takes place and the step fails
+
+### Requirement: The GPU is identified before it is used
+Step 2 SHALL check the chip identity and the security fuses, start the register ring, and report the number of GPCs and TPCs and the bounds of the protected memory. An unexpected chip, all bits set, a "no register" answer, an unexpected fuse, a ring that does not start, protected memory of size zero, or protected memory that overlaps memory the kernel uses SHALL end the GPU work with the value on serial.
+
+#### Scenario: Good chip
+- **WHEN** all values are as expected
+- **THEN** serial shows chip, security mode, GPCs, TPCs, and start and size of the protected memory
+
+#### Scenario: Protected memory not set
+- **WHEN** the bounds read as zero
+- **THEN** the step fails, says that the signed loader cannot work, and no later step runs
+
+### Requirement: Mapping the register window is safe
+The kernel SHALL add the register window to its page tables only where nothing is mapped, as device memory that cannot be executed. If any part is mapped in another way, it SHALL change nothing and end the step.
+
+#### Scenario: Part of the window is mapped as ordinary memory
+- **WHEN** one of the needed entries exists with other attributes
+- **THEN** no entry is written and serial says why
+
+### Requirement: Every step ends in time and says where it was
+Before each first access to a new part of the GPU, serial SHALL show a line that names it. Every wait SHALL have a time limit, and each step up to the compute channel (step 7) a total limit of at most 10 seconds. During waits the temperature SHALL go on being checked at least every 100 milliseconds of waiting, at the monitor's own rate. GPU work SHALL NOT start while the work gate refuses work, and SHALL end when it is told to stop.
+
+#### Scenario: Board stops
+- **WHEN** an access stops the whole chip
+- **THEN** the last line on serial names the part of the GPU that was being accessed
+
+#### Scenario: GPU does not answer in time
+- **WHEN** a wait passes its limit
+- **THEN** the step fails with the register, the wanted and the last value, and the fault registers known at that step
+
+### Requirement: A failed step leaves the board safe
+A failure in step 1 or 2 SHALL leave the GPU idle and the board running with fan and temperature check. After a failure in step 3 or later, the kernel SHALL print the result and switch the board off, because GPU programs may still be writing to memory. A wrong result alone, with the GPU known to be idle and the guard bands intact, SHALL end the step without switching off. It SHALL NOT switch the GPU's power off by itself.
+
+#### Scenario: Loader fails twice
+- **WHEN** the signed loader fails, and fails again on its single retry
+- **THEN** both results are on serial and the board switches off
+
+### Requirement: Signed firmware starts in order and is believed only on proof
+The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass and its result is zero. It SHALL then start the PMU program, and go on only when the context switch processors report that they are ready. It SHALL NOT start the loader again after a success.
+
+#### Scenario: Loader refuses a signature
+- **WHEN** the loader reports an error code
+- **THEN** serial shows the code, its meaning if known, and which program it concerns
+
+#### Scenario: PMU writes to its log
+- **WHEN** the PMU program fills its log
+- **THEN** the kernel reads and acknowledges it, so that the program does not stall
+
+### Requirement: Not beside anything more critical
+GPU support SHALL be a build option that is off by default. The documentation SHALL say that it must not be used beside any system more critical than itself, flight control being one example, and why. An image that runs signed GPU firmware SHALL print this once per boot before it does so.
+
+#### Scenario: Ordinary build
+- **WHEN** the kernel is built without the option
+- **THEN** it contains no GPU driver and behaves as before

@@ -1,0 +1,198 @@
+# Design: GPU compute on the bare Orin
+
+## Context
+
+See `proposal.md` for why and for the owner's decisions, `sources.md` for every constant.
+
+**What is known**
+
+| Fact | Evidence |
+|---|---|
+| The board (Orin NX 16 GB, firmware 36.4.7) runs our kernel at EL1 on UEFI's own page tables, cools itself, and refuses or stops work by temperature | Our board runs |
+| The kernel reads files from the stick before leaving UEFI and checks SHA-256; 712 MB came through undamaged | Board run of 2026-12-28 |
+| The same board ran L4T 36.4.7 on 2026-05-03 | `unikernel-orin-bringup-v1` task 1.4 |
+| Touching a block without power or clock stops the board in EL3. Our kernel cannot catch it | SLM-OS, on boards; the same rule as for our fan |
+| Inside a powered GPU, a register that does not answer reads 0xbadfxxxx | SLM-OS, on boards |
+| UEFI's driver for GPU, HDA and similar blocks switches the GPU's power on, enables its clocks, pulses its reset, and leaves them on when UEFI ends | `edk2-nvidia` r36.4.0, .4, .5: `TegraControllerEnableDxe.c` |
+| On an Orin Nano with firmware 36.4.7 the GPU's identity register answered before anyone asked for power | SLM-OS boot log |
+| The GPU's compute front end starts only through three signed programs in turn: the loader ACR on the GSP core, then the PMU's program, which starts FECS and GPCCS. ACR alone ends in halt code 0x98 | NVIDIA's driver; both projects, on boards |
+| The GPU has no system MMU in front of it | Device tree: no `iommus` |
+
+**What is not known**
+- Whether the GPU has power on **our** board after UEFI. The driver only acts if UEFI connects it on a normal boot. The power controller's own answer is a hint at best: its interface describes "get state" as the last state *requested*, not the physical one.
+- Whether signed firmware runs again after a failed try without a reset.
+- Whether the GPU sees the CPU's caches. The device tree says yes; both projects act as if not.
+- Whether the GPU reaches memory above 0x280000000. Both projects ran on 8 GB boards or did not say. Our model files lie near 0x434000000.
+- How warm the chip gets, and how much current the carrier board gives, under GPU load.
+
+## Goals / Non-Goals
+
+**Goals:** climb the ladder below one step at a time; each step leaves evidence on serial and a board that is safe. End: Granite 350M gives its reference answer on the GPU.
+
+**Non-Goals:** as in the proposal. No date is promised. This design does not need the Linux container path.
+
+## The ladder
+
+"Limit" is the longest time the step may take before the kernel stops it. Limits are our choice, set well above what the sources report and below the 10 seconds in which work must end; measured times replace them. During every wait the kernel runs the temperature check at least every 100 ms.
+
+| Step | What it does | Shown on serial | Tested off the board | Risk on the board | Limit | Stop action |
+|---|---|---|---|---|---|---|
+| **0. Baseline** in L4T | A script collects facts and copies the firmware files to the stick. SmallAIOS does not run | Firmware version, checksums, driver log, GPC and TPC layout, GPU rates | Script against a recorded directory and the package | Very low | none | Shut down normally |
+| **1. Look** | Reads the device tree; asks the MMU about the window; asks the power controller questions. Touches no GPU register, writes nothing | `gpu node ok`, `window: unmapped`, power, clock and memory rates | Trees with a wrong, missing and disabled node; message encoding; refusals | Very low. Uses paths already proven on this board | 100 ms per question, 2 s in all | Nothing to undo |
+| **2. Power and identify** | Power on; clocks; maps the window; identity, fuses; starts the register ring; reads the layout and WPR1 | `chip 17b`, `secure 1`, `gpcs`, `tpcs`, `wpr1 start+size` | Full simulator: refusal at each request, wrong chip, 0xffffffff, 0xbadfxxxx, ring that never ends or fails | **Medium.** The first register read stops the board if power or clock is missing after all | 100 ms per request, 30 ms for the ring, 3 s in all | No further access. GPU stays powered and idle. Fan and monitor go on |
+| **3. Prepare** | Bus, memory unit, cache, channel unit; graphics engine reset; register lists from the netlist file | Counts of writes, first bad read-back | Netlist parser with cut and altered files; every address checked against permitted blocks; order | Medium. Many writes, all inside the GPU | 100 ms per wait, 5 s in all | Stop writing, then switch the board off |
+| **4. Signed loader (ACR)** | Builds the firmware image in reserved memory, runs ACR on the GSP core | Boot ROM result, both mailboxes, time | Image layout and bounds against the owner's files; each error code; never finishing | **Medium-high.** Closed code gets addresses and writes memory | 1 s (NVIDIA's driver: 100 ms) | Memory is never reused; switch the board off |
+| **5. PMU, FECS, GPCCS** | Starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
+| **6. Copy** | Own page tables, one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
+| **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
+| **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel in L4T | Medium. First GPU heat, small | 1 s | As step 6 |
+| **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
+| **9. Matrix product** | BF16 matrix times vector against the CPU | Largest error, GB/s, temperature | Same kernel and data in L4T | Medium: heat and current | 1 s per launch, 60 s per run | End at the launch boundary |
+| **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same in L4T | Medium | 1 s per launch | As step 9 |
+| **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session in L4T | Medium: longest load | 1 s per launch; gate between | As step 9 |
+| **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and current | As step 11 | Take the rate request back, then as step 9 |
+
+"Switch the board off" is the kernel's existing power-off. If the kernel no longer runs, the attendant cuts the power.
+
+**Every run is attended,** by a person who can cut the power within seconds, until a hardware watchdog covers boot and run time.
+
+**Go or stop points**
+
+| Gate | After | Question |
+|---|---|---|
+| G1 | step 2 | Does the GPU answer, is the chip as expected, is WPR1 set? WPR1 at zero would come close to ending this route: only closed boot firmware sets it |
+| G2 | step 4 | Does the signed loader finish with "pass" and mailbox 0 at zero? |
+| G3 | step 5 | Does the PMU start FECS and GPCCS? |
+
+A failure at G2 or G3 is most likely our fault if step 0 shows the GPU working in L4T with the same files.
+
+## The first board visit: steps 0 to 2
+
+1. *In L4T, about ten minutes of work.* Run the baseline script. It reads, and writes only to the stick.
+2. *Boot SmallAIOS once, from the stick, with the step limit at 2.* The GPU work starts after the usual start-up, once the monitor accepts work.
+3. Step 1 prints its findings. If anything is not as expected, the kernel stays at step 1.
+4. A 20-second countdown: `GPU power-up in 20 s. Cut the power now to stop.`
+5. Step 2, with a `>>` line on serial before each first access to a new part of the GPU. If the board stops, the last line names the culprit.
+6. The result, `GPU step 2 of 2 done`, and at least two more minutes of heartbeats and temperature. Then the person switches off.
+
+No signed firmware runs and no GPU memory access happens in this visit. If L4T is no longer on the board, step 0 is skipped: the checksums are already in `sources.md`, and steps 1 and 2 do not need it. Only the "does this GPU work at all" answer is then missing.
+
+**Worst cases:** the board stops at a `>>` line (cut the power; nothing permanent is written anywhere); the power controller stops answering (the temperature is then unknown, work is refused after 3 s and the board switches itself off after 30 s, as built and tested for the fan).
+
+## Decisions
+
+### 1. The limit comes from the stick, and its absence means "no GPU"
+`\gpu\step.txt` holds one decimal number. Missing, empty, unreadable or larger than the image knows: 0. A build without the feature has none of this. The person at the board can go further or back without a new image.
+
+### 2. Two locks on every register
+Hardware-independent logic goes to `arch/nvidia/src/tegra234/`, behind a small trait for register access, so that all of it is tested on the PC. `arch/aarch64` holds only the glue: mapping, volatile access, cache maintenance.
+
+- The register window exists as a value only after power and clocks were granted and the identity was read. Code without that value cannot be written to touch a register.
+- Each step has a list of permitted registers and whether they may be written. Anything else is refused before the access. This is the pattern of the power controller client.
+
+### 3. Borrow the one power controller client
+The temperature monitor owns it. The GPU asks through the monitor's slot, one request at a time. New permitted requests: power domain 35 on; its state; clocks 304, 41, 236 and 40 on; rate, rounded rate and state of these and of clock 31; setting clock 41 (and 236) to at most 408 MHz until step 9 has passed. "Off", clock disable and the GPU's reset are not permitted.
+
+The limit stays 100 ms per request: UEFI's own driver uses the same for the same request (`BPMP_RESPONSE_TIMEOUT_US`), and so does SLM-OS.
+
+*Alternative:* a second channel. The board has one for us, and two users of it would break both.
+
+### 4. Always request power, and never trust the answer to "is it on?"
+Order for step 2: power on, clock GPUSYS on, clock FUSE on, wait 1 ms, map, read identity, read fuses, then GPC clocks for the GPCs that exist, mask interrupts, start the ring, read layout and WPR1. **Any refusal of power, GPUSYS or a GPC clock ends the step before the next register access.** Only FUSE may be refused, because SLM-OS reads the same GPU fuses without asking for it.
+
+The GPC clock is switched on and at once set to 306 MHz, the rate at which SLM-OS idles, then read back. This is the order SLM-OS uses on our firmware. If the rate is above 408 MHz, the step ends before the ring starts. The GPUSYS and memory rates are only reported.
+
+### 5. Leave the reset alone
+UEFI's driver pulses the GPU's reset, EwokOS tries to and goes on if it is refused, SLM-OS and NVIDIA's driver do not. A reset at the wrong moment is a new way to hang; nothing shows that it is needed. If step 2 fails with a powered GPU that does not answer, this is the first thing to reconsider.
+
+### 6. A mapper for the window
+The window starts on a 2 MiB boundary and is 16 MiB long, so it takes eight 2 MiB blocks. They go into a level-2 table that must exist already, because the serial port lies in the same 1 GiB; no new table is needed. Rules, as for the one-page mapper:
+
+- All eight entries are checked first. If all are empty, they are written with the attributes of the serial port's or fan's device page, never executable. If all already map the window as device memory, nothing is written. **Anything else, also a mixture, ends the step before any write.** If there is a table below, it is not touched.
+- Only empty entries become valid. That needs no TLB maintenance; an existing entry is never changed.
+- The MMU is asked about the first and last page of every block before use.
+
+The arithmetic becomes a pure function tested on the PC; the QEMU build maps a device window the same way.
+
+*Alternative:* map only the pages of step 2. Fewer addresses, but more tables, and later steps need the rest; the list in decision 2 already limits what can be touched.
+
+### 7. GPU memory is its own region, with guards, and is not given back
+Before leaving UEFI, and only if the limit is 3 or more, the kernel reserves one region for everything the GPU or its firmware may read or write: firmware images, page tables, channels, buffers. It lies below 0x280000000, is 2 MiB aligned, and starts at 64 MiB; Granite's weights and buffers get their own later. The heap never contains it.
+
+- A band of 1 MiB with a known pattern at each end is checked after every step. A change means a stray write: stop, report, switch off. A clean band does not prove there was none.
+- WPR1 must lie outside the heap, the model, the kernel and this region, or step 2 ends with an error.
+- **Memory handed to signed firmware is never reused in that boot,** also after success, and above all after a timeout, when nobody knows whether the firmware still writes. The type that holds it has no way to be freed.
+
+### 8. What the signed firmware may write
+| Program | Gets from us | Writes, as far as the sources show |
+|---|---|---|
+| ACR on the GSP | The address of the image with PMU, FECS and GPCCS programs, their signatures and descriptors | WPR1, the protected memory boot firmware set aside. We only read its bounds. UEFI does not list it as free memory (inferred; step 2 checks it) |
+| PMU | Boot arguments, a queue, its own GPU address space | Its queue and log in our region; WPR1 |
+| FECS, GPCCS | Context buffers | Those buffers, through our page tables |
+
+The programs are closed, so the right column is what NVIDIA's driver implies, not a guarantee. This is a reason for the exclusion in the proposal.
+
+ACR gets its own check before it starts: every address in the image and in its descriptor points into our region, and each size is within the file it came from.
+
+**Retry:** one retry after a failed ACR on the same boot, with both results printed, because that answers an open question. No retry after a success. If the retry fails, the board is switched off.
+
+### 9. GPU page tables: the only fence there is
+- One builder makes every entry. It takes a type that only our region, a model file or a buffer registered as GPU memory can produce, not a bare number, and checks start and end.
+- Read-only wherever the GPU only reads: weights, kernels, constants.
+- An independent walker, written from the format and not from the builder, reads the finished tables before they are used and lists all memory they reach. The channel starts only if that list equals the registered buffers. It runs on the board too.
+- Entries are only added while the GPU is idle, then the GPU's own table cache is invalidated with a time limit.
+- The first copy uses two buffers with pattern bands around them.
+
+### 10. Explicit cache maintenance first
+The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. The kernel has no such functions today.
+
+### 11. Polling, no GPU interrupts
+Interrupts stay masked in the GPU and are not enabled in our interrupt controller. A fault then appears as a timeout, so every timeout reads and prints the fault registers of the channel, the memory unit and the graphics engine. Both projects work this way.
+
+### 12. Firmware: 11 files, checksums in the kernel
+`\gpu\firmware\` on the stick. The kernel holds name, size and SHA-256 of each file (`sources.md`), reads only those names, and uses none unless all that the step limit needs are right. The checksums are in the kernel and not beside the files, because this is about *which* program gets power over memory, not only about damage. A new firmware release needs a deliberate change here. Files are read by the code that reads model files, made general in directory and list.
+
+`scripts/orin-gpu-firmware.sh` copies the files from an L4T directory or takes them from the owner's `.deb`, and compares the same checksums. It does not download. A CI check refuses any of these files, by name or checksum, in the repository.
+
+### 13. Kernels: our source, `nvcc` on the PC, images on the stick
+Until the owner confirms, no work starts on this. Then: source in the repository, compiled for `sm_87` by a script with `nvcc` 12.6.85, images on the stick with their checksums in a manifest that names source, compiler version and flags. Images are not committed or passed on: the licence has no clear grant for that.
+
+Our parser accepts exactly the container version this compiler writes and takes from it the code, the register count and the memory sizes. Anything unknown is refused. The launch descriptor is written from NVIDIA's published class headers.
+
+*Alternatives:* Mesa's compiler: not consulted, its host excludes our tooling. A compiler of our own: far beyond this change.
+
+### 14. "Finished" means the kernel ended and its results are in memory
+In SLM-OS a report written by a separate method did not wait for running kernels, and results could be old. After each launch: wait for idle, write back the shader's data caches, then report, then the CPU invalidates its own caches. A test kernel that runs long and writes last checks this order in step 8.
+
+### 15. Heat, current and the work gate
+Every launch holds a `Work` and asks at its boundary. No launch is planned to take over 1 second, and none is started while another runs. If one passes its limit, the channel is stopped; if that does not work within 10 seconds of the order to stop, the board is switched off by the existing rule. Until step 8b shows that a hung kernel can be stopped, runs stay short.
+
+Rates: at most 408 MHz until step 9 has run without trouble, then up to the module's rating of 918 MHz one step at a time. Never the 1173 MHz of the "Super" mode. Before step 9 the owner checks supply and cooling against the carrier's data sheet. The memory rate stays as UEFI leaves it until step 12; its request needs a 21-byte message our client cannot send yet.
+
+### 16. Granite's numbers are checked against the CPU
+Each kernel gets the same vectors as the CPU one. The GPU adds in another order, so the logits get a stated tolerance and the tokens must be equal to the recorded reference. Weights stay where the loader put them if step 6 shows the GPU can reach that memory; otherwise they are loaded lower.
+
+## Risks / Trade-offs
+
+- **A register access stops the board** → power and clocks first, any refusal ends the step, two locks on registers, a `>>` line before each new part, a person with a hand on the power.
+- **A stray GPU write damages the running kernel,** including the temperature monitor → decisions 7 and 9, guard bands, one copy before anything larger. What remains: undetected damage. The chip's own limits (99 °C slow, 105 °C off by the firmware's settings) do not depend on our kernel.
+- **Signed firmware is refused or hangs** → step 0 as baseline; every result word printed; the board is switched off instead of guessing on.
+- **Values differ between Nano and NX** → layout, WPR1, channel units and sizes are read from the chip; no traced tables. EwokOS's NX report covers another firmware release.
+- **EwokOS and SLM-OS may be wrong in places** → they already contradict each other on the reset, on caches and on what UEFI leaves. NVIDIA's own MIT files decide; where those are silent, the board does.
+- **The licences exclude or disclaim critical use** → exclusion recorded here and in the board guide; the kernel prints it once when the step limit is above 3.
+- **The kernel spends long in the GPU steps** → every wait runs the temperature check; total limits per step.
+- **The mapper changes the live page tables** → only empty to valid, all checked first, tested in QEMU.
+
+## Migration Plan
+
+1. Nothing changes without the new build feature, and nothing in a GPU build without the step file.
+2. Group 1 is merged and shown on the board first. Each later group lands on its own.
+3. Back out: remove `\gpu\step.txt` from the stick, or start the older image.
+4. After this change: an EL2 layer that alone may write GPU page tables and registers would give the containment the system MMU cannot. That is unproven and belongs to its own change.
+
+## Open Questions
+
+- Owner: confirm `nvcc` at build time (before group 7).
+- Owner: is L4T still on the board, for step 0?
+- Owner: model of the carrier board and rating of the power supply (before step 9).
+- Board: everything under "What is not known".

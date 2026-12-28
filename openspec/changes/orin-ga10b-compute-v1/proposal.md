@@ -1,39 +1,58 @@
 # Proposal
 
-> **Stage: proposal only.** Milestone M3 of the LLM roadmap. Depends on `orin-baremetal-llm-cpu-v1` and `llm-operator-contract-v1`. The largest and least predictable milestone.
+> Milestone M3 of the LLM roadmap. Planning only; no code exists yet. Research: `research.md`. Constants and where they come from: `sources.md`.
 
 ## Why
 
-The project wants GPU-accelerated inference on the Orin without the Linux CUDA drivers. SmallAIOS's only Orin GPU path today is CUDA inside a container on L4T, and `arch/nvidia/src/tegra` targets the Jetson Nano's GM20B, not the Orin's GA10B. EwokOS (Apache-2.0) has publicly demonstrated that the GA10B can be brought up and used for LLM decoding with no Linux and no CUDA runtime, and documents the sequence; that makes a clean-room Rust driver a tractable, if large, piece of work.
+The goal is Granite answering on the Orin's GPU with SmallAIOS on the bare board: no Linux and no CUDA runtime. Today the only Orin GPU path is CUDA inside a container on L4T, and `arch/nvidia/src/tegra` is stub code for the Jetson Nano's older GPU.
+
+Two public projects report GPU compute on this chip after UEFI without Linux: EwokOS (Apache-2.0; Orin Nano, and an Orin NX 16 GB on firmware 36.4.4) and SLM-OS (MIT; Orin Nano on our firmware, 36.4.7). Nobody reports our exact pair, the NX 16 GB on 36.4.7. A clean-room Rust driver is a large but tractable piece of work.
 
 ## What Changes
 
-- **A clean-room GA10B driver in `arch/nvidia`** for Tegra234, following the publicly documented bring-up order: power, clock and reset through the BPMP; secure firmware boot (ACR, PMU); FECS/GPCCS; golden context; compute channels; kernel launch.
-- **Milestone ladder:** copy-engine blit (needs no compute firmware) → a `vectorAdd` compute kernel → the `llm-operator-contract-v1` kernels → Granite decoding on the GPU.
-- **Firmware handling.** Retail Orins are fused to require NVIDIA's signed GPU firmware. The blobs are loaded at boot from the model/firmware image and are not committed to the repository; licensing follows the approach already recorded for the Jetson Nano GPU work.
-- **GPU kernel images.** Kernels for the contract are compiled offline into a device image the driver uploads. Initially with NVIDIA's compiler on a build machine (NVIDIA software at build time, none at run time); an in-house path via `arch/nvidia/src/ptx.rs` is assessed as part of design.
-- **Back end.** Exposed through the single boundary from `llm-operator-contract-v1`, passing its conformance vectors, with CPU fallback per kernel.
+- **A new `tegra234` module in `arch/nvidia`** for the Orin's GPU (GA10B). The old Jetson Nano module reports success without doing the work and is not extended.
+- **A ladder of numbered steps,** 0 to 12, from "look, touch nothing" to Granite decoding. One boot image holds all steps written so far. A text file on the USB stick says how far to go; without it the GPU is not touched.
+- **The power controller client learns GPU requests:** switching the GPU's power domain on, and a short list of clock numbers. Switching it off is not on the list.
+- **A mapper for the GPU's 16 MB register window.** The present one adds one 4 KiB page per boot, which the fan's speed signal already uses.
+- **Firmware from the owner's stick.** Retail Orins run GPU compute only with NVIDIA's signed firmware. The kernel reads 11 files before it leaves UEFI and uses them only if each matches a SHA-256 value built into the kernel.
+- **Own GPU kernels, compiled on the build PC** with NVIDIA's `nvcc` from our own source, at a pinned version.
+- **Work gate and temperature rules apply** to every launch, as for the CPU.
 
-Explicitly not achievable on this hardware: running the GPU with no NVIDIA binaries at all. "No Linux, no CUDA runtime" is the target.
+Not achievable on this hardware: GPU compute with no NVIDIA binaries at all. "No Linux, no CUDA runtime" is the target.
+
+### Corrections to the first version of this proposal
+
+| It said | Now |
+|---|---|
+| Depends on `orin-baremetal-llm-cpu-v1` and `llm-operator-contract-v1` | Steps 1 to 3 need neither, apart from the file reading that already exists. Steps 4 to 10 need no CPU generation. Step 11 needs the tokenizer and prompt path of the first. The operator contract is needed for neither; its boundary is adopted when it exists |
+| The copy engine needs no compute firmware | It needs no FECS, GPCCS or PMU firmware, but probably still the signed loader (ACR). Neither project shows it without. The copy test therefore comes after the loader |
+| `ptx.rs` may become an in-house kernel compiler | It contains no compiler. There is no in-house path in this change |
 
 ## Capabilities
 
 ### New Capabilities
-- `tegra234-gpu-bringup`: GA10B power-up, secure firmware boot and context setup on bare metal.
-- `tegra234-gpu-compute`: channel management, kernel image loading and launch.
-- `gpu-firmware-provisioning`: how signed vendor firmware is supplied, verified and licensed without being committed.
+- `tegra234-gpu-bringup`: finding, powering and identifying the GPU, starting its signed firmware, and stopping safely at every step.
+- `tegra234-gpu-compute`: GPU memory, channels, kernel images, launches, and Granite on the GPU.
+- `gpu-firmware-provisioning`: how the signed firmware and compiled kernels are supplied, checked and licensed without being committed.
 
 ### Modified Capabilities
-<!-- none at proposal stage -->
+<!-- none: `orin-bpmp-client` is still a delta in `orin-thermal-fan-v1`; the new requests are specified here -->
 
-## Relation to `orin-thermal-fan-v1`
+## Decisions of the owner, 2026-12-28
 
-That change owns the only client for the Orin's power controller (`kernel/src/tegra234/bpmp.rs`): one channel, one request at a time, 100 ms at most for each, never from an interrupt handler. GPU power, clocks and resets go through that client, not a second one. Each new clock, reset or power domain number must be added to its list of permitted requests on purpose. GPU work must also ask the work gate (`sched-types`) before each launch, so that heat can stop it, and one launch must stay well below the 30 seconds after which the board switches off.
+| Decision | Status |
+|---|---|
+| NVIDIA's signed firmware may run on the GPU "to start". The owner supplies it from their own L4T package; we check hashes; it is never committed or shipped | Accepted |
+| This GPU path is not used beside any more critical system. Flight control is one example, not the limit | Confirmed |
+| `nvcc` at build time, for our own kernel source only | Taken from a general "I'm good with that". **To be confirmed** before group 7 |
+| SmallAIOS itself on the bare board is what the owner wants to see | Stated. The Linux container demonstration has not been accepted and is not part of this change |
 
 ## Impact
 
-- **Code:** `arch/nvidia` (new `tegra234` module beside the existing T210 one), `arch/aarch64` (BPMP IPC, interrupts), `compute/`.
-- **Design decisions needed from the project owner before design starts:** accepting signed vendor firmware as a runtime binary dependency in a clean-room project; accepting the vendor compiler in the build until an in-house path exists.
-- **Clean-room rule:** EwokOS and other public sources inform the sequence and register-level behaviour; no source is copied. Sources whose licences exclude this project's tooling are not consulted.
-- **Hardware:** extensive on-hardware sessions; a serial console and recovery path are prerequisites.
-- **After this change:** a Blackhole or custom RISC-V back end reuses everything above the back-end boundary and none of this driver.
+- **Code:** `kernel/src/tegra234/bpmp.rs` (requests), `arch/nvidia` (new module), `arch/aarch64` (mapper, cache maintenance, file loading, step runner), `scripts/`, `ci/test-matrix.toml`.
+- **`orin-thermal-fan-v1`** owns the only client for the power controller. The GPU borrows that client; there is no second one. No launch may delay the temperature check.
+- **`tegra-smmu-isolation-v1`** says the system MMU can contain the GPU and gives it stream ID 7. Both are wrong: the GPU's device tree node has no `iommus` entry, and ID 7 belongs to a camera unit. That change needs its own correction.
+- **Isolation:** nothing but the GPU's own page tables limits what it writes. Together with closed firmware, this is why the exclusion above exists.
+- **Clean-room rule:** facts and sequences come from public sources, each recorded in `sources.md`. No GPL text or code is copied. Sources whose hosts exclude AI tools are not consulted.
+- **Hardware:** many attended board runs. A person who can cut the power is present at each.
+- **Non-goals:** Linux container demonstration; unattended GPU use; GPU power-off or suspend; graphics; several programs sharing the GPU; use in any product.
