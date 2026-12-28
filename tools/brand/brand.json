@@ -1,0 +1,13 @@
+{
+  "comment": "The one source of the SmallAIOS logo. After a change run tools/brand/generate.py. Lengths of the mark are in tenths: its box is 1000 by 1000.",
+  "colours": { "ink": "#0D1220", "pale": "#EEF1F7", "slate": "#5B6B8C", "muted": "#8C9ABA", "signal": "#FF6A3D" },
+  "mark": {
+    "name": "Forward pass",
+    "box": 1000,
+    "line_width": 50,
+    "lines": [[180, 180, 500, 340], [180, 500, 500, 340], [180, 500, 500, 660], [180, 820, 500, 660], [500, 340, 820, 500], [500, 660, 820, 500]],
+    "dots": [[180, 180, 85], [180, 500, 85], [180, 820, 85], [500, 340, 85], [500, 660, 85]],
+    "output_dot": [820, 500, 120]
+  },
+  "wordmark": { "text": "SmallAIOS", "accent": [5, 7], "letter_spacing_per_mille": -11, "mask_height": 72 }
+}

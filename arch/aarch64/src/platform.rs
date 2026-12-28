@@ -29,6 +29,9 @@ compile_error!("Platform features are mutually exclusive — pick exactly one of
 ))]
 compile_error!("A `contained` build has no fan, power controller or power-off code to test");
 
+#[cfg(all(feature = "contained", feature = "boot-screen"))]
+compile_error!("A `contained` build has no screen: the display belongs to what is above it");
+
 // Elsewhere the feature would do nothing, and the gate for work stay open.
 #[cfg(all(feature = "contained", target_os = "none"))]
 compile_error!("`contained` works only in the UEFI build (target aarch64-unknown-uefi)");

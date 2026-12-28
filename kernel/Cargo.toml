@@ -44,3 +44,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [dependencies]
 smallaios-security = { path = "../security" }
 smallaios-sched-types = { path = "../sched-types" }
+
+# Runs on a PC, so it needs the PC's allocator.
+[[example]]
+name = "boot_picture"
+required-features = ["no-global-alloc"]

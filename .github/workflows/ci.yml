@@ -147,6 +147,8 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Logo files are what the brand source gives
+        run: tools/brand/generate.py --check
 
   clippy:
     name: Clippy Lint
@@ -569,7 +571,7 @@ jobs:
         run: >-
           cargo build --release --target aarch64-unknown-uefi
           -p smallaios-arch-aarch64 --bin smallaios-uefi
-          --no-default-features --features tegra234
+          --no-default-features --features tegra234,boot-screen
           $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
@@ -640,7 +642,7 @@ jobs:
         run: >-
           cargo build --release --target aarch64-unknown-uefi
           -p smallaios-arch-aarch64 --bin smallaios-uefi
-          --no-default-features --features tegra234
+          --no-default-features --features tegra234,boot-screen
           $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
@@ -690,6 +692,20 @@ jobs:
             echo "FAIL: kernel did not leave the firmware's vectors alone"
             exit 1
           }
+          # Once more with a screen: the kernel clears it, stays inside UEFI
+          # and goes on with text.
+          cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+          timeout 60 qemu-system-aarch64 \
+            -M virt -cpu cortex-a76 -m 1G -display none -device ramfb \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+            -device virtio-blk-pci,drive=hd0 \
+            -serial file:screen.log -monitor none -no-reboot || true
+          cat screen.log
+          for line in "Hello, world from SmallAIOS on Tegra234" "Exception vectors: left to UEFI" " ready"; do
+            grep -aqF "$line" screen.log || { echo "FAIL: with a screen, no '$line'"; exit 1; }
+          done
           if grep -aqF "TEST BUILD" target/aarch64-unknown-uefi/release/smallaios-uefi.efi; then
             echo "FAIL: the shipping file contains test-build code"
             exit 1
@@ -745,6 +761,11 @@ jobs:
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features cooling-test $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cooling.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,boot-screen $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen.efi
+          cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
@@ -805,6 +826,12 @@ jobs:
       - name: Show the logs of a failed cooling test
         if: failure()
         run: tail -n 40 cooling-logs/*.log
+      - name: Boot screen, compared pixel by pixel
+        if: success() || failure()
+        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs
+      - name: Show the logs of a failed boot screen test
+        if: failure()
+        run: tail -n 40 screen-logs/*.log
 
   # Needs no QEMU and must not be able to pass by accident, so it is not part
   # of the advisory job above.
@@ -825,7 +852,7 @@ jobs:
           set -euo pipefail
           mkdir -p build
           for name in normal contained; do
-            features=tegra234
+            features=tegra234,boot-screen
             [ "$name" = normal ] || features=tegra234,contained
             RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
               cargo build --release --target aarch64-unknown-uefi \
@@ -848,7 +875,7 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf
+          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf, aarch64-unknown-uefi
       - name: Build all release kernels
         run: |
           RUSTFLAGS="-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel" \
@@ -881,6 +908,20 @@ jobs:
           done
           if [ "$fail" -eq 1 ]; then exit 1; fi
           echo "All binaries within 15 MB limit."
+      - name: The Orin boot screen adds at most 64 KiB, and nothing when left out
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in with without; do
+            features=tegra234
+            [ "$name" = without ] || features=tegra234,boot-screen
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          scripts/check-boot-screen-size.sh build/with.efi build/with.map build/without.efi build/without.map
 
   tla-verify:
     name: TLA+ Formal Verification

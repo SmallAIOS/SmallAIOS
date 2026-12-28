@@ -91,6 +91,41 @@ left out. The temperature reads `unknown:not-supplied` and no inference is
 accepted, because no way to supply one exists yet. Started directly on a
 board, this kernel returns to UEFI: leaving it would stop the fan.
 
+## What the screen shows
+
+With a screen connected at power-on:
+
+1. The firmware shows its own logo for a few seconds. We leave it alone.
+2. The screen goes black, with a few lines of text.
+3. The SmallAIOS picture: logo, version, the machine's name from the device
+   tree, `starting`, and `Console continues on serial, 115200 8N1`.
+
+**The picture then never changes.** It is drawn just before the kernel leaves
+UEFI, so it says nothing about what came after: a kernel that has stopped
+leaves the same picture as one that runs. Look at the serial heartbeat.
+
+The serial port shows `>> [scrn] Clearing the screen` before the banner and
+`>> [scrn] Drawing the picture` before step 3. If the boot stops at one of
+them, the firmware did not come back from a graphics call. Step 3 ends with
+one of these:
+
+| Line | Meaning |
+|---|---|
+| `[scrn] SmallAIOS picture shown: 1280x1024 in 84 ms` | Drawn |
+| `[scrn] No picture: the firmware offers no graphics (no screen?)` | Usually no screen was connected at power-on |
+| `[scrn] No picture: cannot use a screen of …` | Smaller than 640x480, or a size that makes no sense |
+| `[scrn] No picture: a graphics call failed, status=…` | The firmware refused; the note about the serial console and part of the rest may be there |
+| `[scrn] No picture: drawing took too long` | Given up after 2 seconds |
+
+The boot goes on in every case. Only a graphics call that never returns would
+hold it up; the firmware offers no way to limit one, and it still runs the fan
+at that point. If the kernel stays inside UEFI (see above), there is no
+picture and the text goes on.
+
+Tested in QEMU, not yet on the board. To build without it, leave out
+`boot-screen` from the features in `just build-kernel-uefi`; that kernel does
+not touch the display, and its text appears over the firmware's logo.
+
 ---
 
 ## Prerequisites
@@ -99,7 +134,7 @@ board, this kernel returns to UEFI: leaving it would stop the fan.
 
 - Jetson Orin family devkit. Tested on Orin NX 16 GB (P3767-0000 + P3768-0000 carrier, JetPack 6.2.1 / L4T R36.4.7).
 - USB stick, ≥ 256 MB. The image we produce is fixed at 256 MB by default; the actual `.efi` is ~1.9 MB.
-- USB-to-TTL serial cable connected to the J-class carrier's UART header. **HDMI shows only the first few lines**, up to `Console continues on serial only`: those are printed through UEFI, and the kernel has no display driver. Everything after that is on the serial port.
+- USB-to-TTL serial cable connected to the J-class carrier's UART header. **The screen shows one still picture** ([What the screen shows](#what-the-screen-shows)); everything the kernel has to say is on the serial port.
 - A way to read the TTL on your build host: `picocom` or `screen` at **115200 8N1**.
 
 ### Build host
@@ -282,8 +317,10 @@ heartbeat a second. `docs/jetson-kvm-quickstart.md` explains the fields.
 `irqs` trails `ticks` by a constant here (11), the periods that passed during
 start-up before interrupts were let in.
 
-The log above was taken before the kernel started the fan; the `[fan]` lines
-now follow `DTB address`. To return to L4T,
+The log above was taken before the kernel started the fan or used the screen.
+The `[fan]` lines now follow `DTB address`. `>> [scrn] Clearing the screen` is
+now the very first line, before the banner, and `>> [scrn] Drawing the picture`
+with its result comes just before `Calling ExitBootServices`. To return to L4T,
 power-cycle the Orin with the USB stick removed (UEFI falls through to
 the eMMC/NVMe boot entry).
 
@@ -412,7 +449,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No GPU / display / camera / network — the Phase 2 milestone is "kernel
+- No GPU, no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

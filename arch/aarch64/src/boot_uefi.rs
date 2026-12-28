@@ -11,6 +11,7 @@
 //! 2. Find the DTB in `system_table.configuration_table[]`.
 //! 3. If the DTB says this is a Tegra234, move console output to the TCU
 //!    mailbox (`tegra234_uart`), which does not depend on UEFI.
+//!    With the `boot-screen` feature, then draw our picture (`boot_screen`).
 //! 4. Leave UEFI: `GetMemoryMap` + `ExitBootServices`.
 //! 5. Drop from EL2 to EL1 (`uefi_el1`).
 //! 6. Jump to `kernel_main(dtb_addr)`.
@@ -259,6 +260,17 @@ unsafe fn is_our_machine(dtb: *const c_void) -> bool {
         .is_some_and(|blob| smallaios_kernel::fdt::root_is_compatible(blob, MACHINE))
 }
 
+/// What the device tree calls this machine.
+///
+/// # Safety
+/// As for [`is_our_machine`].
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+unsafe fn model(dtb: *const c_void) -> Option<&'static str> {
+    let fdt = smallaios_kernel::fdt::Fdt::new(unsafe { dtb_blob(dtb) }?)?;
+    let name = fdt.root()?.property("model")?.split(|&b| b == 0).next()?;
+    core::str::from_utf8(name).ok().filter(|n| !n.is_empty())
+}
+
 /// The device tree as bytes, if it looks like one.
 ///
 /// # Safety
@@ -295,6 +307,18 @@ pub unsafe extern "efiapi" fn efi_main(
     image_handle: Handle,
     system_table: *const SystemTable,
 ) -> Status {
+    // UEFI's console also writes on the screen, over the firmware's logo. So
+    // take that away first, and say so on serial alone, where possible.
+    // SAFETY: boot services are running.
+    #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+    unsafe {
+        DTB_PTR = find_dtb(system_table);
+        if serial_already_ours(is_our_machine(DTB_PTR)) {
+            uart::puts("\n>> [scrn] Clearing the screen\n");
+            uart::flush();
+        }
+        crate::boot_screen::blank(system_table);
+    }
     unsafe {
         print(
             system_table,
@@ -375,6 +399,11 @@ pub unsafe extern "efiapi" fn efi_main(
             );
         }
         // SAFETY: boot services are running and the console is our own.
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        unsafe {
+            crate::boot_screen::picture(system_table, model(dtb))
+        };
+        // SAFETY: as above.
         #[cfg(feature = "thermal-probe")]
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
@@ -415,6 +444,24 @@ pub unsafe extern "efiapi" fn efi_main(
     }
 
     crate::kernel_main(dtb as u64);
+}
+
+/// Whether [`uart`] can print without UEFI's console, before the kernel
+/// moves to it for good in [`take_console`]. Says nothing.
+///
+/// # Safety
+/// `ours` must be the result of [`is_our_machine`].
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+unsafe fn serial_already_ours(ours: bool) -> bool {
+    #[cfg(feature = "tegra234")]
+    return ours && unsafe { crate::tegra234_uart::enable_mailbox() }.is_ok();
+    #[cfg(not(feature = "tegra234"))]
+    {
+        if ours {
+            uart::init();
+        }
+        ours
+    }
 }
 
 /// Move the console off UEFI. Returns whether it is independent now.

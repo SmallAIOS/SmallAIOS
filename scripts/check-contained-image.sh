@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # check-contained-image.sh — check that a kernel built with the `contained`
-# feature holds no code for the board's fan, power controller or power switch
-# (OpenSpec orin-thermal-fan-v1, task 7.2).
+# feature holds no code for the board's fan, power controller, power switch or
+# screen (OpenSpec orin-thermal-fan-v1, task 7.2; boot-splash-branding-v1).
 #
 # Usage: check-contained-image.sh <contained.efi> <contained.map> <normal.efi> <normal.map>
 #
@@ -52,10 +52,11 @@ check "fan speed signal address"          code '#0x39c0000\b'
 check "power controller functions"        map  '8tegra234.*4bpmp|tegra234::bpmp'
 check "fan functions"                     map  '8tegra234.*(3fan|4tach)|tegra234::(fan|tach)'
 check "cooling and temperature functions" map  'aarch64(7cooling|4heat|8one_page)|aarch64::(cooling|heat|one_page)'
+check "boot screen functions"             map  '11boot_screen|boot_screen::'
 check "power-off functions"               map  'psci_system_off|power_off'
 check "power-off messages"                text 'SYSTEM_OFF|Switching off'
 check "fan messages"                      text 'Full speed'
 check "device tree names"                 text 'nvidia,tegra234-bpmp|pwm-fan|tachometer'
 
 [ $failed = 0 ] || exit 1
-echo "PASS: no fan, power controller or power-off code in the contained image"
+echo "PASS: no fan, power controller, power-off or boot screen code in the contained image"

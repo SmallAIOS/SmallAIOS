@@ -20,6 +20,9 @@
 // target `aarch64-unknown-uefi`) enters via `boot_uefi::efi_main` instead.
 #[cfg(target_os = "none")]
 pub mod boot;
+/// The SmallAIOS picture on an attached screen.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub mod boot_screen;
 pub mod console;
 #[cfg(all(feature = "contained", target_os = "uefi"))]
 pub mod contained;

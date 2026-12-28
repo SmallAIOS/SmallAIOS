@@ -235,6 +235,16 @@ const _: () = {
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
     assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
     assert!(offset_of!(BootServices, locate_protocol) == 320);
+    assert!(offset_of!(SystemTable, console_out_handle) == 56);
+    assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(GraphicsOutput, blt) == 16);
+    assert!(offset_of!(GraphicsOutput, mode) == 24);
+    assert!(offset_of!(GraphicsMode, info) == 8);
+    assert!(offset_of!(GraphicsMode, frame_buffer_base) == 24);
+    assert!(offset_of!(GraphicsMode, frame_buffer_size) == 32);
+    assert!(offset_of!(GraphicsModeInfo, width) == 4);
+    assert!(offset_of!(GraphicsModeInfo, pixel_format) == 12);
+    assert!(offset_of!(GraphicsModeInfo, pixels_per_scan_line) == 32);
 };
 
 /// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID` (UEFI 2.10 §12.9).
@@ -245,12 +255,30 @@ pub const GRAPHICS_OUTPUT_GUID: Guid = Guid {
     d: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 };
 
-/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`. Only `mode` is used.
+/// `EFI_GRAPHICS_OUTPUT_BLT_OPERATION`: one pixel into an area of the screen.
+pub const BLT_VIDEO_FILL: u32 = 0;
+/// A picture in memory onto the screen.
+pub const BLT_BUFFER_TO_VIDEO: u32 = 2;
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`. Modes are left as the firmware set them.
 #[repr(C)]
 pub struct GraphicsOutput {
     pub query_mode: usize,
     pub set_mode: usize,
-    pub blt: usize,
+    /// `Blt`. A pixel in `buffer` is `0x00RRGGBB`. `delta` is the length of a
+    /// line of `buffer` in bytes, or 0 if it is as wide as the area.
+    pub blt: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        buffer: *const u32,
+        operation: u32,
+        source_x: usize,
+        source_y: usize,
+        destination_x: usize,
+        destination_y: usize,
+        width: usize,
+        height: usize,
+        delta: usize,
+    ) -> Status,
     pub mode: *const GraphicsMode,
 }
 

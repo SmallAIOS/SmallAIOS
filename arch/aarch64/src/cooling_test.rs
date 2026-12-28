@@ -26,6 +26,7 @@
 //! | `tach-keeps` | the speed signal shows the last good length even without pulses |
 //! | `slow-ops` | operators of 3 s |
 //! | `tach-far` | its page needs more new page tables |
+//! | `screen-fails`, `screen-slow`, `screen-hold` | with `boot-screen`: graphics calls fail after a few, take 300 ms each; 4 s to look at the picture |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!

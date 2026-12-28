@@ -84,6 +84,10 @@ soak-board-test = ["tegra234"]
 # `tegra234` or `uefi-virt-test`. Refuses to leave UEFI if nothing is above
 # it, because that would stop the fan. See `contained.rs`.
 contained = ["uefi"]
+# Our logo and a few facts on an attached screen, drawn through UEFI before
+# leaving it. On in the normal Orin image; leave it out for a build that
+# must not touch the display. See `boot_screen.rs`.
+boot-screen = ["uefi"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]
