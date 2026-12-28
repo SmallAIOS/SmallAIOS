@@ -147,6 +147,11 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      # orin-ga10b-compute-v1. Here, because this job blocks a merge.
+      - name: NVIDIA's GPU firmware is not in the repository
+        run: |
+          scripts/test-check-no-gpu-firmware.sh
+          scripts/check-no-gpu-firmware.sh
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
 
