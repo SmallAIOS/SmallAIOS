@@ -29,8 +29,8 @@
 
 ## 5. Faster
 
-- [ ] 5.1 Build `onnx-rt` for speed in this image; verify image size stays within its limit, and measure on the board
-- [ ] 5.2 Add the NEON kernel for matrix products; verify against the plain one for all lengths up to 130 and random values, and that the reference tokens still match; measure on the board
+- [x] 5.1 Build `onnx-rt` for speed in this image; verify image size stays within its limit, and measure on the board (2,467,840 bytes; measured together with 5.2)
+- [x] 5.2 Add the NEON kernel for matrix products; verify against the plain one for all lengths up to 130 and random values, and that the reference tokens still match; measure on the board (2026-12-28: 11.62 tokens/s prompt, 5.99 tokens/s answer, one core)
 - [ ] 5.3 Start further cores for computing only, with time limits and a clean end on faults; verify in QEMU with 1, 2, 4 and 8 cores, one that does not start and one that faults
 - [ ] 5.4 Independent review of 5.3, then on the board one core more at a time, attended; record speed and temperature for each count
 
