@@ -20,32 +20,32 @@ No signed firmware, no GPU memory access.
 
 ## 2. Firmware files and preparation: step 3
 
-- [ ] 2.0 Set a GPC clock's rate and read it back before the clock is enabled, because its preset is 918 MHz (design decision 4); keep the old order only if the power controller refuses; verify both ways in the simulator, then on the board with the step 3 visit
-- [ ] 2.1 Make the UEFI file reader general in directory and file list, and read the firmware against checksums in the kernel; verify in QEMU with stand-in files: good, one changed byte, short, missing, extra file
-- [ ] 2.2 Add the CI check that no firmware file is in the repository, by name and by checksum; verify with a renamed stand-in
-- [ ] 2.3 Reserve the GPU memory region with guard bands below 0x280000000; verify in QEMU that heap, model, kernel and display memory never overlap it, and that a changed guard is found
-- [ ] 2.4 Write the netlist parser; verify with the owner's file on the PC, and with cut, altered and random input that it never reads outside the file or yields an address outside the permitted blocks
-- [ ] 2.5 Write step 3 with rows in `sources.md` for each new register; verify order, limits and poisoned read-backs in the simulator, and by review against NVIDIA's MIT files
-- [ ] 2.6 On the board, attended: step 3; verify the read-backs, and record the ones that differ
+- [ ] 2.0 Set a GPC clock's rate and read it back before the clock is enabled, because its preset is 918 MHz (design decision 4); keep the old order only if the power controller refuses; verify both ways in the simulator, then on the board with the step 3 visit. (Code, simulator and QEMU are done, both ways. Open: which of the two the board takes)
+- [x] 2.1 Make the UEFI file reader general in directory and file list, and read the firmware against checksums in the kernel; verify in QEMU with stand-in files: good, one changed byte, short, missing, extra file
+- [x] 2.2 Add the CI check that no firmware file is in the repository, by name and by checksum; verify with a renamed stand-in
+- [x] 2.3 Reserve the GPU memory region with guard bands below 0x280000000; verify in QEMU that heap, model, kernel and display memory never overlap it, and that a changed guard is found
+- [x] 2.4 Write the netlist parser. It checks the whole file and gives out regions 48 to 51 only; region 6 must be absent; registers that hold a memory address are refused. The content of regions 4, 5, 7, 28 and 34 is for group 6. Verify with the owner's file on the PC, and with cut, altered and random input that it never reads outside the file or yields an address outside the permitted blocks. (2026-12-28: also every single changed bit in header, table and gaps is refused)
+- [x] 2.5 Write step 3 with rows in `sources.md` for each new register, without channel unit, cache set-up and clock gating (design decision 17); verify order, limits and poisoned read-backs in the simulator, and by review against NVIDIA's MIT files
+- [ ] 2.6 On the board, attended: step 3; verify that it ends with `done`, and record device table, engine clocks, times, error flags and refused writes, by list and entry and not by value. Not part of it: reading the list registers back. That comparison is not written; it is the first thing to add if step 5 fails (design decision 17)
 
 ## 3. Signed loader: step 4 (G2)
 
 - [ ] 3.1 Build the firmware image for the loader; verify layout, sizes and that every address lies in the GPU region, with the owner's files and with damaged ones
-- [ ] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU
-- [ ] 3.3 Write the loader start with its single retry and the terms-of-use line; verify each result code, a boot ROM failure, lockdown that never ends and a loader that never halts in the simulator
+- [x] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU. (Done with group 2, before 2.5: step 3 gives the GPU its first memory. QEMU has no caches, so there only the instructions are tried)
+- [ ] 3.3 Flush the path to memory twice (0x70000), then write the loader start with its single retry and the terms-of-use line; verify each result code, a boot ROM failure, lockdown that never ends and a loader that never halts in the simulator
 - [ ] 3.4 Independent review: which memory can the firmware reach, and is any of it ever reused; verify findings are fixed before the visit
 - [ ] 3.5 On the board, attended: step 4; verify boot ROM pass, result zero and intact guards; record the time. On failure record both tries
 
 ## 4. PMU, FECS and GPCCS: step 5 (G3)
 
-- [ ] 4.1 Write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer
+- [ ] 4.1 Set the cache management bits (0x17e2b4) and the atomic mode, allowed only after the loader; write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer
 - [ ] 4.2 Write the start of FECS and GPCCS; verify order and failure codes in the simulator
 - [ ] 4.3 On the board, attended: step 5; verify the ready signals and record log text and times
 
 ## 5. Copy: step 6
 
 - [ ] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found
-- [ ] 5.2 Write channel, runlist and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
+- [ ] 5.2 Write channel, runlist (with + 0x300 and + 0x28 of its base) and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
 - [ ] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator
 - [ ] 5.4 Independent review of 5.1 to 5.3; verify findings are fixed before the visit
 - [ ] 5.5 On the board, attended, one boot each: copy in low memory; copy without cache cleaning; copy from above 0x280000000; verify data and guards and record the two open answers

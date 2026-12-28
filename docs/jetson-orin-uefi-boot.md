@@ -550,7 +550,7 @@ sync && umount "$STICK"
 
 `step.txt` is the switch. Without it, or with anything but a permitted number in
 it, the GPU stays untouched. `0`: untouched. `1`: ask the power controller, read
-no GPU register. `2`: all of this sheet.
+no GPU register. `2`: all of this sheet. `3`: also the next one.
 
 ### Step 0, in L4T
 
@@ -633,6 +633,103 @@ back, from `just build-kernel-uefi`: it contains none of the GPU code.
 
 ---
 
+## Preparing the GPU: the visit sheet for step 3
+
+For step 3 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
+minutes. Steps 1 and 2 run as before. Then the kernel resets the GPU's graphics
+engine, gives the GPU three pages of memory, and writes 582 registers from a list
+of NVIDIA's. No program runs on the GPU. **This has not run on a board yet.**
+
+The terms of the first sheet apply, with one difference: this step **uses** one
+of NVIDIA's firmware files. Its licence comes with your L4T release; it is for
+your board, not to be passed on. It and this kernel must not be used beside any
+more critical system.
+
+**If the step fails after its first change, the board switches itself off. That is
+intended.** Only a power cycle gives the GPU a known state. Everything it found is
+on serial before that.
+
+### Prepare the stick on the PC
+
+It needs `gpu/firmware` from step 0 of the first visit. Without it, get the files
+from NVIDIA's package `nvidia-l4t-firmware`, version 36.4.7, that you downloaded
+yourself: `bash scripts/orin-gpu-firmware.sh FILE.deb "$STICK"`.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+ls "$STICK/gpu/firmware"     # NETC_img_prod_encrypted.bin must be there
+echo 3 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
+```
+
+### Start
+
+**Start from power off:** plug out for ten seconds, stick in, log running, plug
+in. Do not come from a restart out of L4T: that leaves the GPU set up in a way
+nobody has checked.
+
+Before `Calling ExitBootServices` these must appear:
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  Step limit 3, from \gpu\step.txt` | The file was read |
+| `>> [gpu]  Reading the firmware for steps up to 3 …`, `checksum right` | The one file is the one we know |
+| `[gpu]  Memory for the GPU: 64 MiB at 0x…` | Set aside, with a guard band on each side |
+| `…: step limit 2 instead of 3` | Something is missing; the line says what. Only steps 1 and 2 will run. Nothing is lost: put it right and start again |
+
+Then steps 1 and 2 as on the first sheet, countdown included. New there: a line
+`guard bands unchanged` after each step.
+
+### Step 3
+
+It should take about two seconds.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 3: prepare. …` | It begins. Up to `FIRST CHANGE` it only reads |
+| `[gpu]  netlist ok: 49 regions, lists 133 + 370 + 75 + 4 = 582 writes` | The file has the right form and names only permitted registers |
+| `[gpu]  device table: … rows, graphics engine 0 has reset number 12` | The chip agrees with what we know about its reset |
+| `[gpu]  before: ring …, bus …, engines …, units …` | Error flags and switches as UEFI left them. Any value is good |
+| `[gpu]  before: pages …, cache slices …` | The three pages before, and a count from three places. `NOTE: they should agree` is a finding, not a failure |
+| `[gpu]  engine clocks: …` | Six numbers. Note them down: nobody has seen them on this board |
+| `>> [gpu]  write 0x001140: record bus errors. FIRST CHANGE: …` | **From here on a failure switches the board off** |
+| `[gpu]  flush page …: read back right` | The GPU took our three addresses |
+| `>> [gpu]  reset the graphics engine and GPC 0, with …` | The riskiest moment. If it is the last line, the board stopped in the reset |
+| `[gpu]  reset done in … us, engines …` | The graphics engine runs again |
+| `>> [gpu]  read 0x40910c until FECS answers`, the same for `GPCCS` | The engine's two small processors, one line each |
+| `[gpu]  after the reset: no error flag` | `NOTE: flags were set, and are cleared now` is a finding, too |
+| `>> [gpu]  list 48, from 0 of 133` and so on | One line for 16 writes, 39 in all. If the board stops, the last one says where |
+| `[gpu]  list 48: 133 written, refused: no` | For lists 48, 49, 50 and 51 |
+| `[gpu]  ERROR FLAGS: …`, `[gpu]  … refused 0x…: list …, entry …` | The GPU refused a write. The other lists still follow, then the step fails. There may have been more than the one it names |
+| `[gpu]  memory cleared after … us and … us, idle after … us` | Times nobody knows yet |
+| `[gpu]  in all 582 writes from the lists, refused: no` | |
+| `[gpu]  guard bands unchanged` | Nothing was written beside the GPU's memory |
+| `[gpu]  GPU step 3 of 3 done` | **Passed** |
+| `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board runs on` | It failed before the first change. The GPU is as after step 2 |
+| `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board switches itself off. This is intended` | It failed after it. The power goes off within a few seconds |
+
+After `done`, let it run for two more minutes. The graphics engine is now on and
+idle, which it was not on the first visit, so watch `temp_c`: it should settle
+at about 35 to 50 °C. Then switch off.
+
+### When to cut the power
+
+The list of the first sheet applies, and:
+
+- If the line `This is intended` appeared and the board is still on after ten
+  seconds, or `[power] STILL ON` appears, pull the plug.
+- If the last line begins with `>>` and nothing follows for ten seconds, the chip
+  has stopped. Note that line, then pull the plug.
+
+Cutting the power is safe at any line. Nothing permanent is written to the board.
+
+**Do not repeat a failed step 3.** Set `step.txt` to `0` and bring back the whole
+serial log. The log may name single registers; it holds nothing else from
+NVIDIA's file.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -650,7 +747,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No computing on the GPU (only the first look above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No computing on the GPU (only the two visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

@@ -88,6 +88,13 @@ Before each first access to a new part of the GPU, serial SHALL show a line that
 - **WHEN** a wait passes its limit
 - **THEN** the step fails with the register, the wanted and the last value, and the fault registers known at that step
 
+### Requirement: One line may stand for a group of accesses
+From step 3 on, one line on serial MAY stand for a group of accesses that it names. For register lists it SHALL stand for at most 16 writes and name the list and the first entry. Between the first and the last write of a reset nothing SHALL be printed.
+
+#### Scenario: Board stops within a register list
+- **WHEN** one write of a register list stops the whole chip
+- **THEN** the last line on serial names the list and the first of at most 16 entries
+
 ### Requirement: The gate is asked again before the first change
 Right before the request for GPU power, the kernel SHALL ask the work gate again as for new work, and SHALL NOT send the request if the gate refuses.
 
@@ -107,11 +114,41 @@ Once GPU power was requested in a boot, whatever the answer, 30 seconds without 
 - **THEN** the board switches off 30 seconds after the last known temperature
 
 ### Requirement: A failed step leaves the board safe
-A failure in step 1 or 2 SHALL leave the GPU idle and the board running with fan and temperature check. After a failure in step 3 or later, the kernel SHALL print the result and switch the board off, because GPU programs may still be writing to memory. A wrong result alone, with the GPU known to be idle and the guard bands intact, SHALL end the step without switching off. It SHALL NOT switch the GPU's power off by itself.
+A failure in step 1 or 2, or in step 3 before its first write, SHALL leave the GPU as it is and the board running with fan and temperature check. After any later failure, refused writes included, the kernel SHALL print the result and switch the board off. From step 8 on, a wrong result alone, with the GPU known to be idle and the guard bands intact, SHALL end the step without switching off. It SHALL NOT switch the GPU's power off by itself.
+
+#### Scenario: Netlist file refused
+- **WHEN** the netlist file does not pass its check in step 3
+- **THEN** no GPU register is accessed in that step, serial says what is wrong with the file, and the board runs on
+
+#### Scenario: One write refused in step 3
+- **WHEN** the GPU refuses one write of a register list
+- **THEN** serial names list and entry, the other lists are still written and reported, the step fails, and the board switches off
 
 #### Scenario: Loader fails twice
 - **WHEN** the signed loader fails, and fails again on its single retry
 - **THEN** both results are on serial and the board switches off
+
+### Requirement: Register lists are checked completely before use
+The kernel SHALL check a file with register lists completely before the first GPU register access of the step that uses it: its form, the set of its regions, and every address of every list it will write. Each list SHALL have its own permitted blocks of registers. Registers that NVIDIA's header names as holding a memory address, and those outside the graphics engine, SHALL be refused also within such a block. The lists SHALL be written in the file's order, repeats included.
+
+#### Scenario: Last entry is wrong
+- **WHEN** the last entry of the last list names an address outside its blocks
+- **THEN** the file is refused and nothing of the GPU is accessed in that step
+
+#### Scenario: Register with a memory address
+- **WHEN** an entry names a register that holds a memory address
+- **THEN** the file is refused
+
+#### Scenario: Region that should not be there
+- **WHEN** the file holds a region that the known file does not have
+- **THEN** the file is refused
+
+### Requirement: A refused write is noticed
+After the graphics reset and after each register list, the kernel SHALL wait until all earlier writes have arrived, read the GPU's error flags, print what they say, clear them, and check that they are clear. It SHALL report for each list whether a write was refused, and SHALL NOT give a number. If the flags cannot be cleared, the step SHALL fail.
+
+#### Scenario: Flag cannot be cleared
+- **WHEN** a flag is still set after it was acknowledged
+- **THEN** serial says that refused writes can no longer be seen, no further list is written, and the step fails
 
 ### Requirement: Signed firmware starts in order and is believed only on proof
 The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass and its result is zero. It SHALL then start the PMU program, and go on only when the context switch processors report that they are ready. It SHALL NOT start the loader again after a success.

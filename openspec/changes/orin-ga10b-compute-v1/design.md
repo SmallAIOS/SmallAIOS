@@ -40,10 +40,10 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **0. Baseline** in L4T | A script collects facts and copies the firmware files to the stick. SmallAIOS does not run | Firmware version, checksums, driver log, GPC and TPC layout, GPU rates | Script against a recorded directory and the package | Very low | none | Shut down normally |
 | **1. Look** | Reads the device tree; asks the MMU about the window; asks the power controller questions. Touches no GPU register, writes nothing | `gpu node ok`, `window: unmapped`, power, clock and memory rates | Trees with a wrong, missing and disabled node; message encoding; refusals | Very low. Uses paths already proven on this board | 100 ms per question, 2 s in all | Nothing to undo |
 | **2. Power and identify** | Power on; clocks; maps the window; identity, fuses; starts the register ring; reads the layout and WPR1 | `chip 17b`, `secure 1`, `gpcs`, `tpcs`, `wpr1 start+size` | Full simulator: refusal at each request, wrong chip, 0xffffffff, 0xbadfxxxx, ring that never ends or fails | **Medium.** The first register read stops the board if power or clock is missing after all | 100 ms per request, 30 ms for the ring, 3 s in all | No further access. GPU stays powered and idle. Fan and monitor go on |
-| **3. Prepare** | Bus, memory unit, cache, channel unit; graphics engine reset; register lists from the netlist file | Counts of writes, first bad read-back | Netlist parser with cut and altered files; every address checked against permitted blocks; order | Medium. Many writes, all inside the GPU | 100 ms per wait, 5 s in all | Stop writing, then switch the board off |
-| **4. Signed loader (ACR)** | Builds the firmware image in reserved memory, runs ACR on the GSP core | Boot ROM result, both mailboxes, time | Image layout and bounds against the owner's files; each error code; never finishing | **Medium-high.** Closed code gets addresses and writes memory | 1 s (NVIDIA's driver: 100 ms) | Memory is never reused; switch the board off |
-| **5. PMU, FECS, GPCCS** | Starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
-| **6. Copy** | Own page tables, one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
+| **3. Prepare** | Checks the netlist file and the device table; bus errors; three pages for the memory unit; graphics engine reset; four register lists | Device table, page addresses, for each list whether a write was refused, times | Netlist parser with cut and altered files; every address checked against permitted blocks; order; a simulator in which refusals come late and a part in reset must not be touched | Medium. Many writes, all inside the GPU | 100 ms per wait, 1 s for the engine to become idle, 5 s in all | Before the first write: nothing to undo, the board runs on. After it: stop writing, switch the board off, also when only a write was refused (decision 17) |
+| **4. Signed loader (ACR)** | Flushes the path to memory twice (0x70000); builds the firmware image in reserved memory; runs ACR on the GSP core | Boot ROM result, both mailboxes, time | Image layout and bounds against the owner's files; each error code; never finishing | **Medium-high.** Closed code gets addresses and writes memory | 1 s (NVIDIA's driver: 100 ms) | Memory is never reused; switch the board off |
+| **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
+| **6. Copy** | Own page tables; sets up the runlists it uses; one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
 | **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
 | **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel on the PC's GPU | Medium. First GPU heat, small | 1 s | As step 6 |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
@@ -122,6 +122,7 @@ The arithmetic becomes a pure function tested on the PC; the QEMU build maps a d
 Before leaving UEFI, and only if the limit is 3 or more, the kernel reserves one region for everything the GPU or its firmware may read or write: firmware images, page tables, channels, buffers. It lies below 0x280000000, is 2 MiB aligned, and starts at 64 MiB; Granite's weights and buffers get their own later. The heap never contains it.
 
 - A band of 1 MiB with a known pattern at each end is checked after every step. A change means a stray write: stop, report, switch off. A clean band does not prove there was none.
+- The guards are looked at in memory and not in the CPU's caches: before each look, every line of them is cleaned and invalidated. The first time this writes our pattern to memory, long before the GPU gets an address. After that the CPU never writes there, so the lines are clean, and cleaning a clean line writes nothing: a stray write of the GPU's is not covered up. There is on purpose no function that only invalidates. Each page that the GPU gets is treated the same way before it gets it.
 - WPR1 must lie outside the heap, the model, the kernel and this region, or step 2 ends with an error.
 - **Memory handed to signed firmware is never reused in that boot,** also after success, and above all after a timeout, when nobody knows whether the firmware still writes. The type that holds it has no way to be freed.
 
@@ -146,10 +147,10 @@ ACR gets its own check before it starts: every address in the image and in its d
 - The first copy uses two buffers with pattern bands around them.
 
 ### 10. Explicit cache maintenance first
-The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. The kernel has no such functions today.
+The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. Step 3 uses these functions already, for the guards and the first three pages.
 
 ### 11. Polling, no GPU interrupts
-Interrupts stay masked in the GPU and are not enabled in our interrupt controller. A fault then appears as a timeout, so every timeout reads and prints the fault registers of the channel, the memory unit and the graphics engine. Both projects work this way.
+Interrupts stay masked in the GPU and are not enabled in our interrupt controller. The graphics engine's own enable register is set by one of the register lists of step 3; the mask at the top, written in step 2, is what keeps its interrupts off. A fault then appears as a timeout, so every timeout reads and prints the fault registers of the channel, the memory unit and the graphics engine. Both projects work this way.
 
 ### 12. Firmware: 11 files, checksums in the kernel
 `\gpu\firmware\` on the stick. The kernel holds name, size and SHA-256 of each file (`sources.md`), reads only those names, and uses none unless all that the step limit needs are right. The checksums are in the kernel and not beside the files, because this is about *which* program gets power over memory, not only about damage. A new firmware release needs a deliberate change here. Files are read by the code that reads model files, made general in directory and list.
@@ -195,7 +196,7 @@ In SLM-OS a report written by a separate method did not wait for running kernels
 ### 15. Heat, current and the work gate
 Every launch holds a `Work` and asks at its boundary. No launch is planned to take over 1 second, and none is started while another runs. If one passes its limit, the channel is stopped; if that does not work within 10 seconds of the order to stop, the board is switched off by the existing rule. Until step 8b shows that a hung kernel can be stopped, runs stay short.
 
-Rates: at most 408 MHz until step 9 has run without trouble, then up to the module's rating of 918 MHz one step at a time. Never the 1173 MHz of the "Super" mode. The memory rate stays as UEFI leaves it until step 12; its request needs a 21-byte message our client cannot send yet.
+Rates: at most 408 MHz until step 9 has run without trouble (this covers the GPC clocks only: the system part of the GPU runs at its preset, 918 MHz as seen on our board), then up to the module's rating of 918 MHz one step at a time. Never the 1173 MHz of the "Super" mode. The memory rate stays as UEFI leaves it until step 12; its request needs a 21-byte message our client cannot send yet.
 
 **Power.** The supply gives about 44 W for module, carrier board, fan and stick together. SLM-OS measured 29 to 31 W at the wall while decoding on an Orin Nano, with the GPU near 1 GHz and the memory at full rate. An NX draws more with its CPU cores busy, and nobody reports a figure for our case. Therefore, from step 9 on:
 
@@ -207,6 +208,34 @@ Rates: at most 408 MHz until step 9 has run without trouble, then up to the modu
 
 ### 16. Granite's numbers are checked against the CPU
 Each kernel gets the same vectors as the CPU one. The GPU adds in another order, so the logits get a stated tolerance and the tokens must be equal to the recorded reference. Weights stay where the loader put them if step 6 shows the GPU can reach that memory; otherwise they are loaded lower.
+
+### 17. Step 3 does the least that could work, and never guesses on
+**What it does.** Nine single writes to seven registers, then 582 writes from four lists of the netlist file. It starts no program on the GPU. It gives the GPU three addresses, each a page of our region, through a type that only the region can make.
+
+**Two halves.** Everything that can be checked is checked before the first write: the whole netlist file, the device table with the reset number of the graphics engine, the engine's clock, and that every register we need answers. A failure there leaves the board running, because nothing was changed. **From the first write on, every failure switches the board off,** also refused writes, a closed work gate and a step that takes too long. Only a power cycle gives the GPU a known state. The reason and all findings are printed and sent first.
+
+**The reset.** While the engine or its GPC is held in reset, only the three registers of the reset are touched. A line on serial takes about 27 ms and NVIDIA holds the GPC for 20 µs, so the reset has one line before it and none within.
+
+**Refused writes.** Writes to the GPU are posted: nobody waits for them, and a refusal shows only as a flag in the register ring, one for each part of the GPU. The flags stay until they are acknowledged and do not count. So after the reset and after each list the kernel reads two fences, which wait for all writes before them, then the flags. It prints which address was refused, acknowledges, and makes sure the flags are clear. Serial says `refused: yes` or `no` for each list, never a number. If a flag cannot be cleared, later refusals could not be seen, and the step fails. That refusals show there is inferred from NVIDIA's error handler.
+
+**The lists.** NVIDIA's headers name at least 40 of the 429 registers in them. What pins the lists is the checksum of the file. The permitted blocks are a second fence, and the registers that NVIDIA's header names as holding a memory address are refused whatever the blocks say (`sources.md`).
+
+**Left out, and the first suspects if step 4 or 5 fails.** NVIDIA does these before ACR or beside it, or one of the projects does, and we do not. The first three are the first to look at if step 4 fails:
+
+| Left out | Why |
+|---|---|
+| Cache set-up, 0x17e39c bits 7 and 29, and the cache's interrupt enables | NVIDIA says the cache set-up must come before ACR. Both projects pass without it |
+| Performance monitor, stays in reset | NVIDIA takes it out |
+| 0xcc8c, a time stamp setting | Not needed as far as we know |
+| Flush of the path to memory, 0x70000 | Is the first action of step 4 |
+| Runlist + 0x300 and + 0x28 | Belong to step 6 |
+| Engine clock control set to "run" | We only look at it. If the graphics engine's clock is stopped, step 3 ends before its first write |
+| 0x400160, routing of interrupts | We use none |
+| BAR2 and reset number 1 | Nothing of ours uses them |
+
+**The first thing to add if step 5 fails:** a comparison that reads back the 423 registers that the lists write exactly once, and prints for each list how many differ and which entries. It was planned as the end of step 3 and is not written: differences are expected, nobody has recorded which, so today it could not decide anything.
+
+*Alternative for failures:* let the board run on when writes were refused but the engine is idle. It would spare a boot. But the state would be known only as far as our own reading goes.
 
 ## Risks / Trade-offs
 
