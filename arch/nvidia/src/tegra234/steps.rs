@@ -1,0 +1,582 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The steps, in order, and what ends them. See the "ladder" in the design of
+//! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2.
+//!
+//! A failure in one of these leaves the GPU as it is and the board running.
+
+use core::fmt;
+
+use smallaios_kernel::fdt::Fdt;
+use smallaios_kernel::tegra234::bpmp::{Error, Request};
+use smallaios_kernel::tegra234::gpu;
+use smallaios_kernel::work_gate::Reason;
+
+use super::access::{Powered, Registers, Window};
+use super::node::{self, NodeError};
+use super::regs::{self, Register};
+
+/// The highest step this image knows.
+pub const LAST_STEP: u32 = 2;
+
+const COUNTDOWN_SECONDS: u64 = 20;
+const STEP_1_MS: u64 = 2000;
+const STEP_2_MS: u64 = 3000;
+/// Between switching on and the first access.
+const SETTLE_US: u64 = 1000;
+/// The end of the protected memory may name its last 128 KiB instead of the
+/// byte after them: the size seen on a Nano is that much short of 8 MiB. So
+/// this much behind it must be free of our memory, too.
+const PROTECTED_MARGIN: u64 = 128 * 1024;
+
+/// A range of memory the kernel uses. The end is the first byte after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub name: &'static str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// What the steps need from the machine.
+pub trait Board {
+    type Registers: Registers;
+
+    fn device_tree(&self) -> Option<Fdt<'_>>;
+    /// Send one request through the temperature monitor's client.
+    fn ask(&mut self, request: Request) -> Result<[u32; 2], Error>;
+    /// Look after temperature, fan and heartbeat if it is time, then say
+    /// whether work may go on.
+    fn boundary(&mut self) -> Result<(), Reason>;
+    /// Whether the register window is mapped already, or could be. Changes
+    /// nothing.
+    fn look_at_window(&mut self) -> Result<bool, &'static str>;
+    /// Map the register window, or leave everything as it is.
+    fn map_window(&mut self, power: &Powered) -> Result<Self::Registers, &'static str>;
+    /// The ranges of memory the kernel uses, by index.
+    fn memory(&self, index: usize) -> Option<Memory>;
+    /// A counter that always runs, and its counts per second.
+    fn now(&mut self) -> u64;
+    fn frequency(&self) -> u64;
+    /// Nothing to do for about a millisecond.
+    fn idle(&mut self);
+    /// A line for the serial port that is out before this returns.
+    fn announce(&mut self, line: fmt::Arguments<'_>);
+    fn say(&mut self, line: fmt::Arguments<'_>);
+}
+
+/// Why a step ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Node(NodeError),
+    Window(&'static str),
+    /// The power controller refused a request or did not answer it.
+    Request(&'static str, Error),
+    /// The gate for work was closed.
+    Stopped(Reason),
+    /// The step took longer than this many milliseconds.
+    TimeUp(u64),
+    /// Not on this step's list. No access was made.
+    NotListed(Register),
+    /// The register read all ones, or that there is no such register.
+    NoAnswer(Register, u32),
+    WrongChip(u32),
+    Fuse(Register, u32, &'static str),
+    /// A GPC clock's rate, read back.
+    Rate(&'static str, u64),
+    /// Last value of the command, and the error status.
+    RingTimeout(u32, Option<u32>),
+    /// Result and error status.
+    RingFailed(u32, Option<u32>),
+    /// The two bounds as read.
+    NoProtectedMemory(u32, u32),
+    Overlap(u64, u64, Memory),
+    MemoryUnknown,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = |f: &mut fmt::Formatter<'_>, error: Option<u32>| match error {
+            Some(value) => write!(f, "{value:#x}"),
+            None => f.write_str("unreadable"),
+        };
+        match *self {
+            Self::Node(why) => write!(f, "{why}"),
+            Self::Window(why) => write!(f, "register window: {why}"),
+            Self::Request(what, Error::Refused(code)) => {
+                write!(f, "the power controller refused to {what}: error {code}")
+            }
+            Self::Request(what, error) => {
+                write!(f, "no answer to the request to {what} ({})", error.name())
+            }
+            Self::Stopped(why) => write!(f, "told to stop: {why}"),
+            Self::TimeUp(limit) => write!(f, "it took longer than {limit} ms"),
+            Self::NotListed(register) => {
+                write!(f, "{} is not on this step's list", register.name())
+            }
+            Self::NoAnswer(register, value) => write!(
+                f,
+                "{} at {:#08x} does not answer, it reads {value:#010x}",
+                register.name(),
+                register.offset()
+            ),
+            Self::WrongChip(value) => write!(
+                f,
+                "unexpected chip, identity {value:#010x}, wanted number {:x}",
+                regs::CHIP_GA10B
+            ),
+            Self::Fuse(register, value, wanted) => write!(
+                f,
+                "{} at {:#08x} reads {value:#x}, wanted {wanted}",
+                register.name(),
+                register.offset()
+            ),
+            Self::Rate(clock, rate) => write!(
+                f,
+                "the {clock} clock runs at {rate} Hz, wanted 1 to {} Hz",
+                gpu::GPC_MAX_HZ
+            ),
+            Self::RingTimeout(last, error) => {
+                write!(
+                    f,
+                    "the register ring did not finish: command at {:#08x} reads {last:#x}, \
+                     wanted 0; error status ",
+                    regs::RING_COMMAND.offset()
+                )?;
+                status(f, error)
+            }
+            Self::RingFailed(result, error) => {
+                write!(
+                    f,
+                    "the register ring did not connect: result {result:#x}, wanted bit 0 set; \
+                     error status "
+                )?;
+                status(f, error)
+            }
+            Self::NoProtectedMemory(start, end) => write!(
+                f,
+                "no protected memory (bounds read {start:#x} and {end:#x}): the signed loader \
+                 cannot work"
+            ),
+            Self::Overlap(start, end, memory) => write!(
+                f,
+                "the protected memory {start:#x} to {end:#x} is too close to memory in use, {}: \
+                 {:#x} to {:#x}",
+                memory.name, memory.start, memory.end
+            ),
+            Self::MemoryUnknown => f.write_str("nobody knows which memory the kernel uses"),
+        }
+    }
+}
+
+/// A step in progress.
+pub(super) struct Going<'a, B> {
+    pub board: &'a mut B,
+    started: u64,
+    limit_ms: u64,
+}
+
+impl<'a, B: Board> Going<'a, B> {
+    pub(super) fn new(board: &'a mut B, limit_ms: u64) -> Self {
+        let started = board.now();
+        Self {
+            board,
+            started,
+            limit_ms,
+        }
+    }
+
+    /// Before everything a step does: housekeeping, then whether it may go
+    /// on at all, and in time.
+    pub(super) fn check(&mut self) -> Result<(), Failure> {
+        self.board.boundary().map_err(Failure::Stopped)?;
+        let passed = self.board.now().wrapping_sub(self.started);
+        if passed >= self.board.frequency() / 1000 * self.limit_ms {
+            return Err(Failure::TimeUp(self.limit_ms));
+        }
+        Ok(())
+    }
+
+    /// Wait without doing anything else. Only for a few milliseconds.
+    pub(super) fn pause(&mut self, microseconds: u64) {
+        let counts = (self.board.frequency() * microseconds).div_ceil(1_000_000);
+        let start = self.board.now();
+        while self.board.now().wrapping_sub(start) < counts {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// A question whose refusal is an answer, too.
+    fn question(&mut self, request: Request) -> Result<Result<[u32; 2], i32>, Failure> {
+        self.check()?;
+        match self.board.ask(request) {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(Error::Refused(code)) => Ok(Err(code)),
+            Err(error) => Err(Failure::Request("say how the GPU is", error)),
+        }
+    }
+
+    /// Something the step cannot do without.
+    fn request(&mut self, what: &'static str, request: Request) -> Result<[u32; 2], Failure> {
+        self.check()?;
+        self.board
+            .announce(format_args!("ask the power controller to {what}"));
+        self.board
+            .ask(request)
+            .map_err(|error| Failure::Request(what, error))
+    }
+}
+
+/// Why a step file is not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitError {
+    Empty,
+    TooLong,
+    NotANumber,
+    TooHigh(u32),
+}
+
+impl fmt::Display for LimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it is empty"),
+            Self::TooLong => write!(f, "it is longer than {MAX_LIMIT_FILE} bytes"),
+            Self::NotANumber => f.write_str("it is not one decimal number"),
+            Self::TooHigh(step) => {
+                write!(
+                    f,
+                    "it says {step}, and this image knows steps up to {LAST_STEP}"
+                )
+            }
+        }
+    }
+}
+
+/// Longest content of the step file. Read one byte more to notice.
+pub const MAX_LIMIT_FILE: usize = 16;
+
+/// The highest permitted step from the content of the step file. White space
+/// around the number is fine: editors add line ends.
+pub fn parse_limit(content: &[u8]) -> Result<u32, LimitError> {
+    if content.len() > MAX_LIMIT_FILE {
+        return Err(LimitError::TooLong);
+    }
+    let digits = content.trim_ascii();
+    if digits.is_empty() {
+        return Err(LimitError::Empty);
+    }
+    let mut step = 0u32;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return Err(LimitError::NotANumber);
+        }
+        step = step
+            .saturating_mul(10)
+            .saturating_add(u32::from(digit - b'0'));
+    }
+    if step > LAST_STEP {
+        return Err(LimitError::TooHigh(step));
+    }
+    Ok(step)
+}
+
+/// Do the steps up to `limit`, none after one that failed. Call once, with
+/// work accepted. Whatever happens, this returns with the board running.
+pub fn run<B: Board>(board: &mut B, limit: u32) {
+    let limit = limit.min(LAST_STEP);
+    if limit == 0 {
+        return;
+    }
+    for step in 1..=limit {
+        let result = match step {
+            1 => look(board),
+            _ => count_down(board).and_then(|()| power_and_identify(board)),
+        };
+        if let Err(why) = result {
+            board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
+            board.say(format_args!(
+                "No further GPU access in this boot. The board runs on"
+            ));
+            return;
+        }
+        board.say(format_args!("GPU step {step} of {limit} done"));
+    }
+}
+
+const CLOCKS: [(&str, u32); 5] = [
+    ("GPUSYS", gpu::CLK_GPUSYS),
+    ("GPC 0", gpu::CLK_GPC0),
+    ("GPC 1", gpu::CLK_GPC1),
+    ("FUSE", gpu::CLK_FUSE),
+    ("memory", gpu::CLK_EMC),
+];
+
+/// Step 1. Touches no GPU register and changes nothing.
+fn look<B: Board>(board: &mut B) -> Result<(), Failure> {
+    board.say(format_args!("GPU step 1: look. Changes nothing"));
+    node::check(board.device_tree()).map_err(Failure::Node)?;
+    board.say(format_args!(
+        "gpu node ok: {:#x}, {} MiB",
+        regs::WINDOW_BASE,
+        regs::WINDOW_MIB
+    ));
+    let mapped = board.look_at_window().map_err(Failure::Window)?;
+    board.say(format_args!(
+        "window: {}",
+        if mapped { "mapped" } else { "unmapped" }
+    ));
+
+    let mut going = Going::new(board, STEP_1_MS);
+    match going.question(Request::PowerState(gpu::PG_DOMAIN_GPU))? {
+        Ok([state, _]) => going.board.say(format_args!(
+            "power: state {state}, as last asked for. No proof"
+        )),
+        Err(code) => going
+            .board
+            .say(format_args!("power: state refused, error {code}")),
+    }
+    for (name, clock) in CLOCKS {
+        let on = going.question(Request::ClockIsEnabled(clock))?;
+        let rate = going.question(Request::ClockRate(clock))?;
+        match on {
+            Ok([on, _]) => going.board.say(format_args!("clock {name}: enabled={on}")),
+            Err(code) => going
+                .board
+                .say(format_args!("clock {name}: state refused, error {code}")),
+        }
+        match rate {
+            Ok(rate) => going
+                .board
+                .say(format_args!("clock {name}: {} Hz", hertz(rate))),
+            Err(code) => going
+                .board
+                .say(format_args!("clock {name}: rate refused, error {code}")),
+        }
+    }
+    match going.question(Request::RoundClockRate(gpu::CLK_GPC0, gpu::GPC_FIRST_HZ))? {
+        Ok(rate) => going.board.say(format_args!(
+            "clock GPC 0: asked for {} Hz it would run at {}",
+            gpu::GPC_FIRST_HZ,
+            hertz(rate)
+        )),
+        Err(code) => going
+            .board
+            .say(format_args!("clock GPC 0: rounding refused, error {code}")),
+    }
+    going.check()
+}
+
+fn hertz([low, high]: [u32; 2]) -> u64 {
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// Time for the person at the board to cut the power.
+fn count_down<B: Board>(board: &mut B) -> Result<(), Failure> {
+    let start = board.now();
+    let second = board.frequency();
+    let mut shown = COUNTDOWN_SECONDS + 1;
+    loop {
+        board.boundary().map_err(Failure::Stopped)?;
+        let passed = board.now().wrapping_sub(start) / second;
+        if passed >= COUNTDOWN_SECONDS {
+            return Ok(());
+        }
+        let left = COUNTDOWN_SECONDS - passed;
+        if left < shown && (left.is_multiple_of(5) || left < 5) {
+            shown = left;
+            board.announce(format_args!(
+                "GPU power-up in {left} s. Cut the power now to stop."
+            ));
+        }
+        board.idle();
+    }
+}
+
+/// Power and the clocks for the first registers. The one maker of
+/// [`Powered`].
+fn power_up<B: Board>(going: &mut Going<'_, B>) -> Result<Powered, Failure> {
+    going.request(
+        "switch the GPU's power on",
+        Request::SetPower(gpu::PG_DOMAIN_GPU, gpu::PG_STATE_ON),
+    )?;
+    going.request(
+        "switch the GPUSYS clock on",
+        Request::ClockEnable(gpu::CLK_GPUSYS),
+    )?;
+    match going.request(
+        "switch the FUSE clock on",
+        Request::ClockEnable(gpu::CLK_FUSE),
+    ) {
+        Err(Failure::Request(_, Error::Refused(code))) => going.board.say(format_args!(
+            "FUSE clock refused, error {code}. Going on: others read these fuses without it"
+        )),
+        other => {
+            other?;
+        }
+    }
+    going.pause(SETTLE_US);
+    Ok(Powered::granted())
+}
+
+/// Switch a GPC's clock on, slow it down at once, and see that it obeyed.
+fn start_gpc_clock<B: Board>(
+    going: &mut Going<'_, B>,
+    name: &'static str,
+    clock: u32,
+) -> Result<(), Failure> {
+    going.request("switch a GPC clock on", Request::ClockEnable(clock))?;
+    going.request(
+        "set a GPC clock's rate",
+        Request::SetClockRate(clock, gpu::GPC_FIRST_HZ),
+    )?;
+    let rate = hertz(going.request("read a GPC clock's rate", Request::ClockRate(clock))?);
+    if rate == 0 || rate > gpu::GPC_MAX_HZ {
+        return Err(Failure::Rate(name, rate));
+    }
+    going.board.say(format_args!("clock {name}: on, {rate} Hz"));
+    Ok(())
+}
+
+/// Step 2.
+fn power_and_identify<B: Board>(board: &mut B) -> Result<(), Failure> {
+    let mut going = Going::new(board, STEP_2_MS);
+    let going = &mut going;
+    going
+        .board
+        .say(format_args!("GPU step 2: power and identify"));
+    let power = power_up(going)?;
+
+    going.check()?;
+    going
+        .board
+        .announce(format_args!("map the register window"));
+    let registers = going.board.map_window(&power).map_err(Failure::Window)?;
+
+    let (mut window, identity) = Window::identify(power, registers, regs::STEP_2, going)?;
+    going.board.say(format_args!(
+        "chip {:x}, identity {identity:#010x}",
+        identity >> regs::CHIP_SHIFT & regs::CHIP_MASK
+    ));
+
+    let second_gpc = check_fuses(&mut window, going)?;
+    start_gpc_clock(going, "GPC 0", gpu::CLK_GPC0)?;
+    if second_gpc {
+        start_gpc_clock(going, "GPC 1", gpu::CLK_GPC1)?;
+    }
+    window.write(regs::INTERRUPTS_OFF, u32::MAX, going)?;
+    start_ring(&mut window, going)?;
+
+    let tpcs = window.read(regs::GPC0_UNITS, going)?;
+    going.board.say(format_args!(
+        "gpcs {}, tpcs {} in GPC 0 (register {tpcs:#x})",
+        1 + u32::from(second_gpc),
+        tpcs & regs::TPCS_MASK
+    ));
+    check_protected_memory(&mut window, going)?;
+    going.board.say(format_args!(
+        "The GPU stays powered and idle. Nothing runs on it"
+    ));
+    Ok(())
+}
+
+/// Returns whether there is a second GPC.
+fn check_fuses<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+) -> Result<bool, Failure> {
+    type Good = fn(u32) -> bool;
+    let wanted: [(Register, Good, &'static str); 4] = [
+        (regs::FUSE_SECURE_MODE, |v| v != 0, "not 0"),
+        (regs::FUSE_SOURCE_ISOLATION, |v| v != 0, "not 0"),
+        (
+            regs::FUSE_PROTECTED_MEMORY,
+            |v| v >> regs::PROTECTED_MEMORY_BIT & 1 == 1,
+            "bit 0 set",
+        ),
+        (
+            regs::FUSE_AUTO_FETCH_OFF,
+            |v| v >> regs::AUTO_FETCH_OFF_BIT & 1 == 0,
+            "bit 0 clear",
+        ),
+    ];
+    let mut values = [0; 4];
+    for ((register, good, wanted), value) in wanted.into_iter().zip(&mut values) {
+        *value = window.read(register, going)?;
+        if !good(*value) {
+            return Err(Failure::Fuse(register, *value, wanted));
+        }
+    }
+    let [secure, isolation, protected, auto_fetch_off] = values;
+    let debug = window.read(regs::FUSE_DEBUG_MODE, going)?;
+    going.board.say(format_args!(
+        "secure {secure:#x}, isolation {isolation:#x}, protected memory {protected:#x}, \
+         auto-fetch off {auto_fetch_off:#x}, debug {debug:#x}"
+    ));
+    let off = window.read(regs::FUSE_GPCS_OFF, going)?;
+    going.board.say(format_args!("gpcs off: mask {off:#x}"));
+    if off & 1 != 0 {
+        // Nothing we know says which clock such a chip would need.
+        return Err(Failure::Fuse(regs::FUSE_GPCS_OFF, off, "bit 0 clear"));
+    }
+    Ok(off >> 1 & 1 == 0)
+}
+
+fn start_ring<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+) -> Result<(), Failure> {
+    window.write(regs::RING_COMMAND, regs::RING_START, going)?;
+    let last = window.wait_for_zero(
+        regs::RING_COMMAND,
+        regs::RING_ROUNDS,
+        regs::RING_ROUND_US,
+        going,
+    )?;
+    if last != 0 {
+        let error = window.read(regs::RING_ERROR, going).ok();
+        return Err(Failure::RingTimeout(last, error));
+    }
+    let result = window.read(regs::RING_RESULT, going)?;
+    if result >> regs::RING_CONNECTED_BIT & 1 == 0 {
+        let error = window.read(regs::RING_ERROR, going).ok();
+        return Err(Failure::RingFailed(result, error));
+    }
+    going
+        .board
+        .say(format_args!("register ring up, result {result:#x}"));
+    Ok(())
+}
+
+fn check_protected_memory<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+) -> Result<(), Failure> {
+    let raw = [
+        window.read(regs::WPR1_START, going)?,
+        window.read(regs::WPR1_END, going)?,
+    ];
+    let [start, end] =
+        raw.map(|v| u64::from(v >> regs::WPR_SHIFT & regs::WPR_MASK) << regs::WPR_UNIT_SHIFT);
+    if start == 0 || end <= start {
+        return Err(Failure::NoProtectedMemory(raw[0], raw[1]));
+    }
+    going.board.say(format_args!(
+        "wpr1 {start:#x} to {end:#x}, size {:#x}",
+        end - start
+    ));
+    let memories = (0..).map_while(|i| going.board.memory(i));
+    let mut any = false;
+    for memory in memories {
+        any = true;
+        if memory.start < end + PROTECTED_MARGIN && start < memory.end {
+            return Err(Failure::Overlap(start, end, memory));
+        }
+    }
+    if !any {
+        return Err(Failure::MemoryUnknown);
+    }
+    going
+        .board
+        .say(format_args!("wpr1 is apart from all memory in use"));
+    Ok(())
+}

@@ -236,7 +236,7 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
             // handle one yet.
             unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
             unsafe { record_regions(&map) };
-            #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+            #[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
             unsafe {
                 FINAL_MAP = Some(map)
             };
@@ -413,6 +413,11 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::model::load(image_handle, system_table)
         };
         // SAFETY: as above.
+        #[cfg(all(feature = "orin-gpu", target_os = "uefi"))]
+        unsafe {
+            crate::gpu::read_limit(image_handle, system_table)
+        };
+        // SAFETY: as above.
         #[cfg(feature = "thermal-probe")]
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
@@ -549,12 +554,12 @@ struct MemoryMap {
 }
 
 /// The map UEFI left behind. Nothing writes to its buffer after this is set.
-#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
 static mut FINAL_MAP: Option<MemoryMap> = None;
 
 /// All of the memory map as UEFI left it: type, first address and number of
 /// pages. Empty while UEFI is running.
-#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
 pub fn final_memory_map() -> impl Iterator<Item = (u32, u64, u64)> {
     // SAFETY: set once, before anything calls this.
     let (count, step) = match unsafe { FINAL_MAP } {

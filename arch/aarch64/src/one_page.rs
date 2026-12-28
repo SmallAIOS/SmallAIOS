@@ -37,7 +37,7 @@ static USED: AtomicBool = AtomicBool::new(false);
 
 /// Whether `va` is mapped at its own address as ordinary cached memory that
 /// may be written.
-fn is_writable_memory(va: u64) -> bool {
+pub(crate) fn is_writable_memory(va: u64) -> bool {
     let par = translate(va);
     par & 1 == 0 && par & DESC_ADDRESS == va & DESC_ADDRESS && par >> 56 == 0xFF
 }

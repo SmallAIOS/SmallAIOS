@@ -1,0 +1,274 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Orin's GPU, for `smallaios_arch_nvidia::tegra234` (OpenSpec
+//! `orin-ga10b-compute-v1`): this file is the board, the steps are there.
+//!
+//! Nothing here touches the GPU unless the file `\gpu\step.txt` beside the
+//! kernel holds a number above 0.
+
+#![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
+
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+use smallaios_arch_nvidia::tegra234::access::Powered;
+use smallaios_arch_nvidia::tegra234::steps::MAX_LIMIT_FILE;
+use smallaios_arch_nvidia::tegra234::{self, Board, Memory};
+use smallaios_kernel::fdt::Fdt;
+use smallaios_kernel::tegra234::bpmp::{Error, Request};
+use smallaios_kernel::work_gate::{self, Reason, Work};
+
+use crate::cooling::{self, counter, frequency};
+use crate::uefi::{Handle, Status, SystemTable};
+use crate::uefi_files::{CallError, Opened};
+use crate::{boot_uefi, gpu_window, heat, platform, tick, uart};
+
+#[cfg(feature = "cooling-test")]
+use crate::gpu_test as hardware;
+#[cfg(not(feature = "cooling-test"))]
+use orin as hardware;
+
+/// How long to wait for the temperature monitor to accept work.
+const PATIENCE_SECONDS: u64 = 30;
+
+/// The highest step the person at the board permits.
+static LIMIT: AtomicU32 = AtomicU32::new(0);
+
+/// Text for the console, for `write!`.
+struct Console;
+
+impl Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        uart::puts(text);
+        Ok(())
+    }
+}
+
+fn say(line: fmt::Arguments<'_>) {
+    let _ = writeln!(Console, "[gpu]  {line}");
+}
+
+/// A line that is out before what it announces begins.
+fn announce(line: fmt::Arguments<'_>) {
+    let _ = writeln!(Console, ">> [gpu]  {line}");
+    uart::flush();
+}
+
+/// Read the step file. Without one, or with anything wrong, the limit stays 0.
+///
+/// # Safety
+/// Boot services must be running, `image` and `system_table` be UEFI's, and
+/// the console must no longer use UEFI.
+pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
+    announce(format_args!("Looking for \\gpu\\step.txt"));
+    let mut buffer = [0; MAX_LIMIT_FILE + 1];
+    let mut read = || -> Result<usize, CallError> {
+        // SAFETY: as the caller promises.
+        unsafe {
+            let services = &*(*system_table).boot_services;
+            let root = Opened::root(services, image)?;
+            let file = root
+                .open("gpu")
+                .and_then(|directory| directory.open("step.txt"))
+                .map_err(|status| ("opening it", status))?;
+            // A read may stop early: go on until the end or a full buffer.
+            let mut length = 0;
+            while length < buffer.len() {
+                match file.read(&mut buffer[length..])? {
+                    0 => break,
+                    more => length += more,
+                }
+            }
+            Ok(length)
+        }
+    };
+    let length = match read() {
+        Ok(length) => length,
+        Err((_, Status::NOT_FOUND)) => {
+            say(format_args!(
+                "No \\gpu\\step.txt: step limit 0, the GPU stays untouched"
+            ));
+            return;
+        }
+        Err((what, status)) => {
+            say(format_args!(
+                "\\gpu\\step.txt: {what} failed, status={:#x}: step limit 0, the GPU stays \
+                 untouched",
+                status.0
+            ));
+            return;
+        }
+    };
+    match tegra234::parse_limit(&buffer[..length]) {
+        Ok(0) => say(format_args!("Step limit 0, the GPU stays untouched")),
+        Ok(limit) => {
+            say(format_args!("Step limit {limit}, from \\gpu\\step.txt"));
+            LIMIT.store(limit, Relaxed);
+        }
+        Err(why) => say(format_args!(
+            "\\gpu\\step.txt: {why}: step limit 0, the GPU stays untouched"
+        )),
+    }
+}
+
+/// Do the permitted steps. Call once, with the fan and the timer running.
+/// Returns whatever happens.
+pub fn run() {
+    let limit = LIMIT.swap(0, Relaxed);
+    if limit == 0 {
+        return;
+    }
+    let start = counter();
+    let work = loop {
+        // Looks at the temperature first.
+        match work_gate::begin() {
+            Ok(work) => break work,
+            Err(why) if counter().wrapping_sub(start) >= PATIENCE_SECONDS * frequency() => {
+                say(format_args!(
+                    "Not started, the GPU stays untouched: no work is accepted, {why}"
+                ));
+                return;
+            }
+            Err(_) => idle(),
+        }
+        tick::heartbeat_if_due();
+    };
+    #[cfg(feature = "cooling-test")]
+    crate::gpu_test::try_partial_window(LIKE);
+    tegra234::run(&mut Orin { work }, limit);
+}
+
+/// Sleep until the next interrupt, a millisecond at most.
+fn idle() {
+    // SAFETY: the timer ticks, and waiting has no other effect.
+    unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+}
+
+struct Orin {
+    work: Work<'static>,
+}
+
+/// A device page in use, to map the window like it.
+const LIKE: u64 = platform::UART_BASE as u64;
+
+impl Board for Orin {
+    type Registers = hardware::Gpu;
+
+    fn device_tree(&self) -> Option<Fdt<'_>> {
+        cooling::device_tree()
+    }
+
+    fn ask(&mut self, request: Request) -> Result<[u32; 2], Error> {
+        heat::ask_for_gpu(request)
+    }
+
+    fn boundary(&mut self) -> Result<(), Reason> {
+        // Runs the temperature monitor.
+        let result = self.work.boundary();
+        tick::heartbeat_if_due();
+        result
+    }
+
+    fn look_at_window(&mut self) -> Result<bool, &'static str> {
+        // SAFETY: the kernel runs on UEFI's tables, mapped one to one.
+        unsafe { gpu_window::is_mapped(hardware::window(), LIKE) }
+    }
+
+    fn map_window(&mut self, _: &Powered) -> Result<hardware::Gpu, &'static str> {
+        // SAFETY: as above. Step 1 found the GPU's node at this address, the
+        // GPU has power, and the serial port is in use.
+        let written = unsafe { gpu_window::map(hardware::window(), LIKE)? };
+        say(format_args!(
+            "window: {}",
+            if written {
+                "8 entries added"
+            } else {
+                "was mapped already"
+            }
+        ));
+        Ok(hardware::Gpu::new())
+    }
+
+    fn memory(&self, index: usize) -> Option<Memory> {
+        // By UEFI's types. The heap and the page tables are in what was free
+        // or served the firmware's drivers; the kernel and a model are the
+        // loader's. The kernel uses nothing else.
+        boot_uefi::final_memory_map()
+            .filter_map(|(kind, start, pages)| {
+                let name = match kind {
+                    1 => "kernel code",
+                    2 => "kernel data or model",
+                    3 | 4 => "UEFI's, with our stack and page tables",
+                    7 => "free memory with the heap",
+                    _ => return None,
+                };
+                let end = start.saturating_add(pages.saturating_mul(4096));
+                Some(Memory { name, start, end })
+            })
+            .nth(index)
+    }
+
+    fn now(&mut self) -> u64 {
+        counter()
+    }
+
+    fn frequency(&self) -> u64 {
+        frequency()
+    }
+
+    fn idle(&mut self) {
+        idle();
+    }
+
+    fn announce(&mut self, line: fmt::Arguments<'_>) {
+        announce(line);
+    }
+
+    fn say(&mut self, line: fmt::Arguments<'_>) {
+        say(line);
+    }
+}
+
+/// The real registers.
+#[cfg(not(feature = "cooling-test"))]
+mod orin {
+    use smallaios_arch_nvidia::tegra234::{access::Registers, regs};
+
+    pub fn window() -> u64 {
+        regs::WINDOW_BASE
+    }
+
+    /// Made only by `map_window`, after the MMU agreed.
+    pub struct Gpu(());
+
+    impl Gpu {
+        pub(super) fn new() -> Self {
+            Self(())
+        }
+    }
+
+    /// Finish the access, so that one that stops the chip does so before the
+    /// next line on serial.
+    fn finish() {
+        // SAFETY: a barrier has no other effect.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+
+    impl Registers for Gpu {
+        fn read(&mut self, offset: u32) -> u32 {
+            let address = regs::WINDOW_BASE + u64::from(offset);
+            // SAFETY: a listed register inside the mapped window of a powered
+            // GPU: `Window` in `smallaios_arch_nvidia` sees to that.
+            let value = unsafe { core::ptr::read_volatile(address as *const u32) };
+            finish();
+            value
+        }
+        fn write(&mut self, offset: u32, value: u32) {
+            let address = regs::WINDOW_BASE + u64::from(offset);
+            // SAFETY: as above, and listed for writing.
+            unsafe { core::ptr::write_volatile(address as *mut u32, value) };
+            finish();
+        }
+    }
+}

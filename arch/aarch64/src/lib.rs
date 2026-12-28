@@ -64,6 +64,13 @@ pub mod fb_console;
 pub mod gicv2;
 #[cfg(any(feature = "qemu-virt", feature = "tegra234"))]
 pub mod gicv3;
+/// The Orin's GPU, one permitted step at a time.
+#[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
+pub mod gpu;
+#[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
+mod gpu_test;
+#[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
+mod gpu_window;
 pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
@@ -117,6 +124,8 @@ pub mod uefi;
 /// The move from UEFI's EL2 to our EL1.
 #[cfg(all(feature = "uefi", target_os = "uefi"))]
 pub mod uefi_el1;
+#[cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
+mod uefi_files;
 
 /// Kept free at the start of the first memory region, for the kernel image,
 /// stack and BSS on bare metal.
@@ -458,6 +467,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         live_panel::start();
         #[cfg(all(feature = "llm", target_os = "uefi"))]
         llm::run();
+        #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
+        gpu::run();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
         #[cfg(all(

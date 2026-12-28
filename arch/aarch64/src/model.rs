@@ -13,17 +13,12 @@
 
 #![cfg(all(feature = "model-files", target_os = "uefi"))]
 
-use core::ffi::c_void;
-
 use smallaios_kernel::model_files::{self, Entry, Sha256, MANIFEST, MAX_FILES, MAX_MANIFEST};
 use smallaios_kernel::sched::timer::read_cntfrq;
 
 use crate::boot_uefi::heap_after_exit;
-use crate::uefi::{
-    BootServices, File, FileInfo, Handle, LoadedImage, SimpleFileSystem, Status, SystemTable,
-    ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, FILE_INFO_GUID, LOADED_IMAGE_GUID, OPEN_READ,
-    SIMPLE_FILE_SYSTEM_GUID,
-};
+use crate::uefi::{BootServices, Handle, Status, SystemTable, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA};
+use crate::uefi_files::{CallError, Opened};
 use crate::{interrupts, uart};
 
 /// One call has no time limit, so none asks for more than this.
@@ -128,59 +123,9 @@ enum Failure {
     Damaged,
 }
 
-/// An open file or directory.
-struct Opened(*mut File);
-
-impl Drop for Opened {
-    fn drop(&mut self) {
-        // SAFETY: open, and boot services are running: see `load`.
-        unsafe { ((*self.0).close)(self.0) };
-    }
-}
-
-impl Opened {
-    unsafe fn open(&self, name: &str) -> Result<Self, Status> {
-        let mut wide = [0u16; model_files::MAX_NAME + 1];
-        for (to, from) in wide.iter_mut().zip(name.bytes()) {
-            *to = u16::from(from);
-        }
-        let mut found = core::ptr::null_mut();
-        let status = unsafe { ((*self.0).open)(self.0, &mut found, wide.as_ptr(), OPEN_READ, 0) };
-        if status.is_success() && !found.is_null() {
-            Ok(Self(found))
-        } else {
-            Err(status)
-        }
-    }
-
-    unsafe fn size(&self) -> Result<u64, Failure> {
-        // The fixed part and the name, which is at most 255 characters.
-        let mut info = [0u64; 80];
-        let mut length = size_of_val(&info);
-        let status = unsafe {
-            ((*self.0).get_info)(
-                self.0,
-                &FILE_INFO_GUID,
-                &mut length,
-                info.as_mut_ptr() as *mut c_void,
-            )
-        };
-        if !status.is_success() || length < size_of::<FileInfo>() {
-            return Err(Failure::Call("asking for the size", status));
-        }
-        Ok(unsafe { (*(info.as_ptr() as *const FileInfo)).file_size })
-    }
-
-    /// Up to `buffer.len()` bytes; fewer only where the file ends.
-    unsafe fn read(&self, buffer: &mut [u8]) -> Result<usize, Failure> {
-        let mut length = buffer.len();
-        let status =
-            unsafe { ((*self.0).read)(self.0, &mut length, buffer.as_mut_ptr() as *mut c_void) };
-        if status.is_success() {
-            Ok(length.min(buffer.len()))
-        } else {
-            Err(Failure::Call("reading", status))
-        }
+impl From<CallError> for Failure {
+    fn from((what, status): CallError) -> Self {
+        Self::Call(what, status)
     }
 }
 
@@ -290,30 +235,9 @@ unsafe fn read_checked<'a>(
     Ok((pages, length))
 }
 
-/// Where the kernel itself was started from.
+/// The directory with the model.
 unsafe fn open_directory(services: &BootServices, image: Handle) -> Result<Opened, Failure> {
-    let protocol = |handle, guid, what| {
-        let mut found = core::ptr::null_mut();
-        let status = unsafe { (services.handle_protocol)(handle, guid, &mut found) };
-        if status.is_success() && !found.is_null() {
-            Ok(found)
-        } else {
-            Err(Failure::Call(what, status))
-        }
-    };
-    let loaded = protocol(image, &LOADED_IMAGE_GUID, "asking where we started from")?;
-    let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
-    let volume = protocol(
-        device,
-        &SIMPLE_FILE_SYSTEM_GUID,
-        "looking for a file system",
-    )? as *mut SimpleFileSystem;
-    let mut root = core::ptr::null_mut();
-    let status = unsafe { ((*volume).open_volume)(volume, &mut root) };
-    if !status.is_success() || root.is_null() {
-        return Err(Failure::Call("opening the volume", status));
-    }
-    unsafe { Opened(root).open("model") }.map_err(|status| {
+    unsafe { Opened::root(services, image)?.open("model") }.map_err(|status| {
         if status == Status::NOT_FOUND {
             Failure::NoModel
         } else {

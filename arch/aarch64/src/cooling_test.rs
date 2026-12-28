@@ -32,6 +32,7 @@
 //! | `screen-bad-write` | a write to the screen faults, 4 s after the timer started |
 //! | `llm-tiny`, `llm-slow` | with `llm`: the prompt of the tiny test model; 20 ms more before every operator |
 //! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
+//! | `gpu-…` | with `orin-gpu`: see `gpu_test.rs` |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -56,7 +57,7 @@ pub fn has(flag: &str) -> bool {
     has_parts(flag, "")
 }
 
-fn has_parts(first: &str, second: &str) -> bool {
+pub fn has_parts(first: &str, second: &str) -> bool {
     crate::cooling::device_tree()
         .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("flags"))
         .is_some_and(|flags| {
@@ -274,6 +275,19 @@ impl FakeBpmp {
             (22, 0x0700_006B) => (0, 0),
             (22, 0x0200_006B) if word(4) == 19_200_000 => (0, 19_200_000),
             (22, 0x0100_006B) => (0, 19_200_000),
+            #[cfg(feature = "orin-gpu")]
+            (number, first) => {
+                match crate::gpu_test::answer(number, first, word(3), word(4)) {
+                    Some(Some(answer)) => answer,
+                    Some(None) => {
+                        // Taken, and never answered.
+                        SEND[READ_COUNT / 4].store(sent, Relaxed);
+                        return;
+                    }
+                    None => (-38, 0),
+                }
+            }
+            #[cfg(not(feature = "orin-gpu"))]
             _ => (-38, 0),
         };
         RECEIVE[MESSAGE / 4].store(error as u32, Relaxed);

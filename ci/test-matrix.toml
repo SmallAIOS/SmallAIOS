@@ -111,6 +111,14 @@ crates = ["smallaios-arch-nvidia", "smallaios-arch-amd", "smallaios-arch-intel-g
 min_tests = 470
 
 [[group]]
+# The Orin GPU's power requests, first readings and constant check
+# (orin-ga10b-compute-v1). Off by default, so no other group sees them.
+name = "orin-gpu"
+crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
+features = ["smallaios-arch-nvidia/tegra234"]
+min_tests = 970
+
+[[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist
 # on a macOS host.
 name = "arch-apple"
