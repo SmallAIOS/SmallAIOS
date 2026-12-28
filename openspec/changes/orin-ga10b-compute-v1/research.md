@@ -3,6 +3,7 @@
 > **Checked again while writing the design:**
 > - The file reading this text calls "not ticked" is done, and read 712 MB undamaged on our board on 2026-12-28.
 > - The GPU's identity register answered before any power request on an Orin Nano with our firmware (SLM-OS boot log). This fits UEFI's driver, which switches the GPU on and leaves it on. SLM-OS's own statement that UEFI leaves the GPU unpowered is therefore at least partly wrong. We still request power first.
+> - Kernels need no `nvcc`: our Rust compiler writes PTX for this GPU, and only `ptxas` is needed. Tried on 2026-12-28; results in design decision 13.
 > - SLM-OS reads the GPU fuse register without asking for the FUSE clock.
 
 # Route to Granite on the bare Orin's GPU

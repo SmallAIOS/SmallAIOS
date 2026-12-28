@@ -31,10 +31,14 @@ The kernel SHALL hold the name, size and SHA-256 value of each firmware file, an
 - **THEN** steps 1 and 2 run as usual
 
 ### Requirement: Our GPU kernels are reproducible and stay with their builder
-The source of every GPU kernel SHALL be our own and in the repository. A script SHALL compile it with a pinned compiler version and write a manifest with checksums of source and image, compiler version and options. Compiled images SHALL NOT be committed or published while the right to pass them on is not settled.
+The source of every GPU kernel SHALL be our own and in the repository, in Rust unless a recorded reason names why one kernel cannot be. A script SHALL compile it with pinned versions of the Rust compiler and NVIDIA's assembler and write a manifest with checksums of source and image, tool versions and options. Compiled images SHALL NOT be committed or published while the right to pass them on is not settled.
 
-#### Scenario: Wrong compiler version
-- **WHEN** the installed compiler has another version
+#### Scenario: Barrier lost or doubled
+- **WHEN** the compiled kernel holds another number of barriers than its source declares
+- **THEN** the build fails and names the kernel
+
+#### Scenario: Wrong tool version
+- **WHEN** the installed compiler or assembler has another version
 - **THEN** the script ends with an error that names both
 
 ### Requirement: Origin of every constant recorded

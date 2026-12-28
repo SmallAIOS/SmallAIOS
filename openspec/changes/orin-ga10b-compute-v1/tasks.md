@@ -16,7 +16,7 @@ No signed firmware, no GPU memory access.
 - [ ] 1.8 Write the baseline script for L4T: L4T version, driver log, GPC and TPC layout, GPU rates, and the firmware copy with checksums; verify against a recorded directory, a changed file, a missing file and a `.deb`; verify it writes nothing outside the target directory
 - [ ] 1.9 Independent review of 1.2 to 1.7 with the question "which access could come before its power, clock or mapping?"; verify every confirmed finding is fixed before the visit
 - [ ] 1.10 Write the visit sheet in the board guide: what to bring, what each line means, when to cut the power, licence terms and the exclusion; verify the owner can follow it
-- [ ] 1.11 **On the board, attended, one visit:** step 0 in L4T if it is still installed, then one SmallAIOS boot with the limit at 2; verify chip identity, fuses, layout and WPR1 on serial, then two minutes of heartbeats with normal temperature; record all values and add a "seen on our board" column to `sources.md`
+- [ ] 1.11 **On the board, attended, one visit:** step 0 in L4T (skipped if it does not start), then one SmallAIOS boot with the limit at 2; verify chip identity, fuses, layout and WPR1 on serial, then two minutes of heartbeats with normal temperature; record all values and add a "seen on our board" column to `sources.md`
 
 ## 2. Firmware files and preparation: step 3
 
@@ -56,8 +56,8 @@ No signed firmware, no GPU memory access.
 
 ## 7. First kernel: steps 8 and 8b
 
-- [ ] 7.1 Get the owner's confirmation of `nvcc` at build time for our own source; record it in `proposal.md`
-- [ ] 7.2 Write the kernel build script with pinned version and manifest, and `vectorAdd`; verify two builds give the same checksum and a wrong version is refused
+- [ ] 7.1 Make the Rust kernel crate with the wrappers for shared memory, barrier and fused multiply-add, and `vectorAdd`; verify on the build PC's GPU (`sm_86`) against the CPU
+- [ ] 7.2 Write the kernel build script: Rust to PTX, `ptxas` to image, manifest; verify two clean builds give the same checksum, a wrong version of either tool is refused, and PTX with a call, or with another number of barriers than declared, is refused
 - [ ] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header
 - [ ] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests
 - [ ] 7.5 On the board, attended: `vectorAdd`, then the long kernel that writes last; verify all results over 100 launches
@@ -65,23 +65,24 @@ No signed firmware, no GPU memory access.
 
 ## 8. Matrix product: step 9
 
-- [ ] 8.1 Get carrier board and power supply data from the owner; verify the expected load stays within both ratings
-- [ ] 8.2 Write the BF16 matrix-vector kernel; verify against the CPU in L4T, or on the board if there is no L4T
+- [ ] 8.1 Write the power plan for steps 9 to 12 against the 44 W supply: expected draw per stage, how it is measured, when to go back; verify each stage stays at or below 35 W
+- [ ] 8.2 Write the BF16 matrix-vector kernel in Rust; verify on the build PC's GPU with block sizes 1, 64 and 256 against the CPU
 - [ ] 8.3 On the board, attended: 60 seconds with the gate between launches at 306, then 408 MHz; verify the error limit and record speed and temperature
 
 ## 9. Granite: steps 10 and 11
 
-- [ ] 9.1 Write the remaining kernels, with vectors shared with the CPU; verify each alone on the board
+- [ ] 9.1 Write the remaining kernels in Rust, with vectors shared with the CPU; verify each on the build PC's GPU, then alone on the board; name any that needs `nvcc` and why
 - [ ] 9.2 Write the direct Granite session on the GPU, behind the boundary of `llm-operator-contract-v1` if it exists by then; verify one layer against the CPU within the tolerance
 - [ ] 9.3 On the board, attended: Granite 350M answers the reference prompt; verify the tokens equal the reference and record speed, rates and temperature in `docs/benchmarks`
 
 ## 10. Speed: step 12
 
 - [ ] 10.1 Extend the power controller client for the memory rate message; verify its encoding and that only listed rates are sent
-- [ ] 10.2 On the board, attended, one change per run: memory rate, GPU rate up to 918 MHz, batched prompt; verify tokens still match and temperature stays below 85 °C
+- [ ] 10.2 On the board, attended, one change per run: memory rate, GPU rate up to 918 MHz, batched prompt, tensor cores; verify beforehand that the measured power of the stage is at or below 35 W, then that tokens still match and temperature stays below 85 °C
 
 ## 11. Finish
 
-- [ ] 11.1 Update board guide, `CLAUDE.md` and the roadmap; verify the documentation builds
-- [ ] 11.2 Run formatting, lints, the default test group and all QEMU boots; verify all pass
-- [ ] 11.3 Run `openspec validate orin-ga10b-compute-v1 --strict`; verify it reports valid
+- [ ] 11.1 Record what an open assembler in place of `ptxas` would take, its terms and its support for this GPU, as a note for a later change; verify every claim names a source we may use
+- [ ] 11.2 Update board guide, `CLAUDE.md` and the roadmap; verify the documentation builds
+- [ ] 11.3 Run formatting, lints, the default test group and all QEMU boots; verify all pass
+- [ ] 11.4 Run `openspec validate orin-ga10b-compute-v1 --strict`; verify it reports valid

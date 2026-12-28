@@ -23,7 +23,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 - Whether signed firmware runs again after a failed try without a reset.
 - Whether the GPU sees the CPU's caches. The device tree says yes; both projects act as if not.
 - Whether the GPU reaches memory above 0x280000000. Both projects ran on 8 GB boards or did not say. Our model files lie near 0x434000000.
-- How warm the chip gets, and how much current the carrier board gives, under GPU load.
+- How warm the chip gets and how much power the board draws under GPU load. The supply gives 19 V and 2.34 A, about 44 W. The kernel cannot measure power.
 
 ## Goals / Non-Goals
 
@@ -45,12 +45,12 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **5. PMU, FECS, GPCCS** | Starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
 | **6. Copy** | Own page tables, one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
 | **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
-| **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel in L4T | Medium. First GPU heat, small | 1 s | As step 6 |
+| **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel on the PC's GPU | Medium. First GPU heat, small | 1 s | As step 6 |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
-| **9. Matrix product** | BF16 matrix times vector against the CPU | Largest error, GB/s, temperature | Same kernel and data in L4T | Medium: heat and current | 1 s per launch, 60 s per run | End at the launch boundary |
-| **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same in L4T | Medium | 1 s per launch | As step 9 |
-| **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session in L4T | Medium: longest load | 1 s per launch; gate between | As step 9 |
-| **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and current | As step 11 | Take the rate request back, then as step 9 |
+| **9. Matrix product** | BF16 matrix times vector against the CPU | Largest error, GB/s, temperature | Same kernel and data on the PC's GPU | Medium: heat and power | 1 s per launch, 60 s per run | End at the launch boundary |
+| **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same on the PC's GPU | Medium | 1 s per launch | As step 9 |
+| **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session on the PC's GPU | Medium: longest load | 1 s per launch; gate between | As step 9 |
+| **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and power; the supply may cut out | As step 11 | Take the rate request back, then as step 9 |
 
 "Switch the board off" is the kernel's existing power-off. If the kernel no longer runs, the attendant cuts the power.
 
@@ -75,7 +75,7 @@ A failure at G2 or G3 is most likely our fault if step 0 shows the GPU working i
 5. Step 2, with a `>>` line on serial before each first access to a new part of the GPU. If the board stops, the last line names the culprit.
 6. The result, `GPU step 2 of 2 done`, and at least two more minutes of heartbeats and temperature. Then the person switches off.
 
-No signed firmware runs and no GPU memory access happens in this visit. If L4T is no longer on the board, step 0 is skipped: the checksums are already in `sources.md`, and steps 1 and 2 do not need it. Only the "does this GPU work at all" answer is then missing.
+No signed firmware runs and no GPU memory access happens in this visit. The owner saw an Ubuntu login on this board during these sessions, so step 0 is taken as possible. If it does not start, the visit goes on without it: the checksums are already in `sources.md`, and steps 1 and 2 do not need it. Only the "does this GPU work at all" answer is then missing.
 
 **Worst cases:** the board stops at a `>>` line (cut the power; nothing permanent is written anywhere); the power controller stops answering (the temperature is then unknown, work is refused after 3 s and the board switches itself off after 30 s, as built and tested for the fan).
 
@@ -154,12 +154,38 @@ Interrupts stay masked in the GPU and are not enabled in our interrupt controlle
 
 `scripts/orin-gpu-firmware.sh` copies the files from an L4T directory or takes them from the owner's `.deb`, and compares the same checksums. It does not download. A CI check refuses any of these files, by name or checksum, in the repository.
 
-### 13. Kernels: our source, `nvcc` on the PC, images on the stick
-Until the owner confirms, no work starts on this. Then: source in the repository, compiled for `sm_87` by a script with `nvcc` 12.6.85, images on the stick with their checksums in a manifest that names source, compiler version and flags. Images are not committed or passed on: the licence has no clear grant for that.
+### 13. Kernels in Rust, `ptxas` as the only vendor build tool
+Kernels are Rust functions with the `ptx-kernel` calling convention, in a crate of their own outside the workspace. Our pinned nightly compiles them for `nvptx64-nvidia-cuda` with `target-cpu=sm_87`, building `core` itself. `ptxas` 12.6.85 assembles the PTX. Images go on the stick with a manifest that names source, tool versions, options and checksums. They are not committed or passed on: the licence has no clear grant for that.
 
-Our parser accepts exactly the container version this compiler writes and takes from it the code, the register count and the memory sizes. Anything unknown is refused. The launch descriptor is written from NVIDIA's published class headers.
+**Tried on 2026-12-28** with nightly-2026-02-01 (PTX 7.4). The kernels were assembled for `sm_87`, and the same source built for `sm_86` was run on the build PC's GPU (RTX A2000, same generation). Nothing has run on the Orin.
 
-*Alternatives:* Mesa's compiler: not consulted, its host excludes our tooling. A compiler of our own: far beyond this change.
+| Need | Result |
+|---|---|
+| Thread and block numbers, barrier | In Rust's `core::arch::nvptx` |
+| Shared memory | Works, but Rust has no type for it. Declared with `global_asm!`, accessed with a few lines of `asm!`. An ordinary pointer also assembles, but gives slower general-purpose accesses |
+| Widening BF16 | Plain Rust: shift the 16 bits up |
+| Fused multiply-add | One line of `asm!` |
+| Matrix times vector in BF16, 200 by 1000, summed through shared memory | Right within 0.00004 for blocks of 1, 64 and 256 threads |
+| Tensor cores (BF16 in, F32 out) | Work through `asm!`; a one-block test gave the exact result. Only step 12 needs them |
+| Same source, same image | Two clean builds gave identical PTX, and it assembled to the same bytes |
+| Not tried | Speed; more than one tensor block; cache control and atomics |
+
+So "in Rust" means Rust with small assembly wrappers, kept in one module, on unstable compiler features. That is why the compiler version is pinned.
+
+**Known weakness: barriers.** The compiler must not move or copy a barrier. LLVM needs functions that contain one to be marked "convergent"; the barrier itself is marked, but our compiler does not mark the kernel around it. The test kernels came out right, but that is no guarantee. Rules:
+- A barrier stands only directly in a kernel or an always-inlined wrapper, never under a condition or in a loop whose length differs between threads.
+- The build compares the number of barriers in the PTX with the number declared for each kernel, and refuses PTX with a call to another function, such as a panic.
+- Every kernel with a barrier is tested with several block sizes against the CPU.
+- A kernel that cannot meet these rules is written with `nvcc`, on its own.
+
+**Tests before the board:** the same source built for `sm_86` runs on the build PC's GPU, through the driver installed there. This checks the arithmetic, not our bare-metal launch, and not the `sm_87` machine code.
+
+Our image parser accepts exactly the container version `ptxas` 12.6 writes; Rust and `nvcc` kernels share it, since both go through the same assembler. Anything unknown is refused. The launch descriptor is written from NVIDIA's published class headers.
+
+*Alternatives:*
+- `nvcc` from the start: the well-trodden way, but C++ source that the pure-Rust goal would throw away.
+- NVIDIA's CUDA Rust (`github.com/NVIDIA/cuda-rust`, Apache-2.0, "early-stage research"): needs its own compiler version, and its runtime needs the CUDA driver, so it is no driver for a bare board. Its kernel code may inform ours.
+- An open assembler instead of `ptxas`: a later goal, see the proposal.
 
 ### 14. "Finished" means the kernel ended and its results are in memory
 In SLM-OS a report written by a separate method did not wait for running kernels, and results could be old. After each launch: wait for idle, write back the shader's data caches, then report, then the CPU invalidates its own caches. A test kernel that runs long and writes last checks this order in step 8.
@@ -167,7 +193,15 @@ In SLM-OS a report written by a separate method did not wait for running kernels
 ### 15. Heat, current and the work gate
 Every launch holds a `Work` and asks at its boundary. No launch is planned to take over 1 second, and none is started while another runs. If one passes its limit, the channel is stopped; if that does not work within 10 seconds of the order to stop, the board is switched off by the existing rule. Until step 8b shows that a hung kernel can be stopped, runs stay short.
 
-Rates: at most 408 MHz until step 9 has run without trouble, then up to the module's rating of 918 MHz one step at a time. Never the 1173 MHz of the "Super" mode. Before step 9 the owner checks supply and cooling against the carrier's data sheet. The memory rate stays as UEFI leaves it until step 12; its request needs a 21-byte message our client cannot send yet.
+Rates: at most 408 MHz until step 9 has run without trouble, then up to the module's rating of 918 MHz one step at a time. Never the 1173 MHz of the "Super" mode. The memory rate stays as UEFI leaves it until step 12; its request needs a 21-byte message our client cannot send yet.
+
+**Power.** The supply gives about 44 W for module, carrier board, fan and stick together. SLM-OS measured 29 to 31 W at the wall while decoding on an Orin Nano, with the GPU near 1 GHz and the memory at full rate. An NX draws more with its CPU cores busy, and nobody reports a figure for our case. Therefore, from step 9 on:
+
+- The plan is to stay at or below 35 W at the supply, about 80 % of its rating. This margin is our choice.
+- Only one CPU core works while the GPU does.
+- Up to 408 MHz with UEFI's memory rate, no measurement is required before the run. **Above either, the power of the same load is measured first:** with a meter at the supply, or with the module's sensors in L4T plus an allowance for the rest of the board.
+- One rate is raised per run, never both, and load starts with a short burst.
+- If the board resets or goes dark under load, take the supply as the first suspect and go back one stage.
 
 ### 16. Granite's numbers are checked against the CPU
 Each kernel gets the same vectors as the CPU one. The GPU adds in another order, so the logits get a stated tolerance and the tokens must be equal to the recorded reference. Weights stay where the loader put them if step 6 shows the GPU can reach that memory; otherwise they are loaded lower.
@@ -179,6 +213,8 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 - **Signed firmware is refused or hangs** → step 0 as baseline; every result word printed; the board is switched off instead of guessing on.
 - **Values differ between Nano and NX** → layout, WPR1, channel units and sizes are read from the chip; no traced tables. EwokOS's NX report covers another firmware release.
 - **EwokOS and SLM-OS may be wrong in places** → they already contradict each other on the reset, on caches and on what UEFI leaves. NVIDIA's own MIT files decide; where those are silent, the board does.
+- **The supply cuts out under load** → the board goes dark or resets, and with it the fan; rates rise one at a time and only after a measurement, 35 W ceiling.
+- **Rust moves a barrier, or a nightly update breaks a kernel** → the rules in decision 13, a pinned compiler, tests on the PC's GPU, `nvcc` for a kernel that cannot be saved.
 - **The licences exclude or disclaim critical use** → exclusion recorded here and in the board guide; the kernel prints it once when the step limit is above 3.
 - **The kernel spends long in the GPU steps** → every wait runs the temperature check; total limits per step.
 - **The mapper changes the live page tables** → only empty to valid, all checked first, tested in QEMU.
@@ -192,7 +228,6 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 ## Open Questions
 
-- Owner: confirm `nvcc` at build time (before group 7).
-- Owner: is L4T still on the board, for step 0?
-- Owner: model of the carrier board and rating of the power supply (before step 9).
+- Owner: is there a meter for the 19 V side? Needed only for rates above 408 MHz or a higher memory rate, unless L4T's sensors are used.
+- Later: terms and GA10B support of an open assembler.
 - Board: everything under "What is not known".

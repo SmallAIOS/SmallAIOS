@@ -54,6 +54,13 @@ Each launch SHALL hold a permit from the work gate, and the gate SHALL be asked 
 - **WHEN** a launch passes its limit
 - **THEN** the kernel stops the channel, prints the fault registers, and switches the board off if that does not succeed in time
 
+### Requirement: Load stays within the power supply
+GPU work SHALL be planned for at most 35 W at the board's 19 V, 2.34 A supply. GPU core clocks above 408 MHz, or a memory rate above the one UEFI leaves, SHALL be used only after the power of the same load was measured. Only one CPU core SHALL work while the GPU does.
+
+#### Scenario: Next clock stage not measured
+- **WHEN** no measurement is recorded for a clock stage
+- **THEN** the image does not offer that stage
+
 ### Requirement: Same answer as the reference
 Each GPU kernel SHALL match the CPU's result within a stated tolerance on shared test vectors before it is used for a model. Granite 4.0 350M on the GPU SHALL give the recorded reference tokens for the reference prompt with greedy sampling. If a GPU kernel is missing or fails its vectors, the model SHALL NOT silently use it.
 
