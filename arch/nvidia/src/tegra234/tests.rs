@@ -152,7 +152,7 @@ fn a_good_run_does_exactly_this() {
         ">> GPU power-up in 1 s. Cut the power now to stop.",
         "chip 17b, identity 0xb7b000a1",
         "secure 0x1, isolation 0x1, protected memory 0x1, auto-fetch off 0x0, debug 0x0",
-        "clock GPC 0: off, set to 306000000 Hz",
+        "clock GPC 0: set to 306000000 Hz before switching it on",
         "clock GPC 0: on, 306000000 Hz",
         "gpcs 1, tpcs 4 in GPC 0 (register 0x4)",
         "wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000",
@@ -377,7 +377,7 @@ fn a_rate_refused_while_off_is_asked_for_again_once_it_is_on() {
     let board = go(refusing(), 2);
     has(
         &board,
-        "clock GPC 0: rate refused while off, error -22. OLD ORDER",
+        "clock GPC 0: rate refused before switching it on, error -22. OLD ORDER",
     );
     has(&board, "clock GPC 0: on, 306000000 Hz");
     has(&board, "GPU step 2 of 2 done");
@@ -439,7 +439,7 @@ fn no_answer_about_the_rate_ends_it_with_the_clock_off() {
         failed(
             &board,
             2,
-            "no answer to the request to set a GPC clock's rate while it is off",
+            "no answer to the request to set a GPC clock's rate before switching it on",
         );
         has(&board, name);
         assert_eq!(gpc_requests(&board), [SET]);

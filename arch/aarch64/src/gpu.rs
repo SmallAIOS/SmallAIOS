@@ -13,7 +13,7 @@
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
 use smallaios_arch_nvidia::tegra234::region::{Ours, Region};
@@ -38,6 +38,15 @@ const PATIENCE_SECONDS: u64 = 30;
 
 /// The highest step the person at the board permits.
 static LIMIT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a step has changed what only a power cycle can undo. Stays set:
+/// after a crash nobody can say whether the GPU was left alone.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a fatal error must switch the board off, for [`cooling::end_fatal`].
+pub fn is_changed() -> bool {
+    CHANGED.load(Relaxed)
+}
 
 /// Text for the console, for `write!`.
 struct Console;
@@ -189,6 +198,10 @@ impl Board for Orin {
 
     fn may_begin(&mut self) -> Result<(), Reason> {
         work_gate::begin().map(drop)
+    }
+
+    fn changes_now(&mut self) {
+        CHANGED.store(true, Relaxed);
     }
 
     fn look_at_window(&mut self) -> Result<bool, &'static str> {

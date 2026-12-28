@@ -351,10 +351,10 @@ pub(super) mod tests {
                 assert_eq!(region.first_change(), None);
             }
             // Of two, the first.
-            // SAFETY: as above.
-            unsafe {
-                (after as *mut u64).write_volatile(0);
-                (region.base() as *mut u64).sub(1).write_volatile(0);
+            for address in [after, region.base() - 8] {
+                let word = address as *mut u64;
+                // SAFETY: as above. Every byte becomes another one.
+                unsafe { word.write_volatile(!word.read_volatile()) };
             }
             assert_eq!(region.first_change(), Some(region.base() - 8));
         }

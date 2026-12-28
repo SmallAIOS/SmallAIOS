@@ -211,8 +211,8 @@ pub const LISTS: [List; 4] = [
 ];
 
 /// No list may write here, whatever its blocks say. The single registers are
-/// those that hold an address or size of memory, as far as NVIDIA's header
-/// names them.
+/// the address registers that NVIDIA's header names, and the sizes that belong
+/// to two of them (0x4181dc, 0x419e04). The header names more sizes.
 pub const DENIED: &[Block] = &[
     (0x000000, 0x3fffff),
     (0x500000, 0xffffff),

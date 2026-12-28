@@ -56,6 +56,9 @@ pub trait Board {
     /// Whether new work may begin now. Stricter than [`Board::boundary`],
     /// which lets work go on that began before the chip got warm.
     fn may_begin(&mut self) -> Result<(), Reason>;
+    /// Called right before the first write that a power cycle alone can undo.
+    /// From now on a crash of the kernel must switch the board off, too.
+    fn changes_now(&mut self);
     /// Whether the register window is mapped already, or could be. Changes
     /// nothing.
     fn look_at_window(&mut self) -> Result<bool, &'static str>;
@@ -648,7 +651,8 @@ fn gpc_rate<B: Board>(
 /// obeyed. The order matters: its preset rate is far above our limit.
 ///
 /// Nobody knows whether the power controller takes a rate for a clock that is
-/// off. If it refuses, and only then, the clock is switched on first and runs
+/// off. Nor is it sure that the clock is off here: UEFI's driver may have left
+/// it on, and only step 1 asked. If it refuses, and only then, the clock is switched on first and runs
 /// at its preset until the next request, as on the first visit.
 fn start_gpc_clock<B: Board>(
     going: &mut Going<'_, B>,
@@ -656,17 +660,17 @@ fn start_gpc_clock<B: Board>(
     clock: u32,
 ) -> Result<(), Failure> {
     let slow_down = Request::SetClockRate(clock, gpu::GPC_FIRST_HZ);
-    let refused = match going.request("set a GPC clock's rate while it is off", slow_down) {
+    let refused = match going.request("set a GPC clock's rate before switching it on", slow_down) {
         Ok(_) => {
             let rate = gpc_rate(going, name, clock)?;
-            going
-                .board
-                .say(format_args!("clock {name}: off, set to {rate} Hz"));
+            going.board.say(format_args!(
+                "clock {name}: set to {rate} Hz before switching it on"
+            ));
             false
         }
         Err(Failure::Request(_, Error::Refused(code))) => {
             going.board.say(format_args!(
-                "clock {name}: rate refused while off, error {code}. OLD ORDER: on first, at its \
+                "clock {name}: rate refused before switching it on, error {code}. OLD ORDER: on first, at its \
                  preset rate for a moment, then the rate"
             ));
             true

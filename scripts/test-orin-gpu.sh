@@ -242,7 +242,7 @@ done
 for what in table clock-stopped; do
     fw=good run $what          "$three" good gpu-$what "$failed"
 done
-for what in page stuck refused flags-stay busy; do
+for what in page stuck refused flags-stay busy panic; do
     fw=good run $what          "$three" good gpu-$what "$forever"
 done
 wait
@@ -264,7 +264,7 @@ expect good      'Step limit 2, from' 'Work is accepted' 'gpu node ok: 0x1700000
     'step 1 of 2 done' '>> .gpu.  GPU power-up in 20 s. Cut the power now to stop' 'heartbeat' \
     'GPU power-up in 10 s' 'heartbeat' 'GPU power-up in 1 s' "switch the GPU's power on" 'GPUSYS clock on' \
     'FUSE clock on' 'map the register window' "$reads 0x000000" 'chip 17b' "$reads 0x820434" 'secure 0x1' \
-    'clock GPC 0: off, set to 306000000 Hz' 'GPC clock switched on at 306000000 Hz' \
+    'clock GPC 0: set to 306000000 Hz before switching it on' 'GPC clock switched on at 306000000 Hz' \
     'clock GPC 0: on, 306000000 Hz' '>> .gpu.  write 0xb81610' '>> .gpu.  write 0x12004c' 'register ring up' \
     'wpr1 0x47f000000 to 0x47f7e0000, size 0x7e0000' 'apart from all memory' 'gpcs 1, tpcs 4' "$done2" \
     'heartbeat .*temp_c=40.2 fan=full rotation=turning .*work=accepted' 'heartbeat' "$never" '!FAILED'
@@ -288,9 +288,9 @@ for name in gpc rate; do
     expect refuse-$name "$reads 0x820c1c" 'step 2 of 2 FAILED: the power controller refused' "${after[@]}" '!>> .gpu.  write'
     expect silent-$name "$reads 0x820c1c" 'step 2 of 2 FAILED: no answer .*timeout' "${after[@]}" '!>> .gpu.  write'
 done
-expect rate-needs-on 'rate refused while off, error -22. OLD ORDER' 'GPC clock switched on at 918000000 Hz' \
+expect rate-needs-on 'rate refused before switching it on, error -22. OLD ORDER' 'GPC clock switched on at 918000000 Hz' \
     'clock GPC 0: on, 306000000 Hz' "$done2" "$never"
-expect refuse-rate 'rate refused while off' 'GPC clock switched on'
+expect refuse-rate 'rate refused before switching it on' 'GPC clock switched on'
 expect silent-rate '!GPC clock switched on'
 expect refuse-fuse 'FUSE clock refused, error -22. Going on' "$done2" "$never"
 expect fast        'FAILED: the GPC 0 clock runs at 918000000 Hz' "${after[@]}" '!>> .gpu.  write'
@@ -357,6 +357,9 @@ expect refused     'list 48: 133 written, refused: no' 'ERROR FLAGS: ring 0x0 0x
 expect flags-stay  'ERROR FLAGS' 'step 3 of 3 FAILED: the error flags cannot be cleared' "${unknown[@]}" "!${next}list 50"
 expect busy        'list 51: 4 written' 'step 3 of 3 FAILED: graphics engine status at 0x400700 did not get there in time' \
     "${unknown[@]}"
+expect panic       "$first" "${next}list 49, from 64 of 370" 'PANIC' \
+    'Switching off: a fatal error after the GPU was changed' 'PSCI SYSTEM_OFF' '\[host\] switched-off' \
+    '!GPU REGISTER WITHOUT|Switch off by hand|STILL ON|The board runs on|list 49, from 80'
 expect fw-not-needed 'Step limit 2, from' 'step 1 of 2 done' "$never" '!Reading the firmware|NETC|Memory for the GPU|guard band'
 lower=': step limit 2 instead of 3' 
 fallen=('Calling ExitBootServices' 'step 1 of 2 done' "$never" '!Memory for the GPU|guard band')
@@ -382,6 +385,29 @@ told = re.search(r"first at 0x(\w+)", log)
 sys.exit(not (made and told and int(made[1], 16) == int(told[1], 16)))
 PY
 done
+
+# QEMU has no caches, so nothing it does shows whether they are looked after.
+# But the kernel says what it cleaned and invalidated: both guard bands in each
+# of the three looks at them, and before the first change each of the three
+# pages. And the instruction that also invalidates is in the image.
+python3 -I - "$efi" "$logs/fw-good.log" <<'PY' || fail fw-good "cache maintenance is missing"
+import re, sys
+log = open(sys.argv[2], errors="replace").read()
+base, start, end = (int(re.search(p, log)[1], 16) for p in (
+    r"Memory for the GPU: 64 MiB at 0x(\w+)", r"with guards 0x(\w+) to", r"with guards 0x\w+ to 0x(\w+)"))
+line = r"cleaned and invalidated 0x(\w+), bytes (\d+)"
+def cleaned(text):
+    return [(int(a, 16), int(n)) for a, n in re.findall(line, text) if start <= int(a, 16) < end]
+guards = [(start, base - start), (base + (64 << 20), end - base - (64 << 20))]
+pages = [(base + 4096 * i, 4096) for i in range(3)]
+before, after = log.split("FIRST CHANGE")
+assert cleaned(before) == guards * 2 + pages, cleaned(before)
+assert cleaned(after) == guards, cleaned(after)
+image = open(sys.argv[1], "rb").read()
+words = memoryview(image[: len(image) // 4 * 4]).cast("I")
+assert any(word & ~0x1F == 0xD50B7E20 for word in words), "no dc civac"
+print("PASS fw-good: guards and pages are cleaned and invalidated")
+PY
 
 # Files and memory that are not used after all are free again.
 usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }

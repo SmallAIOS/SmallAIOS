@@ -10,14 +10,16 @@ use std::sync::{Mutex, OnceLock};
 
 use smallaios_kernel::work_gate::Reason;
 
+use super::access::{Powered, Window};
 use super::netlist::tests::{entries, entry, good, write};
+use super::netlist::Netlist;
 use super::region::{self, tests::Low};
-use super::regs;
+use super::regs::{self, Register};
 use super::simulator::Event::{
     self, Announced, Asked, Cleaned, Flushed, Mapped, Read, Said, Wrote,
 };
 use super::simulator::{Chip, Orin, Treatment, SECOND};
-use super::steps::{run, End};
+use super::steps::{run, Board, End, Failure, Going};
 
 const STRAY: End = End::SwitchOff("a write outside the GPU's memory");
 const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
@@ -29,13 +31,19 @@ fn file() -> &'static [u8] {
 
 /// A run with a limit of 3, on memory of its own for as long as it lasts.
 fn go(change: impl FnOnce(&mut Orin)) -> (Orin, End) {
+    go_to(3, change, |_| {})
+}
+
+/// The same to another step, and something to do with the board afterwards.
+fn go_to(limit: u32, change: impl FnOnce(&mut Orin), then: impl FnOnce(&mut Orin)) -> (Orin, End) {
     static FREE: Mutex<Vec<Low>> = Mutex::new(Vec::new());
     let free = FREE.lock().unwrap().pop();
     let low = free.unwrap_or_else(Low::new);
     // SAFETY: whoever had this memory before dropped its region below.
     let mut board = Orin::ready(unsafe { low.region() }, file());
     change(&mut board);
-    let end = run(&mut board, 3);
+    let end = run(&mut board, limit);
+    then(&mut board);
     board.region = None;
     FREE.lock().unwrap().push(low);
     (board, end)
@@ -544,6 +552,16 @@ fn the_wait_for_idle_takes_a_second_at_most_and_looks_at_the_temperature() {
             assert!(pair[1] - pair[0] <= SECOND / 10, "{pair:?}");
         }
     }
+    let time = |idle| {
+        let (board, _) = with(|chip| chip.delays.idle = idle);
+        let time = board.chip.borrow().time;
+        time
+    };
+    let waited = time(u32::MAX) - time(0);
+    assert!(
+        (SECOND..SECOND * 11 / 10).contains(&waited),
+        "{waited} us in vain"
+    );
 }
 
 const SYS: [u32; 3] = [1 << 8, 0, 0];
@@ -572,12 +590,19 @@ fn a_refused_write_fails_the_step_after_all_lists() {
                 &result.0,
                 &format!("ERROR FLAGS: ring {ring:#x} {gpcs:#x}, bus {bus:#x}"),
             );
+            let (part, code) = match flags {
+                SYS => ("the system part", "0xbadf4100"),
+                GPC => ("GPC 0", "0xbad00f01"),
+                _ => {
+                    assert!(!result.0.text().contains(" refused 0x"));
+                    continue;
+                }
+            };
             let named = format!(
-                "refused {address:#x}, code 0xbadf4100: list {}, entry 2",
+                "{part} refused {address:#x}, code {code}: list {}, entry 2",
                 list.id
             );
-            let known = flags == SYS || flags == GPC;
-            assert_eq!(result.0.text().contains(&named), known);
+            has(&result.0, &named);
         }
     }
     // In two lists: seen both times, because the flag was cleared between.
@@ -591,6 +616,59 @@ fn a_refused_write_fails_the_step_after_all_lists() {
     has(&result.0, "list 48: 133 written, refused: yes");
     has(&result.0, "list 50: 75 written, refused: no");
     has(&result.0, "list 51: 4 written, refused: yes");
+}
+
+/// Everything known is on serial before the flags are cleared, and each is
+/// cleared in its own way.
+#[test]
+fn a_refusal_is_told_and_then_cleared() {
+    let (address, _) = entries(&regs::LISTS[0])[2];
+    let result = with(|chip| chip.refuse.push((address, [SYS[0], GPC[1], 0x88])));
+    failed(&result, "the GPU refused");
+    let events = step_3(&result.0);
+    let told = |e: &Event| matches!(e, Said(line) if line.starts_with("ERROR FLAGS"));
+    let start = events.iter().position(told).unwrap() - 5;
+    let said = |line: &str| Said(line.into());
+    let mut wanted = vec![Read(0x1221fc), Read(0x1241fc)];
+    wanted.extend(FLAGS);
+    wanted.extend([
+        said("ERROR FLAGS: ring 0x100 0x1, bus 0x88"),
+        Read(0x122120),
+        Read(0x12212c),
+        said(&format!(
+            "the system part refused {address:#x}, code 0xbadf4100: list 48, entry 2"
+        )),
+        Read(0x124120),
+        Read(0x12412c),
+        said(&format!(
+            "GPC 0 refused {address:#x}, code 0xbad00f01: list 48, entry 2"
+        )),
+        Flushed,
+        Read(0x12004c),
+        Wrote(0x12004c, 2),
+        Read(0x12004c),
+        Read(0x12004c),
+        Wrote(0x1100, 0x88),
+    ]);
+    wanted.extend(FLAGS);
+    wanted.push(said("list 48: 133 written, refused: yes"));
+    assert_eq!(events[start..start + wanted.len()], wanted);
+}
+
+/// After the last list was looked at, during the waits.
+#[test]
+fn an_error_in_the_last_waits_fails_the_step() {
+    for flags in [SYS, GPC, BUS] {
+        let result = with(|chip| chip.flags_at = Some((0x400700, flags)));
+        failed(&result, "the GPU refused a write or had a bus error");
+        has(&result.0, "list 51: 4 written, refused: no");
+        has(&result.0, "582 writes from the lists, refused: yes");
+    }
+    for bit in 0..5 {
+        let result = with(|chip| chip.flags_at = Some((0x400700, [1 << bit, 0, 0])));
+        failed(&result, "the register ring has a fault");
+        has(&result.0, "list 51: 4 written, refused: no");
+    }
 }
 
 #[test]
@@ -617,6 +695,18 @@ fn old_flags_and_those_of_the_reset_are_cleared_first() {
             "after the reset: NOTE: flags were set, and are cleared now",
         );
         has(&result.0, "582 writes from the lists, refused: no");
+        // Refusals are over with the clearing, a fault of the ring is not.
+        let fault = result.0.text().contains("NOT A CLEAN PASS");
+        assert_eq!(fault, result.0.text().contains("ring 0x103"));
+    }
+    for bit in 0..5 {
+        let result = with(|chip| chip.flags_by_reset = [1 << bit, 0, 0]);
+        passed(&result);
+        let line = format!(
+            "NOTE: NOT A CLEAN PASS. The ring had a fault up to the reset, bits {:#x}",
+            1 << bit
+        );
+        has(&result.0, &line);
     }
     has(&with(old).0, "before: ring 0x103 0x1, bus 0x80000008");
 }
@@ -651,24 +741,21 @@ fn a_flag_that_stays_ends_it_because_refusals_cannot_be_seen() {
 /// Told to stop at any moment of the step, or out of time.
 #[test]
 fn it_stops_when_told_and_ends_as_it_must() {
-    let (board, _) = go(|_| {});
-    let end = board.chip.borrow().time;
-    // Where step 3 begins: right after the last look of step 2.
-    let (board, _) = go(|board| board.region = None);
-    let start = board.chip.borrow().time;
-    assert!(start < end);
+    // How often steps 1 and 2 look. Without its memory step 3 ends before it
+    // looks for the first time.
+    let before = go(|board| board.region = None).0.boundaries.len();
     let mut kinds = [0; 2];
-    for i in 0..40 {
-        let stop = start + (end - start) * i / 40;
+    // At every look of a good run, so that none is missed.
+    let (board, _) = go(|_| {});
+    for stop in board.boundaries.into_iter().skip(before) {
         let result = go(|board| board.stop_at = Some((stop, Reason::TooHot)));
-        // Before the step's first look, or after its last.
-        if !result.0.text().contains("GPU step 3 of 3 FAILED") {
-            continue;
-        }
         failed(&result, "told to stop: the chip is too hot");
-        kinds[usize::from(writes(&result.0) > 0)] += 1;
+        let changed = writes(&result.0) > 0;
+        kinds[usize::from(changed)] += 1;
+        // The line that says so is out exactly then.
+        assert_eq!(result.0.text().contains("FIRST CHANGE"), changed);
     }
-    assert!(kinds[0] > 0 && kinds[1] > 10, "{kinds:?}");
+    assert!(kinds[0] == 4 && kinds[1] > 50, "{kinds:?}");
 
     // 5 s are over somewhere in the lists.
     let result = go(|board| board.boundary_takes = SECOND * 11 / 100);
@@ -749,7 +836,67 @@ fn step_3_does_not_start_after_a_failure_before_it() {
     }
 }
 
-/// The list holds, and the two steps do not share theirs.
+/// The accesses without a line of their own obey the list as well.
+#[test]
+fn nothing_quiet_gets_past_the_list() {
+    static LIST: [Register; 3] = [regs::IDENTITY, regs::RING_RESULT, regs::INTERRUPTS_OFF];
+    let then = |board: &mut Orin| {
+        // Awake after step 2, so that the simulator would let the access through.
+        let gpu = board.map_window(&Powered::granted()).unwrap();
+        let region = board.region.as_mut().unwrap();
+        let page = region.take(region::PAGE, region::PAGE).unwrap();
+        board.changes_now();
+        let chip = board.chip.clone();
+        let going = &mut Going::new(board, 1000);
+        let (mut window, _) = Window::identify(Powered::granted(), gpu, &LIST, going).unwrap();
+        let before = chip.borrow().reads_and_writes;
+
+        let mut refuses = |window: &mut Window<_>, register, read, write| {
+            let no = Err(Failure::NotListed(register));
+            if read {
+                assert_eq!(window.read_quietly(register), no);
+                assert_eq!(window.read_unjudged(register), no);
+                assert_eq!(window.wait_quietly(register, (0, 0), 2, 1, going), no);
+                assert_eq!(window.wait_for_answer(register, 2, 1, going), no);
+                assert_eq!(window.must_read(register, 0, 0), no.map(drop));
+            }
+            if write {
+                assert_eq!(window.write_quietly(register, 0), no.map(drop));
+                assert_eq!(window.give_page(register, &page), no);
+            }
+        };
+        for register in [regs::GR_STATUS, regs::RING_COMMAND, regs::FLUSH_PAGE] {
+            refuses(&mut window, register, true, true);
+        }
+        refuses(&mut window, regs::RING_RESULT, false, true);
+        refuses(&mut window, regs::INTERRUPTS_OFF, true, false);
+        let netlist = Netlist::parse(file()).unwrap();
+        for list in &netlist.lists {
+            let no = Err(Failure::BadEntry(list.id(), 0));
+            assert_eq!(window.write_entry(list, 0), no);
+        }
+
+        let window = &mut window.for_step_3();
+        for register in LIST {
+            refuses(window, register, true, true);
+        }
+        for register in [regs::GR_STATUS, regs::ENGINE_CLOCKS, regs::FENCE_SYS] {
+            refuses(window, register, false, true);
+        }
+        // An address goes into these, and only through `give_page`.
+        for register in [regs::FLUSH_PAGE, regs::DEBUG_READ_PAGE] {
+            let no = Err(Failure::NotListed(register));
+            assert_eq!(window.write_quietly(register, 0), no);
+        }
+        let list = &netlist.lists[3];
+        let no = Err(Failure::BadEntry(51, 4));
+        assert_eq!(window.write_entry(list, 4), no);
+        assert_eq!(chip.borrow().reads_and_writes, before);
+    };
+    assert_eq!(go_to(2, |_| {}, then).1, End::RunOn);
+}
+
+/// What the two steps may touch.
 #[test]
 fn step_3_may_touch_only_its_own_list() {
     let mut offsets: Vec<_> = regs::STEP_3.iter().map(|r| r.offset()).collect();

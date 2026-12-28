@@ -23,6 +23,7 @@
 //! | `gpu-page` | the memory unit keeps another address than it was given |
 //! | `gpu-stuck` | GPC 0 never comes out of its reset |
 //! | `gpu-refused`, `gpu-flags-stay` | one write of the second list is refused; and its flag cannot be cleared |
+//! | `gpu-panic` | the kernel panics in the middle of the second list |
 //! | `gpu-busy` | the graphics engine never becomes idle |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
@@ -207,6 +208,15 @@ fn try_cache() {
     });
 }
 
+/// Called after memory was cleaned and invalidated.
+pub fn show_cleaned(start: u64, length: u64) {
+    uart::puts("[test] cleaned and invalidated 0x");
+    uart::put_hex(start);
+    uart::puts(", bytes ");
+    uart::put_dec(length);
+    uart::puts("\n");
+}
+
 /// Change one byte in a guard band, if a flag says so.
 pub fn damage_guard(region: Option<&Region>) {
     let Some(region) = region else { return };
@@ -287,6 +297,9 @@ fn list_write(offset: u32, value: u32) {
     let before = LIST_WRITES.fetch_add(1, Relaxed);
     if before == 200 && (has("gpu-refused") || has("gpu-flags-stay")) {
         REFUSED.store(offset, Relaxed);
+    }
+    if before == 200 && has("gpu-panic") {
+        panic!("asked for by the test");
     }
 }
 

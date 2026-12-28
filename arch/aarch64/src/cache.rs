@@ -51,4 +51,7 @@ pub unsafe fn clean_and_invalidate(start: u64, length: u64) {
         // SAFETY: mapped, as the caller promises. Changes no content.
         unsafe { asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags)) }
     });
+    // Compared by `scripts/test-orin-gpu.sh`: QEMU has no caches to try it on.
+    #[cfg(feature = "cooling-test")]
+    crate::gpu_test::show_cleaned(start, length);
 }

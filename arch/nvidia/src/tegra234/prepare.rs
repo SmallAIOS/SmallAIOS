@@ -78,6 +78,12 @@ fn check<B: Board>(
     let mut window = gpu.window.for_step_3();
     find_graphics_engine(&mut window, going)?;
     look(&mut window, going)?;
+    // The last time that being told to stop leaves the board running.
+    going.next(format_args!(
+        "write {:#08x}: record bus errors. FIRST CHANGE: a failure from here on switches the \
+         board off",
+        regs::BUS_ERRORS_ON.offset()
+    ))?;
     Ok(Ready {
         window,
         netlist,
@@ -212,10 +218,10 @@ fn look<B: Board>(
     if clock & regs::ENGINE_CLOCK_MASK == regs::ENGINE_CLOCK_STOPPED {
         return Err(Failure::EngineClock(clock));
     }
-    going.check()
+    Ok(())
 }
 
-/// Everything from the first write on.
+/// Everything from the first write on. The line about that is out already.
 fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Result<(), Failure> {
     let Ready {
         mut window,
@@ -224,11 +230,7 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
     } = ready;
     let window = &mut window;
 
-    going.next(format_args!(
-        "write {:#08x}: record bus errors. FIRST CHANGE: a failure from here on switches the \
-         board off",
-        regs::BUS_ERRORS_ON.offset()
-    ))?;
+    going.board.changes_now();
     window.write_quietly(regs::BUS_ERRORS_ON, regs::BUS_ERROR_KINDS)?;
     let kinds = window.read_quietly(regs::BUS_ERRORS_ON)?;
     if kinds & regs::BUS_ERROR_KINDS != regs::BUS_ERROR_KINDS {
@@ -261,9 +263,11 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
         ))?;
         window.wait_for_answer(register, regs::ENGINE_ROUNDS, regs::ROUND_US, going)?;
     }
-    // Nobody knows whether the reset itself leaves a flag. So whatever is
-    // there now is only told, and cleared.
+    // Nobody knows whether the reset itself leaves a flag, the GPC's end of
+    // the ring was in it. So whatever is there now is only told, and cleared.
+    // A fault of the ring is told again at the end.
     let left = refused(window, going, &netlist)?;
+    let fault = left.as_ref().map_or(0, |r| r.ring & regs::RING_FAULTS);
     going.board.say(format_args!(
         "after the reset: {}",
         if left.is_some() {
@@ -337,6 +341,12 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
     ));
     if any {
         return Err(Failure::WritesRefused);
+    }
+    if fault != 0 {
+        going.board.say(format_args!(
+            "NOTE: NOT A CLEAN PASS. The ring had a fault up to the reset, bits {fault:#x}. It was \
+             cleared and did not come back"
+        ));
     }
     Ok(())
 }

@@ -121,6 +121,8 @@ pub struct Chip {
     pub engines: u32,
     pub others_change: u32,
     gpc_held_since: Option<u64>,
+    /// The kernel was told that the GPU changes from now on.
+    told: bool,
     /// The reset is over, and FECS and GPCCS have answered since.
     was_reset: bool,
     answered: [bool; 2],
@@ -133,6 +135,8 @@ pub struct Chip {
     acknowledging: u32,
     refused_address: [u32; 2],
     pub flags: Flags,
+    /// At the first read of this register, these errors happen.
+    pub flags_at: Option<(u32, Flags)>,
     /// Flags that the reset sets, and those that nothing clears.
     pub flags_by_reset: Flags,
     pub flags_stay: Flags,
@@ -185,7 +189,10 @@ impl Chip {
             0x40_0500 => self.channel_access,
             0x12_2120 => self.refused_address[0],
             0x12_4120 => self.refused_address[1],
-            0x12_212c | 0x12_412c => 0xbadf_4100,
+            // One for each part. Gone once acknowledged, like the address.
+            0x12_212c if self.refused_address[0] != 0 => 0xbadf_4100,
+            0x12_412c if self.refused_address[1] != 0 => 0xbad0_0f01,
+            0x12_212c | 0x12_412c => 0,
             // Nobody says what a fence reads.
             0x12_21fc | 0x12_41fc => 0xbadf_5040,
             // Neither for this one while it is held in reset.
@@ -245,6 +252,9 @@ impl Chip {
     /// What a write does. A value or address that the chip must never get
     /// panics.
     fn take(&mut self, offset: u32, value: u32) {
+        // Step 2 writes only these.
+        let harmless = matches!((offset, value), (0xb8_1610, _) | (0x12_004c, 4));
+        assert!(self.told || harmless, "{offset:#x} without a warning");
         match (offset, value) {
             (0xb8_1610, 0xffff_ffff) | (0x1140, 0x9c00_01fc) => {}
             (0x12_004c, 4) => self.ring_started = true,
@@ -253,8 +263,12 @@ impl Chip {
                 for i in 0..2 {
                     self.flags[i] &= self.flags_stay[i];
                 }
+                self.refused_address = [0; 2];
             }
-            (0x1100, _) => self.flags[2] &= !value | self.flags_stay[2],
+            (0x1100, _) => {
+                assert_eq!(value, self.flags[2], "not the value that was read");
+                self.flags[2] &= self.flags_stay[2];
+            }
             (0x10_0c10, _) => self.take_page(u64::from(value) << 8),
             (0x10_0cc8 | 0x10_0ccc, _) => {
                 assert_eq!(value & 0xf, 3, "not memory outside the CPU's caches");
@@ -509,6 +523,11 @@ impl Registers for Gpu {
         let mut chip = self.0.borrow_mut();
         chip.count(offset);
         chip.events.push(Event::Read(offset));
+        if let Some((_, flags)) = chip.flags_at.take_if(|(at, _)| *at == offset) {
+            for i in 0..3 {
+                chip.posted[i] |= flags[i];
+            }
+        }
         // What was posted arrives before the fence answers.
         for i in 0..3 {
             if offset == [0x12_21fc, 0x12_41fc, 0x12_21fc][i] {
@@ -605,6 +624,7 @@ impl Orin {
             engines: 0x5000_1002,
             others_change: 0,
             gpc_held_since: None,
+            told: false,
             was_reset: false,
             answered: [false; 2],
             channel_access: 0x100,
@@ -613,6 +633,7 @@ impl Orin {
             acknowledging: 0,
             refused_address: [0; 2],
             flags: [0; 3],
+            flags_at: None,
             flags_by_reset: [0; 3],
             flags_stay: [0; 3],
             keeps_wrong: Vec::new(),
@@ -733,6 +754,8 @@ impl Board for Orin {
         self.since_boundary = 0;
         let now = {
             let mut chip = self.chip.borrow_mut();
+            // It may print and take its time, and the GPC is held for 20 us.
+            assert_ne!(chip.engines & 1 << 12, 0, "a boundary during the reset");
             chip.time += self.boundary_takes;
             chip.time
         };
@@ -753,6 +776,10 @@ impl Board for Orin {
             Some((time, reason)) if now >= time => Err(reason),
             _ => Ok(()),
         }
+    }
+
+    fn changes_now(&mut self) {
+        self.chip.borrow_mut().told = true;
     }
 
     fn look_at_window(&mut self) -> Result<bool, &'static str> {

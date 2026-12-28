@@ -15,6 +15,7 @@
 //! | Fan does not turn | work stops, see [`crate::heat`] |
 //! | Fatal error, fan runs | full speed once more, sleep |
 //! | Fatal error, fan does not run | switch off after 10 s |
+//! | Fatal error after a GPU step changed the GPU | switch off at once |
 //!
 //! Waiting uses the hardware counter, because the timer interrupt may not
 //! be running. Nothing here helps if the kernel hangs: that needs a
@@ -349,6 +350,13 @@ pub fn end_fatal() -> ! {
     let depth = FATAL_DEPTH.load(Relaxed);
     FATAL_DEPTH.store(depth.saturating_add(1), Relaxed);
     match depth {
+        // Should this fail as well, the next round tries only the last call.
+        #[cfg(feature = "orin-gpu")]
+        0 if crate::gpu::is_changed() => {
+            uart::puts("\n");
+            ask_for_power_off("a fatal error after the GPU was changed");
+            uart::puts("[power] STILL ON. Switch the board off by hand\n");
+        }
         0 => {
             work_gate::refuse(Reason::PoweringOff);
             if full_speed_if_ready() {
