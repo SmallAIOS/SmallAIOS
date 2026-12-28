@@ -1,4 +1,4 @@
 # TEST BUILDS ON QEMU ONLY. Stand-ins for the firmware files of the GPU, made
 # by scripts/test-orin-gpu.sh. Format as in scripts/orin-gpu-firmware.list.
-62bb599b6eb50d1220f70f2c788815f1f72031a62f134225af83e3aeb1495ffc 136048 stand-in-3.bin 3
+23d7cb34db0bc1e9e08cc5d141220b594e146aaaa09908868928710582f76827 136048 NETC_img_prod_encrypted.bin 3
 c0ded48427d86155a4e1b0a56a67b7a452a873d808c055a800bf6597ce8999ff 5000 stand-in-4.bin 4

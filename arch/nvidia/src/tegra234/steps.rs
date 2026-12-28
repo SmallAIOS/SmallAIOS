@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The steps, in order, and what ends them. See the "ladder" in the design of
-//! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2.
+//! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
+//! `prepare.rs`.
 //!
-//! A failure in one of these leaves the GPU as it is and the board running.
+//! A failure in step 1 or 2 leaves the GPU as it is and the board running.
+//! From the first write of step 3 on, every failure switches the board off.
 
 use core::fmt;
 
@@ -14,12 +16,14 @@ use smallaios_kernel::tegra234::gpu;
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers, Window};
+use super::netlist::Refusal;
 use super::node::{self, NodeError};
-use super::region::Region;
+use super::prepare;
+use super::region::{Ours, Region};
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 2;
+pub const LAST_STEP: u32 = 3;
 
 const COUNTDOWN_SECONDS: u64 = 20;
 const STEP_1_MS: u64 = 2000;
@@ -62,6 +66,9 @@ pub trait Board {
     fn memory(&self, index: usize) -> Option<Memory>;
     /// The memory set aside for the GPU. There with a limit of 3 or more.
     fn region(&mut self) -> Option<&mut Region>;
+    /// Write what the CPU's caches hold of this memory to memory where it
+    /// differs, and forget it, so that the next read is from memory.
+    fn clean_and_invalidate(&mut self, memory: Ours);
     /// A firmware file, checked. Those that the permitted steps need are
     /// there.
     fn firmware(&self, name: &str) -> Option<&'static [u8]>;
@@ -116,6 +123,39 @@ pub enum Failure {
     MemoryUnknown,
     /// Address of the first changed byte in a guard band.
     GuardChanged(u64),
+    /// A firmware file that should be there.
+    NoFile(&'static str),
+    Netlist(Refusal),
+    NoMemory,
+    /// Another number of GPCs than one.
+    Gpcs(u32),
+    /// The size register of the device table.
+    DeviceTable(u32),
+    DeviceRows(&'static str),
+    /// The rows of the graphics engine.
+    Engine([u32; 3]),
+    /// The graphics engine's clock control.
+    EngineClock(u32),
+    /// Read back after it was written.
+    NotKept {
+        register: Register,
+        wanted: u32,
+        read: u32,
+    },
+    /// Some bits of a register did not change in time.
+    Timeout {
+        register: Register,
+        mask: u32,
+        wanted: u32,
+        last: u32,
+    },
+    /// List and entry: changed in memory since the file was checked.
+    BadEntry(u32, usize),
+    /// Ring error status, that of the GPCs, and bus errors, after they were
+    /// acknowledged.
+    FlagsStay([u32; 3]),
+    RingFault(u32),
+    WritesRefused,
 }
 
 impl fmt::Display for Failure {
@@ -195,6 +235,70 @@ impl fmt::Display for Failure {
                 "a guard band has changed, first at {address:#x}: something wrote outside the \
                  GPU's memory"
             ),
+            Self::NoFile(name) => write!(f, "the firmware file {name} was not read"),
+            Self::Netlist(why) => write!(f, "the netlist file: {why}"),
+            Self::NoMemory => f.write_str("there is no memory set aside for the GPU"),
+            Self::Gpcs(count) => {
+                write!(f, "the GPU has {count} GPCs, and this step knows only one")
+            }
+            Self::DeviceTable(value) => write!(
+                f,
+                "the device table's size register reads {value:#010x}, wanted version {} and 1 \
+                 to {} rows",
+                regs::TABLE_VERSION,
+                regs::TABLE_ROWS_MOST
+            ),
+            Self::DeviceRows(why) => write!(f, "the device table: {why}"),
+            Self::Engine([a, b, c]) => write!(
+                f,
+                "graphics engine 0 has the rows {a:#010x} {b:#010x} {c:#010x}, wanted an engine \
+                 with reset number {}",
+                regs::GRAPHICS_RESET
+            ),
+            Self::EngineClock(value) => write!(
+                f,
+                "the graphics engine's clock is stopped: {:#08x} reads {value:#010x}",
+                regs::ENGINE_CLOCKS.offset()
+            ),
+            Self::NotKept {
+                register,
+                wanted,
+                read,
+            } => write!(
+                f,
+                "{} at {:#08x} reads {read:#x} after a write, wanted {wanted:#x}",
+                register.name(),
+                register.offset()
+            ),
+            Self::Timeout {
+                register,
+                mask,
+                wanted,
+                last,
+            } => write!(
+                f,
+                "{} at {:#08x} did not get there in time: it reads {last:#x}, wanted {wanted:#x} \
+                 in the bits {mask:#x}",
+                register.name(),
+                register.offset()
+            ),
+            Self::BadEntry(list, entry) => write!(
+                f,
+                "list {list}, entry {entry} may not be written: it changed since it was checked"
+            ),
+            Self::FlagsStay([ring, gpcs, bus]) => write!(
+                f,
+                "the error flags cannot be cleared (ring {ring:#x} {gpcs:#x}, bus {bus:#x}): \
+                 refused writes can no longer be seen"
+            ),
+            Self::RingFault(value) => write!(
+                f,
+                "the register ring has a fault, error status {value:#x}, bits {:#x}",
+                regs::RING_FAULTS
+            ),
+            Self::WritesRefused => {
+                f.write_str("the GPU refused a write or had a bus error: see 'refused: yes' above")
+            }
         }
     }
 }
@@ -225,6 +329,21 @@ impl<'a, B: Board> Going<'a, B> {
             return Err(Failure::TimeUp(self.limit_ms));
         }
         Ok(())
+    }
+
+    /// The line before a group of quiet accesses, and what comes before each
+    /// line.
+    pub(super) fn next(&mut self, line: fmt::Arguments<'_>) -> Result<(), Failure> {
+        // May print a heartbeat, so it comes first.
+        self.check()?;
+        self.board.announce(line);
+        Ok(())
+    }
+
+    /// Microseconds since a count of the board's.
+    pub(super) fn since(&mut self, start: u64) -> u64 {
+        let counts = self.board.now().wrapping_sub(start);
+        counts.saturating_mul(1_000_000) / self.board.frequency()
     }
 
     /// Wait without doing anything else. Only for a few milliseconds.
@@ -267,8 +386,7 @@ pub enum LimitError {
     Empty,
     TooLong,
     NotANumber,
-    /// The step, and the last one there is.
-    TooHigh(u32, u32),
+    TooHigh(u32),
 }
 
 impl fmt::Display for LimitError {
@@ -277,8 +395,11 @@ impl fmt::Display for LimitError {
             Self::Empty => f.write_str("it is empty"),
             Self::TooLong => write!(f, "it is longer than {MAX_LIMIT_FILE} bytes"),
             Self::NotANumber => f.write_str("it is not one decimal number"),
-            Self::TooHigh(step, last) => {
-                write!(f, "it says {step}, and this image knows steps up to {last}")
+            Self::TooHigh(step) => {
+                write!(
+                    f,
+                    "it says {step}, and this image knows steps up to {LAST_STEP}"
+                )
             }
         }
     }
@@ -287,10 +408,9 @@ impl fmt::Display for LimitError {
 /// Longest content of the step file. Read one byte more to notice.
 pub const MAX_LIMIT_FILE: usize = 16;
 
-/// The highest permitted step from the content of the step file, for an image
-/// that knows steps up to `last`: [`LAST_STEP`], or one more in a test. White
-/// space around the number is fine: editors add line ends.
-pub fn parse_limit(content: &[u8], last: u32) -> Result<u32, LimitError> {
+/// The highest permitted step from the content of the step file. White space
+/// around the number is fine: editors add line ends.
+pub fn parse_limit(content: &[u8]) -> Result<u32, LimitError> {
     if content.len() > MAX_LIMIT_FILE {
         return Err(LimitError::TooLong);
     }
@@ -307,8 +427,8 @@ pub fn parse_limit(content: &[u8], last: u32) -> Result<u32, LimitError> {
             .saturating_mul(10)
             .saturating_add(u32::from(digit - b'0'));
     }
-    if step > last {
-        return Err(LimitError::TooHigh(step, last));
+    if step > LAST_STEP {
+        return Err(LimitError::TooHigh(step));
     }
     Ok(step)
 }
@@ -319,45 +439,78 @@ pub fn parse_limit(content: &[u8], last: u32) -> Result<u32, LimitError> {
 pub enum End {
     /// The board may run on.
     RunOn,
-    /// Something wrote to memory that is not the GPU's. Switch the board off.
-    SwitchOff,
+    /// Switch the board off, for this reason: something wrote to memory that
+    /// is not the GPU's, or nobody knows what state the GPU is in.
+    SwitchOff(&'static str),
+}
+
+const STRAY_WRITE: End = End::SwitchOff("a write outside the GPU's memory");
+pub(super) const STATE_UNKNOWN: End =
+    End::SwitchOff("a GPU step failed after it had changed the GPU");
+
+/// The GPU after step 2.
+pub(super) struct Identified<R> {
+    pub window: Window<R>,
+    pub gpcs: u32,
 }
 
 /// Do the steps up to `limit`, none after one that failed, and look at the
 /// guard bands after each. Call once, with work accepted.
 pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     let limit = limit.min(LAST_STEP);
+    let mut gpu = None;
     for step in 1..=limit {
-        let result = match step {
-            1 => look(board),
-            _ => count_down(board).and_then(|()| power_and_identify(board)),
+        let run_on = |why| (why, End::RunOn);
+        let result = match (step, gpu.take()) {
+            (1, _) => look(board).map_err(run_on),
+            (_, None) => count_down(board)
+                .and_then(|()| power_and_identify(board))
+                .map(|identified| gpu = Some(identified))
+                .map_err(run_on),
+            (_, Some(identified)) => prepare::prepare(board, identified),
         };
-        if let Err(why) = result {
+        if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
         }
         // Also after a failure.
         if let Err(why) = check_guards(board) {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
-            return End::SwitchOff;
+            board.flush();
+            return STRAY_WRITE;
         }
-        if result.is_err() {
-            board.say(format_args!(
-                "No further GPU access in this boot. The board runs on"
-            ));
-            return End::RunOn;
+        match result {
+            Ok(()) => board.say(format_args!("GPU step {step} of {limit} done")),
+            Err((_, End::RunOn)) => {
+                board.say(format_args!(
+                    "No further GPU access in this boot. The board runs on"
+                ));
+                return End::RunOn;
+            }
+            Err((_, off)) => {
+                board.say(format_args!(
+                    "Nobody knows the GPU's state now. The board switches itself off. This is \
+                     intended"
+                ));
+                board.flush();
+                return off;
+            }
         }
-        board.say(format_args!("GPU step {step} of {limit} done"));
     }
     End::RunOn
 }
 
-/// Whether anything was written beside the GPU's memory. Without such memory
+/// Whether anything was written beside the GPU's memory, looking at memory
+/// and not at the CPU's caches: see [`super::region`]. Without such memory
 /// there is nothing to look at. Takes a few milliseconds.
 pub fn check_guards<B: Board>(board: &mut B) -> Result<(), Failure> {
-    match board.region().map(|region| region.first_change()) {
-        None => return Ok(()),
-        Some(Some(address)) => return Err(Failure::GuardChanged(address)),
-        Some(None) => {}
+    let Some(guards) = board.region().map(|region| region.guards()) else {
+        return Ok(());
+    };
+    for guard in guards {
+        board.clean_and_invalidate(guard);
+    }
+    if let Some(address) = board.region().and_then(|region| region.first_change()) {
+        return Err(Failure::GuardChanged(address));
     }
     board.say(format_args!("guard bands unchanged"));
     Ok(())
@@ -530,7 +683,7 @@ fn start_gpc_clock<B: Board>(
 }
 
 /// Step 2.
-fn power_and_identify<B: Board>(board: &mut B) -> Result<(), Failure> {
+fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers>, Failure> {
     let mut going = Going::new(board, STEP_2_MS);
     let going = &mut going;
     going
@@ -577,7 +730,7 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<(), Failure> {
     going.board.say(format_args!(
         "The GPU stays powered and idle. Nothing runs on it"
     ));
-    Ok(())
+    Ok(Identified { window, gpcs })
 }
 
 /// Returns whether there is a second GPC.

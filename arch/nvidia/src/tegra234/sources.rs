@@ -184,6 +184,38 @@ fn the_comparison_notices_each_kind_of_difference() {
     );
 }
 
+/// The blocks of the register lists, and what none of them may write.
+#[test]
+fn the_register_lists_are_the_two_tables() {
+    let document = document();
+    let (_, section) = document.split_once("### Register lists").unwrap();
+    let (section, _) = section.split_once("\n## ").unwrap();
+    let (lists, denied) = section.split_once("\nNever, ").unwrap();
+    let rows = |text: &str| -> Vec<Vec<u64>> {
+        text.lines()
+            .filter(|line| line.starts_with("| ") && line.contains("0x"))
+            .map(numbers)
+            .collect()
+    };
+    let flat = |blocks: &[regs::Block]| -> Vec<u64> {
+        blocks
+            .iter()
+            .flat_map(|(a, b)| [u64::from(*a), u64::from(*b)])
+            .collect()
+    };
+    let wanted: Vec<_> = regs::LISTS
+        .iter()
+        .map(|list| {
+            let start = [u64::from(list.id), u64::from(list.bytes)];
+            [&start[..], &flat(list.blocks)].concat()
+        })
+        .collect();
+    assert_eq!(rows(lists), wanted);
+    let denied: Vec<_> = rows(denied).iter().map(|row| row[..2].to_vec()).collect();
+    let wanted: Vec<_> = regs::DENIED.iter().map(|block| flat(&[*block])).collect();
+    assert_eq!(denied, wanted);
+}
+
 /// The compiled list of firmware files is the table.
 #[test]
 fn the_firmware_list_is_the_table() {
@@ -213,7 +245,13 @@ fn has_hex(code: &str) -> bool {
 #[test]
 fn numbers_are_only_where_they_are_compared() {
     let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tegra234");
-    let tests = ["regs.rs", "simulator.rs", "sources.rs", "tests.rs"];
+    let tests = [
+        "prepare_tests.rs",
+        "regs.rs",
+        "simulator.rs",
+        "sources.rs",
+        "tests.rs",
+    ];
     let mut looked_at = 0;
     for entry in fs::read_dir(&sources).unwrap() {
         let path = entry.unwrap().path();
@@ -233,8 +271,8 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 8,
-        "access, firmware, lines, mod, node, region, steps, window"
+        looked_at, 10,
+        "access, firmware, lines, mod, netlist, node, prepare, region, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/tegra234/gpu.rs");

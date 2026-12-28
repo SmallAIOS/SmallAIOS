@@ -16,10 +16,19 @@
 //! | `gpu-ring-stuck`, `gpu-ring-fails` | the register ring never finishes, or does not connect |
 //! | `gpu-no-wpr`, `gpu-wpr-heap` | no protected memory; protected memory inside the heap |
 //! | `gpu-window-empty`, `gpu-window-partial` | the window is where QEMU's firmware maps nothing, or only the last five blocks |
-//! | `gpu-prepare` | the step file may say 3: firmware files and memory as for step 3, then steps 1 and 2 |
 //! | `gpu-no-room` | UEFI is asked for the GPU's memory where there is none |
 //! | `gpu-guard@W` | one byte of a guard band changes in step 2: `start`, `before`, `after`, `end` |
 //! | `gpu-wpr-region` | protected memory inside the GPU's own |
+//! | `gpu-table`, `gpu-clock-stopped` | the device table has another reset number for the graphics engine; that engine's clock is stopped |
+//! | `gpu-page` | the memory unit keeps another address than it was given |
+//! | `gpu-stuck` | GPC 0 never comes out of its reset |
+//! | `gpu-refused`, `gpu-flags-stay` | one write of the second list is refused; and its flag cannot be cleared |
+//! | `gpu-busy` | the graphics engine never becomes idle |
+//!
+//! From the reset of the graphics engine on, every other write to it counts as
+//! one of a register list. Their number and a sum over addresses and values
+//! are printed when the kernel waits for the engine to be idle, and the script
+//! compares them with its netlist file.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
 //! their list is `gpu_test_firmware.list`.
@@ -34,12 +43,11 @@ use smallaios_arch_nvidia::tegra234::access::Registers;
 use smallaios_arch_nvidia::tegra234::region::{Region, SIZE};
 use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
 use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
-use smallaios_arch_nvidia::tegra234::LAST_STEP;
 
 use crate::boot_uefi::heap_region;
 use crate::cooling_test::{has, has_parts};
 use crate::mmio::check_device_page;
-use crate::{gpu_window, uart};
+use crate::{cache, gpu_window, uart};
 
 /// What was switched on, by bit: power, GPUSYS, FUSE, a GPC.
 static ON: AtomicU32 = AtomicU32::new(0);
@@ -120,15 +128,6 @@ pub fn window() -> u64 {
 
 pub const FIRMWARE_LIST: &str = include_str!("gpu_test_firmware.list");
 
-/// The highest step the step file may name.
-pub fn last_step() -> u32 {
-    if has("gpu-prepare") {
-        3
-    } else {
-        LAST_STEP
-    }
-}
-
 /// Where the GPU's memory must end. QEMU has nothing below 1 GiB that UEFI
 /// could give away.
 pub fn region_below() -> u64 {
@@ -148,6 +147,7 @@ static REGION: AtomicU64 = AtomicU64::new(0);
 pub fn show_memory(region: Option<&Region>) {
     let Some(region) = region else { return };
     REGION.store(region.base(), Relaxed);
+    try_cache();
     extern "C" {
         /// The first byte of the image, from the linker.
         static __ImageBase: u8;
@@ -182,6 +182,29 @@ pub fn show_memory(region: Option<&Region>) {
         uart::put_hex(address);
         uart::puts("\n");
     }
+}
+
+/// QEMU has no caches, so this shows only that the instructions are allowed,
+/// reach no page that is not mapped, and change nothing.
+fn try_cache() {
+    let bytes: [u8; 1000] = core::array::from_fn(|i| i as u8);
+    let bytes = core::hint::black_box(bytes);
+    let (start, length) = (&raw const bytes as u64, bytes.len() as u64);
+    // SAFETY: a variable of ours, from an address in the middle of a line.
+    unsafe {
+        cache::clean(start + 1, length - 2);
+        cache::clean_and_invalidate(start + 1, length - 2);
+        cache::clean(start, 0);
+    }
+    let same = core::hint::black_box(&bytes)
+        .iter()
+        .enumerate()
+        .all(|(i, byte)| *byte == i as u8);
+    uart::puts(if same {
+        "[test] cache maintenance: content the same\n"
+    } else {
+        "[test] cache maintenance: CONTENT CHANGED\n"
+    });
 }
 
 /// Change one byte in a guard band, if a flag says so.
@@ -230,6 +253,54 @@ pub fn try_partial_window(like: u64) {
     uart::puts("\n");
 }
 
+/// The registers that keep what is written, and what UEFI left in them.
+static KEPT: [(u32, AtomicU32); 7] = [
+    (ENGINES, AtomicU32::new(0x4000_1002)),
+    (GPCS_RESET, AtomicU32::new(1)),
+    (0x1140, AtomicU32::new(0)),
+    (0x10_0C10, AtomicU32::new(0)),
+    (0x10_0CC8, AtomicU32::new(0)),
+    (0x10_0CCC, AtomicU32::new(0)),
+    (0x40_0500, AtomicU32::new(0)),
+];
+const ENGINES: u32 = 0x600;
+const GPCS_RESET: u32 = 0x41_A610;
+
+fn kept(offset: u32) -> Option<&'static AtomicU32> {
+    KEPT.iter()
+        .find(|(known, _)| *known == offset)
+        .map(|(_, value)| value)
+}
+
+/// Writes of the register lists, a sum over them, and the refused address.
+static LIST_WRITES: AtomicU32 = AtomicU32::new(0);
+static LIST_SUM: AtomicU32 = AtomicU32::new(0);
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+
+fn list_write(offset: u32, value: u32) {
+    let sum = [offset, value]
+        .into_iter()
+        .fold(LIST_SUM.load(Relaxed), |sum, word| {
+            (sum ^ word).wrapping_mul(0x0100_0193)
+        });
+    LIST_SUM.store(sum, Relaxed);
+    let before = LIST_WRITES.fetch_add(1, Relaxed);
+    if before == 200 && (has("gpu-refused") || has("gpu-flags-stay")) {
+        REFUSED.store(offset, Relaxed);
+    }
+}
+
+fn show_list_writes() {
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if !SHOWN.swap(true, Relaxed) {
+        uart::puts("[test] list writes: ");
+        uart::put_dec(u64::from(LIST_WRITES.load(Relaxed)));
+        uart::puts(", sum ");
+        uart::put_dec(u64::from(LIST_SUM.load(Relaxed)));
+        uart::puts("\n");
+    }
+}
+
 pub struct Gpu(());
 
 impl Gpu {
@@ -250,6 +321,10 @@ impl Registers for Gpu {
     fn read(&mut self, offset: u32) -> u32 {
         must_be_awake(offset);
         let ring = has("gpu-ring-stuck");
+        if let Some(value) = kept(offset) {
+            let wrong = u32::from(offset == 0x10_0CC8 && has("gpu-page"));
+            return value.load(Relaxed) ^ wrong;
+        }
         match offset {
             0 if has("gpu-chip") => 0xB7A0_00A1,
             0 => 0xB7B0_00A1,
@@ -273,21 +348,56 @@ impl Registers for Gpu {
                 };
                 (start as u32 + if offset == 0x1F_A820 { 0x7E0 } else { 0 }) << 4
             }
+            // A device table with a copy engine and the graphics engine.
+            0x02_24FC => 0x0060_0002,
+            0x02_2800 => 0x9300_0000,
+            0x02_2804 => 0x4000_0002,
+            0x02_280C => 0x8000_0000,
+            0x02_2810 if has("gpu-table") => 0xC000_000B,
+            0x02_2810 => 0xC000_000C,
+            0x02_2814 => 1,
+            0x02_0200 if has("gpu-clock-stopped") => 2,
+            0x12_006C | 0x10_0EC0 | 0x10_0800 => 4,
+            0x12_005C => u32::from(REFUSED.load(Relaxed) != 0),
+            0x12_4120 => REFUSED.load(Relaxed),
+            0x12_412C => 0xBAD0_0F01,
+            // The fences read whatever they like.
+            0x12_21FC | 0x12_41FC => u32::MAX,
+            0x50_2610 => u32::from(!has("gpu-stuck")),
+            0x40_0700 => {
+                show_list_writes();
+                u32::from(has("gpu-busy"))
+            }
             _ => 0,
         }
     }
 
-    fn write(&mut self, offset: u32, _: u32) {
+    fn write(&mut self, offset: u32, value: u32) {
         must_be_awake(offset);
+        if let Some(register) = kept(offset) {
+            register.store(value, Relaxed);
+        } else if (0x40_0000..0x50_0000).contains(&offset) {
+            list_write(offset, value);
+        } else if (offset, value) == (0x12_004C, 2) && !has("gpu-flags-stay") {
+            REFUSED.store(0, Relaxed);
+        }
     }
 }
 
 /// The real chip would stop here without a word.
 fn must_be_awake(offset: u32) {
     let needed = match offset {
-        0x50_2608 => POWER | GPUSYS | GPC,
+        0x40_0000..0x60_0000 => POWER | GPUSYS | GPC,
         _ => POWER | GPUSYS,
     };
+    let runs = |register, bit| kept(register).is_some_and(|v| v.load(Relaxed) & bit != 0);
+    let held = needed & GPC != 0
+        && !matches!(offset, GPCS_RESET | 0x50_2610)
+        && !(runs(ENGINES, 1 << 12) && runs(GPCS_RESET, 1));
+    if held {
+        uart::puts("[test] GPU REGISTER WITHOUT POWER OR CLOCK: IN RESET\n");
+        panic!("the chip would stop");
+    }
     if ON.load(Relaxed) & needed != needed {
         uart::puts("[test] GPU REGISTER WITHOUT POWER OR CLOCK\n");
         panic!("the chip would stop");

@@ -192,9 +192,17 @@ fn step_1_only_asks() {
 }
 
 #[test]
-fn a_limit_beyond_the_image_changes_nothing_more() {
-    let board = go(Orin::new(), 99);
-    assert!(board.text().ends_with("GPU step 2 of 2 done"));
+fn without_its_memory_and_files_step_3_ends_at_once() {
+    // A limit beyond the image is the image's own.
+    for limit in [3, 99] {
+        let board = go(Orin::new(), limit);
+        has(&board, "GPU step 2 of 3 done");
+        has(
+            &board,
+            "GPU step 3 of 3 FAILED: the firmware file NETC_img_prod_encrypted.bin was not",
+        );
+        assert_eq!(accesses(&board), 17);
+    }
 }
 
 #[test]
@@ -533,7 +541,7 @@ const READ_BY_STEP_2: [(u32, usize); 12] = [
 #[test]
 fn a_register_that_does_not_answer_ends_it() {
     for (offset, count) in &READ_BY_STEP_2[..11] {
-        for value in [u32::MAX, 0xbadf_0000, 0xbadf_1201, 0xbadf_ffff] {
+        for value in [u32::MAX, 0xbadf_0000, 0xbadf_1201, 0xbadf_ffff, 0xbad0_0100] {
             let board = go(Orin::new().value(*offset, value), 2);
             failed(&board, 2, "");
             has(
@@ -856,18 +864,16 @@ fn the_limit_is_a_plain_number_this_image_knows() {
         (b"2.0", Err(LimitError::NotANumber)),
         (b"\xef\xbb\xbf2", Err(LimitError::NotANumber)),
         (b"\xff\xfe2\0", Err(LimitError::NotANumber)),
-        (b"3", Err(LimitError::TooHigh(3, 2))),
-        (b"99", Err(LimitError::TooHigh(99, 2))),
-        (b"4294967298", Err(LimitError::TooHigh(u32::MAX, 2))),
+        (b"3", Ok(3)),
+        (b"4", Err(LimitError::TooHigh(4))),
+        (b"99", Err(LimitError::TooHigh(99))),
+        (b"4294967298", Err(LimitError::TooHigh(u32::MAX))),
         (b"0000000000000002", Ok(2)),
         (b"00000000000000002", Err(LimitError::TooLong)),
         (b"2                ", Err(LimitError::TooLong)),
     ] {
-        assert_eq!(parse_limit(content, 2), wanted, "{content:?}");
+        assert_eq!(parse_limit(content), wanted, "{content:?}");
     }
-    // An image that knows one step more.
-    assert_eq!(parse_limit(b"3", 3), Ok(3));
-    assert_eq!(parse_limit(b"4", 3), Err(LimitError::TooHigh(4, 3)));
 }
 
 #[test]
@@ -891,7 +897,10 @@ fn a_write_beside_the_gpus_memory_ends_everything() {
     let mut next = Orin::new();
     next.region = board.region.take();
     next.stray_write = Some(after + 5);
-    assert_eq!(run(&mut next, 2), End::SwitchOff);
+    assert_eq!(
+        run(&mut next, 2),
+        End::SwitchOff("a write outside the GPU's memory")
+    );
     has(&next, "GPU step 1 of 2 done");
     let last = format!("GPU step 2 of 2 FAILED: {}: something", changed(&next));
     assert!(next.text().lines().last().unwrap().starts_with(&last));
@@ -901,9 +910,13 @@ fn a_write_beside_the_gpus_memory_ends_everything() {
     let mut both = Orin::new().value(0, 0);
     both.region = next.region.take();
     // Undo the first write, and change the other guard.
+    // SAFETY: in `_memory`, which outlives the region.
     unsafe { *((after + 5) as *mut u8) ^= 1 };
     both.stray_write = Some(both.region.as_ref().unwrap().span().0);
-    assert_eq!(run(&mut both, 2), End::SwitchOff);
+    assert_eq!(
+        run(&mut both, 2),
+        End::SwitchOff("a write outside the GPU's memory")
+    );
     has(&both, "GPU step 2 of 2 FAILED: unexpected chip");
     has(&both, &changed(&both));
 }

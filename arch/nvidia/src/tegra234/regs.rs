@@ -33,8 +33,10 @@ smallaios_kernel::sourced! {
     WPR_MASK: u32 = 0xfff_ffff;
     WPR_UNIT_SHIFT: u32 = 12;
 
-    /// The upper half of what a register reads that does not exist.
+    /// The upper half of what a register reads that does not exist or may not
+    /// be read, and of what the bus says when nobody answers.
     NO_REGISTER: u32 = 0xbadf;
+    NO_ANSWER: u32 = 0xbad0;
 
     /// The memory for the GPU, see [`super::region`].
     REGION_MIB: u64 = 64;
@@ -42,7 +44,199 @@ smallaios_kernel::sourced! {
     GUARD_MIB: u64 = 1;
     /// Nothing of it lies at or above this address.
     REGION_BELOW: u64 = 0x2_8000_0000;
+
+    /// The kinds of bus error to record, for [`BUS_ERRORS_ON`].
+    BUS_ERROR_KINDS: u32 = 0x9c00_01fc;
+
+    /// Fields of [`DEVICE_TABLE`].
+    TABLE_VERSION_MASK: u32 = 0xf;
+    TABLE_VERSION: u32 = 2;
+    TABLE_ROWS_SHIFT: u32 = 20;
+    TABLE_ROWS_MOST: u32 = 256;
+    /// A device has several rows. In each: another one follows.
+    ROW_MORE_BIT: u32 = 31;
+    DEVICE_ROWS_MOST: u32 = 3;
+    /// In a device's first row. Graphics engines are type 0.
+    DEVICE_TYPE_SHIFT: u32 = 24;
+    DEVICE_TYPE_MASK: u32 = 0x7f;
+    DEVICE_GRAPHICS: u32 = 0;
+    DEVICE_NUMBER_SHIFT: u32 = 16;
+    DEVICE_NUMBER_MASK: u32 = 0xff;
+    /// In its second.
+    DEVICE_IS_ENGINE_BIT: u32 = 30;
+    DEVICE_RESET_MASK: u32 = 0xff;
+    /// The graphics engine's bit in [`ENGINES_ON`].
+    GRAPHICS_RESET: u32 = 12;
+
+    /// How many engines [`ENGINE_CLOCKS`] has a register for, which one is
+    /// the graphics engine's, and what its state "stopped" is.
+    ENGINE_CLOCK_SLOTS: u32 = 6;
+    GRAPHICS_CLOCK_SLOT: u32 = 0;
+    ENGINE_CLOCK_MASK: u32 = 3;
+    ENGINE_CLOCK_STOPPED: u32 = 2;
+
+    /// The number of cache slices, in three registers.
+    SLICES_MASK: u32 = 0x1f;
+
+    /// How the memory unit takes the address of a page.
+    FLUSH_PAGE_SHIFT: u32 = 8;
+    DEBUG_PAGE_SHIFT: u32 = 12;
+    DEBUG_PAGE_FIELD: u32 = 4;
+    /// In system memory, and not through the CPU's caches.
+    DEBUG_PAGE_IN_MEMORY: u32 = 3;
+
+    /// For [`GPCS_RESET`], and the bit of [`GPC0_RESET`].
+    GPCS_HOLD: u32 = 0;
+    GPCS_RELEASE: u32 = 1;
+    GPC_RUNS: u32 = 1;
+    GPCS_HOLD_US: u64 = 20;
+
+    /// Channels and semaphores may reach the graphics engine.
+    CHANNEL_ACCESS: u32 = 0x1_0001;
+    /// In [`FECS_MEMORY`] and [`GPCCS_MEMORY`]: data and code still being
+    /// cleared.
+    MEMORY_CLEARING: u32 = 6;
+    GRAPHICS_BUSY: u32 = 1;
+
+    /// How often to look in a wait of step 3, and with what pause.
+    ROUND_US: u64 = 100;
+    ENGINE_ROUNDS: u32 = 100;
+    GPC_ROUNDS: u32 = 10;
+    CLEARING_ROUNDS: u32 = 500;
+    IDLE_MS: u64 = 1000;
+
+    /// In [`RING_ERROR`]: faults of the ring itself, and a refused write in
+    /// the system part. In [`RING_ERROR_GPCS`]: a refused write in GPC 0.
+    RING_FAULTS: u32 = 0x1f;
+    REFUSED_SYS_BIT: u32 = 8;
+    REFUSED_GPC0_BIT: u32 = 0;
+    /// Written to [`RING_COMMAND`] to clear both.
+    RING_COMMAND_MASK: u32 = 0x3f;
+    RING_ACKNOWLEDGE: u32 = 2;
+    ACKNOWLEDGE_ROUNDS: u32 = 100;
+    ACKNOWLEDGE_ROUND_US: u64 = 20;
+
+    /// The netlist file: length, version, number of regions, and which region
+    /// numbers, by bit.
+    NETLIST_BYTES: u64 = 136_048;
+    NETLIST_VERSION: u32 = 0;
+    NETLIST_REGIONS: u32 = 49;
+    NETLIST_IDS: u64 = 0x6ff_3ffd_f7f7_f8bf;
+    /// Those that consist of single words, and those of pairs. All others are
+    /// of three words.
+    NETLIST_WORD_IDS: u64 = 0x7_800f;
+    NETLIST_PAIR_IDS: u64 = 0xf_0000_1000_0090;
+    /// Bytes of its header, of a row of its table (number, size, offset), and
+    /// of an entry of a register list (address, value).
+    NETLIST_HEADER: u64 = 8;
+    NETLIST_ROW: u64 = 12;
+    NETLIST_ENTRY: u64 = 8;
+    NETLIST_ALIGN: u64 = 8;
 }
+
+/// First and last address of some registers.
+pub type Block = (u32, u32);
+
+/// A region of the netlist file that is a list of registers to write.
+#[derive(Debug, PartialEq, Eq)]
+pub struct List {
+    pub id: u32,
+    pub bytes: u32,
+    /// Its addresses lie in here.
+    pub blocks: &'static [Block],
+}
+
+/// The lists, in the order in which they are written.
+pub const LISTS: [List; 4] = [
+    List {
+        id: 48,
+        bytes: 1064,
+        blocks: &[
+            (0x400080, 0x40009f),
+            (0x400120, 0x40014f),
+            (0x404000, 0x4041ff),
+            (0x404490, 0x4046ff),
+            (0x405b00, 0x405bff),
+            (0x407000, 0x4070ff),
+            (0x40a200, 0x40a2ff),
+            (0x40a700, 0x40a8ff),
+            (0x418c00, 0x418cff),
+            (0x419000, 0x4190ff),
+            (0x419a00, 0x419cff),
+            (0x419e00, 0x419eff),
+        ],
+    },
+    List {
+        id: 49,
+        bytes: 2960,
+        blocks: &[
+            (0x405800, 0x405aff),
+            (0x406000, 0x4060ff),
+            (0x406400, 0x4064ff),
+            (0x407800, 0x4078ff),
+            (0x408000, 0x4080ff),
+            (0x418000, 0x4181ff),
+            (0x418380, 0x4184ff),
+            (0x418600, 0x41887f),
+            (0x4188c0, 0x4189ff),
+            (0x418b00, 0x418fff),
+            (0x419800, 0x4198ff),
+            (0x41bc00, 0x41bcff),
+            (0x41be00, 0x41bfff),
+        ],
+    },
+    List {
+        id: 50,
+        bytes: 600,
+        blocks: &[
+            (0x400100, 0x400103),
+            (0x400144, 0x400147),
+            (0x404500, 0x4045ff),
+            (0x40a200, 0x40a2ff),
+            (0x40a800, 0x40a8ff),
+            (0x419900, 0x4199ff),
+            (0x419b00, 0x419bff),
+            (0x481b00, 0x481bff),
+        ],
+    },
+    List {
+        id: 51,
+        bytes: 32,
+        blocks: &[
+            (0x418100, 0x4181ff),
+            (0x418900, 0x4189ff),
+            (0x419800, 0x4198ff),
+        ],
+    },
+];
+
+/// No list may write here, whatever its blocks say. The single registers are
+/// those that hold an address or size of memory, as far as NVIDIA's header
+/// names them.
+pub const DENIED: &[Block] = &[
+    (0x000000, 0x3fffff),
+    (0x500000, 0xffffff),
+    (0x400200, 0x40020f),
+    (0x400500, 0x400507),
+    (0x404488, 0x40448f),
+    (0x409000, 0x409fff),
+    (0x4182c0, 0x41833f),
+    (0x418880, 0x4188bf),
+    (0x41a000, 0x41afff),
+    (0x408004, 0x408007),
+    (0x40800c, 0x40800f),
+    (0x408070, 0x408073),
+    (0x4181d8, 0x4181db),
+    (0x4181dc, 0x4181df),
+    (0x418810, 0x418813),
+    (0x418e24, 0x418e27),
+    (0x419004, 0x419007),
+    (0x419034, 0x419037),
+    (0x419848, 0x41984b),
+    (0x419c2c, 0x419c2f),
+    (0x419e00, 0x419e03),
+    (0x419e04, 0x419e07),
+];
 
 pub const WINDOW_SIZE: u64 = WINDOW_MIB << 20;
 
@@ -55,6 +249,14 @@ pub enum Unit {
     Ring,
     Gpc0,
     MemoryUnit,
+    Bus,
+    Engines,
+    DeviceTable,
+    EngineClocks,
+    Gpcs,
+    Graphics,
+    Fecs,
+    Gpccs,
 }
 
 impl Unit {
@@ -66,6 +268,14 @@ impl Unit {
             Self::Ring => "register ring",
             Self::Gpc0 => "GPC 0",
             Self::MemoryUnit => "memory unit",
+            Self::Bus => "bus",
+            Self::Engines => "engine switches",
+            Self::DeviceTable => "device table",
+            Self::EngineClocks => "engine clocks",
+            Self::Gpcs => "all GPCs",
+            Self::Graphics => "graphics engine",
+            Self::Fecs => "FECS",
+            Self::Gpccs => "GPCCS",
         }
     }
 }
@@ -76,15 +286,21 @@ pub enum Use {
     Read,
     Write,
     Both,
+    /// Read, and written only with the address of a page of the GPU's memory,
+    /// in one of two forms.
+    FlushPage,
+    DebugPage,
 }
 
-/// A register. The fields are private, so this file defines all there are.
+/// A register, or a row of them that differ only in their number. The fields
+/// are private, so this file defines all there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Register {
     name: &'static str,
     offset: u32,
     unit: Unit,
     allowed: Use,
+    rows: u32,
 }
 
 impl Register {
@@ -101,7 +317,23 @@ impl Register {
         !matches!(self.allowed, Use::Write)
     }
     pub const fn may_write(&self) -> bool {
-        !matches!(self.allowed, Use::Read)
+        matches!(self.allowed, Use::Write | Use::Both)
+    }
+    pub const fn allowed(&self) -> Use {
+        self.allowed
+    }
+    /// One register of a row.
+    pub fn row(&self, index: u32) -> Option<Self> {
+        (index < self.rows).then(|| Self {
+            offset: self.offset + 4 * index,
+            rows: 1,
+            ..*self
+        })
+    }
+    /// Whether `other` is this register or one of this row.
+    pub fn covers(&self, other: &Self) -> bool {
+        let index = other.offset.wrapping_sub(self.offset) / 4;
+        self == other || self.row(index).as_ref() == Some(other)
     }
 
     #[cfg(test)]
@@ -111,17 +343,29 @@ impl Register {
             offset,
             unit: Unit::Fuses,
             allowed,
+            rows: 1,
         }
     }
 }
 
+macro_rules! rows {
+    () => {
+        1
+    };
+    ($rows:expr) => {
+        $rows
+    };
+}
+
 macro_rules! registers {
-    ($($(#[$doc:meta])* $name:ident: $unit:ident, $allowed:ident, $text:literal = $offset:literal;)*) => {
+    ($($(#[$doc:meta])* $name:ident: $unit:ident, $allowed:ident, $text:literal
+        = $offset:literal $(, $rows:expr)?;)*) => {
         $($(#[$doc])* pub const $name: Register = Register {
             name: $text,
             offset: $offset,
             unit: Unit::$unit,
             allowed: Use::$allowed,
+            rows: rows!($($rows)?),
         };)*
         /// Name and offset of every register above.
         pub const REGISTERS: &[(&str, u64)] = &[$((stringify!($name), $offset)),*];
@@ -146,6 +390,42 @@ registers! {
     GPC0_UNITS: Gpc0, Read, "units of GPC 0" = 0x502608;
     WPR1_START: MemoryUnit, Read, "protected memory start" = 0x1fa81c;
     WPR1_END: MemoryUnit, Read, "protected memory end" = 0x1fa820;
+
+    // From step 3 on.
+    DEVICE_TABLE: DeviceTable, Read, "device table size" = 0x0224fc;
+    DEVICE_ROWS: DeviceTable, Read, "device table row" = 0x022800, TABLE_ROWS_MOST;
+    /// One bit for each GPC that refused a write.
+    RING_ERROR_GPCS: Ring, Read, "ring error status of the GPCs" = 0x12005c;
+    RING_SLICES: Ring, Read, "ring's count of cache slices" = 0x12006c;
+    /// To clear a bit, write it back.
+    BUS_ERRORS: Bus, Both, "bus errors" = 0x001100;
+    BUS_ERRORS_ON: Bus, Both, "bus error enables" = 0x001140;
+    /// Only looked at.
+    UNITS_ON: Engines, Read, "unit enables" = 0x000200;
+    /// One bit for each engine that is out of reset. Not all are ours.
+    ENGINES_ON: Engines, Both, "engine enables" = 0x000600;
+    ENGINE_CLOCKS: EngineClocks, Read, "engine clock control" = 0x020200, ENGINE_CLOCK_SLOTS;
+    /// The GPU writes to this page whenever it flushes its cache.
+    FLUSH_PAGE: MemoryUnit, FlushPage, "flush page" = 0x100c10;
+    DEBUG_WRITE_PAGE: MemoryUnit, DebugPage, "debug page for writes" = 0x100cc8;
+    DEBUG_READ_PAGE: MemoryUnit, DebugPage, "debug page for reads" = 0x100ccc;
+    HUB_SLICES: MemoryUnit, Read, "hub's count of cache slices" = 0x100800;
+    MMU_SLICES: MemoryUnit, Read, "memory unit's count of cache slices" = 0x100ec0;
+    GPCS_RESET: Gpcs, Both, "reset of all GPCs" = 0x41a610;
+    GPC0_RESET: Gpc0, Read, "reset of GPC 0" = 0x502610;
+    FECS_MEMORY: Fecs, Read, "FECS memory state" = 0x40910c;
+    GPCCS_MEMORY: Gpccs, Read, "GPCCS memory state" = 0x41a10c;
+    GR_CHANNEL_ACCESS: Graphics, Both, "channel access" = 0x400500;
+    GR_STATUS: Graphics, Read, "graphics engine status" = 0x400700;
+    /// Reading a fence waits for all writes before it. What it reads means
+    /// nothing.
+    FENCE_SYS: Ring, Read, "fence of the system part" = 0x1221fc;
+    FENCE_GPCS: Ring, Read, "fence of the GPCs" = 0x1241fc;
+    /// Only after a refused write.
+    REFUSED_SYS_ADDRESS: Ring, Read, "refused address, system part" = 0x122120;
+    REFUSED_SYS_CODE: Ring, Read, "refusal code, system part" = 0x12212c;
+    REFUSED_GPC0_ADDRESS: Ring, Read, "refused address, GPC 0" = 0x124120;
+    REFUSED_GPC0_CODE: Ring, Read, "refusal code, GPC 0" = 0x12412c;
 }
 
 /// All that step 2 may touch.
@@ -164,4 +444,36 @@ pub const STEP_2: &[Register] = &[
     GPC0_UNITS,
     WPR1_START,
     WPR1_END,
+];
+
+/// All that step 3 may touch, the register lists apart.
+pub const STEP_3: &[Register] = &[
+    DEVICE_TABLE,
+    DEVICE_ROWS,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    RING_SLICES,
+    BUS_ERRORS,
+    BUS_ERRORS_ON,
+    UNITS_ON,
+    ENGINES_ON,
+    ENGINE_CLOCKS,
+    FLUSH_PAGE,
+    DEBUG_WRITE_PAGE,
+    DEBUG_READ_PAGE,
+    HUB_SLICES,
+    MMU_SLICES,
+    GPCS_RESET,
+    GPC0_RESET,
+    FECS_MEMORY,
+    GPCCS_MEMORY,
+    GR_CHANNEL_ACCESS,
+    GR_STATUS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
 ];

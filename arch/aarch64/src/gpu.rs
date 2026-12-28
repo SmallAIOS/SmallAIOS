@@ -16,7 +16,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
-use smallaios_arch_nvidia::tegra234::region::Region;
+use smallaios_arch_nvidia::tegra234::region::{Ours, Region};
 use smallaios_arch_nvidia::tegra234::steps::MAX_LIMIT_FILE;
 use smallaios_arch_nvidia::tegra234::{self, Board, End, Memory};
 use smallaios_kernel::fdt::Fdt;
@@ -26,7 +26,7 @@ use smallaios_kernel::work_gate::{self, Reason, Work};
 use crate::cooling::{self, counter, frequency};
 use crate::uefi::{Handle, Status, SystemTable};
 use crate::uefi_files::{CallError, Opened};
-use crate::{boot_uefi, gpu_prepare, gpu_window, heat, platform, tick, uart};
+use crate::{boot_uefi, cache, gpu_prepare, gpu_window, heat, platform, tick, uart};
 
 #[cfg(feature = "cooling-test")]
 pub(crate) use crate::gpu_test as hardware;
@@ -104,7 +104,7 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
             return;
         }
     };
-    match tegra234::parse_limit(&buffer[..length], hardware::last_step()) {
+    match tegra234::parse_limit(&buffer[..length]) {
         Ok(0) => say(format_args!("Step limit 0, the GPU stays untouched")),
         Ok(limit) => {
             say(format_args!("Step limit {limit}, from \\gpu\\step.txt"));
@@ -119,8 +119,8 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 }
 
 /// Do the permitted steps. Call once, with the fan and the timer running.
-/// Returns whatever happens, unless something wrote where it should not: then
-/// the board is switched off.
+/// Returns, unless something wrote where it should not or a step failed after
+/// it had changed the GPU: then the board is switched off.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
     if limit == 0 {
@@ -151,7 +151,7 @@ pub fn run() {
     crate::gpu_test::show_memory(board.region.as_ref());
     match tegra234::run(&mut board, limit) {
         End::RunOn => {}
-        End::SwitchOff => cooling::power_off("a write outside the GPU's memory"),
+        End::SwitchOff(why) => cooling::power_off(why),
     }
 }
 
@@ -242,6 +242,12 @@ impl Board for Orin {
         self.region.as_mut()
     }
 
+    fn clean_and_invalidate(&mut self, memory: Ours) {
+        // SAFETY: only `Region` makes an `Ours`, of memory that UEFI gave us
+        // for the GPU and that the kernel reads itself: so it is mapped.
+        unsafe { cache::clean_and_invalidate(memory.start(), memory.length()) };
+    }
+
     fn firmware(&self, name: &str) -> Option<&'static [u8]> {
         gpu_prepare::firmware(name)
     }
@@ -274,18 +280,13 @@ impl Board for Orin {
 /// The real registers.
 #[cfg(not(feature = "cooling-test"))]
 pub(crate) mod orin {
-    use smallaios_arch_nvidia::tegra234::{self, access::Registers, firmware, regs};
+    use smallaios_arch_nvidia::tegra234::{access::Registers, firmware, regs};
 
     pub fn window() -> u64 {
         regs::WINDOW_BASE
     }
 
     pub const FIRMWARE_LIST: &str = firmware::LIST;
-
-    /// The highest step the step file may name.
-    pub const fn last_step() -> u32 {
-        tegra234::LAST_STEP
-    }
 
     /// Nothing of the GPU's memory lies at or above this address.
     pub const fn region_below() -> u64 {

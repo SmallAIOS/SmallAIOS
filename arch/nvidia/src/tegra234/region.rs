@@ -9,15 +9,19 @@
 //! freed nor cloned, and a piece is handed out once.
 //!
 //! The guards hold a pattern that depends on the address. A change means that
-//! something wrote where it should not. No change proves nothing, all the
-//! more since the CPU looks through its caches: once the GPU writes memory,
-//! the caller must invalidate the guards' cache lines before each check.
-//! There are no functions for that yet (task 3.2).
+//! something wrote where it should not. No change proves nothing.
+//!
+//! The CPU looks through its caches, and may see its own old copy of memory
+//! that the GPU changed. So `steps::check_guards` cleans and invalidates the
+//! guards' lines before it looks. That never writes over what the GPU did:
+//! only a line that the CPU changed is written, the CPU changes the guards
+//! once, in [`Region::new`], and the first check, after step 1, writes those
+//! lines out long before the GPU gets an address. From then on they are clean.
 
 use super::regs;
 
 const MIB: u64 = 1 << 20;
-const PAGE: u64 = 4096;
+pub(super) const PAGE: u64 = 4096;
 pub const SIZE: u64 = regs::REGION_MIB * MIB;
 const GUARD: u64 = regs::GUARD_MIB * MIB;
 const ALIGN: u64 = regs::REGION_ALIGN_MIB * MIB;
@@ -81,7 +85,30 @@ pub struct Piece {
     length: u64,
 }
 
+/// Memory of this module's, so mapped as ordinary memory: what cache
+/// maintenance is done for. Says nothing about whether the GPU may have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ours {
+    start: u64,
+    length: u64,
+}
+
+impl Ours {
+    pub const fn start(&self) -> u64 {
+        self.start
+    }
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+}
+
 impl Piece {
+    pub const fn memory(&self) -> Ours {
+        Ours {
+            start: self.address,
+            length: self.length,
+        }
+    }
     pub const fn address(&self) -> u64 {
         self.address
     }
@@ -135,7 +162,16 @@ impl Region {
         (self.layout.start, self.layout.end)
     }
 
-    /// Address of the first byte in a guard that has changed.
+    /// The two guards.
+    pub fn guards(&self) -> [Ours; 2] {
+        self.layout.guards().map(|(start, end)| Ours {
+            start,
+            length: end - start,
+        })
+    }
+
+    /// Address of the first byte in a guard that has changed, as the CPU sees
+    /// it: clean and invalidate the guards first.
     pub fn first_change(&self) -> Option<u64> {
         for (start, end) in self.layout.guards() {
             for address in (start..end).step_by(8) {
@@ -197,6 +233,56 @@ pub(super) mod tests {
         let layout = Layout::new(start + shift, ASK, u64::MAX).unwrap();
         // SAFETY: inside `memory`, which nothing else uses.
         (unsafe { Region::prepare(layout) }, memory)
+    }
+
+    /// Memory of this process below the limit, where the real region lies, so
+    /// that its addresses fit the GPU's registers. Never given back.
+    #[cfg(unix)]
+    pub struct Low(u64);
+
+    #[cfg(unix)]
+    impl Low {
+        pub fn new() -> Self {
+            extern crate std;
+            use core::ffi::{c_int, c_long, c_void};
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            extern "C" {
+                // From the C library that `std` is linked with.
+                fn mmap(
+                    at: *mut c_void,
+                    length: usize,
+                    protection: c_int,
+                    flags: c_int,
+                    file: c_int,
+                    offset: c_long,
+                ) -> *mut c_void;
+            }
+            /// Private memory without a file.
+            const FLAGS: c_int = if cfg!(target_os = "linux") {
+                0x22
+            } else {
+                0x1002
+            };
+            static NEXT: AtomicU64 = AtomicU64::new(0x1_8000_0000);
+            loop {
+                let wish = NEXT.fetch_add(2 * SIZE, Relaxed);
+                assert!(wish + ASK <= regs::REGION_BELOW, "no room below the limit");
+                // SAFETY: asks for new memory. The address is only a wish.
+                let got = unsafe { mmap(wish as *mut c_void, ASK as usize, 3, FLAGS, -1, 0) };
+                if Region::check(got as u64, ASK).is_ok() {
+                    return Self(got as u64);
+                }
+            }
+        }
+
+        /// The memory as a new region.
+        ///
+        /// # Safety
+        /// No other region from this memory may be in use.
+        pub unsafe fn region(&self) -> Region {
+            // SAFETY: mapped above for ever, and as the caller promises.
+            unsafe { Region::new(self.0, ASK) }.unwrap()
+        }
     }
 
     #[test]

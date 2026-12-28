@@ -7,7 +7,14 @@
 //!
 //! The power controller sits behind the kernel's real client, which the
 //! simulated temperature monitor shares. Touching a register without its
-//! power or clock panics, as the real chip would stop.
+//! power or clock panics, as the real chip would stop. So does touching the
+//! graphics engine or its GPC while it is in reset or its clock is stopped,
+//! and giving the GPU an address that is not a cleaned page of its memory.
+//!
+//! What it models because a driver may get it wrong: writes are posted, so a
+//! refusal shows only after a fence was read; an error flag stays set, one
+//! for each part; and the CPU sees what the GPU wrote to memory only after it
+//! has invalidated its caches.
 
 use alloc::{
     format,
@@ -26,7 +33,7 @@ use smallaios_kernel::tegra234::bpmp::{
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
-use super::region::Region;
+use super::region::{Ours, Region};
 use super::steps::{Board, Memory};
 use super::window;
 
@@ -42,6 +49,8 @@ pub enum Event {
     Read(u32),
     Wrote(u32, u32),
     Mapped,
+    /// Cleaned and invalidated: start and length.
+    Cleaned(u64, u64),
     Announced(String),
     Said(String),
     /// Waited for the serial port.
@@ -64,6 +73,30 @@ pub enum Treatment {
     AnswerOn([u32; 2]),
 }
 
+/// How many reads each thing takes until it shows. `u32::MAX`: for ever.
+#[derive(Debug, Clone, Copy)]
+pub struct Delays {
+    pub engine_off: u32,
+    pub engine_on: u32,
+    pub gpc: u32,
+    /// FECS, GPCCS: until it answers, until its data is cleared, and its code.
+    pub answers: [u32; 2],
+    pub data: [u32; 2],
+    pub code: [u32; 2],
+    pub idle: u32,
+    pub acknowledge: u32,
+}
+
+/// Error flags: ring, ring for the GPCs, bus.
+pub type Flags = [u32; 3];
+
+/// Whether this read is one of those that have not got there yet.
+fn waits(left: &mut u32) -> bool {
+    let waits = *left > 0;
+    *left -= u32::from(waits && *left != u32::MAX);
+    waits
+}
+
 pub struct Chip {
     pub time: u64,
     pub events: Vec<Event>,
@@ -81,6 +114,42 @@ pub struct Chip {
     /// GPC clocks, and the rate each had when it was switched on.
     pub gpcs_started_at: Vec<(u32, u64)>,
     ring_started: bool,
+    /// Rows of the device table.
+    pub devices: Vec<u32>,
+    pub delays: Delays,
+    /// Bits of 0x600, and others in it that change with each write.
+    pub engines: u32,
+    pub others_change: u32,
+    gpc_held_since: Option<u64>,
+    /// The reset is over, and FECS and GPCCS have answered since.
+    was_reset: bool,
+    answered: [bool; 2],
+    channel_access: u32,
+    /// Writes to these addresses are refused, with these flags.
+    pub refuse: Vec<(u32, Flags)>,
+    /// Refused, but not reported yet: one fence for the system part and the
+    /// bus, one for the GPCs.
+    posted: Flags,
+    acknowledging: u32,
+    refused_address: [u32; 2],
+    pub flags: Flags,
+    /// Flags that the reset sets, and those that nothing clears.
+    pub flags_by_reset: Flags,
+    pub flags_stay: Flags,
+    /// Registers that read back with these bits changed once written.
+    pub keeps_wrong: Vec<(u32, u32)>,
+    kept: Vec<(u32, u32)>,
+    /// This read, counted from the first of all, gives this value.
+    pub bad_read: Option<(usize, u32)>,
+    pub reads: usize,
+    /// The GPU's memory with its guards, and what of it was cleaned.
+    span: (u64, u64),
+    cleaned: Vec<(u64, u64)>,
+    pages: Vec<u64>,
+    /// The GPU writes to this address at that access, counted from the first
+    /// of all. The CPU does not see it at once.
+    pub stray: Option<(usize, u64)>,
+    strayed: Vec<u64>,
     // The shared pages of the channel.
     send: [u32; 64],
     receive: [u32; 64],
@@ -100,12 +169,174 @@ impl Chip {
             0x82_0684 | 0x82_1040 => 0,
             0x82_0c1c => 2,
             0x12_0050 => 1,
-            0x12_0058 => 0,
+            0x12_0058 => self.flags[0],
+            0x12_005c => self.flags[1],
+            0x1100 => self.flags[2],
+            0x02_24fc => (self.devices.len() as u32) << 20 | 2,
+            0x02_2800..0x02_2c00 => self.devices[(offset as usize - 0x02_2800) / 4],
+            0x200 => 0x5000_0020,
+            0x02_0200 => 0x000a_2601,
+            0x02_0204..0x02_0218 => 0x000a_2610,
+            0x12_006c | 0x10_0ec0 => 4,
+            // Another field above the last 5 bits.
+            0x10_0800 => 0x0200_0004,
+            // As UEFI may have left them.
+            0x10_0c10 | 0x10_0cc8 | 0x10_0ccc | 0x1140 => 0,
+            0x40_0500 => self.channel_access,
+            0x12_2120 => self.refused_address[0],
+            0x12_4120 => self.refused_address[1],
+            0x12_212c | 0x12_412c => 0xbadf_4100,
+            // Nobody says what a fence reads.
+            0x12_21fc | 0x12_41fc => 0xbadf_5040,
+            // Neither for this one while it is held in reset.
+            0x41_a610 if self.gpc_held_since.is_some() => 0xbadf_1201,
+            0x41_a610 => 1,
             0x50_2608 => 4,
             // 0x4_7f00_0000 and 0x7e0000 more, in units of 4 KiB, from bit 4.
             0x1f_a81c => 0x47_f000 << 4,
             0x1f_a820 => 0x47_f7e0 << 4,
             other => panic!("register {other:#x} is not known to the simulator"),
+        }
+    }
+
+    /// Registers whose value depends on how often they were read.
+    fn slow_register(&mut self, offset: u32) -> Option<u32> {
+        let delays = &mut self.delays;
+        match offset {
+            0x12_004c => {
+                assert!(self.ring_started);
+                Some(if waits(&mut self.ring_busy) {
+                    4
+                } else if waits(&mut self.acknowledging) {
+                    2
+                } else {
+                    0
+                })
+            }
+            0x600 => {
+                let on = self.engines & 1 << 12 != 0;
+                let late = if on {
+                    &mut delays.engine_on
+                } else {
+                    &mut delays.engine_off
+                };
+                // Reads only count once the driver has written.
+                let turned = self.was_reset || !on;
+                Some(self.engines ^ u32::from(turned && waits(late)) << 12)
+            }
+            0x50_2610 => Some(u32::from(
+                self.gpc_held_since.is_none() && !waits(&mut delays.gpc),
+            )),
+            0x40_910c | 0x41_a10c => {
+                let i = usize::from(offset == 0x41_a10c);
+                if waits(&mut delays.answers[i]) {
+                    return Some(0xbadf_1201);
+                }
+                self.answered[i] = true;
+                let data = u32::from(waits(&mut delays.data[i])) << 1;
+                let code = u32::from(waits(&mut delays.code[i])) << 2;
+                Some(data | code | 1)
+            }
+            0x40_0700 => Some(0x10 | u32::from(waits(&mut delays.idle))),
+            _ => None,
+        }
+    }
+
+    /// What a write does. A value or address that the chip must never get
+    /// panics.
+    fn take(&mut self, offset: u32, value: u32) {
+        match (offset, value) {
+            (0xb8_1610, 0xffff_ffff) | (0x1140, 0x9c00_01fc) => {}
+            (0x12_004c, 4) => self.ring_started = true,
+            (0x12_004c, 2) => {
+                self.acknowledging = self.delays.acknowledge;
+                for i in 0..2 {
+                    self.flags[i] &= self.flags_stay[i];
+                }
+            }
+            (0x1100, _) => self.flags[2] &= !value | self.flags_stay[2],
+            (0x10_0c10, _) => self.take_page(u64::from(value) << 8),
+            (0x10_0cc8 | 0x10_0ccc, _) => {
+                assert_eq!(value & 0xf, 3, "not memory outside the CPU's caches");
+                self.take_page(u64::from(value >> 4) << 12);
+            }
+            (0x600, _) => {
+                assert_eq!(
+                    (self.engines ^ value) & !(1 << 12),
+                    0,
+                    "the reset of another engine"
+                );
+                assert!(self.gpc_held_since.is_none(), "the GPC is still held");
+                self.was_reset |= self.engines & 1 << 12 == 0 && value & 1 << 12 != 0;
+                self.engines = value ^ self.others_change;
+                if self.was_reset {
+                    for i in 0..3 {
+                        self.flags[i] |= self.flags_by_reset[i];
+                    }
+                }
+            }
+            (0x41_a610, 0) => {
+                assert_eq!(self.engines & 1 << 12, 0, "the engine still runs");
+                self.gpc_held_since = Some(self.time);
+            }
+            (0x41_a610, 1) => {
+                let since = self.gpc_held_since.take().expect("the GPC is not held");
+                assert!(self.time - since >= 20, "too short a reset");
+            }
+            (0x40_0500, _) => {
+                assert_eq!(value, self.channel_access | 0x1_0001);
+                self.channel_access = value;
+            }
+            (0x40_0000..0x50_0000, _) => {
+                assert_eq!(self.channel_access & 0x1_0001, 0x1_0001, "{offset:#x}");
+            }
+            _ => panic!("nothing may write {value:#x} to {offset:#x}"),
+        }
+        let refused = self.refuse.iter().filter(|(o, _)| *o == offset);
+        for (_, flags) in refused {
+            for i in 0..3 {
+                self.posted[i] |= flags[i];
+            }
+            for i in 0..2 {
+                if flags[i] != 0 {
+                    self.refused_address[i] = offset;
+                }
+            }
+        }
+        if let Some((_, bits)) = self.keeps_wrong.iter().find(|(o, _)| *o == offset) {
+            self.kept.push((offset, value ^ bits));
+        } else if matches!(offset, 0x1140 | 0x10_0c10 | 0x10_0cc8 | 0x10_0ccc) {
+            self.kept.push((offset, value));
+        }
+    }
+
+    /// The GPU may write to a page from now on.
+    fn take_page(&mut self, page: u64) {
+        let (start, end) = self.span;
+        let base = (start + (1 << 20)).next_multiple_of(2 << 20);
+        assert!(
+            base <= page && page + 4096 <= base + (64 << 20) && page % 4096 == 0,
+            "{page:#x} is not in the GPU's memory"
+        );
+        assert!(!self.pages.contains(&page), "{page:#x} was given before");
+        // Else a cache may still write over it, or hide a stray write.
+        for (from, to) in [(page, page + 4096), (start, base), (base + (64 << 20), end)] {
+            assert!(
+                self.cleaned.iter().any(|(s, l)| *s <= from && to <= s + l),
+                "{from:#x} was not cleaned"
+            );
+        }
+        self.pages.push(page);
+    }
+
+    /// Before each access.
+    fn count(&mut self, offset: u32) {
+        self.must_be_awake(offset);
+        self.reads_and_writes += 1;
+        if let Some((at, address)) = self.stray {
+            if at == self.reads_and_writes {
+                self.strayed.push(address);
+            }
         }
     }
 
@@ -118,6 +349,27 @@ impl Chip {
         );
         if offset == 0x50_2608 {
             assert!(self.ring_started && self.clocks.contains(&41));
+        }
+        // The graphics engine, its GPC, and the GPC's end of the ring.
+        let resets = matches!(offset, 0x41_a610 | 0x50_2610);
+        if matches!(offset, 0x40_0000..0x60_0000 | 0x12_4000..0x12_5000) {
+            assert!(self.ring_started && self.clocks.contains(&41));
+            let runs = self.engines & 1 << 12 != 0 && self.gpc_held_since.is_none();
+            assert!(runs || resets, "CHIP STOPS: {offset:#x} in reset");
+            let first = matches!(offset, 0x40_910c | 0x41_a10c);
+            assert!(
+                !self.was_reset || self.answered == [true; 2] || resets || first,
+                "{offset:#x} before FECS and GPCCS answered"
+            );
+            let clock = self.values.iter().find(|(o, _)| *o == 0x02_0200);
+            assert!(
+                offset == 0x50_2608 || clock.is_none_or(|(_, v)| v & 3 != 2),
+                "CHIP STOPS: {offset:#x} with its clock stopped"
+            );
+        }
+        // Between the two halves of the reset, only what does it.
+        if self.engines & 1 << 12 == 0 {
+            assert!(resets || offset == 0x600, "{offset:#x} during the reset");
         }
     }
 
@@ -255,29 +507,33 @@ pub struct Gpu(Shared);
 impl Registers for Gpu {
     fn read(&mut self, offset: u32) -> u32 {
         let mut chip = self.0.borrow_mut();
-        chip.must_be_awake(offset);
+        chip.count(offset);
         chip.events.push(Event::Read(offset));
-        chip.reads_and_writes += 1;
-        if offset == 0x12_004c && !chip.values.iter().any(|(o, _)| *o == offset) {
-            assert!(chip.ring_started);
-            if chip.ring_busy > 0 {
-                chip.ring_busy -= u32::from(chip.ring_busy != u32::MAX);
-                return 4;
+        // What was posted arrives before the fence answers.
+        for i in 0..3 {
+            if offset == [0x12_21fc, 0x12_41fc, 0x12_21fc][i] {
+                chip.flags[i] |= chip.posted[i];
+                chip.posted[i] = 0;
             }
-            return 0;
         }
-        chip.register(offset)
+        chip.reads += 1;
+        let slow = chip.slow_register(offset);
+        if let Some((_, value)) = chip.bad_read.filter(|(at, _)| *at == chip.reads) {
+            return value;
+        }
+        if let Some((_, value)) = chip.kept.iter().rev().find(|(o, _)| *o == offset) {
+            return *value;
+        }
+        match slow {
+            Some(value) if !chip.values.iter().any(|(o, _)| *o == offset) => value,
+            _ => chip.register(offset),
+        }
     }
     fn write(&mut self, offset: u32, value: u32) {
         let mut chip = self.0.borrow_mut();
-        chip.must_be_awake(offset);
+        chip.count(offset);
         chip.events.push(Event::Wrote(offset, value));
-        chip.reads_and_writes += 1;
-        match (offset, value) {
-            (0xb8_1610, 0xffff_ffff) => {}
-            (0x12_004c, 4) => chip.ring_started = true,
-            _ => panic!("nothing may write {value:#x} to {offset:#x}"),
-        }
+        chip.take(offset, value);
     }
 }
 
@@ -292,6 +548,7 @@ pub struct Orin {
     pub entries: [u64; window::BLOCKS],
     pub memory: Vec<Memory>,
     pub region: Option<Region>,
+    pub netlist: Option<&'static [u8]>,
     /// Write to this address when the window is mapped.
     pub stray_write: Option<u64>,
     /// Work is told to stop at this time.
@@ -318,6 +575,55 @@ impl Orin {
             rates: Vec::new(),
             gpcs_started_at: Vec::new(),
             ring_started: false,
+            // Something without a reset, an empty row, the two graphics
+            // engines, and a device with two rows.
+            devices: Vec::from([
+                0x9300_0011,
+                0x8000_0000,
+                0x0000_0400,
+                0,
+                0x8000_0020,
+                0xc040_000c,
+                0x0030_0000,
+                0x8001_0021,
+                0xc040_0001,
+                0x0030_0400,
+                0,
+                0x9500_0012,
+                0x0011_0000,
+            ]),
+            delays: Delays {
+                engine_off: 1,
+                engine_on: 2,
+                gpc: 1,
+                answers: [2, 1],
+                data: [3, 0],
+                code: [1, 4],
+                idle: 2,
+                acknowledge: 1,
+            },
+            engines: 0x5000_1002,
+            others_change: 0,
+            gpc_held_since: None,
+            was_reset: false,
+            answered: [false; 2],
+            channel_access: 0x100,
+            refuse: Vec::new(),
+            posted: [0; 3],
+            acknowledging: 0,
+            refused_address: [0; 2],
+            flags: [0; 3],
+            flags_by_reset: [0; 3],
+            flags_stay: [0; 3],
+            keeps_wrong: Vec::new(),
+            kept: Vec::new(),
+            bad_read: None,
+            reads: 0,
+            span: (0, 0),
+            cleaned: Vec::new(),
+            pages: Vec::new(),
+            stray: None,
+            strayed: Vec::new(),
             send: [0; 64],
             receive: [0; 64],
         }));
@@ -335,12 +641,28 @@ impl Orin {
             .map(|(name, start, end)| Memory { name, start, end })
             .to_vec(),
             region: None,
+            netlist: None,
             stray_write: None,
             stop_at: None,
             refuse_at: None,
             boundary_takes: 0,
             boundaries: Vec::new(),
         }
+    }
+
+    /// With all that step 3 needs.
+    pub fn ready(region: Region, netlist: &'static [u8]) -> Self {
+        let mut board = Self::new();
+        board.chip.borrow_mut().span = region.span();
+        board.region = Some(region);
+        board.netlist = Some(netlist);
+        board
+    }
+
+    /// Change the chip before the run.
+    pub fn with(self, change: impl FnOnce(&mut Chip)) -> Self {
+        change(&mut self.chip.borrow_mut());
+        self
     }
 
     pub fn treat(self, number: u32, first: u32, treatment: Treatment) -> Self {
@@ -381,7 +703,12 @@ impl Orin {
     pub fn deeds(&self) -> Vec<Event> {
         self.events()
             .into_iter()
-            .filter(|e| !matches!(e, Event::Said(_) | Event::Announced(_) | Event::Flushed))
+            .filter(|e| {
+                !matches!(
+                    e,
+                    Event::Said(_) | Event::Announced(_) | Event::Flushed | Event::Cleaned(..)
+                )
+            })
             .collect()
     }
 }
@@ -437,8 +764,7 @@ impl Board for Orin {
             self.entries = entries;
         }
         if let Some(address) = self.stray_write {
-            // SAFETY: the test chose a byte in a guard band of its own.
-            unsafe { *(address as *mut u8) ^= 1 };
+            self.chip.borrow_mut().strayed.push(address);
         }
         self.chip.borrow_mut().events.push(Event::Mapped);
         Ok(Gpu(self.chip.clone()))
@@ -452,8 +778,25 @@ impl Board for Orin {
         self.region.as_mut()
     }
 
-    fn firmware(&self, _: &str) -> Option<&'static [u8]> {
-        None
+    fn clean_and_invalidate(&mut self, memory: Ours) {
+        let mut chip = self.chip.borrow_mut();
+        let (start, length) = (memory.start(), memory.length());
+        chip.events.push(Event::Cleaned(start, length));
+        chip.cleaned.push((start, length));
+        // Only now does the CPU see what the GPU did.
+        chip.strayed.retain(|address| {
+            let seen = (start..start + length).contains(address);
+            if seen {
+                // SAFETY: the test chose a byte in a guard band of its own.
+                unsafe { *(*address as *mut u8) ^= 1 };
+            }
+            !seen
+        });
+    }
+
+    fn firmware(&self, name: &str) -> Option<&'static [u8]> {
+        assert_eq!(name, "NETC_img_prod_encrypted.bin");
+        self.netlist
     }
 
     fn now(&mut self) -> u64 {

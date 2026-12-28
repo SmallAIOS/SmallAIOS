@@ -18,6 +18,9 @@ pub const LIST: &str = include_str!("../../../../scripts/orin-gpu-firmware.list"
 /// The first step that needs a file, and memory for the GPU.
 pub const FIRST_STEP: u32 = 3;
 
+/// The file with the register lists of step 3.
+pub const NETLIST: &str = "NETC_img_prod_encrypted.bin";
+
 /// One file on the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct File {

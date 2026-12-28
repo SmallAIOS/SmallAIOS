@@ -4,8 +4,8 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 and 2, and the firmware files and
-# memory that step 3 needs, with stand-ins). The hardware-independent
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 3, with stand-ins for NVIDIA's
+# firmware files). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
 #
@@ -44,9 +44,45 @@ dtc -q -I dtb -O dts "$work/virt.dtb" > "$work/virt.dts"
 # Stand-ins for the firmware, as in arch/aarch64/src/gpu_test_firmware.list,
 # and a model that is only read.
 stand_in() { yes "SmallAIOS stand-in for step $1" | head -c "$2"; }
-fw() { mkdir -p "$work/files-$1"; stand_in 3 136048 > "$work/files-$1/stand-in-3.bin"; }
+one=NETC_img_prod_encrypted.bin
+# The netlist file: the regions and sizes of NVIDIA's, from sources.md, with an
+# invented content. Prints the number of list writes and the sum over them that
+# gpu_test.rs prints, too.
+list_writes=$(python3 -I - "$work/netlist" <<'PY'
+import struct, sys
+SIZES = {
+    0: 5632, 1: 35072, 2: 4096, 3: 20224, 4: 7480, 5: 6732, 7: 13608, 11: 684, 12: 492, 13: 240,
+    14: 72, 15: 4, 16: 4, 17: 4, 18: 4, 20: 48, 21: 9372, 22: 3912, 23: 12492, 24: 96, 25: 96,
+    26: 72, 28: 176, 29: 96, 30: 672, 31: 48, 32: 48, 34: 804, 35: 192, 36: 1836, 37: 1068, 38:
+    96, 39: 1788, 40: 660, 41: 48, 42: 0, 43: 720, 44: 1440, 45: 0, 48: 1064, 49: 2960, 50: 600,
+    51: 32, 52: 156, 53: 72, 54: 204, 55: 36, 57: 60, 58: 60
+}
+# For each list, in the order of the writes: where its writes go.
+LISTS = {48: (0x404000, 128), 49: (0x405800, 192), 50: (0x40A200, 64), 51: (0x418900, 4)}
+table = b""
+content = b""
+lists = {}
+for region, size in SIZES.items():
+    content += bytes(-len(content) % 8)
+    table += struct.pack("<III", region, size, 8 + 12 * len(SIZES) + 4 + len(content))
+    if region in LISTS:
+        first, count = LISTS[region]
+        lists[region] = [w for i in range(size // 8)
+                         for w in (first + 4 * (i % count), region << 24 | 7919 * i)]
+        content += struct.pack(f"<{size // 4}I", *lists[region])
+    else:
+        content += bytes(0x80 | i & 0x7F for i in range(size))
+content += bytes(-len(content) % 8)
+open(sys.argv[1], "wb").write(struct.pack("<II", 0, len(SIZES)) + table + bytes(4) + content)
+total = 0
+for region in LISTS:
+    for word in lists[region]:
+        total = (total ^ word) * 0x01000193 & 0xFFFFFFFF
+print(f"{sum(len(words) // 2 for words in lists.values())}, sum {total}")
+PY
+) || { echo "FAIL: no netlist"; exit 1; }
+fw() { mkdir -p "$work/files-$1"; cp "$work/netlist" "$work/files-$1/$one"; }
 for c in good extra changed short long missing; do fw $c; done
-one=stand-in-3.bin
 stand_in 5 5000 > "$work/files-extra/stand-in-4.bin"
 stand_in 6 3000000 > "$work/files-extra/OTHER.BIN"
 printf 'X' | dd of="$work/files-changed/$one" bs=1 seek=100000 conv=notrunc status=none
@@ -137,7 +173,6 @@ run() {
 }
 
 beat='heartbeat 3 '
-ended='GPU step . of . (FAILED|done$)'
 failed='FAILED'
 done2='GPU step 2 of 2 done'
 two='2\r\n'
@@ -185,24 +220,30 @@ run lost          "$two"     good none:$cool,refuse 'heartbeat 42 '
 run mute          "$two"     good gpu-mute 'nothing ends this run'
 run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
-# Getting ready for step 3. Then steps 1 and 2 run as they do on the board.
-three='3\r\n' ready=gpu-prepare
-run three         "$three"   good none "$beat"
-run four          '4'        good $ready "$beat"
-fw=good run fw-good            "$three" good $ready "$done2" 5
-fw=extra run fw-extra          "$three" good $ready "$done2"
-fw=changed run fw-not-needed   "$two"   good $ready 'step 1 of 2'
+# Getting ready for step 3, and what happens without that.
+three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
+run four          '4'        good none "$beat"
+fw=good run fw-good            "$three" good none "$done3" 5
+fw=extra run fw-extra          "$three" good none "$done3"
+fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
 for what in changed short long missing; do
-    fw=$what run fw-$what      "$three" good $ready 'step 1 of 2'
+    fw=$what run fw-$what      "$three" good none 'step 1 of 2'
 done
-run fw-none                    "$three" good $ready 'step 1 of 2'
-fw=good run no-room            "$three" good $ready,gpu-no-room 'step 1 of 2'
-fw=good memory=256M run no-heap "$three" good $ready 'step 1 of 2'
-fw=good memory=10G run high    "$three" good $ready 'step 1 of 2'
-fw=good model=yes screen=yes run everything "$three" good $ready 'step 1 of 2'
-fw=good run wpr-region         "$three" good $ready,gpu-wpr-region "$failed"
+run fw-none                    "$three" good none "$done2"
+fw=good run no-room            "$three" good gpu-no-room 'step 1 of 2'
+fw=good memory=256M run no-heap "$three" good none 'step 1 of 2'
+fw=good memory=10G run high    "$three" good none "$done3"
+fw=good model=yes screen=yes run everything "$three" good none "$done3"
+fw=good run wpr-region         "$three" good gpu-wpr-region "$failed"
 for where in start before after end; do
-    fw=good run guard-$where   "$three" good $ready,gpu-guard@$where 'nothing ends this run'
+    fw=good run guard-$where   "$three" good gpu-guard@$where "$forever"
+done
+# Step 3: before its first write the board stays on, after it goes off.
+for what in table clock-stopped; do
+    fw=good run $what          "$three" good gpu-$what "$failed"
+done
+for what in page stuck refused flags-stay busy; do
+    fw=good run $what          "$three" good gpu-$what "$forever"
 done
 wait
 
@@ -213,7 +254,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 2: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 3: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -279,15 +320,44 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect three       'it says 3, and this image knows steps up to 2: step limit 0' "$beat" "$untouched" "$never"
 expect four        'it says 4, and this image knows steps up to 3: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
-prepared=('Step limit 3, from' "$reading" 'stand-in-3.bin: 136048 bytes' 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
+prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
-expect fw-good     "${prepared[@]}" 'guard bands unchanged' 'step 1 of 2 done' 'apart from all memory' \
-    'guard bands unchanged' "$done2" 'heartbeat .*work=accepted' "$never" '!FAILED|stand-in-4|instead of'
-expect fw-extra    "${prepared[@]}" "$done2" "$never" '!FAILED|stand-in-4|OTHER|instead of'
-expect fw-not-needed 'Step limit 2, from' 'step 1 of 2 done' "$never" '!Reading the firmware|stand-in-|Memory for the GPU|guard band'
+next='>> .gpu.  '
+start3=("${prepared[@]}" 'cache maintenance: content the same' 'guard bands unchanged' 'step 1 of 3 done'
+    'apart from all memory' 'guard bands unchanged' 'step 2 of 3 done' 'GPU step 3: prepare'
+    'netlist ok: 49 regions, lists 133 . 370 . 75 . 4 = 582 writes' "${next}read the device table")
+first="${next}write 0x001140: record bus errors. FIRST CHANGE"
+expect fw-good     "${start3[@]}" 'device table: 6 rows, graphics engine 0 has reset number 12' \
+    'before: ring 0x0 0x0, bus 0x0, engines 0x40001002' 'before: pages 0x0 0x0 0x0, cache slices 0x4 0x4 0x4$' \
+    'engine clocks: 0x0 0x0 0x0 0x0 0x0 0x0' "$first" "${next}give the memory unit its three pages" \
+    'flush page 0x.*: read back right' "${next}reset the graphics engine and GPC 0" 'reset done in' \
+    "${next}read 0x40910c until FECS answers" "${next}read 0x41a10c until GPCCS answers" \
+    'after the reset: no error flag' "${next}write 0x400500" "${next}list 48, from 0 of 133" \
+    'list 48: 133 written, refused: no' 'list 49: 370 written, refused: no' 'list 50: 75 written, refused: no' \
+    'list 51: 4 written, refused: no' "test. list writes: $list_writes\$" 'memory cleared after .*idle after' \
+    'in all 582 writes from the lists, refused: no' 'guard bands unchanged' "$done3" \
+    'heartbeat .*work=accepted' "$never" '!FAILED|stand-in-4|instead of|NOTE'
+expect fw-extra    "${start3[@]}" "$done3" "$never" '!FAILED|stand-in-4|OTHER|instead of'
+expect table       "${start3[@]}" 'step 3 of 3 FAILED: graphics engine 0 has the rows .*wanted an engine with reset number 12' \
+    "${after[@]}" "!$first"
+expect clock-stopped "${start3[@]}" "step 3 of 3 FAILED: the graphics engine's clock is stopped" "${after[@]}" "!$first"
+unknown=("Nobody knows the GPU's state now. The board switches itself off. This is intended"
+    'Switching off: a GPU step failed after it had changed the GPU' 'PSCI SYSTEM_OFF' '\[host\] switched-off'
+    "$never" '!The board runs on')
+expect page        "$first" 'step 3 of 3 FAILED: debug page for writes at 0x100cc8 reads' "${unknown[@]}" \
+    "!${next}(reset|list)"
+expect stuck       "$first" 'step 3 of 3 FAILED: reset of GPC 0 at 0x502610 did not get there in time' "${unknown[@]}" \
+    "!${next}list"
+expect refused     'list 48: 133 written, refused: no' 'ERROR FLAGS: ring 0x0 0x1, bus 0x0' \
+    'GPC 0 refused 0x.*list 49, entry 67$' 'list 49: 370 written, refused: yes' 'list 50: 75 written, refused: no' \
+    'list 51: 4 written, refused: no' 'in all 582 writes from the lists, refused: yes' \
+    'step 3 of 3 FAILED: the GPU refused a write' 'guard bands unchanged' "${unknown[@]}"
+expect flags-stay  'ERROR FLAGS' 'step 3 of 3 FAILED: the error flags cannot be cleared' "${unknown[@]}" "!${next}list 50"
+expect busy        'list 51: 4 written' 'step 3 of 3 FAILED: graphics engine status at 0x400700 did not get there in time' \
+    "${unknown[@]}"
+expect fw-not-needed 'Step limit 2, from' 'step 1 of 2 done' "$never" '!Reading the firmware|NETC|Memory for the GPU|guard band'
 lower=': step limit 2 instead of 3' 
 fallen=('Calling ExitBootServices' 'step 1 of 2 done' "$never" '!Memory for the GPU|guard band')
 expect fw-changed  "$reading" "firmware $one: damaged, the checksum differs$lower" "${fallen[@]}"
@@ -297,13 +367,13 @@ expect fw-missing  "$reading" "firmware $one: opening failed, status=0x800000000
 expect fw-none     "$reading" ".gpu.firmware: opening failed, status=0x800000000000000E$lower" "${fallen[@]}"
 expect no-room     'checksum right' "memory for the GPU: UEFI has no room for [0-9]+ bytes$lower" "${fallen[@]}"
 expect no-heap     'checksum right' "memory for the GPU: it leaves less than 256 MiB for the heap$lower" "${fallen[@]}"
-expect high        "${prepared[@]}" 'step 1 of 2 done' "$never"
-expect everything  'Model in memory: 2 files' "${prepared[@]}" 'step 1 of 2 done' "$never"
+expect high        "${start3[@]}" "$done3" "$never"
+expect everything  'Model in memory: 2 files' "${start3[@]}" "$done3" "$never"
 expect wpr-region  "${prepared[@]}" "too close to memory in use, the GPU's memory and its guards" 'guard bands unchanged' "${after[@]}"
 for where in start before after end; do
-    expect guard-$where "${prepared[@]}" 'guard bands unchanged' 'step 1 of 2 done' 'changed a byte at 0x' \
-        'step 2 of 2 FAILED: a guard band has changed, first at 0x' "Switching off: a write outside the GPU's memory" \
-        'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 2 of 2 done|The board runs on'
+    expect guard-$where "${prepared[@]}" 'guard bands unchanged' 'step 1 of 3 done' 'changed a byte at 0x' \
+        'step 2 of 3 FAILED: a guard band has changed, first at 0x' "Switching off: a write outside the GPU's memory" \
+        'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 2 of 3 done|The board runs on'
     python3 -I - "$logs/guard-$where.log" <<'PY' || fail guard-$where "another address was reported"
 import re, sys
 log = open(sys.argv[1], errors="replace").read()
@@ -358,4 +428,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 and 2, and getting ready for step 3, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 3, $(find "$logs" -name '*.log' | wc -l) boots"

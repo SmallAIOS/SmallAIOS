@@ -16,18 +16,24 @@
 //! | Only listed requests to the power controller | `Request::is_for_gpu` in the kernel's client |
 //! | A line on serial before each new part of the GPU | [`access::Window`] prints it itself |
 //! | Memory for the GPU is never given back or handed out twice | [`region::Region`] cannot be freed or cloned |
+//! | Addresses go to the GPU only as a page of that memory | [`access::Window`] takes a [`region::Piece`], not a number |
+//! | Register lists from a file are checked before the first write | [`netlist`] alone makes them, the window looks again |
 //! | Only firmware that is known | [`firmware`] has names, sizes and checksums |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
 pub mod access;
 pub mod firmware;
 pub mod lines;
+pub mod netlist;
 pub mod node;
+mod prepare;
 pub mod region;
 pub mod regs;
 pub mod steps;
 pub mod window;
 
+#[cfg(all(test, unix))]
+mod prepare_tests;
 #[cfg(test)]
 mod simulator;
 #[cfg(test)]
