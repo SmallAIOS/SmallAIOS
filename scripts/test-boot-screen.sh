@@ -9,9 +9,11 @@
 # leaving UEFI, that it is refused when anything is odd about that memory, and
 # what it shows after a fatal error.
 #
-# Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory]
+# Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory] [model directory]
 #
-# The image must be built with `--features cooling-test,boot-screen`.
+# The image must be built with `--features cooling-test,boot-screen`. If it has
+# `llm` too, give the tiny test model with a SHA256SUMS: one more boot then
+# checks that the panel goes on while the kernel answers a prompt.
 # `boot_picture` is the example program of the kernel crate:
 #   cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3.
@@ -22,6 +24,7 @@ set -uo pipefail
 efi=$1
 picture=$2
 logs=${3:-boot-screen-logs}
+model=${4:-}
 [ -f "$efi" ] && [ -x "$picture" ] || { echo "FAIL: $efi or $picture is missing"; exit 1; }
 mkdir -p "$logs"
 work=$(mktemp -d)
@@ -79,6 +82,7 @@ boot() {
     dtc -q -I dts -O dtb "$d/test.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
     cp "$img" "$d/img"
+    case $flags in *llm-tiny*) mcopy -s -i "$d/img" "$model" ::/model ;; esac
     : > "$log"
     rm -f "$logs/$name.ppm" "$logs/$name-later.ppm"
     local screen=()
@@ -275,5 +279,14 @@ refused cached 'a page is mapped as cached memory' && shows cached
 refused page 'a page is not mapped for writing' && shows page
 refused wrong 'device tree and graphics service disagree about the line length' && shows wrong
 
+boots=16
+if [ -n "$model" ]; then
+    boots=17
+    boot answer ramfb screen-uncached,llm-tiny,llm-slow 'heartbeat 3 ' 'heartbeat 5 ' "$good"
+    in_order answer 'Live panel on' '^\[llm\]  Prompt: ' 'heartbeat 3 ' '^\[llm\] [|>] ' 'heartbeat 5 '
+    panel answer answer - '3|4'
+    panel answer answer-later - '5|6'
+fi
+
 [ $failed = 0 ] || exit 1
-echo "PASS: boot screen, 16 boots"
+echo "PASS: boot screen, $boots boots"

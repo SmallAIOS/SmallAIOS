@@ -63,6 +63,14 @@ The allocator for small objects had room for 1 MiB of each size. A tokenizer has
 ### 6. Generation runs in the main flow, with the monitor at every operator
 The work gate already calls the temperature check between operators. The same hook prints the heartbeat and refreshes the panel. Generation runs once after boot, then the idle loop.
 
+Three things follow from how the board is watched:
+
+- **A prompt goes through the model 16 tokens at a time.** One operator over a whole prompt takes as long as the prompt is long, and the monitor waits for it. In pieces, no operator grows with the prompt except the attention over the cache. The logits are bit for bit the same.
+- **Generation has a stack of its own**, 1 MiB, filled with a pattern. UEFI's stack is small and has no guard page. The end of ours is checked before every operator; the first runs used 11 KiB.
+- **Memory is checked before, not during.** The runtime cannot report a failed allocation; it panics. So the kernel works out from the model's sizes how much heap an answer may need, and refuses if there is less.
+
+The answer goes to serial as it is produced. Any other output gets a line of its own, and control characters show as "?", so a model cannot pretend to be the kernel. At the end the answer is repeated in one piece.
+
 ### 7. Speed in three steps, each measured
 1. `opt-level = 3` for `onnx-rt` alone in this image; the workspace builds for size.
 2. A NEON dot product over BF16 weights. The plain loop adds one product at a time and waits for each; NEON can do several times that. The order of additions changes, so results differ in the last bits: tolerance as in M0 (0.05 on logits), and the reference tokens must match.

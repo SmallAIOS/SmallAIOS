@@ -68,6 +68,9 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
+/// An answer from that model.
+#[cfg(all(feature = "llm", target_os = "uefi"))]
+pub mod llm;
 #[cfg(all(not(feature = "contained"), target_os = "uefi"))]
 pub(crate) mod mmio;
 /// A model from the stick the kernel was started from.
@@ -453,6 +456,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         // runs, too, if that is our job.
         #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
         live_panel::start();
+        #[cfg(all(feature = "llm", target_os = "uefi"))]
+        llm::run();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
         #[cfg(all(

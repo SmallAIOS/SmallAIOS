@@ -772,12 +772,16 @@ jobs:
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cooling.efi
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
-            --no-default-features --features cooling-test,boot-screen $BUILD_STD
+            --no-default-features --features cooling-test,boot-screen,llm $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen.efi
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features uefi-virt-test,model-files $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/model.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,llm $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/llm.efi
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -790,6 +794,11 @@ jobs:
           cp onnx-rt/tests/fixtures/granite-tiny/{config.json,tokenizer.json,model.safetensors} build/tiny/
           (cd build/tiny && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS)
           scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
+      - name: Answer a prompt with a tiny Granite, and stop when it gets hot
+        run: scripts/test-llm.sh tiny build/llm.efi build/tiny build/llm-logs
+      - name: Show the logs of a failed model test
+        if: failure()
+        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log || true
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
@@ -850,7 +859,7 @@ jobs:
         run: tail -n 40 cooling-logs/*.log
       - name: Boot screen, compared pixel by pixel
         if: success() || failure()
-        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs
+        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny
       - name: Show the logs of a failed boot screen test
         if: failure()
         run: tail -n 40 screen-logs/*.log
@@ -943,6 +952,17 @@ jobs:
               --no-default-features --features "$features" $BUILD_STD
             cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
           done
+          # orin-baremetal-llm-cpu-v1: only the image made for it has the runtime.
+          # `[llm]` is in every line such an image prints about it.
+          for name in with without; do
+            ! grep -aqF -e '[llm]' -e '[model]' -e safetensors "build/$name.efi" ||
+              { echo "FAIL: $name.efi contains the language model runtime"; exit 1; }
+          done
+          RUSTFLAGS="-D warnings" cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,llm $BUILD_STD
+          grep -aqF '[llm]' target/aarch64-unknown-uefi/release/smallaios-uefi.efi ||
+            { echo "FAIL: the check above finds nothing even where it should"; exit 1; }
           scripts/check-boot-screen-size.sh build/with.efi build/with.map build/without.efi build/without.map
 
   tla-verify:

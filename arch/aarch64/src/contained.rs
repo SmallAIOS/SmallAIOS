@@ -56,6 +56,12 @@ pub fn poll() {}
 
 pub fn watch() {}
 
+/// The trusted side supplies none yet.
+#[cfg(feature = "llm")]
+pub fn millidegrees() -> Option<i32> {
+    None
+}
+
 pub fn heartbeat_fields() {
     uart::puts(" temp_c=unknown:");
     uart::puts(Unknown::NotSupplied.name());

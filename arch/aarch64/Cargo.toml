@@ -42,7 +42,7 @@ qemu-virt = []
 irq-selftest = ["qemu-virt"]
 # Tegra X1 (Cortex-A57, GICv2, NS16550A) — Jetson Nano. Userspace CUDA path
 # lives in `arch/nvidia` under its own `tegra-orin` feature flag.
-tegra-x1 = ["smallaios-onnx-rt", "smallaios-arch-nvidia"]
+tegra-x1 = ["dep:smallaios-onnx-rt", "smallaios-arch-nvidia"]
 # Tegra234 (Cortex-A78AE, GICv3, TCU UART) — Jetson Orin family.
 # Initially empty: the feature exists so `lib.rs` can `cfg`-gate the
 # Phase 2 modules (boot_uefi, tegra234_uart, gicv3) added by subsequent
@@ -91,6 +91,8 @@ boot-screen = ["uefi"]
 # Read a model from the directory `model` beside the kernel before leaving
 # UEFI, and check it. Does nothing with it. See `model.rs`.
 model-files = ["uefi"]
+# Then answer a prompt with it, on the CPU. See `llm.rs`.
+llm = ["model-files", "dep:smallaios-onnx-rt", "smallaios-onnx-rt/decoder"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

@@ -1,0 +1,402 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Answer a prompt with the model `model` left in memory (OpenSpec
+//! `orin-baremetal-llm-cpu-v1`).
+//!
+//! Runs once after boot, on one core, in the main flow. All of it, loading
+//! included, is one piece of work for the work gate. Its monitor, which the
+//! runtime calls before every operator, also prints the heartbeat and keeps
+//! the panel going.
+//!
+//! The runtime gets a stack of its own. UEFI's is small, and nothing would
+//! notice if it overflowed. This one is checked before every operator.
+
+#![cfg(all(feature = "llm", target_os = "uefi"))]
+
+extern crate alloc;
+
+use alloc::alloc::{alloc, dealloc, Layout};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+
+use smallaios_kernel::mem::{global::global_allocator, PAGE_SIZE_4K};
+use smallaios_kernel::sched::timer::read_cntfrq;
+use smallaios_kernel::work_gate::{self, Reason};
+use smallaios_onnx_rt::llm::report::{Rate, Speed};
+use smallaios_onnx_rt::llm::{
+    ChatMessage, ChatRole, DecoderError, DecoderStep, FinishReason, GenerationConfig,
+    GenerationLoop, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
+};
+use smallaios_onnx_rt::model_loader::{CpuDecoderSession, GraniteConfig};
+
+use crate::interrupts::vcounter;
+use crate::{heat, model, tick, uart};
+
+/// The prompt whose answer is recorded in
+/// `onnx-rt/tests/fixtures/granite-4.0-350m/reference.json`.
+const PROMPT: &str = "What is the capital of France?";
+/// Longest prompt, in tokens, with what the chat format adds.
+const MAX_PROMPT: usize = 512;
+/// Longest answer, in tokens.
+const MAX_TOKENS: usize = 128;
+/// Tokens of the prompt that go through the model at once. More would make
+/// single operators longer, and the monitor waits for each.
+const PREFILL_CHUNK: usize = 16;
+
+const STACK: Layout = match Layout::from_size_align(1024 * 1024, PAGE_SIZE_4K) {
+    Ok(layout) => layout,
+    Err(_) => panic!(),
+};
+/// What the unused part of the stack holds.
+const UNUSED: u64 = 0x5AFE_57AC_5AFE_57AC;
+/// This many words at its end must stay unused.
+const MARGIN: usize = 4096 / 8;
+
+/// Lowest address of the stack while it is in use, or 0.
+static STACK_END: AtomicU64 = AtomicU64::new(0);
+/// When the monitor last returned, and its longest absence since.
+static LAST_SEEN: AtomicU64 = AtomicU64::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+/// Highest temperature seen, in thousandths of a degree.
+static HOTTEST: AtomicI32 = AtomicI32::new(i32::MIN);
+
+/// Text for the console, for `write!`.
+struct Console;
+
+impl Write for Console {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        uart::puts(text);
+        Ok(())
+    }
+}
+
+/// A line of this module.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        uart::puts("[llm]  ");
+        let _ = writeln!(Console, $($arg)*);
+    }};
+}
+
+/// Before every operator, and between the steps of loading.
+fn monitor() {
+    LONGEST.fetch_max(vcounter().wrapping_sub(LAST_SEEN.load(Relaxed)), Relaxed);
+    let end = STACK_END.load(Relaxed) as *const u64;
+    // SAFETY: the stack is there as long as its address is.
+    if !end.is_null() && (0..MARGIN).any(|i| unsafe { end.add(i).read_volatile() } != UNUSED) {
+        // What lies below it may be damaged already.
+        panic!("the stack for the language model is too small");
+    }
+    heat::poll();
+    if let Some(now) = heat::millidegrees() {
+        HOTTEST.fetch_max(now, Relaxed);
+    }
+    tick::heartbeat_if_due();
+    #[cfg(feature = "cooling-test")]
+    if crate::cooling_test::has("llm-slow") {
+        crate::cooling::wait(read_cntfrq() / 50);
+    }
+    LAST_SEEN.store(vcounter(), Relaxed);
+}
+
+/// The longest time without the monitor since the last call of this.
+fn longest_absence() -> u64 {
+    LAST_SEEN.store(vcounter(), Relaxed);
+    LONGEST.swap(0, Relaxed)
+}
+
+/// Measures the decoder it passes calls on to.
+struct Measured<'a> {
+    decoder: &'a mut CpuDecoderSession,
+    speed: Speed,
+}
+
+impl DecoderStep for Measured<'_> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        let start = vcounter();
+        let result = self.decoder.prefill(tokens);
+        self.speed.prompt_ticks += vcounter().wrapping_sub(start);
+        self.speed.prompt_tokens += tokens.len() as u64;
+        result
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+        let start = vcounter();
+        let result = self.decoder.step(token);
+        self.speed.step_ticks += vcounter().wrapping_sub(start);
+        self.speed.steps += 1;
+        result
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+enum Failure {
+    Refused(Reason),
+    Stopped(Reason),
+    NoMemory { needed: usize, free: usize },
+    Other(alloc::string::String),
+}
+
+impl From<DecoderError> for Failure {
+    fn from(error: DecoderError) -> Self {
+        match error {
+            DecoderError::Refused(reason) => Self::Refused(reason),
+            DecoderError::Stopped(reason) => Self::Stopped(reason),
+            other => Self::Other(alloc::format!("{other}")),
+        }
+    }
+}
+
+fn free_bytes() -> usize {
+    // SAFETY: one core, and no interrupt handler uses the heap.
+    unsafe { global_allocator().buddy() }.free_pages() * PAGE_SIZE_4K
+}
+
+/// Heap that an answer needs. The runtime cannot report a failed allocation,
+/// it panics, so this is asked before anything is allocated.
+///
+/// `None` if the configuration makes no sense.
+fn heap_needed(tokenizer: usize, config: &GraniteConfig) -> Option<usize> {
+    // Allocations are rounded up to a power of two pages.
+    const ROUNDING: usize = 2;
+    let positions = config.max_position_embeddings;
+    // Sine and cosine as `f32`, first as bytes of the graph, then as tensors.
+    let rotary = positions.checked_mul(config.head_dim)?.checked_mul(4 * 2)?;
+    // Keys and values as `f32`. A step holds the old cache and the new one.
+    let cache = config
+        .num_hidden_layers
+        .checked_mul(config.num_key_value_heads)?
+        .checked_mul(config.head_dim)?
+        .checked_mul((MAX_PROMPT + MAX_TOKENS).min(positions) * 4 * 2 * 2)?;
+    // Its strings, their tables, and the text taken apart. With Granite 350M
+    // the whole answer took 9 times the tokenizer's size, all else included.
+    // The last part is for activations and everything else.
+    tokenizer
+        .checked_mul(12)?
+        .checked_add(rotary.checked_add(cache)?.checked_mul(ROUNDING)?)?
+        .checked_add(48 * 1024 * 1024)
+}
+
+fn messages() -> (Vec<ChatMessage>, usize) {
+    // The recorded conversation of the tiny test model, which knows only a
+    // few characters and 64 positions.
+    #[cfg(feature = "cooling-test")]
+    if crate::cooling_test::has("llm-tiny") {
+        return (
+            vec![
+                ChatMessage::new(ChatRole::System, "be brief."),
+                ChatMessage::new(ChatRole::User, "hi there"),
+            ],
+            8,
+        );
+    }
+    (vec![ChatMessage::new(ChatRole::User, PROMPT)], MAX_TOKENS)
+}
+
+fn answer() -> Result<(), Failure> {
+    let files = model::files();
+    let find = |name| {
+        let (_, bytes) = files.iter().find(|(n, _)| *n == name)?;
+        core::str::from_utf8(bytes).ok()
+    };
+    let text = |name| {
+        find(name).ok_or_else(|| Failure::Other(alloc::format!("no {name}, or it is not text")))
+    };
+    let (config, tokenizer) = (text("config.json")?, text("tokenizer.json")?);
+    let sizes =
+        GraniteConfig::from_json(config).map_err(|e| Failure::Other(alloc::format!("{e}")))?;
+    let needed = heap_needed(tokenizer.len(), &sizes)
+        .ok_or_else(|| Failure::Other("config.json has impossible sizes".into()))?;
+    let free = free_bytes();
+    if free < needed {
+        return Err(Failure::NoMemory { needed, free });
+    }
+
+    let work = work_gate::begin().map_err(Failure::Refused)?;
+    let boundary = || work.boundary().map_err(Failure::Stopped);
+    let start = vcounter();
+    let tokenizer =
+        Tokenizer::from_json(tokenizer).map_err(|e| Failure::Other(alloc::format!("{e}")))?;
+    boundary()?;
+    let read = vcounter();
+    let mut session = CpuDecoderSession::from_files(config, files)
+        .map_err(|e| Failure::Other(alloc::format!("{e}")))?
+        .with_prefill_chunk(PREFILL_CHUNK);
+    boundary()?;
+    let speed = Speed {
+        ticks_per_second: read_cntfrq(),
+        ..Speed::default()
+    };
+    say!(
+        "Tokenizer read in {} ms, model in {} ms",
+        speed.milliseconds(read.wrapping_sub(start)),
+        speed.milliseconds(vcounter().wrapping_sub(read))
+    );
+    say!(
+        "Heap in use after loading: {} MiB",
+        (free - free_bytes()).div_ceil(1 << 20)
+    );
+    let loading = longest_absence();
+
+    let (messages, max_tokens) = messages();
+    let prompt = PromptTemplate::builtin(TemplateKind::Granite).encode(&tokenizer, &messages);
+    if let Some(last) = messages.last() {
+        say!("Prompt: {}", last.content);
+    }
+    say!("Prompt tokens: {prompt:?}");
+    if prompt.len() > MAX_PROMPT {
+        return Err(Failure::Other(alloc::format!(
+            "the prompt has {} tokens, more than {MAX_PROMPT}",
+            prompt.len()
+        )));
+    }
+    uart::answer_begins();
+    let config = GenerationConfig {
+        max_tokens,
+        eos_token_ids: session.eos_token_id().into_iter().collect(),
+        stop_sequences: Vec::new(),
+        sampling: SamplingParams::greedy(),
+    };
+    let mut measured = Measured {
+        decoder: &mut session,
+        speed,
+    };
+    let output = GenerationLoop::new(&mut measured, &tokenizer).generate(
+        &prompt,
+        &config,
+        &mut |piece| {
+            uart::answer(piece);
+            true
+        },
+    )?;
+    let speed = measured.speed;
+    say!(
+        "End of answer: {}",
+        match output.finish_reason {
+            FinishReason::Stop => "the model ended it",
+            FinishReason::MaxTokens => "length limit",
+            FinishReason::StopSequence | FinishReason::Cancelled => "stopped",
+        }
+    );
+    // Heartbeats may have cut it into many lines.
+    uart::answer_begins();
+    uart::answer(&output.text);
+    say!("Answer tokens: {:?}", output.tokens);
+    say!(
+        "Prompt: {} tokens in {} ms, {} tokens/s",
+        speed.prompt_tokens,
+        speed.prompt_ms(),
+        Rate(speed.prompt_rate())
+    );
+    say!(
+        "Answer: {} tokens, {} steps in {} ms, {} tokens/s, on 1 core",
+        output.completion_tokens,
+        speed.steps,
+        speed.step_ms(),
+        Rate(speed.step_rate())
+    );
+    say!(
+        "Longest time between two checks: {} ms while loading, {} ms while answering",
+        speed.milliseconds(loading),
+        speed.milliseconds(longest_absence())
+    );
+    Ok(())
+}
+
+fn say_end(failure: &Failure) {
+    match failure {
+        Failure::Refused(reason) => say!("No answer: refused, {}", reason.name()),
+        Failure::Stopped(reason) => say!("Answer ended early: stopped, {}", reason.name()),
+        Failure::NoMemory { needed, free } => say!(
+            "No answer: needs {} MiB of heap, {} MiB are free",
+            needed >> 20,
+            free >> 20
+        ),
+        Failure::Other(why) => say!("No answer: {why}"),
+    }
+}
+
+extern "C" fn on_own_stack() {
+    if let Err(failure) = answer() {
+        say_end(&failure);
+    }
+}
+
+/// Call `f` with the stack pointer at `top`.
+///
+/// # Safety
+/// `top` must be the 16-byte aligned upper end of memory that nothing else
+/// uses, with room for `f` and for an interrupt.
+unsafe fn call_with_stack(top: *mut u8, f: extern "C" fn()) {
+    unsafe {
+        core::arch::asm!(
+            "mov x21, sp",
+            "mov sp, x20",
+            "blr {f}",
+            "mov sp, x21",
+            f = in(reg) f,
+            in("x20") top,
+            out("x21") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Answer the prompt, if there is a model. Whatever fails, this returns;
+/// only running out of memory or stack is fatal.
+pub fn run() {
+    if model::files().is_empty() {
+        uart::puts("[llm]  No model, no answer\n");
+        return;
+    }
+    let free = free_bytes();
+    // SAFETY: the size is not zero.
+    let stack = unsafe { alloc(STACK) };
+    if stack.is_null() {
+        uart::puts("[llm]  No answer: no memory for a stack\n");
+        return;
+    }
+    let words = STACK.size() / 8;
+    // SAFETY: just allocated, and aligned to a page.
+    let used = unsafe {
+        let end = stack as *mut u64;
+        for i in 0..words {
+            end.add(i).write_volatile(UNUSED);
+        }
+        STACK_END.store(end as u64, Relaxed);
+        longest_absence();
+        HOTTEST.store(i32::MIN, Relaxed);
+        work_gate::set_monitor(monitor);
+        call_with_stack(stack.add(STACK.size()), on_own_stack);
+        monitor();
+        work_gate::set_monitor(heat::poll);
+        STACK_END.store(0, Relaxed);
+        let unused = (0..words)
+            .take_while(|&i| end.add(i).read_volatile() == UNUSED)
+            .count();
+        dealloc(stack, STACK);
+        (words - unused) * 8
+    };
+    // SAFETY: as in `free_bytes`.
+    let lowest = unsafe { global_allocator().buddy() }.lowest_free_pages() * PAGE_SIZE_4K;
+    say!(
+        "Most memory used: {} MiB of heap, {} KiB of {} KiB of stack",
+        free.saturating_sub(lowest).div_ceil(1 << 20),
+        used.div_ceil(1024),
+        STACK.size() / 1024
+    );
+    match HOTTEST.load(Relaxed) {
+        i32::MIN => uart::puts("[llm]  Highest temperature: not known\n"),
+        value => {
+            let (negative, whole, tenth) = smallaios_kernel::thermal::tenths(value);
+            let sign = if negative { "-" } else { "" };
+            say!("Highest temperature: {sign}{whole}.{tenth} C");
+        }
+    }
+}

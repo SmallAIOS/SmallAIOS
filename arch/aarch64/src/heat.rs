@@ -346,9 +346,10 @@ pub fn set_limits(limits: Limits) {
 #[cfg(any(
     feature = "cooling-test",
     feature = "heat-board-test",
-    feature = "soak-board-test"
+    feature = "soak-board-test",
+    feature = "llm"
 ))]
-pub fn temperature() -> Option<i32> {
+pub fn millidegrees() -> Option<i32> {
     SENSOR.with(|sensor| match sensor.monitor.reading(counter()) {
         Reading::Known(value, _) => Some(value),
         Reading::Unknown(_) => None,

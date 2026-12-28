@@ -170,6 +170,8 @@ pub struct BuddyAllocator {
     alloc_map: AllocBitmap,
     /// Total free pages (in order-0 equivalents).
     free_pages: usize,
+    /// The fewest there were after any allocation.
+    lowest_free: usize,
 }
 
 impl Default for BuddyAllocator {
@@ -189,6 +191,7 @@ impl BuddyAllocator {
             orders: [NEW_BITMAP; NUM_ORDERS],
             alloc_map: AllocBitmap::new(),
             free_pages: 0,
+            lowest_free: usize::MAX,
         }
     }
 
@@ -293,6 +296,7 @@ impl BuddyAllocator {
         let page_idx = current_idx * (1 << order);
         let addr = self.base.as_usize() + page_idx * PAGE_SIZE_4K;
         self.free_pages -= 1 << order;
+        self.lowest_free = self.lowest_free.min(self.free_pages);
         self.alloc_map.mark_allocated(page_idx, 1 << order);
 
         Ok(PhysAddr::new(addr))
@@ -376,6 +380,12 @@ impl BuddyAllocator {
     /// Number of free pages.
     pub fn free_pages(&self) -> usize {
         self.free_pages
+    }
+
+    /// The fewest free pages there have been, for judging how much memory
+    /// something took at most.
+    pub fn lowest_free_pages(&self) -> usize {
+        self.lowest_free.min(self.free_pages)
     }
 
     /// Number of free blocks at a given order.

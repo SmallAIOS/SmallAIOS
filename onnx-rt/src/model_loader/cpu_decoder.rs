@@ -71,6 +71,15 @@ pub const SUPPORTED_ARCHITECTURES: &str =
 /// Products below this size run on the calling thread.
 const PARALLEL_THRESHOLD: usize = 1 << 20;
 
+/// For which of its tokens a run computes the output head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    All,
+    Last,
+    /// For none: only the cache is wanted.
+    None,
+}
+
 type Weights = Box<dyn WeightSource + Send + Sync>;
 
 /// Per layer: cached keys and values, `None` before the first call.
@@ -89,6 +98,7 @@ pub struct CpuDecoderSession {
     vocab_size: usize,
     eos_token_id: Option<u32>,
     threads: usize,
+    prefill_chunk: usize,
 }
 
 impl CpuDecoderSession {
@@ -169,7 +179,16 @@ impl CpuDecoderSession {
             vocab_size: config.vocab_size,
             eos_token_id,
             threads,
+            prefill_chunk: usize::MAX,
         })
+    }
+
+    /// Feed a prompt at most `tokens` at a time. The answer is the same; each
+    /// operator then takes no longer than that many tokens need, however long
+    /// the prompt is, and so does the work gate wait no longer.
+    pub fn with_prefill_chunk(mut self, tokens: usize) -> Self {
+        self.prefill_chunk = tokens.max(1);
+        self
     }
 
     /// Number of tokens the model has seen since the last reset.
@@ -213,12 +232,7 @@ impl CpuDecoderSession {
     /// compute the output head for the last token only.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
         let _work = work_gate::begin().map_err(DecoderError::Refused)?;
-        self.run(tokens, false)
-    }
-
-    /// Feed `tokens` and return the logits for the last one only.
-    fn last_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
-        self.run(tokens, true)
+        self.run(tokens, Head::All)
     }
 
     /// Refuse input the graph cannot take when it starts at `start`
@@ -240,12 +254,15 @@ impl CpuDecoderSession {
     }
 
     /// Check `tokens`, run the graph and, only if all of it succeeded,
-    /// advance the cache. Returns one row of logits per token, or only
-    /// the last token's row when `last_only` is set.
-    fn run(&mut self, tokens: &[u32], last_only: bool) -> Result<Vec<f32>, DecoderError> {
+    /// advance the cache. Returns the rows of logits that `head` asks for.
+    fn run(&mut self, tokens: &[u32], head: Head) -> Result<Vec<f32>, DecoderError> {
         self.check_tokens(self.position, tokens)?;
-        let (logits, next_cache) = self.walk(tokens, last_only)?;
-        let rows = if last_only { 1 } else { tokens.len() };
+        let (logits, next_cache) = self.walk(tokens, head)?;
+        let rows = match head {
+            Head::All => tokens.len(),
+            Head::Last => 1,
+            Head::None => 0,
+        };
         let expected = rows * self.vocab_size * 4;
         if logits.data_type != DataType::Float || logits.raw_data.len() != expected {
             return Err(DecoderError::Backend(format!(
@@ -266,14 +283,15 @@ impl CpuDecoderSession {
     /// Run the graph on `tokens` against the current cache, returning
     /// the logits tensor and the extended cache without storing either.
     ///
-    /// With `last_only`, the hidden state is cut down to its last
+    /// With [`Head::Last`], the hidden state is cut down to its last
     /// position where the output head starts (the node reading
     /// [`FINAL_NORM`]), so the head is computed, and its logits exist,
     /// for one position instead of all of them. Every operator from
     /// there on works row by row, so that row is the same either way.
+    /// With [`Head::None`] the walk ends there, with empty logits.
     ///
     /// Each activation is dropped once its last consumer has run.
-    fn walk(&self, tokens: &[u32], last_only: bool) -> Result<(Tensor, KvCache), DecoderError> {
+    fn walk(&self, tokens: &[u32], head: Head) -> Result<(Tensor, KvCache), DecoderError> {
         let work = work_gate::join().map_err(DecoderError::Stopped)?;
         let graph = &self.graph.graph;
         // Position in the walk of the last node to read each tensor.
@@ -301,7 +319,18 @@ impl CpuDecoderSession {
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
-            if last_only && node.inputs.get(1).map(String::as_str) == Some(FINAL_NORM) {
+            let head_starts = node.inputs.get(1).map(String::as_str) == Some(FINAL_NORM);
+            if head_starts && head == Head::None {
+                // If a layer's cache came later, it would be missed below.
+                let empty = Tensor::new(
+                    DataType::Float,
+                    TensorShape::new(vec![0]),
+                    LOGITS.to_string(),
+                );
+                values.insert(LOGITS.to_string(), empty);
+                break;
+            }
+            if head_starts && head == Head::Last {
                 let name = &node.inputs[0];
                 if last_use.get(name.as_str()) != Some(&step) {
                     return Err(failed(
@@ -430,14 +459,26 @@ impl DecoderStep for CpuDecoderSession {
         self.check_tokens(0, tokens)?;
         let _work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.reset();
-        self.last_logits(tokens)
+        let last = (tokens.len() - 1) / self.prefill_chunk * self.prefill_chunk;
+        let (first, last) = tokens.split_at(last);
+        for chunk in first.chunks(self.prefill_chunk) {
+            if let Err(e) = self.run(chunk, Head::None) {
+                self.reset();
+                return Err(e);
+            }
+        }
+        let logits = self.run(last, Head::Last);
+        if logits.is_err() {
+            self.reset();
+        }
+        logits
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
         if self.position == 0 {
             return Err(DecoderError::EmptyPrompt);
         }
-        self.last_logits(&[token])
+        self.run(&[token], Head::Last)
     }
 
     fn reset(&mut self) {
@@ -833,6 +874,22 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_in_pieces_gives_the_same_logits() {
+        let tokens: Vec<u32> = (0..13).map(|i| (i * 7 + 3) % 64).collect();
+        let mut whole = session();
+        let expected = whole.prefill(&tokens).unwrap();
+        let next = whole.step(5).unwrap();
+        for chunk in [0, 1, 4, 12, 13, 14] {
+            let mut s = session().with_prefill_chunk(chunk);
+            assert_eq!(s.prefill(&tokens).unwrap(), expected, "{chunk}");
+            assert_eq!(s.position(), tokens.len());
+            assert_eq!(s.step(5).unwrap(), next, "{chunk}");
+            // A second prompt starts anew.
+            assert_eq!(s.prefill(&tokens).unwrap(), expected, "{chunk}");
+        }
+    }
+
+    #[test]
     fn reset_and_prefill_behave_like_a_fresh_session() {
         let tokens = ids(reference()
             .get("full_pass")
@@ -908,9 +965,9 @@ mod tests {
         let vocab = s.vocab_size();
 
         // What the graph produces: one row of logits, not one per token.
-        let (all, _) = s.walk(&tokens, false).unwrap();
+        let (all, _) = s.walk(&tokens, Head::All).unwrap();
         assert_eq!(all.shape.dims, vec![1, tokens.len() as i64, vocab as i64]);
-        let (last, cache) = s.walk(&tokens, true).unwrap();
+        let (last, cache) = s.walk(&tokens, Head::Last).unwrap();
         assert_eq!(last.shape.dims, vec![1, 1, vocab as i64]);
         assert_eq!(last.raw_data.len(), vocab * 4);
         // The cache still covers every position.
@@ -948,7 +1005,7 @@ mod tests {
     fn walk_does_not_touch_the_session() {
         // Only `run` commits what a walk produced.
         let s = session();
-        s.walk(&[3, 4, 5], true).unwrap();
+        s.walk(&[3, 4, 5], Head::Last).unwrap();
         assert_eq!(s.position(), 0);
         assert!(s.cache.iter().all(Option::is_none));
     }

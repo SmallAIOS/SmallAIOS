@@ -116,8 +116,59 @@ pub fn init() {
     crate::tegra234_uart::init();
 }
 
+/// Whether the last thing on the console is text of [`answer`], with its line
+/// still open.
+#[cfg(feature = "llm")]
+static ANSWERING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether an answer has begun, so that the next line of it goes on.
+#[cfg(feature = "llm")]
+static BEGUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What [`answer`] writes next is the beginning of a text.
+#[cfg(feature = "llm")]
+pub fn answer_begins() {
+    BEGUN.store(false, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Write a piece of a language model's answer. It goes on in the same line,
+/// unless something else was printed since: everybody else gets a line of
+/// their own. Lines begin with `[llm] |`, and with `[llm] >` where the answer
+/// goes on without a line break of its own.
+///
+/// Control characters show as `?`, so that a model cannot steer the terminal
+/// or pretend to be the kernel.
+#[cfg(feature = "llm")]
+pub fn answer(text: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    // Past `putc`, which would end the line.
+    let raw = |s: &str| s.bytes().for_each(write);
+    for c in text.chars() {
+        if !ANSWERING.load(Relaxed) {
+            let go_on = BEGUN.swap(true, Relaxed);
+            raw(if go_on { "[llm] > " } else { "[llm] | " });
+            ANSWERING.store(true, Relaxed);
+        }
+        match c {
+            '\n' => raw("\r\n[llm] | "),
+            c if c.is_control() => write(b'?'),
+            c => raw(c.encode_utf8(&mut [0; 4])),
+        }
+    }
+}
+
 /// Write a single byte to UART.
 pub fn putc(byte: u8) {
+    #[cfg(feature = "llm")]
+    if ANSWERING.load(core::sync::atomic::Ordering::Relaxed) {
+        ANSWERING.store(false, core::sync::atomic::Ordering::Relaxed);
+        write(b'\r');
+        write(b'\n');
+    }
+    write(byte);
+}
+
+fn write(byte: u8) {
     #[cfg(feature = "qemu-virt")]
     pl011::putc(byte);
     #[cfg(feature = "tegra-x1")]

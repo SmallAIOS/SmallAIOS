@@ -14,10 +14,10 @@
 
 ## 3. First answer
 
-- [ ] 3.1 Run tokenizer, chat template and greedy generation after boot, with the answer on serial as it is produced; verify in QEMU that the tiny model gives its reference tokens
-- [ ] 3.2 Keep heartbeat, temperature check and panel going between operators, and end cleanly when work is refused or stopped; verify in QEMU with the pretend sensor
-- [ ] 3.3 Print tokens, times, speed, cores and highest temperature; verify the arithmetic with tests
-- [ ] 3.4 Run the real Granite 350M in QEMU; verify the answer to the reference prompt equals the recorded tokens
+- [x] 3.1 Run tokenizer, chat template and greedy generation after boot, with the answer on serial as it is produced; verify in QEMU that the tiny model gives its reference tokens
+- [x] 3.2 Keep heartbeat, temperature check and panel going between operators, and end cleanly when work is refused or stopped; verify in QEMU with the pretend sensor
+- [x] 3.3 Print tokens, times, speed, cores and highest temperature; verify the arithmetic with tests
+- [x] 3.4 Run the real Granite 350M in QEMU; verify the answer to the reference prompt equals the recorded tokens
 - [ ] 3.5 Independent review of groups 2 and 3; verify every confirmed finding is fixed before the board run
 
 ## 4. Demonstration on the board

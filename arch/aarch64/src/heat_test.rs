@@ -201,7 +201,7 @@ fn average(mut step: impl FnMut()) -> Option<i32> {
     let (mut sum, mut count) = (0i64, 0i64);
     for _ in 0..10 {
         for_seconds(1, &mut step);
-        if let Some(t) = crate::heat::temperature() {
+        if let Some(t) = crate::heat::millidegrees() {
             sum += t as i64;
             count += 1;
         }
@@ -229,7 +229,7 @@ fn nap() {
     feature = "soak-board-test"
 ))]
 fn warm() {
-    if crate::heat::temperature().is_none_or(|t| t >= TOO_WARM) {
+    if crate::heat::millidegrees().is_none_or(|t| t >= TOO_WARM) {
         nap();
         return;
     }
@@ -378,7 +378,7 @@ fn soak(seconds: u64) {
     use core::cell::Cell;
     let (highest, unknown, refused) = (Cell::new(i32::MIN), Cell::new(false), Cell::new(false));
     let look = || {
-        match crate::heat::temperature() {
+        match crate::heat::millidegrees() {
             Some(t) => highest.set(highest.get().max(t)),
             None => unknown.set(true),
         }
