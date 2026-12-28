@@ -302,6 +302,9 @@ pub enum ResponseStatus {
     Timeout = 4,
     /// An unexpected internal error occurred.
     InternalError = 5,
+    /// No inference is accepted now, or this one was ended, for example
+    /// because the chip is too hot. Nothing is wrong with the request.
+    Unavailable = 6,
 }
 
 impl ResponseStatus {
@@ -314,6 +317,7 @@ impl ResponseStatus {
             3 => Ok(ResponseStatus::InferenceError),
             4 => Ok(ResponseStatus::Timeout),
             5 => Ok(ResponseStatus::InternalError),
+            6 => Ok(ResponseStatus::Unavailable),
             _ => Err(IpcError::InvalidProtocol),
         }
     }
@@ -525,12 +529,14 @@ pub fn handle_run_inference_with_session(
     // - Invalid tensor name/shape → `IpcError::InvalidProtocol` (wire contract violated)
     // - Session not yet initialized or missing graph → `IpcError::NotFound`
     //   (the referenced model is not loaded/available in this session)
+    // - No inference allowed now, for example too hot → `IpcError::InvalidState`
     // - Everything else (execution failure, unsupported model, internal errors)
     //   is reported as `IpcError::InvalidProtocol` so callers don't confuse it
     //   with a transport-level not-found.
     let outputs = session.run(&inputs).map_err(|e| match e {
         SessionError::InvalidInput(_) | SessionError::InvalidOutput(_) => IpcError::InvalidProtocol,
         SessionError::ExecutionFailed(_) => IpcError::NotFound,
+        SessionError::Refused(_) | SessionError::Stopped(_) => IpcError::InvalidState,
         SessionError::ModelLoadFailed(_)
         | SessionError::InvalidModel(_)
         | SessionError::UnsupportedOpset(_)
@@ -786,6 +792,7 @@ mod tests {
             ResponseStatus::InferenceError,
             ResponseStatus::Timeout,
             ResponseStatus::InternalError,
+            ResponseStatus::Unavailable,
         ];
         for status in &statuses {
             let resp = InferenceResponse {

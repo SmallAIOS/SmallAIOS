@@ -34,13 +34,13 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 4. Temperature and limits
 
-- [ ] 4.1 Add the known/unknown reading type with range and age checks; verify with tests at each boundary, including the clock wrapping
-- [ ] 4.2 Add the decision table as a pure function; verify a test for every cell of the table in `design.md` decision 6, values just below, at and just above every limit, a failed reading among critical ones, single spikes, and the 80 °C resume rule
-- [ ] 4.3 Read zone 8 once a second in the idle loop and at operator boundaries, and add temperature and fan state to the heartbeat; verify the boot-log checker accepts the new line and still accepts builds without it
-- [ ] 4.4 Give the scheduler a "work allowed" check and a stop at the next operator boundary; verify with host tests that refused and stopped work reports heat as the reason and does not resume by itself
-- [ ] 4.5 Add the memory-only check in the timer interrupt; verify in QEMU that an operator that never yields leads to power-off within 31 seconds, and that a normal run never triggers it
+- [x] 4.1 Add the known/unknown reading type with range and age checks; verify with tests at each boundary, including the clock wrapping
+- [x] 4.2 Add the decision table as a pure function; verify a test for every cell of the table in `design.md` decision 6, values just below, at and just above every limit, a failed reading among critical ones, single spikes, and the 80 °C resume rule
+- [x] 4.3 Read zone 8 once a second in the idle loop and at operator boundaries, and add temperature and fan state to the heartbeat; verify the boot-log checker accepts the new line and still accepts builds without it
+- [x] 4.4 Give the scheduler a "work allowed" check and a stop at the next operator boundary; verify with host tests that refused and stopped work reports heat as the reason and does not resume by itself
+- [x] 4.5 Add the memory-only check in the timer interrupt; verify in QEMU that an operator that never yields leads to power-off within 31 seconds, and that a normal run never triggers it
 - [ ] 4.6 On the board, compare the first reading with the one taken before the handover; verify they differ by no more than 3 °C, and that readings rise under a CPU loop and fall afterwards
-- [ ] 4.7 On the board, use a build with limits lowered to just above idle; verify warn, stop and power-off happen in order without heating the board
+- [ ] 4.7 On the board, use a build with limits lowered to the idle temperature (one core hardly warms the chip with the fan at full speed: 0.4 °C, measured 2026-12-27); verify warn, stop and power-off happen in order without heating the board
 - [ ] 4.8 Make readings fail on purpose in a test build; verify the 3-second and 30-second behaviour on the board
 
 ## 5. Rotation check

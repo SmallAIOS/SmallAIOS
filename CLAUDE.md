@@ -210,7 +210,7 @@ Implementation in flight (per each change's `tasks.md`):
 | Change | Tasks | Focus |
 |--------|-------|-------|
 | `embedded-flash-fs-v1` | 32/71 | littlefs-compatible raw-NAND/NOR flash filesystem |
-| `unikernel-orin-bringup-v1` | 33/40 | Jetson Orin bare-metal boot — runs at EL1 with its own vectors and a 1000 Hz tick on Orin NX hardware; remaining: a 10-minute run (2.16), Phase 2 PR |
+| `unikernel-orin-bringup-v1` | 34/40 | Jetson Orin bare-metal boot — runs at EL1 with its own vectors and a 1000 Hz tick on Orin NX hardware, 10-minute run done; remaining: Phase 2 PR |
 | `granite-cpu-inference-v1` | 27/27 | LLM roadmap M0 (model half) — IBM Granite on CPU: Granite graph builder, CPU safetensors sessions with KV cache, container wiring. **M0 demonstrated 2026-12-20** with `ibm-granite/granite-4.0-350m` (`docs/benchmarks/granite-cpu-m0.md`); ready for verify/archive |
 | `llm-api-translation-v1` | 61/63 | LLM roadmap M0 (text/serving half) — `no_std` tokenizer, prompt templates, sampling, generation loop; OpenAI + Anthropic chat endpoints with SSE streaming; model memory budget. Remaining: Llama tokenizer reference test (gated model) and a real DistilGPT-2 ONNX generation test |
 | `llm-operator-contract-v1` | 0/43 | LLM roadmap M1 — planned 2026-12-20, not started: contract of eight decoder kernels, one `ExecutionBackend` boundary in `compute`, scalar/NEON/RVV CPU kernels, 8-bit and 4-bit weights, conformance harness |

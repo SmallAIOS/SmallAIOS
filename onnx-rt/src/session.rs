@@ -17,6 +17,7 @@ use crate::operators::OperatorRegistry;
 use crate::optimizer::{optimize, OptimizationLevel, OptimizerConfig};
 use crate::parallel::ParallelConfig;
 use crate::tensor::Tensor;
+use smallaios_sched_types::work_gate::{self, Reason, Work};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -43,6 +44,13 @@ pub enum SessionError {
     /// `StreamConfig::Overlap { transfer_streams: 5 }` exceeds the
     /// runtime cap).
     InvalidConfig(String),
+    /// The inference was not started: the kernel accepts no new work, for
+    /// example because the chip is too hot. Nothing is wrong with the
+    /// request; it may succeed later.
+    Refused(Reason),
+    /// The kernel ended the inference between two operators. There is no
+    /// result, and it does not resume by itself.
+    Stopped(Reason),
     /// The model failed security policy validation (formal-gate).
     #[cfg(feature = "formal-gate")]
     PolicyViolation(String),
@@ -75,6 +83,8 @@ impl fmt::Display for SessionError {
             SessionError::InvalidConfig(msg) => {
                 write!(f, "invalid config: {}", msg)
             }
+            SessionError::Refused(reason) => write!(f, "inference refused: {}", reason),
+            SessionError::Stopped(reason) => write!(f, "inference stopped: {}", reason),
             #[cfg(feature = "formal-gate")]
             SessionError::PolicyViolation(msg) => {
                 write!(f, "policy violation: {}", msg)
@@ -764,7 +774,21 @@ impl Session {
     /// names and shapes. Currently returns `NotImplemented` after
     /// graph traversal setup -- operator dispatch will be wired in a
     /// later phase when the full operator table is complete.
+    ///
+    /// Fails with [`SessionError::Refused`] while the kernel accepts no new
+    /// work, and with [`SessionError::Stopped`] if it ends this one.
     pub fn run(&self, inputs: &[InferenceInput]) -> Result<Vec<InferenceOutput>, SessionError> {
+        let work = work_gate::begin().map_err(SessionError::Refused)?;
+        self.run_within(&work, inputs)
+    }
+
+    /// [`Session::run`] as a part of work that has already begun, such as
+    /// the next token of a text. New work being refused does not end it.
+    pub(crate) fn run_within(
+        &self,
+        _work: &Work<'_>,
+        inputs: &[InferenceInput],
+    ) -> Result<Vec<InferenceOutput>, SessionError> {
         self.validate_run_preconditions(inputs)?;
 
         let graph = self
@@ -1089,6 +1113,7 @@ impl Session {
         &self,
         inputs: &[InferenceInput],
     ) -> Result<(Vec<InferenceOutput>, crate::profile::InferenceProfile), SessionError> {
+        let _work = work_gate::begin().map_err(SessionError::Refused)?;
         if !self.is_initialized {
             return Err(SessionError::ExecutionFailed(String::from(
                 "session not initialized",

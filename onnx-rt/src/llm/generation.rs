@@ -15,6 +15,8 @@ use alloc::vec::Vec;
 
 use super::sampling::{Sampler, SamplingParams};
 use super::tokenizer::Tokenizer;
+use crate::session::SessionError;
+use smallaios_sched_types::work_gate::{self, Reason};
 
 /// Errors a decoder can report to the generation loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,21 @@ pub enum DecoderError {
     EmptyPrompt,
     /// The model back end failed.
     Backend(String),
+    /// Not started: the kernel accepts no new work, for example because the
+    /// chip is too hot. The same request may succeed later.
+    Refused(Reason),
+    /// The kernel ended the work part way. It does not resume by itself.
+    Stopped(Reason),
+}
+
+impl From<SessionError> for DecoderError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::Refused(reason) => Self::Refused(reason),
+            SessionError::Stopped(reason) => Self::Stopped(reason),
+            other => Self::Backend(alloc::format!("{other}")),
+        }
+    }
 }
 
 impl core::fmt::Display for DecoderError {
@@ -33,6 +50,8 @@ impl core::fmt::Display for DecoderError {
             DecoderError::ContextOverflow => write!(f, "context length exceeded"),
             DecoderError::EmptyPrompt => write!(f, "prompt is empty"),
             DecoderError::Backend(m) => write!(f, "decoder failed: {m}"),
+            DecoderError::Refused(reason) => write!(f, "generation refused: {reason}"),
+            DecoderError::Stopped(reason) => write!(f, "generation stopped: {reason}"),
         }
     }
 }
@@ -182,6 +201,8 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
         if prompt_tokens.is_empty() {
             return Err(DecoderError::EmptyPrompt);
         }
+        // One text is one piece of work, however many tokens it takes.
+        let work = work_gate::begin().map_err(DecoderError::Refused)?;
         let mut sampler = Sampler::new(config.sampling);
         let stops: Vec<String> = config
             .stop_sequences
@@ -262,6 +283,7 @@ impl<'a, D: DecoderStep + ?Sized> GenerationLoop<'a, D> {
                     finish = FinishReason::MaxTokens;
                     break;
                 }
+                work.boundary().map_err(DecoderError::Stopped)?;
                 logits = match self.decoder.step(next) {
                     Ok(l) => l,
                     // Running out of context mid-generation is a length stop.

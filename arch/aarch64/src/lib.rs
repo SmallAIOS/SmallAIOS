@@ -27,6 +27,18 @@ pub mod cooling;
 #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
 mod cooling_test;
 pub mod el2;
+/// Watching the Orin's temperature, and stopping work or the board in time.
+#[cfg(all(feature = "uefi", target_os = "uefi"))]
+pub mod heat;
+#[cfg(all(
+    any(
+        feature = "cooling-test",
+        feature = "heat-board-test",
+        feature = "heat-silent-test"
+    ),
+    target_os = "uefi"
+))]
+mod heat_test;
 // Exception vectors. In the UEFI builds they are installed only after the
 // kernel has left UEFI.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
@@ -417,6 +429,15 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     if tick_running {
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
+        #[cfg(all(
+            any(
+                feature = "cooling-test",
+                feature = "heat-board-test",
+                feature = "heat-silent-test"
+            ),
+            target_os = "uefi"
+        ))]
+        heat_test::run();
         #[cfg(not(feature = "irq-selftest"))]
         tick::idle_loop();
     }

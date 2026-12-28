@@ -198,7 +198,7 @@ impl<C: Channel> Client<C> {
     pub fn temperature(&mut self, zone: u32) -> Result<i32, Error> {
         let [value, _] = self.request(Request::Temperature(zone))?;
         let value = value as i32;
-        if !(-40_000..=125_000).contains(&value) {
+        if !crate::thermal::PLAUSIBLE.contains(&value) {
             return Err(Error::BadReply);
         }
         Ok(value)

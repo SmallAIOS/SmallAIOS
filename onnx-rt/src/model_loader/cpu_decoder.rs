@@ -59,6 +59,7 @@ use super::{
 use crate::graph::ExecutionNode;
 use crate::llm::generation::{DecoderError, DecoderStep};
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 /// Architectures [`CpuDecoderSession::open`] can run.
 pub const SUPPORTED_ARCHITECTURES: &str =
@@ -188,6 +189,7 @@ impl CpuDecoderSession {
     /// through [`DecoderStep::prefill`] and [`DecoderStep::step`], which
     /// compute the output head for the last token only.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        let _work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.run(tokens, false)
     }
 
@@ -249,6 +251,7 @@ impl CpuDecoderSession {
     ///
     /// Each activation is dropped once its last consumer has run.
     fn walk(&self, tokens: &[u32], last_only: bool) -> Result<(Tensor, KvCache), DecoderError> {
+        let work = work_gate::join().map_err(DecoderError::Stopped)?;
         let graph = &self.graph.graph;
         // Position in the walk of the last node to read each tensor.
         let mut last_use: BTreeMap<&str, usize> = BTreeMap::new();
@@ -271,6 +274,7 @@ impl CpuDecoderSession {
         values.insert(INPUT_IDS.to_string(), ids);
 
         for (step, &index) in graph.topological_order.iter().enumerate() {
+            work.boundary().map_err(DecoderError::Stopped)?;
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
@@ -401,6 +405,7 @@ impl DecoderStep for CpuDecoderSession {
         // Checked as the start of a sequence, before the old one is
         // dropped: input that is refused leaves the session as it was.
         self.check_tokens(0, tokens)?;
+        let _work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.reset();
         self.last_logits(tokens)
     }

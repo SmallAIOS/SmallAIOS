@@ -46,6 +46,7 @@ use crate::onnx_types::{AttributeProto, TensorProto};
 use crate::operators::{BatchNormAttrs, ConvAttrs, OpError, PoolAttrs};
 use crate::session::{CudaGraphMode, InferenceOutput, SessionError};
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 /// Per-named-value residency: a tensor lives on either host or device
 /// at any moment, never both. Branching (multiple consumers) shares the
@@ -638,7 +639,9 @@ fn run_op_loop(
     value_map: &mut BTreeMap<String, ValueLocation>,
     runtime: &CudaRuntime,
 ) -> Result<(), SessionError> {
+    let work = work_gate::join().map_err(SessionError::Stopped)?;
     for node_idx in graph.execution_order() {
+        work.boundary().map_err(SessionError::Stopped)?;
         let node = &graph.nodes[node_idx.index()];
         if !try_run_node_on_gpu(node, value_map, runtime)? {
             run_node_on_cpu(node, value_map, runtime)?;

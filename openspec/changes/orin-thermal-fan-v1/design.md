@@ -114,9 +114,13 @@ The decision is a pure function of readings and time, so every boundary can be t
 ### 7. Heat must be handled while inference runs
 The scheduler only switches at operator boundaries, so a check in the idle loop alone would never run under load. The monitor therefore runs in the idle loop **and** at operator boundaries. The timer interrupt watches, using memory only, for work that does not stop within 10 seconds or a monitor that has not run for 30 seconds, and then powers off. It never talks to the BPMP.
 
+The "work allowed" check is `work_gate` in `sched-types`, which both the kernel and the ONNX runtime may use; the runtime must not link the kernel, because that would also link the kernel's memory allocator into the container. Every operator loop asks it before each operator, and that call also runs the monitor. A stop marks all work in progress for good, so opening the gate again cannot revive it. One generated text is one piece of work: at 85 °C it may finish, at 95 °C it fails.
+
+If the firmware refuses the power-off that the timer interrupt asked for, the interrupt returns, so that the stuck code may still reach a boundary, and asks again every 10 seconds.
+
 An operator that legitimately runs longer than 30 seconds would trigger this. `orin-baremetal-llm-cpu-v1` must keep operators shorter or add yield points.
 
-Safety power-offs share one path: refuse work, fan full if ready, at most 1 second for an audit record, then PSCI `SYSTEM_OFF`, which works on this board (tried 2026-12-27). If the call returns, say so, keep refusing work and keep monitoring. `system-power-control-v1` limits *requested* shutdowns to Root users; this one has no requester, so that rule does not apply. When that change lands, both use the same firmware call.
+Safety power-offs share one path: refuse work, fan full if ready, at most 1 second for an audit record (the code uses half a second, so that a power-off from the interrupt stays within 31 seconds), then PSCI `SYSTEM_OFF`, which works on this board (tried 2026-12-27). If the call returns, say so, keep refusing work and keep monitoring. `system-power-control-v1` limits *requested* shutdowns to Root users; this one has no requester, so that rule does not apply. When that change lands, both use the same firmware call.
 
 ### 8. Check every address before touching it, and announce it
 As with the serial console: ask the MMU whether each page is mapped to its own address as writable Device memory, print a `>>` line, then make the first access. The MMU cannot predict a firewall error, which goes to EL3 and kills the boot silently; the last `>>` line then names the culprit. UEFI itself uses the BPMP pages, the doorbell and the PWM from the same security state, so those should be allowed. The fan speed signal has no such precedent and is not mapped, so it is a separate step that can fail without affecting the fan.

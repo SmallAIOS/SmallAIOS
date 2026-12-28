@@ -16,7 +16,9 @@
 #   tick      A machine with a GICv3. All five bring-up steps, the ready
 #             banner, and at least three heartbeats that are numbered in
 #             order, agree with the hardware counter, and show at least
-#             one timer interrupt for every four ticks.
+#             one timer interrupt for every four ticks. Where the kernel
+#             watches a temperature, every heartbeat must show one, or say
+#             why there is none.
 #   no-gic    A machine without a GICv3. The kernel must say it is
 #             skipping interrupts, still reach the ready banner, and print
 #             no heartbeat.
@@ -121,6 +123,22 @@ check_tick() { # <log> <entry el or empty>
             if (spurious + 0 != 0) bad("spurious interrupts")
             if (unexpected + 0 != 0) bad("interrupts from a source nothing enabled")
             last_ticks = ticks
+            # Only boards that cool themselves show these, and then always.
+            temp = field("temp_c"); fan = field("fan"); work = field("work")
+            if (beats == 1) watched = temp != ""
+            if (watched != (temp != "") || watched != (fan != "") || watched != (work != ""))
+                bad("temperature, fan and work do not appear together on every line")
+            if (watched) {
+                if (temp ~ /^-?[0-9]+\.[0-9]$/) {
+                    if (temp + 0 < -40 || temp + 0 > 125) bad("impossible temperature")
+                } else if (temp !~ /^unknown:[a-z-]+$/) bad("not a temperature")
+                if (work !~ /^(accepted|firmware-in-charge|not-cooled|too-hot|temperature-unknown|fan-stopped|powering-off)$/)
+                    bad("no such state of work")
+                # New work must be refused after 3 s without a reading.
+                unknown = temp ~ /^unknown/ ? unknown + 1 : 0
+                if (unknown >= 6 && work == "accepted") bad("work accepted without a temperature")
+                if (fan != "full") bad("the fan is not at full speed")
+            }
         }
         END {
             if (failed) exit 1
@@ -230,6 +248,31 @@ self_test() {
 $GOOD_BEATS"
     expect pass "good boot, entry EL checked" tick "$GOOD_BOOT
 $GOOD_BEATS" --entry-el 1
+    local cool=' temp_c=40.2 fan=full rotation=not-checked work=accepted'
+    expect pass "with temperature" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/")"
+    expect pass "temperature below zero" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/40.2/-0.5}/")"
+    expect pass "temperature unknown for a while" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/unknown:timeout/")"
+    expect fail "temperature missing on one line" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "1,2s/\$/$cool/")"
+    expect fail "unknown without a reason" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/unknown/")"
+    expect fail "impossible temperature" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/200.0/")"
+    expect fail "no such state of work" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/accepted/banana}/")"
+    local blind state
+    for state in accepted temperature-unknown; do
+        blind=$(for i in 1 2 3 4 5 6; do
+            echo "[tick] heartbeat $i ticks=${i}000 irqs=${i}000 uptime_ms=${i}000 spurious=0 unexpected=0 temp_c=unknown:timeout fan=full rotation=not-checked work=$state"
+        done)
+        expect "$([ $state = accepted ] && echo fail || echo pass)" "six seconds without a temperature, work=$state" tick "$GOOD_BOOT
+$blind"
+    done
+    expect fail "fan not at full speed" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/fan=full/fan=off/")"
     expect fail "wrong entry EL" tick "$GOOD_BOOT
 $GOOD_BEATS" --entry-el 2
     expect fail "no heartbeat at all" tick "$GOOD_BOOT"

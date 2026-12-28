@@ -4,7 +4,8 @@
 #
 # test-orin-cooling.sh — boot the kernel in QEMU with a pretend Orin fan and
 # power controller, make one thing go wrong per boot, and check that the
-# board ends up cooled or switched off (OpenSpec orin-thermal-fan-v1).
+# board ends up cooled or switched off (OpenSpec orin-thermal-fan-v1). The
+# pretend chip also reports temperatures from a script.
 #
 # Usage: test-orin-cooling.sh <smallaios-uefi-virt-test.efi> [log directory]
 #
@@ -35,7 +36,8 @@ el2="virt,gic-version=3,acpi=off,virtualization=on cortex-a72"
 el1="virt,gic-version=3,acpi=off cortex-a76"
 vhe="virt,gic-version=3,acpi=off,virtualization=on cortex-a76"
 
-# boot <name> <machine and cpu> <flags, or "-" for a machine that is no Orin>
+# boot <name> <machine and cpu> <flags, or "-" for a machine that is no Orin;
+#      ":" and temperatures, one for each second, may follow>
 #      <pattern that ends the run, or "off" to wait for the power-off>
 #      [seconds to go on after the pattern, default 1]
 boot() {
@@ -48,7 +50,11 @@ boot() {
     if [ "$flags" != - ]; then
         sed -i 's/compatible = "linux,dummy-virt";/compatible = "linux,dummy-virt", "nvidia,tegra234";/
                 $d' "$d/virt.dts"
-        printf 'smallaios-test { flags = "%s"; };\n};\n' "${flags//,/\", \"}" >> "$d/virt.dts"
+        local temperatures=40250
+        [ "$flags" = "${flags#*:}" ] || temperatures=${flags#*:}
+        flags=${flags%%:*}
+        printf 'smallaios-test { flags = "%s"; temperatures = "%s"; };\n};\n' \
+            "${flags//,/\", \"}" "${temperatures//,/\", \"}" >> "$d/virt.dts"
     fi
     dtc -q -I dts -O dtb "$d/virt.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
@@ -134,11 +140,34 @@ run report-before   "$el2" brk@before-fan,brk@in-report off
 run report-after    "$el2" brk@after-fan,brk@in-report 'Switch off by hand'
 run fault-in-fatal  "$el2" brk@before-fan,brk@in-fatal off
 run fatal-stays-on  "$el2" brk@before-fan,off-returns 'FAILED: the firmware'
+# Temperatures. A monitor or an operator that hangs must end in a power-off
+# after 30 s, and a busy but healthy kernel must not.
+hot7=86000,86000,86000,86000,86000,86000,86000
+run busy-35s        "$el2" work 'heartbeat 35 '
+run warm            "$el2" "work:40000,40000,$hot7,80000,79900" 'work 2 finished'
+run hot             "$el2" long-work:40000,40000,96000,82000,80000,79900 'work 2 began' 3
+run critical        "$el2" work:40000,100000,refuse,100500,silent,101000 off
+run critical-stays  "$el2" work,off-returns:40000,101000 'STILL ON' 12
+run spikes          "$el2" work:101000,101000,99900,101000,101000,40000 'heartbeat 8 '
+run impossible      "$el2" none:40000,200000,-41000,-1500 'heartbeat 5 '
+run lost-cool       "$el2" long-work:50000,silent 'heartbeat 36 '
+run lost-hot        "$el2" work:50000,96000,silent off
+run lost-back       "$el2" work:50000,refuse,refuse,refuse,refuse,refuse,refuse,refuse,refuse,79900 'work 2 finished'
+run never-known     "$el2" work:silent off
+run stuck           "$el2" stuck off
+run stuck-el1       "$el1" stuck,audit-stuck off
+run stuck-stays     "$el2" stuck,off-returns 'nobody looked' 14
+run late-end        "$el2" late,off-returns:40000,86000,86000,79000 'Still no work' 2
+run blind-then-hot  "$el2" none:50000,$(printf 'refuse,%.0s' {1..5})88000 'heartbeat 9 '
+run no-timer-stays  "$el2" no-timer,off-returns,fast '\[temp\] ' 11
+run limits          "$el2" limits off
+run deaf            "$el2" deaf:40000,96000 off
 wait
 
-expect normal-el2     "$full" 'Full speed: clock 19200000' "$alive" '!\[power\]' '!FATAL'
+cool='temp_c=40.2 fan=full rotation=not-checked work=accepted$'
+expect normal-el2     "$full" 'Full speed: clock 19200000' '40.2. Work is accepted' "$alive.*$cool" '!\[power\]' '!FATAL'
 expect normal-el1     "$full" 'Full speed: clock 19200000' "$alive" '!\[power\]' '!FATAL'
-expect not-an-orin    "$alive" '!\[fan\]' '!\[power\]'
+expect not-an-orin    "$alive.*unexpected=0$" '!\[fan\]' '!\[power\]'
 expect silent-60s     'ping: reset-timeout' 'off in 60 s' 'off in 1 s' "$off" "$is_off after [67][0-9]{4} ms" "$untouched"
 expect silent-el1     'ping: reset-timeout' "$off" "$is_off" "$untouched"
 expect slow           'ping: reset-timeout' 'off in 60 s' "$full" 'Countdown cancelled' "$alive"
@@ -160,6 +189,36 @@ expect report-before  '!exc\] halted' 'exc\] FATAL' 'off in 10 s' "$off" "$is_of
 expect report-after   "$full" 'exc\] FATAL' "$full" 'Switch off by hand' '!exc\] halted'
 expect fault-in-fatal 'exc\] FATAL' "$is_off" "$untouched" '!SYSTEM_OFF'
 expect fatal-stays-on 'exc\] FATAL' 'FAILED: the firmware' "$untouched"
+
+unknown='no new work, temperature-unknown'
+expect busy-35s       'work 5 finished' 'heartbeat 35 ' '!\[power\]' '!WARNING'
+expect warm           'work 1 began' '86.0. WARNING: no new work, too-hot' 'work 1 finished' \
+                      'next one refused: too-hot' 'temp_c=80.0 .*work=too-hot' \
+                      '79.9. Work is accepted' 'work 2 began' 'work 2 finished' '!stopped:' '!\[power\]'
+expect hot            'work 1 began' '96.0. WARNING: all work stops, too-hot' 'work 1 stopped: too-hot' \
+                      'next one refused: too-hot' 'temp_c=82.0 .*work=too-hot' '79.9. Work is accepted' \
+                      'work 2 began' '!work 1 finished' '!\[power\]'
+expect critical       'all work stops, too-hot' 'unknown:refused' '101.0. CRITICAL: too-hot' "$full" \
+                      'Switching off: the chip is too hot' "$off" "$is_off after [5-7][0-9]{3} ms" '!work 2'
+expect critical-stays 'CRITICAL' 'FAILED: the firmware' 'STILL ON' '\[temp\] 101.0$' 'STILL ON' '!work 2'
+expect spikes         'all work stops' 'heartbeat 8 ' '!CRITICAL' '!\[power\]'
+expect impossible     'temp_c=unknown:bad-reply' 'temp_c=-1.5 ' '!temp_c=(200|-41)' '!\[power\]'
+expect lost-cool      'heartbeat 2 .*temp_c=unknown:timeout .*work=accepted' "$unknown" 'work=temperature-unknown' \
+                      'heartbeat 29 ' 'all work stops, temperature-unknown' 'work 1 stopped: temperature-unknown' \
+                      'heartbeat 36 .*unknown:timeout fan=full' '!\[power\]' '!temp_c=50.0.*work=temp'
+expect lost-hot       'all work stops, too-hot' 'heartbeat 30 ' 'CRITICAL: temperature-unknown' "$off" "$is_off after 3[1-3][0-9]{3} ms"
+expect lost-back      "$unknown" 'next one refused: temperature-unknown' '79.9. Work is accepted' 'work 2 finished' '!\[power\]'
+expect never-known    "$unknown" 'heartbeat 29 ' 'CRITICAL: temperature-unknown' "$off" "$is_off" '!work 1 began'
+expect stuck          'never ends' "$full" 'nobody looked at the temperature for 30 s' "$off" 'monitor ran 30[0-9]{3} ms ago' "$is_off after 3[01][0-9]{3} ms"
+expect stuck-el1      'never ends' 'nobody looked' 'No audit record' "$off" 'monitor ran 30[0-9]{3} ms ago' "$is_off after 3[01][0-9]{3} ms"
+expect stuck-stays    'nobody looked' 'FAILED: the firmware' 'nobody looked' 'FAILED: the firmware'
+expect late-end       'nobody looked' 'FAILED: the firmware' 'operator ended' '79.0. Still no work, powering-off'
+expect blind-then-hot "$unknown" '88.0. WARNING: no new work, too-hot' 'temp_c=88.0 .*work=too-hot' '!\[power\]'
+expect no-timer-stays 'STILL ON' '\[temp\] 40.2$' 'STILL ON' '\[temp\] 40.2$'
+expect limits         'Lowered: no new work' 'WARNING: no new work, too-hot' 'short work [0-9]+ next one refused: too-hot' \
+                      'Lowered: all work stops' 'WARNING: all work stops' 'long work 1 stopped: too-hot' \
+                      'Lowered: switch off' 'CRITICAL: too-hot' "$off" "$is_off" '!FAIL'
+expect deaf           'all work stops, too-hot' 'heartbeat 10 ' 'work did not stop within 10 s' "$off" "$is_off after 1[12][0-9]{3} ms"
 
 if [ -s "$failures" ]; then
     echo "$(wc -l < "$failures") check(s) failed; logs are in $logs"

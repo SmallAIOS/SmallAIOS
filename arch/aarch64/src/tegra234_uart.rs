@@ -249,7 +249,12 @@ pub fn flush() {
     if !MAILBOX_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: `enable_mailbox` checked the mapping.
+    // SAFETY: `enable_mailbox` checked the mapping. A mailbox that is known
+    // to be stuck gets no second long wait: a power-off may depend on this.
+    if STALLED.load(Ordering::Relaxed) && !unsafe { wait_empty() } {
+        return;
+    }
+    // SAFETY: as above.
     if !unsafe { wait_empty_for(counter_frequency() * FLUSH_TIMEOUT_SECONDS) } {
         return;
     }

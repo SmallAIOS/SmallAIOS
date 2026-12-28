@@ -253,9 +253,17 @@ pub fn noop_waker() -> Waker {
 /// This is the primary preemption mechanism in SmallAIOS.
 /// Returns true if the current inference task should continue,
 /// false if it should yield to higher-priority work.
+///
+/// Yielding is temporary. Whether inference may run at all, for example
+/// because the board is too hot, is for [`crate::work_gate`] to say: the
+/// operator loops ask it at every boundary and give up when it says no.
 pub fn should_continue_inference(queue: &RunQueue) -> bool {
+    may_continue(queue, crate::work_gate::stopping().is_some())
+}
+
+fn may_continue(queue: &RunQueue, stopping: bool) -> bool {
     // If SYSTEM or IPC tasks are pending, inference should yield
-    !queue.has_higher_priority_than(SchedulingClass::Inference)
+    !stopping && !queue.has_higher_priority_than(SchedulingClass::Inference)
 }
 
 #[cfg(test)]
@@ -393,6 +401,13 @@ mod tests {
         }
         assert_eq!(wd.remaining(), 1);
         assert!(wd.tick()); // fires at 0
+    }
+
+    #[test]
+    fn inference_does_not_continue_when_work_must_stop() {
+        let q = RunQueue::new(0);
+        assert!(may_continue(&q, false));
+        assert!(!may_continue(&q, true));
     }
 
     #[test]

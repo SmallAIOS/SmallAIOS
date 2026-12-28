@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use super::generation::{DecoderError, DecoderStep};
 use crate::session::{InferenceInput, Session};
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate::{self, Work};
 
 const PAST_PREFIX: &str = "past_key_values.";
 const PRESENT_PREFIX: &str = "present.";
@@ -137,7 +138,7 @@ impl<'a> OnnxDecoder<'a> {
         self.history.len()
     }
 
-    fn advance(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+    fn advance(&mut self, work: &Work<'_>, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
         if tokens.is_empty() {
             return Err(DecoderError::EmptyPrompt);
         }
@@ -185,8 +186,8 @@ impl<'a> OnnxDecoder<'a> {
 
         let outputs = self
             .session
-            .run(&inputs)
-            .map_err(|e| backend(format!("{}", e)))?;
+            .run_within(work, &inputs)
+            .map_err(DecoderError::from)?;
 
         let mut logits = None;
         let mut next_states: Vec<Option<Tensor>> = vec![None; self.slots.len()];
@@ -219,15 +220,17 @@ impl<'a> OnnxDecoder<'a> {
 
 impl DecoderStep for OnnxDecoder<'_> {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        let work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.reset();
-        self.advance(tokens)
+        self.advance(&work, tokens)
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
         if self.history.is_empty() {
             return Err(DecoderError::EmptyPrompt);
         }
-        self.advance(&[token])
+        let work = work_gate::join().map_err(DecoderError::Stopped)?;
+        self.advance(&work, &[token])
     }
 
     fn reset(&mut self) {

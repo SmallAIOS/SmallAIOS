@@ -19,6 +19,9 @@
 //! be running. Nothing here helps if the kernel hangs: that needs a
 //! hardware watchdog.
 //!
+//! Once the timer ticks, [`crate::heat`] watches the temperature and opens
+//! the gate for work.
+//!
 //! All of it applies only if the device tree says `nvidia,tegra234`.
 
 #![cfg(all(feature = "uefi", target_os = "uefi"))]
@@ -32,21 +35,31 @@ use smallaios_kernel::tegra234::fan::{self, Pwm, StartError};
 use smallaios_kernel::work_gate::{self, Reason};
 
 use crate::boot_uefi::{boot_services_exited, dtb_blob, DTB_PTR};
-use crate::{interrupts, uart};
+use crate::{heat, interrupts, uart};
 
 #[cfg(feature = "cooling-test")]
-use crate::cooling_test as hardware;
+pub(crate) use crate::cooling_test as hardware;
 #[cfg(not(feature = "cooling-test"))]
-use orin as hardware;
+pub(crate) use orin as hardware;
 
 /// Seconds to keep trying before a board that cannot be cooled goes off.
 const COUNTDOWN_SECONDS: u64 = 60;
 /// Seconds to read a fatal error before the board goes off.
 const FATAL_SECONDS: u64 = 10;
-/// Longest time to write an audit record before switching off.
-const AUDIT_SECONDS: u64 = 1;
+/// Longest time to write an audit record before switching off. The limit
+/// is 1 s; half of it keeps a power-off from the timer interrupt within 31 s
+/// of the last look at the temperature.
+const AUDIT_MS: u64 = 500;
+/// Time for the console processor to send the last words.
+const LAST_WORDS_MS: u64 = 200;
+/// What else a power-off may take: a stalled console gets 50 ms, once.
+const SLACK_MS: u64 = 200;
+const _: () = assert!(
+    smallaios_kernel::thermal::MONITOR_SECONDS * 1000 + AUDIT_MS + LAST_WORDS_MS + SLACK_MS
+        < 31_000
+);
 /// Limit for one request to the power controller, channel reset included.
-/// To be set from measurements (task 2.6), never above this.
+/// The longest one measured on the board took 0.27 ms.
 const BPMP_LIMIT_MS: u64 = 100;
 
 /// Whether cooling this board is our job: a Tegra234 without UEFI.
@@ -113,8 +126,8 @@ pub fn start(vectors: bool) {
     orin::board_test();
 }
 
-/// Go on only with a running timer: without it nothing will watch the
-/// temperature. Returns whether it runs.
+/// Go on only with a running timer: without it nothing would notice a stuck
+/// operator. Then watch the temperature. Returns whether the timer runs.
 pub fn after_timer(running: bool) -> bool {
     if !IN_CHARGE.load(Relaxed) {
         return running;
@@ -124,7 +137,11 @@ pub fn after_timer(running: bool) -> bool {
     if !running {
         count_down("the periodic timer did not start", || false);
     }
-    work_gate::allow();
+    if let Err(why) = heat::begin() {
+        count_down(why, || heat::begin().is_ok());
+    }
+    // The first reading opens the gate, if the board is cool.
+    heat::poll();
     running
 }
 
@@ -141,8 +158,7 @@ fn try_start(verbose: bool) -> bool {
             return false;
         }
     };
-    let limit = frequency() / 1000 * BPMP_LIMIT_MS;
-    let started = match fan::start(&mut Client::new(channel, limit), &mut pwm) {
+    let started = match fan::start(&mut Client::new(channel, bpmp_limit()), &mut pwm) {
         Ok(started) => started,
         Err(error) => {
             if verbose {
@@ -236,11 +252,15 @@ pub fn power_off(why: &str) -> ! {
         if boot_services_exited() && !FAN_READY.load(Relaxed) && interrupts::current_el() == 1 {
             try_start(false);
         }
+        if FAN_READY.load(Relaxed) {
+            heat::look();
+        }
     }
 }
 
-/// Everything up to the firmware call. Returns only if that failed.
-fn ask_for_power_off(why: &str) {
+/// Everything up to the firmware call. Returns only if that failed. Also
+/// used from the timer interrupt: memory, the fan and the console only.
+pub fn ask_for_power_off(why: &str) {
     work_gate::refuse(Reason::PoweringOff);
     full_speed_if_ready();
     uart::puts("[power] Switching off: ");
@@ -252,14 +272,14 @@ fn ask_for_power_off(why: &str) {
     uart::puts(">> [power] PSCI SYSTEM_OFF\n");
     uart::flush();
     // The console processor still has to send what it took.
-    wait(frequency() / 5);
+    wait(LAST_WORDS_MS * (frequency() / 1000));
     let answer = system_off();
     uart::puts("[power] FAILED: the firmware returned 0x");
     uart::put_hex(answer as u64);
     uart::puts("\n");
 }
 
-/// Give an audit record at most [`AUDIT_SECONDS`]. Returns whether there is
+/// Give an audit record at most [`AUDIT_MS`]. Returns whether there is
 /// nothing left to write.
 ///
 /// This kernel has no audit log on the Orin yet. Whatever adds one puts a
@@ -271,7 +291,7 @@ fn write_audit_record() -> bool {
     let step = || true;
     let start = counter();
     while !step() {
-        if counter().wrapping_sub(start) >= AUDIT_SECONDS * frequency() {
+        if counter().wrapping_sub(start) >= AUDIT_MS * (frequency() / 1000) {
             return false;
         }
         core::hint::spin_loop();
@@ -281,8 +301,13 @@ fn write_audit_record() -> bool {
 
 fn system_off() -> i64 {
     #[cfg(feature = "cooling-test")]
-    if hardware::has("off-returns") {
-        return -1;
+    {
+        uart::puts("[test] the monitor ran ");
+        uart::put_dec(heat::away_ms());
+        uart::puts(" ms ago\n");
+        if hardware::has("off-returns") {
+            return -1;
+        }
     }
     interrupts::psci_system_off(PSCI_HVC.load(Relaxed))
 }
@@ -344,13 +369,13 @@ pub fn end_fatal() -> ! {
 
 // ─── Time ────────────────────────────────────────────────────────────────────
 
-fn counter() -> u64 {
+pub fn counter() -> u64 {
     interrupts::vcounter()
 }
 
 /// Counts per second. If the firmware left the register empty, the Orin's
 /// real value: a wrong wait is better than an endless one.
-fn frequency() -> u64 {
+pub fn frequency() -> u64 {
     const ORIN_HZ: u64 = 31_250_000;
     match smallaios_kernel::sched::timer::read_cntfrq() {
         f if f >= 1_000_000 => f,
@@ -358,11 +383,16 @@ fn frequency() -> u64 {
     }
 }
 
-fn wait(counts: u64) {
+pub fn wait(counts: u64) {
     let start = counter();
     while counter().wrapping_sub(start) < counts {
         core::hint::spin_loop();
     }
+}
+
+/// [`BPMP_LIMIT_MS`] in counts.
+pub fn bpmp_limit() -> u64 {
+    frequency() / 1000 * BPMP_LIMIT_MS
 }
 
 fn wait_seconds(seconds: u64) {
@@ -382,7 +412,7 @@ pub(crate) fn device_tree() -> Option<Fdt<'static>> {
 
 /// The real registers.
 #[cfg(not(feature = "cooling-test"))]
-mod orin {
+pub mod orin {
     use super::*;
     use crate::mmio::check_device_page;
     use smallaios_kernel::tegra234 as soc;
@@ -472,17 +502,30 @@ mod orin {
     pub struct Registers {
         doorbell: u64,
     }
+    pub type Bpmp = Registers;
+
+    /// Test builds only: whether to pretend that the BPMP is silent.
+    #[cfg(feature = "heat-silent-test")]
+    pub static SILENT: AtomicBool = AtomicBool::new(false);
+
+    /// Looks like a BPMP that never moves; touches nothing.
+    fn silent() -> bool {
+        #[cfg(feature = "heat-silent-test")]
+        if SILENT.load(Relaxed) {
+            return true;
+        }
+        cfg!(feature = "fan-silent-test")
+    }
 
     impl Channel for Registers {
         fn read(&mut self, page: Page, offset: usize) -> u32 {
-            // Looks like a BPMP that never moves; touches nothing.
-            if cfg!(feature = "fan-silent-test") {
+            if silent() {
                 return 0;
             }
             get(address(page, offset))
         }
         fn write(&mut self, page: Page, offset: usize, value: u32) {
-            if !cfg!(feature = "fan-silent-test") {
+            if !silent() {
                 set(address(page, offset), value);
             }
         }
@@ -491,7 +534,7 @@ mod orin {
             unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
         }
         fn ring(&mut self) {
-            if !cfg!(feature = "fan-silent-test") {
+            if !silent() {
                 set(self.doorbell, 1);
             }
         }
@@ -534,7 +577,7 @@ mod orin {
             uart::puts("[test] FAIL: could not open the channel\n");
             return;
         };
-        let mut bpmp = Client::new(channel, frequency() / 1000 * BPMP_LIMIT_MS);
+        let mut bpmp = Client::new(channel, bpmp_limit());
         let (mut longest, mut total, mut failed) = (0, 0, 0u64);
         for challenge in 0..PINGS {
             let start = counter();

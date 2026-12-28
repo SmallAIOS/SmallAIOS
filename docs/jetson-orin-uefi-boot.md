@@ -4,7 +4,7 @@
 > kernel leaves UEFI (`ExitBootServices`), prints through its own serial
 > driver, drops from EL2 to EL1, installs its own exception vectors and runs
 > a 1000 Hz timer tick. It still uses UEFI's page tables. The longest run so
-> far is a little over four minutes; ten or more is still to do (task 2.16).
+> far is ten minutes, with the fan running (2026-12-27).
 
 This document covers booting the SmallAIOS unikernel directly from a USB
 stick on a Jetson Orin family devkit. The Orin's UEFI firmware loads the
@@ -30,9 +30,9 @@ starts it again at full speed, but nothing recovers a kernel that hangs:
 - **A hang before the fan starts** leaves the board without cooling and
   without a way to switch itself off.
 - **A hang at any later time** leaves the fan at full speed, and the board on.
-- **The kernel does not read the temperature yet.** The firmware's own
-  cut-off at 105 °C is the only protection against heat, and it has not been
-  tried under this kernel.
+- **The temperature limits below need a running kernel.** If it hangs with
+  interrupts off, the firmware's own cut-off at 105 °C is the only protection
+  against heat, and it has not been tried under this kernel.
 
 This stays so until a hardware watchdog covers both start-up and run time.
 Stay within reach of the power plug and check that the fan turns.
@@ -51,6 +51,30 @@ stand-in for the fan:
 | Fatal error, fan not running | The error on serial, then the board switches off after 10 seconds |
 | The kernel stays inside UEFI because its own serial console is not usable | UEFI keeps running the fan. No work is accepted |
 | UEFI refuses to let go (`FATAL: could not leave UEFI`) | The fan may have stopped. The board switches off after 10 seconds. *Not tested, not even in QEMU* |
+
+### Temperature
+
+Once a second, and between the operators of a model, the kernel asks for the
+temperature of the chip's hottest point. Every heartbeat shows it:
+
+```text
+[tick] heartbeat 12 ticks=12000 … temp_c=40.2 fan=full rotation=not-checked work=accepted
+```
+
+If there is no current reading it says `temp_c=unknown:` and why. An old value
+is never shown.
+
+| Temperature | What happens |
+|---|---|
+| 85 °C or more | New inference is refused; what is running may finish |
+| 95 °C or more | Running inference ends at the next operator and is reported as failed |
+| 100 °C or more, three readings without a lower one between them | The board switches off |
+| Unknown for 3 s | New inference is refused |
+| Unknown for 30 s | Inference ends. The board also switches off if it was last at 95 °C or more, or if there never was a reading |
+| Inference does not end within 10 s, or nobody looked at the temperature for 30 s | The timer interrupt switches the board off |
+
+New inference is accepted again only below 80 °C. This table was tested in
+QEMU with made-up readings, not yet on the board.
 
 ---
 
@@ -369,8 +393,7 @@ above is the acceptance evidence.
 
 ## What this does NOT do
 
-- No temperature reading, and no recovery from a hang. See the warning at
-  the top.
+- No recovery from a hang. See the warning at the top.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.

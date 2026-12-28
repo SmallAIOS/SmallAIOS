@@ -70,6 +70,13 @@ cooling-test = ["uefi-virt-test"]
 # counts down and switches itself off.
 fan-board-test = ["tegra234"]
 fan-silent-test = ["tegra234"]
+# Board tests of the temperature limits, with someone watching. The first
+# warms the chip a little and then uses limits just below idle, so the board
+# warns, stops work and switches itself off; the second pretends for 45 s
+# that the sensor is gone. For the temperature before the handover, build the
+# first with `thermal-probe-bpmp` too. See `heat_test.rs`.
+heat-board-test = ["tegra234"]
+heat-silent-test = ["tegra234"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

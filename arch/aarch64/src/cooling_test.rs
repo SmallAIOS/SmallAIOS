@@ -19,7 +19,15 @@
 //! | `no-timer`, `stay-in-uefi` | pretend that step failed |
 //! | `off-returns`, `audit-stuck` | the power-off call returns; the audit record never ends |
 //! | `fast` | the 60 s countdown takes 5 s |
+//! | `work`, `long-work` | pieces of work, one after another, 6 s each or endless |
+//! | `stuck`, `late`, `deaf` | work that never reaches a boundary, or after 32 s, or ignores the answer |
+//! | `limits` | the board test of the limits, shortened |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
+
+//!
+//! `temperatures = "40000", "refuse", "silent", "86000";` in the same node are
+//! the answers to one temperature request after another. The last one stays.
+//! Without it the chip has 40.25 °C.
 
 #![cfg(all(feature = "cooling-test", target_os = "uefi"))]
 
@@ -91,6 +99,26 @@ pub fn open(verbose: bool) -> Result<(FakeBpmp, Fan), &'static str> {
     Ok((FakeBpmp, Fan))
 }
 
+/// How often the temperature was asked for.
+static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// The next answer from the script: a temperature, an error, or nothing.
+fn temperature() -> Option<(i32, u32)> {
+    let script = crate::cooling::device_tree()
+        .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("temperatures"))
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .unwrap_or("40250");
+    let asked = ASKED.fetch_add(1, Relaxed) as usize;
+    let mut words = script.split('\0').filter(|word| !word.is_empty());
+    let last = words.clone().next_back()?;
+    match words.nth(asked).unwrap_or(last) {
+        "silent" => None,
+        "refuse" => Some((-22, 0)),
+        number => Some((0, number.parse::<i32>().unwrap_or(0) as u32)),
+    }
+}
+
+pub type Bpmp = FakeBpmp;
 pub struct FakeBpmp;
 
 impl FakeBpmp {
@@ -122,6 +150,14 @@ impl FakeBpmp {
         let word = |i: usize| SEND[MESSAGE / 4 + i].load(Relaxed);
         let (error, low): (i32, u32) = match (word(0), word(2)) {
             _ if has("refuses") => (-22, 0),
+            (27, 1) if word(3) == 8 => match temperature() {
+                Some(answer) => answer,
+                None => {
+                    // Taken, and never answered.
+                    SEND[READ_COUNT / 4].store(sent, Relaxed);
+                    return;
+                }
+            },
             (0, challenge) => (0, challenge << 1),
             (20, 3) if word(3) == 70 => (0, 0),
             (22, 0x0700_006B) => (0, 0),
