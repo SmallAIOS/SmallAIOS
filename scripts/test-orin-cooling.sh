@@ -37,7 +37,8 @@ el1="virt,gic-version=3,acpi=off cortex-a76"
 vhe="virt,gic-version=3,acpi=off,virtualization=on cortex-a76"
 
 # boot <name> <machine and cpu> <flags, or "-" for a machine that is no Orin;
-#      ":" and temperatures, one for each second, may follow>
+#      ":" and temperatures, one for each second, may follow, and after a
+#      "/" fan speeds in the same way>
 #      <pattern that ends the run, or "off" to wait for the power-off>
 #      [seconds to go on after the pattern, default 1]
 boot() {
@@ -50,11 +51,13 @@ boot() {
     if [ "$flags" != - ]; then
         sed -i 's/compatible = "linux,dummy-virt";/compatible = "linux,dummy-virt", "nvidia,tegra234";/
                 $d' "$d/virt.dts"
-        local temperatures=40250
+        local temperatures=40250 speeds=5000
+        [ "$flags" = "${flags#*/}" ] || speeds=${flags#*/}
+        flags=${flags%%/*}
         [ "$flags" = "${flags#*:}" ] || temperatures=${flags#*:}
         flags=${flags%%:*}
-        printf 'smallaios-test { flags = "%s"; temperatures = "%s"; };\n};\n' \
-            "${flags//,/\", \"}" "${temperatures//,/\", \"}" >> "$d/virt.dts"
+        printf 'smallaios-test { flags = "%s"; temperatures = "%s"; speeds = "%s"; };\n};\n' \
+            "${flags//,/\", \"}" "${temperatures//,/\", \"}" "${speeds//,/\", \"}" >> "$d/virt.dts"
     fi
     dtc -q -I dts -O dtb "$d/virt.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
@@ -162,11 +165,35 @@ run blind-then-hot  "$el2" none:50000,$(printf 'refuse,%.0s' {1..5})88000 'heart
 run no-timer-stays  "$el2" no-timer,off-returns,fast '\[temp\] ' 11
 run limits          "$el2" limits off
 run deaf            "$el2" deaf:40000,96000 off
+# Fan speeds. A fan that stands still stops work after 5 s, and turns for 5 s
+# before work is accepted again. A speed signal that cannot be read changes
+# nothing about the fan.
+turns=5000,5000,5000
+still=0,0,0,0,0,0,0,0
+run fan-stops       "$el2" long-work:40000/$turns,0 'heartbeat 12 '
+run fan-returns     "$el2" long-work:40000/$turns,$still,5000 'work 2 began' 2
+run fan-never       "$el1" none:40000/0 'heartbeat 8 '
+run fan-pauses      "$el2" work:40000/$turns,0,0,0,$turns,0,0,0,5000 'heartbeat 14 '
+run fan-keeps       "$el2" long-work,tach-keeps:40000/$turns,0 'heartbeat 12 '
+run fan-slow-ops    "$el2" long-work,slow-ops:40000/$turns,0 'rotation=stopped' 3
+run fan-slow-keeps  "$el2" long-work,slow-ops,tach-keeps:40000/$turns,0 'rotation=stopped' 3
+run fan-slow-fine   "$el2" long-work,slow-ops 'heartbeat 1[4-9] '
+run soak            "$el2" soak 'soak$'
+run soak-blind      "$el2" soak:40000,40000,40000,refuse,40000 'missing$'
+run fan-hot         "$el2" none:40000,96000/$turns,0 'heartbeat 12 '
+run fan-still-blind "$el2" none:50000,silent/$turns,0 off
+run tach-unmapped   "$el2" tach-unmapped 'heartbeat 7 '
+run tach-far        "$el2" tach-far 'heartbeat 7 '
+run tach-far-el1    "$el1" tach-far 'heartbeat 7 '
+run tach-dead       "$el2" tach-dead 'heartbeat 7 '
+run tach-refused    "$el2" tach-refused 'heartbeat 7 '
 wait
 
-cool='temp_c=40.2 fan=full rotation=not-checked work=accepted$'
-expect normal-el2     "$full" 'Full speed: clock 19200000' '40.2. Work is accepted' "$alive.*$cool" '!\[power\]' '!FATAL'
-expect normal-el1     "$full" 'Full speed: clock 19200000' "$alive" '!\[power\]' '!FATAL'
+cool='temp_c=40.2 fan=full rotation=turning rpm=5000 work=accepted$'
+mapped='speed signal, before: not mapped'
+unchecked='temp_c=40.2 fan=full rotation=not-checked work=accepted$'
+expect normal-el2     "$full" 'Full speed: clock 19200000' '40.2. Work is accepted' "$mapped" 'signal, read' 'mapped, new tables: ' 'Rotation is checked' "$alive.*$cool" '!\[power\]' '!FATAL'
+expect normal-el1     "$full" 'Full speed: clock 19200000' "$mapped" 'signal, read' 'mapped, new tables: ' 'Rotation is checked' "$alive.*$cool" '!\[power\]' '!FATAL'
 expect not-an-orin    "$alive.*unexpected=0$" '!\[fan\]' '!\[power\]'
 expect silent-60s     'ping: reset-timeout' 'off in 60 s' 'off in 1 s' "$off" "$is_off after [67][0-9]{4} ms" "$untouched"
 expect silent-el1     'ping: reset-timeout' "$off" "$is_off" "$untouched"
@@ -219,6 +246,28 @@ expect limits         'Lowered: no new work' 'WARNING: no new work, too-hot' 'sh
                       'Lowered: all work stops' 'WARNING: all work stops' 'long work 1 stopped: too-hot' \
                       'Lowered: switch off' 'CRITICAL: too-hot' "$off" "$is_off" '!FAIL'
 expect deaf           'all work stops, too-hot' 'heartbeat 10 ' 'work did not stop within 10 s' "$off" "$is_off after 1[12][0-9]{3} ms"
+
+expect fan-stops      'work 1 began' 'heartbeat 7 .*rotation=turning rpm=0 work=accepted$' 'WARNING: all work stops, fan-stopped' \
+                      'work 1 stopped: fan-stopped' 'heartbeat 12 .*fan=full rotation=stopped rpm=0 work=fan-stopped$' '!\[power\]'
+for name in fan-keeps fan-slow-ops fan-slow-keeps; do
+    expect $name      'work 1 began' 'the fan does not turn' 'all work stops, fan-stopped' 'work 1 stopped: fan-stopped' \
+                      'rotation=stopped rpm=0 work=fan-stopped$' '!\[power\]'
+done
+expect fan-slow-fine  'work 1 began' 'heartbeat 1[4-9] .*rotation=turning' '!WARNING' '!\[power\]'
+expect soak           'Phase 1' 'highest while idle 40250' 'highest while busy 40250' 'PASS: soak' '!WARNING'
+expect soak-blind     'FAIL: a reading was missing' '!PASS'
+expect fan-hot        'all work stops, too-hot' 'WARNING: the fan does not turn' 'rotation=stopped rpm=0 work=too-hot$' '!\[power\]'
+expect fan-returns    'the fan does not turn' 'all work stops, fan-stopped' 'rotation=stopped rpm=5000 work=fan-stopped$' 'The fan turns again' 'Work is accepted' 'work 2 began' '!\[power\]'
+expect fan-never      'Work is accepted' 'heartbeat 3 .*rotation=not-checked rpm=0 work=accepted$' 'all work stops, fan-stopped' \
+                      'heartbeat 8 .*rotation=stopped' '!\[power\]'
+expect fan-pauses     'rotation=turning rpm=0 ' 'rotation=turning rpm=5000 ' 'rotation=turning rpm=0 ' 'heartbeat 14 ' '!WARNING' '!\[power\]'
+expect fan-still-blind 'all work stops, fan-stopped' 'heartbeat 29 ' 'CRITICAL: temperature-unknown' "$off" "$is_off after 3[01][0-9]{3} ms"
+expect tach-unmapped  "$full" 'Rotation not checked: mapped, but not as device memory' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
+for name in tach-far tach-far-el1; do
+    expect $name      "$mapped" 'mapped, new tables: 2' 'Rotation is checked' 'heartbeat 7 .*rotation=turning' '!WARNING'
+done
+expect tach-dead      "$full" 'Rotation not checked: its register does not answer' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
+expect tach-refused   "$full" 'Rotation not checked: clock on: refused' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
 
 if [ -s "$failures" ]; then
     echo "$(wc -l < "$failures") check(s) failed; logs are in $logs"

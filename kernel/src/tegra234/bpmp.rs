@@ -28,8 +28,8 @@
 
 use super::{
     clk_command, ping_reply, CLK_ENABLE, CLK_GET_RATE, CLK_PWM3, CLK_PWM3_HZ, CLK_SET_RATE,
-    MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3, THERMAL_GET_TEMP,
-    ZONE_TJ_MAX,
+    CLK_TACH0, CLK_TACH0_HZ, MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3,
+    RESET_TACH0, THERMAL_GET_TEMP, ZONE_TJ_MAX,
 };
 
 /// Offsets in channel 0, the same in both pages. Each page's owner writes
@@ -89,9 +89,16 @@ impl Request {
     pub const fn is_permitted(&self) -> bool {
         match *self {
             Self::Ping(_) => true,
-            Self::ClockEnable(clock) | Self::ClockRate(clock) => clock == CLK_PWM3,
-            Self::SetClockRate(clock, rate) => clock == CLK_PWM3 && rate == CLK_PWM3_HZ,
-            Self::ResetModule(reset) => reset == RESET_PWM3,
+            Self::ClockEnable(clock) | Self::ClockRate(clock) => {
+                matches!(clock, CLK_PWM3 | CLK_TACH0)
+            }
+            Self::SetClockRate(clock, rate) => {
+                matches!(
+                    (clock, rate),
+                    (CLK_PWM3, CLK_PWM3_HZ) | (CLK_TACH0, CLK_TACH0_HZ)
+                )
+            }
+            Self::ResetModule(reset) => matches!(reset, RESET_PWM3 | RESET_TACH0),
             Self::Temperature(zone) => zone == ZONE_TJ_MAX,
         }
     }
@@ -371,6 +378,7 @@ pub(crate) mod tests {
         /// Time between taking a request and answering it.
         pub think: u64,
         pub rate: u64,
+        pub tach_rate: u64,
         pub temperature: i32,
         time: u64,
         next_step: u64,
@@ -389,6 +397,7 @@ pub(crate) mod tests {
                 latency: 3,
                 think: 5,
                 rate: CLK_PWM3_HZ,
+                tach_rate: CLK_TACH0_HZ,
                 temperature: 40_250,
                 time: u64::MAX - 100, // wraps during the first tests
                 next_step: 0,
@@ -443,10 +452,12 @@ pub(crate) mod tests {
             let (mut error, mut data) = (0, [0u32; 2]);
             match (number, a >> 24, a & 0xFF_FFFF) {
                 (0, ..) => data[0] = a << 1,
-                (20, ..) => assert_eq!((a, b), (3, 70)),
+                (20, ..) => assert!(matches!((a, b), (3, 70 | 95))),
                 (22, 1, 107) => data = [self.rate as u32, (self.rate >> 32) as u32],
                 (22, 2, 107) => assert_eq!((b, c, d), (0, 19_200_000, 0)),
-                (22, 7, 107) => {}
+                (22, 7, 107 | 152) => {}
+                (22, 1, 152) => data = [self.tach_rate as u32, (self.tach_rate >> 32) as u32],
+                (22, 2, 152) => assert_eq!((b, c, d), (0, 1_010_526, 0)),
                 (27, 0, 1) => data[0] = self.temperature as u32,
                 _ => error = -22,
             }
@@ -716,14 +727,17 @@ pub(crate) mod tests {
         let mut c = client(Sim::new());
         for request in [
             Request::ClockEnable(106),
-            Request::ClockEnable(152),
+            Request::ClockEnable(151),
             Request::ClockEnable(107 | 1 << 24),
             Request::ClockRate(0),
             Request::SetClockRate(107, 0),
             Request::SetClockRate(107, 408_000_000),
             Request::SetClockRate(1, CLK_PWM3_HZ),
+            Request::SetClockRate(152, CLK_PWM3_HZ),
+            Request::SetClockRate(107, CLK_TACH0_HZ),
             Request::ResetModule(0),
             Request::ResetModule(71),
+            Request::ResetModule(96),
             Request::Temperature(0),
             Request::Temperature(9),
         ] {

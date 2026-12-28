@@ -12,6 +12,7 @@
 //! | Fan runs at full speed | carry on |
 //! | Fan does not start | retry for 60 s, then switch off |
 //! | No exception handlers, or no timer | no work, switch off after 60 s |
+//! | Fan does not turn | work stops, see [`crate::heat`] |
 //! | Fatal error, fan runs | full speed once more, sleep |
 //! | Fatal error, fan does not run | switch off after 10 s |
 //!
@@ -142,6 +143,7 @@ pub fn after_timer(running: bool) -> bool {
     }
     // The first reading opens the gate, if the board is cool.
     heat::poll();
+    heat::check_rotation();
     running
 }
 
@@ -424,6 +426,8 @@ pub mod orin {
     const HSP: u64 = 0x03C0_0000;
     const HSP_SIZE: usize = 0xA_0000;
     const PWM3: u64 = 0x032A_0000;
+    /// From its device tree.
+    const TACH0: u64 = 0x039C_0000;
 
     /// Check every address, then hand out the registers.
     ///
@@ -564,6 +568,48 @@ pub mod orin {
                 announce("fan PWM, first use", true);
             }
             set(PWM3, value);
+        }
+    }
+
+    /// Find the block that measures the fan's speed, and map it: UEFI does
+    /// not. Its registers are not touched yet, because its clock may be off.
+    pub fn open_tach() -> Result<Tach, &'static str> {
+        let fdt = device_tree().ok_or("no device tree")?;
+        let node = fdt
+            .by_compatible("nvidia,pwm-tegra234-tachometer")
+            .ok_or("no speed signal in the device tree")?;
+        if node.address(0).map(|(address, _)| address) != Some(TACH0)
+            || node.cell("clocks", 1) != Some(soc::CLK_TACH0)
+            || node.cell("resets", 1) != Some(soc::RESET_TACH0)
+        {
+            return Err("the speed signal is somewhere else");
+        }
+        announce("speed signal, adding its page to the page table", true);
+        // SAFETY: device registers according to the device tree. The fan's
+        // page is in use, and these are UEFI's tables, mapped one to one.
+        let tables = unsafe { crate::one_page::map_like(TACH0, PWM3)? };
+        uart::puts("[fan]  mapped, new tables: ");
+        uart::put_dec(tables as u64);
+        uart::puts("\n");
+        Ok(Tach { used: false })
+    }
+
+    /// The speed signal's result register, for [`soc::tach::start`], which
+    /// turns its clock on first.
+    pub struct Tach {
+        used: bool,
+    }
+
+    impl soc::tach::Tach for Tach {
+        fn read(&mut self) -> u32 {
+            if !self.used {
+                self.used = true;
+                announce("speed signal, first use", true);
+            }
+            get(TACH0)
+        }
+        fn write(&mut self, value: u32) {
+            set(TACH0, value);
         }
     }
 

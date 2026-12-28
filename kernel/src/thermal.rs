@@ -63,6 +63,8 @@ pub enum Unknown {
     Bpmp(bpmp::Error),
     /// It gave an impossible one.
     Implausible,
+    /// Somebody else measures it, and has not said.
+    NotSupplied,
 }
 
 impl Unknown {
@@ -72,6 +74,7 @@ impl Unknown {
             Self::TooOld => "too-old",
             Self::Bpmp(error) => error.name(),
             Self::Implausible => "implausible",
+            Self::NotSupplied => "not-supplied",
         }
     }
 }
@@ -243,12 +246,21 @@ impl Monitor {
         let final_word = matches!(self.action, Action::PowerOff(_));
         if (cool && !final_word) || fresh.severity() >= self.action.severity() {
             self.action = fresh;
-        } else if known.is_some() {
-            // Held, but the temperature is known again. What still keeps
-            // work away is that it is not low enough.
+        } else {
+            // Held, but perhaps no longer for the reason it began with. What
+            // keeps work away now is that no reading is low enough.
+            let over = |reason| match reason {
+                Reason::TemperatureUnknown => known.is_some(),
+                Reason::FanStopped => rotation != Rotation::Stopped,
+                _ => false,
+            };
+            let now = match known {
+                Some(_) => Reason::TooHot,
+                None => Reason::TemperatureUnknown,
+            };
             self.action = match self.action {
-                Action::RefuseNew(Reason::TemperatureUnknown) => Action::RefuseNew(Reason::TooHot),
-                Action::StopWork(Reason::TemperatureUnknown) => Action::StopWork(Reason::TooHot),
+                Action::RefuseNew(reason) if over(reason) => Action::RefuseNew(now),
+                Action::StopWork(reason) if over(reason) => Action::StopWork(now),
                 other => other,
             };
         }
@@ -618,10 +630,19 @@ mod tests {
             StopWork(FanStopped)
         );
         assert_eq!(
-            monitor.observe(Err(Timeout), Turning, 2 * S),
+            monitor.observe(Err(Timeout), Stopped, 2 * S),
             StopWork(FanStopped)
         );
-        assert_eq!(monitor.observe(Ok(40_000), Turning, 3 * S), Normal);
+        // It turns again. Work waits for a reason that still holds.
+        assert_eq!(
+            monitor.observe(Err(Timeout), Turning, 3 * S),
+            StopWork(TemperatureUnknown)
+        );
+        assert_eq!(
+            monitor.observe(Ok(82_000), Turning, 4 * S),
+            StopWork(TooHot)
+        );
+        assert_eq!(monitor.observe(Ok(40_000), Turning, 5 * S), Normal);
     }
 
     #[test]

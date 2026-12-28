@@ -45,9 +45,9 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 5. Rotation check
 
-- [ ] 5.1 Map the speed-signal page if the probe shows it is missing, in its own step after the fan runs; verify that failing here leaves the fan at full speed
-- [ ] 5.2 Read the speed as the median of five; verify the arithmetic with tests, including no signal and overflow
-- [ ] 5.3 Raise the no-rotation alarm after 5 seconds; verify on the board with the fan unplugged for under 30 seconds while watching the temperature
+- [x] 5.1 Map the speed-signal page if the probe shows it is missing, in its own step after the fan runs; verify that failing here leaves the fan at full speed
+- [x] 5.2 Read the speed as the median of five; verify the arithmetic with tests, including no signal and overflow
+- [ ] 5.3 Raise the no-rotation alarm after 5 seconds, at the latest one operator later (done and tested in QEMU); verify on the board with the fan unplugged for under 30 seconds while watching the temperature
 
 ## 6. Soak test
 
@@ -57,9 +57,9 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 
 ## 7. Telemetry and neighbours
 
-- [ ] 7.1 Publish `smallaios/metrics/thermal` where telemetry exists; verify with schema tests for known, unknown and not built in
+- [x] 7.1 Publish `smallaios/metrics/thermal` where telemetry exists; verify with schema tests for known, unknown and not built in
 - [ ] 7.2 Add the build setting for contained use that leaves out fan, BPMP and power-off code; verify in CI that the image contains none of those functions, and that temperature reads as unknown
-- [ ] 7.3 Add notes to `orin-ga10b-compute-v1` (use this client), `system-power-control-v1` (one firmware call, temperature in status) and `orin-baremetal-llm-cpu-v1` (30-second limit between boundaries); verify each mentions this change
+- [x] 7.3 Add notes to `orin-ga10b-compute-v1` (use this client), `system-power-control-v1` (one firmware call, temperature in status) and `orin-baremetal-llm-cpu-v1` (30-second limit between boundaries); verify each mentions this change
 - [ ] 7.4 Once `boot-splash-branding-v1` and `smallaios-guest-containment-v1` are on the same branch, add notes there too (panel data; fan and power belong to the trusted side); verify each mentions this change
 
 ## 8. Finish

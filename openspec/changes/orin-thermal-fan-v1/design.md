@@ -41,6 +41,16 @@ Facts, and how sure we are:
 | Does PSCI `SYSTEM_OFF` switch the board off? | Yes |
 | Screen memory after the handover | mapped as Device memory at `0x47DE00000`, first, middle and last page |
 
+**Facts for the rotation check** (from NVIDIA's public driver, checked a second time by an independent reader; not yet tried on our board):
+
+| Question | Answer |
+|---|---|
+| Result register | offset 0: bits 18:0 length of the measurement in ticks minus one, bit 24 overflow (write 1 to clear), bits 26:25 pulses per measurement (1, 2, 4, 8). Agrees with raw values an Orin NX owner published |
+| No signal | expected: overflow set or length at its maximum. Nobody published such a value, so zero, maximum and overflow all count as "no pulses". Because the length might keep its last good value, nothing is believed for 0.7 s after the flag was cleared |
+| Order | clock on, rate, reset, then the register. What an access without the clock does is not documented |
+| Can the speed be trusted? | No. Owners see up to twice the real speed, sometimes in half of all samples. All known errors read too high; a still fan sends no pulses |
+| Threshold and interrupt registers | switched off in NVIDIA's own driver for this chip; not used |
+
 Still not known: the pin settings (UEFI drives the fan through them, so they are right for output), the fan's lowest working speed, and how hot the board gets with the fan stopped.
 
 ## Goals / Non-Goals
@@ -123,7 +133,7 @@ An operator that legitimately runs longer than 30 seconds would trigger this. `o
 Safety power-offs share one path: refuse work, fan full if ready, at most 1 second for an audit record (the code uses half a second, so that a power-off from the interrupt stays within 31 seconds), then PSCI `SYSTEM_OFF`, which works on this board (tried 2026-12-27). If the call returns, say so, keep refusing work and keep monitoring. `system-power-control-v1` limits *requested* shutdowns to Root users; this one has no requester, so that rule does not apply. When that change lands, both use the same firmware call.
 
 ### 8. Check every address before touching it, and announce it
-As with the serial console: ask the MMU whether each page is mapped to its own address as writable Device memory, print a `>>` line, then make the first access. The MMU cannot predict a firewall error, which goes to EL3 and kills the boot silently; the last `>>` line then names the culprit. UEFI itself uses the BPMP pages, the doorbell and the PWM from the same security state, so those should be allowed. The fan speed signal has no such precedent and is not mapped, so it is a separate step that can fail without affecting the fan.
+As with the serial console: ask the MMU whether each page is mapped to its own address as writable Device memory, print a `>>` line, then make the first access. The MMU cannot predict a firewall error, which goes to EL3 and kills the boot silently; the last `>>` line then names the culprit. UEFI itself uses the BPMP pages, the doorbell and the PWM from the same security state, so those should be allowed. The fan speed signal has no such precedent and is not mapped, so it is a separate step that can fail without affecting the fan. The kernel adds that one page to UEFI's tables itself: only where there is no entry yet, with the attributes of the PWM's page, and after the fan runs and the monitor has looked at the temperature once.
 
 ### 9. Logic in `kernel`, registers in `arch/aarch64`
 The aarch64 crate has no host tests. As with `fdt.rs`, message encoding, the handshake, divider arithmetic, limits and freshness live in `kernel` over a small register interface, and are tested against a simulated BPMP. QEMU has no BPMP; it is used only to test wiring, with a fake one in ordinary memory.
@@ -138,7 +148,8 @@ The Linux and NVIDIA kernel drivers are GPL. Only facts (addresses, numbers, mes
 - **Duty is inverted on this carrier** → full duty would stop the fan. Watch by eye, first during UEFI (50 %), then in our own test, before trusting any fallback.
 - **A confused BPMP** affects the whole board → documented messages only, one at a time, and only fan and temperature IDs. The client rejects any other clock or reset ID.
 - **Full speed is noisy and wears the fan** → accepted until a watchdog exists.
-- **The speed signal can be noisy** → median of five; used only for "is it turning?".
+- **The speed signal can be noisy** → median of five; used only for "is it turning?". Errors read too high, so noise cannot raise a false alarm; interference on a still fan's wire could hide one, which speeds outside 500 to 30,000 turns per minute partly catch.
+- **The first access to the speed signal could hang the board** → the last `>>` line names it, and the fan already runs at full speed.
 - **False alarm powers the board off** → three readings in a row, and only on known values.
 - **Waiting blocks the core** → one attempt, including the channel reset, has a total budget of 100 ms.
 - **A firmware update changes behaviour** → every step checks its answers and falls back as in decision 3.

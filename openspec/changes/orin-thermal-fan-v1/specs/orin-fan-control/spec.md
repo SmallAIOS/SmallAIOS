@@ -78,22 +78,34 @@ The kernel SHALL run the fan at full speed at every temperature. A later change 
 - **THEN** the fan runs at full speed
 
 ### Requirement: Rotation check
-Where the speed signal is usable, the kernel SHALL report no rotation for 5 seconds as an alarm that stops inference work, and SHALL clear it after 5 seconds of rotation. Where it is not usable, the fan state SHALL read "rotation not checked". The check SHALL NOT delay or prevent starting the fan.
+Where the speed signal is usable, the kernel SHALL report no rotation for 5 seconds as an alarm that stops inference work, and SHALL clear it after 5 seconds of rotation. Where it is not usable, the fan state SHALL read "rotation not checked". Under load the check runs at operator boundaries only, so the alarm may come one operator later. The check SHALL NOT delay or prevent starting the fan.
 
 #### Scenario: Fan blocked or unplugged
 - **WHEN** the fan does not turn for 5 seconds
 - **THEN** an alarm is printed, new work is refused and current work stops
 
-#### Scenario: Speed signal not mapped
-- **WHEN** the speed signal's page is not mapped
+#### Scenario: Long operators
+- **WHEN** the fan stops while a model with operators of 9 seconds runs
+- **THEN** the alarm comes at the first operator boundary that is at least 5 seconds after the last sign of rotation
+
+#### Scenario: Fan stops on a hot chip
+- **WHEN** the fan stops while work is already stopped for heat
+- **THEN** the fan alarm is printed all the same
+
+#### Scenario: Speed signal not usable
+- **WHEN** the speed signal's page cannot be mapped, or its clock or register does not answer
 - **THEN** the fan still runs at full speed and its state reads "rotation not checked"
 
 ### Requirement: Cooling control can be left out for contained use
-A build setting for contained operation SHALL leave out all fan, BPMP and board power-off code. Such a build SHALL accept no temperature of its own making; it reports the temperature as unknown unless the trusted side supplies one.
+A build setting for contained operation SHALL leave out all fan, BPMP and board power-off code. Such a build SHALL accept no temperature of its own making; it reports the temperature as unknown unless the trusted side supplies one, and accepts no inference work while it is unknown. Such a build SHALL NOT leave UEFI when nothing more privileged runs above it, because UEFI would stop the fan and nobody could start it again.
 
 #### Scenario: Contained build inspected
 - **WHEN** CI inspects an image built with that setting
 - **THEN** it contains none of the fan, BPMP or power-off functions
+
+#### Scenario: Contained build started directly on a board
+- **WHEN** such a build is started at EL2
+- **THEN** it says so and returns to UEFI, which still runs the fan
 
 ### Requirement: Remaining hazard is stated
 The documentation SHALL state that a hang before the fan starts, or a hang at any time, is not recovered without a hardware watchdog, and SHALL forbid unattended use and use near other equipment until one covers boot and run time.

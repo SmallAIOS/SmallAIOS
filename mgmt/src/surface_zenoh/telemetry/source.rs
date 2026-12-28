@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 use super::schema::{
     AuditFingerprint, CpuStat, ImmudbState, InferenceStat, LogLevel, LogRecord, MemStat,
+    ThermalStat,
 };
 
 /// Source of metric samples. Each periodic key has a dedicated getter
@@ -40,6 +41,12 @@ pub trait MetricsSource {
 
     /// Per-model inference snapshot.
     fn inference(&self) -> Vec<InferenceStat>;
+
+    /// Temperature and fan snapshot. `None` means that this build or machine
+    /// does not watch the temperature, and the key is not published. A
+    /// temperature that is watched but not known is `Some` with
+    /// `Reading::Unknown`.
+    fn thermal(&self) -> Option<ThermalStat>;
 
     /// Drain pending log records. The implementation SHALL return at
     /// most `max` records and remove the returned ones from any
@@ -73,6 +80,8 @@ pub struct StubMetricsSource {
     pub mem: MemStat,
     /// Per-model inference stats.
     pub inference: Vec<InferenceStat>,
+    /// Current thermal stat. `None` means no thermal monitoring.
+    pub thermal: Option<ThermalStat>,
     /// Pending log records, FIFO. [`MetricsSource::drain_logs`] pops
     /// from the front.
     pub logs: VecDeque<LogRecord>,
@@ -102,6 +111,11 @@ impl StubMetricsSource {
     /// Replace the per-model inference list.
     pub fn set_inference(&mut self, stats: Vec<InferenceStat>) {
         self.inference = stats;
+    }
+
+    /// Replace the thermal sample. `None` means no thermal monitoring.
+    pub fn set_thermal(&mut self, stat: Option<ThermalStat>) {
+        self.thermal = stat;
     }
 
     /// Push a log record onto the FIFO.
@@ -174,6 +188,10 @@ impl MetricsSource for StubMetricsSource {
 
     fn inference(&self) -> Vec<InferenceStat> {
         self.inference.clone()
+    }
+
+    fn thermal(&self) -> Option<ThermalStat> {
+        self.thermal
     }
 
     fn drain_logs(&mut self, max: usize) -> Vec<LogRecord> {

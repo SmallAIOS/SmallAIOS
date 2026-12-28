@@ -23,6 +23,10 @@ The goal is an LLM running inside SmallAIOS as a unikernel on the Jetson Orin, n
 ### Modified Capabilities
 - `safetensors-loader`: loading from an in-memory image as well as from files.
 
+## Relation to `orin-thermal-fan-v1`
+
+The temperature is checked between operators. If no operator boundary is reached for 30 seconds, the timer interrupt switches the board off, and after a decision to stop, work has 10 seconds to end. So every operator on the Orin's CPU, matrix products over the largest weights included, must stay well below 10 seconds or call the work gate (`sched-types`) in between. Loading and checking the model image counts too. The longest gap between boundaries belongs in the acceptance record.
+
 ## Impact
 
 - **Code:** `arch/aarch64` (UEFI hand-off of the image region), `kernel` (memory sizing), `onnx-rt/src/model_loader` (slice-backed source), unikernel entry point.

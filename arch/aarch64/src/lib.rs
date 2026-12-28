@@ -21,24 +21,33 @@
 #[cfg(target_os = "none")]
 pub mod boot;
 pub mod console;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+pub mod contained;
 /// The Orin's fan, and switching the board off when it cannot be cooled.
-#[cfg(all(feature = "uefi", target_os = "uefi"))]
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
 pub mod cooling;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+use contained as cooling;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+use contained as heat;
 #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
 mod cooling_test;
 pub mod el2;
 /// Watching the Orin's temperature, and stopping work or the board in time.
-#[cfg(all(feature = "uefi", target_os = "uefi"))]
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
 pub mod heat;
 #[cfg(all(
     any(
         feature = "cooling-test",
         feature = "heat-board-test",
-        feature = "heat-silent-test"
+        feature = "heat-silent-test",
+        feature = "soak-board-test"
     ),
     target_os = "uefi"
 ))]
 mod heat_test;
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
+pub mod one_page;
 // Exception vectors. In the UEFI builds they are installed only after the
 // kernel has left UEFI.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
@@ -53,7 +62,7 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
-#[cfg(target_os = "uefi")]
+#[cfg(all(not(feature = "contained"), target_os = "uefi"))]
 pub(crate) mod mmio;
 pub mod paging;
 pub mod platform;
@@ -433,7 +442,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
             any(
                 feature = "cooling-test",
                 feature = "heat-board-test",
-                feature = "heat-silent-test"
+                feature = "heat-silent-test",
+                feature = "soak-board-test"
             ),
             target_os = "uefi"
         ))]

@@ -77,6 +77,13 @@ fan-silent-test = ["tegra234"]
 # first with `thermal-probe-bpmp` too. See `heat_test.rs`.
 heat-board-test = ["tegra234"]
 heat-silent-test = ["tegra234"]
+# Half an hour idle, half an hour with one core busy, with someone watching.
+soak-board-test = ["tegra234"]
+# For running under something more trusted that owns the board's fan, power
+# controller and power switch: leaves all code for them out. Goes with
+# `tegra234` or `uefi-virt-test`. Refuses to leave UEFI if nothing is above
+# it, because that would stop the fan. See `contained.rs`.
+contained = ["uefi"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

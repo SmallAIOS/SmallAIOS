@@ -206,7 +206,7 @@ static mut MEMORY_MAP_BUF: MemoryMapBuf = MemoryMapBuf([0; MEMORY_MAP_BUF_SIZE])
 const EFI_INVALID_PARAMETER: usize = 0x8000_0000_0000_0002;
 
 /// `EFI_UNSUPPORTED`.
-#[cfg(not(feature = "tegra234"))]
+#[cfg(any(not(feature = "tegra234"), feature = "contained"))]
 const EFI_UNSUPPORTED: usize = 0x8000_0000_0000_0003;
 
 /// Leave UEFI: `GetMemoryMap` then `ExitBootServices`, retrying once if the
@@ -353,6 +353,16 @@ pub unsafe extern "efiapi" fn efi_main(
         // This build's console driver writes to QEMU's UART directly, so
         // it cannot even print here.
         unsafe { print(system_table, "TEST BUILD - QEMU ONLY: wrong machine\r\n") };
+        return Status(EFI_UNSUPPORTED);
+    }
+    #[cfg(all(feature = "contained", target_os = "uefi"))]
+    if !crate::contained::may_leave_uefi() {
+        unsafe {
+            print(
+                system_table,
+                "[boot] CONTAINED BUILD, but nothing is above it (EL2): back to UEFI\r\n",
+            )
+        };
         return Status(EFI_UNSUPPORTED);
     }
     if unsafe { take_console(ours) } {

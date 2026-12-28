@@ -22,6 +22,10 @@
 //! | `work`, `long-work` | pieces of work, one after another, 6 s each or endless |
 //! | `stuck`, `late`, `deaf` | work that never reaches a boundary, or after 32 s, or ignores the answer |
 //! | `limits` | the board test of the limits, shortened |
+//! | `tach-unmapped`, `tach-dead`, `tach-refused` | the fan's speed signal is on a page that is in use, reads all ones, gets no clock |
+//! | `tach-keeps` | the speed signal shows the last good length even without pulses |
+//! | `slow-ops` | operators of 3 s |
+//! | `tach-far` | its page needs more new page tables |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -118,8 +122,103 @@ fn temperature() -> Option<(i32, u32)> {
     }
 }
 
+/// The speed signal's page, for the page tables only: QEMU has flash memory
+/// there and its firmware does not map it, like on the board.
+const TACH_PAGE: u64 = 0x039C_0000;
+/// Far from anything. QEMU has nothing there, so it is mapped but not read.
+const FAR: u64 = 0x20_0000_0000;
+
+pub fn open_tach() -> Result<Tach, &'static str> {
+    const CONSOLE: u64 = 0x0900_0000;
+    let page = if has("tach-unmapped") {
+        TACH.as_ptr() as u64
+    } else if has("tach-far") {
+        FAR
+    } else {
+        TACH_PAGE
+    };
+    uart::puts("[test] speed signal, before: ");
+    uart::puts(mmio::check_device_page(page).err().unwrap_or("ok"));
+    uart::puts("\n");
+    // SAFETY: nothing in QEMU changes when flash memory is read.
+    let tables = unsafe { crate::one_page::map_like(page, CONSOLE)? };
+    if page != FAR {
+        // SAFETY: as above.
+        unsafe { core::ptr::read_volatile(page as *const u32) };
+        uart::puts("[test] speed signal, read\n");
+    }
+    uart::puts("[test] speed signal, mapped, new tables: ");
+    uart::put_dec(tables as u64);
+    uart::puts("\n");
+    TACH_OPENED.store(interrupts::vcounter(), Relaxed);
+    Ok(Tach)
+}
+
+/// Window setting and overflow flag of the stand-in.
+static TACH: AtomicU32 = AtomicU32::new(0);
+static TACH_OPENED: AtomicU64 = AtomicU64::new(0);
+static TACH_COUNTS_FROM: AtomicU64 = AtomicU64::new(0);
+static TACH_READS: AtomicU32 = AtomicU32::new(0);
+
+/// `speeds = "5000", "0";` in the test node: turns per minute, one for each
+/// second. The last one stays. One result in five is twice too high, as seen
+/// on boards of this family.
+pub struct Tach;
+
+impl smallaios_kernel::tegra234::tach::Tach for Tach {
+    fn read(&mut self) -> u32 {
+        const OVERFLOW: u32 = 1 << 24;
+        if has("tach-dead") {
+            return u32::MAX;
+        }
+        let script = crate::cooling::device_tree()
+            .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("speeds"))
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or("5000");
+        let second = interrupts::vcounter().wrapping_sub(TACH_OPENED.load(Relaxed)) / read_cntfrq();
+        let mut words = script.split('\0').filter(|word| !word.is_empty());
+        let last = words.clone().next_back().unwrap_or("0");
+        let word = words.nth(second as usize).unwrap_or(last);
+        let rpm = word.parse::<u32>().unwrap_or(0);
+        let now = interrupts::vcounter();
+        if rpm == 0 {
+            // The counter overflows about half a second after the last pulse
+            // or after the flag was cleared, and the flag stays until then.
+            // Nobody knows what the length shows meanwhile.
+            if now.wrapping_sub(TACH_COUNTS_FROM.load(Relaxed)) > read_cntfrq() * 519 / 1000 {
+                TACH.fetch_or(OVERFLOW, Relaxed);
+            }
+            let length = if has("tach-keeps") { 12_125 } else { 0x7_FFFF };
+            return TACH.load(Relaxed) | length;
+        }
+        TACH_COUNTS_FROM.store(now, Relaxed);
+        let rpm = if TACH_READS.fetch_add(1, Relaxed) % 5 == 4 {
+            rpm * 2
+        } else {
+            rpm
+        };
+        // Two pulses for each turn and each measurement.
+        TACH.load(Relaxed) | (60 * 1_010_526 / rpm - 1)
+    }
+    fn write(&mut self, value: u32) {
+        if value & 1 << 24 != 0 {
+            TACH_COUNTS_FROM.store(interrupts::vcounter(), Relaxed);
+        }
+        let overflow = TACH.load(Relaxed) & !value & 1 << 24;
+        TACH.store(value & 0b11 << 25 | overflow, Relaxed);
+    }
+}
+
 pub type Bpmp = FakeBpmp;
 pub struct FakeBpmp;
+
+/// Whether a request is about the speed signal's clock or reset.
+fn is_tach(number: u32, first: u32, second: u32) -> bool {
+    match number {
+        22 => first & 0xFF_FFFF == 152,
+        _ => second == 95,
+    }
+}
 
 impl FakeBpmp {
     /// What the BPMP does when its doorbell rings.
@@ -159,7 +258,11 @@ impl FakeBpmp {
                 }
             },
             (0, challenge) => (0, challenge << 1),
-            (20, 3) if word(3) == 70 => (0, 0),
+            (22 | 20, _) if has("tach-refused") && is_tach(word(0), word(2), word(3)) => (-22, 0),
+            (20, 3) if matches!(word(3), 70 | 95) => (0, 0),
+            (22, 0x0700_0098) => (0, 0),
+            (22, 0x0200_0098) if word(4) == 1_010_526 => (0, 1_010_526),
+            (22, 0x0100_0098) => (0, 1_010_526),
             (22, 0x0700_006B) => (0, 0),
             (22, 0x0200_006B) if word(4) == 19_200_000 => (0, 19_200_000),
             (22, 0x0100_006B) => (0, 19_200_000),

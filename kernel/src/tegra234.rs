@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Facts and arithmetic for the Tegra234's power controller (BPMP), and what
-//! is built on them: the [`bpmp`] client and the [`fan`] start.
+//! is built on them: the [`bpmp`] client, the [`fan`] start and the [`tach`] check that
+//! it turns.
 //!
 //! No register access here, so all of it is tested on a PC. The numbers come
 //! from public descriptions of the interface: the Linux v6.12 header
@@ -11,6 +12,7 @@
 
 pub mod bpmp;
 pub mod fan;
+pub mod tach;
 
 /// Message types.
 pub const MRQ_PING: u32 = 0;
@@ -32,6 +34,11 @@ pub const CLK_PWM3: u32 = 107;
 pub const CLK_PWM3_HZ: u64 = 19_200_000;
 /// That PWM's reset line (`dt-bindings/reset/tegra234-reset.h`).
 pub const RESET_PWM3: u32 = 70;
+/// The clock and reset line of the block that measures the fan's speed (same
+/// headers), and the rate its device tree node asks for: 38.4 MHz / 38.
+pub const CLK_TACH0: u32 = 152;
+pub const CLK_TACH0_HZ: u64 = 1_010_526;
+pub const RESET_TACH0: u32 = 95;
 /// First word of an `MRQ_RESET` request: into reset and out again.
 pub const RESET_MODULE: u32 = 3;
 

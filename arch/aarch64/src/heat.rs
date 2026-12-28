@@ -4,7 +4,8 @@
 //! Watches the Orin's temperature and acts on it (OpenSpec
 //! `orin-thermal-fan-v1`, task group 4). What to do at which temperature is
 //! decided in `smallaios_kernel::thermal`; this asks the sensor and carries
-//! the decision out.
+//! the decision out. Where the fan's speed signal can be read, a fan that
+//! does not turn counts too (task group 5).
 //!
 //! [`poll`] runs in the idle loop and at every operator boundary, and asks
 //! about once a second. [`watch`] runs in the timer interrupt, reads memory
@@ -16,6 +17,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use smallaios_kernel::tegra234::tach::{self, Speed, StartError};
 use smallaios_kernel::tegra234::{bpmp::Client, ZONE_TJ_MAX};
 use smallaios_kernel::thermal::{
     tenths, Action, Limits, Monitor, Overdue, Reading, Rotation, Watch,
@@ -32,6 +34,43 @@ struct Sensor {
     asked: u64,
     /// What was last put on the console.
     announced: Option<Action>,
+    fan: Option<FanSpeed>,
+}
+
+/// The fan's speed signal, where it can be read.
+struct FanSpeed {
+    tach: hardware::Tach,
+    speed: Speed,
+}
+
+impl Sensor {
+    fn rotation(&self) -> Rotation {
+        self.fan
+            .as_ref()
+            .map_or(Rotation::NotChecked, |fan| fan.speed.rotation())
+    }
+
+    /// Look if it is time. Returns the answer if it is a new one, and what it
+    /// was before.
+    fn look_at_fan(&mut self) -> Option<(Rotation, Rotation)> {
+        let before = self.rotation();
+        if let Some(fan) = &mut self.fan {
+            if fan.speed.is_due(counter(), frequency()) {
+                fan.speed.look(&mut fan.tach, counter(), frequency());
+                // Only after a long operator, and only if the fan did not
+                // seem to turn: up to two seconds to make sure.
+                for _ in 0..tach::SETTLE_LOOKS {
+                    if !fan.speed.is_unsure() {
+                        break;
+                    }
+                    cooling::wait(frequency() / tach::SAMPLES_PER_SECOND);
+                    fan.speed.look(&mut fan.tach, counter(), frequency());
+                }
+            }
+        }
+        let now = self.rotation();
+        (now != before).then_some((before, now))
+    }
 }
 
 /// The sensor, for one user at a time. Not for interrupt handlers.
@@ -73,6 +112,7 @@ pub fn begin() -> Result<(), &'static str> {
         monitor: Monitor::new(Limits::ORIN, frequency(), now),
         asked: now.wrapping_sub(frequency()),
         announced: None,
+        fan: None,
     };
     if SENSOR.busy.swap(true, Ordering::Acquire) {
         return Err("the sensor is in use");
@@ -84,19 +124,56 @@ pub fn begin() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Try to read the fan's speed signal. Whatever goes wrong here, the fan goes
+/// on at full speed. Call once, after the first [`poll`].
+pub fn check_rotation() {
+    let failed = SENSOR.with(|sensor| {
+        let mut tach = match hardware::open_tach() {
+            Ok(tach) => tach,
+            Err(why) => return Some((why, None)),
+        };
+        match tach::start(&mut sensor.client, &mut tach) {
+            Ok(clock_hz) => {
+                sensor.fan = Some(FanSpeed {
+                    tach,
+                    speed: Speed::new(clock_hz, counter()),
+                });
+                None
+            }
+            Err(StartError::Bpmp(what, error)) => Some((what, Some(error.name()))),
+            Err(StartError::Rate(_)) => Some(("its clock has a strange rate", None)),
+            Err(StartError::ReadBack(_)) => Some(("its register does not answer", None)),
+        }
+    });
+    match failed {
+        Some(None) => uart::puts("[fan]  Rotation is checked from now on\n"),
+        Some(Some((why, detail))) => {
+            uart::puts("[fan]  Rotation not checked: ");
+            uart::puts(why);
+            if let Some(detail) = detail {
+                uart::puts(": ");
+                uart::puts(detail);
+            }
+            uart::puts("\n");
+        }
+        None => {}
+    }
+}
+
 /// Ask for the temperature if a second has passed, and do what follows from
 /// it. Never from an interrupt handler.
 pub fn poll() {
     let due = SENSOR.with(|sensor| {
-        if counter().wrapping_sub(sensor.asked) < frequency() {
+        let fan_news = sensor.look_at_fan();
+        if fan_news.is_none() && counter().wrapping_sub(sensor.asked) < frequency() {
             return None;
         }
         let action = ask(sensor);
         WATCH.ran(action, counter());
         let news = sensor.announced.replace(action) != Some(action);
-        Some((action, news, sensor.monitor.reading(counter())))
+        Some((action, news, sensor.monitor.reading(counter()), fan_news))
     });
-    let Some((action, news, reading)) = due.flatten() else {
+    let Some((action, news, reading, fan_news)) = due.flatten() else {
         return;
     };
     // First the gate, then the words: they say what the gate then does.
@@ -105,6 +182,12 @@ pub fn poll() {
         Action::RefuseNew(reason) => work_gate::refuse(reason),
         Action::StopWork(reason) => work_gate::stop(reason),
         Action::PowerOff(_) => work_gate::refuse(Reason::PoweringOff),
+    }
+    // Said even if work was stopped already: it may be why the chip is hot.
+    match fan_news {
+        Some((_, Rotation::Stopped)) => uart::puts("[fan]  WARNING: the fan does not turn\n"),
+        Some((Rotation::Stopped, _)) => uart::puts("[fan]  The fan turns again\n"),
+        _ => {}
     }
     if news {
         announce(action, reading);
@@ -119,10 +202,8 @@ pub fn poll() {
 fn ask(sensor: &mut Sensor) -> Action {
     sensor.asked = counter();
     let answer = sensor.client.temperature(ZONE_TJ_MAX);
-    // Rotation is checked from task group 5 on.
-    sensor
-        .monitor
-        .observe(answer, Rotation::NotChecked, counter())
+    let rotation = sensor.rotation();
+    sensor.monitor.observe(answer, rotation, counter())
 }
 
 fn announce(action: Action, reading: Reading) {
@@ -180,7 +261,17 @@ pub fn heartbeat_fields() {
     let _ = SENSOR.with(|sensor| {
         uart::puts(" temp_c=");
         show(sensor.monitor.reading(counter()));
-        uart::puts(" fan=full rotation=not-checked work=");
+        uart::puts(" fan=full rotation=");
+        uart::puts(match sensor.rotation() {
+            Rotation::NotChecked => "not-checked",
+            Rotation::Turning => "turning",
+            Rotation::Stopped => "stopped",
+        });
+        if let Some(rpm) = sensor.fan.as_ref().and_then(|fan| fan.speed.rpm()) {
+            uart::puts(" rpm=");
+            uart::put_dec(rpm as u64);
+        }
+        uart::puts(" work=");
         uart::puts(match work_gate::refused() {
             None => "accepted",
             Some(reason) => reason.name(),
@@ -240,7 +331,11 @@ pub fn set_limits(limits: Limits) {
 }
 
 /// The current temperature in thousandths of a degree.
-#[cfg(any(feature = "cooling-test", feature = "heat-board-test"))]
+#[cfg(any(
+    feature = "cooling-test",
+    feature = "heat-board-test",
+    feature = "soak-board-test"
+))]
 pub fn temperature() -> Option<i32> {
     SENSOR.with(|sensor| match sensor.monitor.reading(counter()) {
         Reading::Known(value, _) => Some(value),

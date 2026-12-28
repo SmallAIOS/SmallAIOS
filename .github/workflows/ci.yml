@@ -722,13 +722,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
-      - name: Build the normal, the self-test and the cooling-test image
+      - name: Build the normal, the self-test, the contained and the cooling-test image
         run: |
           set -euo pipefail
           mkdir -p build
-          for name in tick selftest; do
-            features=uefi-virt-test
-            [ "$name" = tick ] || features=uefi-virt-test,irq-selftest
+          for name in tick selftest contained; do
+            case $name in
+              tick)      features=uefi-virt-test ;;
+              selftest)  features=uefi-virt-test,irq-selftest ;;
+              contained) features=uefi-virt-test,contained ;;
+            esac
             cargo build --release --target aarch64-unknown-uefi \
               -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
               --no-default-features --features "$features" $BUILD_STD
@@ -766,8 +769,10 @@ jobs:
           boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
           boot tick     ,acpi=off,virtualization=on vhe.log      cortex-a76 &
           boot tick     ,virtualization=on          wrong.log    cortex-a72 &
+          boot contained ,acpi=off                   guest.log    cortex-a76 &
+          boot contained ,acpi=off,virtualization=on alone.log    cortex-a72 &
           wait
-          for log in el2 el1 selftest vhe wrong; do echo "=== $log"; cat "$log.log"; done
+          for log in el2 el1 selftest vhe wrong guest alone; do echo "=== $log"; cat "$log.log"; done
           fail=0
           scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
           scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
@@ -782,12 +787,54 @@ jobs:
             echo "FAIL: the test build did not refuse a machine without the expected device tree"
             fail=1
           fi
+          # A kernel for contained use: boots below somebody else, shows no
+          # temperature, and does not leave UEFI when nobody is above it.
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 guest.log || fail=1
+          if ! grep -aq "temp_c=unknown:not-supplied fan=not-ours .*work=temperature-unknown" guest.log; then
+            echo "FAIL: the contained kernel does not say that the temperature is unknown"
+            fail=1
+          fi
+          if ! grep -aqF "nothing is above it" alone.log || grep -aqF "Calling ExitBootServices" alone.log ||
+             ! grep -aqE "failed to start .*Unsupported" alone.log; then
+            echo "FAIL: with nobody above it, the contained kernel did not return to UEFI"
+            fail=1
+          fi
           exit "$fail"
       - name: Orin cooling, with one failure per boot
         run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
       - name: Show the logs of a failed cooling test
         if: failure()
         run: tail -n 40 cooling-logs/*.log
+
+  # Needs no QEMU and must not be able to pass by accident, so it is not part
+  # of the advisory job above.
+  contained-image:
+    name: Contained Kernel Image Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: A contained kernel holds no fan, power controller or power-off code
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in normal contained; do
+            features=tegra234
+            [ "$name" = normal ] || features=tegra234,contained
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          scripts/check-contained-image.sh build/contained.efi build/contained.map \
+            build/normal.efi build/normal.map
 
   image-size:
     name: Image Size Check (<15 MB)

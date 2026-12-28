@@ -9,6 +9,8 @@
 //!   so that the board warns, stops work and switches itself off.
 //!   Add `thermal-probe-bpmp` for a temperature from before the handover.
 //! - `heat-silent-test` (Orin): pretend for 45 s that the sensor is gone.
+//! - `soak-board-test` (Orin): half an hour idle, half an hour with one core
+//!   busy.
 //!
 //! The board tests never aim for the real limits: they stop warming at
 //! [`TOO_WARM`].
@@ -17,7 +19,8 @@
     any(
         feature = "cooling-test",
         feature = "heat-board-test",
-        feature = "heat-silent-test"
+        feature = "heat-silent-test",
+        feature = "soak-board-test"
     ),
     target_os = "uefi"
 ))]
@@ -92,6 +95,10 @@ impl Worker {
             return;
         }
         operator();
+        #[cfg(feature = "cooling-test")]
+        if crate::cooling_test::has("slow-ops") {
+            crate::cooling::wait(3 * frequency());
+        }
         self.done += 1;
         if self.done == size {
             self.say("finished", "");
@@ -145,6 +152,9 @@ pub fn run() {
     if has("limits") {
         limits(1);
     }
+    if has("soak") {
+        soak(4);
+    }
     let long = has("long-work");
     if long || has("work") {
         let mut worker = Worker::new("work");
@@ -156,7 +166,11 @@ pub fn run() {
 }
 
 /// Warming ends here, whatever a test wants.
-#[cfg(any(feature = "cooling-test", feature = "heat-board-test"))]
+#[cfg(any(
+    feature = "cooling-test",
+    feature = "heat-board-test",
+    feature = "soak-board-test"
+))]
 const TOO_WARM: i32 = 70_000;
 
 /// Do `step` over and over for this many seconds.
@@ -168,7 +182,11 @@ fn for_seconds(seconds: u64, mut step: impl FnMut()) {
     }
 }
 
-#[cfg(any(feature = "cooling-test", feature = "heat-board-test"))]
+#[cfg(any(
+    feature = "cooling-test",
+    feature = "heat-board-test",
+    feature = "soak-board-test"
+))]
 fn say_temperature(what: &str, value: i32) {
     uart::puts("[test] ");
     uart::puts(what);
@@ -192,7 +210,11 @@ fn average(mut step: impl FnMut()) -> Option<i32> {
 }
 
 /// Sleep until the next tick.
-#[cfg(any(feature = "cooling-test", feature = "heat-board-test"))]
+#[cfg(any(
+    feature = "cooling-test",
+    feature = "heat-board-test",
+    feature = "soak-board-test"
+))]
 fn nap() {
     // SAFETY: waits for an interrupt; the timer sends one every millisecond.
     unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
@@ -201,7 +223,11 @@ fn nap() {
 /// As much heat as one core can make in a twentieth of a second: both
 /// vector units and both load units, with nothing waiting for anything.
 /// Nothing while the chip is [`TOO_WARM`] or its temperature unknown.
-#[cfg(any(feature = "cooling-test", feature = "heat-board-test"))]
+#[cfg(any(
+    feature = "cooling-test",
+    feature = "heat-board-test",
+    feature = "soak-board-test"
+))]
 fn warm() {
     if crate::heat::temperature().is_none_or(|t| t >= TOO_WARM) {
         nap();
@@ -338,4 +364,47 @@ pub fn run() {
     SILENT.store(false, Relaxed);
     for_seconds(10, &mut step);
     uart::puts("[test] DONE\n");
+}
+
+#[cfg(feature = "soak-board-test")]
+pub fn run() {
+    soak(30 * 60);
+}
+
+/// Idle and busy for `seconds` each. The normal limits stay in force, and
+/// [`warm`] stops well below them. The heartbeats tell the rest.
+#[cfg(any(feature = "cooling-test", feature = "soak-board-test"))]
+fn soak(seconds: u64) {
+    use core::cell::Cell;
+    let (highest, unknown, refused) = (Cell::new(i32::MIN), Cell::new(false), Cell::new(false));
+    let look = || {
+        match crate::heat::temperature() {
+            Some(t) => highest.set(highest.get().max(t)),
+            None => unknown.set(true),
+        }
+        refused.set(refused.get() || work_gate::refused().is_some());
+    };
+    uart::puts("[test] BOARD TEST BUILD: soak. Phase 1, idle\n");
+    for_seconds(seconds, || {
+        nap();
+        look();
+    });
+    say_temperature("highest while idle", highest.replace(i32::MIN));
+    uart::puts("[test] Phase 2, one core busy\n");
+    let mut worker = Worker::new("load");
+    for_seconds(seconds, || {
+        worker.step(1200);
+        warm();
+        look();
+    });
+    say_temperature("highest while busy", highest.get());
+    uart::puts(if unknown.get() {
+        "[test] FAIL: a reading was missing\n"
+    } else if refused.get() {
+        "[test] FAIL: work was refused\n"
+    } else if highest.get() >= TOO_WARM {
+        "[test] FAIL: the load was held back at 70 degrees\n"
+    } else {
+        "[test] PASS: soak\n"
+    });
 }

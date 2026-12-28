@@ -58,7 +58,7 @@ Once a second, and between the operators of a model, the kernel asks for the
 temperature of the chip's hottest point. Every heartbeat shows it:
 
 ```text
-[tick] heartbeat 12 ticks=12000 … temp_c=40.2 fan=full rotation=not-checked work=accepted
+[tick] heartbeat 12 ticks=12000 … temp_c=40.2 fan=full rotation=turning rpm=5000 work=accepted
 ```
 
 If there is no current reading it says `temp_c=unknown:` and why. An old value
@@ -71,10 +71,25 @@ is never shown.
 | 100 °C or more, three readings without a lower one between them | The board switches off |
 | Unknown for 3 s | New inference is refused |
 | Unknown for 30 s | Inference ends. The board also switches off if it was last at 95 °C or more, or if there never was a reading |
+| The fan does not turn for 5 s (`rotation=stopped`), noticed at the next operator | Inference ends and none is accepted until it has turned for 5 s. If the temperature is unknown as well, the board switches off after 30 s |
 | Inference does not end within 10 s, or nobody looked at the temperature for 30 s | The timer interrupt switches the board off |
 
 New inference is accepted again only below 80 °C. This table was tested in
 QEMU with made-up readings, not yet on the board.
+
+`rpm` only tells whether the fan turns. The signal is known to show up to
+twice the real speed. If the signal cannot be read, the heartbeat says
+`rotation=not-checked`, one `[fan]  Rotation not checked:` line says why, and
+the fan runs at full speed all the same.
+
+### Under something more trusted
+
+`--features tegra234,contained` builds a kernel for a board whose cooling and
+power switch belong to somebody else, such as a hypervisor beside other
+equipment. All code for the fan, the power controller and switching off is
+left out. The temperature reads `unknown:not-supplied` and no inference is
+accepted, because no way to supply one exists yet. Started directly on a
+board, this kernel returns to UEFI: leaving it would stop the fan.
 
 ---
 
