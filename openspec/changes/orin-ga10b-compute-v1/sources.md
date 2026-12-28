@@ -85,41 +85,41 @@ L4T 36.4.7 on the same board, the same day, reported `gpc_fs_mask` 1 and `tpc_fs
 
 | Constant | Value | Primary | Seen on our board | In code |
 |---|---|---|---|---|
-| Size of the region | 64 MiB | our choice, design decision 7 | | `REGION_MIB` 64 |
+| Size of the region | 64 MiB | our choice, design decision 7 | at 0x27be00000 | `REGION_MIB` 64 |
 | Its alignment | 2 MiB | our choice, design decision 7 | | `REGION_ALIGN_MIB` 2 |
-| Guard band on each side, at least | 1 MiB | our choice, design decision 7 | | `GUARD_MIB` 1 |
+| Guard band on each side, at least | 1 MiB | our choice, design decision 7 | 0x27bc01000 to 0x280000000 with the guards, both unchanged | `GUARD_MIB` 1 |
 | Address that nothing of it reaches | 0x280000000 | our choice, design decision 7: nobody has shown the GPU above it | | `REGION_BELOW` 0x280000000 |
 
 ## GPU registers, step 3
 
-Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose. Nothing here was seen on our board yet; "both" are the two projects, on Nano boards.
+Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose. "Seen on our board" is the first run, on 2026-12-28. The codes and addresses of a refused write were not needed. "both" are the two projects, on Nano boards.
 
 | Constant | Value | Primary | Also | Seen on our board | In code |
 |---|---|---|---|---|---|
 | Error answer of the ring | 0xbad0xxxx: 0xbad001, 0xbad002, 0xbad00f, 0xbad0b0 at the top | `hal/priv_ring/priv_ring_ga10b_fusa.c:97`, `:107`, `:116` | treated like "no register here", everywhere | | `NO_ANSWER` 0xbad0 |
-| Device table, size | 0x224fc: version in the bits 0xf, must be 2; rows from bit 20 on. At most 256 rows: ours | `hw/hw_top_ga10b.h:80` to `:83`; `hal/top/top_ga10b_fusa.c:139` | `ewokos` | | `DEVICE_TABLE` 0x224fc, `TABLE_VERSION_MASK` 0xf, `TABLE_VERSION` 2, `TABLE_ROWS_SHIFT` 20, `TABLE_ROWS_MOST` 256 |
-| Device table, rows | 0x22800 + 4 i. Bit 31: another row of this device follows. At most 3 | `hw/hw_top_ga10b.h:84` to `:87`; `hal/top/top_ga10b_fusa.c:153` to `:181` | `ewokos` | | `DEVICE_ROWS` 0x22800, `ROW_MORE_BIT` 31, `DEVICE_ROWS_MOST` 3 |
+| Device table, size | 0x224fc: version in the bits 0xf, must be 2; rows from bit 20 on. At most 256 rows: ours | `hw/hw_top_ga10b.h:80` to `:83`; `hal/top/top_ga10b_fusa.c:139` | `ewokos` | version accepted, 20 rows | `DEVICE_TABLE` 0x224fc, `TABLE_VERSION_MASK` 0xf, `TABLE_VERSION` 2, `TABLE_ROWS_SHIFT` 20, `TABLE_ROWS_MOST` 256 |
+| Device table, rows | 0x22800 + 4 i. Bit 31: another row of this device follows. At most 3 | `hw/hw_top_ga10b.h:84` to `:87`; `hal/top/top_ga10b_fusa.c:153` to `:181` | `ewokos` | every device complete | `DEVICE_ROWS` 0x22800, `ROW_MORE_BIT` 31, `DEVICE_ROWS_MOST` 3 |
 | First row: type, number | type from bit 24, 0x7f, graphics is 0; number from bit 16, 0xff | `hw/hw_top_ga10b.h:91`, `:90`; `include/nvgpu/device.h:49` | | | `DEVICE_TYPE_SHIFT` 24, `DEVICE_TYPE_MASK` 0x7f, `DEVICE_GRAPHICS` 0, `DEVICE_NUMBER_SHIFT` 16, `DEVICE_NUMBER_MASK` 0xff |
-| Second row: is an engine, reset number | bit 30; bits 0xff, must be 12 | `hw/hw_top_ga10b.h:95`, `:92` | `slm-os` demands 12, too | | `DEVICE_IS_ENGINE_BIT` 30, `DEVICE_RESET_MASK` 0xff, `GRAPHICS_RESET` 12 |
-| Refused write, by GPC | 0x12005c; GPC 0 is bit 0 | `hw/hw_pri_ringmaster_ga10b.h:82` | | | `RING_ERROR_GPCS` 0x12005c, `REFUSED_GPC0_BIT` 0 |
-| Bits of the ring's error status | faults of the ring itself 0x1f; refused write in the system part, bit 8 | `hw/hw_pri_ringmaster_ga10b.h:71` to `:81`; `hal/priv_ring/priv_ring_ga10b_fusa.c:623` | that a refused write shows here is inferred from NVIDIA's error handler | | `RING_FAULTS` 0x1f, `REFUSED_SYS_BIT` 8 |
+| Second row: is an engine, reset number | bit 30; bits 0xff, must be 12 | `hw/hw_top_ga10b.h:95`, `:92` | `slm-os` demands 12, too | an engine, 12 | `DEVICE_IS_ENGINE_BIT` 30, `DEVICE_RESET_MASK` 0xff, `GRAPHICS_RESET` 12 |
+| Refused write, by GPC | 0x12005c; GPC 0 is bit 0 | `hw/hw_pri_ringmaster_ga10b.h:82` | | 0 throughout | `RING_ERROR_GPCS` 0x12005c, `REFUSED_GPC0_BIT` 0 |
+| Bits of the ring's error status | faults of the ring itself 0x1f; refused write in the system part, bit 8 | `hw/hw_pri_ringmaster_ga10b.h:71` to `:81`; `hal/priv_ring/priv_ring_ga10b_fusa.c:623` | that a refused write shows here is inferred from NVIDIA's error handler | 0 throughout | `RING_FAULTS` 0x1f, `REFUSED_SYS_BIT` 8 |
 | Acknowledge both | command 2 in the bits 0x3f, wait for 0, 100 times 20 µs | `hw/hw_pri_ringmaster_ga10b.h:63`, `:65`, `:66`; `hal/priv_ring/priv_ring_gp10b_fusa.c:40`, `:208` | | | `RING_ACKNOWLEDGE` 2, `RING_COMMAND_MASK` 0x3f, `ACKNOWLEDGE_ROUNDS` 100, `ACKNOWLEDGE_ROUND_US` 20 |
-| Fences: wait for all writes before | 0x1221fc for the system part, 0x1241fc for the GPCs. Read only, value unused | `hw/hw_pri_sys_ga10b.h:70`, `hw/hw_pri_gpc_ga10b.h:70` | NVIDIA reads a third, for the memory partitions, where no list writes | | `FENCE_SYS` 0x1221fc, `FENCE_GPCS` 0x1241fc |
+| Fences: wait for all writes before | 0x1221fc for the system part, 0x1241fc for the GPCs. Read only, value unused | `hw/hw_pri_sys_ga10b.h:70`, `hw/hw_pri_gpc_ga10b.h:70` | NVIDIA reads a third, for the memory partitions, where no list writes | answer | `FENCE_SYS` 0x1221fc, `FENCE_GPCS` 0x1241fc |
 | Refused write, system part | address 0x122120, code 0x12212c | `hw/hw_pri_sys_ga10b.h:62`, `:69` | | | `REFUSED_SYS_ADDRESS` 0x122120, `REFUSED_SYS_CODE` 0x12212c |
 | Refused write, GPC 0 | address 0x124120, code 0x12412c | `hw/hw_pri_gpc_ga10b.h:62`, `:69` | | | `REFUSED_GPC0_ADDRESS` 0x124120, `REFUSED_GPC0_CODE` 0x12412c |
-| Bus errors | 0x1100; written back to clear them | `hw/hw_bus_ga10b.h:87`; `hal/bus/bus_ga10b.c:96`, `:161` | | | `BUS_ERRORS` 0x1100 |
-| Bus errors to record | 0x1140 := 0x9c0001fc | `hw/hw_bus_ga10b.h:99` to `:110`; `hal/bus/bus_ga10b.c:69` | both | | `BUS_ERRORS_ON` 0x1140, `BUS_ERROR_KINDS` 0x9c0001fc |
-| Unit enables, read only | 0x200 | `hw/hw_mc_ga10b.h:67` | | | `UNITS_ON` 0x200 |
-| Engine enables | 0x600, one bit for each reset number. Not 0x20c: that one is the power controller's | `hw/hw_mc_ga10b.h:73` to `:76`; `hal/mc/mc_ga10b_fusa.c:43`, `:72` | both | | `ENGINES_ON` 0x600 |
-| Engine clock control, read only | 0x20200 + 4 i. We look at the first 6: ours. Bits 3: 0 runs, 1 by itself, 2 stopped. That slot 0 is the graphics engine is **inferred**: NVIDIA counts by engine number | `hw/hw_therm_ga10b.h:77` to `:82`; `hal/therm/therm_gv11b_fusa.c:114` | `ewokos` prints and writes 0 and 1 | | `ENGINE_CLOCKS` 0x20200, `ENGINE_CLOCK_SLOTS` 6, `GRAPHICS_CLOCK_SLOT` 0, `ENGINE_CLOCK_MASK` 3, `ENGINE_CLOCK_STOPPED` 2 |
-| Count of cache slices, three places, read only | 0x12006c, 0x100ec0, 0x100800; bits 0x1f | `hw/hw_pri_ringmaster_ga10b.h:87`; `hw/hw_fb_ga10b.h:280`, `:62`, `:67`; `hal/fb/fb_ga10b_fusa.c:109` | NVIDIA checks that they agree | | `RING_SLICES` 0x12006c, `MMU_SLICES` 0x100ec0, `HUB_SLICES` 0x100800, `SLICES_MASK` 0x1f |
-| Flush page | 0x100c10 := address >> 8 | `hw/hw_fb_ga10b.h:202`; `hal/fb/fb_gm20b_fusa.c:43` | both; nobody reads it back | | `FLUSH_PAGE` 0x100c10, `FLUSH_PAGE_SHIFT` 8 |
-| Debug pages of the memory unit | 0x100cc8, 0x100ccc := (address >> 12) << 4, and 3: system memory, not through the CPU's caches | `hw/hw_fb_ga10b.h:87` to `:98`; `hal/fb/fb_gm20b_fusa.c:50` to `:73` | both; nobody reads them back | | `DEBUG_WRITE_PAGE` 0x100cc8, `DEBUG_READ_PAGE` 0x100ccc, `DEBUG_PAGE_SHIFT` 12, `DEBUG_PAGE_FIELD` 4, `DEBUG_PAGE_IN_MEMORY` 3 |
-| Reset of all GPCs | 0x41a610: 0 holds, 1 releases; 20 µs between | `hw/hw_gr_ga10b.h:1248` to `:1250`; `hal/gr/init/gr_init_ga10b_fusa.c:42`, `:384` to `:438` | `slm-os`: 10 µs | | `GPCS_RESET` 0x41a610, `GPCS_HOLD` 0, `GPCS_RELEASE` 1, `GPCS_HOLD_US` 20 |
-| Reset of GPC 0, read only | 0x502610, 1: runs | `hw/hw_gr_ga10b.h:1251` to `:1255` | `slm-os` | | `GPC0_RESET` 0x502610, `GPC_RUNS` 1 |
-| FECS and GPCCS memory state | 0x40910c, 0x41a10c; both bits of 6 are 0 when cleared | `hw/hw_gr_ga10b.h:473` to `:476`, `:760` to `:762`; GPCCS bit 1 only in `include/nvgpu/hw/gm20b/hw_gr_gm20b.h:695` | both | | `FECS_MEMORY` 0x40910c, `GPCCS_MEMORY` 0x41a10c, `MEMORY_CLEARING` 6 |
-| Channel access | 0x400500, sets 0x10001 | `hw/hw_gr_ga10b.h:118` to `:122`; `hal/gr/init/gr_init_gm20b_fusa.c:91` | both | | `GR_CHANNEL_ACCESS` 0x400500, `CHANNEL_ACCESS` 0x10001 |
-| Graphics engine status | 0x400700, busy: 1 | `hw/hw_gr_ga10b.h:134` to `:136`; `hal/gr/init/gr_init_ga10b_fusa.c:331` | both | | `GR_STATUS` 0x400700, `GRAPHICS_BUSY` 1 |
+| Bus errors | 0x1100; written back to clear them | `hw/hw_bus_ga10b.h:87`; `hal/bus/bus_ga10b.c:96`, `:161` | | 0 throughout | `BUS_ERRORS` 0x1100 |
+| Bus errors to record | 0x1140 := 0x9c0001fc | `hw/hw_bus_ga10b.h:99` to `:110`; `hal/bus/bus_ga10b.c:69` | both | reads back right | `BUS_ERRORS_ON` 0x1140, `BUS_ERROR_KINDS` 0x9c0001fc |
+| Unit enables, read only | 0x200 | `hw/hw_mc_ga10b.h:67` | | 0x40000000 | `UNITS_ON` 0x200 |
+| Engine enables | 0x600, one bit for each reset number. Not 0x20c: that one is the power controller's | `hw/hw_mc_ga10b.h:73` to `:76`; `hal/mc/mc_ga10b_fusa.c:43`, `:72` | both | 0 as UEFI leaves it; 0x1000 after step 3 | `ENGINES_ON` 0x600 |
+| Engine clock control, read only | 0x20200 + 4 i. We look at the first 6: ours. Bits 3: 0 runs, 1 by itself, 2 stopped. That slot 0 is the graphics engine is **inferred**: NVIDIA counts by engine number | `hw/hw_therm_ga10b.h:77` to `:82`; `hal/therm/therm_gv11b_fusa.c:114` | `ewokos` prints and writes 0 and 1 | 0x22040044 in all six: runs | `ENGINE_CLOCKS` 0x20200, `ENGINE_CLOCK_SLOTS` 6, `GRAPHICS_CLOCK_SLOT` 0, `ENGINE_CLOCK_MASK` 3, `ENGINE_CLOCK_STOPPED` 2 |
+| Count of cache slices, three places, read only | 0x12006c, 0x100ec0, 0x100800; bits 0x1f | `hw/hw_pri_ringmaster_ga10b.h:87`; `hw/hw_fb_ga10b.h:280`, `:62`, `:67`; `hal/fb/fb_ga10b_fusa.c:109` | NVIDIA checks that they agree | 0x2, 0x41001402, 0x2: they agree | `RING_SLICES` 0x12006c, `MMU_SLICES` 0x100ec0, `HUB_SLICES` 0x100800, `SLICES_MASK` 0x1f |
+| Flush page | 0x100c10 := address >> 8 | `hw/hw_fb_ga10b.h:202`; `hal/fb/fb_gm20b_fusa.c:43` | both; nobody reads it back | 0 before; **reads back right** | `FLUSH_PAGE` 0x100c10, `FLUSH_PAGE_SHIFT` 8 |
+| Debug pages of the memory unit | 0x100cc8, 0x100ccc := (address >> 12) << 4, and 3: system memory, not through the CPU's caches | `hw/hw_fb_ga10b.h:87` to `:98`; `hal/fb/fb_gm20b_fusa.c:50` to `:73` | both; nobody reads them back | 0 before; **read back right** | `DEBUG_WRITE_PAGE` 0x100cc8, `DEBUG_READ_PAGE` 0x100ccc, `DEBUG_PAGE_SHIFT` 12, `DEBUG_PAGE_FIELD` 4, `DEBUG_PAGE_IN_MEMORY` 3 |
+| Reset of all GPCs | 0x41a610: 0 holds, 1 releases; 20 µs between | `hw/hw_gr_ga10b.h:1248` to `:1250`; `hal/gr/init/gr_init_ga10b_fusa.c:42`, `:384` to `:438` | `slm-os`: 10 µs | works; the whole reset took 28 µs | `GPCS_RESET` 0x41a610, `GPCS_HOLD` 0, `GPCS_RELEASE` 1, `GPCS_HOLD_US` 20 |
+| Reset of GPC 0, read only | 0x502610, 1: runs | `hw/hw_gr_ga10b.h:1251` to `:1255` | `slm-os` | runs after the reset | `GPC0_RESET` 0x502610, `GPC_RUNS` 1 |
+| FECS and GPCCS memory state | 0x40910c, 0x41a10c; both bits of 6 are 0 when cleared | `hw/hw_gr_ga10b.h:473` to `:476`, `:760` to `:762`; GPCCS bit 1 only in `include/nvgpu/hw/gm20b/hw_gr_gm20b.h:695` | both | answer; cleared at the first look | `FECS_MEMORY` 0x40910c, `GPCCS_MEMORY` 0x41a10c, `MEMORY_CLEARING` 6 |
+| Channel access | 0x400500, sets 0x10001 | `hw/hw_gr_ga10b.h:118` to `:122`; `hal/gr/init/gr_init_gm20b_fusa.c:91` | both | reads back right | `GR_CHANNEL_ACCESS` 0x400500, `CHANNEL_ACCESS` 0x10001 |
+| Graphics engine status | 0x400700, busy: 1 | `hw/hw_gr_ga10b.h:134` to `:136`; `hal/gr/init/gr_init_ga10b_fusa.c:331` | both | idle after 2 µs | `GR_STATUS` 0x400700, `GRAPHICS_BUSY` 1 |
 | Waits, ours | looks 100 µs apart: engine reset 100 times, GPC 10, memory clearing 500; idle 1000 ms | NVIDIA: 500 µs, one look, 1 ms, 3 s, at higher clock rates | | | `ROUND_US` 100, `ENGINE_ROUNDS` 100, `GPC_ROUNDS` 10, `CLEARING_ROUNDS` 500, `IDLE_MS` 1000 |
 
 ## The netlist file, step 3

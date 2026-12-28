@@ -639,7 +639,8 @@ back, from `just build-kernel-uefi`: it contains none of the GPU code.
 For step 3 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
 minutes. Steps 1 and 2 run as before. Then the kernel resets the GPU's graphics
 engine, gives the GPU three pages of memory, and writes 582 registers from a list
-of NVIDIA's. No program runs on the GPU. **This has not run on a board yet.**
+of NVIDIA's. No program runs on the GPU. **It passed on an
+Orin NX 16 GB with firmware 36.4.7 on 2026-12-28.**
 
 The terms of the first sheet apply, with one difference: this step **uses** one
 of NVIDIA's firmware files. Its licence comes with your L4T release; it is for
