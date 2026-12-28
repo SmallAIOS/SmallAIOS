@@ -49,6 +49,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "safetensors")]
 use std::path::Path;
 
+use super::dot::dot;
 use super::granite::{
     build_granite_graph_watched, past_key_name, past_value_name, present_key_name,
     present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
@@ -745,14 +746,13 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     // Fills `chunk`, the outputs for weight rows `first..` of every
     // input row laid out `[row][weight row - first]`.
     let fill = |first: usize, count: usize, chunk: &mut [f32]| {
-        for (r, x_row) in input.chunks_exact(in_width).enumerate() {
-            for o in 0..count {
-                let base = (first + o) * in_width;
-                let mut sum = 0.0f32;
-                for (j, &xv) in x_row.iter().enumerate() {
-                    sum += xv * element(weight.data, bf16, base + j);
-                }
-                chunk[r * count + o] = sum;
+        // One weight row for all input rows, so that a prompt fetches the
+        // weights from memory once and not once for each token.
+        let length = in_width * if bf16 { 2 } else { 4 };
+        for o in 0..count {
+            let weights = &weight.data[(first + o) * length..][..length];
+            for (r, x_row) in input.chunks_exact(in_width).enumerate() {
+                chunk[r * count + o] = dot(x_row, weights, bf16);
             }
         }
     };

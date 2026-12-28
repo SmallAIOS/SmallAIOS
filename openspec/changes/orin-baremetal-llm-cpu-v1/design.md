@@ -77,7 +77,7 @@ The answer goes to serial as it is produced. Any other output gets a line of its
 
 ### 7. Speed in three steps, each measured
 1. `opt-level = 3` for `onnx-rt` alone in this image; the workspace builds for size.
-2. A NEON dot product over BF16 weights. The plain loop adds one product at a time and waits for each; NEON can do several times that. The order of additions changes, so results differ in the last bits: tolerance as in M0 (0.05 on logits), and the reference tokens must match.
+2. A NEON dot product over BF16 weights. The plain loop adds one product at a time and waits for each; NEON can do several times that. The order of additions changes, so results differ in the last bits: tolerance as in M0 (0.05 on logits), and the reference tokens must match. One row of weights now serves all tokens of a prompt piece, so the weights come from memory once and not 16 times.
 3. More cores: PSCI `CPU_ON` for cores of the same description, each with its own stack, our page tables and vectors, and interrupts off. They only compute: no heap, no console, no hardware. The first core hands out rows, works too, and waits with a time limit. This is the "AMP" model of the project, not SMP.
 
 Step 3 is the riskiest and comes last. The demonstration does not depend on it.
