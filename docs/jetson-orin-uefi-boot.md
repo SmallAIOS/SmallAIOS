@@ -55,6 +55,7 @@ stand-in for the fan:
 | The kernel stays at EL2, or its timer does not start | No work is accepted. The board switches off after 60 seconds |
 | Fatal error, fan running | The error on serial, then full speed. Switch off by hand |
 | Fatal error, fan not running | The error on serial, then the board switches off after 10 seconds |
+| Fatal error after GPU step 3 changed the GPU | The error on serial, then the board switches off at once. Tried only in QEMU |
 | The kernel stays inside UEFI because its own serial console is not usable | UEFI keeps running the fan. No work is accepted |
 | UEFI refuses to let go (`FATAL: could not leave UEFI`) | The fan may have stopped. The board switches off after 10 seconds. *Not tested, not even in QEMU* |
 
@@ -599,7 +600,7 @@ follows the step limit:
 | `>> [gpu]  ask …`, `>> [gpu]  read 0x…`, `>> [gpu]  write 0x…` | What happens **next**. If the board stops, the last of these lines names the culprit. If that is `read 0x000000, identity`, suspect the GPU's reset first: the kernel neither asks for its state nor touches it |
 | `[gpu]  chip 17b, …` | The GPU answered, and it is the right one |
 | `[gpu]  secure …`, `gpcs off: …` | Its fuses |
-| `[gpu]  clock GPC 0: off, set to …`, then `on, …` | The clock was slowed down before it was switched on. `OLD ORDER` instead: the power controller takes a rate only for a clock that is on, so it ran at its preset 918 MHz for a moment. Note it down; the step goes on |
+| `[gpu]  clock GPC 0: set to … before switching it on`, then `on, …` | The clock was slowed down first. Whether it was off until then says step 1, in `clock GPC 0: enabled=…`: note both. `OLD ORDER` instead: the power controller takes a rate only for a clock that is on, so it ran at its preset 918 MHz for a moment. Note it down; the step goes on |
 | `[gpu]  register ring up, …` | The way to its inner units works |
 | `[gpu]  wpr1 …` | Memory that is protected for the GPU, and that it is apart from ours |
 | `[gpu]  gpcs …, tpcs …` | How many units it has. `tpcs unknown: no answer` is a finding, not a failure |
@@ -698,16 +699,20 @@ It should take about two seconds.
 | `>> [gpu]  reset the graphics engine and GPC 0, with …` | The riskiest moment. If it is the last line, the board stopped in the reset |
 | `[gpu]  reset done in … us, engines …` | The graphics engine runs again |
 | `>> [gpu]  read 0x40910c until FECS answers`, the same for `GPCCS` | The engine's two small processors, one line each |
-| `[gpu]  after the reset: no error flag` | `NOTE: flags were set, and are cleared now` is a finding, too |
+| `[gpu]  after the reset: no error flag` | `NOTE: flags were set, and are cleared now` is a finding, too. See `NOT A CLEAN PASS` below |
 | `>> [gpu]  list 48, from 0 of 133` and so on | One line for 16 writes, 39 in all. If the board stops, the last one says where |
 | `[gpu]  list 48: 133 written, refused: no` | For lists 48, 49, 50 and 51 |
 | `[gpu]  ERROR FLAGS: …`, `[gpu]  … refused 0x…: list …, entry …` | The GPU refused a write. The other lists still follow, then the step fails. There may have been more than the one it names |
 | `[gpu]  memory cleared after … us and … us, idle after … us` | Times nobody knows yet |
 | `[gpu]  in all 582 writes from the lists, refused: no` | |
 | `[gpu]  guard bands unchanged` | Nothing was written beside the GPU's memory |
-| `[gpu]  GPU step 3 of 3 done` | **Passed** |
+| `[gpu]  NOTE: NOT A CLEAN PASS. The ring had a fault …` | The register ring reported a fault of its own up to the reset. It was cleared and did not come back, so the step goes on to `done`. Do not go on to step 4 before somebody has looked at it |
+| `[gpu]  GPU step 3 of 3 done` | **Passed**, unless the line above is there |
 | `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board runs on` | It failed before the first change. The GPU is as after step 2 |
 | `[gpu]  GPU step 3 of 3 FAILED: …`, then `The board switches itself off. This is intended` | It failed after it. The power goes off within a few seconds |
+| `… FAILED: a guard band has changed …`, then `[power] Switching off: …` | Something wrote beside the GPU's memory. The board switches off here as well, without the two sentences above |
+| `PANIC` or `[exc] FATAL`, then `[power] Switching off: a fatal error after the GPU was changed` | The kernel itself crashed. The power goes off at once |
+| `PANIC` or `[exc] FATAL`, then `Switch off by hand` | It crashed before the first change. The board stays on: pull the plug |
 
 After `done`, let it run for two more minutes. The graphics engine is now on and
 idle, which it was not on the first visit, so watch `temp_c`: it should settle

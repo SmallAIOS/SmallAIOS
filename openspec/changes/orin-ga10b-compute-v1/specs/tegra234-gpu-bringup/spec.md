@@ -124,9 +124,20 @@ A failure in step 1 or 2, or in step 3 before its first write, SHALL leave the G
 - **WHEN** the GPU refuses one write of a register list
 - **THEN** serial names list and entry, the other lists are still written and reported, the step fails, and the board switches off
 
+#### Scenario: Told to stop right before the first write
+- **WHEN** the work gate closes at the last check before the first write of step 3
+- **THEN** nothing is written and the board runs on
+
 #### Scenario: Loader fails twice
 - **WHEN** the signed loader fails, and fails again on its single retry
 - **THEN** both results are on serial and the board switches off
+
+### Requirement: A crash after the first change switches the board off
+A fatal error of the kernel after the first write of step 3 SHALL switch the board off once its report is on serial, whether the fan runs or not.
+
+#### Scenario: The kernel crashes during the lists
+- **WHEN** the kernel panics between two writes of a register list
+- **THEN** its report is on serial and the board switches off
 
 ### Requirement: Register lists are checked completely before use
 The kernel SHALL check a file with register lists completely before the first GPU register access of the step that uses it: its form, the set of its regions, and every address of every list it will write. Each list SHALL have its own permitted blocks of registers. Registers that NVIDIA's header names as holding a memory address, and those outside the graphics engine, SHALL be refused also within such a block. The lists SHALL be written in the file's order, repeats included.
@@ -149,6 +160,13 @@ After the graphics reset and after each register list, the kernel SHALL wait unt
 #### Scenario: Flag cannot be cleared
 - **WHEN** a flag is still set after it was acknowledged
 - **THEN** serial says that refused writes can no longer be seen, no further list is written, and the step fails
+
+### Requirement: A fault of the register ring is never passed over
+A fault of the register ring itself SHALL end the step if it is found after a register list or later. If it is found right after the graphics reset and can be cleared, the step SHALL go on and say at its end that this was not a clean pass.
+
+#### Scenario: Ring fault left by the reset
+- **WHEN** the ring reports a fault right after the reset, and it does not come back after clearing
+- **THEN** all lists are written, and before `done` serial says that it was not a clean pass
 
 ### Requirement: Signed firmware starts in order and is believed only on proof
 The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass and its result is zero. It SHALL then start the PMU program, and go on only when the context switch processors report that they are ready. It SHALL NOT start the loader again after a success.

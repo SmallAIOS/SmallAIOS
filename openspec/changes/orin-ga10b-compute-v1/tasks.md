@@ -20,7 +20,7 @@ No signed firmware, no GPU memory access.
 
 ## 2. Firmware files and preparation: step 3
 
-- [ ] 2.0 Set a GPC clock's rate and read it back before the clock is enabled, because its preset is 918 MHz (design decision 4); keep the old order only if the power controller refuses; verify both ways in the simulator, then on the board with the step 3 visit. (Code, simulator and QEMU are done, both ways. Open: which of the two the board takes)
+- [ ] 2.0 Set a GPC clock's rate and read it back before the clock is enabled, because its preset is 918 MHz (design decision 4); keep the old order only if the power controller refuses; verify both ways in the simulator, then on the board with the step 3 visit. (Code, simulator and QEMU are done, both ways. Open: which of the two the board takes. It counts as an answer only if step 1 of the same boot says `clock GPC 0: enabled=0`)
 - [x] 2.1 Make the UEFI file reader general in directory and file list, and read the firmware against checksums in the kernel; verify in QEMU with stand-in files: good, one changed byte, short, missing, extra file
 - [x] 2.2 Add the CI check that no firmware file is in the repository, by name and by checksum; verify with a renamed stand-in
 - [x] 2.3 Reserve the GPU memory region with guard bands below 0x280000000; verify in QEMU that heap, model, kernel and display memory never overlap it, and that a changed guard is found
@@ -31,7 +31,7 @@ No signed firmware, no GPU memory access.
 ## 3. Signed loader: step 4 (G2)
 
 - [ ] 3.1 Build the firmware image for the loader; verify layout, sizes and that every address lies in the GPU region, with the owner's files and with damaged ones
-- [x] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU. (Done with group 2, before 2.5: step 3 gives the GPU its first memory. QEMU has no caches, so there only the instructions are tried)
+- [x] 3.2 Add cache clean and invalidate by address; verify the line arithmetic with host tests and the calls in QEMU. (Done with group 2, before 2.5: step 3 gives the GPU its first memory. QEMU has no caches, so there only the instructions are tried, and the script checks which memory the kernel cleans and invalidates, and that the image holds `dc civac`. That it works on the board's caches is not shown)
 - [ ] 3.3 Flush the path to memory twice (0x70000), then write the loader start with its single retry and the terms-of-use line; verify each result code, a boot ROM failure, lockdown that never ends and a loader that never halts in the simulator
 - [ ] 3.4 Independent review: which memory can the firmware reach, and is any of it ever reused; verify findings are fixed before the visit
 - [ ] 3.5 On the board, attended: step 4; verify boot ROM pass, result zero and intact guards; record the time. On failure record both tries
