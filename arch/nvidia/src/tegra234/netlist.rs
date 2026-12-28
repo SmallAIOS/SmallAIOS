@@ -10,8 +10,10 @@
 //! first write.** Of most of these registers nobody outside NVIDIA knows the
 //! meaning, so order and repeats stay as they are.
 //!
-//! The other regions are only counted. Some hold numbers that look like
-//! addresses and are none, so there is no way to get at them here.
+//! Regions 0 to 3 are the programs of FECS and GPCCS, for step 4: bytes, and
+//! no way to read them as registers and values. The other regions are only
+//! counted. Some hold numbers that look like addresses and are none, so there
+//! is no way to get at them here.
 
 use core::fmt;
 
@@ -60,13 +62,37 @@ pub struct RegisterList<'a> {
     entries: &'a [u8],
 }
 
-/// The file's lists, in the order in which they are written.
+/// The two parts of a program for one of the graphics engine's own cores.
+#[derive(Debug, Clone, Copy)]
+pub struct Program<'a> {
+    pub code: &'a [u8],
+    pub data: &'a [u8],
+}
+
+/// What step 4 needs of the file.
+#[derive(Debug, Clone, Copy)]
+pub struct Programs<'a> {
+    pub fecs: Program<'a>,
+    pub gpccs: Program<'a>,
+}
+
+/// Bytes of the regions with the programs, by number.
+const PROGRAM_BYTES: [usize; 4] = [
+    regs::FECS_DATA_BYTES,
+    regs::FECS_CODE_BYTES,
+    regs::GPCCS_DATA_BYTES,
+    regs::GPCCS_CODE_BYTES,
+];
+
+/// The file's lists, in the order in which they are written, and its programs.
 #[derive(Debug)]
 pub struct Netlist<'a> {
     pub lists: [RegisterList<'a>; regs::LISTS.len()],
+    pub programs: Programs<'a>,
 }
 
-fn word(file: &[u8], at: usize) -> Option<u32> {
+/// The little-endian word at a byte.
+pub(super) fn word(file: &[u8], at: usize) -> Option<u32> {
     let bytes = file.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
@@ -127,6 +153,7 @@ impl<'a> Netlist<'a> {
             known,
             entries: &[],
         });
+        let mut programs: [&[u8]; PROGRAM_BYTES.len()] = [&[]; PROGRAM_BYTES.len()];
         let mut seen = 0u64;
         // The first byte behind what is accounted for.
         let mut end = regs::NETLIST_HEADER as usize + count as usize * regs::NETLIST_ROW as usize;
@@ -169,6 +196,12 @@ impl<'a> Netlist<'a> {
                 }
                 list.entries = &file[start..end];
             }
+            if let Some(program) = programs.get_mut(id as usize) {
+                if size as usize != PROGRAM_BYTES[id as usize] {
+                    return Err(wrong("a program of another length"));
+                }
+                *program = &file[start..end];
+            }
         }
         if skip_gap(file, end)? != file.len() {
             return Err(Refusal::Gap(end));
@@ -178,7 +211,20 @@ impl<'a> Netlist<'a> {
                 return Err(Refusal::Address(list.id(), entry));
             }
         }
-        Ok(Self { lists })
+        let [fecs_data, fecs_code, gpccs_data, gpccs_code] = programs;
+        Ok(Self {
+            lists,
+            programs: Programs {
+                fecs: Program {
+                    code: fecs_code,
+                    data: fecs_data,
+                },
+                gpccs: Program {
+                    code: gpccs_code,
+                    data: gpccs_data,
+                },
+            },
+        })
     }
 
     /// The number of writes in all lists.

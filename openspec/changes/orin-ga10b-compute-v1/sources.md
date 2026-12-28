@@ -173,6 +173,94 @@ Never, whatever the blocks say. The single registers are **the address registers
 | 0x419e00 | 0x419e03 | `hw/hw_gr_ga10b.h:751` |
 | 0x419e04 | 0x419e07 | `hw/hw_gr_ga10b.h:754` |
 
+## The files and the image for the signed loader, step 4
+
+"ACR" is NVIDIA's signed loader. "The file" means measured on the files with the checksums below. `acr/` is `common/acr/`. All numbers are little-endian. `slm-os` hands the same layout to the same firmware release on a Nano, 266496 bytes long there, too.
+
+| Constant | Value | Source | In code |
+|---|---|---|---|
+| Programs in the netlist file: FECS data and code, GPCCS data and code | regions 0 to 3: 5632, 35072, 4096, 20224 bytes | `common/netlist/netlist_priv.h:34` to `:37`; the file | `FECS_DATA_BYTES` 5632, `FECS_CODE_BYTES` 35072, `GPCCS_DATA_BYTES` 4096, `GPCCS_CODE_BYTES` 20224 |
+| ACR's three files | text 28672, data 9472, manifest 2048 bytes; no header | `acr/acr_bootstrap.c:320` to `:358`; the files | `ACR_TEXT_BYTES` 28672, `ACR_DATA_BYTES` 9472, `ACR_MANIFEST_BYTES` 2048 |
+| PMU's image and descriptor | 155648 and 76 bytes. Of the descriptor ACR gets 60 bytes; the other 16 are 0 in the file, so nobody could tell a mistake there from the real files | `include/nvgpu/pmu.h:381` to `:400`; `acr/acr_sw_ga10b.c:286` to `:301`; the files | `PMU_IMAGE_BYTES` 155648, `PMU_DESCRIPTOR_BYTES` 76, `PMU_DESCRIPTOR_USED` 60 |
+| PMU's descriptor | version 4; the monitor's flag at byte 56 is 1. Words 1 and 2 loader, 3 and 4 its parameters, 5 and 6 program, 8 and 9 manifest, 10 to 13 monitor: offset and size each | same | `PMU_DESCRIPTOR_VERSION` 4, `PMU_MONITOR_AT` 56 |
+| Numbers of the programs | PMU 13, GPCCS 3, FECS 2; the end of the list is 0xffffffff | `include/nvgpu/falcon.h:120` to `:141` | `ID_PMU` 13, `ID_GPCCS` 3, `ID_FECS` 2, `ID_END` 0xffffffff |
+| Signature file | 2248 bytes; kind 1, version 2 in its first word, size at byte 4 | `acr/nvgpu_acr_interface.h:289` to `:334`; the files | `SIGNATURE_BYTES` 2248, `SIGNATURE_KIND` 1, `SIGNATURE_VERSION` 2, `SIGNATURE_SIZE_AT` 4 |
+| Its fields | at 8 the program's number, at 12 one byte: there is a signature for production chips, at 16 the signatures' length, at 2168 how many programs it depends on (0), at 2176 the program's version, at 2184 encrypted (1) | same | `SIGNATURE_ID_AT` 8, `SIGNATURE_PRODUCTION_AT` 12, `SIGNATURE_LENGTH_AT` 16, `SIGNATURE_DEPENDENCIES_AT` 2168, `SIGNATURE_PROGRAM_VERSION_AT` 2176, `SIGNATURE_ENCRYPTED_AT` 2184 |
+| The signatures in it | from byte 20 on 4 of 512 bytes (code and data, for production and for debug chips); 384 bytes of each are used, the rest is 0 | same | `SIGNATURES_AT` 20, `SIGNATURE_COUNT` 4, `SIGNATURE_LENGTH` 512, `SIGNATURE_USED` 384 |
+| Boot file of FECS and GPCCS | 272 bytes: 16 of header (0, size, place, start), then the loader, 0x100 bytes | `common/gr/gr_falcon_priv.h:135` to `:144`; the files | `BOOT_FILE_BYTES` 272, `BOOT_HEADER_BYTES` 16, `LOADER_BYTES` 0x100 |
+| Place of the loader, also its start | GPCCS 0x3800, FECS 0x9e00. GPCCS's code of 0x4f00 bytes reaches over its loader's place: not refused, NVIDIA uses the same numbers | the files | `GPCCS_LOADER_PLACE` 0x3800, `FECS_LOADER_PLACE` 0x9e00 |
+| Sizes in the image | an entry of its list 24 bytes, a header 2296, a slot 256, a reserve of 0x8000 behind the PMU's slot, all of it 0x41100 | `acr/nvgpu_acr_interface.h:152` to `:194`, `:444` to `:528`; `acr/acr_blob_construct.c:711` to `:730`, `:919` to `:1025`; `acr/acr_blob_construct.h:49` | `IMAGE_ENTRY_BYTES` 24, `IMAGE_HEADER_BYTES` 2296, `IMAGE_SLOT_BYTES` 256, `IMAGE_PMU_RESERVE` 0x8000, `IMAGE_BYTES` 0x41100 |
+| Alignment in the image | 256 bytes, programs 4096 | `acr/acr_blob_construct.c:919` to `:945` | `IMAGE_ALIGN` 256, `IMAGE_PROGRAM_ALIGN` 4096 |
+| Values in the image | started by 1, the GSP; state 1, "to be copied"; loading flag 8, through registers; one argument for a loader: 1 | `include/nvgpu/falcon.h:122`; `acr/nvgpu_acr_interface.h:133` to `:146`, `:356`; `acr/acr_sw_ga10b.c:379` to `:449`; `acr/acr_blob_construct.h:40` to `:45` | `IMAGE_OWNER_GSP` 1, `IMAGE_STATE_COPY` 1, `IMAGE_LOAD_BY_REGISTERS` 8, `LOADER_ARGUMENTS` 1 |
+| Regions named in ACR's descriptor | 1, although all their fields are 0: ACR takes the bounds from the hardware | `acr/acr_sw_ga10b.c:304` to `:342` | `ACR_REGIONS` 1 |
+| The same numbers in the check | the tables below | | None: `acr_walk.rs` states them again in decimal, on purpose apart from the builder |
+
+**Image.** Every byte that is not named is 0.
+
+| Offset | Length | What |
+|---|---|---|
+| 0x0 | 4 x 24 | list: PMU, GPCCS, FECS, end |
+| 0x100 | 2296 | header, PMU |
+| 0x1000 | 0x26000 | the PMU's image, the whole file |
+| 0x27000 | 0x100 | the PMU's slot, 0 |
+| 0x27100 | 0x8000 | reserve, 0 |
+| 0x2f100 | 2296 | header, GPCCS |
+| 0x30000 | 0x6000 | GPCCS: loader 0x100, code 0x4f00, data 0x1000 |
+| 0x36000 | 0x100 | descriptor for GPCCS's loader, 84 bytes |
+| 0x36100 | 2296 | header, FECS |
+| 0x37000 | 0xa000 | FECS: loader 0x100, code 0x8900, data 0x1600 |
+| 0x41000 | 0x100 | descriptor for FECS's loader, 84 bytes |
+
+| Entry of the list, byte | Field | PMU | GPCCS | FECS | End |
+|---|---|---|---|---|---|
+| 0 | number | 13 | 3 | 2 | 0xffffffff |
+| 4 | its header | 0x100 | 0x2f100 | 0x36100 | 0 |
+| 8 | started by | 1 | 1 | 1 | 0 |
+| 12 | left for the PMU to start | 0 | 1 | 1 | 0 |
+| 16 | version, from the signature file | 1 | 0 | 0 | 0 |
+| 20 | state | 1 | 1 | 1 | 0 |
+
+| Header, byte | Field | PMU | GPCCS | FECS |
+|---|---|---|---|---|
+| 0 | the signature file | | | |
+| 2248 | its program | 0x1000 | 0x30000 | 0x37000 |
+| 2252 | size of code, loader included | 0x8000 | 0x5000 | 0x8a00 |
+| 2256 | size of data | 0x1e000 | 0x1000 | 0x1600 |
+| 2260 | size of loader | 0 | 0x100 | 0x100 |
+| 2264 | place of loader | 0 | 0x3800 | 0x9e00 |
+| 2268 | its slot | 0x27000 | 0x36000 | 0x41000 |
+| 2272 | size of slot | 0x100 | 0x100 | 0x100 |
+| 2276 | code, from the program's start | 0 | 0x100 | 0x100 |
+| 2280 | size of code without loader | 0 | 0x4f00 | 0x8900 |
+| 2284 | data, from the program's start | 0 | 0x5000 | 0x8a00 |
+| 2288 | size of data | 0 | 0x1000 | 0x1600 |
+| 2292 | loading flag | 0 | 8 | 0 |
+
+The PMU's slot is set to 0 at `acr/acr_blob_construct.c:688` and to the values above later, at `:935`.
+
+| Descriptor for a loader, byte | Field | GPCCS | FECS |
+|---|---|---|---|
+| 0 to 35 | reserved, no signature, memory access 0 | 0 | 0 |
+| 36 | address of code, 64 bits | WPR1 + 0x30100 | WPR1 + 0x37100 |
+| 48 | size of code | 0x4f00 | 0x8900 |
+| 64 | address of data, 64 bits | WPR1 + 0x35000 | WPR1 + 0x3fa00 |
+| 72 | size of data | 0x1000 | 0x1600 |
+| 76 | arguments | 1 | 1 |
+
+All other words of it are 0 (`acr/nvgpu_acr_interface.h:544` to `:616`, `acr/acr_blob_construct.c:1051` to `:1125`). NVIDIA gives FECS's loader the exact sizes and GPCCS's sizes rounded up to 256 (`acr/acr_blob_construct.c:262`, `:265` against `:413`, `:421`). With these files it is the same, so only a test of the builder shows it.
+
+| ACR's descriptor, byte | Field | Value |
+|---|---|---|
+| 0, 4 | region, offset in it | 0, 0 |
+| 8 | number of regions | 1 |
+| 12 to 67 | two regions | 0 |
+| 68 | size of the image | 0x41100, not rounded up to pages |
+| 72 | address of the image, 64 bits | ours |
+| 80 | address of the PMU's descriptor, 64 bits | ours |
+| 88, 92 | mode, padding | 0 |
+
+Plain addresses, not shifted and without extra bits (`acr/nvgpu_acr_interface.h:653` to `:688`, `:752` to `:792`; `acr/acr_sw_ga10b.c:205` to `:350`; `hal/mm/gmmu/gmmu_gv11b_fusa.c:35`).
+
 ## GPU registers, steps 4 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.

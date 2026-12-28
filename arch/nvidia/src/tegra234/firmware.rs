@@ -18,8 +18,22 @@ pub const LIST: &str = include_str!("../../../../scripts/orin-gpu-firmware.list"
 /// The first step that needs a file, and memory for the GPU.
 pub const FIRST_STEP: u32 = 3;
 
-/// The file with the register lists of step 3.
+/// The file with the register lists of step 3, and with the programs of FECS
+/// and GPCCS.
 pub const NETLIST: &str = "NETC_img_prod_encrypted.bin";
+
+/// The files of step 4: NVIDIA's signed loader for the GSP in three parts.
+pub const ACR_TEXT: &str = "acr-gsp.text.encrypt.bin.prod";
+pub const ACR_DATA: &str = "acr-gsp.data.encrypt.bin.prod";
+pub const ACR_MANIFEST: &str = "acr-gsp.manifest.encrypt.bin.out.bin.prod";
+/// And what it checks: the PMU's program, and for each program its signature.
+pub const PMU_IMAGE: &str = "gpmu_ucode_next_prod_image.bin";
+pub const PMU_DESCRIPTOR: &str = "gpmu_ucode_next_prod_desc.bin";
+pub const PMU_SIGNATURE: &str = "pmu_pkc_prod_sig.bin";
+pub const FECS_BOOT: &str = "fecs_encrypt_prod.bin";
+pub const FECS_SIGNATURE: &str = "fecs_pkc_sig_encrypt.bin";
+pub const GPCCS_BOOT: &str = "gpccs_encrypt_prod.bin";
+pub const GPCCS_SIGNATURE: &str = "gpccs_pkc_sig_encrypt.bin";
 
 /// One file on the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -271,8 +271,9 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 10,
-        "access, firmware, lines, mod, netlist, node, prepare, region, steps, window"
+        looked_at, 13,
+        "access, acr_files, acr_image, acr_walk, firmware, lines, mod, netlist, node, prepare, \
+         region, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/tegra234/gpu.rs");

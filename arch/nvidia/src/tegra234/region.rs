@@ -18,6 +18,9 @@
 //! once, in [`Region::new`], and the first check, after step 1, writes those
 //! lines out long before the GPU gets an address. From then on they are clean.
 
+use core::marker::PhantomData;
+use core::ops::Range;
+
 use super::regs;
 
 const MIB: u64 = 1 << 20;
@@ -114,6 +117,92 @@ impl Piece {
     }
     pub const fn length(&self) -> u64 {
         self.length
+    }
+
+    /// To fill it, before the GPU gets its address.
+    pub(super) fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: ours alone, since a piece is handed out once and this
+        // borrows it. `Region::new` was told that it is mapped and writable.
+        unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.length as usize) }
+    }
+
+    pub(super) const fn view(&self) -> View<'_> {
+        View {
+            start: self.address as *const u8,
+            length: self.length as usize,
+            memory: PhantomData,
+        }
+    }
+}
+
+/// A look at memory that the GPU may write at any time. Clean and invalidate
+/// it first.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct View<'a> {
+    start: *const u8,
+    length: usize,
+    memory: PhantomData<&'a u8>,
+}
+
+impl View<'_> {
+    pub const fn length(&self) -> usize {
+        self.length
+    }
+
+    pub fn byte(&self, at: usize) -> Option<u8> {
+        // SAFETY: inside the memory this view was made of. Volatile, because
+        // the GPU may write it.
+        (at < self.length).then(|| unsafe { self.start.add(at).read_volatile() })
+    }
+
+    /// The first byte from `at` on that is not as wanted. One that is not in
+    /// this memory is not, either.
+    pub fn difference(&self, at: usize, wanted: &[u8]) -> Option<usize> {
+        for (at, wanted) in (at..).step_by(8).zip(wanted.chunks(8)) {
+            // Eight bytes at once, where they lie well.
+            let place = self.start.wrapping_add(at).cast::<u64>();
+            let inside = at.checked_add(8).is_some_and(|end| end <= self.length);
+            if let (Ok(eight), true, true) = (wanted.try_into(), inside, place.is_aligned()) {
+                // SAFETY: inside this memory and aligned. Volatile as above.
+                if unsafe { place.read_volatile() } == u64::from_ne_bytes(eight) {
+                    continue;
+                }
+            }
+            let mut each = (at..).zip(wanted);
+            if let Some((at, _)) = each.find(|(at, byte)| self.byte(*at) != Some(**byte)) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// The first byte of a range that is not zero, or not in this memory.
+    pub fn not_zero(&self, range: Range<usize>) -> Option<usize> {
+        let zeros = [0; PAGE as usize];
+        let parts = range.clone().step_by(zeros.len());
+        parts
+            .map(|at| (at, &zeros[..zeros.len().min(range.end - at)]))
+            .find_map(|(at, zeros)| self.difference(at, zeros))
+    }
+
+    /// The little-endian word at a byte.
+    pub fn word(&self, at: usize) -> Option<u32> {
+        let mut bytes = [0; 4];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = self.byte(at.checked_add(i)?)?;
+        }
+        Some(u32::from_le_bytes(bytes))
+    }
+}
+
+#[cfg(test)]
+impl<'a> View<'a> {
+    pub const fn of(bytes: &'a [u8]) -> Self {
+        Self {
+            start: bytes.as_ptr(),
+            length: bytes.len(),
+            memory: PhantomData,
+        }
     }
 }
 

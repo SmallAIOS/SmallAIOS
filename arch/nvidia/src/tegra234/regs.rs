@@ -132,6 +132,78 @@ smallaios_kernel::sourced! {
     NETLIST_ROW: u64 = 12;
     NETLIST_ENTRY: u64 = 8;
     NETLIST_ALIGN: u64 = 8;
+
+    /// The programs in the netlist file, regions 0 to 3: bytes of each.
+    FECS_DATA_BYTES: usize = 5632;
+    FECS_CODE_BYTES: usize = 35_072;
+    GPCCS_DATA_BYTES: usize = 4096;
+    GPCCS_CODE_BYTES: usize = 20_224;
+
+    /// The other firmware files of step 4: bytes of each.
+    ACR_TEXT_BYTES: usize = 28_672;
+    ACR_DATA_BYTES: usize = 9472;
+    ACR_MANIFEST_BYTES: usize = 2048;
+    PMU_IMAGE_BYTES: usize = 155_648;
+    PMU_DESCRIPTOR_BYTES: usize = 76;
+    SIGNATURE_BYTES: usize = 2248;
+    BOOT_FILE_BYTES: usize = 272;
+
+    /// The programs that ACR checks, and what ends their list.
+    ID_PMU: u32 = 13;
+    ID_GPCCS: u32 = 3;
+    ID_FECS: u32 = 2;
+    ID_END: u32 = 0xffff_ffff;
+
+    /// A signature file: kind and version, then its fields and where each is.
+    SIGNATURE_KIND: u16 = 1;
+    SIGNATURE_VERSION: u16 = 2;
+    SIGNATURE_SIZE_AT: usize = 4;
+    SIGNATURE_ID_AT: usize = 8;
+    SIGNATURE_PRODUCTION_AT: usize = 12;
+    SIGNATURE_LENGTH_AT: usize = 16;
+    /// Four of them, with this many bytes for each, of which so many are used.
+    SIGNATURES_AT: usize = 20;
+    SIGNATURE_COUNT: usize = 4;
+    SIGNATURE_LENGTH: usize = 512;
+    SIGNATURE_USED: usize = 384;
+    SIGNATURE_DEPENDENCIES_AT: usize = 2168;
+    SIGNATURE_PROGRAM_VERSION_AT: usize = 2176;
+    SIGNATURE_ENCRYPTED_AT: usize = 2184;
+
+    /// A boot file: a header of four words, then the loader. Where each loader
+    /// goes in its core's memory for code.
+    BOOT_HEADER_BYTES: usize = 16;
+    LOADER_BYTES: usize = 0x100;
+    GPCCS_LOADER_PLACE: u32 = 0x3800;
+    FECS_LOADER_PLACE: u32 = 0x9e00;
+
+    /// The PMU's descriptor file: its version, how much of it ACR gets, and
+    /// where its flag for the monitor is.
+    PMU_DESCRIPTOR_VERSION: u32 = 4;
+    PMU_DESCRIPTOR_USED: usize = 60;
+    PMU_MONITOR_AT: usize = 56;
+
+    /// The image for ACR. Every start is a multiple of the first, a program's
+    /// one of the second.
+    IMAGE_ALIGN: usize = 256;
+    IMAGE_PROGRAM_ALIGN: usize = 4096;
+    IMAGE_ENTRY_BYTES: usize = 24;
+    IMAGE_HEADER_BYTES: usize = 2296;
+    /// Behind each program, for its loader. Nothing to do with the loader's
+    /// own size.
+    IMAGE_SLOT_BYTES: usize = 256;
+    /// Behind the PMU's program.
+    IMAGE_PMU_RESERVE: usize = 0x8000;
+    IMAGE_BYTES: usize = 0x4_1100;
+    /// In an entry: the GSP starts it; its state is "to be copied".
+    IMAGE_OWNER_GSP: u32 = 1;
+    IMAGE_STATE_COPY: u32 = 1;
+    /// In a header: through registers and not by the core itself.
+    IMAGE_LOAD_BY_REGISTERS: u32 = 8;
+    /// In a loader's descriptor.
+    LOADER_ARGUMENTS: u32 = 1;
+    /// In ACR's own.
+    ACR_REGIONS: u32 = 1;
 }
 
 /// First and last address of some registers.

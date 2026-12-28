@@ -22,6 +22,9 @@
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
 pub mod access;
+pub mod acr_files;
+pub mod acr_image;
+pub mod acr_walk;
 pub mod firmware;
 pub mod lines;
 pub mod netlist;
