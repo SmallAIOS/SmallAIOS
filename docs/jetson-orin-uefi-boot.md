@@ -505,6 +505,116 @@ plugged in and macOS is still mounting it, wait a moment.
 
 ---
 
+## First look at the GPU: the visit sheet
+
+For steps 0 to 2 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of
+about half an hour. The kernel switches the GPU's power on, reads who it is and
+how it is set up, and leaves it idle. Nothing runs on the GPU, no firmware is
+loaded, and the GPU does not touch memory. **This has not been tried on a board
+yet**, only in QEMU, which has no such GPU: a stand-in answered.
+
+### Terms, before you start
+
+- **The GPU firmware is NVIDIA's.** The files that the script below copies come
+  under the licence of your own L4T release
+  (`/usr/share/doc/nvidia-l4t-firmware` on the board). Keep them on your
+  stick: do not pass them on, and do not commit them. Later steps also need
+  NVIDIA's CUDA compiler, under the CUDA EULA.
+- **Both licences disclaim use in critical systems.** Do not use this GPU
+  kernel beside any more critical system. Flight control is one example, not
+  the limit.
+- The warning at the top of this page applies: stay with the board, with the
+  power plug in reach.
+
+### Bring
+
+- The stick, the serial adapter, and a terminal that **writes a log file**:
+  `picocom -b 115200 --logfile gpu-visit.log /dev/ttyUSB0`.
+- For step 0: a screen and keyboard on the board, or a login over SSH.
+
+### Prepare the stick on the PC
+
+`$STICK` is where the stick is mounted. Copy the old kernel somewhere first if
+you want it back.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+mkdir -p "$STICK/gpu"
+cp scripts/orin-gpu-baseline.sh scripts/orin-gpu-firmware.sh \
+   scripts/orin-gpu-firmware.list "$STICK/gpu/"
+echo 2 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
+```
+
+`step.txt` is the switch. Without it, or with anything but a permitted number in
+it, the GPU stays untouched. `0`: untouched. `1`: ask the power controller, read
+no GPU register. `2`: all of this sheet.
+
+### Step 0, in L4T
+
+Start L4T, plug the stick in, and mount it if that did not happen by itself.
+Then, with the directory where it is mounted:
+
+```bash
+sudo bash /media/you/SMALLAIOS/gpu/orin-gpu-baseline.sh /media/you/SMALLAIOS
+sudo umount /media/you/SMALLAIOS
+```
+
+It needs no network and changes nothing on the board. It writes a report to
+`gpu/baseline` and eleven firmware files to `gpu/firmware`, on the stick only.
+Good: it ends with `Done.`
+
+- `NOT FOUND: …`: one fact is missing from the report. Go on.
+- `ERROR: no firmware was copied`: a file differs from the ones we know, or is
+  missing. Go on: steps 1 and 2 do not need them. Bring the report back.
+- L4T does not start: leave step 0 out and note it.
+
+### Steps 1 and 2, in SmallAIOS
+
+Shut L4T down, start the log, and boot from the stick. After the usual start-up:
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  Step limit 2, from \gpu\step.txt` | The file was read. Anything else here means that the GPU stays untouched |
+| `[gpu]  GPU step 1: look. Changes nothing` | Questions to the power controller only |
+| `[gpu]  gpu node ok: 0x17000000, 16 MiB` | The device tree describes the GPU we expect |
+| `[gpu]  window: …` | Whether UEFI had mapped the GPU's registers. Both answers are good |
+| `[gpu]  power: …`, `[gpu]  clock …` | What was found. Any value is good; a refusal is only noted |
+| `>> [gpu]  GPU power-up in 20 s. Cut the power now to stop.` | **The last chance to stop before the GPU is touched.** Check that the heartbeats go on, with `rotation=turning` and `work=accepted` |
+| `[gpu]  GPU step 2: power and identify` | It begins, and takes at most about 3 seconds |
+| `>> [gpu]  ask …`, `>> [gpu]  read 0x…`, `>> [gpu]  write 0x…` | What happens **next**. If the board stops, the last of these lines names the culprit |
+| `[gpu]  chip 17b, …` | The GPU answered, and it is the right one |
+| `[gpu]  secure …`, `gpcs off: …`, `gpcs …, tpcs …` | Its fuses, and how many units it has |
+| `[gpu]  register ring up, …` | The way to its inner units works |
+| `[gpu]  wpr1 …` | Memory that is protected for the GPU, and that it is apart from ours |
+| `[gpu]  GPU step 2 of 2 done` | **Passed** |
+| `[gpu]  GPU step … FAILED: …` | It says why. The GPU is not touched again in this boot, and the kernel runs on |
+
+After `done` or `FAILED`, let it run for two more minutes. The heartbeats must go
+on once a second with a normal temperature, about 35 to 45 °C. The GPU stays
+powered until you switch the board off. Then switch off.
+
+### When to cut the power
+
+Pull the plug at once if
+
+- nothing new appears for 10 seconds, neither a `[gpu]` line nor a heartbeat;
+- the firmware reports an exception, for example `Unhandled Exception in EL3`;
+- the fan stops, or the heartbeat says `rotation=stopped`;
+- the temperature reaches 60 °C, or climbs steadily while the board is idle;
+- you see, hear or smell anything unusual.
+
+Cutting the power is safe at any line: nothing permanent is written to the
+board. If the power controller falls silent, the heartbeat says
+`temp_c=unknown`, and the board switches itself off after about 30 seconds.
+
+**Do not repeat a failed step 2.** Set `step.txt` to `0`, and bring back the
+whole serial log and `gpu/baseline` from the stick. Then put the normal kernel
+back, from `just build-kernel-uefi`: it contains none of the GPU code.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -522,7 +632,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No GPU, no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No computing on the GPU (only the first look above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

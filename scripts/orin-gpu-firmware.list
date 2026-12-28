@@ -1,0 +1,15 @@
+# NVIDIA's GPU firmware for the Orin (GA10B), from nvidia-l4t-firmware
+# 36.4.7-20250918154033, /lib/firmware/nvidia/ga10b. Checksum, bytes, name.
+# Same as the table in sources.md of OpenSpec orin-ga10b-compute-v1. The files
+# themselves are never in this repository.
+2a6abd45ac9a3e3045fb311edcb4f85d140716a4c3d4633586370ce06723cf05 136048 NETC_img_prod_encrypted.bin
+03f3ecc6c1fa2be3a1f5c1ca4d13442a17c9f69958eb3fba492990626dee2320 2048 acr-gsp.manifest.encrypt.bin.out.bin.prod
+ceeae9ec72ef80f24c70473f9fff02588d1ab56a30d18b688469c331370ce12a 28672 acr-gsp.text.encrypt.bin.prod
+e5cd6c6af29929e2944c3a63e4074b6c94d5c2345103566253450d6fa0cb2492 9472 acr-gsp.data.encrypt.bin.prod
+98a233c71c6cb3191bff1c269850d3040654841830ce3a8952ee7a485f9ae77a 155648 gpmu_ucode_next_prod_image.bin
+aedb7b8db0ad98ac55f6c593075babb245299a56663e57fc85fd7410fdd38e93 76 gpmu_ucode_next_prod_desc.bin
+70e611a1b4be49c96a1c5d9311b485388057421576bd76fe5466816c2b0fdd82 2248 pmu_pkc_prod_sig.bin
+95243fbddb9cbc0a26528210cbd8676784d2fa87c4f34c3547373cddc62ceefe 272 fecs_encrypt_prod.bin
+2a42546ea510744d8a8df87116ba3b05ccb5eaf7dfadcaf66d6eee528ba33416 2248 fecs_pkc_sig_encrypt.bin
+800c86ab37a64f2ab246d15239e8b24f292618a7c978c9504cb8165f38ef526b 272 gpccs_encrypt_prod.bin
+09f1f52493b53bae4fa61cfb409e3ae7e92b60ad69192a9f44f861f390f27a51 2248 gpccs_pkc_sig_encrypt.bin

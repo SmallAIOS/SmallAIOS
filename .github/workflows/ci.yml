@@ -784,6 +784,10 @@ jobs:
             --no-default-features --features cooling-test,llm \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/llm.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,orin-gpu $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu.efi
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -859,6 +863,16 @@ jobs:
       - name: Show the logs of a failed cooling test
         if: failure()
         run: tail -n 40 cooling-logs/*.log
+      # orin-ga10b-compute-v1
+      - name: First look at the GPU, with one failure per boot
+        if: success() || failure()
+        run: scripts/test-orin-gpu.sh build/gpu.efi gpu-logs
+      - name: Show the logs of a failed GPU test
+        if: failure()
+        run: tail -n 40 gpu-logs/*.log
+      - name: The report from L4T and the copy of the firmware files
+        if: success() || failure()
+        run: scripts/test-orin-gpu-baseline.sh
       - name: Boot screen, compared pixel by pixel
         if: success() || failure()
         run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny

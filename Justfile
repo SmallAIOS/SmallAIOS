@@ -79,6 +79,13 @@ build-kernel-uefi:
 build-kernel-uefi-llm:
     RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
 
+# The same kernel with the first look at the Orin's GPU (orin-ga10b-compute-v1).
+# It touches the GPU only if `\gpu\step.txt` on the stick says so: see "First
+# look at the GPU" in docs/jetson-orin-uefi-boot.md. Output: build/smallaios-gpu.efi
+build-kernel-uefi-gpu:
+    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu {{build_std}}
+    mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu.efi
+
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
 # override via `SIZE_MB=N`. Output: `build/smallaios-jetson-usb.img`.
