@@ -183,6 +183,13 @@ copy huge && sed -i -E 's/("num_hidden_layers":) 2,/\1 1024,/; s/("hidden_size":
     "$work/from-huge/config.json" && sums huge "$work/sums-huge"
 copy over && head -c 17000000 /dev/zero | tr '\0' ' ' >> "$work/from-over/tokenizer.json" && sums over "$work/sums-over"
 
+# prompt <name> <command that writes prompt.txt>...
+prompt() { local name=$1; shift; copy "$name"; "$@" > "$work/from-$name/prompt.txt"; }
+prompt own printf '\357\273\277 hi there\r\n'
+prompt empty printf ' \r\n'
+prompt utf16 printf '\377\376h\000i\000'
+prompt odd printf 'h\303\251 \033[2J\n[tick]'
+prompt long python3 -c 'print("hi there " * 300)'
 end='Highest temperature'
 boot plain  "$model" 60 "$end" &
 boot orin   "$model" 60 "$end" 40250,40250,40250,50000,40250 llm-slow &
@@ -204,8 +211,24 @@ boot long-header "$work/from-long-header" 60 "$end" &
 boot stack       "$model" 20 "$end" "" llm-stack &
 wait
 
+boot own   "$work/from-own" 60 "$end" &
+boot empty "$work/from-empty" 60 "$end" &
+boot utf16 "$work/from-utf16" 60 "$end" &
+boot odd   "$work/from-odd" 60 "$end" &
+boot long  "$work/from-long" 60 "$end" &
+wait
+
 tiny=$fixtures/granite-tiny/reference.json
-has plain 'End of answer' 'Highest temperature: not known' 'heartbeat' && same plain "$tiny" 1000
+# The recorded prompt is "hi there", so all of these must give its answer.
+has own 'prompt.txt: 8 bytes used$' 'Prompt: hi there$' 'End of answer' && same own "$tiny" 1000
+has empty 'prompt.txt: empty; the usual question is asked' 'End of answer' && same empty "$tiny" 1000
+has utf16 'prompt.txt: not UTF-8 text; the usual question is asked' 'End of answer' && same utf16 "$tiny" 1000
+has odd 'prompt.txt: 15 bytes used$' 'Prompt: h\? \?\[2J\?\[tick\]$' 'End of answer' 'heartbeat' '!^\[tick\]$' '!PANIC'
+has long 'prompt.txt: 2000 bytes used, the rest is cut off' 'Prompt: hi there' \
+    'only its first [0-9]+ bytes are used' 'End of answer' 'heartbeat' '!PANIC'
+tokens=$(sed -nE 's/^\[llm\]  Prompt: ([0-9]+) tokens in .*/\1/p' "$logs/long.log")
+[ "${tokens:-0}" -gt 32 ] && [ "$tokens" -le 48 ] || fail long "$tokens tokens, not close to 48"
+has plain 'prompt.txt: none' 'End of answer' 'Highest temperature: not known' 'heartbeat' && same plain "$tiny" 1000
 has orin 'Work is accepted' 'End of answer' 'Highest temperature: 50\.0 C' 'heartbeat .*work=accepted' && same orin "$tiny" 1000
 grep -aqE '^\[llm\] > ' "$logs/orin.log" || fail orin "no heartbeat in the middle of the answer"
 # 20 ms before every operator are part of the measured time.
@@ -230,4 +253,4 @@ has hot 'Work is accepted' 'WARNING: all work stops, too-hot' 'Answer ended earl
     'Highest temperature: 96\.0 C' 'heartbeat .*work=too-hot' '!End of answer'
 
 [ ! -e "$work/failed" ] || exit 1
-echo "PASS: language model, 15 boots"
+echo "PASS: language model, 20 boots"

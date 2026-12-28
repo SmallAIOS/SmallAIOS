@@ -145,7 +145,13 @@ impl Screen {
     }
 
     unsafe fn draw(&self, picture: &Picture) -> Result<Layout, Failure> {
-        let layout = Layout::new(self.width, self.height, picture)
+        // A kernel that answers prompts needs room for them.
+        let arrange = if cfg!(feature = "llm") {
+            Layout::with_talk
+        } else {
+            Layout::new
+        };
+        let layout = arrange(self.width, self.height, picture)
             .ok_or(Failure::Size(self.width, self.height))?;
         unsafe { self.fill(BACKGROUND)? };
         // SAFETY: only `picture` below comes here, and it runs once.

@@ -74,6 +74,37 @@ fn is_plain(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// Name of the file with the owner's own prompt. It is not in the list, so
+/// that it can be changed with any editor.
+pub const PROMPT: &str = "prompt.txt";
+/// Most bytes of it that are used.
+pub const MAX_PROMPT: usize = 2000;
+
+/// The prompt in a file of which `bytes` are the first `MAX_PROMPT + 1` bytes
+/// or all, and whether it was cut.
+pub fn prompt(bytes: &[u8]) -> Result<(&str, bool), &'static str> {
+    // Written by some editors in front of UTF-8.
+    let whole = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let is_cut = bytes.len() > MAX_PROMPT;
+    let kept = &whole[..whole.len().min(MAX_PROMPT)];
+    let text = match core::str::from_utf8(kept) {
+        Ok(text) => text,
+        // The cut may go through a character.
+        Err(e) if is_cut && e.error_len().is_none() => {
+            core::str::from_utf8(&kept[..e.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return Err("not UTF-8 text"),
+    };
+    // UTF-16 without a mark in front, or no text file at all.
+    if text.contains('\0') {
+        return Err("not UTF-8 text");
+    }
+    match text.trim() {
+        "" => Err("empty"),
+        text => Ok((text, is_cut)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -130,6 +161,44 @@ mod tests {
             );
         }
         assert!(parse(&[0xFF; 70], &mut [NONE; MAX_FILES]).is_err());
+    }
+
+    #[test]
+    fn reads_a_prompt_from_any_editor() {
+        for (bytes, expected) in [
+            (&b"Who are you?"[..], Ok(("Who are you?", false))),
+            (
+                b"\xEF\xBB\xBF Hi\r\nthere \r\n\n",
+                Ok(("Hi\r\nthere", false)),
+            ),
+            (
+                "Où est Zürich? 東京".as_bytes(),
+                Ok(("Où est Zürich? 東京", false)),
+            ),
+            (b"", Err("empty")),
+            (b" \r\n\t", Err("empty")),
+            (b"\xEF\xBB\xBF", Err("empty")),
+            // UTF-16 with and without a mark, and Latin-1.
+            (b"\xFF\xFEH\0i\0", Err("not UTF-8 text")),
+            (b"H\0i\0", Err("not UTF-8 text")),
+            (b"Z\xFCrich", Err("not UTF-8 text")),
+            // Half a character at the end of a file that is not cut.
+            (b"Z\xC3", Err("not UTF-8 text")),
+        ] {
+            assert_eq!(prompt(bytes), expected, "{bytes:?}");
+        }
+        let most = "x".repeat(MAX_PROMPT);
+        assert_eq!(prompt(most.as_bytes()), Ok((&most[..], false)));
+        let more = format!("{most}y");
+        assert_eq!(prompt(more.as_bytes()), Ok((&most[..], true)));
+        for wide in ["é", "東", "😀"] {
+            for before in 0..4 {
+                let text = "x".repeat(before) + &wide.repeat(MAX_PROMPT);
+                let (kept, cut) = prompt(&text.as_bytes()[..MAX_PROMPT + 1]).unwrap();
+                assert!(cut && text.starts_with(kept));
+                assert!(kept.len() + wide.len() > MAX_PROMPT);
+            }
+        }
     }
 
     #[test]

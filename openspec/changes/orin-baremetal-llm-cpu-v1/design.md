@@ -58,7 +58,9 @@ The page allocator keeps its tables for 1 GiB, and the heap uses no more than th
 The allocator for small objects had room for 1 MiB of each size. A tokenizer has about 100,000 strings, and after the first 1 MiB each would have taken a page of its own, never given back. Its slabs are now linked through their headers, with no limit on their number, and allocating and freeing take constant time.
 
 ### 5. The first demonstration takes its prompt from a file
-`prompt.txt` on the stick, or the reference prompt. This needs no new hardware code. Typing over serial needs the receiving half of the serial driver, which does not exist.
+`prompt.txt` on the stick, or the reference prompt. This needs no new hardware code. The file is not in the manifest, so that any editor can change it. Its first 2,000 bytes are used, and fewer if that would be more than 512 tokens or three quarters of what the model can hold. An empty file, or one that is not UTF-8, means the reference prompt, and serial says so.
+
+Prompt, answer and speed also go to the screen, into an area of their own below the live panel. The logo is smaller in such a build to make room. Typing over serial needs the receiving half of the serial driver, which does not exist.
 
 ### 6. Generation runs in the main flow, with the monitor at every operator
 The work gate already calls the temperature check between operators. The same hook prints the heartbeat and refreshes the panel. Generation runs once after boot, then the idle loop.

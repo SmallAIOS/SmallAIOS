@@ -19,6 +19,8 @@ use smallaios_kernel::screen::framebuffer::{
 };
 use smallaios_kernel::screen::panel::{Facts, Fan, Panel, Status};
 use smallaios_kernel::screen::picture::Layout;
+#[cfg(feature = "llm")]
+use smallaios_kernel::screen::talk::{Talk, Voice};
 use smallaios_kernel::screen::{Surface, Tile};
 use smallaios_kernel::thermal::{Reading, Rotation, Unknown};
 use smallaios_kernel::work_gate;
@@ -36,6 +38,9 @@ struct Display {
 static mut DISPLAY: Option<Display> = None;
 /// For [`refresh`] alone.
 static mut PANEL: Option<Panel> = None;
+/// For [`talk`] alone.
+#[cfg(feature = "llm")]
+static mut TALK: Option<Talk> = None;
 /// While a store to display memory may be under way.
 static WRITING: AtomicBool = AtomicBool::new(false);
 /// Whether the fan did not turn when it was last shown.
@@ -74,6 +79,10 @@ pub fn start() {
         DISPLAY = Some(display);
         PANEL = Some(Panel::new(layout));
     }
+    #[cfg(feature = "llm")]
+    unsafe {
+        TALK = Talk::new(layout)
+    };
     // Should the first write hang the chip, this is the last line.
     uart::puts(">> [scrn] First write to display memory\n");
     uart::flush();
@@ -192,6 +201,25 @@ pub fn refresh(uptime_s: u64) {
     panel.update(&facts, buffer, |tile| display.put(tile));
     #[cfg(feature = "cooling-test")]
     test::after_refresh();
+}
+
+/// Add to the prompt and answer on the screen. Does nothing without a live
+/// panel. Never from an interrupt handler, and not from [`refresh`].
+#[cfg(feature = "llm")]
+pub fn talk(voice: Voice, text: &str) {
+    let talk = &raw mut TALK;
+    // SAFETY: set once by `start`. Only this function uses it, it is not
+    // called from interrupt handlers, and it does not call itself.
+    let (display, talk) = unsafe { (DISPLAY, &mut *talk) };
+    let (Some(display), Some(talk)) = (display, talk) else {
+        return;
+    };
+    let buffer = &raw mut boot_screen::TILE;
+    // SAFETY: the picture is done, `refresh` does not run now, and `stopped`
+    // never returns to us.
+    let buffer = unsafe { &mut *buffer };
+    talk.write(voice, text);
+    talk.update(buffer, |tile| display.put(tile));
 }
 
 /// Say on the screen that this kernel has ended. The very last thing to do:

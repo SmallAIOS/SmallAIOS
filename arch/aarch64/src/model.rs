@@ -56,6 +56,50 @@ pub fn files() -> &'static [(&'static str, Bytes)] {
     &all.files[..all.count]
 }
 
+/// The owner's prompt, if there is one, and whether it was cut.
+#[cfg(feature = "llm")]
+pub fn prompt() -> Option<(&'static str, bool)> {
+    // SAFETY: written only by `load`, before anything calls this.
+    unsafe { PROMPT }
+}
+
+#[cfg(feature = "llm")]
+static mut PROMPT: Option<(&str, bool)> = None;
+
+/// Look for the owner's prompt. Whatever is wrong with it, the model stays.
+#[cfg(feature = "llm")]
+unsafe fn read_prompt(directory: &Opened) {
+    use model_files::MAX_PROMPT;
+    static mut TEXT: [u8; MAX_PROMPT + 1] = [0; MAX_PROMPT + 1];
+    say(&[&model_files::PROMPT]);
+    let file = match unsafe { directory.open(model_files::PROMPT) } {
+        Ok(file) => file,
+        Err(Status::NOT_FOUND) => return uart::puts(": none, so the usual question is asked\n"),
+        Err(status) => {
+            uart::puts(": opening failed, status=0x");
+            uart::put_hex(status.0 as u64);
+            return uart::puts("; the usual question is asked\n");
+        }
+    };
+    let text = &raw mut TEXT;
+    // SAFETY: used only here, once; shared from here on.
+    let read = unsafe { file.read(&mut *text) };
+    // SAFETY: as above, and `read` gives no more than the length.
+    let result = match read {
+        Ok(length) => model_files::prompt(unsafe { &(&*text)[..length] }),
+        Err(_) => Err("reading failed"),
+    };
+    match result {
+        Ok((prompt, cut)) => {
+            // SAFETY: nothing reads it yet.
+            unsafe { PROMPT = Some((prompt, cut)) };
+            put(&[&": ", &(prompt.len() as u64), &" bytes used"]);
+            uart::puts(if cut { ", the rest is cut off\n" } else { "\n" });
+        }
+        Err(why) => put(&[&": ", &why, &"; the usual question is asked\n"]),
+    }
+}
+
 enum Failure {
     /// Nothing there, and nothing wrong with that.
     NoModel,
@@ -312,6 +356,10 @@ unsafe fn load_files(
         }
     }
     all.count = count;
+    #[cfg(feature = "llm")]
+    unsafe {
+        read_prompt(&directory)
+    };
     Ok(total)
 }
 

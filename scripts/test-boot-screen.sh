@@ -114,6 +114,10 @@ boot() {
     sed -i 's/\r$//' "$log"
 }
 
+# With `llm`, the picture has room for a prompt and its answer.
+talk=()
+[ -z "$model" ] || { : > "$work/nothing-said"; talk=(--talk "$work/nothing-said"); }
+
 failed=0
 fail() { echo "FAIL $1: $2"; failed=1; }
 
@@ -137,7 +141,7 @@ shows() {
     version=$(sed -nE 's/^  SmallAIOS ([0-9][^ ]*)$/\1/p' "$log")
     [ -z "${2:-}" ] || [ "$size" = "$2" ] || fail "$name" "screen is '$size', not '$2'"
     # shellcheck disable=SC2086 # two numbers
-    "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
+    "$picture" "${talk[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
         Machine linux,dummy-virt Status starting '' '' '' '' '' '' > "$logs/$name-expected.ppm" ||
         { fail "$name" "no expected picture"; return; }
     if cmp -s "$logs/$name.ppm" "$logs/$name-expected.ppm"; then
@@ -176,7 +180,7 @@ panel() {
             case $fan in full*) fan="full, unchecked" ;; esac
         fi
         # shellcheck disable=SC2086 # two numbers
-        "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
+        "$picture" "${talk[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
             Machine linux,dummy-virt Status "$state" Uptime "0:00:$(printf %02d "$beat")" \
             Temperature "$temperature" Fan "$fan" > "$work/$name.ppm"
         if cmp -s "$logs/$shot.ppm" "$work/$name.ppm"; then
@@ -281,11 +285,23 @@ refused wrong 'device tree and graphics service disagree about the line length' 
 
 boots=16
 if [ -n "$model" ]; then
-    boots=17
-    boot answer ramfb screen-uncached,llm-tiny,llm-slow 'heartbeat 3 ' 'heartbeat 5 ' "$good"
+    boots=18
+    boot answer ramfb screen-uncached,llm-tiny,llm-slow none 'Highest temperature' "$good" &
+    boot refuse ramfb screen-uncached,llm-tiny none 'heartbeat 4 ' "$good" 90000 &
+    wait
     in_order answer 'Live panel on' '^\[llm\]  Prompt: ' 'heartbeat 3 ' '^\[llm\] [|>] ' 'heartbeat 5 '
-    panel answer answer - '3|4'
-    panel answer answer-later - '5|6'
+    # What serial says, the screen must show: prompt, answer and speed.
+    answer=$(sed -n '/End of answer/,$p' "$logs/answer.log" | sed -n 's/^\[llm\] | //p' | head -1)
+    rate=$(sed -nE 's/.* steps in .* ms, ([0-9.]+) tokens.*/\1/p' "$logs/answer.log")
+    ms=$(sed -nE 's/^\[llm\]  Prompt: [0-9]+ tokens in ([0-9]+) ms.*/\1/p' "$logs/answer.log")
+    [ -n "$answer" ] && [ -n "$rate" ] && [ -n "$ms" ] || fail answer "no complete answer on serial"
+    printf 'k> hi there\nm%s\nk%s tokens/s, on 1 core. The prompt took %d.%d s\n' "$answer" "$rate" \
+        $((ms / 1000)) $((ms % 1000 / 100)) > "$work/said"
+    talk=(--talk "$work/said")
+    beat=$(sed -nE '/Highest temperature/q; s/^\[tick\] heartbeat ([0-9]+) .*/\1/p' "$logs/answer.log" | tail -1)
+    panel answer answer-later - "$beat|$((beat + 1))"
+    printf 'k\nkNo answer: refused, too-hot\n' > "$work/said"
+    panel refuse refuse-later - '4|5'
 fi
 
 [ $failed = 0 ] || exit 1

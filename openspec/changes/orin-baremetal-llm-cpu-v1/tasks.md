@@ -22,8 +22,8 @@
 
 ## 4. Demonstration on the board
 
-- [ ] 4.1 Show prompt, answer and speed on the screen; verify with tests at every edge of the area and with a QEMU screen comparison
-- [ ] 4.2 Take the prompt from `prompt.txt`; verify with an empty, a too long and a non-ASCII file
+- [x] 4.1 Show prompt, answer and speed on the screen; verify with tests at every edge of the area and with a QEMU screen comparison
+- [x] 4.2 Take the prompt from `prompt.txt`; verify with an empty, a too long and a non-ASCII file
 - [x] 4.3 On the board, attended: Granite 350M answers the reference prompt correctly with no Linux present; record speed, longest operator, temperature and memory in `docs/benchmarks` (2026-12-28: reference answer; 2.40 tokens/s prompt, 1.69 tokens/s answer, longest gap 162 ms, 35.8 °C)
 - [ ] 4.4 Write the steps to repeat the demonstration; verify the owner can follow them alone
 

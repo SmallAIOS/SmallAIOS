@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_kernel::mem::{global::global_allocator, PAGE_SIZE_4K};
 use smallaios_kernel::sched::timer::read_cntfrq;
+use smallaios_kernel::screen::talk::Voice;
 use smallaios_kernel::work_gate::{self, Reason};
 use smallaios_onnx_rt::llm::report::{Foreign, Rate, Speed};
 use smallaios_onnx_rt::llm::{
@@ -39,7 +40,8 @@ use crate::{heat, model, tick, uart};
 /// The prompt whose answer is recorded in
 /// `onnx-rt/tests/fixtures/granite-4.0-350m/reference.json`.
 const PROMPT: &str = "What is the capital of France?";
-/// Longest prompt, in tokens, with what the chat format adds.
+/// Longest prompt, in tokens, with what the chat format adds. An own prompt
+/// is cut to fit.
 const MAX_PROMPT: usize = 512;
 /// Longest answer, in tokens.
 const MAX_TOKENS: usize = 128;
@@ -79,6 +81,14 @@ macro_rules! say {
         uart::puts("[llm]  ");
         let _ = writeln!(Console, $($arg)*);
     }};
+}
+
+/// On the screen, if there is a live panel.
+fn show(voice: Voice, text: &str) {
+    #[cfg(feature = "boot-screen")]
+    crate::live_panel::talk(voice, text);
+    #[cfg(not(feature = "boot-screen"))]
+    let _ = (voice, text);
 }
 
 /// Before every operator, and between the steps of loading.
@@ -187,7 +197,9 @@ fn heap_needed(tokenizer: usize, config: &GraniteConfig) -> Option<usize> {
         .checked_add(48 * 1024 * 1024)
 }
 
+/// The conversation, and the longest answer to it.
 fn messages() -> (Vec<ChatMessage>, usize) {
+    let own = model::prompt().map(|(text, _)| text);
     // The recorded conversation of the tiny test model, which knows only a
     // few characters and 64 positions.
     #[cfg(feature = "cooling-test")]
@@ -195,12 +207,13 @@ fn messages() -> (Vec<ChatMessage>, usize) {
         return (
             vec![
                 ChatMessage::new(ChatRole::System, "be brief."),
-                ChatMessage::new(ChatRole::User, "hi there"),
+                ChatMessage::new(ChatRole::User, own.unwrap_or("hi there")),
             ],
             8,
         );
     }
-    (vec![ChatMessage::new(ChatRole::User, PROMPT)], MAX_TOKENS)
+    let prompt = own.unwrap_or(PROMPT);
+    (vec![ChatMessage::new(ChatRole::User, prompt)], MAX_TOKENS)
 }
 
 fn answer() -> Result<(), Failure> {
@@ -268,10 +281,33 @@ fn answer() -> Result<(), Failure> {
     );
     let loading = longest_absence();
 
-    let (messages, max_tokens) = messages();
-    let prompt = PromptTemplate::builtin(TemplateKind::Granite).encode(&tokenizer, &messages);
+    let (mut messages, max_tokens) = messages();
+    let template = PromptTemplate::builtin(TemplateKind::Granite);
+    let mut prompt = template.encode(&tokenizer, &messages);
+    // Some of the model's positions must be left for the answer.
+    let most = MAX_PROMPT.min(session.max_positions() / 4 * 3);
+    let mut cut = model::prompt().is_some_and(|(_, cut)| cut);
+    while prompt.len() > most {
+        boundary()?;
+        let Some(last) = messages.last_mut().filter(|m| !m.content.is_empty()) else {
+            break;
+        };
+        let shorter = last.content.floor_char_boundary(last.content.len() / 4 * 3);
+        last.content.truncate(shorter);
+        cut = true;
+        prompt = template.encode(&tokenizer, &messages);
+    }
     if let Some(last) = messages.last() {
-        say!("Prompt: {}", last.content);
+        say!("Prompt: {}", Foreign(&last.content));
+        if cut {
+            say!(
+                "The prompt was too long: only its first {} bytes are used",
+                last.content.len()
+            );
+        }
+        show(Voice::Kernel, "> ");
+        show(Voice::Kernel, &last.content);
+        show(Voice::Kernel, "\n");
     }
     say!("Prompt tokens: {prompt:?}");
     if prompt.len() > MAX_PROMPT {
@@ -296,6 +332,7 @@ fn answer() -> Result<(), Failure> {
         &config,
         &mut |piece| {
             uart::answer(piece);
+            show(Voice::Model, piece);
             true
         },
     )?;
@@ -330,20 +367,34 @@ fn answer() -> Result<(), Failure> {
         speed.milliseconds(loading),
         speed.milliseconds(longest_absence())
     );
+    show(
+        Voice::Kernel,
+        &alloc::format!(
+            "\n{} tokens/s, on 1 core. The prompt took {}.{} s",
+            Rate(speed.step_rate()),
+            speed.prompt_ms() / 1000,
+            speed.prompt_ms() % 1000 / 100
+        ),
+    );
     Ok(())
 }
 
 fn say_end(failure: &Failure) {
-    match failure {
-        Failure::Refused(reason) => say!("No answer: refused, {}", reason.name()),
-        Failure::Stopped(reason) => say!("Answer ended early: stopped, {}", reason.name()),
-        Failure::NoMemory { needed, free } => say!(
+    let text = match failure {
+        Failure::Refused(reason) => alloc::format!("No answer: refused, {}", reason.name()),
+        Failure::Stopped(reason) => {
+            alloc::format!("Answer ended early: stopped, {}", reason.name())
+        }
+        Failure::NoMemory { needed, free } => alloc::format!(
             "No answer: needs {} MiB of heap, {} MiB are free",
             needed >> 20,
             free >> 20
         ),
-        Failure::Other(why) => say!("No answer: {}", Foreign(why)),
-    }
+        Failure::Other(why) => alloc::format!("No answer: {}", Foreign(why)),
+    };
+    say!("{text}");
+    show(Voice::Kernel, "\n");
+    show(Voice::Kernel, &text);
 }
 
 extern "C" fn on_own_stack() {
