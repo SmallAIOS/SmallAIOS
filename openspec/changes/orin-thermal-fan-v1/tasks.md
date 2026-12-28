@@ -40,8 +40,8 @@ Every board step needs someone present until group 6 is done. Groups run in orde
 - [x] 4.4 Give the scheduler a "work allowed" check and a stop at the next operator boundary; verify with host tests that refused and stopped work reports heat as the reason and does not resume by itself
 - [x] 4.5 Add the memory-only check in the timer interrupt; verify in QEMU that an operator that never yields leads to power-off within 31 seconds, and that a normal run never triggers it
 - [ ] 4.6 On the board, compare the first reading with the one taken before the handover; verify they differ by no more than 3 °C, and that readings rise under a CPU loop and fall afterwards
-- [ ] 4.7 On the board, use a build with limits lowered to the idle temperature (one core hardly warms the chip with the fan at full speed: 0.4 °C, measured 2026-12-27); verify warn, stop and power-off happen in order without heating the board
-- [ ] 4.8 Make readings fail on purpose in a test build; verify the 3-second and 30-second behaviour on the board
+- [x] 4.7 On the board, use a build with limits lowered to the idle temperature (one core hardly warms the chip with the fan at full speed: 0.4 °C, measured 2026-12-27); verify warn, stop and power-off happen in order without heating the board
+- [x] 4.8 Make readings fail on purpose in a test build; verify the 3-second and 30-second behaviour on the board
 
 ## 5. Rotation check
 
