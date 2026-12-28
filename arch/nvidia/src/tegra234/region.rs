@@ -79,7 +79,16 @@ pub struct Region {
     layout: Layout,
     /// How much of the region was handed out, from its start.
     used: u64,
+    /// Until it was taken.
+    start: Option<OneStart>,
 }
+
+/// The right to start NVIDIA's signed loader (ACR), which runs once in a power
+/// cycle. It is here because the region is what exists once in a boot, however
+/// often the steps are done; so there is no second start, whatever became of
+/// the first.
+#[derive(Debug)]
+pub struct OneStart(());
 
 /// A part of the region that belongs to one use.
 #[derive(Debug)]
@@ -237,7 +246,40 @@ impl Region {
                 }
             }
         }
-        Self { layout, used: 0 }
+        Self {
+            layout,
+            used: 0,
+            start: Some(OneStart(())),
+        }
+    }
+
+    /// The first caller gets it, and nobody after that.
+    pub(super) const fn take_start(&mut self) -> Option<OneStart> {
+        self.start.take()
+    }
+
+    /// The memory behind all that was handed out. It is nobody's, so it stays
+    /// zero.
+    pub(super) const fn rest(&self) -> Ours {
+        let left = SIZE - self.used;
+        let watched = regs::WATCHED_MIB * MIB;
+        Ours {
+            start: self.layout.base + self.used,
+            length: if left < watched { left } else { watched },
+        }
+    }
+
+    /// Address of the first byte there that is not zero, as the CPU sees it:
+    /// clean and invalidate it first.
+    pub(super) fn rest_change(&self) -> Option<u64> {
+        let Ours { start, length } = self.rest();
+        let view = View {
+            start: start as *const u8,
+            length: length as usize,
+            memory: PhantomData,
+        };
+        let changed = view.not_zero(0..view.length)?;
+        Some(start + changed as u64)
     }
 
     /// The first byte of the region.
@@ -304,6 +346,7 @@ const _: () = {
     impl<T: Clone> Single<u8> for T {}
     let () = <Region as Single<_>>::YES;
     let () = <Piece as Single<_>>::YES;
+    let () = <OneStart as Single<_>>::YES;
     assert!(!core::mem::needs_drop::<Region>() && !core::mem::needs_drop::<Piece>());
 };
 
@@ -322,6 +365,21 @@ pub(super) mod tests {
         let layout = Layout::new(start + shift, ASK, u64::MAX).unwrap();
         // SAFETY: inside `memory`, which nothing else uses.
         (unsafe { Region::prepare(layout) }, memory)
+    }
+
+    /// Lend a new region, on memory of [`Low`] that is used again later. `work`
+    /// must not keep the region.
+    #[cfg(unix)]
+    pub fn lend<T>(work: impl FnOnce(Region) -> T) -> T {
+        extern crate std;
+        use std::sync::Mutex;
+        static FREE: Mutex<Vec<Low>> = Mutex::new(Vec::new());
+        let free = FREE.lock().unwrap().pop();
+        let low = free.unwrap_or_else(Low::new);
+        // SAFETY: whoever had this memory before has dropped its region.
+        let result = work(unsafe { low.region() });
+        FREE.lock().unwrap().push(low);
+        result
     }
 
     /// Memory of this process below the limit, where the real region lies, so
@@ -469,7 +527,11 @@ pub(super) mod tests {
     #[test]
     fn pieces_never_overlap_and_end_with_the_region() {
         let layout = Layout::new(FREE, ASK, regs::REGION_BELOW).unwrap();
-        let mut region = Region { layout, used: 0 };
+        let mut region = Region {
+            layout,
+            used: 0,
+            start: None,
+        };
         let mut end = region.base();
         for (bytes, align) in [(1, PAGE), (PAGE, PAGE), (5000, 1 << 17), (PAGE, ALIGN)] {
             let piece = region.take(bytes, align).unwrap();

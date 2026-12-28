@@ -13,8 +13,12 @@
 //! print nothing: before a group of them the step calls [`Going::next`], with
 //! a line that names the whole group.
 
+use core::fmt;
+
+use super::acr_files::LoaderPart;
+use super::acr_walk::Walked;
 use super::netlist::RegisterList;
-use super::region::Piece;
+use super::region::{OneStart, Piece};
 use super::regs::{self, Register, Use};
 use super::steps::{Board, Failure, Going};
 
@@ -51,6 +55,59 @@ pub(super) fn answered(register: Register, value: u32) -> Result<u32, Failure> {
     Ok(value)
 }
 
+/// How a long wait went.
+#[derive(Debug, Default)]
+pub(super) struct Waited {
+    /// The last one that was no error answer.
+    pub value: Option<u32>,
+    /// Microseconds.
+    took: u64,
+    /// The limit had passed, or the wait was ended.
+    late: bool,
+    /// How many error answers came, the first and the last.
+    errors: u32,
+    first: u32,
+    last: u32,
+    /// Why it was ended.
+    pub stopped: Option<Failure>,
+}
+
+impl Waited {
+    fn take(&mut self, register: Register, value: u32) {
+        match answered(register, value) {
+            Ok(value) => self.value = Some(value),
+            Err(_) => {
+                if self.errors == 0 {
+                    self.first = value;
+                }
+                self.last = value;
+                self.errors += 1;
+            }
+        }
+    }
+}
+
+impl fmt::Display for Waited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.value {
+            Some(value) => write!(f, "{value:#x}")?,
+            None => f.write_str("nothing")?,
+        }
+        write!(f, " after {} us", self.took)?;
+        if self.late {
+            f.write_str(", LATE: read once more after the end of the wait")?;
+        }
+        if self.errors > 0 {
+            write!(
+                f,
+                ", {} error answers, first {:#010x}, last {:#010x}",
+                self.errors, self.first, self.last
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// How a register takes the address of a page. `None` if it takes none, or
 /// not one so high.
 fn page_value(form: Use, address: u64) -> Option<u32> {
@@ -60,7 +117,7 @@ fn page_value(form: Use, address: u64) -> Option<u32> {
             address >> regs::DEBUG_PAGE_SHIFT << regs::DEBUG_PAGE_FIELD
                 | u64::from(regs::DEBUG_PAGE_IN_MEMORY)
         }
-        Use::Read | Use::Write | Use::Both => return None,
+        _ => return None,
     };
     u32::try_from(value).ok()
 }
@@ -91,6 +148,15 @@ impl<R: Registers> Window<R> {
             registers: self.registers,
             list: regs::STEP_3,
             lists: true,
+        }
+    }
+
+    /// The same with what step 4 may touch.
+    pub(super) fn for_step_4(self) -> Self {
+        Self {
+            registers: self.registers,
+            list: regs::STEP_4,
+            lists: false,
         }
     }
 
@@ -215,6 +281,38 @@ impl<R: Registers> Window<R> {
         self.read_quietly(register)
     }
 
+    /// Wait for something that a core in the GPU does. While such a core is
+    /// locked or busy, a read may give an error answer: that means "not yet",
+    /// and **no bit of it is ever looked at**, or many of them would read as a
+    /// success. Looks at the temperature on the way. After the end there is one
+    /// more look, so that what came at the last moment is not lost.
+    pub(super) fn wait_patiently<B: Board<Registers = R>>(
+        &mut self,
+        register: Register,
+        done: impl Fn(u32) -> bool,
+        limit_ms: u64,
+        going: &mut Going<'_, B>,
+    ) -> Result<Waited, Failure> {
+        let mut waited = Waited::default();
+        let start = going.board.now();
+        while going.since(start) < limit_ms * 1000 && waited.stopped.is_none() {
+            // At most 50 ms at a time.
+            for _ in 0..regs::CLEARING_ROUNDS {
+                waited.take(register, self.read_unjudged(register)?);
+                if waited.value.is_some_and(&done) {
+                    waited.took = going.since(start);
+                    return Ok(waited);
+                }
+                going.pause(regs::ROUND_US);
+            }
+            waited.stopped = going.check().err();
+        }
+        waited.late = true;
+        waited.take(register, self.read_unjudged(register)?);
+        waited.took = going.since(start);
+        Ok(waited)
+    }
+
     pub(super) fn read_quietly(&mut self, register: Register) -> Result<u32, Failure> {
         answered(register, self.read_unjudged(register)?)
     }
@@ -242,6 +340,46 @@ impl<R: Registers> Window<R> {
         self.registers.write(register.offset(), value);
         self.must_read(register, u32::MAX, value)?;
         Ok(value)
+    }
+
+    /// A write in a form of its own, for the methods below.
+    fn write_as(&mut self, form: Use, register: Register, value: u32) -> Result<(), Failure> {
+        self.look_up(register, register.allowed() == form)?;
+        self.registers.write(register.offset(), value);
+        Ok(())
+    }
+
+    /// Tell ACR where its descriptor is. Only a checked image has one, so ACR
+    /// gets no other address.
+    pub(super) fn hand_over(&mut self, image: &Walked) -> Result<(), Failure> {
+        let address = image.descriptor();
+        let [low, high] = [address as u32, (address >> 32) as u32];
+        self.write_as(Use::LoaderLow, regs::GSP_MAILBOX_0, low)?;
+        self.write_as(Use::LoaderHigh, regs::GSP_MAILBOX_1, high)?;
+        self.must_read(regs::GSP_MAILBOX_0, u32::MAX, low)?;
+        self.must_read(regs::GSP_MAILBOX_1, u32::MAX, high)
+    }
+
+    /// Write a checked file into a memory of the GSP: `place` says where with
+    /// the bits of `how`, `port` takes the words.
+    pub(super) fn load(
+        &mut self,
+        [place, port]: [Register; 2],
+        how: u32,
+        start: u32,
+        file: &LoaderPart<'_>,
+    ) -> Result<(), Failure> {
+        self.write_as(Use::LoadPlace, place, how | start)?;
+        for word in file.words() {
+            self.write_as(Use::LoadPort, port, word)?;
+        }
+        Ok(())
+    }
+
+    /// Start NVIDIA's signed loader on the GSP. There is one [`OneStart`] in a
+    /// boot, and this takes it.
+    pub(super) fn start(&mut self, _: OneStart, _: &Walked) -> Result<(), Failure> {
+        self.write_as(Use::Start, regs::GSP_CPU, regs::CORE_START)
     }
 
     /// A register that must have kept what was written to it.
@@ -296,7 +434,7 @@ mod tests {
         }
         assert_eq!(page_value(Use::FlushPage, 1 << 40), None);
         assert_eq!(page_value(Use::DebugPage, 1 << 40), None);
-        for form in [Use::Read, Use::Write, Use::Both] {
+        for form in [Use::Read, Use::Write, Use::Both, Use::LoaderLow, Use::Start] {
             assert_eq!(page_value(form, 0x8020_0000), None);
         }
     }

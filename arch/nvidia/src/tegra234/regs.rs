@@ -42,6 +42,8 @@ smallaios_kernel::sourced! {
     REGION_MIB: u64 = 64;
     REGION_ALIGN_MIB: u64 = 2;
     GUARD_MIB: u64 = 1;
+    /// How much of what nobody was given is looked at after signed firmware ran.
+    WATCHED_MIB: u64 = 4;
     /// Nothing of it lies at or above this address.
     REGION_BELOW: u64 = 0x2_8000_0000;
 
@@ -204,6 +206,72 @@ smallaios_kernel::sourced! {
     LOADER_ARGUMENTS: u32 = 1;
     /// In ACR's own.
     ACR_REGIONS: u32 = 1;
+
+    /// Written to [`MEMORY_FLUSH`] and [`CACHE_FLUSH`]. Done when both bits
+    /// read 0.
+    FLUSH_GO: u32 = 1;
+    FLUSH_BUSY: u32 = 3;
+    FLUSH_ROUNDS: u32 = 2000;
+    FLUSH_ROUND_US: u64 = 5;
+
+    /// For [`GSP_RESET`]. The PMU's has the same bit.
+    GSP_HOLD: u32 = 1;
+    GSP_RELEASE: u32 = 0;
+    GSP_HOLD_US: u64 = 10;
+    PMU_HELD_BIT: u32 = 0;
+    /// In [`GSP_STATE`] and [`PMU_STATE`]: a chip for debugging, memories
+    /// still being cleared, registers locked.
+    CORE_DEBUG_BIT: u32 = 3;
+    CORE_CLEARING_BIT: u32 = 12;
+    CORE_LOCKED_BIT: u32 = 13;
+    /// In [`GSP_SIZES`]: memory for code, then for data, in units of 256
+    /// bytes.
+    CORE_SIZE_MASK: u32 = 0x1ff;
+    CORE_DATA_SIZE_SHIFT: u32 = 9;
+    CORE_SIZE_UNIT: u32 = 256;
+
+    /// For [`GSP_BOOT_CONFIG`]: a program for the RISC-V core that is in its
+    /// memories already.
+    BOOT_LOADED: u32 = 0x11;
+    /// For [`GSP_CODE_PLACE`] and [`GSP_DATA_PLACE`]: go on after each word;
+    /// the code is signed. And where the place itself is.
+    PLACE_GOES_ON: u32 = 0x100_0000;
+    PLACE_SIGNED: u32 = 0x1000_0000;
+    PLACE_MASK: u32 = 0xff_fffc;
+
+    /// In [`GSP_CPU`], and the PMU's.
+    CORE_START: u32 = 1;
+    CORE_HALTED_BIT: u32 = 4;
+    /// In [`GSP_BOOT_RESULT`], and the PMU's. Any other value: not yet.
+    BOOT_RESULT_MASK: u32 = 3;
+    BOOT_FAILED: u32 = 2;
+    BOOT_PASSED: u32 = 3;
+    /// Longest waits for the GSP: cleared memories, boot ROM, halt.
+    GSP_CLEARING_MS: u64 = 100;
+    GSP_BOOT_MS: u64 = 1000;
+    GSP_HALT_MS: u64 = 3000;
+
+    /// What ACR leaves in [`GSP_MAILBOX_0`] if it fails: a signature it does
+    /// not accept, a register it could not reach, its watchdog, an exception.
+    ACR_SIGNATURE: u32 = 0x0b;
+    ACR_REGISTER: u32 = 0x1b;
+    ACR_WATCHDOG: u32 = 0x66;
+    ACR_EXCEPTION: u32 = 0x84;
+
+    /// In [`GSP_ECC`]: errors that could not be corrected, and in
+    /// [`PMU_BUS_ERROR`]: any error.
+    GSP_ECC_ERRORS: u32 = 0x3b00;
+    PMU_BUS_ERRORS: u32 = 0xc000_000f;
+    /// How many of [`GSP_DMA`] we look at.
+    GSP_DMA_SLOTS: u32 = 5;
+    /// In each: which memory (0 the GPU's own, 1 through the CPU's
+    /// caches, 2 beside them), and that addresses are physical.
+    DMA_TARGET_MASK: u32 = 3;
+    DMA_PHYSICAL_BIT: u32 = 2;
+    /// In [`GSP_BUS_ERROR_STATE`] and [`FAULT_INFO`]: there was one.
+    ERROR_VALID_BIT: u32 = 31;
+    /// In [`FAULT_SOURCE_LOW`].
+    FAULT_ENGINE_MASK: u32 = 0x1ff;
 }
 
 /// First and last address of some registers.
@@ -329,6 +397,10 @@ pub enum Unit {
     Graphics,
     Fecs,
     Gpccs,
+    Gsp,
+    Pmu,
+    Cache,
+    Clocks,
 }
 
 impl Unit {
@@ -348,6 +420,10 @@ impl Unit {
             Self::Graphics => "graphics engine",
             Self::Fecs => "FECS",
             Self::Gpccs => "GPCCS",
+            Self::Gsp => "GSP",
+            Self::Pmu => "PMU",
+            Self::Cache => "GPU cache",
+            Self::Clocks => "time stamps",
         }
     }
 }
@@ -362,6 +438,17 @@ pub enum Use {
     /// in one of two forms.
     FlushPage,
     DebugPage,
+    /// Read, and written only with one half of the address of what ACR gets,
+    /// after that was checked.
+    LoaderLow,
+    LoaderHigh,
+    /// Read, and written only together with [`Use::LoadPort`]: where in a
+    /// core's memory the next word goes.
+    LoadPlace,
+    /// Takes a checked file, word by word.
+    LoadPort,
+    /// Read, and written once in a boot, to start the signed loader.
+    Start,
 }
 
 /// A register, or a row of them that differ only in their number. The fields
@@ -386,7 +473,7 @@ impl Register {
         self.unit
     }
     pub const fn may_read(&self) -> bool {
-        !matches!(self.allowed, Use::Write)
+        !matches!(self.allowed, Use::Write | Use::LoadPort)
     }
     pub const fn may_write(&self) -> bool {
         matches!(self.allowed, Use::Write | Use::Both)
@@ -498,6 +585,50 @@ registers! {
     REFUSED_SYS_CODE: Ring, Read, "refusal code, system part" = 0x12212c;
     REFUSED_GPC0_ADDRESS: Ring, Read, "refused address, GPC 0" = 0x124120;
     REFUSED_GPC0_CODE: Ring, Read, "refusal code, GPC 0" = 0x12412c;
+
+    // From step 4 on.
+    GSP_RISCV_ON: Fuses, Read, "fuse GSP has a RISC-V core" = 0x820afc;
+    GSP_FALCON_OFF: Fuses, Read, "fuse GSP has no falcon core" = 0x820b1c;
+    PMU_RESET: Pmu, Read, "PMU reset" = 0x10a3c0;
+    PMU_STATE: Pmu, Read, "PMU state" = 0x10a0f4;
+    PMU_CPU: Pmu, Read, "PMU core" = 0x10b388;
+    PMU_BOOT_RESULT: Pmu, Read, "PMU boot ROM result" = 0x10b65c;
+    PMU_BUS_ERROR: Pmu, Read, "PMU bus error" = 0x10a7b0;
+    PMU_BUS_ERROR_FECS: Pmu, Read, "PMU bus error, by the ring" = 0x10a988;
+    PMU_BUS_ERROR_HOST: Pmu, Read, "PMU bus error, by the host" = 0x10a990;
+    /// Wait for the GPU's own writes to reach its cache; write that cache to
+    /// memory.
+    MEMORY_FLUSH: Cache, Both, "memory flush" = 0x070000;
+    CACHE_FLUSH: Cache, Both, "flush of the GPU's cache" = 0x070010;
+    GSP_RESET: Gsp, Write, "GSP reset" = 0x1103c0;
+    GSP_STATE: Gsp, Read, "GSP state" = 0x1100f4;
+    GSP_SIZES: Gsp, Read, "sizes of the GSP's memories" = 0x110108;
+    /// The address of ACR's descriptor, then what ACR has to say.
+    GSP_MAILBOX_0: Gsp, LoaderLow, "GSP mailbox 0" = 0x110040;
+    GSP_MAILBOX_1: Gsp, LoaderHigh, "GSP mailbox 1" = 0x110044;
+    GSP_BOOT_CONFIG: Gsp, Both, "GSP boot configuration" = 0x111668;
+    GSP_CODE_PLACE: Gsp, LoadPlace, "place in the GSP's code memory" = 0x110180;
+    GSP_CODE: Gsp, LoadPort, "the GSP's code memory" = 0x110184;
+    GSP_DATA_PLACE: Gsp, LoadPlace, "place in the GSP's data memory" = 0x1101c0;
+    GSP_DATA: Gsp, LoadPort, "the GSP's data memory" = 0x1101c4;
+    GSP_CPU: Gsp, Start, "GSP core" = 0x111388;
+    GSP_BOOT_RESULT: Gsp, Read, "GSP boot ROM result" = 0x11165c;
+    GSP_ECC: Gsp, Read, "memory errors of the GSP" = 0x110878;
+    // The rest only tells more about a failure.
+    GSP_INTERRUPTS: Gsp, Read, "GSP interrupts" = 0x110008;
+    GSP_INTERRUPT_MASK: Gsp, Read, "GSP interrupt mask" = 0x111528;
+    GSP_INTERRUPT_TARGET: Gsp, Read, "GSP interrupt target" = 0x11152c;
+    GSP_BUS_ERROR_ADDRESS: Gsp, Read, "GSP bus error, address" = 0x110168;
+    GSP_BUS_ERROR_STATE: Gsp, Read, "GSP bus error, state" = 0x11016c;
+    GSP_DMA: Gsp, Read, "GSP memory access" = 0x110600, GSP_DMA_SLOTS;
+    FAULT_ADDRESS_LOW: MemoryUnit, Read, "memory fault, address low" = 0x100e4c;
+    FAULT_ADDRESS_HIGH: MemoryUnit, Read, "memory fault, address high" = 0x100e50;
+    FAULT_SOURCE_LOW: MemoryUnit, Read, "memory fault, source low" = 0x100e54;
+    FAULT_SOURCE_HIGH: MemoryUnit, Read, "memory fault, source high" = 0x100e58;
+    FAULT_INFO: MemoryUnit, Read, "memory fault, information" = 0x100e5c;
+    FAULT_STATE: MemoryUnit, Read, "memory fault, state" = 0x100e60;
+    CACHE_SETTINGS: Cache, Read, "cache settings" = 0x17e39c;
+    TIME_STAMPS: Clocks, Read, "time stamp control" = 0x00cc8c;
 }
 
 /// All that step 2 may touch.
@@ -542,6 +673,61 @@ pub const STEP_3: &[Register] = &[
     GPCCS_MEMORY,
     GR_CHANNEL_ACCESS,
     GR_STATUS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
+];
+
+/// All that step 4 may touch.
+pub const STEP_4: &[Register] = &[
+    WPR1_START,
+    WPR1_END,
+    GSP_RISCV_ON,
+    GSP_FALCON_OFF,
+    PMU_RESET,
+    PMU_STATE,
+    PMU_CPU,
+    PMU_BOOT_RESULT,
+    PMU_BUS_ERROR,
+    PMU_BUS_ERROR_FECS,
+    PMU_BUS_ERROR_HOST,
+    MEMORY_FLUSH,
+    CACHE_FLUSH,
+    GSP_RESET,
+    GSP_STATE,
+    GSP_SIZES,
+    GSP_MAILBOX_0,
+    GSP_MAILBOX_1,
+    GSP_BOOT_CONFIG,
+    GSP_CODE_PLACE,
+    GSP_CODE,
+    GSP_DATA_PLACE,
+    GSP_DATA,
+    GSP_CPU,
+    GSP_BOOT_RESULT,
+    GSP_ECC,
+    GSP_INTERRUPTS,
+    GSP_INTERRUPT_MASK,
+    GSP_INTERRUPT_TARGET,
+    GSP_BUS_ERROR_ADDRESS,
+    GSP_BUS_ERROR_STATE,
+    GSP_DMA,
+    FAULT_ADDRESS_LOW,
+    FAULT_ADDRESS_HIGH,
+    FAULT_SOURCE_LOW,
+    FAULT_SOURCE_HIGH,
+    FAULT_INFO,
+    FAULT_STATE,
+    CACHE_SETTINGS,
+    TIME_STAMPS,
+    UNITS_ON,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    BUS_ERRORS,
     FENCE_SYS,
     FENCE_GPCS,
     REFUSED_SYS_ADDRESS,

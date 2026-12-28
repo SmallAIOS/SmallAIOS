@@ -89,6 +89,7 @@ L4T 36.4.7 on the same board, the same day, reported `gpc_fs_mask` 1 and `tpc_fs
 | Its alignment | 2 MiB | our choice, design decision 7 | | `REGION_ALIGN_MIB` 2 |
 | Guard band on each side, at least | 1 MiB | our choice, design decision 7 | 0x27bc01000 to 0x280000000 with the guards, both unchanged | `GUARD_MIB` 1 |
 | Address that nothing of it reaches | 0x280000000 | our choice, design decision 7: nobody has shown the GPU above it | | `REGION_BELOW` 0x280000000 |
+| Memory behind the last piece that is checked to be still zero after signed firmware ran | 4 MiB | our choice | | `WATCHED_MIB` 4 |
 
 ## GPU registers, step 3
 
@@ -261,17 +262,51 @@ All other words of it are 0 (`acr/nvgpu_acr_interface.h:544` to `:616`, `acr/acr
 
 Plain addresses, not shifted and without extra bits (`acr/nvgpu_acr_interface.h:653` to `:688`, `:752` to `:792`; `acr/acr_sw_ga10b.c:205` to `:350`; `hal/mm/gmmu/gmmu_gv11b_fusa.c:35`).
 
-## GPU registers, steps 4 to 8
+## GPU registers, step 4
+
+Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose; NVIDIA's own is beside it. Our board has not run this step. "both" are the two projects, on Nano boards. No register of the PMU is written, and none of clocks, fuses or voltage.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Fuses: the GSP has a RISC-V core; it has no falcon core | 0x820afc, must not be 0; 0x820b1c, only printed | `hw/hw_fuse_ga10b.h:133`, `:131` | | `GSP_RISCV_ON` 0x820afc, `GSP_FALCON_OFF` 0x820b1c |
+| PMU reset | 0x10a3c0, bit 0: held. Read only | `hw/hw_pwr_ga10b.h:264` to `:266`; `hal/pmu/pmu_gv11b_fusa.c:262` to `:276` | see "The PMU before ACR" below | `PMU_RESET` 0x10a3c0, `PMU_HELD_BIT` 0 |
+| PMU state | 0x10a0f4 | `hw/hw_pwr_ga10b.h:115` to `:117` | `ewokos` | `PMU_STATE` 0x10a0f4 |
+| PMU core, boot ROM result | 0x10b388, 0x10b65c: the PMU's RISC-V base 0x10b000 and the offsets of the GSP | `hw/hw_pwr_ga10b.h:62`; `hw/hw_priscv_ga10b.h:62`, `:65` | `ewokos` | `PMU_CPU` 0x10b388, `PMU_BOOT_RESULT` 0x10b65c |
+| PMU bus error | 0x10a7b0, bits 0xc000000f. NVIDIA looks at it while it waits for ACR | `hw/hw_pwr_ga10b.h:214` to `:220` | | `PMU_BUS_ERROR` 0x10a7b0, `PMU_BUS_ERRORS` 0xc000000f |
+| PMU bus error by the ring, by the host | 0x10a988, 0x10a990. Only for the report | `hw/hw_pwr_ga10b.h:212`, `:213` | | `PMU_BUS_ERROR_FECS` 0x10a988, `PMU_BUS_ERROR_HOST` 0x10a990 |
+| Memory flush: the GPU's writes reach its cache | 0x70000 := 1, done when the bits 3 are 0 | `hw/hw_flush_ga10b.h:80` to `:85`; `hal/mm/cache/flush_gk20a_fusa.c:34` to `:104` | `slm-os` after launches: below 10 µs | `MEMORY_FLUSH` 0x70000, `FLUSH_GO` 1, `FLUSH_BUSY` 3 |
+| Flush of the GPU's cache to memory | 0x70010, the same bits. Between two memory flushes | `hw/hw_flush_ga10b.h:68` to `:73`; `hal/mm/cache/flush_gk20a_fusa.c:163` to `:211`; order: `hal/mm/cache/flush_gv11b_fusa.c:30` | | `CACHE_FLUSH` 0x70010 |
+| Limit of both, ours | 2000 times 5 µs. NVIDIA: 100 and 2000 times 5 µs | same | | `FLUSH_ROUNDS` 2000, `FLUSH_ROUND_US` 5 |
+| GSP reset | 0x1103c0: 1 holds, 0 releases, 10 µs between | `hw/hw_pgsp_ga10b.h:64` to `:66`; `hal/gsp/gsp_ga10b.c:54` to `:59` | both | `GSP_RESET` 0x1103c0, `GSP_HOLD` 1, `GSP_RELEASE` 0, `GSP_HOLD_US` 10 |
+| GSP state | 0x1100f4: bit 3 chip for debugging, bit 12 memories being cleared, bit 13 locked. The PMU's has the same bits | `hw/hw_pgsp_ga10b.h:127`; `hw/hw_falcon_ga10b.h:120` to `:124`; `hw/hw_pwr_ga10b.h:115` to `:117` | both | `GSP_STATE` 0x1100f4, `CORE_DEBUG_BIT` 3, `CORE_CLEARING_BIT` 12, `CORE_LOCKED_BIT` 13 |
+| Limit until its memories are cleared, ours | 100 ms. NVIDIA 1 ms | `common/falcon/falcon.c:149` to `:185` | `slm-os` 100 ms | `GSP_CLEARING_MS` 100 |
+| Sizes of its memories | 0x110108: code bits 0x1ff, data the same from bit 9 on, in units of 256 bytes | `hw/hw_falcon_ga10b.h:95` to `:97`; `hal/falcon/falcon_gk20a_fusa.c:98` to `:115` | `slm-os` | `GSP_SIZES` 0x110108, `CORE_SIZE_MASK` 0x1ff, `CORE_DATA_SIZE_SHIFT` 9, `CORE_SIZE_UNIT` 256 |
+| Mailboxes: address of ACR's descriptor, low and high half; then ACR's report | 0x110040, 0x110044 | `hw/hw_falcon_ga10b.h:70`, `:71`; `common/riscv/riscv.c:78` to `:82` | both | `GSP_MAILBOX_0` 0x110040, `GSP_MAILBOX_1` 0x110044 |
+| Boot configuration | 0x111668 := 0x11 | `hw/hw_priscv_ga10b.h:69`; `hal/falcon/falcon_ga10b_fusa.c:54` to `:56` | both | `GSP_BOOT_CONFIG` 0x111668, `BOOT_LOADED` 0x11 |
+| Port to the memory for code | place 0x110180, words 0x110184 | `hw/hw_falcon_ga10b.h:80` to `:86`; `hal/falcon/falcon_gk20a_fusa.c:311` to `:341` | both | `GSP_CODE_PLACE` 0x110180, `GSP_CODE` 0x110184 |
+| Port to the memory for data | place 0x1101c0, words 0x1101c4 | `hw/hw_falcon_ga10b.h:110` to `:116`; `hal/falcon/falcon_gk20a_fusa.c:185` to `:219` | both | `GSP_DATA_PLACE` 0x1101c0, `GSP_DATA` 0x1101c4 |
+| Bits of a place | go on after each word 0x1000000, signed code 0x10000000, the place itself 0xfffffc. Data from 0, the manifest at the end of the memory | same; `common/riscv/riscv.c:101` | both | `PLACE_GOES_ON` 0x1000000, `PLACE_SIGNED` 0x10000000, `PLACE_MASK` 0xfffffc |
+| GSP core | 0x111388: write 1 to start, bit 4 halted | `hw/hw_priscv_ga10b.h:62` to `:64`; `hal/falcon/falcon_ga10b_fusa.c:59` to `:72` | both | `GSP_CPU` 0x111388, `CORE_START` 1, `CORE_HALTED_BIT` 4 |
+| Boot ROM result | 0x11165c, bits 3: 2 failed, 3 passed, else not yet | `hw/hw_priscv_ga10b.h:65` to `:68`; `common/falcon/falcon.c:187` to `:236` | both | `GSP_BOOT_RESULT` 0x11165c, `BOOT_RESULT_MASK` 3, `BOOT_FAILED` 2, `BOOT_PASSED` 3 |
+| Limits for boot ROM and halt, ours | 1000 ms and 3000 ms. NVIDIA 100 ms each | `common/falcon/falcon.c:90` to `:117`, `:187` to `:236`; `common/acr/acr_priv.h:113` | `slm-os` 5 s and 10 s | `GSP_BOOT_MS` 1000, `GSP_HALT_MS` 3000 |
+| ACR's error codes in mailbox 0; 0 is success | 0x0b signature refused, then mailbox 1 has the program's number; 0x1b a register it could not reach; 0x66 its time ran out; 0x84 exception | `common/acr/acr_priv.h:113` to `:121`; `common/acr/acr_bootstrap.c:62` to `:85` | `ewokos` saw 0x1b when ACR ran twice | `ACR_SIGNATURE` 0x0b, `ACR_REGISTER` 0x1b, `ACR_WATCHDOG` 0x66, `ACR_EXCEPTION` 0x84 |
+| Memory errors of the GSP | 0x110878, bits 0x3b00: code, data, lockstep, registers, exchange memory | `hw/hw_pgsp_ga10b.h:176` to `:181`; `hal/gsp/gsp_ga10b.c:115` to `:123` | | `GSP_ECC` 0x110878, `GSP_ECC_ERRORS` 0x3b00 |
+| How the GSP reaches memory, chosen by ACR | 0x110600 + 4 i, i below 5: bits 3 which memory, bit 2 physical. Printed, never judged | `hw/hw_pgsp_ga10b.h:108` to `:118` | | `GSP_DMA` 0x110600, `GSP_DMA_SLOTS` 5, `DMA_TARGET_MASK` 3, `DMA_PHYSICAL_BIT` 2 |
+| Only for the report: GSP interrupts, mask, target | 0x110008, 0x111528, 0x11152c | `hw/hw_pgsp_ga10b.h:67`, `:97`, `:98` | | `GSP_INTERRUPTS` 0x110008, `GSP_INTERRUPT_MASK` 0x111528, `GSP_INTERRUPT_TARGET` 0x11152c |
+| Only for the report: GSP bus error | 0x110168 address, 0x11016c state, valid if bit 31 is set | `hw/hw_pgsp_ga10b.h:171` to `:175` | | `GSP_BUS_ERROR_ADDRESS` 0x110168, `GSP_BUS_ERROR_STATE` 0x11016c, `ERROR_VALID_BIT` 31 |
+| Only for the report: memory fault | address 0x100e4c, 0x100e50; source 0x100e54, 0x100e58, engine in the bits 0x1ff; information 0x100e5c, valid if bit 31 is set; state 0x100e60 | `hw/hw_fb_ga10b.h:228` to `:260` | | `FAULT_ADDRESS_LOW` 0x100e4c, `FAULT_ADDRESS_HIGH` 0x100e50, `FAULT_SOURCE_LOW` 0x100e54, `FAULT_SOURCE_HIGH` 0x100e58, `FAULT_ENGINE_MASK` 0x1ff, `FAULT_INFO` 0x100e5c, `FAULT_STATE` 0x100e60 |
+| Only for the report: cache settings, time stamp control. NVIDIA writes both before ACR, we do not | 0x17e39c, 0xcc8c | `hw/hw_ltc_ga10b.h:343`; `hw/hw_smcarb_ga10b.h:85` | | `CACHE_SETTINGS` 0x17e39c, `TIME_STAMPS` 0xcc8c |
+
+**The PMU before ACR.** NVIDIA's driver does nothing to it on this path. `nvgpu_pmu_early_init` (`common/pmu/pmu.c:234`) only sets up memory of the driver. The reset, `nvgpu_pmu_reset` (`common/pmu/pmu.c:175`), writes 0x10a3c0 and is reached from two places: the start of an unsigned PMU program (`common/pmu/fw/fw_ns_bootstrap.c:59`), and the start of a signed one on discrete GPUs, after ACR (`common/pmu/pmu_rtos_init.c:388`). So no source asks for a write to the PMU before ACR, and ours has none. NVIDIA takes for granted that the PMU is out of reset and does not say so. We look, and do not start ACR if it is not.
+
+## GPU registers, steps 5 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.
 
 | Constant | Value | Primary | Step |
 |---|---|---|---|
-| GSP core base, RISC-V base, reset | 0x110000, 0x111000, 0x1103c0 | `hw/hw_pgsp_ga10b.h:63`, `:62`, `:64` | 4 |
-| GSP lockdown state | 0x1100f4 bit 13 | `hw/hw_pgsp_ga10b.h:127`; `hw/hw_falcon_ga10b.h:123` | 4 |
-| Mailboxes 0 and 1 | base + 0x40, + 0x44 | `hw/hw_falcon_ga10b.h:70`, `:71` | 4, 5 |
-| RISC-V control, boot result, boot configuration | base + 0x388, + 0x65c, + 0x668 | `hw/hw_priscv_ga10b.h:62`, `:65`, `:69` | 4, 5 |
-| Boot result: pass, fail | low bits 3, 2 | `hw/hw_priscv_ga10b.h:68`, `:67` | 4 |
+| Mailboxes 0 and 1 of the PMU | base + 0x40, + 0x44 | `hw/hw_falcon_ga10b.h:70`, `:71` | 5 |
+| RISC-V control, boot result, boot configuration of the PMU | base + 0x388, + 0x65c, + 0x668 | `hw/hw_priscv_ga10b.h:62`, `:65`, `:69` | 5 |
 | PMU mailbox 1, lockdown state, reset | 0x10a044, 0x10a0f4, 0x10a3c0 | `hw/hw_pwr_ga10b.h:108`, `:115`, `:264` | 5 |
 | PMU log ring read position | 0x10a83c | `hw/hw_pwr_ga10b.h:162`, queue 7; `ewokos` notes | 5 |
 | PMU address prefix | 0x8060000000000000 | both projects | 5 |
@@ -279,7 +314,7 @@ Known now, each to be checked again when the code for its step is written. The r
 | FECS control, mailbox | 0x409130, 0x409800 | `hw/hw_gr_ga10b.h:472`, `:571` | 5 |
 | Page table entry bits: valid 1, memory type 6, volatile 8, read-only 0x40 | | `hw/hw_gmmu_ga10b.h` | 6 |
 | Page table invalidate | 0x100cb8, 0x100cbc | `hw/hw_fb_ga10b.h:77`, `:81` | 6 |
-| GPU cache: flush, invalidate, flush dirty | 0x70000, 0x70004, 0x70010 | `hw/hw_flush_ga10b.h:80`, `:62`, `:68` | flush 4, all 6 |
+| GPU cache: invalidate. The two flushes are step 4's | 0x70004 | `hw/hw_flush_ga10b.h:62` | 6 |
 | Cache management bits, only after ACR | 0x17e2b4 | `common/init/nvgpu_init.c:979` | 5 |
 | Channel memory: instance block 4 KB, fixed part 512 B | | `hw/hw_ram_ga10b.h:116`, `:117` | 6 |
 | Doorbell | 0xb80000 + 0x30090 | `hw/hw_func_ga10b.h:62`, `:63` | 6 |

@@ -247,6 +247,8 @@ fn numbers_are_only_where_they_are_compared() {
     let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/tegra234");
     let tests = [
         "acr_reference.rs",
+        "acr_simulator.rs",
+        "acr_tests.rs",
         "prepare_tests.rs",
         "regs.rs",
         "simulator.rs",
@@ -272,8 +274,8 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 13,
-        "access, acr_files, acr_image, acr_walk, firmware, lines, mod, netlist, node, prepare, \
+        looked_at, 14,
+        "access, acr, acr_files, acr_image, acr_walk, firmware, lines, mod, netlist, node, prepare, \
          region, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.

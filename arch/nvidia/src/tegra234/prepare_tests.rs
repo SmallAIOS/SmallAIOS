@@ -6,14 +6,14 @@
 extern crate std;
 
 use alloc::{format, string::String, vec, vec::Vec};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Window};
 use super::netlist::tests::{entries, entry, good, write};
 use super::netlist::Netlist;
-use super::region::{self, tests::Low};
+use super::region::{self, tests::lend};
 use super::regs::{self, Register};
 use super::simulator::Event::{
     self, Announced, Asked, Cleaned, Flushed, Mapped, Read, Said, Wrote,
@@ -36,17 +36,14 @@ fn go(change: impl FnOnce(&mut Orin)) -> (Orin, End) {
 
 /// The same to another step, and something to do with the board afterwards.
 fn go_to(limit: u32, change: impl FnOnce(&mut Orin), then: impl FnOnce(&mut Orin)) -> (Orin, End) {
-    static FREE: Mutex<Vec<Low>> = Mutex::new(Vec::new());
-    let free = FREE.lock().unwrap().pop();
-    let low = free.unwrap_or_else(Low::new);
-    // SAFETY: whoever had this memory before dropped its region below.
-    let mut board = Orin::ready(unsafe { low.region() }, file());
-    change(&mut board);
-    let end = run(&mut board, limit);
-    then(&mut board);
-    board.region = None;
-    FREE.lock().unwrap().push(low);
-    (board, end)
+    lend(|region| {
+        let mut board = Orin::ready(region, file());
+        change(&mut board);
+        let end = run(&mut board, limit);
+        then(&mut board);
+        board.region = None;
+        (board, end)
+    })
 }
 
 fn with(change: impl FnOnce(&mut Chip)) -> (Orin, End) {

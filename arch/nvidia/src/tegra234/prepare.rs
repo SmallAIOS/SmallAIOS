@@ -16,6 +16,7 @@
 //! in reset.
 
 use super::access::{answered, Registers, Window};
+use super::acr_walk::Bounds;
 use super::firmware;
 use super::netlist::{Netlist, RegisterList};
 use super::region::{Piece, PAGE};
@@ -35,14 +36,32 @@ struct Ready<R> {
     pages: [Piece; 3],
 }
 
+/// The GPU after step 3. Its three pages are not in here: it keeps them, and
+/// nobody else ever gets them.
+pub(super) struct Prepared<R> {
+    pub window: Window<R>,
+    pub netlist: Netlist<'static>,
+    pub wpr1: Bounds,
+}
+
 pub(super) fn prepare<B: Board>(
     board: &mut B,
     gpu: Identified<B::Registers>,
-) -> Result<(), (Failure, End)> {
+) -> Result<Prepared<B::Registers>, (Failure, End)> {
     let mut going = Going::new(board, STEP_3_MS);
     let going = &mut going;
-    let ready = check(going, gpu).map_err(|why| (why, End::RunOn))?;
-    change(going, ready).map_err(|why| (why, STATE_UNKNOWN))
+    let wpr1 = gpu.wpr1;
+    let Ready {
+        mut window,
+        netlist,
+        pages,
+    } = check(going, gpu).map_err(|why| (why, End::RunOn))?;
+    change(going, &mut window, &netlist, &pages).map_err(|why| (why, STATE_UNKNOWN))?;
+    Ok(Prepared {
+        window,
+        netlist,
+        wpr1,
+    })
 }
 
 /// Everything before the first write.
@@ -222,14 +241,12 @@ fn look<B: Board>(
 }
 
 /// Everything from the first write on. The line about that is out already.
-fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Result<(), Failure> {
-    let Ready {
-        mut window,
-        netlist,
-        pages,
-    } = ready;
-    let window = &mut window;
-
+fn change<B: Board>(
+    going: &mut Going<'_, B>,
+    window: &mut Window<B::Registers>,
+    netlist: &Netlist<'_>,
+    pages: &[Piece; 3],
+) -> Result<(), Failure> {
     going.board.changes_now();
     window.write_quietly(regs::BUS_ERRORS_ON, regs::BUS_ERROR_KINDS)?;
     let kinds = window.read_quietly(regs::BUS_ERRORS_ON)?;
@@ -243,7 +260,7 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
     }
 
     going.next(format_args!("give the memory unit its three pages"))?;
-    let [flush, write, read] = &pages;
+    let [flush, write, read] = pages;
     let values = [
         window.give_page(regs::FLUSH_PAGE, flush)?,
         window.give_page(regs::DEBUG_WRITE_PAGE, write)?,
@@ -266,7 +283,7 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
     // Nobody knows whether the reset itself leaves a flag, the GPC's end of
     // the ring was in it. So whatever is there now is only told, and cleared.
     // A fault of the ring is told again at the end.
-    let left = refused(window, going, &netlist)?;
+    let left = refused(window, going, &netlist.lists)?;
     let fault = left.as_ref().map_or(0, |r| r.ring & regs::RING_FAULTS);
     going.board.say(format_args!(
         "after the reset: {}",
@@ -300,7 +317,7 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
                 window.write_entry(list, entry)?;
             }
         }
-        let refused = refused(window, going, &netlist)?;
+        let refused = refused(window, going, &netlist.lists)?;
         going.board.say(format_args!(
             "list {id}: {count} written, refused: {}",
             if refused.is_some() { "yes" } else { "no" }
@@ -333,7 +350,7 @@ fn change<B: Board>(going: &mut Going<'_, B>, ready: Ready<B::Registers>) -> Res
         "memory cleared after {} us and {} us, idle after {idle} us",
         cleared[0], cleared[1]
     ));
-    any |= no_ring_fault(refused(window, going, &netlist)?)?;
+    any |= no_ring_fault(refused(window, going, &netlist.lists)?)?;
     going.board.say(format_args!(
         "in all {} writes from the lists, refused: {}",
         netlist.count(),
@@ -422,7 +439,7 @@ fn wait_until_idle<B: Board>(
 
 /// Whether there was a refusal. A fault of the ring itself ends the step at
 /// once: then no write is sure to arrive.
-fn no_ring_fault(refused: Option<Refused>) -> Result<bool, Failure> {
+pub(super) fn no_ring_fault(refused: Option<Refused>) -> Result<bool, Failure> {
     match refused {
         Some(Refused { ring }) if ring & regs::RING_FAULTS != 0 => Err(Failure::RingFault(ring)),
         other => Ok(other.is_some()),
@@ -439,7 +456,7 @@ fn flags<R: Registers>(window: &mut Window<R>) -> Result<[u32; 3], Failure> {
 }
 
 /// Flags were set, and are cleared.
-struct Refused {
+pub(super) struct Refused {
     /// The ring's own status.
     ring: u32,
 }
@@ -448,11 +465,11 @@ struct Refused {
 /// each part of the GPU and not a count, and it stays set until it is
 /// acknowledged. So this prints what is known, clears the flags and makes sure
 /// that they are clear: otherwise the next refusal could not be seen, and the
-/// step ends.
-fn refused<B: Board>(
+/// step ends. `lists` are those that were being written.
+pub(super) fn refused<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
-    netlist: &Netlist<'_>,
+    lists: &[RegisterList<'_>],
 ) -> Result<Option<Refused>, Failure> {
     going.next(format_args!(
         "read the fences {:#08x} and {:#08x}, then the error flags",
@@ -487,8 +504,7 @@ fn refused<B: Board>(
         // The code looks like "no such register". That is what it is for.
         let address = window.read_unjudged(address)?;
         let code = window.read_unjudged(code)?;
-        let from = netlist
-            .lists
+        let from = lists
             .iter()
             .find_map(|list| Some((list.id(), list.position(address)?)));
         match from {
@@ -496,7 +512,8 @@ fn refused<B: Board>(
                 "{part} refused {address:#x}, code {code:#010x}: list {list}, entry {entry}"
             )),
             None => going.board.say(format_args!(
-                "{part} refused {address:#x}, code {code:#010x}: in no list"
+                "{part} refused {address:#x}, code {code:#010x}{}",
+                if lists.is_empty() { "" } else { ": in no list" }
             )),
         }
     }

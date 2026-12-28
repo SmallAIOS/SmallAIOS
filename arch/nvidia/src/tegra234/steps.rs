@@ -3,7 +3,7 @@
 
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
-//! `prepare.rs`.
+//! `prepare.rs`, step 4 in `acr.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -16,15 +16,20 @@ use smallaios_kernel::tegra234::gpu;
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers, Window};
+use super::acr;
+use super::acr_files;
+use super::acr_walk::{Bounds, Wrong};
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
-use super::prepare;
+use super::prepare::{self, Prepared};
 use super::region::{Ours, Region};
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 3;
+pub const LAST_STEP: u32 = 4;
 
+/// The first one that runs signed firmware.
+const FIRST_SIGNED_STEP: u32 = 4;
 const COUNTDOWN_SECONDS: u64 = 20;
 const STEP_1_MS: u64 = 2000;
 const STEP_2_MS: u64 = 3000;
@@ -159,6 +164,31 @@ pub enum Failure {
     FlagsStay([u32; 3]),
     RingFault(u32),
     WritesRefused,
+    /// A firmware file of the signed loader.
+    Files(acr_files::Refusal),
+    /// The image for the signed loader: making it, and the check of it.
+    Build(&'static str),
+    Image(Wrong),
+    /// The bounds of the protected memory as they are now.
+    ProtectedMoved(u64, u64),
+    /// Reset and state of the PMU.
+    PmuAway(u32, u32),
+    /// Why the signed loader is not started, or did not pass.
+    Loader(&'static str),
+    LoadRefused,
+    /// A core did not get there: its last value that was one, and the limit in
+    /// milliseconds.
+    NeverThere(Register, Option<u32>, u64),
+    /// The boot ROM's result.
+    BootRom(u32),
+    /// The signed loader's error code, and what it says about it.
+    Acr(u32, u32),
+    /// Memory errors of the GSP, now and before the start.
+    GspMemory(u32, u32),
+    /// The PMU's bus error, now and before the start.
+    PmuBusError(u32, u32),
+    /// Address of the first changed byte in memory that nobody was given.
+    RestChanged(u64),
 }
 
 impl fmt::Display for Failure {
@@ -302,6 +332,73 @@ impl fmt::Display for Failure {
             Self::WritesRefused => {
                 f.write_str("the GPU refused a write or had a bus error: see 'refused: yes' above")
             }
+            Self::Files(why) => write!(f, "the firmware file {why}"),
+            Self::Build(why) => write!(f, "the image for the signed loader cannot be made: {why}"),
+            Self::Image(wrong) => write!(f, "the image for the signed loader is wrong: {wrong}"),
+            Self::ProtectedMoved(start, end) => write!(
+                f,
+                "the protected memory is now at {start:#x} to {end:#x}, and was elsewhere in step 2"
+            ),
+            Self::PmuAway(reset, state) => write!(
+                f,
+                "the PMU is in reset or does not answer (reset {reset:#x}, state {state:#x}). The \
+                 signed loader needs it and was not started"
+            ),
+            Self::Loader(why) => write!(f, "the signed loader: {why}"),
+            Self::LoadRefused => f.write_str(
+                "the GPU refused a write while the signed loader was handed over: see 'ERROR \
+                 FLAGS' above. It was not started",
+            ),
+            Self::NeverThere(register, last, limit) => {
+                write!(
+                    f,
+                    "{} at {:#08x} did not get there in {limit} ms: ",
+                    register.name(),
+                    register.offset()
+                )?;
+                match last {
+                    Some(value) => write!(f, "its last value is {value:#x}")?,
+                    None => f.write_str("it gave only error answers")?,
+                }
+                f.write_str(". A program that was started may still be running")
+            }
+            Self::BootRom(result) => write!(
+                f,
+                "the boot ROM did not accept the signed loader, result {result:#x}"
+            ),
+            Self::Acr(code, about) => {
+                write!(f, "the signed loader reports error {code:#x}: ")?;
+                match code {
+                    regs::ACR_SIGNATURE => {
+                        f.write_str("it does not accept the signature of ")?;
+                        match about {
+                            regs::ID_PMU => f.write_str("the PMU's program"),
+                            regs::ID_FECS => f.write_str("FECS's program"),
+                            regs::ID_GPCCS => f.write_str("GPCCS's program"),
+                            other => write!(f, "an unknown program, {other:#x}"),
+                        }
+                    }
+                    regs::ACR_REGISTER => f.write_str(
+                        "it could not reach a register. After a real cold start this points to \
+                         the PMU, else it has run before in this power cycle",
+                    ),
+                    regs::ACR_WATCHDOG => f.write_str("its time ran out"),
+                    regs::ACR_EXCEPTION => f.write_str("it crashed"),
+                    _ => write!(f, "unknown, about {about:#x}"),
+                }
+            }
+            Self::GspMemory(now, before) => write!(
+                f,
+                "memory errors in the GSP, {now:#x}, and {before:#x} before the start"
+            ),
+            Self::PmuBusError(now, before) => write!(
+                f,
+                "the PMU had a bus error, {now:#x}, and {before:#x} before the start"
+            ),
+            Self::RestChanged(address) => write!(
+                f,
+                "memory that nobody was given has changed, first at {address:#x}"
+            ),
         }
     }
 }
@@ -447,38 +544,59 @@ pub enum End {
     SwitchOff(&'static str),
 }
 
-const STRAY_WRITE: End = End::SwitchOff("a write outside the GPU's memory");
+pub(super) const STRAY_WRITE: End = End::SwitchOff("a write outside the GPU's memory");
 pub(super) const STATE_UNKNOWN: End =
     End::SwitchOff("a GPU step failed after it had changed the GPU");
+
+/// The same, and what the GPU wrote did not come out of its cache: nobody can
+/// look for it.
+pub(super) const MEMORY_UNKNOWN: End =
+    End::SwitchOff("a GPU step failed, and what the GPU wrote is not known");
 
 /// The GPU after step 2.
 pub(super) struct Identified<R> {
     pub window: Window<R>,
     pub gpcs: u32,
+    /// The protected memory.
+    pub wpr1: Bounds,
+}
+
+/// How far the GPU is.
+enum Gpu<R> {
+    Untouched,
+    Identified(Identified<R>),
+    Prepared(Prepared<R>),
 }
 
 /// Do the steps up to `limit`, none after one that failed, and look at the
 /// guard bands after each. Call once, with work accepted.
 pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     let limit = limit.min(LAST_STEP);
-    let mut gpu = None;
+    let mut gpu = Gpu::Untouched;
     for step in 1..=limit {
         let run_on = |why| (why, End::RunOn);
-        let result = match (step, gpu.take()) {
+        let result = match (step, core::mem::replace(&mut gpu, Gpu::Untouched)) {
             (1, _) => look(board).map_err(run_on),
-            (_, None) => count_down(board)
+            (_, Gpu::Untouched) => count_down(board)
                 .and_then(|()| power_and_identify(board))
-                .map(|identified| gpu = Some(identified))
+                .map(|identified| gpu = Gpu::Identified(identified))
                 .map_err(run_on),
-            (_, Some(identified)) => prepare::prepare(board, identified),
+            (_, Gpu::Identified(identified)) => {
+                prepare::prepare(board, identified).map(|prepared| gpu = Gpu::Prepared(prepared))
+            }
+            (_, Gpu::Prepared(prepared)) => acr::load(board, prepared),
         };
         if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
         }
-        // Also after a failure.
-        if let Err(why) = check_guards(board) {
+        // Also after a failure, unless there is no telling.
+        let guards = match result {
+            Err((_, MEMORY_UNKNOWN)) => Ok(()),
+            _ => check_guards(board),
+        };
+        if let Err(why) = guards {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
-            board.flush();
+            warn_before_off(board, step);
             return STRAY_WRITE;
         }
         match result {
@@ -494,12 +612,22 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
                     "Nobody knows the GPU's state now. The board switches itself off. This is \
                      intended"
                 ));
-                board.flush();
+                warn_before_off(board, step);
                 return off;
             }
         }
     }
     End::RunOn
+}
+
+/// From step 4 on closed code may still be running when a step has failed.
+fn warn_before_off<B: Board>(board: &mut B, step: u32) {
+    if step >= FIRST_SIGNED_STEP {
+        board.say(format_args!(
+            "If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE"
+        ));
+    }
+    board.flush();
 }
 
 /// Whether anything was written beside the GPU's memory, looking at memory
@@ -718,7 +846,7 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers
     // The protected memory decides whether there is a way on, so it comes
     // first. The units may answer only after the graphics engine was reset,
     // which is for a later step.
-    check_protected_memory(&mut window, going)?;
+    let wpr1 = check_protected_memory(&mut window, going)?;
     let gpcs = 1 + u32::from(second_gpc);
     match window.read(regs::GPC0_UNITS, going) {
         Ok(units) => going.board.say(format_args!(
@@ -734,7 +862,7 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers
     going.board.say(format_args!(
         "The GPU stays powered and idle. Nothing runs on it"
     ));
-    Ok(Identified { window, gpcs })
+    Ok(Identified { window, gpcs, wpr1 })
 }
 
 /// Returns whether there is a second GPC.
@@ -805,19 +933,24 @@ fn start_ring<B: Board>(
     Ok(())
 }
 
-fn check_protected_memory<B: Board>(
-    window: &mut Window<B::Registers>,
-    going: &mut Going<'_, B>,
-) -> Result<(), Failure> {
-    let raw = [
-        window.read(regs::WPR1_START, going)?,
-        window.read(regs::WPR1_END, going)?,
-    ];
+/// The protected memory (WPR1) from its two registers.
+pub(super) fn protected_memory(raw: [u32; 2]) -> Result<Bounds, Failure> {
     let [start, end] =
         raw.map(|v| u64::from(v >> regs::WPR_SHIFT & regs::WPR_MASK) << regs::WPR_UNIT_SHIFT);
     if start == 0 || end <= start {
         return Err(Failure::NoProtectedMemory(raw[0], raw[1]));
     }
+    Ok((start, end))
+}
+
+fn check_protected_memory<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+) -> Result<Bounds, Failure> {
+    let (start, end) = protected_memory([
+        window.read(regs::WPR1_START, going)?,
+        window.read(regs::WPR1_END, going)?,
+    ])?;
     going.board.say(format_args!(
         "wpr1 {start:#x} to {end:#x}, size {:#x}",
         end - start
@@ -836,5 +969,5 @@ fn check_protected_memory<B: Board>(
     going
         .board
         .say(format_args!("wpr1 is apart from all memory in use"));
-    Ok(())
+    Ok((start, end))
 }

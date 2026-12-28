@@ -18,10 +18,14 @@
 //! | Memory for the GPU is never given back or handed out twice | [`region::Region`] cannot be freed or cloned |
 //! | Addresses go to the GPU only as a page of that memory | [`access::Window`] takes a [`region::Piece`], not a number |
 //! | Register lists from a file are checked before the first write | [`netlist`] alone makes them, the window looks again |
-//! | Only firmware that is known | [`firmware`] has names, sizes and checksums |
+//! | Only firmware that is known | [`firmware`] has names, sizes and checksums, `acr_files` looks at the form as well |
+//! | The signed loader gets only an image that was checked in memory | the window's `hand_over` and `start` take an [`acr_walk::Walked`] |
+//! | The signed loader is started once in a boot | `start` consumes the one [`region::OneStart`], which the region gives out once |
+//! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
 pub mod access;
+mod acr;
 pub mod acr_files;
 pub mod acr_image;
 pub mod acr_walk;
@@ -37,6 +41,10 @@ pub mod window;
 
 #[cfg(test)]
 mod acr_reference;
+#[cfg(test)]
+mod acr_simulator;
+#[cfg(all(test, unix))]
+mod acr_tests;
 #[cfg(all(test, unix))]
 mod prepare_tests;
 #[cfg(test)]

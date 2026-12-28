@@ -33,6 +33,7 @@ use smallaios_kernel::tegra234::bpmp::{
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
+use super::acr_simulator::Gsp;
 use super::region::{Ours, Region};
 use super::steps::{Board, Memory};
 use super::window;
@@ -91,7 +92,7 @@ pub struct Delays {
 pub type Flags = [u32; 3];
 
 /// Whether this read is one of those that have not got there yet.
-fn waits(left: &mut u32) -> bool {
+pub(super) fn waits(left: &mut u32) -> bool {
     let waits = *left > 0;
     *left -= u32::from(waits && *left != u32::MAX);
     waits
@@ -146,6 +147,8 @@ pub struct Chip {
     /// This read, counted from the first of all, gives this value.
     pub bad_read: Option<(usize, u32)>,
     pub reads: usize,
+    /// With the files of step 4.
+    pub gsp: Option<Gsp>,
     /// The GPU's memory with its guards, and what of it was cleaned.
     span: (u64, u64),
     cleaned: Vec<(u64, u64)>,
@@ -245,7 +248,7 @@ impl Chip {
                 Some(data | code | 1)
             }
             0x40_0700 => Some(0x10 | u32::from(waits(&mut delays.idle))),
-            _ => None,
+            _ => self.gsp.as_mut()?.read(offset),
         }
     }
 
@@ -304,7 +307,13 @@ impl Chip {
             (0x40_0000..0x50_0000, _) => {
                 assert_eq!(self.channel_access & 0x1_0001, 0x1_0001, "{offset:#x}");
             }
-            _ => panic!("nothing may write {value:#x} to {offset:#x}"),
+            _ => {
+                let (time, cleaned) = (self.time, &self.cleaned);
+                let known = self.gsp.as_mut().is_some_and(|gsp| {
+                    gsp.write((offset, value), time, cleaned, &mut self.strayed)
+                });
+                assert!(known, "nothing may write {value:#x} to {offset:#x}");
+            }
         }
         let refused = self.refuse.iter().filter(|(o, _)| *o == offset);
         for (_, flags) in refused {
@@ -568,6 +577,8 @@ pub struct Orin {
     pub memory: Vec<Memory>,
     pub region: Option<Region>,
     pub netlist: Option<&'static [u8]>,
+    /// The files of step 4, by name.
+    pub files: Vec<(&'static str, &'static [u8])>,
     /// Write to this address when the window is mapped.
     pub stray_write: Option<u64>,
     /// Work is told to stop at this time.
@@ -640,6 +651,7 @@ impl Orin {
             kept: Vec::new(),
             bad_read: None,
             reads: 0,
+            gsp: None,
             span: (0, 0),
             cleaned: Vec::new(),
             pages: Vec::new(),
@@ -663,6 +675,7 @@ impl Orin {
             .to_vec(),
             region: None,
             netlist: None,
+            files: Vec::new(),
             stray_write: None,
             stop_at: None,
             refuse_at: None,
@@ -677,6 +690,19 @@ impl Orin {
         board.chip.borrow_mut().span = region.span();
         board.region = Some(region);
         board.netlist = Some(netlist);
+        board
+    }
+
+    /// The same for step 4. The first file is the netlist.
+    pub fn with_files(region: Region, files: &[(&'static str, &'static [u8])]) -> Self {
+        let base = region.base();
+        let mut board = Self::ready(region, files[0].1);
+        board.files = files[1..].to_vec();
+        let of_acr = [".text.", ".data.", ".manifest."].map(|part| {
+            let found = files.iter().find(|(name, _)| name.contains(part));
+            found.unwrap().1
+        });
+        board.chip.borrow_mut().gsp = Some(Gsp::new(base, of_acr));
         board
     }
 
@@ -822,8 +848,11 @@ impl Board for Orin {
     }
 
     fn firmware(&self, name: &str) -> Option<&'static [u8]> {
-        assert_eq!(name, "NETC_img_prod_encrypted.bin");
-        self.netlist
+        if name == "NETC_img_prod_encrypted.bin" {
+            return self.netlist;
+        }
+        let found = self.files.iter().find(|(known, _)| *known == name);
+        found.map(|(_, file)| *file)
     }
 
     fn now(&mut self) -> u64 {

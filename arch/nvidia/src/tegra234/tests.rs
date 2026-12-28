@@ -194,12 +194,14 @@ fn step_1_only_asks() {
 #[test]
 fn without_its_memory_and_files_step_3_ends_at_once() {
     // A limit beyond the image is the image's own.
-    for limit in [3, 99] {
+    for (limit, last) in [(3, 3), (99, 4)] {
         let board = go(Orin::new(), limit);
-        has(&board, "GPU step 2 of 3 done");
+        has(&board, &format!("GPU step 2 of {last} done"));
         has(
             &board,
-            "GPU step 3 of 3 FAILED: the firmware file NETC_img_prod_encrypted.bin was not",
+            &format!(
+                "GPU step 3 of {last} FAILED: the firmware file NETC_img_prod_encrypted.bin was not"
+            ),
         );
         assert_eq!(accesses(&board), 17);
     }
@@ -865,7 +867,8 @@ fn the_limit_is_a_plain_number_this_image_knows() {
         (b"\xef\xbb\xbf2", Err(LimitError::NotANumber)),
         (b"\xff\xfe2\0", Err(LimitError::NotANumber)),
         (b"3", Ok(3)),
-        (b"4", Err(LimitError::TooHigh(4))),
+        (b"4", Ok(4)),
+        (b"5", Err(LimitError::TooHigh(5))),
         (b"99", Err(LimitError::TooHigh(99))),
         (b"4294967298", Err(LimitError::TooHigh(u32::MAX))),
         (b"0000000000000002", Ok(2)),
