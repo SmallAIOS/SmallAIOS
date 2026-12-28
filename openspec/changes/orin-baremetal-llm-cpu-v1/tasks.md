@@ -18,7 +18,7 @@
 - [x] 3.2 Keep heartbeat, temperature check and panel going between operators, and end cleanly when work is refused or stopped; verify in QEMU with the pretend sensor
 - [x] 3.3 Print tokens, times, speed, cores and highest temperature; verify the arithmetic with tests
 - [x] 3.4 Run the real Granite 350M in QEMU; verify the answer to the reference prompt equals the recorded tokens
-- [ ] 3.5 Independent review of groups 2 and 3; verify every confirmed finding is fixed before the board run
+- [x] 3.5 Independent review of groups 2 and 3; verify every confirmed finding is fixed before the board run (2026-12-28: seven findings, none against a board run; all fixed in 332227e)
 
 ## 4. Demonstration on the board
 
