@@ -26,7 +26,7 @@
 //! | `gpu-panic` | the kernel panics in the middle of the second list |
 //! | `gpu-busy` | the graphics engine never becomes idle |
 //! | `gpu-wpr-small` | the protected memory is smaller than the image for ACR |
-//! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` after the start; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
+//! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
@@ -349,6 +349,8 @@ fn gsp_read(offset: u32) -> Option<u32> {
         0x82_0AFC => u32::from(!acr("no-core")),
         0x10_A3C0 => u32::from(acr("pmu-held")),
         0x07_0000 => u32::from(started && acr("flush-stuck")),
+        0x07_0010 => 2 * u32::from(acr("cache-stuck")),
+        0x10_B65C => 3 * u32::from(started && acr("pmu-runs")),
         0x11_00F4 if GSP_RESET.load(Relaxed) && acr("scrub-stuck") => 0x1000,
         0x11_0108 => 256 << 9 | 256,
         0x11_0040 if started => 0x0B * u32::from(acr("signature")),

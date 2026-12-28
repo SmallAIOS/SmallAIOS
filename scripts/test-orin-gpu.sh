@@ -297,9 +297,10 @@ for what in changed short missing; do
     fw=acr-$what run acr-$what "$fours" good none 'step 1 of 2'
 done
 for what in no-core pmu-held scrub-stuck boot-fails boot-stuck false-pass halt-stuck signature \
-    flush-stuck hot guard panic; do
+    flush-stuck cache-stuck hot guard panic; do
     fw=acr run acr-$what       "$fours" good gpu-acr@$what "$forever"
 done
+fw=acr run acr-pmu-runs        "$fours" good gpu-acr@pmu-runs "$done4"
 fw=acr run acr-wpr-small       "$fours" good gpu-wpr-small "$forever"
 wait
 
@@ -452,7 +453,8 @@ started=("$terms, unmodified, from your own L4T copy and under NVIDIA's licence.
 expect acr-good    "${prepared4[@]}" 'PMU: reset 0x0, state 0x0' '10 files ok. Image 266496 bytes at 0x' \
     "${next}write 0x070000 twice" "${next}reset the GSP with 0x1103c0" 'GSP: 65536 bytes for code, 65536 for data' \
     "${next}write the GSP's mailboxes" "${next}write ACR's code, 28672 bytes" 'no write was refused' "${started[@]}" \
-    'boot ROM result: 0x3 after' 'GSP core: 0x10 after' 'ACR has stopped: mailboxes 0x0' "${next}write 0x070000, 0x070010" \
+    'boot ROM result: 0x3 after' 'GSP core: 0x10 after' 'flags left by ACR: ring 0x0 0x0, bus 0x0' \
+    'ACR has stopped: mailboxes 0x0' 'PMU after ACR: core 0x0, boot ROM 0x0' "${next}write 0x070000, 0x070010" \
     'our copy of the image is unchanged' 'the 4 MiB behind the image are unchanged' 'guard bands unchanged' "$done4" \
     'heartbeat .*work=accepted' "$never" '!FAILED|has failed|NOTE|GSP started, 1|ERROR FLAGS'
 for what in changed short missing; do
@@ -483,13 +485,19 @@ after_start false-pass 'GSP boot ROM result at 0x11165c did not get there in 100
 after_start halt-stuck 'GSP core at 0x111388 did not get there in 3000 ms: its last value is 0x0'
 after_start signature "the signed loader reports error 0xb: it does not accept the signature of the PMU's program"
 after_start hot      'told to stop: the chip is too hot'
-expect acr-flush-stuck "${started[@]}" 'ACR has stopped: mailboxes 0x0' 'guards and image NOT KNOWN' \
-    'step 4 of 4 FAILED: memory flush at 0x070000 did not get there in time' "$cut" \
-    'Switching off: a GPU step failed, and what the GPU wrote is not known' 'PSCI SYSTEM_OFF' \
-    '\[host\] switched-off' "$never" '!step 4 of 4 done|image is unchanged|The board runs on'
+not_known() { # <name> <reason>
+    expect acr-$1 "${started[@]}" 'ACR has stopped: mailboxes 0x0' 'guards and image NOT KNOWN' \
+        "Step 4 has failed: $2" "${report[@]}" "step 4 of 4 FAILED: $2" "$cut" \
+        'Switching off: a GPU step failed, and what the GPU wrote is not known' 'PSCI SYSTEM_OFF' \
+        '\[host\] switched-off' "$never" '!step 4 of 4 done|image is unchanged|The board runs on'
+}
+not_known flush-stuck 'memory flush at 0x070000 did not get there in time'
+not_known cache-stuck "flush of the GPU's cache at 0x070010 did not get there in time"
+expect acr-pmu-runs "${started[@]}" 'PMU after ACR: core 0x0, boot ROM 0x3' 'NOTE: THE PMU IS NOT AS BEFORE' \
+    'guard bands unchanged' "$done4" "$never" '!FAILED'
 expect acr-guard   "${started[@]}" 'changed a byte at 0x' 'our copy of the image is unchanged' \
-    'step 4 of 4 FAILED: a guard band has changed' "$cut" "Switching off: a write outside the GPU's memory" \
-    'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 4 of 4 done|The board runs on'
+    'Step 4 has failed: a guard band has changed' "${report[@]}" 'step 4 of 4 FAILED: a guard band has changed' "$cut" \
+    "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 4 of 4 done|The board runs on'
 expect acr-panic   "${started[@]}" 'PANIC' 'Switching off: a fatal error after the GPU was changed' 'PSCI SYSTEM_OFF' \
     '\[host\] switched-off' '!GPU REGISTER WITHOUT|Switch off by hand|STILL ON|The board runs on|ACR has stopped'
 
