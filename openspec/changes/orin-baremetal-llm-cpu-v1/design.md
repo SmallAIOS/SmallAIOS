@@ -45,13 +45,17 @@ UEFI's five-minute boot watchdog is armed while an image runs, and a large model
 *Alternatives:* our own USB or NVMe driver (weeks); weights inside the kernel image (a 700 MB image, and one build per model).
 
 ### 2. SHA-256 manifest beside the files
-Finds a damaged stick, not an attacker. Trust in the content belongs to `boot-root-of-trust-v1`. The check runs before leaving UEFI, so that a failure can still free the memory.
+Finds a damaged stick, not an attacker. Trust in the content belongs to `boot-root-of-trust-v1`. The check runs before leaving UEFI, so that a failure can still free the memory. Only files the manifest names are opened. An earlier draft refused the whole model if another file was there; ignoring such a file is as safe, and lets the licence, or a file some computer adds by itself, lie beside the model.
 
 ### 3. Loader: split at the point where a file becomes bytes
 `safetensors` keeps its meaning (files, `std`). Its core moves to a new feature without `std`: the reader is generic over what holds the bytes, and `CpuDecoderSession` gets a constructor from parsed config and a weight source, which exists already. The two behave the same because they are the same code.
 
 ### 4. Heap: the largest region, not the first
 976 MiB are enough for 350M but not for long prompts on larger models. The heap moves to the largest free region of the map. The page tables map all of it already.
+
+The page allocator keeps its tables for 1 GiB, and the heap uses no more than that: weights are not in it, so this is plenty. (Before this change a larger region would have indexed past the tables.) Tables for 64 GiB would add 45 MB to the image.
+
+The allocator for small objects had room for 1 MiB of each size. A tokenizer has about 100,000 strings, and after the first 1 MiB each would have taken a page of its own, never given back. Its slabs are now linked through their headers, with no limit on their number, and allocating and freeing take constant time.
 
 ### 5. The first demonstration takes its prompt from a file
 `prompt.txt` on the stick, or the reference prompt. This needs no new hardware code. Typing over serial needs the receiving half of the serial driver, which does not exist.

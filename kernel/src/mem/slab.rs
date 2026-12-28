@@ -10,7 +10,9 @@
 //!
 //! The slab header is stored at the beginning of the page, with objects
 //! occupying the remainder. Free objects form a linked list via their
-//! first 8 bytes (pointer to next free object).
+//! first 8 bytes (pointer to next free object). The slabs of a class that
+//! have a free object form a list as well, through their headers, so both
+//! allocating and freeing take the same short time however many there are.
 
 use super::{MemError, PhysAddr, PAGE_SIZE_4K};
 
@@ -20,8 +22,9 @@ pub const SIZE_CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
 /// Number of size classes.
 const NUM_CLASSES: usize = SIZE_CLASSES.len();
 
-/// Maximum number of slabs per size class.
-const MAX_SLABS_PER_CLASS: usize = 256;
+/// Marks a page as a slab, so that a pointer from elsewhere is not taken for
+/// one of ours. Mixed with the page's address.
+const SLAB_MAGIC: usize = 0x51AB_0000_0000_0051;
 
 /// Find the size class index for a given allocation size.
 /// Returns None if the size exceeds the largest class.
@@ -37,24 +40,22 @@ pub fn size_class_index(size: usize) -> Option<usize> {
 /// Header stored at the beginning of each slab page.
 #[repr(C)]
 struct SlabHeader {
-    /// Pointer to the first free object in this slab.
-    free_list: *mut u8,
+    /// First free object in this slab, or 0.
+    free_list: usize,
+    /// Next slab of this class with a free object, or 0.
+    next: usize,
+    /// [`SLAB_MAGIC`] and the address of this page.
+    magic: usize,
     /// Number of allocated objects.
     allocated: u16,
-    /// Total capacity (objects per slab).
-    capacity: u16,
     /// Object size for this slab.
     obj_size: u16,
-    /// Padding for alignment.
-    _pad: u16,
 }
 
-/// Per-class slab list.
+/// The slabs of one object size.
 struct SlabClass {
-    /// Physical addresses of slab pages.
-    slabs: [PhysAddr; MAX_SLABS_PER_CLASS],
-    /// Number of active slabs.
-    slab_count: usize,
+    /// First slab with a free object, or 0.
+    partial: usize,
     /// Object size for this class.
     obj_size: usize,
 }
@@ -62,57 +63,41 @@ struct SlabClass {
 impl SlabClass {
     const fn new(obj_size: usize) -> Self {
         Self {
-            slabs: [PhysAddr(0); MAX_SLABS_PER_CLASS],
-            slab_count: 0,
+            partial: 0,
             obj_size,
         }
+    }
+
+    /// Where the first object of a page is: after the header, aligned to the
+    /// object size.
+    const fn data_start(&self) -> usize {
+        core::mem::size_of::<SlabHeader>().next_multiple_of(self.obj_size)
     }
 
     /// Initialize a new slab page.
     ///
     /// # Safety
     /// `page_addr` must point to a valid, writable 4 KiB page.
-    unsafe fn init_slab(&mut self, page_addr: PhysAddr) -> bool {
-        if self.slab_count >= MAX_SLABS_PER_CLASS {
-            return false;
-        }
+    unsafe fn init_slab(&mut self, page_addr: PhysAddr) {
+        let page = page_addr.as_usize();
+        let data_start = self.data_start();
+        let capacity = (PAGE_SIZE_4K - data_start) / self.obj_size;
 
-        let page_ptr = page_addr.as_usize() as *mut u8;
-        let header_size = core::mem::size_of::<SlabHeader>();
-        // Align object start to obj_size (or 16 minimum)
-        let align = if self.obj_size >= 16 {
-            self.obj_size
-        } else {
-            16
-        };
-        let data_start = (header_size + align - 1) & !(align - 1);
-        let usable = PAGE_SIZE_4K - data_start;
-        let capacity = usable / self.obj_size;
-
-        if capacity == 0 {
-            return false;
-        }
-
-        // Build free list: each free object's first 8 bytes point to the next
-        let mut prev: *mut u8 = core::ptr::null_mut();
+        // Each free object's first 8 bytes hold the address of the next.
+        let mut free_list = 0;
         for i in (0..capacity).rev() {
-            let obj_ptr = page_ptr.add(data_start + i * self.obj_size);
-            // Write the next pointer (or null for the last)
-            (obj_ptr as *mut *mut u8).write(prev);
-            prev = obj_ptr;
+            let object = page + data_start + i * self.obj_size;
+            (object as *mut usize).write(free_list);
+            free_list = object;
         }
-
-        // Write slab header
-        let header = page_ptr as *mut SlabHeader;
-        (*header).free_list = prev;
-        (*header).allocated = 0;
-        (*header).capacity = capacity as u16;
-        (*header).obj_size = self.obj_size as u16;
-        (*header)._pad = 0;
-
-        self.slabs[self.slab_count] = page_addr;
-        self.slab_count += 1;
-        true
+        (page as *mut SlabHeader).write(SlabHeader {
+            free_list,
+            next: self.partial,
+            magic: SLAB_MAGIC ^ page,
+            allocated: 0,
+            obj_size: self.obj_size as u16,
+        });
+        self.partial = page;
     }
 
     /// Allocate an object from this size class.
@@ -120,19 +105,18 @@ impl SlabClass {
     /// # Safety
     /// Slab pages must be valid and writable.
     unsafe fn allocate(&mut self) -> Option<*mut u8> {
-        // Search existing slabs for a free object
-        for i in 0..self.slab_count {
-            let page_ptr = self.slabs[i].as_usize() as *mut u8;
-            let header = page_ptr as *mut SlabHeader;
-
-            if !(*header).free_list.is_null() {
-                let obj = (*header).free_list;
-                (*header).free_list = (obj as *const *mut u8).read();
-                (*header).allocated += 1;
-                return Some(obj);
-            }
+        if self.partial == 0 {
+            return None;
         }
-        None
+        let header = &mut *(self.partial as *mut SlabHeader);
+        let object = header.free_list;
+        header.free_list = (object as *const usize).read();
+        header.allocated += 1;
+        if header.free_list == 0 {
+            // Full: `free` puts it back.
+            self.partial = header.next;
+        }
+        Some(object as *mut u8)
     }
 
     /// Free an object back to its slab.
@@ -140,22 +124,27 @@ impl SlabClass {
     /// # Safety
     /// `ptr` must point to a previously allocated object within a slab page.
     unsafe fn free(&mut self, ptr: *mut u8) -> Result<(), MemError> {
-        // Find which slab page this object belongs to
-        let obj_addr = ptr as usize;
-        let page_base = obj_addr & !(PAGE_SIZE_4K - 1);
-
-        for i in 0..self.slab_count {
-            if self.slabs[i].as_usize() == page_base {
-                let header = page_base as *mut SlabHeader;
-                // Push onto free list
-                (ptr as *mut *mut u8).write((*header).free_list);
-                (*header).free_list = ptr;
-                (*header).allocated -= 1;
-                return Ok(());
-            }
+        let object = ptr as usize;
+        let page = object & !(PAGE_SIZE_4K - 1);
+        let in_page = object - page;
+        if page == 0 || in_page < self.data_start() || !in_page.is_multiple_of(self.obj_size) {
+            return Err(MemError::InvalidAddress);
         }
-
-        Err(MemError::InvalidAddress)
+        let header = &mut *(page as *mut SlabHeader);
+        if header.magic != SLAB_MAGIC ^ page || usize::from(header.obj_size) != self.obj_size {
+            return Err(MemError::InvalidAddress);
+        }
+        if header.allocated == 0 {
+            return Err(MemError::DoubleFree);
+        }
+        if header.free_list == 0 {
+            header.next = self.partial;
+            self.partial = page;
+        }
+        (object as *mut usize).write(header.free_list);
+        header.free_list = object;
+        header.allocated -= 1;
+        Ok(())
     }
 }
 
@@ -195,7 +184,8 @@ impl SlabAllocator {
         if class_idx >= NUM_CLASSES {
             return false;
         }
-        self.classes[class_idx].init_slab(page_addr)
+        self.classes[class_idx].init_slab(page_addr);
+        true
     }
 
     /// Allocate an object of at least `size` bytes.
@@ -298,6 +288,58 @@ mod tests {
             // Eventually should exhaust
             let result = slab.allocate(2048);
             assert_eq!(result, Err(MemError::SlabExhausted));
+        }
+    }
+
+    /// More slabs than the fixed table there once was: every object is found
+    /// again, and a slab that was full is used again.
+    #[test]
+    fn many_slabs() {
+        let pages = if cfg!(miri) { 4 } else { 1000 };
+        let mut buf = vec![0u8; PAGE_SIZE_4K * (pages + 1)];
+        let first = page_aligned_addr(&mut buf).as_usize();
+        let mut slab = SlabAllocator::new();
+        let mut objects = alloc::collections::BTreeSet::new();
+        unsafe {
+            for page in 0..pages {
+                assert!(slab.add_slab_page(3, PhysAddr::new(first + page * PAGE_SIZE_4K)));
+                while let Ok(object) = slab.allocate(100) {
+                    assert!((object as usize).is_multiple_of(128));
+                    core::ptr::write_bytes(object, 0xA5, 128);
+                    assert!(objects.insert(object as usize), "handed out twice");
+                }
+            }
+            assert_eq!(objects.len(), pages * 31);
+            for &object in &objects {
+                slab.free(object as *mut u8, 100).unwrap();
+            }
+            for _ in 0..objects.len() {
+                assert!(objects.contains(&(slab.allocate(100).unwrap() as usize)));
+            }
+            assert_eq!(slab.allocate(100), Err(MemError::SlabExhausted));
+        }
+    }
+
+    #[test]
+    fn free_refuses_what_is_no_object() {
+        let mut buf = page_aligned_buffer();
+        let page = page_aligned_addr(&mut buf);
+        let mut slab = SlabAllocator::new();
+        unsafe {
+            slab.add_slab_page(2, page);
+            let object = slab.allocate(64).unwrap();
+            for (address, size) in [
+                (object as usize + 8, 64),
+                (object as usize, 32),
+                (page.as_usize(), 64),
+            ] {
+                assert_eq!(
+                    slab.free(address as *mut u8, size),
+                    Err(MemError::InvalidAddress)
+                );
+            }
+            slab.free(object, 64).unwrap();
+            assert_eq!(slab.free(object, 64), Err(MemError::DoubleFree));
         }
     }
 }

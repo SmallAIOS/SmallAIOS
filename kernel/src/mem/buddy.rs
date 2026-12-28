@@ -102,7 +102,11 @@ impl OrderBitmap {
 
     /// Find any free block. Returns its index or None.
     fn find_free(&self) -> Option<usize> {
-        for (wi, &word) in self.bits.iter().enumerate() {
+        if self.free_count == 0 {
+            return None;
+        }
+        let words = bitmap_words(self.num_blocks);
+        for (wi, &word) in self.bits[..words].iter().enumerate() {
             if word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 let idx = wi * BITS_PER_WORD + bit;
@@ -190,11 +194,16 @@ impl BuddyAllocator {
 
     /// Initialize the allocator for a physical memory range.
     ///
-    /// `base` must be page-aligned. `size` is in bytes.
+    /// `base` must be page-aligned. `size` is in bytes, at most
+    /// [`MAX_TRACKED_BYTES`].
     pub fn init(&mut self, base: PhysAddr, size: usize) {
         assert!(base.is_aligned(PAGE_SIZE_4K), "base must be page-aligned");
         self.base = base;
         self.total_pages = size / PAGE_SIZE_4K;
+        assert!(
+            self.total_pages <= MAX_PAGES,
+            "more memory than the bitmaps can describe"
+        );
 
         // Set num_blocks at each order
         for order in 0..NUM_ORDERS {
@@ -352,6 +361,11 @@ impl BuddyAllocator {
     /// Free a single 4 KiB page.
     pub fn free_page(&mut self, addr: PhysAddr) -> Result<(), MemError> {
         self.free(addr, 0)
+    }
+
+    /// Start of the managed region.
+    pub fn base(&self) -> PhysAddr {
+        self.base
     }
 
     /// Total managed pages.

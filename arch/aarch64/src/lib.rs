@@ -70,6 +70,9 @@ pub mod interrupts;
 pub mod irq_selftest;
 #[cfg(all(not(feature = "contained"), target_os = "uefi"))]
 pub(crate) mod mmio;
+/// A model from the stick the kernel was started from.
+#[cfg(all(feature = "model-files", target_os = "uefi"))]
+pub mod model;
 pub mod paging;
 pub mod platform;
 /// Speculative-execution silicon detection + profile selection
@@ -114,6 +117,7 @@ pub mod uefi_el1;
 
 /// Kept free at the start of the first memory region, for the kernel image,
 /// stack and BSS on bare metal.
+#[cfg(not(feature = "uefi"))]
 const HEAP_OFFSET: usize = 16 * 1024 * 1024;
 
 /// Kernel entry point called from assembly boot code.
@@ -238,25 +242,28 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
 
     // ── Stage 2.5: Heap allocator ──────────────────────────────────────
     uart::puts("\n[boot] Stage 2.5: Heap allocator\n");
-    if let Some(region) = phys_map.usable_regions().next() {
-        let base = region.base.as_usize();
-        let size = region.size;
-        let heap_offset = HEAP_OFFSET;
-        if size > heap_offset {
-            unsafe {
-                smallaios_kernel::mem::global::global_allocator().init(
-                    smallaios_kernel::mem::PhysAddr::new(base + heap_offset),
-                    size - heap_offset,
-                );
-            }
-            uart::puts("[heap] Initialized: ");
-            uart::put_dec(((size - heap_offset) / 1024 / 1024) as u64);
-            uart::puts(" MiB\n");
-        } else {
-            uart::puts("[heap] WARN: usable region too small for heap\n");
-        }
+    #[cfg(feature = "uefi")]
+    let heap = boot_uefi::heap_region().map(|r| (r.base as usize, r.size as usize));
+    // The kernel, its stack and its variables are at the start of the first
+    // region.
+    #[cfg(not(feature = "uefi"))]
+    let heap = phys_map.usable_regions().next().and_then(|r| {
+        let size = r.size.checked_sub(HEAP_OFFSET).filter(|&size| size > 0)?;
+        Some((r.base.as_usize() + HEAP_OFFSET, size))
+    });
+    if let Some((base, size)) = heap {
+        // SAFETY: free memory, and nothing has used the heap yet.
+        let used = unsafe {
+            smallaios_kernel::mem::global::global_allocator()
+                .init(smallaios_kernel::mem::PhysAddr::new(base), size)
+        };
+        uart::puts("[heap] Initialized: ");
+        uart::put_dec((used / 1024 / 1024) as u64);
+        uart::puts(" MiB at 0x");
+        uart::put_hex(base as u64);
+        uart::puts("\n");
     } else {
-        uart::puts("[heap] WARN: no usable memory regions found\n");
+        uart::puts("[heap] WARN: no memory region has room for the heap\n");
     }
 
     // ── Stage 3: Interrupt controller ────────────────────────────────

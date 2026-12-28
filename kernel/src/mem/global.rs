@@ -13,7 +13,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
 
-use super::buddy::BuddyAllocator;
+use super::buddy::{BuddyAllocator, MAX_TRACKED_BYTES};
 use super::slab::{self, SlabAllocator};
 use super::PhysAddr;
 use super::PAGE_SIZE_4K;
@@ -56,12 +56,14 @@ impl KernelAllocator {
         }
     }
 
-    /// Initialize the allocator with a physical memory region.
+    /// Initialize the allocator with a physical memory region. Uses its first
+    /// [`MAX_TRACKED_BYTES`] if it is larger, and returns how many it uses.
     ///
     /// # Safety
     /// Must be called exactly once during early boot, before any allocations.
     /// `base` and `size` must describe a valid, usable memory region.
-    pub unsafe fn init(&self, base: PhysAddr, size: usize) {
+    pub unsafe fn init(&self, base: PhysAddr, size: usize) -> usize {
+        let size = size.min(MAX_TRACKED_BYTES as usize);
         let inner = &mut *self.inner.get();
         inner.buddy.init(base, size);
         inner.buddy.add_free_region(base, size);
@@ -74,6 +76,7 @@ impl KernelAllocator {
         }
 
         inner.initialized = true;
+        size
     }
 
     /// Get the buddy allocator for direct page allocations.
@@ -162,9 +165,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
         // For small allocations that fit in slab classes, use slab allocator.
         // Slab guarantees at least 16-byte alignment which covers most cases.
         if size <= 2048 && align <= size.max(16) {
-            if let Some(ptr) = try_slab_alloc(inner, size) {
-                return ptr;
-            }
+            // No memory from elsewhere if that fails: `dealloc` tells the two
+            // apart by size alone.
+            return try_slab_alloc(inner, size).unwrap_or_default(); // null
         }
 
         // For large allocations or high-alignment requests, use buddy allocator.
@@ -195,13 +198,11 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let pages_needed = alloc_size.div_ceil(PAGE_SIZE_4K);
         let order = pages_needed.next_power_of_two().trailing_zeros() as usize;
 
-        // For over-aligned allocations, we need to recover the original buddy address.
-        // The buddy address is page-aligned and at or before `ptr`.
-        let buddy_addr = if align > PAGE_SIZE_4K {
-            PhysAddr::new((ptr as usize) & !(PAGE_SIZE_4K - 1))
-        } else {
-            PhysAddr::new(ptr as usize)
-        };
+        // An over-aligned object starts somewhere inside its block. Blocks
+        // are aligned to their own size, counted from the start of the heap.
+        let base = inner.buddy.base().as_usize();
+        let block = PAGE_SIZE_4K << order;
+        let buddy_addr = PhysAddr::new(base + (ptr as usize - base) / block * block);
 
         let _ = inner.buddy.free(buddy_addr, order);
     }
@@ -226,4 +227,97 @@ static ALLOCATOR: KernelAllocator = KernelAllocator::new();
 /// Get a reference to the global allocator.
 pub fn global_allocator() -> &'static KernelAllocator {
     &ALLOCATOR
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+    use super::*;
+    use alloc::alloc::{alloc_zeroed, dealloc};
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    /// A heap of `size` bytes that starts on a page but on nothing larger.
+    fn with_heap(size: usize, test: impl FnOnce(&KernelAllocator, PhysAddr)) {
+        let memory = Layout::from_size_align(size + 65536, 65536).unwrap();
+        // SAFETY: freed below, after the last use.
+        unsafe {
+            let start = alloc_zeroed(memory);
+            let base = PhysAddr::new(start as usize + PAGE_SIZE_4K);
+            let heap = Box::new(KernelAllocator::new());
+            assert_eq!(heap.init(base, size), size.min(MAX_TRACKED_BYTES as usize));
+            test(&heap, base);
+            dealloc(start, memory);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "hands out every page of the heap")]
+    fn uses_no_more_than_it_can_describe() {
+        with_heap(
+            MAX_TRACKED_BYTES as usize + 8 * PAGE_SIZE_4K,
+            |heap, base| unsafe {
+                let end = base.as_usize() + MAX_TRACKED_BYTES as usize;
+                let page = Layout::from_size_align(PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap();
+                let mut pages = 0;
+                loop {
+                    let p = heap.alloc(page) as usize;
+                    if p == 0 {
+                        break;
+                    }
+                    assert!(p >= base.as_usize() && p + PAGE_SIZE_4K <= end);
+                    pages += 1;
+                }
+                assert_eq!(
+                    pages,
+                    MAX_TRACKED_BYTES as usize / PAGE_SIZE_4K - slab::SIZE_CLASSES.len()
+                );
+            },
+        );
+    }
+
+    /// Everything comes back: small objects to their slabs, the rest to the
+    /// page allocator, aligned to more than a page or not.
+    #[test]
+    fn frees_what_it_gave() {
+        // Miri tracks every byte of the heap, and takes hours for a large one.
+        let (heap, objects) = if cfg!(miri) {
+            (256 * 1024, 6)
+        } else {
+            (MAX_TRACKED_BYTES as usize, 60)
+        };
+        with_heap(heap, |heap, _| unsafe {
+            let sizes = [
+                (1, 1),
+                (24, 8),
+                (2048, 16),
+                (5000, 4),
+                (4096, 8192),
+                (9000, 16384),
+            ];
+            let round = || {
+                let mut given = Vec::new();
+                for i in 0..objects {
+                    let (size, align) = sizes[i % sizes.len()];
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    let p = heap.alloc(layout);
+                    assert!(!p.is_null() && (p as usize).is_multiple_of(align));
+                    p.write_bytes(i as u8, size);
+                    given.push((p, layout, i as u8));
+                }
+                for (p, layout, value) in given {
+                    assert!(core::slice::from_raw_parts(p, layout.size())
+                        .iter()
+                        .all(|&b| b == value));
+                    heap.dealloc(p, layout);
+                }
+                heap.buddy().free_pages()
+            };
+            // The first round may leave empty slabs behind, later ones not.
+            let after = round();
+            for _ in 0..if cfg!(miri) { 1 } else { 20 } {
+                assert_eq!(round(), after);
+            }
+        });
+    }
 }

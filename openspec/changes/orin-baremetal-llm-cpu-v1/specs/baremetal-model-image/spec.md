@@ -31,7 +31,11 @@ A missing, incomplete, unreadable or too large model SHALL NOT stop the boot. Th
 - **THEN** the model is not used
 
 ### Requirement: Files checked before use
-Each file SHALL be compared with a SHA-256 value from a manifest in the same directory before any of its content is parsed. A difference, or a file that the manifest does not name, SHALL mean no model. The documentation SHALL say that this finds damage and not tampering, because the manifest comes from the same stick.
+Each file SHALL be compared with a SHA-256 value from a manifest in the same directory before any of its content is parsed. A difference SHALL mean no model. The kernel SHALL open only the manifest and the files it names, and the prompt file; it SHALL ignore everything else in the directory, such as a licence. The documentation SHALL say that this finds damage and not tampering, because the manifest comes from the same stick.
+
+#### Scenario: File not in the manifest
+- **WHEN** the directory holds a file that the manifest does not name
+- **THEN** the kernel does not open it, and uses the model without it
 
 #### Scenario: Damaged weights
 - **WHEN** one byte of the weights differs

@@ -774,9 +774,22 @@ jobs:
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features cooling-test,boot-screen $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features uefi-virt-test,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/model.efi
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
+      # orin-baremetal-llm-cpu-v1
+      - name: Read a model beside the kernel, and refuse damaged ones
+        run: |
+          set -euo pipefail
+          python3 scripts/make-model-dir.py --self-test
+          mkdir build/tiny
+          cp onnx-rt/tests/fixtures/granite-tiny/{config.json,tokenizer.json,model.safetensors} build/tiny/
+          (cd build/tiny && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS)
+          scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
