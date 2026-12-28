@@ -81,6 +81,15 @@ The addresses and bits of this table, the 0xbadf answer apart, were compared aga
 
 L4T 36.4.7 on the same board, the same day, reported `gpc_fs_mask` 1 and `tpc_fs_mask` 0x3 with `tpc_pg_mask` 252, and 612 MHz as its highest GPU rate although 918 MHz is available. So L4T ran two of the four TPCs, most likely because of its power mode (inferred: the mode itself was not recorded). The chip has four, and the bare board shows all four.
 
+## Memory for the GPU, from step 3
+
+| Constant | Value | Primary | Seen on our board | In code |
+|---|---|---|---|---|
+| Size of the region | 64 MiB | our choice, design decision 7 | | `REGION_MIB` 64 |
+| Its alignment | 2 MiB | our choice, design decision 7 | | `REGION_ALIGN_MIB` 2 |
+| Guard band on each side, at least | 1 MiB | our choice, design decision 7 | | `GUARD_MIB` 1 |
+| Address that nothing of it reaches | 0x280000000 | our choice, design decision 7: nobody has shown the GPU above it | | `REGION_BELOW` 0x280000000 |
+
 ## GPU registers, steps 3 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.

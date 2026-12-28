@@ -26,6 +26,7 @@ use smallaios_kernel::tegra234::bpmp::{
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
+use super::region::Region;
 use super::steps::{Board, Memory};
 use super::window;
 
@@ -290,6 +291,9 @@ pub struct Orin {
     pub tree: Vec<u8>,
     pub entries: [u64; window::BLOCKS],
     pub memory: Vec<Memory>,
+    pub region: Option<Region>,
+    /// Write to this address when the window is mapped.
+    pub stray_write: Option<u64>,
     /// Work is told to stop at this time.
     pub stop_at: Option<(u64, Reason)>,
     /// New work is refused from this time on.
@@ -330,6 +334,8 @@ impl Orin {
             ]
             .map(|(name, start, end)| Memory { name, start, end })
             .to_vec(),
+            region: None,
+            stray_write: None,
             stop_at: None,
             refuse_at: None,
             boundary_takes: 0,
@@ -430,12 +436,24 @@ impl Board for Orin {
         if let window::Plan::Fill(entries) = window::plan(&self.entries, 0x1700_0000, LIKE)? {
             self.entries = entries;
         }
+        if let Some(address) = self.stray_write {
+            // SAFETY: the test chose a byte in a guard band of its own.
+            unsafe { *(address as *mut u8) ^= 1 };
+        }
         self.chip.borrow_mut().events.push(Event::Mapped);
         Ok(Gpu(self.chip.clone()))
     }
 
     fn memory(&self, index: usize) -> Option<Memory> {
         self.memory.get(index).copied()
+    }
+
+    fn region(&mut self) -> Option<&mut Region> {
+        self.region.as_mut()
+    }
+
+    fn firmware(&self, _: &str) -> Option<&'static [u8]> {
+        None
     }
 
     fn now(&mut self) -> u64 {

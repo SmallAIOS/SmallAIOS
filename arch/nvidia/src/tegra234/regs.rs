@@ -35,6 +35,13 @@ smallaios_kernel::sourced! {
 
     /// The upper half of what a register reads that does not exist.
     NO_REGISTER: u32 = 0xbadf;
+
+    /// The memory for the GPU, see [`super::region`].
+    REGION_MIB: u64 = 64;
+    REGION_ALIGN_MIB: u64 = 2;
+    GUARD_MIB: u64 = 1;
+    /// Nothing of it lies at or above this address.
+    REGION_BELOW: u64 = 0x2_8000_0000;
 }
 
 pub const WINDOW_SIZE: u64 = WINDOW_MIB << 20;

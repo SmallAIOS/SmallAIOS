@@ -1,0 +1,322 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The one region of memory for everything the GPU or its firmware may read
+//! or write (design decision 7), with a guard band on each side.
+//!
+//! Nothing here can give memory back: after a firmware that timed out, nobody
+//! knows whether it still writes. So [`Region`] and [`Piece`] can be neither
+//! freed nor cloned, and a piece is handed out once.
+//!
+//! The guards hold a pattern that depends on the address. A change means that
+//! something wrote where it should not. No change proves nothing, all the
+//! more since the CPU looks through its caches: once the GPU writes memory,
+//! the caller must invalidate the guards' cache lines before each check.
+//! There are no functions for that yet (task 3.2).
+
+use super::regs;
+
+const MIB: u64 = 1 << 20;
+const PAGE: u64 = 4096;
+pub const SIZE: u64 = regs::REGION_MIB * MIB;
+const GUARD: u64 = regs::GUARD_MIB * MIB;
+const ALIGN: u64 = regs::REGION_ALIGN_MIB * MIB;
+
+/// Bytes to ask UEFI for: enough wherever the pages begin. What the alignment
+/// leaves over makes the guards longer.
+pub const ASK: u64 = GUARD + SIZE + GUARD + ALIGN - PAGE;
+
+/// Where everything is: guard, region, guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    start: u64,
+    base: u64,
+    /// The first byte after the second guard.
+    end: u64,
+}
+
+impl Layout {
+    /// Fit the region into `length` bytes at `start`, all of them below
+    /// `below`.
+    fn new(start: u64, length: u64, below: u64) -> Result<Self, &'static str> {
+        let end = start.checked_add(length).ok_or("the memory has no end")?;
+        if start == 0 || !start.is_multiple_of(PAGE) || !length.is_multiple_of(PAGE) {
+            return Err("the memory is not whole pages");
+        }
+        if end > below {
+            return Err("the memory lies too high for the GPU");
+        }
+        // Neither can overflow: both are far below `end` or refused here.
+        if length < ASK {
+            return Err("the memory is too small");
+        }
+        let base = (start + GUARD).next_multiple_of(ALIGN);
+        Ok(Self { start, base, end })
+    }
+
+    /// Start and end of both guards.
+    fn guards(&self) -> [(u64, u64); 2] {
+        [(self.start, self.base), (self.base + SIZE, self.end)]
+    }
+}
+
+/// What a guard holds at this address, which is a multiple of 8. Neither all
+/// zeros nor all ones in any byte that is the same everywhere.
+fn pattern(address: u64) -> u64 {
+    address.rotate_left(32) ^ u64::from_be_bytes(*b"GPUGUARD")
+}
+
+/// The memory for the GPU. Exists once, until the next boot.
+#[derive(Debug)]
+pub struct Region {
+    layout: Layout,
+    /// How much of the region was handed out, from its start.
+    used: u64,
+}
+
+/// A part of the region that belongs to one use.
+#[derive(Debug)]
+pub struct Piece {
+    address: u64,
+    length: u64,
+}
+
+impl Piece {
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+    pub const fn length(&self) -> u64 {
+        self.length
+    }
+}
+
+impl Region {
+    /// Set up the region in `length` bytes at `start`, at least [`ASK`]: all
+    /// zeros, with the guards around it. On an error nothing was written.
+    ///
+    /// # Safety
+    /// The memory must be mapped at its own address, writable, used by
+    /// nothing else, and never be given back.
+    pub unsafe fn new(start: u64, length: u64) -> Result<Self, &'static str> {
+        let layout = Layout::new(start, length, regs::REGION_BELOW)?;
+        // SAFETY: as the caller promises.
+        Ok(unsafe { Self::prepare(layout) })
+    }
+
+    /// Whether [`Region::new`] would accept this memory. Touches nothing.
+    pub fn check(start: u64, length: u64) -> Result<(), &'static str> {
+        Layout::new(start, length, regs::REGION_BELOW).map(drop)
+    }
+
+    /// # Safety
+    /// As for [`Region::new`].
+    unsafe fn prepare(layout: Layout) -> Self {
+        // SAFETY: inside the memory the caller gives us. The addresses of the
+        // guards are multiples of 4096.
+        unsafe {
+            core::ptr::write_bytes(layout.base as *mut u8, 0, SIZE as usize);
+            for (start, end) in layout.guards() {
+                for address in (start..end).step_by(8) {
+                    (address as *mut u64).write_volatile(pattern(address));
+                }
+            }
+        }
+        Self { layout, used: 0 }
+    }
+
+    /// The first byte of the region.
+    pub const fn base(&self) -> u64 {
+        self.layout.base
+    }
+
+    /// First byte, and first byte after it, guards included. Nothing else may
+    /// lie in there.
+    pub const fn span(&self) -> (u64, u64) {
+        (self.layout.start, self.layout.end)
+    }
+
+    /// Address of the first byte in a guard that has changed.
+    pub fn first_change(&self) -> Option<u64> {
+        for (start, end) in self.layout.guards() {
+            for address in (start..end).step_by(8) {
+                // SAFETY: ours, see `new`. Volatile, because the GPU may
+                // write it.
+                let now = unsafe { (address as *const u64).read_volatile() };
+                let changed = (now ^ pattern(address)).to_le();
+                if changed != 0 {
+                    return Some(address + u64::from(changed.trailing_zeros() / 8));
+                }
+            }
+        }
+        None
+    }
+
+    /// Hand out the next `bytes`, whole pages, at a multiple of `align`, which
+    /// is a power of two of at least a page and at most 2 MiB. They are zero
+    /// and never handed out again.
+    pub fn take(&mut self, bytes: u64, align: u64) -> Option<Piece> {
+        if bytes == 0 || !align.is_power_of_two() || !(PAGE..=ALIGN).contains(&align) {
+            return None;
+        }
+        let length = bytes.checked_next_multiple_of(PAGE)?;
+        let offset = self.used.next_multiple_of(align);
+        let end = offset.checked_add(length).filter(|end| *end <= SIZE)?;
+        self.used = end;
+        Some(Piece {
+            address: self.layout.base + offset,
+            length,
+        })
+    }
+}
+
+/// Fails to compile if one of these could be copied or has something to do
+/// when it is dropped.
+const _: () = {
+    trait Single<Guess> {
+        const YES: () = ();
+    }
+    impl<T> Single<()> for T {}
+    impl<T: Clone> Single<u8> for T {}
+    let () = <Region as Single<_>>::YES;
+    let () = <Piece as Single<_>>::YES;
+    assert!(!core::mem::needs_drop::<Region>() && !core::mem::needs_drop::<Piece>());
+};
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    const FREE: u64 = 0x8000_0000;
+
+    /// A region in this process's memory, which lies above the limit. The
+    /// memory lives as long as the second value.
+    pub fn here(shift: u64) -> (Region, Vec<u64>) {
+        let mut memory = vec![u64::MAX; (ASK + ALIGN) as usize / 8];
+        let start = (memory.as_mut_ptr() as u64).next_multiple_of(PAGE);
+        let layout = Layout::new(start + shift, ASK, u64::MAX).unwrap();
+        // SAFETY: inside `memory`, which nothing else uses.
+        (unsafe { Region::prepare(layout) }, memory)
+    }
+
+    #[test]
+    fn it_fits_wherever_the_pages_begin() {
+        for page in 0..1024 {
+            let start = FREE + page * PAGE;
+            let layout = Layout::new(start, ASK, regs::REGION_BELOW).unwrap();
+            assert!(layout.base.is_multiple_of(2 << 20));
+            let [(a, b), (c, d)] = layout.guards();
+            assert_eq!((a, d), (start, start + ASK));
+            assert_eq!((b, c), (layout.base, layout.base + (64 << 20)));
+            for guard in [b - a, d - c] {
+                assert!((1 << 20..3 << 20).contains(&guard), "{guard:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn it_never_reaches_the_limit() {
+        let highest = 0x2_8000_0000 - ASK;
+        assert_eq!(Region::check(highest, ASK), Ok(()));
+        let high = Err("the memory lies too high for the GPU");
+        assert_eq!(Region::check(highest + PAGE, ASK), high);
+        assert_eq!(Region::check(highest, ASK + PAGE), high);
+        assert_eq!(Region::check(0x4_7000_0000, ASK), high);
+        assert_eq!(
+            Region::check(FREE, ASK - PAGE),
+            Err("the memory is too small")
+        );
+        for (start, length) in [(0, ASK), (FREE + 8, ASK), (FREE, ASK + 8)] {
+            let wrong = Err("the memory is not whole pages");
+            assert_eq!(Region::check(start, length), wrong);
+        }
+        assert!(Region::check(u64::MAX - PAGE + 1, ASK).is_err());
+    }
+
+    #[test]
+    fn the_region_is_zero_and_every_byte_of_the_guards_is_watched() {
+        for shift in [0, 4096, 1 << 20] {
+            let (region, _memory) = here(shift);
+            // SAFETY: the region is in `_memory`.
+            let content =
+                unsafe { core::slice::from_raw_parts(region.base() as *const u8, SIZE as usize) };
+            assert!(content.iter().all(|byte| *byte == 0));
+            assert_eq!(region.first_change(), None);
+            let (start, end) = region.span();
+            let after = region.base() + SIZE;
+            for address in [
+                start,
+                start + 13,
+                region.base() - 1,
+                after,
+                after + 7,
+                end - 1,
+            ] {
+                let byte = address as *mut u8;
+                // SAFETY: as above.
+                unsafe {
+                    let before = byte.read_volatile();
+                    for value in [before ^ 1, before ^ 0x80, !before] {
+                        byte.write_volatile(value);
+                        assert_eq!(region.first_change(), Some(address));
+                    }
+                    byte.write_volatile(before);
+                }
+                assert_eq!(region.first_change(), None);
+            }
+            // Of two, the first.
+            // SAFETY: as above.
+            unsafe {
+                (after as *mut u64).write_volatile(0);
+                (region.base() as *mut u64).sub(1).write_volatile(0);
+            }
+            assert_eq!(region.first_change(), Some(region.base() - 8));
+        }
+    }
+
+    /// A stray write of zeros or ones, or of another place's pattern.
+    #[test]
+    fn the_pattern_is_unlike_what_strays() {
+        for address in (FREE..FREE + (3 << 20)).step_by(8).chain([0x2_7fff_fff8]) {
+            let word = pattern(address);
+            assert!(word != 0 && word != u64::MAX);
+            for other in [
+                address + 8,
+                address + PAGE,
+                address + ALIGN,
+                address ^ 1 << 32,
+            ] {
+                assert_ne!(word, pattern(other));
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_never_overlap_and_end_with_the_region() {
+        let layout = Layout::new(FREE, ASK, regs::REGION_BELOW).unwrap();
+        let mut region = Region { layout, used: 0 };
+        let mut end = region.base();
+        for (bytes, align) in [(1, PAGE), (PAGE, PAGE), (5000, 1 << 17), (PAGE, ALIGN)] {
+            let piece = region.take(bytes, align).unwrap();
+            assert!(piece.address().is_multiple_of(align) && piece.address() >= end);
+            assert_eq!(piece.length(), bytes.next_multiple_of(PAGE));
+            end = piece.address() + piece.length();
+        }
+        for (bytes, align) in [
+            (0, PAGE),
+            (1, 0),
+            (1, 1),
+            (1, 3 * PAGE),
+            (1, 2 * ALIGN),
+            (u64::MAX, PAGE),
+            (SIZE, PAGE),
+        ] {
+            assert!(region.take(bytes, align).is_none(), "{bytes:#x} {align:#x}");
+        }
+        // A refusal takes nothing, and the rest is there to the last page.
+        let rest = region.base() + SIZE - end;
+        let last = region.take(rest, PAGE).unwrap();
+        assert_eq!(last.address(), end);
+        assert!(region.take(1, PAGE).is_none());
+    }
+}

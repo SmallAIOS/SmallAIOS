@@ -15,6 +15,7 @@ use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers, Window};
 use super::node::{self, NodeError};
+use super::region::Region;
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
@@ -56,8 +57,14 @@ pub trait Board {
     fn look_at_window(&mut self) -> Result<bool, &'static str>;
     /// Map the register window, or leave everything as it is.
     fn map_window(&mut self, power: &Powered) -> Result<Self::Registers, &'static str>;
-    /// The ranges of memory the kernel uses, by index.
+    /// The ranges of memory the kernel uses, by index. The GPU's own region
+    /// comes first, so that it is named and not what surrounds it.
     fn memory(&self, index: usize) -> Option<Memory>;
+    /// The memory set aside for the GPU. There with a limit of 3 or more.
+    fn region(&mut self) -> Option<&mut Region>;
+    /// A firmware file, checked. Those that the permitted steps need are
+    /// there.
+    fn firmware(&self, name: &str) -> Option<&'static [u8]>;
     /// A counter that always runs, and its counts per second.
     fn now(&mut self) -> u64;
     fn frequency(&self) -> u64;
@@ -107,6 +114,8 @@ pub enum Failure {
     NoProtectedMemory(u32, u32),
     Overlap(u64, u64, Memory),
     MemoryUnknown,
+    /// Address of the first changed byte in a guard band.
+    GuardChanged(u64),
 }
 
 impl fmt::Display for Failure {
@@ -181,6 +190,11 @@ impl fmt::Display for Failure {
                 memory.name, memory.start, memory.end
             ),
             Self::MemoryUnknown => f.write_str("nobody knows which memory the kernel uses"),
+            Self::GuardChanged(address) => write!(
+                f,
+                "a guard band has changed, first at {address:#x}: something wrote outside the \
+                 GPU's memory"
+            ),
         }
     }
 }
@@ -253,7 +267,8 @@ pub enum LimitError {
     Empty,
     TooLong,
     NotANumber,
-    TooHigh(u32),
+    /// The step, and the last one there is.
+    TooHigh(u32, u32),
 }
 
 impl fmt::Display for LimitError {
@@ -262,11 +277,8 @@ impl fmt::Display for LimitError {
             Self::Empty => f.write_str("it is empty"),
             Self::TooLong => write!(f, "it is longer than {MAX_LIMIT_FILE} bytes"),
             Self::NotANumber => f.write_str("it is not one decimal number"),
-            Self::TooHigh(step) => {
-                write!(
-                    f,
-                    "it says {step}, and this image knows steps up to {LAST_STEP}"
-                )
+            Self::TooHigh(step, last) => {
+                write!(f, "it says {step}, and this image knows steps up to {last}")
             }
         }
     }
@@ -275,9 +287,10 @@ impl fmt::Display for LimitError {
 /// Longest content of the step file. Read one byte more to notice.
 pub const MAX_LIMIT_FILE: usize = 16;
 
-/// The highest permitted step from the content of the step file. White space
-/// around the number is fine: editors add line ends.
-pub fn parse_limit(content: &[u8]) -> Result<u32, LimitError> {
+/// The highest permitted step from the content of the step file, for an image
+/// that knows steps up to `last`: [`LAST_STEP`], or one more in a test. White
+/// space around the number is fine: editors add line ends.
+pub fn parse_limit(content: &[u8], last: u32) -> Result<u32, LimitError> {
     if content.len() > MAX_LIMIT_FILE {
         return Err(LimitError::TooLong);
     }
@@ -294,19 +307,26 @@ pub fn parse_limit(content: &[u8]) -> Result<u32, LimitError> {
             .saturating_mul(10)
             .saturating_add(u32::from(digit - b'0'));
     }
-    if step > LAST_STEP {
-        return Err(LimitError::TooHigh(step));
+    if step > last {
+        return Err(LimitError::TooHigh(step, last));
     }
     Ok(step)
 }
 
-/// Do the steps up to `limit`, none after one that failed. Call once, with
-/// work accepted. Whatever happens, this returns with the board running.
-pub fn run<B: Board>(board: &mut B, limit: u32) {
+/// What must happen after the steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum End {
+    /// The board may run on.
+    RunOn,
+    /// Something wrote to memory that is not the GPU's. Switch the board off.
+    SwitchOff,
+}
+
+/// Do the steps up to `limit`, none after one that failed, and look at the
+/// guard bands after each. Call once, with work accepted.
+pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     let limit = limit.min(LAST_STEP);
-    if limit == 0 {
-        return;
-    }
     for step in 1..=limit {
         let result = match step {
             1 => look(board),
@@ -314,13 +334,33 @@ pub fn run<B: Board>(board: &mut B, limit: u32) {
         };
         if let Err(why) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
+        }
+        // Also after a failure.
+        if let Err(why) = check_guards(board) {
+            board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
+            return End::SwitchOff;
+        }
+        if result.is_err() {
             board.say(format_args!(
                 "No further GPU access in this boot. The board runs on"
             ));
-            return;
+            return End::RunOn;
         }
         board.say(format_args!("GPU step {step} of {limit} done"));
     }
+    End::RunOn
+}
+
+/// Whether anything was written beside the GPU's memory. Without such memory
+/// there is nothing to look at. Takes a few milliseconds.
+pub fn check_guards<B: Board>(board: &mut B) -> Result<(), Failure> {
+    match board.region().map(|region| region.first_change()) {
+        None => return Ok(()),
+        Some(Some(address)) => return Err(Failure::GuardChanged(address)),
+        Some(None) => {}
+    }
+    board.say(format_args!("guard bands unchanged"));
+    Ok(())
 }
 
 const CLOCKS: [(&str, u32); 5] = [

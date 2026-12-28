@@ -44,7 +44,7 @@ fi
 
 # First look at all of them.
 bad=0 count=0
-while read -r sum size name; do
+while read -r sum size name _; do
     count=$((count + 1))
     if ! present "$name"; then
         echo "MISSING  $name"
@@ -63,7 +63,7 @@ to=$stick/gpu/firmware
 mkdir -p "$to"
 part=
 trap '[ -z "$part" ] || rm -f -- "$part"' EXIT
-while read -r sum size name; do
+while read -r sum size name _; do
     part=$to/$name.part
     content "$name" > "$part"
     # Read back what is on the stick now.

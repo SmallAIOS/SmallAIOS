@@ -8,10 +8,11 @@ use alloc::{format, vec, vec::Vec};
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Window};
+use super::region;
 use super::regs::{self, Register, Use};
 use super::simulator::Event::{Asked, Mapped, Read, Wrote};
 use super::simulator::{tree, Event, Orin, Treatment, LIKE, SECOND};
-use super::steps::{parse_limit, run, Board, Failure, Going, LimitError};
+use super::steps::{parse_limit, run, Board, End, Failure, Going, LimitError};
 use super::window::{plan, Plan, BLOCK};
 
 const CLK: u32 = 22;
@@ -24,7 +25,7 @@ const ROUND_RATE: u32 = 3 << 24;
 
 /// Run up to a step, and check what must hold for every run whatsoever.
 fn go(mut board: Orin, limit: u32) -> Orin {
-    run(&mut board, limit);
+    assert_eq!(run(&mut board, limit), End::RunOn);
     let events = board.events();
     // Each register access has its line just before it, and that line had
     // the serial port for itself. Repeated reads of the one register that is
@@ -176,14 +177,14 @@ fn a_good_run_does_exactly_this() {
 #[test]
 fn without_a_limit_nothing_happens() {
     let mut board = Orin::new();
-    run(&mut board, 0);
+    assert_eq!(run(&mut board, 0), End::RunOn);
     assert!(board.events().is_empty() && board.boundaries.is_empty());
 }
 
 #[test]
 fn step_1_only_asks() {
     let mut board = Orin::new();
-    run(&mut board, 1);
+    assert_eq!(run(&mut board, 1), End::RunOn);
     assert_eq!(tidy(board.deeds()), questions());
     assert_eq!(board.entries, [0; 8]);
     assert!(board.text().ends_with("GPU step 1 of 1 done"));
@@ -712,7 +713,7 @@ fn a_gate_that_closes_in_the_countdown_keeps_the_power_off() {
     // The countdown ends 20 s after step 1, which takes next to nothing.
     let power_at = {
         let mut board = Orin::new();
-        run(&mut board, 1);
+        assert_eq!(run(&mut board, 1), End::RunOn);
         board.now() + 20 * SECOND
     };
     for (from, reason) in [
@@ -740,7 +741,7 @@ fn a_step_that_takes_too_long_ends() {
     let mut board = Orin::new();
     board.boundary_takes = SECOND * 145 / 1000;
     let before = board.now();
-    run(&mut board, 2);
+    assert_eq!(run(&mut board, 2), End::RunOn);
     failed(&board, 2, "it took longer than 3000 ms");
     assert!(accesses(&board) > 0);
     let took = board.now() - before;
@@ -748,7 +749,7 @@ fn a_step_that_takes_too_long_ends() {
 
     let mut board = Orin::new();
     board.boundary_takes = SECOND / 5;
-    run(&mut board, 2);
+    assert_eq!(run(&mut board, 2), End::RunOn);
     failed(&board, 1, "it took longer than 2000 ms");
 }
 
@@ -855,13 +856,54 @@ fn the_limit_is_a_plain_number_this_image_knows() {
         (b"2.0", Err(LimitError::NotANumber)),
         (b"\xef\xbb\xbf2", Err(LimitError::NotANumber)),
         (b"\xff\xfe2\0", Err(LimitError::NotANumber)),
-        (b"3", Err(LimitError::TooHigh(3))),
-        (b"99", Err(LimitError::TooHigh(99))),
-        (b"4294967298", Err(LimitError::TooHigh(u32::MAX))),
+        (b"3", Err(LimitError::TooHigh(3, 2))),
+        (b"99", Err(LimitError::TooHigh(99, 2))),
+        (b"4294967298", Err(LimitError::TooHigh(u32::MAX, 2))),
         (b"0000000000000002", Ok(2)),
         (b"00000000000000002", Err(LimitError::TooLong)),
         (b"2                ", Err(LimitError::TooLong)),
     ] {
-        assert_eq!(parse_limit(content), wanted, "{content:?}");
+        assert_eq!(parse_limit(content, 2), wanted, "{content:?}");
     }
+    // An image that knows one step more.
+    assert_eq!(parse_limit(b"3", 3), Ok(3));
+    assert_eq!(parse_limit(b"4", 3), Err(LimitError::TooHigh(4, 3)));
+}
+
+#[test]
+fn a_write_beside_the_gpus_memory_ends_everything() {
+    let changed = |board: &Orin| {
+        format!("a guard band has changed, first at {:#x}", {
+            board.stray_write.unwrap()
+        })
+    };
+    // Nothing strays: said after each step.
+    let (region, _memory) = region::tests::here(0);
+    let mut board = Orin::new();
+    board.region = Some(region);
+    let board = go(board, 2);
+    assert_eq!(board.text().matches("guard bands unchanged").count(), 2);
+    has(&board, "GPU step 2 of 2 done");
+
+    // The step itself went well.
+    let mut board = board;
+    let after = board.region.as_ref().unwrap().base() + region::SIZE;
+    let mut next = Orin::new();
+    next.region = board.region.take();
+    next.stray_write = Some(after + 5);
+    assert_eq!(run(&mut next, 2), End::SwitchOff);
+    has(&next, "GPU step 1 of 2 done");
+    let last = format!("GPU step 2 of 2 FAILED: {}: something", changed(&next));
+    assert!(next.text().lines().last().unwrap().starts_with(&last));
+    assert!(!next.text().contains("The board runs on"));
+
+    // The step failed, too: both are said.
+    let mut both = Orin::new().value(0, 0);
+    both.region = next.region.take();
+    // Undo the first write, and change the other guard.
+    unsafe { *((after + 5) as *mut u8) ^= 1 };
+    both.stray_write = Some(both.region.as_ref().unwrap().span().0);
+    assert_eq!(run(&mut both, 2), End::SwitchOff);
+    has(&both, "GPU step 2 of 2 FAILED: unexpected chip");
+    has(&both, &changed(&both));
 }

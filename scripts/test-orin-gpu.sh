@@ -4,16 +4,18 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 and 2). The hardware-independent
+# (OpenSpec orin-ga10b-compute-v1, steps 1 and 2, and the firmware files and
+# memory that step 3 needs, with stand-ins). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
 #
 # Usage: test-orin-gpu.sh <smallaios-uefi-virt-test.efi> [log directory]
 #
-# The image must be built with `--features cooling-test,orin-gpu`. What goes
+# The image must be built with `--features
+# cooling-test,orin-gpu,boot-screen,model-files`. What goes
 # wrong is chosen by flags in the device tree, see arch/aarch64/src/gpu_test.rs.
-# Needs qemu-system-aarch64, the AAVMF firmware, mtools and dtc. Runs JOBS
-# boots at a time (default: half the processors). Each takes up to a minute.
+# Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
+# JOBS boots at a time (default: half the processors). Each takes up to a minute.
 
 set -uo pipefail
 
@@ -39,11 +41,30 @@ qemu-system-aarch64 -M "$machine,dumpdtb=$work/virt.dtb" -cpu cortex-a72 -m 1G \
     -display none -nic none >/dev/null 2>&1
 dtc -q -I dtb -O dts "$work/virt.dtb" > "$work/virt.dts"
 
+# Stand-ins for the firmware, as in arch/aarch64/src/gpu_test_firmware.list,
+# and a model that is only read.
+stand_in() { yes "SmallAIOS stand-in for step $1" | head -c "$2"; }
+fw() { mkdir -p "$work/files-$1"; stand_in 3 136048 > "$work/files-$1/stand-in-3.bin"; }
+for c in good extra changed short long missing; do fw $c; done
+one=stand-in-3.bin
+stand_in 5 5000 > "$work/files-extra/stand-in-4.bin"
+stand_in 6 3000000 > "$work/files-extra/OTHER.BIN"
+printf 'X' | dd of="$work/files-changed/$one" bs=1 seek=100000 conv=notrunc status=none
+truncate -s -1 "$work/files-short/$one"
+truncate -s +1 "$work/files-long/$one"
+rm "$work/files-missing/$one"; stand_in 4 5000 > "$work/files-missing/stand-in-4.bin"
+mkdir "$work/model"
+stand_in 7 3000000 > "$work/model/weights.bin"
+stand_in 8 100 > "$work/model/config.json"
+(cd "$work/model" && sha256sum weights.bin config.json > "$work/sums"; mv "$work/sums" SHA256SUMS)
+
 good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0 0x1000000 0x0 0x18000000 0x0 0x1000000>; };'
 
 # boot <name> <content of the step file, "none" or "directory">
 #      <GPU node, "good" or "none"> <flags[:temperatures]>
 #      <pattern that ends the run> [seconds to go on after it, default 3]
+# With variables: fw=<which firmware directory>, memory=<size>, model=yes,
+# screen=yes.
 boot() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
     local d=$work/$name log=$logs/$name.log temperatures=40250
@@ -65,9 +86,14 @@ boot() {
         *)  printf "$step" > "$d/step.txt"
             mmd -i "$d/img" ::/gpu && mcopy -i "$d/img" "$d/step.txt" ::/gpu/step.txt ;;
     esac
+    if [ -n "${fw:-}" ]; then
+        [ "$step" != none ] || mmd -i "$d/img" ::/gpu
+        mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
+    fi
+    [ -z "${model:-}" ] || mcopy -s -i "$d/img" "$work/model" ::/model
     : > "$log"
-    timeout 120 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m 1G \
-        -display none -nic none -monitor none -dtb "$d/test.dtb" \
+    timeout 120 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m "${memory:-1G}" \
+        ${screen:+-device ramfb} -display none -nic none -monitor none -dtb "$d/test.dtb" \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
         -drive if=pflash,format=raw,file="$d/vars" \
         -drive if=none,format=raw,file="$d/img",id=hd0 \
@@ -159,6 +185,25 @@ run lost          "$two"     good none:$cool,refuse 'heartbeat 42 '
 run mute          "$two"     good gpu-mute 'nothing ends this run'
 run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
+# Getting ready for step 3. Then steps 1 and 2 run as they do on the board.
+three='3\r\n' ready=gpu-prepare
+run three         "$three"   good none "$beat"
+run four          '4'        good $ready "$beat"
+fw=good run fw-good            "$three" good $ready "$done2" 5
+fw=extra run fw-extra          "$three" good $ready "$done2"
+fw=changed run fw-not-needed   "$two"   good $ready 'step 1 of 2'
+for what in changed short long missing; do
+    fw=$what run fw-$what      "$three" good $ready 'step 1 of 2'
+done
+run fw-none                    "$three" good $ready 'step 1 of 2'
+fw=good run no-room            "$three" good $ready,gpu-no-room 'step 1 of 2'
+fw=good memory=256M run no-heap "$three" good $ready 'step 1 of 2'
+fw=good memory=10G run high    "$three" good $ready 'step 1 of 2'
+fw=good model=yes screen=yes run everything "$three" good $ready 'step 1 of 2'
+fw=good run wpr-region         "$three" good $ready,gpu-wpr-region "$failed"
+for where in start before after end; do
+    fw=good run guard-$where   "$three" good $ready,gpu-guard@$where 'nothing ends this run'
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -234,8 +279,83 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
+expect three       'it says 3, and this image knows steps up to 2: step limit 0' "$beat" "$untouched" "$never"
+expect four        'it says 4, and this image knows steps up to 3: step limit 0' "$beat" "$untouched" "$never"
+reading='>> .gpu.  Reading the firmware for steps up to 3'
+prepared=('Step limit 3, from' "$reading" 'stand-in-3.bin: 136048 bytes' 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
+    'Calling ExitBootServices' 'Work is accepted')
+expect fw-good     "${prepared[@]}" 'guard bands unchanged' 'step 1 of 2 done' 'apart from all memory' \
+    'guard bands unchanged' "$done2" 'heartbeat .*work=accepted' "$never" '!FAILED|stand-in-4|instead of'
+expect fw-extra    "${prepared[@]}" "$done2" "$never" '!FAILED|stand-in-4|OTHER|instead of'
+expect fw-not-needed 'Step limit 2, from' 'step 1 of 2 done' "$never" '!Reading the firmware|stand-in-|Memory for the GPU|guard band'
+lower=': step limit 2 instead of 3' 
+fallen=('Calling ExitBootServices' 'step 1 of 2 done' "$never" '!Memory for the GPU|guard band')
+expect fw-changed  "$reading" "firmware $one: damaged, the checksum differs$lower" "${fallen[@]}"
+expect fw-short    "$reading" "firmware $one: 136047 bytes long, wanted 136048 bytes$lower" "${fallen[@]}"
+expect fw-long     "$reading" "firmware $one: 136049 bytes long, wanted 136048 bytes$lower" "${fallen[@]}"
+expect fw-missing  "$reading" "firmware $one: opening failed, status=0x800000000000000E$lower" "${fallen[@]}"
+expect fw-none     "$reading" ".gpu.firmware: opening failed, status=0x800000000000000E$lower" "${fallen[@]}"
+expect no-room     'checksum right' "memory for the GPU: UEFI has no room for [0-9]+ bytes$lower" "${fallen[@]}"
+expect no-heap     'checksum right' "memory for the GPU: it leaves less than 256 MiB for the heap$lower" "${fallen[@]}"
+expect high        "${prepared[@]}" 'step 1 of 2 done' "$never"
+expect everything  'Model in memory: 2 files' "${prepared[@]}" 'step 1 of 2 done' "$never"
+expect wpr-region  "${prepared[@]}" "too close to memory in use, the GPU's memory and its guards" 'guard bands unchanged' "${after[@]}"
+for where in start before after end; do
+    expect guard-$where "${prepared[@]}" 'guard bands unchanged' 'step 1 of 2 done' 'changed a byte at 0x' \
+        'step 2 of 2 FAILED: a guard band has changed, first at 0x' "Switching off: a write outside the GPU's memory" \
+        'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 2 of 2 done|The board runs on'
+    python3 -I - "$logs/guard-$where.log" <<'PY' || fail guard-$where "another address was reported"
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+made = re.search(r"changed a byte at 0x(\w+)", log)
+told = re.search(r"first at 0x(\w+)", log)
+sys.exit(not (made and told and int(made[1], 16) == int(told[1], 16)))
+PY
+done
+
+# Files and memory that are not used after all are free again.
+usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }
+for name in changed short long missing none; do
+    [ -n "$(usable fw-$name)" ] && [ "$(usable fw-$name)" -ge $(($(usable good) - 1)) ] ||
+        fail fw-$name "$(usable fw-$name) MiB free, $(usable good) without firmware"
+done
+[ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
+
+# Nothing lies in the GPU's memory or its guards, and they lie where they must.
+for name in fw-good high everything; do
+    python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
+import re, sys
+log = open(sys.argv[2], errors="replace").read()
+MIB = 1 << 20
+def number(pattern):
+    return [int(x, 16) for x in re.findall(pattern, log, re.M)]
+base, = number(r"Memory for the GPU: 64 MiB at 0x(\w+)")
+start, = number(r"with guards 0x(\w+) to")
+end, = number(r"with guards 0x\w+ to 0x(\w+)")
+assert base % (2 * MIB) == 0 and start + MIB <= base and base + 65 * MIB <= end <= 0x280000000
+known = {n: int(a, 16) for n, a in re.findall(r"in use: (\S+) 0x(\w+)", log)}
+used = {"image": (known["image"], known["image-end"])}
+assert known["image"] < known["image-end"] < known["image"] + 16 * MIB
+for n in ("stack", "tables", "tree"):
+    assert known[n]
+    used[n] = (known[n], known[n] + 1)
+mib, at = re.search(r"Initialized: (\d+) MiB at 0x(\w+)", log).groups()
+used["heap"] = (int(at, 16), int(at, 16) + int(mib) * MIB)
+files = re.findall(r"^\[\w+\] +(\S+): (\d+) bytes$\n(?:.* of .* MiB\n)*.*checksum right.* at 0x(\w+)$", log, re.M)
+for n, size, at in files:
+    used[n] = (int(at, 16), int(at, 16) + int(size))
+if sys.argv[1] == "everything":
+    w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
+    used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
+assert len(files) == (3 if sys.argv[1] == "everything" else 1), files
+inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
+assert not inside, inside
+print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
+PY
+done
+
 if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 and 2, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 and 2, and getting ready for step 3, $(find "$logs" -name '*.log' | wc -l) boots"

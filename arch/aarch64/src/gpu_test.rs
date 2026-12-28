@@ -16,16 +16,25 @@
 //! | `gpu-ring-stuck`, `gpu-ring-fails` | the register ring never finishes, or does not connect |
 //! | `gpu-no-wpr`, `gpu-wpr-heap` | no protected memory; protected memory inside the heap |
 //! | `gpu-window-empty`, `gpu-window-partial` | the window is where QEMU's firmware maps nothing, or only the last five blocks |
+//! | `gpu-prepare` | the step file may say 3: firmware files and memory as for step 3, then steps 1 and 2 |
+//! | `gpu-no-room` | UEFI is asked for the GPU's memory where there is none |
+//! | `gpu-guard@W` | one byte of a guard band changes in step 2: `start`, `before`, `after`, `end` |
+//! | `gpu-wpr-region` | protected memory inside the GPU's own |
+//!
+//! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
+//! their list is `gpu_test_firmware.list`.
 //!
 //! Without a GPU node in the device tree none of it is reached.
 
 #![cfg(all(feature = "cooling-test", feature = "orin-gpu", target_os = "uefi"))]
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Registers;
+use smallaios_arch_nvidia::tegra234::region::{Region, SIZE};
 use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
 use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
+use smallaios_arch_nvidia::tegra234::LAST_STEP;
 
 use crate::boot_uefi::heap_region;
 use crate::cooling_test::{has, has_parts};
@@ -109,6 +118,95 @@ pub fn window() -> u64 {
     }
 }
 
+pub const FIRMWARE_LIST: &str = include_str!("gpu_test_firmware.list");
+
+/// The highest step the step file may name.
+pub fn last_step() -> u32 {
+    if has("gpu-prepare") {
+        3
+    } else {
+        LAST_STEP
+    }
+}
+
+/// Where the GPU's memory must end. QEMU has nothing below 1 GiB that UEFI
+/// could give away.
+pub fn region_below() -> u64 {
+    if has("gpu-no-room") {
+        0x4000_0000
+    } else {
+        regs::REGION_BELOW
+    }
+}
+
+/// The GPU's memory, for `gpu-wpr-region`.
+static REGION: AtomicU64 = AtomicU64::new(0);
+
+/// Print what the script compares with the GPU's memory: where this kernel's
+/// image, stack, page tables and device tree are. The heap, the files and the
+/// screen have lines of their own.
+pub fn show_memory(region: Option<&Region>) {
+    let Some(region) = region else { return };
+    REGION.store(region.base(), Relaxed);
+    extern "C" {
+        /// The first byte of the image, from the linker.
+        static __ImageBase: u8;
+    }
+    let image = &raw const __ImageBase;
+    // SAFETY: the header of our own image: where its second part begins, and
+    // in there the size of the whole.
+    let size = unsafe {
+        let second = image.add(0x3C).cast::<u32>().read_unaligned() as usize;
+        image.add(second + 0x50).cast::<u32>().read_unaligned()
+    };
+    let tables: u64;
+    // SAFETY: reading this register has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) tables, options(nomem, nostack, preserves_flags))
+    };
+    let local = 0u8;
+    let tree = crate::cooling::device_tree().map_or(0, |_| {
+        // SAFETY: written once, before anything else ran.
+        unsafe { crate::boot_uefi::DTB_PTR as u64 }
+    });
+    for (name, address) in [
+        ("image", image as u64),
+        ("image-end", image as u64 + u64::from(size)),
+        ("stack", &raw const local as u64),
+        ("tables", tables & 0xFFFF_FFFF_F000),
+        ("tree", tree),
+    ] {
+        uart::puts("[test] in use: ");
+        uart::puts(name);
+        uart::puts(" 0x");
+        uart::put_hex(address);
+        uart::puts("\n");
+    }
+}
+
+/// Change one byte in a guard band, if a flag says so.
+pub fn damage_guard(region: Option<&Region>) {
+    let Some(region) = region else { return };
+    let (start, end) = region.span();
+    for (name, address) in [
+        ("start", start),
+        ("before", region.base() - 1),
+        ("after", region.base() + SIZE),
+        ("end", end - 1),
+    ] {
+        if has_parts("gpu-guard@", name) {
+            // SAFETY: in memory that is the GPU's alone.
+            unsafe {
+                let byte = address as *mut u8;
+                byte.write_volatile(byte.read_volatile() ^ 1);
+            }
+            uart::puts("[test] changed a byte at 0x");
+            uart::put_hex(address);
+            uart::puts("\n");
+        }
+    }
+}
+
 /// With a window that is partly mapped, ask for it to be mapped: it must be
 /// refused, and every block stay as it was.
 pub fn try_partial_window(like: u64) {
@@ -168,6 +266,8 @@ impl Registers for Gpu {
             0x1F_A81C | 0x1F_A820 => {
                 let start = if has("gpu-wpr-heap") {
                     heap_region().map_or(0, |heap| (heap.base + heap.size / 2) >> 12)
+                } else if has("gpu-wpr-region") {
+                    REGION.load(Relaxed) >> 12
                 } else {
                     0x47_F000
                 };

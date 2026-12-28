@@ -21,7 +21,7 @@ pass() { echo "PASS $*"; }
 # The list is the table in sources.md.
 sources=$(ls "$here"/../openspec/changes/{,archive/*-}orin-ga10b-compute-v1/sources.md 2>/dev/null)
 sed -n '/^## Firmware files/,$p' "$sources" |
-    sed -nE 's/^\| `([^`]+)` \| ([0-9]+) \| `([0-9a-f]{64})` .*/\3 \2 \1/p' > "$work/table"
+    sed -nE 's/^\| `([^`]+)` \| ([0-9]+) \| `([0-9a-f]{64})` \| ([0-9]+) \|$/\3 \2 \1 \4/p' > "$work/table"
 if [ "$(wc -l < "$work/table")" = 11 ] && grep -v '^#' "$here/orin-gpu-firmware.list" | cmp -s - "$work/table"; then
     pass "the list has the 11 files of sources.md"
 else
@@ -39,7 +39,7 @@ clock=$system/sys/kernel/debug/bpmp/debug/clk
 mkdir -p "$firmware" "$system"/{etc,commands,proc/device-tree} "$gpu" "$rate" "$clock"/{gpusys,emc}
 for name in $(cut -d' ' -f3 "$work/table"); do
     head -c $((RANDOM + 1)) /dev/urandom > "$firmware/$name"
-    echo "$(sha256sum < "$firmware/$name" | cut -d' ' -f1) $(stat -c %s "$firmware/$name") $name"
+    echo "$(sha256sum < "$firmware/$name" | cut -d' ' -f1) $(stat -c %s "$firmware/$name") $name 4"
 done > "$work/scripts/orin-gpu-firmware.list"
 echo "not on the list" > "$firmware/other.bin"
 echo '# R36 (release), REVISION: 4.7, GCID: 1, BOARD: generic' > "$system/etc/nv_tegra_release"
@@ -60,7 +60,7 @@ user=alice-example
 stick=$work/media/$user/SMALLAIOS
 stick() { rm -rf "$stick"; mkdir -p "$stick"; }
 copied() { ls "$stick/gpu/firmware" 2>/dev/null | wc -l; }
-right() { while read -r sum _ name; do
+right() { while read -r sum _ name _; do
     [ "$(sha256sum < "$stick/gpu/firmware/$name" | cut -d' ' -f1)" = "$sum" ] || return 1
 done < "$1"; }
 list=$work/scripts/orin-gpu-firmware.list

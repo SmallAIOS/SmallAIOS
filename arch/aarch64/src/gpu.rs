@@ -4,6 +4,9 @@
 //! The Orin's GPU, for `smallaios_arch_nvidia::tegra234` (OpenSpec
 //! `orin-ga10b-compute-v1`): this file is the board, the steps are there.
 //!
+//! From step 3 on it also needs firmware files and memory of its own, which
+//! `gpu_prepare.rs` gets while UEFI still runs.
+//!
 //! Nothing here touches the GPU unless the file `\gpu\step.txt` beside the
 //! kernel holds a number above 0.
 
@@ -13,8 +16,9 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
+use smallaios_arch_nvidia::tegra234::region::Region;
 use smallaios_arch_nvidia::tegra234::steps::MAX_LIMIT_FILE;
-use smallaios_arch_nvidia::tegra234::{self, Board, Memory};
+use smallaios_arch_nvidia::tegra234::{self, Board, End, Memory};
 use smallaios_kernel::fdt::Fdt;
 use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::work_gate::{self, Reason, Work};
@@ -22,12 +26,12 @@ use smallaios_kernel::work_gate::{self, Reason, Work};
 use crate::cooling::{self, counter, frequency};
 use crate::uefi::{Handle, Status, SystemTable};
 use crate::uefi_files::{CallError, Opened};
-use crate::{boot_uefi, gpu_window, heat, platform, tick, uart};
+use crate::{boot_uefi, gpu_prepare, gpu_window, heat, platform, tick, uart};
 
 #[cfg(feature = "cooling-test")]
-use crate::gpu_test as hardware;
+pub(crate) use crate::gpu_test as hardware;
 #[cfg(not(feature = "cooling-test"))]
-use orin as hardware;
+pub(crate) use orin as hardware;
 
 /// How long to wait for the temperature monitor to accept work.
 const PATIENCE_SECONDS: u64 = 30;
@@ -45,15 +49,16 @@ impl Write for Console {
     }
 }
 
-fn say(line: fmt::Arguments<'_>) {
+pub(crate) fn say(line: fmt::Arguments<'_>) {
     let _ = writeln!(Console, "[gpu]  {line}");
 }
 
-fn say_next(line: fmt::Arguments<'_>) {
+pub(crate) fn say_next(line: fmt::Arguments<'_>) {
     let _ = writeln!(Console, ">> [gpu]  {line}");
 }
 
 /// Read the step file. Without one, or with anything wrong, the limit stays 0.
+/// With 3 or more in it, get ready for that, or fall back to 2.
 ///
 /// # Safety
 /// Boot services must be running, `image` and `system_table` be UEFI's, and
@@ -99,10 +104,12 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
             return;
         }
     };
-    match tegra234::parse_limit(&buffer[..length]) {
+    match tegra234::parse_limit(&buffer[..length], hardware::last_step()) {
         Ok(0) => say(format_args!("Step limit 0, the GPU stays untouched")),
         Ok(limit) => {
             say(format_args!("Step limit {limit}, from \\gpu\\step.txt"));
+            // SAFETY: as the caller promises.
+            let limit = unsafe { gpu_prepare::before_exit(image, system_table, limit) };
             LIMIT.store(limit, Relaxed);
         }
         Err(why) => say(format_args!(
@@ -112,7 +119,8 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 }
 
 /// Do the permitted steps. Call once, with the fan and the timer running.
-/// Returns whatever happens.
+/// Returns whatever happens, unless something wrote where it should not: then
+/// the board is switched off.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
     if limit == 0 {
@@ -135,7 +143,16 @@ pub fn run() {
     };
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::try_partial_window(LIKE);
-    tegra234::run(&mut Orin { work }, limit);
+    let mut board = Orin {
+        work,
+        region: gpu_prepare::take_region(),
+    };
+    #[cfg(feature = "cooling-test")]
+    crate::gpu_test::show_memory(board.region.as_ref());
+    match tegra234::run(&mut board, limit) {
+        End::RunOn => {}
+        End::SwitchOff => cooling::power_off("a write outside the GPU's memory"),
+    }
 }
 
 /// Sleep until the next interrupt, a millisecond at most.
@@ -146,6 +163,7 @@ fn idle() {
 
 struct Orin {
     work: Work<'static>,
+    region: Option<Region>,
 }
 
 /// A device page in use, to map the window like it.
@@ -190,26 +208,42 @@ impl Board for Orin {
                 "was mapped already"
             }
         ));
+        #[cfg(feature = "cooling-test")]
+        crate::gpu_test::damage_guard(self.region.as_ref());
         Ok(hardware::Gpu::new())
     }
 
     fn memory(&self, index: usize) -> Option<Memory> {
+        let region = self.region.iter().map(|region| {
+            let (start, end) = region.span();
+            let name = "the GPU's memory and its guards";
+            Memory { name, start, end }
+        });
         // By UEFI's types. The heap and the page tables are in what was free
         // or served the firmware's drivers; the kernel and a model are the
-        // loader's. The kernel uses nothing else.
-        boot_uefi::final_memory_map()
-            .filter_map(|(kind, start, pages)| {
-                let name = match kind {
-                    1 => "kernel code",
-                    2 => "kernel data or model",
-                    3 | 4 => "UEFI's, with our stack and page tables",
-                    7 => "free memory with the heap",
-                    _ => return None,
-                };
-                let end = start.saturating_add(pages.saturating_mul(4096));
-                Some(Memory { name, start, end })
-            })
-            .nth(index)
+        // loader's, and so are the GPU's firmware files and its memory, which
+        // UEFI may list as one with its neighbours. The kernel uses nothing
+        // else.
+        let map = boot_uefi::final_memory_map().filter_map(|(kind, start, pages)| {
+            let name = match kind {
+                1 => "kernel code",
+                2 => "kernel data, model or firmware files",
+                3 | 4 => "UEFI's, with our stack and page tables",
+                7 => "free memory with the heap",
+                _ => return None,
+            };
+            let end = start.saturating_add(pages.saturating_mul(4096));
+            Some(Memory { name, start, end })
+        });
+        region.chain(map).nth(index)
+    }
+
+    fn region(&mut self) -> Option<&mut Region> {
+        self.region.as_mut()
+    }
+
+    fn firmware(&self, name: &str) -> Option<&'static [u8]> {
+        gpu_prepare::firmware(name)
     }
 
     fn now(&mut self) -> u64 {
@@ -239,11 +273,23 @@ impl Board for Orin {
 
 /// The real registers.
 #[cfg(not(feature = "cooling-test"))]
-mod orin {
-    use smallaios_arch_nvidia::tegra234::{access::Registers, regs};
+pub(crate) mod orin {
+    use smallaios_arch_nvidia::tegra234::{self, access::Registers, firmware, regs};
 
     pub fn window() -> u64 {
         regs::WINDOW_BASE
+    }
+
+    pub const FIRMWARE_LIST: &str = firmware::LIST;
+
+    /// The highest step the step file may name.
+    pub const fn last_step() -> u32 {
+        tegra234::LAST_STEP
+    }
+
+    /// Nothing of the GPU's memory lies at or above this address.
+    pub const fn region_below() -> u64 {
+        regs::REGION_BELOW
     }
 
     /// Made only by `map_window`, after the MMU agreed.

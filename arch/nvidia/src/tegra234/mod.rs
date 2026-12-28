@@ -15,10 +15,14 @@
 //! | No other register than those of the step | [`access::Window`] looks at the step's list first |
 //! | Only listed requests to the power controller | `Request::is_for_gpu` in the kernel's client |
 //! | A line on serial before each new part of the GPU | [`access::Window`] prints it itself |
+//! | Memory for the GPU is never given back or handed out twice | [`region::Region`] cannot be freed or cloned |
+//! | Only firmware that is known | [`firmware`] has names, sizes and checksums |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
 pub mod access;
+pub mod firmware;
 pub mod node;
+pub mod region;
 pub mod regs;
 pub mod steps;
 pub mod window;
@@ -30,4 +34,4 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-pub use steps::{parse_limit, run, Board, Memory, LAST_STEP};
+pub use steps::{parse_limit, run, Board, End, Memory, LAST_STEP};

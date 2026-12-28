@@ -13,7 +13,8 @@ use alloc::{
 };
 use std::{fs, path::PathBuf};
 
-use super::regs;
+use super::{firmware, regs};
+use smallaios_kernel::model_files::checksum;
 use smallaios_kernel::tegra234::gpu;
 
 const CHANGE: &str = "orin-ga10b-compute-v1";
@@ -183,6 +184,23 @@ fn the_comparison_notices_each_kind_of_difference() {
     );
 }
 
+/// The compiled list of firmware files is the table.
+#[test]
+fn the_firmware_list_is_the_table() {
+    let document = document();
+    let (_, table) = document.split_once("## Firmware files").unwrap();
+    let mut known = firmware::parse(firmware::LIST).unwrap();
+    for row in table.lines().filter(|line| line.starts_with("| `")) {
+        let cells: Vec<_> = row.split('|').map(|c| c.trim().trim_matches('`')).collect();
+        let file = known.next().expect(row);
+        assert_eq!(file.entry.name, cells[1]);
+        assert_eq!(file.size.to_string(), cells[2]);
+        assert_eq!(Ok(file.entry.sha256), checksum(cells[3]));
+        assert_eq!(file.step.to_string(), cells[4]);
+    }
+    assert_eq!(known.next(), None);
+}
+
 /// Whether there is a hexadecimal number. `{:#010x}` is none.
 fn has_hex(code: &str) -> bool {
     code.split("0x")
@@ -204,12 +222,20 @@ fn numbers_are_only_where_they_are_compared() {
             continue;
         }
         looked_at += 1;
-        for (i, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
+        let text = fs::read_to_string(&path).unwrap();
+        // A file's own tests are its last part.
+        let driver = text
+            .lines()
+            .take_while(|line| !line.ends_with("mod tests {"));
+        for (i, line) in driver.enumerate() {
             let code = line.split("//").next().unwrap();
             assert!(!has_hex(code), "{name}:{}: {line}", i + 1);
         }
     }
-    assert_eq!(looked_at, 5, "access, mod, node, steps, window");
+    assert_eq!(
+        looked_at, 7,
+        "access, firmware, mod, node, region, steps, window"
+    );
     // In the two files with the numbers, no constant beside the lists.
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/tegra234/gpu.rs");
     for path in [sources.join("regs.rs"), kernel] {

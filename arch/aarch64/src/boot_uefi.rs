@@ -525,11 +525,16 @@ pub fn heap_region() -> Option<EfiMemRegion> {
         .max_by_key(|region| region.size)
 }
 
+/// Free memory in one region that must be left for the heap, whatever else is
+/// read or set aside before leaving UEFI.
+#[cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
+pub(crate) const HEAP_AT_LEAST: u64 = 256 * 1024 * 1024;
+
 /// How much memory the heap could have if the kernel left UEFI now.
 ///
 /// # Safety
 /// As for [`get_memory_map`].
-#[cfg(all(feature = "model-files", target_os = "uefi"))]
+#[cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
 pub(crate) unsafe fn heap_after_exit(system_table: *const SystemTable) -> u64 {
     if !unsafe { harvest_efi_memory_map(system_table) }.is_success() {
         return 0;
