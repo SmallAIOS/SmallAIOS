@@ -54,7 +54,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    BuiltGraph, GraniteConfig, GraniteMlp, GraphBuilder, LoaderError, TensorView, WeightSource,
+    math, BuiltGraph, GraniteConfig, GraniteMlp, GraphBuilder, LoaderError, TensorView,
+    WeightSource,
 };
 use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
 use crate::tensor::{bf16_to_f32, DataType};
@@ -467,19 +468,19 @@ fn rope_tables(
     let mut cos = Vec::with_capacity(entries);
     let mut sin = Vec::with_capacity(entries);
     let inv_freq: Vec<f64> = (0..half)
-        .map(|i| 1.0 / f64::from(theta).powf(i as f64 / half as f64))
+        .map(|i| 1.0 / math::pow(f64::from(theta), i as f64 / half as f64))
         .collect();
     for pos in 0..max_positions {
         for f in &inv_freq {
-            let angle = pos as f64 * f;
-            cos.push(angle.cos() as f32);
-            sin.push(angle.sin() as f32);
+            let (s, c) = math::sin_cos(pos as f64 * f);
+            cos.push(c as f32);
+            sin.push(s as f32);
         }
     }
     Ok((cos, sin))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 pub(crate) mod tests {
     use super::*;
     use crate::model_loader::SafetensorsFile;

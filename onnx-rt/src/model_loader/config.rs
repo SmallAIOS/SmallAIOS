@@ -603,7 +603,7 @@ fn json_value_to_usize(v: &JsonValue, key: &str) -> Result<usize, LoaderError> {
                     "'{key}' must be a non-negative integer, got {n}"
                 )));
             }
-            let truncated = n.trunc();
+            let truncated = super::math::trunc(*n);
             if (n - truncated).abs() > f64::EPSILON {
                 return Err(LoaderError::InvalidConfig(format!(
                     "'{key}' must be an integer, got {n}"
@@ -639,7 +639,7 @@ fn number_to_i64(n: f64, key: &str) -> Result<i64, LoaderError> {
             "'{key}' must be finite"
         )));
     }
-    let truncated = n.trunc();
+    let truncated = super::math::trunc(n);
     if (n - truncated).abs() > f64::EPSILON {
         return Err(LoaderError::InvalidConfig(format!(
             "'{key}' must be an integer, got {n}"

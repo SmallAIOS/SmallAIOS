@@ -1,8 +1,8 @@
 ## 1. Runtime without an operating system
 
-- [ ] 1.1 Make the safetensors reader generic over its bytes and split the `safetensors` feature into a core without `std` and the file part; verify that all existing loader and Granite tests pass unchanged
-- [ ] 1.2 Give `CpuDecoderSession` a path from byte slices; verify with the tiny Granite that logits from files and from memory are identical
-- [ ] 1.3 Build it for `aarch64-unknown-uefi` and `aarch64-unknown-none`; verify in CI that both build without `std` and `memmap2`
+- [x] 1.1 Make the safetensors reader generic over its bytes and split the `safetensors` feature into a core without `std` and the file part; verify that all existing loader and Granite tests pass unchanged
+- [x] 1.2 Give `CpuDecoderSession` a path from byte slices; verify with the tiny Granite that logits from files and from memory are identical
+- [x] 1.3 Build it for `aarch64-unknown-uefi` and `aarch64-unknown-none`; verify in CI that both build without `std` and `memmap2`
 
 ## 2. Model files
 

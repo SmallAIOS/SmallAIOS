@@ -15,9 +15,10 @@
 //! An optional `__metadata__` key holds free-form metadata and is
 //! ignored here.
 //!
-//! This reader memory-maps the file and exposes `tensor_view`, which
-//! returns a borrowed slice into the payload region along with the
-//! decoded dtype and shape. No tensor bytes are ever copied.
+//! [`Safetensors`] reads any bytes in memory: a mapped file
+//! (`SafetensorsFile`) or, without an operating system, a file somebody
+//! else has read. `tensor_view` returns a borrowed slice into the payload
+//! along with the decoded dtype and shape. No tensor bytes are ever copied.
 
 use super::LoaderError;
 use crate::tensor::DataType;
@@ -25,8 +26,11 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+#[cfg(feature = "safetensors")]
 use memmap2::Mmap;
+#[cfg(feature = "safetensors")]
 use std::fs::File;
+#[cfg(feature = "safetensors")]
 use std::path::Path;
 
 /// Parsed header entry describing a single tensor inside a safetensors
@@ -56,21 +60,26 @@ pub struct TensorView<'a> {
     pub data: &'a [u8],
 }
 
-/// A memory-mapped safetensors file with a parsed header index.
-pub struct SafetensorsFile {
-    mmap: Mmap,
+/// The bytes of a safetensors file with a parsed header index.
+pub struct Safetensors<B> {
+    bytes: B,
     entries: BTreeMap<String, TensorEntry>,
 }
 
-impl core::fmt::Debug for SafetensorsFile {
+/// A memory-mapped safetensors file.
+#[cfg(feature = "safetensors")]
+pub type SafetensorsFile = Safetensors<Mmap>;
+
+impl<B: AsRef<[u8]>> core::fmt::Debug for Safetensors<B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("SafetensorsFile")
+        f.debug_struct("Safetensors")
             .field("num_tensors", &self.entries.len())
-            .field("mmap_len", &self.mmap.len())
+            .field("bytes", &self.bytes.as_ref().len())
             .finish()
     }
 }
 
+#[cfg(feature = "safetensors")]
 impl SafetensorsFile {
     /// Open and map a safetensors file from disk.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LoaderError> {
@@ -88,8 +97,16 @@ impl SafetensorsFile {
     /// Build a `SafetensorsFile` from an already-constructed `Mmap`.
     /// Useful for tests that fabricate payloads in memory.
     pub fn from_mmap(mmap: Mmap) -> Result<Self, LoaderError> {
-        let entries = parse_header(&mmap)?;
-        Ok(Self { mmap, entries })
+        Self::from_bytes(mmap)
+    }
+}
+
+impl<B: AsRef<[u8]>> Safetensors<B> {
+    /// Parse the header of a whole file in memory. `bytes` must give the
+    /// same slice every time.
+    pub fn from_bytes(bytes: B) -> Result<Self, LoaderError> {
+        let entries = parse_header(bytes.as_ref())?;
+        Ok(Self { bytes, entries })
     }
 
     /// Iterate tensor names in lexicographic order.
@@ -115,7 +132,7 @@ impl SafetensorsFile {
     /// Return a zero-copy view into a tensor's bytes in the mmap region.
     pub fn tensor_view(&self, name: &str) -> Option<TensorView<'_>> {
         let entry = self.entries.get(name)?;
-        let data = &self.mmap[entry.data_offset_start..entry.data_offset_end];
+        let data = &self.bytes.as_ref()[entry.data_offset_start..entry.data_offset_end];
         Some(TensorView {
             dtype: entry.dtype,
             shape: &entry.shape,
@@ -604,7 +621,7 @@ impl<'a> JsonParser<'a> {
 // Tests
 // ---------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 pub(crate) mod tests {
     use super::*;
 

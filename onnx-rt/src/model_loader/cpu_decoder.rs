@@ -46,6 +46,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "safetensors")]
 use std::path::Path;
 
 use super::granite::{
@@ -53,9 +54,11 @@ use super::granite::{
     FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::{
-    BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, MultiShardSafetensors,
-    SafetensorsFile, TensorView, WeightSource,
+    BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
+    TensorView, WeightSource,
 };
+#[cfg(feature = "safetensors")]
+use super::{MultiShardSafetensors, SafetensorsFile};
 use crate::graph::ExecutionNode;
 use crate::llm::generation::{DecoderError, DecoderStep};
 use crate::tensor::{DataType, Tensor, TensorShape};
@@ -94,28 +97,45 @@ impl CpuDecoderSession {
     ///
     /// Fails for an architecture with no CPU decoder, naming it and
     /// listing the supported ones.
+    #[cfg(feature = "safetensors")]
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, LoaderError> {
         let dir = dir.as_ref();
         let config_path = dir.join("config.json");
         let config_json = std::fs::read_to_string(&config_path)
             .map_err(|e| LoaderError::Io(format!("{}: {e}", config_path.display())))?;
-        match ModelArchitecture::detect(&config_json)? {
-            ModelArchitecture::Granite => {}
-            other => {
-                let name = match other {
-                    ModelArchitecture::Unknown(name) => name,
-                    known => format!("{known:?}"),
-                };
-                return Err(LoaderError::InvalidConfig(format!(
-                    "architecture '{name}' has no CPU decoder; supported: {SUPPORTED_ARCHITECTURES}"
-                )));
-            }
-        }
-        let config = GraniteConfig::from_json(&config_json)?;
+        let config = granite_config(&config_json)?;
         let weights: Weights = if dir.join("model.safetensors.index.json").exists() {
             Box::new(MultiShardSafetensors::open_dir(dir)?)
         } else {
             Box::new(SafetensorsFile::open(dir.join("model.safetensors"))?)
+        };
+        Self::from_granite(&config, weights)
+    }
+
+    /// Load a model whose files are in memory already: the text of its
+    /// `config.json`, and every other file by name. Uses the same names as
+    /// a model directory and ignores files it does not need.
+    pub fn from_files(
+        config_json: &str,
+        files: &[(&str, &'static [u8])],
+    ) -> Result<Self, LoaderError> {
+        let config = granite_config(config_json)?;
+        let find = |name: &str| {
+            let (_, bytes) = files.iter().find(|(n, _)| *n == name)?;
+            Some(*bytes)
+        };
+        let shard = |name: &str| {
+            let bytes = find(name).ok_or_else(|| LoaderError::MissingShard(name.to_string()))?;
+            Safetensors::from_bytes(bytes)
+        };
+        let weights: Weights = match find("model.safetensors.index.json") {
+            Some(index) => {
+                let index = core::str::from_utf8(index).map_err(|e| {
+                    LoaderError::InvalidHeader(format!("index not valid UTF-8: {e}"))
+                })?;
+                Box::new(ShardedSafetensors::from_index(index, shard)?)
+            }
+            None => Box::new(shard("model.safetensors")?),
         };
         Self::from_granite(&config, weights)
     }
@@ -135,7 +155,10 @@ impl CpuDecoderSession {
             constants.insert(init.name.clone(), tensor);
         }
         let eos_token_id = config.eos_token_id.and_then(|id| u32::try_from(id).ok());
+        #[cfg(feature = "std")]
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(not(feature = "std"))]
+        let threads = 1;
         Ok(Self {
             graph,
             weights,
@@ -425,6 +448,18 @@ impl DecoderStep for CpuDecoderSession {
     }
 }
 
+/// Parse `config.json`, if it is of an architecture that runs here.
+fn granite_config(json: &str) -> Result<GraniteConfig, LoaderError> {
+    let name = match ModelArchitecture::detect(json)? {
+        ModelArchitecture::Granite => return GraniteConfig::from_json(json),
+        ModelArchitecture::Unknown(name) => name,
+        known => format!("{known:?}"),
+    };
+    Err(LoaderError::InvalidConfig(format!(
+        "architecture '{name}' has no CPU decoder; supported: {SUPPORTED_ARCHITECTURES}"
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // Kernels over mapped weights
 // ---------------------------------------------------------------------------
@@ -532,6 +567,58 @@ fn gather_rows(table: &TensorView<'_>, ids: &Tensor) -> Result<Tensor, String> {
     Ok(float_tensor(dims, &out))
 }
 
+/// Computes the outputs of `count` weight rows from the first one on, for every
+/// input row, into a buffer laid out `[input row][weight row]`.
+type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
+
+/// Split the weight rows across threads; each fills a private buffer that is
+/// then interleaved back into row order.
+#[cfg(feature = "std")]
+fn fill_in_parallel(
+    out: &mut [f32],
+    rows: usize,
+    out_width: usize,
+    workers: usize,
+    fill: &Fill<'_>,
+) {
+    let per = out_width.div_ceil(workers);
+    let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| (w * per, per.min(out_width.saturating_sub(w * per))))
+            .filter(|&(_, count)| count > 0)
+            .map(|(first, count)| {
+                scope.spawn(move || {
+                    let mut chunk = vec![0.0f32; rows * count];
+                    fill(first, count, &mut chunk);
+                    (first, count, chunk)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("projection worker panicked"))
+            .collect()
+    });
+    for (first, count, chunk) in parts {
+        for r in 0..rows {
+            out[r * out_width + first..r * out_width + first + count]
+                .copy_from_slice(&chunk[r * count..(r + 1) * count]);
+        }
+    }
+}
+
+/// One core only, until there are others to hand rows to.
+#[cfg(not(feature = "std"))]
+fn fill_in_parallel(
+    out: &mut [f32],
+    _rows: usize,
+    out_width: usize,
+    _workers: usize,
+    fill: &Fill<'_>,
+) {
+    fill(0, out_width, out);
+}
+
 /// `y = x · Wᵀ` with `W` stored `[out, in]`, as HuggingFace stores
 /// linear layers. Each output is the dot product of one input row with
 /// one contiguous weight row, so the weight is read in place with no
@@ -581,33 +668,7 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     if workers == 1 || rows * out_width * in_width < PARALLEL_THRESHOLD {
         fill(0, out_width, &mut out);
     } else {
-        // Split the weight rows across threads; each fills a private
-        // buffer that is then interleaved back into row order.
-        let per = out_width.div_ceil(workers);
-        let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|w| (w * per, per.min(out_width.saturating_sub(w * per))))
-                .filter(|&(_, count)| count > 0)
-                .map(|(first, count)| {
-                    let fill = &fill;
-                    scope.spawn(move || {
-                        let mut chunk = vec![0.0f32; rows * count];
-                        fill(first, count, &mut chunk);
-                        (first, count, chunk)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("projection worker panicked"))
-                .collect()
-        });
-        for (first, count, chunk) in parts {
-            for r in 0..rows {
-                out[r * out_width + first..r * out_width + first + count]
-                    .copy_from_slice(&chunk[r * count..(r + 1) * count]);
-            }
-        }
+        fill_in_parallel(&mut out, rows, out_width, workers, &fill);
     }
 
     let mut dims = x.shape.dims.clone();
@@ -615,7 +676,7 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     Ok(float_tensor(dims, &out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::granite::tests::{fixture, fixture_dir};
     use super::*;
@@ -648,6 +709,52 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn files_in_memory_give_the_same_logits_as_files_on_disk() {
+        let read = |name: &str| -> &'static [u8] {
+            Box::leak(
+                std::fs::read(fixture_dir().join(name))
+                    .unwrap()
+                    .into_boxed_slice(),
+            )
+        };
+        let config = std::fs::read_to_string(fixture_dir().join("config.json")).unwrap();
+        let weights = read("model.safetensors");
+        let tokens = [1, 5, 3, 2];
+        let expected = CpuDecoderSession::open(fixture_dir())
+            .unwrap()
+            .forward(&tokens)
+            .unwrap();
+
+        let files = [
+            ("tokenizer.json", &b"{}"[..]),
+            ("model.safetensors", weights),
+        ];
+        let mut whole = CpuDecoderSession::from_files(&config, &files).unwrap();
+        assert_eq!(whole.forward(&tokens).unwrap(), expected);
+
+        // The same file, reached through an index.
+        let names = Safetensors::from_bytes(weights).unwrap();
+        let entries: Vec<String> = names
+            .tensor_names()
+            .map(|n| format!("\"{n}\": \"a.safetensors\""))
+            .collect();
+        let index = format!("{{\"weight_map\": {{{}}}}}", entries.join(","));
+        let index: &'static str = Box::leak(index.into_boxed_str());
+        let files = [
+            ("model.safetensors.index.json", index.as_bytes()),
+            ("a.safetensors", weights),
+        ];
+        let mut sharded = CpuDecoderSession::from_files(&config, &files).unwrap();
+        assert_eq!(sharded.forward(&tokens).unwrap(), expected);
+
+        assert!(matches!(
+            CpuDecoderSession::from_files(&config, &files[..1]).err(),
+            Some(LoaderError::MissingShard(name)) if name == "a.safetensors"
+        ));
+        assert!(CpuDecoderSession::from_files(&config, &[]).is_err());
     }
 
     #[test]

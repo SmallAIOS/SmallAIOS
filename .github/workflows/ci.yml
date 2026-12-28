@@ -192,10 +192,19 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none, aarch64-unknown-uefi
       - run: cargo build --target aarch64-unknown-none -p smallaios-arch-aarch64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: The model loader builds without an operating system
+        run: |
+          for target in aarch64-unknown-none aarch64-unknown-uefi; do
+            cargo build --target "$target" -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder $BUILD_STD
+            tree=$(cargo tree --target "$target" -e normal -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder)
+            ! grep -q memmap2 <<< "$tree" || { echo "FAIL: memmap2 in $target"; exit 1; }
+          done
 
   build-jetson:
     name: Build Jetson Nano (Tegra X1)

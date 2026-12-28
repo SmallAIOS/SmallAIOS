@@ -11,7 +11,11 @@ publish = false
 default = ["cpu"]
 cpu = []
 std = []
-safetensors = ["std", "dep:memmap2"]
+# Safetensors models and the CPU decoder session, from bytes in memory. No
+# operating system needed.
+decoder = []
+# The same from files, memory-mapped.
+safetensors = ["std", "decoder", "dep:memmap2"]
 cuda = ["std", "smallaios-arch-nvidia", "gpu"]
 # Per-op timing instrumentation for the hybrid GPU executor.
 # When enabled, records per-op wall-clock time and host↔device byte
