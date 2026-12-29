@@ -919,7 +919,7 @@ It should take a few seconds, ten at most.
 | `[gpu]  NOTE: the PMU was closed when we asked it …` | Harmless, and may come up to three times |
 | `[gpu]  guard bands unchanged`, `[gpu]  GPU step 5 of 5 done` | **Passed.** Leave the power on |
 | `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | Three lines every ten seconds, and heartbeats as always |
-| `>> [gpu]  read FECS and GPCCS, 0x409100, …`, then twice `[gpu]  at the start of the watch: …` | **Note the core values of FECS and GPCCS:** nobody has seen them on this board while the programs run. `0x10` would mean halted. `NOTE: … does not answer … Not asked again` is a finding, not a failure |
+| `>> [gpu]  read FECS and GPCCS, 0x409100, …`, then twice `[gpu]  at the start of the watch: …` | **Note the core values of FECS and GPCCS.** Both were `0x60` right after the start on 2026-12-29; `0x10` would mean halted. `NOTE: … does not answer … Not asked again` is a finding, not a failure |
 | `[gpu]  watched for … of 120 s: guard bands and the 4 MiB behind unchanged` | Good. Before each look the GPU's cache is written to memory |
 | `[gpu]  NOTE: CHANGED IN THE WATCH: … reads …, and … before` | **Note the time.** FECS or GPCCS is not as it was. Nobody knows yet what is normal, so this is a finding and no failure, also with `IT HAS HALTED`. The board goes on |
 | `[gpu]  at the end of the watch: …` | The same values once more |

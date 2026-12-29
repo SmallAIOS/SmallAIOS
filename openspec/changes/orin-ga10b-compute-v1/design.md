@@ -304,7 +304,9 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 *The memory* is looked at every ten seconds, guards and the 4 MiB behind, each time after the three flushes. Without them a stray write could stay in the GPU's cache until the end of the watch.
 
-*FECS and GPCCS* are read once a second: core, access outside, the graphics engine's interrupts, and FECS's ready and error words. Nobody has seen on this board what is normal there. So the values are printed at the start and at the end, a change is a loud note and no failure, and a register that gives an error answer is told, its flag cleared, and not asked again.
+*FECS and GPCCS* are read once a second: core, the graphics engine's interrupts, and FECS's ready and error words. Nobody has seen on this board what is normal there. So the values are printed at the start and at the end, a change is a loud note and no failure, and a register that gives an error answer is told, its flag cleared, and not asked again.
+
+**The first run on the board,** 2026-12-29, image `9f687abf…`: the PMU's boot ROM passed after 1.7 ms, INIT came with status 0, both commands were answered, FECS was ready after 1.0 ms and said 0x7d500 bytes. Then the step failed, by a mistake of ours: the last look at the PMU also read its "access outside" registers, 0x10a168 and 0x10a16c. They never answer on this board, and an error answer counted as "closed", so the 3 seconds ran out. The report shows an open PMU that had not halted (state 0x18733, core 0x80), FECS and GPCCS both with core 0x60, no graphics interrupts, no strays, 33 °C. Now nothing reads these registers, nor those of FECS and GPCCS, and a wait that runs out names the last register that gave an error answer.
 
 **A failure** gives the reason, how far the step came, and a report by reads only, one group after the other: flags and refused address, the PMU as long as it is open, the rest of its log, FECS and GPCCS once the commands had begun, memory faults, and what the program wrote into its dump. Then the board switches itself off. Every try costs a cold start, so the report is long.
 

@@ -389,18 +389,20 @@ Checked on 2026-12-29 against the cited lines. "both" are the two projects, on N
 | Its watchdog | method 0x21 with 0x3fffffff. NVIDIA waits for no answer; we pause 100 µs like `slm-os` | `hal/gr/falcon/gr_falcon_ga100.c:52` to `:61` | `slm-os` | `METHOD_WATCHDOG` 0x21, `WATCHDOG_LONGEST` 0x3fffffff, `WATCHDOG_PAUSE_US` 100 |
 | Size of a context's image | method 0x10 with 0. Ours: the answer is from 0x10000 to 0x200000, and a multiple of 256 or a note | `hal/gr/falcon/gr_falcon_gm20b_fusa.c:682` to `:732` | `slm-os` got 0x7d500 on a Nano | `METHOD_IMAGE_SIZE` 0x10, `IMAGE_SIZE_LEAST` 0x10000, `IMAGE_SIZE_MOST` 0x200000, `IMAGE_SIZE_UNIT` 256 |
 
-**Only for the report,** and what the watch reads once a second: the cores of FECS and GPCCS (above), their access outside, and the graphics engine's interrupts. A change there is only told
+**Only for the report,** and what the watch reads once a second: the cores of FECS and GPCCS (above), and the graphics engine's interrupts. A change there is only told
 
 | Constant | Value | Primary | Also | In code |
 |---|---|---|---|---|
-| PMU: memory errors, access outside, bound instance block | 0x10a6b0; 0x10a168, 0x10a16c; 0x10a480. The first three are printed after a pass, too | `hw/hw_pwr_ga10b.h:234`, `:127`, `:128`, `:139` |  | `PMU_ECC` 0x10a6b0, `PMU_OUTSIDE_ADDRESS` 0x10a168, `PMU_OUTSIDE_STATE` 0x10a16c, `PMU_INSTANCE` 0x10a480 |
+| PMU: memory errors, bound instance block | 0x10a6b0; 0x10a480. The first is printed after a pass, too | `hw/hw_pwr_ga10b.h:234`, `:139` |  | `PMU_ECC` 0x10a6b0, `PMU_INSTANCE` 0x10a480 |
 | PMU bus access that failed: address, data, time limit, control | 0x10a7a0, 0x10a7a4, 0x10a7a8, 0x10a7ac | `hw/hw_pwr_ga10b.h:208` to `:211`; `hal/pmu/pmu_gk20a.c:54` to `:68` |  | `PMU_BUS_ADDRESS` 0x10a7a0, `PMU_BUS_DATA` 0x10a7a4, `PMU_BUS_LIMIT` 0x10a7a8, `PMU_BUS_CONTROL` 0x10a7ac |
 | PMU mailboxes and debug words | 0x10a450 + 4 i, 12; 0x10a5c0 + 4 i, 4 | `hw/hw_pwr_ga10b.h:202` to `:207`; `hal/pmu/pmu_gk20a.c:44` to `:52` |  | `PMU_WORDS` 0x10a450, `PMU_MAILBOXES` 12, `PMU_DEBUG` 0x10a5c0, `PMU_DEBUG_WORDS` 4 |
 | Mailboxes of FECS and GPCCS | 0x409800 and 0x502800 + 4 i, 18 | `hw/hw_gr_ga10b.h:571` to `:573`, `:784` | `ewokos` | `FECS_WORDS` 0x409800, `GPCCS_WORDS` 0x502800, `FECS_MAILBOXES` 18 |
 | Their trace words | 0x4098c0 and 0x5028c0 + 4 i, 6 | `hw/hw_gr_ga10b.h:578` to `:580`, `:786` | `ewokos` | `FECS_TRACE` 0x4098c0, `GPCCS_TRACE` 0x5028c0, `FECS_TRACES` 6 |
 | FECS interrupts for the host, status, idle state | 0x409c18, 0x409400, 0x409420 | `hw/hw_gr_ga10b.h:538`, `:583`, `:588` | `ewokos` | `FECS_INTERRUPTS` 0x409c18, `FECS_STATUS` 0x409400, `FECS_IDLE` 0x409420 |
-| Access outside of FECS and GPCCS, and their place in their code | 0x409168, 0x40916c, 0x40914c; 0x41a168, 0x41a16c, 0x41a14c: base + 0x168, + 0x16c, + 0x14c | `hw/hw_falcon_ga10b.h:101` to `:104` | `ewokos` read those of FECS | `FECS_OUTSIDE_ADDRESS` 0x409168, `FECS_OUTSIDE_STATE` 0x40916c, `FECS_PLACE` 0x40914c, `GPCCS_OUTSIDE_ADDRESS` 0x41a168, `GPCCS_OUTSIDE_STATE` 0x41a16c, `GPCCS_PLACE` 0x41a14c |
+| FECS and GPCCS: place in their code | 0x40914c, 0x41a14c: base + 0x14c | `hw/hw_falcon_ga10b.h:101` to `:104` | `ewokos` read that of FECS | `FECS_PLACE` 0x40914c, `GPCCS_PLACE` 0x41a14c |
 | Graphics engine interrupts | 0x400100 | `hw/hw_gr_ga10b.h:66` | `ewokos` | `GR_INTERRUPTS` 0x400100 |
+
+**Not read:** "access outside" of the PMU, FECS and GPCCS, 0x10a168, 0x10a16c, 0x409168, 0x40916c, 0x41a168 and 0x41a16c (`hw/hw_pwr_ga10b.h:127`, `:128`; `hw/hw_falcon_ga10b.h`). On the board, 2026-12-29, all six gave error answers after the programs had started (0xbadf5720 and 0xbadf5040), those of the PMU also while it was open. The first run of step 5 failed only because its last look at the PMU read two of them.
 
 **Memory for the PMU's program**
 
