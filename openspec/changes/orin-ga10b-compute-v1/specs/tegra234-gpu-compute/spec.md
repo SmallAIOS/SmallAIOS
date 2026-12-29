@@ -206,19 +206,27 @@ A launch SHALL count as finished only when the GPU kernel has ended and its writ
 - **THEN** the CPU never sees the launch as finished with an old value in the buffer
 
 #### Scenario: Result that comes after the report
-- **WHEN** a result is wrong at the first look and right a moment later
+- **WHEN** a result is wrong at the first look and right within 250 ms after it
 - **THEN** the step fails, and serial says that the kernel ended after its report
+
+#### Scenario: Long kernels that are too short
+- **WHEN** the long launches took less than 5 ms longer in the mean than the fastest `vector_add`
+- **THEN** serial says that a report that comes too early might not have shown, and the step goes on
 
 #### Scenario: One wrong number
 - **WHEN** one of the 1024 numbers of any launch differs in one bit
 - **THEN** the step fails, no further launch starts, and serial names the launch, the number, and both values
 
 ### Requirement: Kernels change nothing but their results
-After each part of step 8 and at its end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure. In a descriptor, words that the kernel leaves at 0 MAY change, and that SHALL be told.
+After each part of step 8 and at its end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure, except in the descriptor of a launch that has ended: the hardware may keep its state there, so a change SHALL only be told, with the word, a launch, and the old and the new value. A descriptor SHALL NOT be used twice, and SHALL be compared in full before its doorbell.
 
 #### Scenario: Write beside the results
 - **WHEN** a byte between two results has changed
 - **THEN** the step fails, although all results are right
+
+#### Scenario: Hardware writes into a used descriptor
+- **WHEN** all results are right and a word of a used descriptor has changed, also one in which the kernel had set bits
+- **THEN** serial shows launch, word and both values, and the step goes on
 
 ### Requirement: Error words of the shader units count when they are new
 If an error word of a shader unit named no error before the first launch and names one later, that SHALL be a failure also when all results are right. In the warp error the low 16 bits name an error, in the global error those bits that the unit is told to report. Other bits SHALL only be told. One that does not answer SHALL be counted on serial and SHALL NOT be a failure.

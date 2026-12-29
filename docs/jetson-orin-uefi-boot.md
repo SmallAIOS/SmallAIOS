@@ -1390,24 +1390,28 @@ channel runs, and C2 that the compute class was selected. Then:
 | `[gpu]  vector_add, the first time: 1 of 1 right. From doorbell to mark … us …` | **It has computed.** Note the time |
 | `>> [gpu]  ring the doorbell for vector_add, launches 1 to 25 of 100`, and so on | A line for every 25 launches |
 | `[gpu]  vector_add, 100 times: 100 of 100 right …` | Note the times |
-| `[gpu]  write_last did 1000 rounds in at most … us. The next ones do …` | Note both. The next ones take about 20 ms each |
-| `[gpu]  write_last, the 99 long ones: 99 of 99 right …` | Note the times |
+| `[gpu]  write_last did 1000 rounds in at most … us. The next ones do more …` | Note the time. It is mostly the time between two looks, about 100 us |
+| `[gpu]  write_last, the 99 long ones: 99 of 99 right …` | Note the times. **The mean should be near 20000 us.** The least is much shorter, 1 to 2 ms, because the first ones only find the pace |
+| `[gpu]  the last write_last did … rounds` | Note it. About 2 million are expected at 306 MHz, by calculation |
+| `[gpu]  NOTE: in the mean they took less than 5000 us longer …` | A finding, not a failure, and nothing to do at the board. All results are right, but the check for a report that comes too early was weak |
 | `[gpu]  the clock in their reports: …` | Note both |
 | `[gpu]  NOTE: still busy … us after the last mark …` | A finding, not a failure. The marks and the results count |
 | `[gpu]  NOTE: … SM warp error …`, `NOTE: … SM global error …` | Only bits that name no error, or an old error. A new one ends the step |
-| `[gpu]  NOTE: the chip has written to … descriptors, in words that we leave at 0: …` | A finding, not a failure |
+| `[gpu]  NOTE: … descriptors have changed after their launch, in these words: …`, `NOTE: first in launch …: word … was …, now …` | A finding, not a failure. **Note the words and both values** |
+| `[gpu]  NOTE: … gave an error answer, and then a good one`, with 0x120058, 0x12005c or 0x001100. Can also come in steps 5 to 7 | A finding, not a failure |
 | `[gpu]  the channel is off after … us`, and the lines of the last look | As in boot 1 |
 | `[gpu]  OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared …` | **Passed** |
 | `[gpu]  guard bands unchanged`, `[gpu]  GPU step 8 of 8 done` | **Leave the power on** |
 | `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As before |
 | `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it** |
+| `[gpu]  these results are not right. Looking whether they still come` | The step has failed. The reason follows within a second |
 | `[gpu]  Step 8 has failed …: …` | Which part, which launch, and the reason. Then the report |
 | `[gpu]  the last launch is number … of 201. Its mark: …`, `its first results …` | **Note them** |
 | `[gpu]  its doorbell was not rung …`, `it was still under way when the step ended for another reason` | Then mark and results of that launch say nothing |
 | `[gpu]  GPU step 8 of 8 FAILED: …` | The power goes off within a few seconds |
 
 Step 8 should take three to ten seconds, 30 at most: the 99 long launches alone take
-two, and it prints about 40 lines. `temp_c` should rise by a few
+about two and a half, and it prints about 45 lines. `temp_c` should rise by a few
 degrees at most.
 
 ### What a failure points to
