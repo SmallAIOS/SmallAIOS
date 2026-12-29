@@ -25,6 +25,8 @@ use super::regs::{self, Register};
 use super::steps::{Board, End, Failure, Going, Identified, STATE_UNKNOWN};
 
 const STEP_3_MS: u64 = 5000;
+/// How often the flags are read, if there are error answers among them.
+const FLAG_PASSES: u32 = 3;
 /// List writes for each line on serial and each look at the temperature.
 const WRITES_PER_LINE: usize = 16;
 
@@ -435,6 +437,47 @@ pub(super) fn flags<R: Registers>(window: &mut Window<R>) -> Result<[u32; 3], Fa
         window.read_quietly(regs::RING_ERROR_GPCS)?,
         window.read_quietly(regs::BUS_ERRORS)?,
     ])
+}
+
+/// The same, with the fences before them if asked for, and one error answer ends
+/// nothing: a flag is asked again for 1 ms at most. Such an answer leaves a flag
+/// itself, which shows only behind the next fences, so then all is read again.
+/// Also gives the last register that did so and then answered.
+///
+/// The fences are not judged: nobody says what they read, so an error answer of
+/// theirs cannot be told from their value.
+pub(super) fn flags_patiently<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+    mut with_fences: bool,
+) -> Result<([u32; 3], Option<Register>), Failure> {
+    const FLAGS: [Register; 3] = [regs::RING_ERROR, regs::RING_ERROR_GPCS, regs::BUS_ERRORS];
+    let mut silent = None;
+    let mut flags = [0; 3];
+    for _ in 0..FLAG_PASSES {
+        if with_fences {
+            pass_fences(window)?;
+        }
+        let mut again = None;
+        for (flag, register) in flags.iter_mut().zip(FLAGS) {
+            let mut value = window.read_quietly(register);
+            for _ in 0..regs::STATUS_ROUNDS {
+                if value.is_ok() {
+                    break;
+                }
+                again = Some(register);
+                going.pause(regs::ROUND_US);
+                value = window.read_quietly(register);
+            }
+            *flag = value?;
+        }
+        if again.is_none() {
+            break;
+        }
+        silent = again;
+        with_fences = true;
+    }
+    Ok((flags, silent))
 }
 
 /// Whether one of them is set, once every access has got there.

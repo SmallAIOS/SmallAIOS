@@ -935,12 +935,12 @@ vector_start=('Step limit 8, from' 'Step 6 will be: case 1'
     'test. launch 2, bank at 0x' "${next}ring the doorbell for vector_add, launches 51 to 75 of 100")
 expect vector-good "${vector_start[@]}" "${next}ring the doorbell for vector_add, launches 76 to 100 of 100" \
     'vector_add, 100 times: 100 of 100 right' "${next}ring the doorbell for write_last, launches 1 to 25 of 100" \
-    'write_last did 1000 rounds in at most' 'write_last, the 99 long ones: 99 of 99 right' 'the channel is off after' \
-    'code, constants, descriptors, inputs and results are as they must be' \
+    'write_last did 1000 rounds in at most' 'write_last, the 99 long ones: 99 of 99 right' 'the last write_last did [0-9]+ rounds' 'the channel is off after' \
+    'code, constants, inputs and results are as they must be' \
     'OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared. Error words not seen: 0' \
     'guard bands unchanged' 'GPU step 8 of 8 done' 'Now the GPU is watched for 12 s' \
     'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
-    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|NOTE: (the chip|it does)|instead of|Going on|still busy|does not answer'
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|NOTE: ([0-9]+ descriptors|first in|it does)|instead of|Going on|still busy|does not answer'
 no_kernels() { # <name> <reason>
     expect vector-$1 'Step limit 8, from' "${next}Reading our kernels" "$2" \
         'NOTE: without our kernels nothing beyond step 7 is done: step limit 7 instead of 8' \

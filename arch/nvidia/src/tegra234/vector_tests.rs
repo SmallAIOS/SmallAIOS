@@ -22,7 +22,7 @@ use super::regs;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
 use super::simulator::{Chip, Orin, SECOND};
 use super::steps::{go_through, highest_step, parse_limit, run, End, LimitError};
-use super::vector::{a, b, check_kernels, rounds, warp_error, Right, Task, LAUNCHES, NUMBERS};
+use super::vector::{a, b, check_kernels, warp_error, Pace, Right, Task, LAUNCHES, NUMBERS};
 use super::vector_simulator::{Fault, Kernels, Program};
 
 const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
@@ -250,14 +250,20 @@ fn a_good_run_makes_exactly_these_launches() {
             (Program::Add, &wanted[..], 1024)
         );
     }
-    let long = launches[102].2;
-    assert!((50_000..=100_000).contains(&long), "{long}");
-    for (number, (program, addresses, rounds)) in launches.iter().enumerate().skip(101) {
+    // From launch to launch more, until one takes 20 ms: here 100 000 rounds.
+    let rounds: Vec<u32> = launches[101..].iter().map(|launch| launch.2).collect();
+    assert_eq!(rounds[0], 1000);
+    assert!(rounds[1] > 50_000 && rounds[4] > 97_000, "{rounds:?}");
+    assert!(rounds.is_sorted() && rounds[99] <= 100_000, "{rounds:?}");
+    has(
+        &board,
+        &format!("the last write_last did {} rounds", rounds[99]),
+    );
+    for (number, (program, addresses, _)) in launches.iter().enumerate().skip(101) {
         assert_eq!(
             (*program, &addresses[..]),
             (Program::Last, &[place_of(number + 1)][..])
         );
-        assert_eq!(*rounds, if number == 101 { 1000 } else { long });
     }
 }
 
@@ -416,7 +422,9 @@ fn results_that_are_not_right_end_the_step() {
         (1, FIRST, Fault::Late(2000), early(0)),
         (150, LONG, Fault::Late(2000), early(0)),
         (201, LONG, Fault::LateNumber(700, 2000), early(700)),
-        (150, LONG, Fault::Late(90_000), nothing.into()),
+        // As long as the longest kernel may run, and longer.
+        (150, LONG, Fault::Late(110_000), early(0)),
+        (150, LONG, Fault::Late(400_000), nothing.into()),
         (
             102,
             LONG,
@@ -805,29 +813,52 @@ fn a_write_into_a_guard_band_counts_most() {
     has(&result.0, "a guard band has changed");
 }
 
-/// The hardware keeps its own state in a descriptor.
+/// The hardware may keep its own state in a descriptor, also in a word of which
+/// we set other bits. That says nothing about results, so it is only told.
 #[test]
-fn only_words_that_we_set_are_judged() {
+fn a_changed_word_of_a_used_descriptor_is_only_told() {
     let result = kernels(|kernels| kernels.writes_descriptors = true);
-    let note = "NOTE: the chip has written to 1 descriptors, in words that we leave at 0: 7\n";
-    passed_with(&result, note);
-    has(
-        &result.0,
-        "written to 101 descriptors, in words that we leave at 0: 7\n",
-    );
-    has(
-        &result.0,
-        "written to 201 descriptors, in words that we leave at 0: 7\n",
-    );
-    passed_with(
-        &fault(60, Fault::Descriptor(63, 1)),
-        "written to 1 descriptors, in words that we leave at 0: 63",
-    );
-    let result = fault(60, Fault::Descriptor(12, 1));
-    failed(
-        &result,
-        &format!("{MANY}launch 101: the launch's descriptors, byte "),
-    );
+    for count in [1, 101, 201] {
+        let note = format!(
+            "NOTE: {count} descriptors have changed after their launch, in these words: 7\n"
+        );
+        passed_with(&result, &note);
+    }
+    let values = "NOTE: first in launch 1: word 7 was 0x00000000, now 0x00000040\n";
+    has(&result.0, values);
+    // Each word with its values only once.
+    assert_eq!(text(&result.0).matches("NOTE: first in").count(), 1);
+
+    // Those that a review named (the counter, the queue, the free slots, more of
+    // the bank), and words that we leave at 0.
+    let cases = [
+        (1, 4, 1 << 14),
+        (1, 5, 1),
+        (1, 5, 0xfc00_0000),
+        (1, 20, 1 << 24),
+        (1, 33, 1 << 18),
+        (60, 12, 1),
+        (60, 63, 1),
+        (201, 48, u32::MAX),
+    ];
+    let numbers: Vec<_> = (0..cases.len()).collect();
+    each_of(&numbers, |number| {
+        let (launch, word, bits) = cases[number];
+        let result = fault(launch, Fault::Descriptor(word, bits));
+        passed_with(
+            &result,
+            &format!(
+                "NOTE: 1 descriptors have changed after their launch, in these words: {word}\n"
+            ),
+        );
+        let all = text(&result.0);
+        let start = format!("NOTE: first in launch {launch}: word {word} was 0x");
+        let line = all.lines().find(|line| line.starts_with(&start));
+        let line = line.unwrap_or_else(|| panic!("{all}"));
+        let value = |at: usize| u32::from_str_radix(&line[at..at + 8], 16).unwrap();
+        let (was, now) = (value(start.len()), value(line.len() - 8));
+        assert_eq!(was ^ now, bits, "{line}");
+    });
 }
 
 #[test]
@@ -913,7 +944,86 @@ fn slow_kernels_are_waited_for() {
     passed(&result);
     // It takes so long, so it does less.
     has(&result.0, "write_last did 1000 rounds in at most 90");
-    has(&result.0, "The next ones do 22");
+    has(&result.0, "the last write_last did 22");
+}
+
+const NOT_LONG: &str = "NOTE: in the mean they took less than 5000 us longer than the fastest";
+
+/// As fast as the wait counts in our real code say: 1000 rounds in 9 us, far less
+/// than the time between two looks. The long launches must be long all the same.
+#[test]
+fn fast_kernels_become_long_ones() {
+    let change = |fault: Option<(usize, Fault)>| {
+        kernels(move |kernels| {
+            kernels.rounds_take = 9;
+            kernels.faults = fault.into_iter().collect();
+        })
+    };
+    let result = change(None);
+    passed(&result);
+    has_not(&result.0, "NOTE");
+    let chip = result.0.chip.borrow();
+    let launches = &chip.copy.as_ref().unwrap().kernels.launches;
+    let times: Vec<u32> = launches[102..].iter().map(|l| l.2 / 1000 * 9).collect();
+    assert!(times[0] > 1000 && times[3] > 19_000, "{times:?}");
+    assert!(times.iter().all(|time| *time <= 20_000), "{times:?}");
+    let long = times.iter().filter(|time| **time > 19_000).count();
+    assert!(long >= 96, "{times:?}");
+    drop(chip);
+
+    // A report that comes before the kernel's end is noticed, and the text says
+    // so, although the kernel still runs long after the first look.
+    let launches = [103, 104, 105, 150, 201];
+    each_of(&launches, |launch| {
+        let result = change(Some((launch, Fault::Early)).map(|(l, f)| (l - 1, f)));
+        failed(
+            &result,
+            &format!(
+                "{LONG}launch {launch}: the kernel ended after its report: at the first look \
+                 number 0 was not there"
+            ),
+        );
+    });
+}
+
+/// All reports come too early, so the pace is far too high. The longest kernel
+/// ends before the last look.
+#[test]
+fn reports_that_are_always_early_are_noticed() {
+    let result = kernels(|kernels| {
+        kernels.rounds_take = 9;
+        kernels.faults = (101..201).map(|launch| (launch, Fault::Early)).collect();
+    });
+    let early = "the kernel ended after its report: at the first look number 0 was not there";
+    failed(&result, &format!("{LONG}launch 103: {early}"));
+}
+
+/// A kernel that is short all the same is no failure, and it is told what that
+/// means.
+#[test]
+fn long_launches_that_are_short_are_told() {
+    passed_with(&kernels(|kernels| kernels.rounds_take = 0), NOT_LONG);
+    has_not(&go(|_| {}).0, NOT_LONG);
+}
+
+/// A second failure while the results are looked at again: the results came
+/// first.
+#[test]
+fn wrong_results_stay_the_reason() {
+    let (good, _) = go(|_| {});
+    let time = doorbell(&good, 57) + 40_000;
+    let result = go(|board| {
+        board.stop_at = Some((time, Reason::TooHot));
+        board.chip.borrow_mut().at_step_7 = Some(Box::new(|chip: &mut Chip| {
+            let kernels = &mut chip.copy.as_mut().unwrap().kernels;
+            kernels.faults = vec![(56, Fault::Nothing)];
+        }));
+    });
+    failed(
+        &result,
+        &format!("{MANY}launch 57: its mark is there, and no result."),
+    );
+    has(&result.0, "NOTE: no more looks at them: told to stop");
 }
 
 fn read_in_step_8(board: &Orin) -> Vec<u32> {
@@ -971,8 +1081,9 @@ fn only_these_registers_must_answer() {
 
 /// A read that gives an error answer once, which leaves its flag. Every
 /// register has one in each of these runs, each time at another place between
-/// its first read and its last one. The fences, the flags and the PMU's
-/// registers may end the step with their name, so each of them has its own run.
+/// its first read and its last one. The PMU's registers may end the step with
+/// their name, so each of them has its own run. So have the fences, and the flags,
+/// which are read once more after any other error answer.
 #[test]
 fn one_error_answer_ends_nothing_without_a_name() {
     const RUNS: usize = 24;
@@ -983,8 +1094,8 @@ fn one_error_answer_ends_nothing_without_a_name() {
             *counts.entry(offset).or_insert(0_usize) += 1;
         }
     }
-    let may_end = |o: &u32| FLAGS.contains(o) || FENCES.contains(o) || of_pmu(*o);
-    let (alone, others): (Vec<_>, Vec<_>) = counts.into_iter().partition(|(o, _)| may_end(o));
+    let is_alone = |o: &u32| FLAGS.contains(o) || FENCES.contains(o) || of_pmu(*o);
+    let (alone, others): (Vec<_>, Vec<_>) = counts.into_iter().partition(|(o, _)| is_alone(o));
     assert!(
         alone.len() < 20 && others.len() > 35,
         "{alone:x?} {others:x?}"
@@ -1012,7 +1123,10 @@ fn one_error_answer_ends_nothing_without_a_name() {
         let (offset, _) = runs[number][0];
         if number < RUNS || result.1.is_ok() {
             let left = result.0.chip.borrow().bad_turns.clone();
-            assert!(left.is_empty(), "{number}: {left:x?}");
+            // The answers change the times, and so the number of looks: in the
+            // run with the last reads a few of these may not come.
+            let is_last = number == RUNS - 1 && left.iter().all(|(_, reads)| *reads < 3);
+            assert!(left.is_empty() || is_last, "{number}: {left:x?}");
             return passed(&result);
         }
         let all = text(&result.0);
@@ -1020,6 +1134,30 @@ fn one_error_answer_ends_nothing_without_a_name() {
             all.contains(&format!("{offset:#08x}")) || FENCES.contains(&offset),
             "{all}"
         );
+    });
+}
+
+/// The flags are read more often than all else. One error answer of each, alone,
+/// at many places: it is told by name and ends nothing.
+#[test]
+fn one_error_answer_of_a_flag_is_only_told() {
+    let (good, _) = go(|_| {});
+    let events = step_8(&good);
+    let mut runs = Vec::new();
+    for offset in FLAGS {
+        let count = events.iter().filter(|e| **e == Read(offset)).count();
+        assert!(count > 2000, "{offset:#x}: {count}");
+        // The first ones and the last ones, and some between.
+        runs.extend((0..8).map(|at| (offset, at)));
+        runs.extend((1..9).map(|part| (offset, count * part / 9)));
+    }
+    let numbers: Vec<usize> = (0..runs.len()).collect();
+    each_of(&numbers, |number| {
+        let (offset, turn) = runs[number];
+        let result = go(|board| board.chip.borrow_mut().bad_turns = vec![(offset, turn)]);
+        assert!(result.0.chip.borrow().bad_turns.is_empty());
+        passed(&result);
+        has(&result.0, &format!("at {offset:#08x} gave "));
     });
 }
 
@@ -1085,9 +1223,22 @@ fn the_cpu_knows_what_must_come() {
         }
     }
     assert!(rounded > 101 * NUMBERS / 2, "{rounded}");
-    // About 20 ms, never far above 100.
-    assert_eq!(rounds(200), 100_000);
-    assert_eq!([rounds(0), rounds(1)], [500_000; 2]);
-    assert_eq!(rounds(900_000), 22);
-    assert_eq!(rounds(u64::MAX), 1);
+}
+
+/// About 20 ms, never far above 100, and never slower than what was seen.
+#[test]
+fn the_pace_is_that_of_the_fastest_launch() {
+    let next = |took| Pace::of(1000, took).next();
+    assert_eq!(next(200), 100_000);
+    assert_eq!([next(0), next(1)], [11_000_000; 2]);
+    assert_eq!([next(900_000), next(u64::MAX)], [22, 1]);
+    let mut pace = Pace::of(1000, 27_106);
+    // Another line on serial, which says nothing new.
+    pace.learn(738, 27_100);
+    assert_eq!(pace.next(), 737);
+    pace.learn(737, 107);
+    assert_eq!(pace.next(), 137_757);
+    pace.learn(137_757, 1340);
+    pace.learn(500, u64::MAX);
+    assert_eq!(pace.next(), 2_056_074);
 }

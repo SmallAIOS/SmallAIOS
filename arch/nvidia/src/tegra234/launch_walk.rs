@@ -169,12 +169,22 @@ pub struct CheckedLaunch<'a> {
 }
 
 /// What is no longer as we wrote it and is no failure: words of descriptors
-/// that we had left at 0.
+/// that were used. The hardware may keep its own state there, also in words of
+/// which we set other bits, and no descriptor is used twice.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Notes {
     /// In how many descriptors, and one bit for each of their 64 words.
     pub descriptors: usize,
     pub words: u64,
+}
+
+/// A word of a used descriptor that is no longer as we wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    /// Counted from 0.
+    pub launch: usize,
+    pub written: u32,
+    pub now: u32,
 }
 
 impl<'a> Idle<'a> {
@@ -201,7 +211,8 @@ impl<'a> Idle<'a> {
     }
 
     /// Look at everything again, while no launch runs: code, banks and bands,
-    /// what we set in the descriptors, and that those not yet used are empty.
+    /// and that descriptors not yet used are empty. What has changed in used
+    /// ones is only noted.
     pub(super) fn look(
         &self,
         tables: &Checked,
@@ -279,15 +290,28 @@ impl<'a> Idle<'a> {
         for word in 0..64 {
             let at = FIRST_DESCRIPTOR + number * DESCRIPTOR + word * 4;
             let written = pieces.written(number, word * 4);
-            if written.is_some() && descriptor.word(at) == written {
-                continue;
-            }
-            if written != Some(0) {
+            if written.is_none() {
                 return Err(Wrong::Byte("descriptors", at));
             }
-            changed |= 1 << word;
+            changed |= u64::from(descriptor.word(at) != written) << word;
         }
         Ok(changed)
+    }
+
+    /// The first launch that has this word of its descriptor changed. After
+    /// [`Self::look`], which cleans.
+    pub(super) fn changed_word(&self, word: usize) -> Option<Change> {
+        let pieces = &self.loaded.pieces;
+        let descriptor = pieces.descriptors.view();
+        (0..self.count).find_map(|launch| {
+            let written = pieces.written(launch, word * 4)?;
+            let now = descriptor.word(FIRST_DESCRIPTOR + launch * DESCRIPTOR + word * 4)?;
+            (now != written).then_some(Change {
+                launch,
+                written,
+                now,
+            })
+        })
     }
 
     /// Banks and descriptors from this launch on.

@@ -17,7 +17,7 @@ use core::fmt::{self, Write};
 use super::access::Window;
 use super::pmu_log::{set, Log};
 use super::pmu_walk::WalkedPmu;
-use super::prepare::{flags, pass_fences};
+use super::prepare::flags_patiently;
 use super::region::Ours;
 use super::regs::{self, Register};
 use super::steps::{Board, Failure, Going};
@@ -108,6 +108,8 @@ pub(super) struct Pmu {
     dirty: bool,
     refused: u32,
     told: u32,
+    /// How often an error answer of a flag was told.
+    unread: u32,
     /// When a round was last able to look.
     looked: u64,
     /// The next message, where our commands may be, and the last of each.
@@ -135,6 +137,7 @@ impl Pmu {
             dirty: false,
             refused: 0,
             told: 0,
+            unread: 0,
             looked: now,
             next_message: 0,
             heap: 0,
@@ -181,22 +184,38 @@ impl Pmu {
     ///
     /// The refused address is not judged: NVIDIA says it may be wrong for this
     /// kind of error.
+    ///
+    /// The flags themselves are read in every round, so one error answer among
+    /// these reads means "once more". It leaves the same flag, which is then
+    /// ours, too.
     pub fn settle<B: Board>(
         &mut self,
         window: &mut Of<B>,
         going: &mut Going<'_, B>,
     ) -> Result<(), Failure> {
-        pass_fences(window)?;
-        let now = flags(window)?;
-        let ours = self.dirty && now == [0, 0, regs::BUS_REFUSED];
+        const ONLY_REFUSED: [u32; 3] = [0, 0, regs::BUS_REFUSED];
+        let (now, silent) = flags_patiently(window, going, true)?;
+        let ours = (self.dirty || silent.is_some()) && now == ONLY_REFUSED;
         if ours {
             window.write_quietly(regs::BUS_ERRORS, regs::BUS_REFUSED)?;
-            let still = flags(window)?;
+            let (mut still, again) = flags_patiently(window, going, false)?;
+            if again.is_some() && still == ONLY_REFUSED {
+                window.write_quietly(regs::BUS_ERRORS, regs::BUS_REFUSED)?;
+                still = flags_patiently(window, going, false)?.0;
+            }
             if still != [0; 3] {
                 return Err(Failure::FlagsStay(still));
             }
         } else if now != [0; 3] {
             return Err(Failure::Refused(now));
+        }
+        if let Some(register) = silent.filter(|_| self.unread < REFUSALS_TOLD) {
+            self.unread += 1;
+            going.tell(format_args!(
+                "NOTE: {} at {:#08x} gave an error answer, and then a good one",
+                register.name(),
+                register.offset()
+            ));
         }
         let was = core::mem::replace(&mut self.dirty, false);
         if was && self.told < REFUSALS_TOLD {

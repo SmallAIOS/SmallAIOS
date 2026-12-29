@@ -7,8 +7,9 @@
 //!
 //! 1. `vector_add` once, then a look at all memory.
 //! 2. `vector_add` 100 times, each time from another place to another place.
-//! 3. `write_last` once and then 99 times for about 20 ms: it writes only at its
-//!    very end, so a report that comes too early shows.
+//! 3. `write_last` once and then 99 times, as soon as its pace is known for
+//!    about 20 ms: it writes only at its very end, so a report that comes too
+//!    early shows.
 //!
 //! **One launch at a time.** The next one is prepared only after the results of
 //! the last were compared, and only if the work gate takes new work.
@@ -27,14 +28,23 @@ use super::launch_walk::{time_of, Notes};
 use super::region::Ours;
 use super::regs::{self, Register};
 use super::steps::{check_guards, Board, Failure};
-use super::vector::{number, rounds, warp_error, Bits, Ready, Task, Wrong};
+use super::vector::{number, warp_error, Bits, Pace, Ready, Right, Task, Wrong};
 use super::vector::{FIRST_ROUNDS, LAUNCHES, MANY};
 
 /// For one launch, and for all of step 8.
 const LAUNCH_MS: u64 = 1000;
 const STEP_8_MS: u64 = 30_000;
-/// Between the two looks at a result.
+/// Between two looks at a result.
 const SECOND_LOOK_US: u64 = 5000;
+/// For how many looks a result that is not right may still become right: 250 ms.
+/// The longest `write_last` must have ended by then.
+const LATER_LOOKS: u32 = 50;
+/// A report that comes too early shows only if the kernel is still at work at
+/// the first look at its results. So much longer than any other launch must the
+/// long ones take in the mean, or that is told.
+const LONG_ENOUGH_US: u64 = 5000;
+/// Changed words of descriptors that one look tells with their values.
+const WORDS_TOLD: u32 = 8;
 /// A line on serial takes long, so there is one for so many launches.
 const LAUNCHES_PER_LINE: usize = 25;
 /// How many looks for a mark come between two looks at what may have gone wrong.
@@ -68,8 +78,8 @@ impl SmWords {
     }
 }
 
-/// How long the launches of a part took, in microseconds from the doorbell to
-/// the first look that has found the mark.
+/// How long the launches of a part took, in microseconds from right before the
+/// doorbell to the first look that has found the mark.
 #[derive(Debug, Clone, Copy)]
 struct Times {
     least: u64,
@@ -92,6 +102,10 @@ impl Times {
         self.sum += took;
         self.count += 1;
     }
+
+    fn mean(&self) -> u64 {
+        self.sum / self.count.max(1)
+    }
 }
 
 /// The finish sequence on the window. After every error the launch counts as
@@ -100,6 +114,8 @@ struct OnTheWindow<'x, 'a, 'b, B: Board> {
     step: &'x mut Step<'a, 'b, B>,
     /// Which launch, counted from 0.
     launch: usize,
+    /// The board's count right before the doorbell.
+    rung: u64,
     took: u64,
 }
 
@@ -142,8 +158,8 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
             Ended {
                 late: true, took, ..
             } => Err(wrong(Wrong::LateMark(took))),
-            Ended { took, .. } => {
-                self.took = took;
+            Ended { .. } => {
+                self.took = self.step.going.since(self.rung);
                 Ok(())
             }
         }
@@ -213,6 +229,7 @@ impl<B: Board> Step<'_, '_, B> {
             times.add(self.launch(submitted, Task::Add { from })?);
         }
         self.after_part("vector_add, 100 times", &times, 1)?;
+        let short = times.least;
 
         self.reached = Reached::LongLaunches;
         let first = Task::Last {
@@ -220,18 +237,33 @@ impl<B: Board> Step<'_, '_, B> {
         };
         self.announce("write_last", 0)?;
         let took = self.launch(submitted, first)?;
-        let rounds = rounds(took);
+        let mut pace = Pace::of(FIRST_ROUNDS, took);
         self.going.tell(format_args!(
-            "write_last did {FIRST_ROUNDS} rounds in at most {took} us. The next ones do {rounds}"
+            "write_last did {FIRST_ROUNDS} rounds in at most {took} us. The next ones do more, up \
+             to about 20 ms each"
         ));
         let mut times = Times::NONE;
+        let mut rounds = FIRST_ROUNDS;
         for count in 1..MANY {
             if count % LAUNCHES_PER_LINE == 0 {
                 self.announce("write_last", count)?;
             }
-            times.add(self.launch(submitted, Task::Last { rounds })?);
+            rounds = pace.next();
+            let took = self.launch(submitted, Task::Last { rounds })?;
+            pace.learn(rounds, took);
+            times.add(took);
         }
-        self.after_part("write_last, the 99 long ones", &times, 2 + MANY)
+        self.after_part("write_last, the 99 long ones", &times, 2 + MANY)?;
+        self.going
+            .tell(format_args!("the last write_last did {rounds} rounds"));
+        if times.mean() < short + LONG_ENOUGH_US {
+            self.going.tell(format_args!(
+                "NOTE: in the mean they took less than {LONG_ENOUGH_US} us longer than the \
+                 fastest vector_add. All results are right, but a report that comes too early \
+                 might not have shown"
+            ));
+        }
+        Ok(())
     }
 
     /// The line before some launches of a part, if it is time for one.
@@ -260,12 +292,15 @@ impl<B: Board> Step<'_, '_, B> {
             .map_err(wrong)?;
         self.going.check()?;
         self.going.board.may_begin().map_err(Failure::NotAccepted)?;
+        // Before the doorbell, so that no kernel looks faster than it is.
+        let rung = self.going.board.now();
         self.start(submitted, &ready)?;
 
         let result = ready.result();
         let mut hands = OnTheWindow {
             step: self,
             launch,
+            rung,
             took: 0,
         };
         let finished = finish(&mut hands, ready.launch)?;
@@ -275,17 +310,13 @@ impl<B: Board> Step<'_, '_, B> {
 
         // At once, before anything else can take time.
         let first = vector.compare(result);
-        let is_last = matches!(task, Task::Last { .. });
-        if first.is_err() || is_last {
+        if first.is_err() {
+            let later = self.look_later(result, first);
+            first_and_second(first, later).map_err(wrong)?;
+        } else if matches!(task, Task::Last { .. }) {
             self.going.check()?;
             self.going.pause(SECOND_LOOK_US);
-            if first.is_err() {
-                self.bring_out_patiently()?;
-            }
-            let vector = self.own.vector.as_ref().ok_or(NO_MEMORY)?;
-            let place = vector.result(result.0).map_err(wrong)?;
-            self.going.board.clean_and_invalidate(place);
-            let second = vector.compare(result);
+            let second = self.compare_again(result)?;
             first_and_second(first, second).map_err(wrong)?;
         }
         let vector = self.own.vector.as_ref().ok_or(NO_MEMORY)?;
@@ -296,6 +327,52 @@ impl<B: Board> Step<'_, '_, B> {
         // A fault that left the results alone.
         self.trouble()?;
         Ok(took)
+    }
+
+    fn compare_again(&mut self, result: (usize, Right)) -> Result<Result<(), Wrong>, Failure> {
+        let vector = self.own.vector.as_ref().ok_or(NO_MEMORY)?;
+        let wrong = |why| Failure::Launch(vector.begun() as u32, why);
+        let place = vector.result(result.0).map_err(wrong)?;
+        self.going.board.clean_and_invalidate(place);
+        Ok(vector.compare(result))
+    }
+
+    /// The step has failed: these results were not right. Whether they still
+    /// become right says why. Another failure meanwhile ends only the looks,
+    /// since the wrong results came first.
+    #[inline(never)]
+    fn look_later(
+        &mut self,
+        result: (usize, Right),
+        first: Result<(), Wrong>,
+    ) -> Result<(), Wrong> {
+        self.going.tell(format_args!(
+            "these results are not right. Looking whether they still come"
+        ));
+        let mut last = first;
+        for _ in 0..LATER_LOOKS {
+            match self.one_later_look(result) {
+                Ok(now) => last = now,
+                Err(why) => {
+                    self.going
+                        .tell(format_args!("NOTE: no more looks at them: {why}"));
+                    break;
+                }
+            }
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
+    fn one_later_look(&mut self, result: (usize, Right)) -> Result<Result<(), Wrong>, Failure> {
+        self.serve()?;
+        self.going.pause(SECOND_LOOK_US);
+        for register in [regs::MEMORY_FLUSH, regs::CACHE_FLUSH, regs::MEMORY_FLUSH] {
+            self.flush(register)?;
+        }
+        self.compare_again(result)
     }
 
     /// The doorbell, only for a launch that was looked at.
@@ -360,15 +437,12 @@ impl<B: Board> Step<'_, '_, B> {
         self.serve()?;
         self.tell_notes(notes);
         let Times {
-            least,
-            most,
-            sum,
-            count,
+            least, most, count, ..
         } = *times;
         self.going.tell(format_args!(
             "{name}: {count} of {count} right. From doorbell to mark {least} us at least, {} us in \
              the mean, {most} us at most",
-            sum / count.max(1)
+            times.mean()
         ));
         self.tell_clock(first, count as usize)
     }
@@ -398,12 +472,34 @@ impl<B: Board> Step<'_, '_, B> {
             .map_err(|why| Failure::Launch(begun, why))
     }
 
+    /// How many descriptors have changed and in which words, and of each word
+    /// that is new here the first launch with both values.
+    #[inline(never)]
     fn tell_notes(&mut self, notes: Notes) {
-        if notes.descriptors > 0 {
+        if notes.descriptors == 0 {
+            return;
+        }
+        self.going.tell(format_args!(
+            "NOTE: {} descriptors have changed after their launch, in these words: {}",
+            notes.descriptors,
+            Bits(notes.words)
+        ));
+        for _ in 0..WORDS_TOLD {
+            let new = notes.words & !self.own.words_told;
+            if new == 0 {
+                break;
+            }
+            let word = new.trailing_zeros();
+            self.own.words_told |= 1 << word;
+            let vector = self.own.vector.as_ref();
+            let Some(change) = vector.and_then(|vector| vector.changed_word(word as usize)) else {
+                continue;
+            };
             self.going.tell(format_args!(
-                "NOTE: the chip has written to {} descriptors, in words that we leave at 0: {}",
-                notes.descriptors,
-                Bits(notes.words)
+                "NOTE: first in launch {}: word {word} was {:#010x}, now {:#010x}",
+                change.launch + 1,
+                change.written,
+                change.now
             ));
         }
     }
@@ -455,7 +551,7 @@ impl<B: Board> Step<'_, '_, B> {
         let notes = vector.look(memory, &mut clean).map_err(wrong)?;
         self.tell_notes(notes);
         self.going.tell(format_args!(
-            "code, constants, descriptors, inputs and results are as they must be"
+            "code, constants, inputs and results are as they must be"
         ));
         Ok(())
     }

@@ -20,7 +20,7 @@ use super::image::Kind::{Address, Number};
 use super::image_tests::{code_of, fake, invented, usual};
 use super::launch::{self, Argument, Asked, Pieces, Program};
 use super::launch_reference::{FIELDS, METHODS};
-use super::launch_walk::{look_again, time_of, Around, CheckedLaunch, Idle, Notes, Wrong};
+use super::launch_walk::{look_again, time_of, Around, Change, CheckedLaunch, Idle, Notes, Wrong};
 use super::page_tables::{Rights, Tables};
 use super::page_walk::Checked;
 use super::region::{tests::lend, Ours, Piece, Region, PAGE};
@@ -951,9 +951,10 @@ fn the_cpu_waits_then_flushes_then_drops_its_copies() {
     });
 }
 
-/// After a launch: what the hardware owns is only told, all else is judged.
+/// After a launch: what changes in its descriptor is only told, all else is
+/// judged.
 #[test]
-fn only_words_that_we_set_are_judged_after_a_launch() {
+fn a_used_descriptor_is_only_told_after_a_launch() {
     with_launch(|bench, launches, launch, asked| {
         let idle = launch.ended();
         assert_eq!(bench.look(&idle), Ok(Notes::default()));
@@ -968,16 +969,18 @@ fn only_words_that_we_set_are_judged_after_a_launch() {
             for value in [before ^ 1, before ^ 1 << 31, !before] {
                 poke(at, value);
                 let looked = bench.look(&idle);
-                if set.contains(&word) {
-                    let at = 0x1000 + word as usize * 4;
-                    assert_eq!(looked, Err(Wrong::Byte("descriptors", at)));
-                } else {
-                    let notes = Notes {
-                        descriptors: 1,
-                        words: 1 << word,
-                    };
-                    assert_eq!(looked, Ok(notes));
-                }
+                let notes = Notes {
+                    descriptors: 1,
+                    words: 1 << word,
+                };
+                assert_eq!(looked, Ok(notes));
+                let change = Change {
+                    launch: 0,
+                    written: before,
+                    now: value,
+                };
+                assert_eq!(idle.changed_word(word as usize), Some(change));
+                assert_eq!(idle.changed_word(word as usize ^ 1), None);
             }
             poke(at, before);
         }

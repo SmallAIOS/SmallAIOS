@@ -30,6 +30,8 @@ pub enum Fault {
     Old,
     /// The results come so many microseconds after the mark.
     Late(u64),
+    /// The mark comes at once, and the results when the kernel ends.
+    Early,
     /// Only this one does.
     LateNumber(usize, u64),
     /// This one is written once more after the mark, with other bits.
@@ -237,7 +239,10 @@ impl Copy {
                     _ => (0, 0),
                 };
                 self.kernels.marked = false;
-                let ends = self.kernels.ends.saturating_sub(self.now);
+                let ends = match fault {
+                    Some(Fault::Early) => 0,
+                    _ => self.kernels.ends.saturating_sub(self.now),
+                };
                 let after = ends.saturating_add(after).saturating_add(5);
                 let is_silent = fault == Some(Fault::NoClock);
                 self.later(after, Work::Report(place, number ^ wrong, is_silent));
@@ -318,6 +323,10 @@ impl Copy {
                 Some(Fault::Old) => self.kernels.before[at],
                 Some(Fault::Late(late)) => {
                     self.later(after + 5 + late, Work::Word(*place, *result));
+                    continue;
+                }
+                Some(Fault::Early) => {
+                    self.later(after, Work::Word(*place, *result));
                     continue;
                 }
                 Some(Fault::LateNumber(wrong, late)) if wrong == at => {

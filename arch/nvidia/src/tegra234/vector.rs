@@ -20,7 +20,7 @@ use super::channel::{Contents, What};
 use super::context_walk::{CheckedChannel, Work};
 use super::image::{Image, Kind};
 use super::launch::{self, Argument, Asked, Loaded};
-use super::launch_walk::{self, CheckedLaunch, Idle, Notes};
+use super::launch_walk::{self, Change, CheckedLaunch, Idle, Notes};
 use super::page_tables::{Rights, Tables};
 use super::region::{Ours, Piece, Region, View, PAGE};
 use super::regs;
@@ -60,8 +60,9 @@ const ADDEND: u32 = 1;
 /// How long a launch of `write_last` shall take, in microseconds.
 const WANTED_US: u64 = 20_000;
 pub(super) const FIRST_ROUNDS: u32 = 1000;
-/// About 100 ms, if a round takes 60 cycles of a clock at 306 MHz.
-const MOST_ROUNDS: u64 = 500_000;
+/// About 100 ms at 306 MHz: by the wait counts in the code of our image, 8
+/// rounds take 22 cycles. Calculated, not measured.
+const MOST_ROUNDS: u64 = 11_000_000;
 
 /// What is wrong with a launch or its memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,10 +150,38 @@ impl Task {
     }
 }
 
-/// How many rounds take about [`WANTED_US`], if [`FIRST_ROUNDS`] took so long.
-pub(super) fn rounds(took_us: u64) -> u32 {
-    let rounds = u64::from(FIRST_ROUNDS) * WANTED_US / took_us.max(1);
-    rounds.clamp(1, MOST_ROUNDS) as u32
+/// The fastest launch of `write_last` so far: its rounds, and its microseconds
+/// from before the doorbell to the look that found its mark.
+///
+/// That time also has all that is not the kernel's: the time between two looks,
+/// or a line on serial. So the kernel is never slower than this says, and a
+/// launch made by it takes [`WANTED_US`] at most. It is too short at first, and
+/// each launch corrects that for the next.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pace {
+    rounds: u32,
+    took: u64,
+}
+
+impl Pace {
+    pub fn of(rounds: u32, took: u64) -> Self {
+        let took = took.max(1);
+        Self { rounds, took }
+    }
+
+    pub fn learn(&mut self, rounds: u32, took: u64) {
+        let new = Self::of(rounds, took);
+        let speed = |one: &Self, other: &Self| u64::from(one.rounds).saturating_mul(other.took);
+        if speed(&new, self) > speed(self, &new) {
+            *self = new;
+        }
+    }
+
+    /// The rounds of the next launch.
+    pub fn next(&self) -> u32 {
+        let rounds = u64::from(self.rounds) * WANTED_US / self.took;
+        rounds.clamp(1, MOST_ROUNDS) as u32
+    }
 }
 
 /// What a kernel must give, worked out by the CPU.
@@ -518,6 +547,11 @@ impl Vector {
         let notes = idle.look(channel.around(&[]).tables, &mut clean)?;
         self.look_at_data(true, clean)?;
         Ok(notes)
+    }
+
+    /// The first launch that has this word of its descriptor changed.
+    pub fn changed_word(&self, word: usize) -> Option<Change> {
+        self.idle.as_ref()?.changed_word(word)
     }
 
     /// For the report: the place of the last result for the GPU, its first four

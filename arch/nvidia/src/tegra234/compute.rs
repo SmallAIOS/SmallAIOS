@@ -87,6 +87,8 @@ pub(super) struct Own {
     /// and the error words of the SMs.
     pub kernels: Option<Box<Image<'static>>>,
     pub vector: Option<Box<Vector>>,
+    /// Changed words of descriptors whose values were told, one bit for each.
+    pub words_told: u64,
     /// Launches whose doorbell was rung.
     pub rung: usize,
     pub sm_words: SmWords,
@@ -143,6 +145,7 @@ pub(super) fn compute<B: Board>(
         number: *number,
         kernels: kernels.map(Box::new),
         vector: None,
+        words_told: 0,
         rung: 0,
         sm_words: SmWords::NONE,
         times: [0; 7],
