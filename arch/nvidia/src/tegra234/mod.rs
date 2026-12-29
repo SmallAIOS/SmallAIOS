@@ -38,6 +38,9 @@
 //! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
 //! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
 //! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
+//! | FECS and the graphics engine get only a context that was checked where it lies | [`context_walk::CheckedContext`], and only the second reader makes one |
+//! | The channel gets only an image that FECS has saved | [`context_walk::SavedImage`] needs FECS's own five marks |
+//! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
@@ -46,9 +49,13 @@ mod acr;
 pub mod acr_files;
 pub mod acr_image;
 pub mod acr_walk;
+mod buffers;
 mod channel;
 pub mod channel_walk;
 mod commands;
+mod context;
+pub mod context_lists;
+pub mod context_walk;
 mod copy;
 mod copy_ask;
 mod copy_report;
@@ -57,6 +64,7 @@ mod devices;
 mod falcons;
 mod finish;
 pub mod firmware;
+mod floorsweep;
 pub mod image;
 mod instance;
 pub mod launch;
@@ -86,6 +94,10 @@ mod acr_reference;
 mod acr_simulator;
 #[cfg(all(test, unix))]
 mod acr_tests;
+#[cfg(test)]
+mod context_lists_tests;
+#[cfg(all(test, unix))]
+mod context_tests;
 #[cfg(test)]
 mod copy_simulator;
 #[cfg(all(test, unix))]

@@ -667,6 +667,94 @@ Known now, each to be checked again when the code for its step is written. The r
 | Launch: descriptor address, start | 0x02b4, 0x02c0 | `clc7c0.h:441`, `:456` | 8 |
 | Wait for idle, invalidate caches, report | 0x0110, 0x021c, 0x0168 | `clc7c0.h:52`, `:299`, `:121` | 8 |
 
+## First context, step 7
+
+The parts that need no register access. Checked on 2026-12-29 against the cited lines. `gi`x.c means `hal/gr/init/gr_init_`x.c, `oc` is `common/gr/obj_ctx.c`, `cl` is `classes/compute/clc7c0.h` of `open-gpu-doc`. "Both" are `ewokos` and `slm-os`, which ran compute on an Orin Nano; nobody has shown this combination, nor an Orin NX.
+
+**Places and sizes, ours.** All in small pages, not kept in the GPU's own cache. Those from the header to the access map are `privileged`: FECS and the engine reach them, a kernel does not.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Pages: tables of the private set, tables of the channel (one more with step 8), commands, marks | 7, 8, 8, 4 | ours; a page of tables for each 2 MiB in use, and four |  | `PRIVATE_TABLE_PAGES` 7, `GRAPHICS_TABLE_PAGES` 8, `GRAPHICS_COMMANDS_PAGES` 8, `GRAPHICS_MARKS_PAGES` 4 |
+| Header of the context; patches, one page each | 0x8000000, 0x8010000 | ours |  | `HEADER_PLACE` 0x08000000, `PATCHES_PLACE` 0x08010000 |
+| Bundle buffer: 0x30 blocks of 256 bytes | 0x8020000, 3 pages | size: `hg:642`, `:643` | both | `BUNDLES_PLACE` 0x08020000, `BUNDLES_PAGES` 3 |
+| Page pool: 0x200 blocks of 256 bytes | 0x8040000, 32 pages | size: `hg:651`, `:652` | both | `POOL_PLACE` 0x08040000, `POOL_PAGES` 32 |
+| Image of the context, as many pages as FECS's answer needs; the largest that we take, as the next buffer follows | 0x8100000, 0x100000 bytes | ours. Our board said 0x7d500 in step 5 |  | `CONTEXT_IMAGE_PLACE` 0x08100000, `CONTEXT_IMAGE_MOST` 0x100000 |
+| Attribute buffer: (0x800 + 0x800) x 32 x 8 bytes | 0x8200000, 256 pages | size: `gi`gv11b_fusa.c:692 | both | `ATTRIBUTES_PLACE` 0x08200000, `ATTRIBUTES_PAGES` 256 |
+| RTV buffer: 0x800 blocks of 256 bytes | 0x8400000, 128 pages | size: `hg:660` | both | `TARGETS_PLACE` 0x08400000, `TARGETS_PAGES` 128 |
+| Access map, one bit for each register, all 0: a program can change none | 0x8500000, 128 pages | size: `common/gr/gr.c`, 512 KiB | `ewokos` zero; `nvgpu`, `slm-os` 35 bits | `ACCESS_MAP_PLACE` 0x08500000, `ACCESS_MAP_PAGES` 128 |
+| The windows for shared and for local memory, and their end. **Seen on boards only** | 0xfe000000, 0xff000000, 0x100000000 | `slm-os`: `ga10b_bringup.c:297`, `:298` | `ewokos` has them one word higher | `SHARED_WINDOW` 0xfe000000, `LOCAL_WINDOW` 0xff000000, `WINDOWS_END` 0x100000000 |
+
+**Instance block, header and image.** `hc` is `hw/hw_ctxsw_prog_ga10b.h`.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Words 132 and 133: the header, bit 2 "virtual" | at 0x210, 4 | `hw/hw_ram_ga10b.h:82` to `:87`; `hal/fifo/ramin_gv11b_fusa.c` | both | `INSTANCE_CONTEXT_AT` 0x210, `INSTANCE_CONTEXT_FORM` 4 |
+| Kind of header | at 0xc, 0x21 | `hc:66`, `:67`; `common/gr/subctx.c:131` to `:159` | `slm-os` | `HEADER_KIND_AT` 0xc, `HEADER_KIND` 0x21 |
+| Address of the image: high half, low half | at 0x78, at 0x7c | `hc:111`, `:112` | `slm-os` | `IMAGE_HIGH_AT` 0x78, `IMAGE_LOW_AT` 0x7c |
+| Patches: how many, only in the image; address, low half, then high at 0x18 | at 0x10, at 0x14 | `hc:68` to `:71` | `slm-os` | `PATCH_COUNT_AT` 0x10, `PATCH_PLACE_AT` 0x14 |
+| Access map: use it; address, low half, then high at 0xa8 | at 0xa0, 2, at 0xa4 | `hc:162` to `:166` | both | `MAP_USE_AT` 0xa0, `MAP_USE` 2, `MAP_PLACE_AT` 0xa4 |
+| Depth buffer (zcull): not kept; its address, low, high | at 0x1c, 1, at 0x20, at 0x60 | `hc:72` to `:74`, `:105`; `oc:877` | `ewokos` | `DEPTH_AT` 0x1c, `DEPTH_NOT_KEPT` 1, `DEPTH_LOW_AT` 0x20, `DEPTH_HIGH_AT` 0x60 |
+| Performance counters: which, bits 2:0; address, low, high | at 0x28, 7, at 0x2c, at 0x94 | `hc:75`, `:76`, `:83`, `:106`; `common/gr/ctx.c:419`, `:420` | `slm-os` | `COUNTERS_AT` 0x28, `COUNTERS_MASK` 7, `COUNTERS_LOW_AT` 0x2c, `COUNTERS_HIGH_AT` 0x94 |
+| Options: bit 3, "verif features", is cleared | at 0x3c, 8 | `hc:167`, `:168`; `common/gr/ctx.c:394` |  | `OPTIONS_AT` 0x3c, `OPTION_VERIFY` 8 |
+| Counts of saves (WFI, CTA, GFXP, CILP, all) and of loads | at 0xd0, 0xd4, 0xd8, 0xdc, 0xf4, 0xf8 | `hc:84` to `:89` |  | `SAVES_IDLE_AT` 0xd0, `SAVES_BLOCK_AT` 0xd4, `SAVES_GRAPHICS_AT` 0xd8, `SAVES_INSTRUCTION_AT` 0xdc, `SAVES_AT` 0xf4, `LOADS_AT` 0xf8 |
+| Magic values 1 to 5 of a saved image | at 0xfc 0x600dc0de, at 0x100 0xdeadce11, at 0x1fc 0xfaceb00c, at 0x200 0x0baff1ed, at 0x2fc 0xca5caded | `hc:95` to `:104` |  | `SAVED_1_AT` 0xfc, `SAVED_1` 0x600dc0de, `SAVED_2_AT` 0x100, `SAVED_2` 0xdeadce11, `SAVED_3_AT` 0x1fc, `SAVED_3` 0xfaceb00c, `SAVED_4_AT` 0x200, `SAVED_4` 0x0baff1ed, `SAVED_5_AT` 0x2fc, `SAVED_5` 0xca5caded |
+| Bytes of the image's own header | 0x300 | `hc:62` |  | `IMAGE_HEAD_BYTES` 0x300 |
+
+**The 34 writes that tell the engine its buffers.** `hg` is `hw/hw_gr_ga10b.h`. The same pairs are the patches. None has answered on our board, and none is read for a pass.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Page pool: address >> 8, blocks; the same for the GPCs | 0x40800c, 0x408010, 0x419004, 0x419008 | `hg:645`, `:648`, `:849`, `:851`; `gi`gp10b_fusa.c:155 | `slm-os` | `POOL_ADDRESS` 0x40800c, `POOL_SIZE` 0x408010, `POOL_ADDRESS_GPCS` 0x419004, `POOL_SIZE_GPCS` 0x419008 |
+| Bundles: address >> 8, blocks; the same for the GPCs; limits of tokens and states | 0x408004, 0x408008, 0x418e24, 0x418e28, 0x4064c8 | `hg:637`, `:640`, `:789`, `:792`, `:615`; `gi`ga10b_fusa.c:198 | `slm-os` | `BUNDLES_ADDRESS` 0x408004, `BUNDLES_SIZE` 0x408008, `BUNDLES_ADDRESS_GPCS` 0x418e24, `BUNDLES_SIZE_GPCS` 0x418e28, `BUNDLES_LIMITS` 0x4064c8 |
+| Attributes: address >> 12 for setup, PE, MPC (NVIDIA writes this one twice), TEX; size for TEX | 0x418810, 0x419848, 0x419c2c, 0x419e00, 0x419e04 | `hg:823`, `:858`, `:862`, `:751`, `:754`; `gi`gm20b_fusa.c:413, `gi`gv11b_fusa.c:714 | `slm-os` | `ATTRIBUTES_SETUP` 0x418810, `ATTRIBUTES_PE` 0x419848, `ATTRIBUTES_MPC` 0x419c2c, `ATTRIBUTES_TEX` 0x419e00, `ATTRIBUTES_TEX_SIZE` 0x419e04 |
+| Shares of beta and alpha; limits of output and batches | 0x405830, 0x40585c, 0x4064c4 | `hg:628`, `:630`, `:611`; `gi`gp10b_fusa.c:191 | `slm-os` | `BETA_SHARE` 0x405830, `ALPHA_SHARE` 0x40585c, `OUTPUT_LIMITS` 0x4064c4 |
+| For each PES, 0x200 apart: beta size, offset, steady size, alpha size, offset. For each PES, 4 apart: beta size once more | 0x5030c0, 0x5030f4, 0x5030f0, 0x5030e4, 0x5030f8; 0x418ea0 | `hg:731` to `:744`, `:811`; `gi`gp10b_fusa.c:191; stride: `hw/hw_proj_ga10b.h` | `slm-os` | `PES_BETA_SIZE` 0x5030c0, `PES_BETA_AT` 0x5030f4, `PES_BETA_STEADY` 0x5030f0, `PES_ALPHA_SIZE` 0x5030e4, `PES_ALPHA_AT` 0x5030f8, `PES_STRIDE` 0x200, `PES_BETA_SIZE_GPCS` 0x418ea0 |
+| RTV buffer: address >> 8, blocks; address for the GPCs; what graphics preemption adds, 0 | 0x408070, 0x408074, 0x419034, 0x408078 | `hg:654`, `:657`, `:663`, `:665`; `gi`tu104.c:167 | `slm-os` | `TARGETS_ADDRESS` 0x408070, `TARGETS_SIZE` 0x408074, `TARGETS_ADDRESS_GPCS` 0x419034, `TARGETS_EXTRA` 0x408078 |
+| "Valid", for PE and MPC; an address without 8 bits, without 12 | 0x80000000, 0x10000000, 8, 12 | `hg:644`, `:861`, `:639`, `:826` |  | `BUFFER_VALID` 0x80000000, `ATTRIBUTES_VALID` 0x10000000, `BLOCK_SHIFT` 8, `ATTRIBUTES_SHIFT` 12 |
+| A page pool of 0x200 blocks is written as 0 | 0x200 | `hg:650`, `:651`; `gi`gp10b_fusa.c:168 |  | `POOL_FULL` 0x200 |
+| States: bytes of the bundle buffer / 0x20, at most 0x480, from bit 16 on; tokens 0x480 | 0x20, 0x480, 16 | `hg:616` to `:620` |  | `STATE_BYTES` 0x20, `STATES_MOST` 0x480, `TOKENS` 0x480, `STATES_SHIFT` 16 |
+| Beta and alpha, for each TPC: 0x800 units of 0x20 bytes. The buffer has room for 8 TPCs, the most of this chip type, not for our 4 | 0x800, 0x20, 8 | `hg:734`, `:736`, `:741`; `hw/hw_top_ga10b.h:62`, `:64` | `slm-os` | `SHARE` 0x800, `SHARE_BYTES` 0x20, `TPCS_OF_THE_TYPE` 8 |
+| Output: alpha bytes / 0x80, from bit 16 on; batches | 0x80, 16, 0xffff | `hg:612` to `:614` |  | `OUTPUT_BYTES` 0x80, `OUTPUT_SHIFT` 16, `BATCHES_ALL` 0xffff |
+| Size for TEX in units of | 0x80 | `hg:756` |  | `TEX_BYTES` 0x80 |
+| Size of the buffer for spilled graphics registers, for all GPCs. **Not among the 34:** region 5 sets it to 0, "none", and it stays so | 0x4181dc | `hg:795` names it for GPC 0, 0x5001dc |  | `SPILL_SIZE` 0x4181dc |
+
+**Which units there are** (NVIDIA calls it floorsweeping). `common/gr/fs_state.c:52` to `:140`.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| In 0x419bd8: check of addresses, "63 to 48 match" | 0x700, 0x100 | `hg:1081`, `:1083`; `gi`ga10b_fusa.c:267 | `slm-os` | `RANGE_CHECK_MASK` 0x700, `RANGE_CHECK` 0x100 |
+| In 0x419ba4: "re suppress" off | 0x1800, 0x1000 | `hg:1085`, `:1086`; same :273 | `slm-os` | `SUPPRESS_MASK` 0x1800, `SUPPRESS_OFF` 0x1000 |
+| In 0x400080: slow drain, set. In 0x419c04: skew, cleared | 0x800, 0x2000 | `hg:1090`, `:856`; same :285, :296 | `slm-os` | `SLOW_DRAIN` 0x800, `SKEW` 0x2000 |
+| TPCs of each GPC, for PD and for DS | 0x406028, 0x405870, 4 words | `hg:599`, `:601`, `:636`; `gi`gm20b_fusa.c:110 | `slm-os` | `PD_COUNTS` 0x406028, `DS_COUNTS` 0x405870, `COUNTS_WORDS` 4 |
+| Maps of tiles (CRSTR, WWDX, RSTR2D) and their forms. 6 TPCs in a word, so 2 words for 8 | 0x418b08, 0x418bb8, 0x41bf00, 0x41bfd0, 0x40780c, 0x4078bc | `hg:829`, `:836`, `:1001`, `:1002`, `:591`, `:592`; `gi`gv11b_fusa.c:1121 | `slm-os` | `SETUP_MAP` 0x418b08, `SETUP_MAP_FORM` 0x418bb8, `PES_MAP` 0x41bf00, `PES_MAP_FORM` 0x41bfd0, `RASTER_MAP` 0x40780c, `RASTER_MAP_FORM` 0x4078bc, `MAP_WORDS` 2 |
+| Form: distance of the rows, for 4 TPCs; from bit 8 on the number of TPCs | 3, 8 | `common/gr/gr_config.c:802` to `:815`; `hg:837`, `:838` | `slm-os` | `MAP_ROW_OFFSET` 3, `MAP_ENTRIES_SHIFT` 8 |
+| Powers of 2, from the first on, modulo the number of TPCs, 8 bits each | 0x41bfb0, 5 words | `hg:1009`, `:1011`; `gi`gv11b_fusa.c:1193 | `slm-os` | `PES_MAP_POWERS` 0x41bfb0, `POWERS_WORDS` 5 |
+| Table of TPCs to skip, all 0 | 0x4064d0, 8 words | `hg:622`, `:624`; `gi`gm20b_fusa.c:152 | `slm-os` | `SKIP_TABLE` 0x4064d0, `SKIP_WORDS` 8 |
+| GPCs, and TPCs from bit 8 on; the TPC of each number; the number of each TPC, 8 bits each | 0x405b00, 0x405b60, 0x405ba0, 16 words | `hg:682`, `:684`, `:686`, `:692`, `:693`; `gi`gv11b_fusa.c:446 | `slm-os` | `CWD_COUNTS` 0x405b00, `CWD_TPCS_SHIFT` 8, `CWD_TPCS` 0x405b60, `CWD_NUMBERS` 0x405ba0, `CWD_NUMBERS_WORDS` 16 |
+| PES in use; TPCs of PES 0 and of PES 1, by bit | 0x3, 0x5, 0xa | our board, step 5 |  | `KNOWN_PES` 3, `KNOWN_TPCS_0` 5, `KNOWN_TPCS_1` 0xa |
+
+**Commands of step 7.** Subchannel 1 for both lists. The rest is that of steps 6 and 8.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| The compute class | 0xc7c0 | `cl:34` | both | `COMPUTE_CLASS` 0xc7c0 |
+| Windows: upper word, then lower | methods 0x2a0, 0x7b0 | `cl:424`, `:603` | both | `METHOD_SHARED_WINDOW` 0x2a0, `METHOD_LOCAL_WINDOW` 0x7b0 |
+| Shader caches: bits 0, 4, 12. Report: release, one word, with a flush | 0x1011, 8 | `cl:299` to `:310`; `:121` to `:135` | `slm-os` | `DROP_ALL` 0x1011, `REPORT_ONE_WORD` 8 |
+
+**Lists of the netlist file for step 7.** Measured on the file with the checksum below; numbers of entries and yes or no only.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Bundles: region, entries of two words | 4, 935 | the file; `common/netlist/netlist_priv.h` |  | `BUNDLES_REGION` 4, `BUNDLES_COUNT` 935 |
+| Registers of a context: region, entries of three words, the second always 0 | 5, 561 | the file |  | `REGISTERS_REGION` 5, `REGISTERS_COUNT` 561 |
+| Methods: region, entries of two words | 7, 1701 | the file |  | `METHODS_REGION` 7, `METHODS_COUNT` 1701 |
+| Bundles for each subcontext: region, entries of two words | 28, 22 | the file; `netlist_priv.h:66` |  | `EACH_BUNDLES_REGION` 28, `EACH_BUNDLES_COUNT` 22 |
+| Bundles with 64 bits: region, entries of three words | 34, 67 | the file; `netlist_priv.h:74` |  | `LONG_BUNDLES_REGION` 34, `LONG_BUNDLES_COUNT` 67 |
+| Region 5: first and last address; entries that would be refused in steps 3's lists, all with value 0: 11 of the 34 above, and 0x4181dc | 0x404000, 0x41bfff, 12 | the file |  | `CONTEXT_FIRST` 0x404000, `CONTEXT_LAST` 0x41bfff, `CONTEXT_ZEROS` 12 |
+| Bundle: which one, "go idle", which subcontext (bits 25:20) | 0xffff, 0xe100, 0x3f00000 | `hg:380`, `:381`; `hal/gr/init/gr_init_gm20b.h:29` |  | `BUNDLE_MASK` 0xffff, `BUNDLE_GO_IDLE` 0xe100, `SUBCONTEXT_BITS` 0x3f00000 |
+| Method: class in bits 15:0, trigger. The classes in region 7: graphics, 2D, compute | 0xffff, 0x80000000, 0xc797, 0x902d | `hg:454`, `:455`; `include/nvgpu/class.h`; the file |  | `METHOD_CLASS_MASK` 0xffff, `METHOD_TRIGGER` 0x80000000, `CLASS_GRAPHICS` 0xc797, `CLASS_2D` 0x902d |
+
 ## Launch of a kernel, step 8
 
 Written and checked on 2026-12-29, not yet used on a board. In memory, made by `launch.rs` and `launch_commands.rs`, and read by `image.rs`. `qmd` is `clc7c0qmd.h`, `cl` is `clc7c0.h`, both of `open-gpu-doc`. "Our build" is the image that `scripts/build_gpu_kernels.py` makes with `ptxas` 12.6.85, read by us and compared with what NVIDIA's `cuobjdump -elf` 12.6 prints about it.

@@ -760,6 +760,206 @@ smallaios_kernel::sourced! {
     MOST_LAUNCHES: usize = 248;
     /// Threads of a block: the most that we ask for.
     MOST_THREADS: u32 = 1024;
+
+    /// Step 7: the memory of the first context. Pages of both sets of tables, the
+    /// second with one more if the launches are in it, and of what only the
+    /// channel has.
+    PRIVATE_TABLE_PAGES: u64 = 7;
+    GRAPHICS_TABLE_PAGES: u64 = 8;
+    GRAPHICS_COMMANDS_PAGES: u64 = 8;
+    GRAPHICS_MARKS_PAGES: u64 = 4;
+    /// What both sets show at the same places: header, patches, buffers, image,
+    /// access map.
+    HEADER_PLACE: u64 = 0x0800_0000;
+    PATCHES_PLACE: u64 = 0x0801_0000;
+    BUNDLES_PLACE: u64 = 0x0802_0000;
+    BUNDLES_PAGES: u64 = 3;
+    POOL_PLACE: u64 = 0x0804_0000;
+    POOL_PAGES: u64 = 32;
+    CONTEXT_IMAGE_PLACE: u64 = 0x0810_0000;
+    CONTEXT_IMAGE_MOST: u32 = 0x10_0000;
+    ATTRIBUTES_PLACE: u64 = 0x0820_0000;
+    ATTRIBUTES_PAGES: u64 = 256;
+    TARGETS_PLACE: u64 = 0x0840_0000;
+    TARGETS_PAGES: u64 = 128;
+    ACCESS_MAP_PLACE: u64 = 0x0850_0000;
+    ACCESS_MAP_PAGES: u64 = 128;
+    /// Where the compute class has its two windows, which no page may cover: to the
+    /// end of the first 4 GiB.
+    SHARED_WINDOW: u64 = 0xfe00_0000;
+    LOCAL_WINDOW: u64 = 0xff00_0000;
+    WINDOWS_END: u64 = 0x1_0000_0000;
+    /// In an instance block: where the header is, by the GPU's own address.
+    INSTANCE_CONTEXT_AT: usize = 0x210;
+    INSTANCE_CONTEXT_FORM: u32 = 4;
+    /// In the header: of one subcontext. The image, **high half first**. In header
+    /// and image: patches and access map, low half first.
+    HEADER_KIND_AT: usize = 0xc;
+    HEADER_KIND: u32 = 0x21;
+    IMAGE_HIGH_AT: usize = 0x78;
+    IMAGE_LOW_AT: usize = 0x7c;
+    PATCH_COUNT_AT: usize = 0x10;
+    PATCH_PLACE_AT: usize = 0x14;
+    MAP_USE_AT: usize = 0xa0;
+    MAP_USE: u32 = 2;
+    MAP_PLACE_AT: usize = 0xa4;
+    /// In the image: no depth buffer, and nothing at its address. No counters, and
+    /// nothing at theirs.
+    DEPTH_AT: usize = 0x1c;
+    DEPTH_NOT_KEPT: u32 = 1;
+    DEPTH_LOW_AT: usize = 0x20;
+    DEPTH_HIGH_AT: usize = 0x60;
+    COUNTERS_AT: usize = 0x28;
+    COUNTERS_MASK: u32 = 7;
+    COUNTERS_LOW_AT: usize = 0x2c;
+    COUNTERS_HIGH_AT: usize = 0x94;
+    OPTIONS_AT: usize = 0x3c;
+    OPTION_VERIFY: u32 = 8;
+    /// How often it was saved for each reason, and loaded.
+    SAVES_IDLE_AT: usize = 0xd0;
+    SAVES_BLOCK_AT: usize = 0xd4;
+    SAVES_GRAPHICS_AT: usize = 0xd8;
+    SAVES_INSTRUCTION_AT: usize = 0xdc;
+    SAVES_AT: usize = 0xf4;
+    LOADS_AT: usize = 0xf8;
+    /// Five marks that only FECS writes, and the bytes in which they are.
+    SAVED_1_AT: usize = 0xfc;
+    SAVED_1: u32 = 0x600d_c0de;
+    SAVED_2_AT: usize = 0x100;
+    SAVED_2: u32 = 0xdead_ce11;
+    SAVED_3_AT: usize = 0x1fc;
+    SAVED_3: u32 = 0xface_b00c;
+    SAVED_4_AT: usize = 0x200;
+    SAVED_4: u32 = 0x0baf_f1ed;
+    SAVED_5_AT: usize = 0x2fc;
+    SAVED_5: u32 = 0xca5c_aded;
+    IMAGE_HEAD_BYTES: usize = 0x300;
+    /// Step 7: the registers that say where the engine's buffers are. Here only as
+    /// numbers for the patches: nobody may write them yet. First the page pool,
+    /// for the front end and for the GPCs, then the bundles.
+    POOL_ADDRESS: u32 = 0x40_800c;
+    POOL_SIZE: u32 = 0x40_8010;
+    POOL_ADDRESS_GPCS: u32 = 0x41_9004;
+    POOL_SIZE_GPCS: u32 = 0x41_9008;
+    BUNDLES_ADDRESS: u32 = 0x40_8004;
+    BUNDLES_SIZE: u32 = 0x40_8008;
+    BUNDLES_ADDRESS_GPCS: u32 = 0x41_8e24;
+    BUNDLES_SIZE_GPCS: u32 = 0x41_8e28;
+    BUNDLES_LIMITS: u32 = 0x40_64c8;
+    /// The attributes, for four units, and once with a size.
+    ATTRIBUTES_SETUP: u32 = 0x41_8810;
+    ATTRIBUTES_PE: u32 = 0x41_9848;
+    ATTRIBUTES_MPC: u32 = 0x41_9c2c;
+    ATTRIBUTES_TEX: u32 = 0x41_9e00;
+    ATTRIBUTES_TEX_SIZE: u32 = 0x41_9e04;
+    /// How the attributes are shared out: in all, and for each PES the bytes and
+    /// the beginning of its two parts.
+    BETA_SHARE: u32 = 0x40_5830;
+    ALPHA_SHARE: u32 = 0x40_585c;
+    OUTPUT_LIMITS: u32 = 0x40_64c4;
+    PES_BETA_SIZE: u32 = 0x50_30c0;
+    PES_BETA_AT: u32 = 0x50_30f4;
+    PES_BETA_STEADY: u32 = 0x50_30f0;
+    PES_ALPHA_SIZE: u32 = 0x50_30e4;
+    PES_ALPHA_AT: u32 = 0x50_30f8;
+    PES_STRIDE: u32 = 0x200;
+    PES_BETA_SIZE_GPCS: u32 = 0x41_8ea0;
+    /// The buffer for render targets, and what preemption adds to it.
+    TARGETS_ADDRESS: u32 = 0x40_8070;
+    TARGETS_SIZE: u32 = 0x40_8074;
+    TARGETS_ADDRESS_GPCS: u32 = 0x41_9034;
+    TARGETS_EXTRA: u32 = 0x40_8078;
+    /// Bits and units of their values.
+    BUFFER_VALID: u32 = 0x8000_0000;
+    ATTRIBUTES_VALID: u32 = 0x1000_0000;
+    BLOCK_SHIFT: u32 = 8;
+    ATTRIBUTES_SHIFT: u32 = 12;
+    POOL_FULL: u32 = 0x200;
+    STATE_BYTES: u32 = 0x20;
+    STATES_MOST: u32 = 0x480;
+    TOKENS: u32 = 0x480;
+    STATES_SHIFT: u32 = 16;
+    SHARE: u32 = 0x800;
+    SHARE_BYTES: u32 = 0x20;
+    TPCS_OF_THE_TYPE: u32 = 8;
+    OUTPUT_BYTES: u32 = 0x80;
+    OUTPUT_SHIFT: u32 = 16;
+    BATCHES_ALL: u32 = 0xffff;
+    TEX_BYTES: u32 = 0x80;
+    SPILL_SIZE: u32 = 0x41_81dc;
+    /// Step 7: what the engine must know about the units that it has. Fields of
+    /// [`SM_TEXIO`], [`SM_DISPATCH`], [`GR_DEBUG_0`] and [`MPC_DEBUG`].
+    RANGE_CHECK_MASK: u32 = 0x700;
+    RANGE_CHECK: u32 = 0x100;
+    SUPPRESS_MASK: u32 = 0x1800;
+    SUPPRESS_OFF: u32 = 0x1000;
+    SLOW_DRAIN: u32 = 0x800;
+    SKEW: u32 = 0x2000;
+    /// TPCs of each GPC, 4 bits each, for two units; how many words.
+    PD_COUNTS: u32 = 0x40_6028;
+    DS_COUNTS: u32 = 0x40_5870;
+    COUNTS_WORDS: u32 = 4;
+    /// Three copies of the map of tiles, each with its form. For one GPC all tiles
+    /// are 0.
+    SETUP_MAP: u32 = 0x41_8b08;
+    SETUP_MAP_FORM: u32 = 0x41_8bb8;
+    PES_MAP: u32 = 0x41_bf00;
+    PES_MAP_FORM: u32 = 0x41_bfd0;
+    RASTER_MAP: u32 = 0x40_780c;
+    RASTER_MAP_FORM: u32 = 0x40_78bc;
+    MAP_WORDS: u32 = 2;
+    MAP_ROW_OFFSET: u32 = 3;
+    MAP_ENTRIES_SHIFT: u32 = 8;
+    PES_MAP_POWERS: u32 = 0x41_bfb0;
+    POWERS_WORDS: u32 = 5;
+    SKIP_TABLE: u32 = 0x40_64d0;
+    SKIP_WORDS: u32 = 8;
+    /// For the unit that hands out blocks of threads: how many GPCs and TPCs; for
+    /// each number the TPC; for each TPC the number. **TPCs here are bits of the
+    /// masks, not places.**
+    CWD_COUNTS: u32 = 0x40_5b00;
+    CWD_TPCS_SHIFT: u32 = 8;
+    CWD_TPCS: u32 = 0x40_5b60;
+    CWD_NUMBERS: u32 = 0x40_5ba0;
+    CWD_NUMBERS_WORDS: u32 = 16;
+    /// The parts that our board has, as step 5 read them. For others we have no
+    /// second source, so step 7 does not begin.
+    KNOWN_PES: u32 = 3;
+    KNOWN_TPCS_0: u32 = 5;
+    KNOWN_TPCS_1: u32 = 0xa;
+    /// Step 7: the compute class, both windows, "drop code, data and constants",
+    /// and a report of one word.
+    COMPUTE_CLASS: u32 = 0xc7c0;
+    METHOD_SHARED_WINDOW: u32 = 0x2a0;
+    METHOD_LOCAL_WINDOW: u32 = 0x7b0;
+    DROP_ALL: u32 = 0x1011;
+    REPORT_ONE_WORD: u32 = 8;
+    /// The netlist's lists for step 7: numbers of the regions and of their entries.
+    BUNDLES_REGION: u32 = 4;
+    BUNDLES_COUNT: u32 = 935;
+    REGISTERS_REGION: u32 = 5;
+    REGISTERS_COUNT: u32 = 561;
+    METHODS_REGION: u32 = 7;
+    METHODS_COUNT: u32 = 1701;
+    EACH_BUNDLES_REGION: u32 = 28;
+    EACH_BUNDLES_COUNT: u32 = 22;
+    LONG_BUNDLES_REGION: u32 = 34;
+    LONG_BUNDLES_COUNT: u32 = 67;
+    /// The registers that region 5 may write, and how many of those that no other
+    /// list may write are in there, each with a 0.
+    CONTEXT_FIRST: u32 = 0x40_4000;
+    CONTEXT_LAST: u32 = 0x41_bfff;
+    CONTEXT_ZEROS: usize = 12;
+    /// A bundle's address: which one, "go idle", and the number of the subcontext.
+    BUNDLE_MASK: u32 = 0xffff;
+    BUNDLE_GO_IDLE: u32 = 0xe100;
+    SUBCONTEXT_BITS: u32 = 0x3f0_0000;
+    /// A method's address: the class, and the bit that the CPU adds itself. The
+    /// classes in our file beside [`COMPUTE_CLASS`].
+    METHOD_CLASS_MASK: u32 = 0xffff;
+    METHOD_TRIGGER: u32 = 0x8000_0000;
+    CLASS_GRAPHICS: u32 = 0xc797;
+    CLASS_2D: u32 = 0x902d;
 }
 
 /// A field of the launch descriptor: its first and its last bit.

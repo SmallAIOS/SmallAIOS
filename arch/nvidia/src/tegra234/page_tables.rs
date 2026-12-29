@@ -167,6 +167,15 @@ impl Tables {
         if place > (1 << regs::PLACE_BITS) - length {
             return Err("the GPU has no such address");
         }
+        if overlap(
+            place,
+            length,
+            regs::SHARED_WINDOW,
+            regs::WINDOWS_END - regs::SHARED_WINDOW,
+        ) {
+            // Shared and local memory of a kernel are there, for its own eyes.
+            return Err("the compute class has its windows at the GPU's address");
+        }
         if address > (1 << regs::MEMORY_BITS) - length {
             return Err("the memory lies too high for an entry");
         }

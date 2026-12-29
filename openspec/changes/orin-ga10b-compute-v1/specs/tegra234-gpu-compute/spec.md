@@ -96,6 +96,35 @@ After the copy has passed and was watched, the kernel SHALL read the registers t
 - **WHEN** there is no file for the probe, or it says something else than it may
 - **THEN** no register of the probe is read, and the copy runs all the same
 
+### Requirement: A context image counts only with the marks of FECS
+The kernel SHALL copy a saved context image, and use the copy, only if every mark that FECS writes into an image is there. The memory that FECS and the graphics engine find by an address SHALL be checked by the second reader before FECS is told of it, and the channel's memory again before the channel is submitted.
+
+#### Scenario: A mark is missing
+- **WHEN** FECS says that it saved, and one of the marks is not in the image
+- **THEN** no copy is made, the channel is not submitted, and the step has failed
+
+#### Scenario: The copy is not as it should be
+- **WHEN** a word of the copy differs from the first image, and is not one of those that must
+- **THEN** the channel is not submitted, and serial names the word
+
+### Requirement: The windows for shared and local memory stay empty
+The kernel SHALL refuse to map memory at the GPU's addresses 0xfe000000 to 0xffffffff, in which a GPU kernel finds its shared and its local memory.
+
+#### Scenario: A buffer that reaches into a window
+- **WHEN** a mapping would end above 0xfe000000
+- **THEN** it is refused and no table is changed
+
+### Requirement: Lists for the first context set no address
+Before the first write of the step, the kernel SHALL check all entries of the five lists that make the first context. In the list of registers, an entry for a register that holds the address or the size of a buffer SHALL be accepted only with the value 0 and only for the twelve known registers, and all twelve SHALL be there. Registers of the memory units, of the signed programs' processors, and outside the graphics engine SHALL be refused with any value.
+
+#### Scenario: An address in the list
+- **WHEN** an entry sets one of the twelve registers to another value than 0
+- **THEN** the file is refused, and serial shows region, entry and rule, but neither address nor value
+
+#### Scenario: A register of the memory unit
+- **WHEN** an entry names a register from 0x418880 to 0x4188bf
+- **THEN** the file is refused, whatever the value
+
 ### Requirement: Kernel images are checked before they are loaded
 The kernel SHALL accept only GPU kernel images of the one format version it knows, and SHALL refuse an image with a wrong checksum, sizes beyond the file, or unknown entries. A refused image SHALL NOT reach GPU memory.
 

@@ -18,7 +18,7 @@ use super::channel::{Contents, What};
 use super::image::{Image, Kernel, Kind, MOST_KERNELS};
 use super::launch_commands;
 use super::page_tables::{Rights, Tables};
-use super::region::{Piece, Region, PAGE};
+use super::region::{Ours, Piece, Region, PAGE};
 use super::regs::{self, Field};
 
 /// What a kernel gets for one parameter.
@@ -98,6 +98,16 @@ impl Pieces {
         tables.map(&self.banks, regs::BANKS_PLACE, Rights::READ)?;
         let writable = Rights::READ_WRITE;
         tables.map(&self.descriptors, regs::DESCRIPTORS_PLACE, writable)
+    }
+
+    /// The same as [`Self::map`], for the check of the channel's tables:
+    /// memory, the GPU's address, and whether it may write there.
+    pub(super) const fn shown(&self) -> [(Ours, u64, bool); 3] {
+        [
+            (self.code.memory(), regs::CODE_PLACE, false),
+            (self.banks.memory(), regs::BANKS_PLACE, false),
+            (self.descriptors.memory(), regs::DESCRIPTORS_PLACE, true),
+        ]
     }
 
     /// Put these kernels of an image into memory, in this order, and fill the

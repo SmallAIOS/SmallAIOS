@@ -45,7 +45,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **4. Signed loader (ACR)** | Checks PMU, GSP and files; builds the firmware image in reserved memory and checks it there; flushes the path to memory twice (0x70000); runs ACR on the GSP core, **once in a boot** | Image checksum, boot ROM result, both mailboxes, times; after a failure a report of about 40 registers | Image layout and bounds against the owner's files and a second builder; each error code; each wait that never ends; GPU writes that show only after the flush | **Medium-high.** Closed code gets addresses and writes memory | Boot ROM 1 s, halt 3 s, 10 s in all (NVIDIA's driver: 100 ms each; the projects up to 10 s) | Memory is never reused; every failure switches the board off |
 | **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; memory and page tables for the PMU, checked there; starts the PMU's program, **once in a boot**; reads its log in every wait; has it load the other two, starts them, asks FECS for the size of a context. Then the GPU is watched for two minutes | Log text, the PMU's first message, `signed mark 0xaf88`, FECS ready, the size of a context, clocks | A second model of PMU, FECS and GPCCS: a log that waits for its reader, registers that close, nonsense in every length and place, no answer at every point; every wait under a closing work gate | **Medium-high.** Closed code gets addresses and then runs on | 3 s per answer, 10 s in all, then 120 s of watching | Every failure switches the board off. After a pass a person cuts the power (decision 19) |
 | **6. Copy** | Own page tables, checked; resets the copy engines and sets up the runlist of one of them; one channel, submitted **once in a boot**. Stage A leaves a mark, stage B copies 64 KiB between two of our buffers. Then the channel is taken off. Three questions, one boot each: low memory, source not cleaned, source above 0x280000000 | `THE COPY WORKS`, the answer of the case, times, guards intact; after a failure about 100 registers | Page tables and structures by a second reader and byte by byte; a model of runlist, channel, engine, faults and stop that panics at a wrong order; every wait without an answer; the same in QEMU with a stand-in that walks the kernel's real tables | **High.** A wrong entry lets the GPU overwrite any memory | 1 s for each stage, 10 s in all, then 120 s of watching | One try to stop the channel, the copy engine into reset, and every failure switches the board off. After a pass a person cuts the power (decision 20) |
-| **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
+| **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per FECS wait, 10 s in all | As step 6 |
 | **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel on the PC's GPU | Medium. First GPU heat, small | 1 s | As step 6 |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
 | **9. Matrix product** | BF16 matrix times vector against the CPU | Largest error, GB/s, temperature | Same kernel and data on the PC's GPU | Medium: heat and power | 1 s per launch, 60 s per run | End at the launch boundary |
@@ -428,6 +428,24 @@ Our first run of step 5 failed only because a pass depended on registers that ne
 - **Eight registers at a time.** The line before them names each. Then come the reads, the flags, and the values, one on a line, with a look at the temperature and the PMU before each.
 - **No read with a known side effect.** None had to be left out for that. The registers that never answered in that run (0x10a168 and five others) are never read.
 - An answer in the idle state after step 6 does not promise one in step 7, which asks again.
+
+### 22. Step 7 makes the first context apart from the channel, and copies it
+
+**As built** for the memory (task 6.1), on the PC only; no register is written yet. `context.rs` writes it, `context_walk.rs` reads it back and gives out the addresses.
+
+- **A context of its own for the first image.** FECS saves it in an address space without ring, commands or marks. The channel gets a copy, in which 16 words of the head are changed. The channel's tables never show the first image.
+- **Two sets of tables, the same addresses.** Header, patches and image exist twice, the engine's own buffers once. So the 34 values with addresses and sizes are the same in the registers, in both lists of patches and in both images. NVIDIA's driver does not rely on that; that it works follows from its code and was not seen anywhere.
+- **The 34 values come from the page tables and the layout,** not from a list with numbers. The second reader works them out again, with numbers of its own.
+- **Only our layout is accepted:** PES mask 3 with the TPC masks 0x5 and 0xa, and the places that step 5 worked out from them. For any other there is no second source for the values.
+- **Buffers not cached by the GPU, and privileged.** A kernel gone wrong cannot reach them. Each ran alone on other boards, the two together did not.
+- **The access map is zero:** no register may be written from a command list.
+- **An image counts only with all five marks that FECS writes.** Nothing else shows that it saved.
+- **Nothing is mapped at 0xfe000000 to 0xffffffff,** where a kernel finds its shared and its own memory. `Tables::map` refuses it.
+- **A register with a buffer's address may be in the file's list for this step only with 0.** There are twelve. Eleven get their values from the 34 writes afterwards. The twelfth, 0x4181dc, is the size of a buffer for graphics that we do not have, and stays 0. The block of the GPC's memory unit, 0x418880 to 0x4188bf, stays closed; the rest of 0x4188xx does not, because the real list needs it.
+
+Before each visit the check of the lists runs on the PC with the owner's file (`the_real_lists_are_accepted_for_step_7`). It prints numbers of entries only. 2026-12-29: accepted.
+
+*Alternative:* let FECS save into the channel's own image. Fewer pages, but a failed save would leave a half-made image where the channel uses it.
 
 ## Risks / Trade-offs
 
