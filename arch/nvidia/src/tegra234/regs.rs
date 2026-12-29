@@ -270,6 +270,33 @@ smallaios_kernel::sourced! {
     ERROR_VALID_BIT: u32 = 31;
     /// In [`FAULT_SOURCE_LOW`].
     FAULT_ENGINE_MASK: u32 = 0x1ff;
+
+    /// The GPU's page tables. Which bits of its address each level looks at:
+    /// from this one up to that of the level before.
+    ROOT_SHIFT: u32 = 47;
+    SECOND_SHIFT: u32 = 38;
+    THIRD_SHIFT: u32 = 29;
+    LAST_DIRECTORY_SHIFT: u32 = 21;
+    PAGE_SHIFT: u32 = 12;
+    /// How many bits the GPU's addresses have, and those of memory. The next
+    /// bit of the latter is a switch and no address.
+    PLACE_BITS: u32 = 49;
+    MEMORY_BITS: u32 = 37;
+    /// Nothing is mapped below.
+    LOWEST_PLACE_KIB: u64 = 64;
+    ENTRY_BYTES: u64 = 8;
+    /// In the last directory, and where the half for small pages begins.
+    LAST_DIRECTORY_ENTRY_BYTES: u64 = 16;
+    SMALL_PAGES_HALF: u64 = 8;
+    /// In an entry: the number of the page, system memory not through the
+    /// CPU's caches, and not kept in the GPU's cache.
+    ENTRY_ADDRESS_SHIFT: u32 = 8;
+    ENTRY_IN_MEMORY: u64 = 6;
+    ENTRY_UNCACHED: u64 = 8;
+    /// In an entry for a page.
+    PAGE_VALID: u64 = 1;
+    PAGE_PRIVILEGED: u64 = 0x20;
+    PAGE_READ_ONLY: u64 = 0x40;
 }
 
 /// First and last address of some registers.

@@ -21,6 +21,8 @@
 //! | Only firmware that is known | [`firmware`] has names, sizes and checksums, `acr_files` looks at the form as well |
 //! | The signed loader gets only an image that was checked in memory | the window's `hand_over` and `start` take an [`acr_walk::Walked`] |
 //! | The signed loader is started once in a boot | `start` consumes the one [`region::OneStart`], which the region gives out once |
+//! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
+//! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
@@ -33,6 +35,8 @@ pub mod firmware;
 pub mod lines;
 pub mod netlist;
 pub mod node;
+pub mod page_tables;
+pub mod page_walk;
 mod prepare;
 pub mod region;
 pub mod regs;
@@ -45,6 +49,8 @@ mod acr_reference;
 mod acr_simulator;
 #[cfg(all(test, unix))]
 mod acr_tests;
+#[cfg(all(test, unix))]
+mod page_tests;
 #[cfg(all(test, unix))]
 mod prepare_tests;
 #[cfg(test)]

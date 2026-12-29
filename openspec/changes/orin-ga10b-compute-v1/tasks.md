@@ -44,7 +44,7 @@ No signed firmware, no GPU memory access.
 
 ## 5. Copy: step 6
 
-- [ ] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found
+- [x] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found. (2026-12-29, on the PC only: 96 random layouts; each of the 229,376 bits of one set of tables changed once and found; 20 deliberate mistakes in builder and walker each noticed by a test. Not included: the invalidation of the GPU's table cache, which comes with 4.1, and a type for memory outside our region, which 5.5 needs)
 - [ ] 5.2 Write channel, runlist (with + 0x300 and + 0x28 of its base) and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
 - [ ] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator
 - [ ] 5.4 Independent review of 5.1 to 5.3; verify findings are fixed before the visit

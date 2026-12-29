@@ -202,6 +202,15 @@ impl View<'_> {
         }
         Some(u32::from_le_bytes(bytes))
     }
+
+    /// The little-endian eight bytes at a byte. None if they do not lie at a
+    /// multiple of 8.
+    pub fn long(&self, at: usize) -> Option<u64> {
+        let place = self.start.wrapping_add(at).cast::<u64>();
+        let inside = at.checked_add(8).is_some_and(|end| end <= self.length);
+        // SAFETY: inside this memory and aligned. Volatile as above.
+        (inside && place.is_aligned()).then(|| u64::from_le(unsafe { place.read_volatile() }))
+    }
 }
 
 #[cfg(test)]
@@ -477,6 +486,14 @@ pub(super) mod tests {
         assert_eq!(view.difference(0, &bytes[..8]), None);
         assert_eq!(view.difference(0, &bytes[..9]), Some(8));
         assert_eq!(View::of(&[0; 16][..8]).not_zero(0..16), Some(8));
+        let longs = [0x0102_0304_0506_0708_u64.to_le(), 9];
+        // SAFETY: the first of the two, as bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(longs.as_ptr().cast::<u8>(), 8) };
+        let view = View::of(bytes);
+        assert_eq!(view.long(0), Some(0x0102_0304_0506_0708));
+        for at in [1, 4, 8, usize::MAX - 7, usize::MAX] {
+            assert_eq!(view.long(at), None);
+        }
     }
 
     #[test]

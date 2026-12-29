@@ -147,6 +147,15 @@ ACR gets its own check before it starts. The three addresses we hand over (image
 - Entries are only added while the GPU is idle, then the GPU's own table cache is invalidated with a time limit.
 - The first copy uses two buffers with pattern bands around them.
 
+**As built (task 5.1).** `page_tables.rs` writes, `page_walk.rs` reads.
+
+- Today the builder takes only a piece of our region, and only as a whole. A type for model files or for memory above 0x280000000 does not exist yet; the third copy of step 6 needs one. One set of tables holds a piece once, so nothing that is read-only at one address can be written at another. The tables are a piece too, which the builder keeps, so the GPU cannot be given its own tables.
+- Only pages of 4 KiB. 712 MB of weights then take about 1.4 MiB of tables. Larger pages can come later, if speed asks for them.
+- The walker compares each page with what the builder was asked for: place, memory, rights. It judges every bit of the tables' memory, also what the GPU would pass over. So a single changed bit is always found, and none has to be argued harmless.
+- One bit deserves its own line: in an entry that leads to a table, bit 0 turns the table itself into a large page, and the GPU could then write its own tables. NVIDIA's driver does not name this bit; its public manual for an earlier chip does.
+- Only tables that passed give out their address, and nothing can be added to them afterwards. If a later step has to add entries, that needs a way back to the builder and a new check.
+- The invalidation of the GPU's table cache is not part of this. It comes with the first step that uses tables, which is step 5: the PMU needs its own.
+
 ### 10. Explicit cache maintenance first
 The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. Step 3 uses these functions already, for the guards and the first three pages.
 

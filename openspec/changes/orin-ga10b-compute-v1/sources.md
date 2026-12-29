@@ -320,6 +320,25 @@ So ACR did **not** start the PMU's program: its core is halted as before and its
 
 **The PMU after ACR.** The sources disagree on whether ACR starts the PMU's program. NVIDIA's driver starts it itself, after ACR (`common/pmu/pmu_rtos_init.c:455`). `ewokos` says that ACR starts it, because its entry in the image is not left for later (`ga10b_acr.c`, `ga10b_acr_done`). So step 4 reads core, boot ROM result and state of the PMU again and compares them with those from before.
 
+## The GPU's page tables
+
+Checked on 2026-12-29 against the cited lines. The format is NVIDIA's "version 2". `gmmu` is `hal/mm/gmmu/gmmu_ga10b_fusa.c`, `manual` is `manuals/turing/tu104/dev_mmu.ref.txt` in `open-gpu-doc` (MIT; for another chip with the same format), `slm` is SLM-OS's `kernel/gpu/nvidia/ga10b_chan.h`. Both projects ran with these values on Nano boards; nothing of it has run on ours. The walker (`page_walk.rs`) states the format a second time and takes no value from here.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Bits of the GPU's address that the directories look at | from bit 47, 38, 29 and 21 up to the level before | `gmmu:353` to `:373` | `slm:103` to `:106` | `ROOT_SHIFT` 47, `SECOND_SHIFT` 38, `THIRD_SHIFT` 29, `LAST_DIRECTORY_SHIFT` 21 |
+| Pages of 4 KiB | from bit 12; addresses in entries are shifted by 12, too | `gmmu:374`, `hw/hw_gmmu_ga10b.h:67`, `:92` | `slm:107` | `PAGE_SHIFT` 12 |
+| Bits of the GPU's addresses | 49 | `hal/mm/mm_gp10b_fusa.c:88` | `manual` has none | `PLACE_BITS` 49 |
+| Bits of memory addresses in an entry | 37: bit number 37 is a switch for the CPU's L3 cache | `gmmu:69` to `:73`, `hal/mm/gmmu/gmmu_gv11b_fusa.c:28` | | `MEMORY_BITS` 37 |
+| Lowest addresses that stay empty | 64 KiB, as NVIDIA does for the PMU | `common/mm/mm.c:212` | | `LOWEST_PLACE_KIB` 64 |
+| Size of an entry, and in the last directory | 8 and 16 bytes there. Its half for small pages starts at byte 8 | `gmmu:37`, `:51`, `:62`, `:142` to `:149` | `slm:99` to `:101` | `ENTRY_BYTES` 8, `LAST_DIRECTORY_ENTRY_BYTES` 16, `SMALL_PAGES_HALF` 8 |
+| Address in an entry | from bit 8 | `hw/hw_gmmu_ga10b.h:65`, `:77`, `:83` | `manual:58`, `:97`, `:125` | `ENTRY_ADDRESS_SHIFT` 8 |
+| System memory, not coherent | 6 in all entries | `hw/hw_gmmu_ga10b.h:64`, `:75`, `:88` | `slm:120`, EwokOS | `ENTRY_IN_MEMORY` 6 |
+| Volatile: not kept in the GPU's cache | 8 in all entries. NVIDIA always sets it in directories | `hw/hw_gmmu_ga10b.h:66`, `:76`, `:85`; `gmmu:101`, `:240` | `slm:161` | `ENTRY_UNCACHED` 8 |
+| Page: valid, privileged, read only | 1, 0x20, 0x40 | `hw/hw_gmmu_ga10b.h:80`, `:82`, `:89` | `slm:122` to `:124` | `PAGE_VALID` 1, `PAGE_PRIVILEGED` 0x20, `PAGE_READ_ONLY` 0x40 |
+| Bit 0 in an entry of a directory | makes it a large page | `manual:38`, `:65`. NVIDIA's driver neither sets nor names it | | None: never set, and the walker refuses it |
+| Larger pages, compression, kinds of memory other than 0, "sparse" entries | exist | `gmmu:153` to `:163`, `:218` to `:225`, `:246` | | None: not used, and the walker refuses them |
+
 ## GPU registers, steps 5 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.
@@ -333,8 +352,7 @@ Known now, each to be checked again when the code for its step is written. The r
 | PMU address prefix | 0x8060000000000000 | both projects | 5 |
 | FECS signed mark | 0x409280 reads 0xaf88 | `ewokos` only | 5 |
 | FECS control, mailbox | 0x409130, 0x409800 | `hw/hw_gr_ga10b.h:472`, `:571` | 5 |
-| Page table entry bits: valid 1, memory type 6, volatile 8, read-only 0x40 | | `hw/hw_gmmu_ga10b.h` | 6 |
-| Page table invalidate | 0x100cb8, 0x100cbc | `hw/hw_fb_ga10b.h:77`, `:81` | 6 |
+| Page table invalidate: wait for room (0x100c80, bits 23 to 16 not 0), write the root (address >> 12 << 4, with 2 for system memory), start (0x80000001), wait for the end (0x100c80, bit 15) | 0x100cb8, 0x100cbc | `hal/fb/fb_gm20b_fusa.c:76` to `:154`, `hw/hw_fb_ga10b.h:68` to `:86` | 5 |
 | GPU cache: invalidate. The two flushes are step 4's | 0x70004 | `hw/hw_flush_ga10b.h:62` | 6 |
 | Cache management bits, only after ACR | 0x17e2b4 | `common/init/nvgpu_init.c:979` | 5 |
 | Channel memory: instance block 4 KB, fixed part 512 B | | `hw/hw_ram_ga10b.h:116`, `:117` | 6 |
