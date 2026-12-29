@@ -32,11 +32,11 @@ const DOORBELL: Event = Wrote(0xbb_0090, 1);
 /// An error answer.
 const NO: u32 = 0xbadf_5040;
 
-type Files = Vec<(&'static str, &'static [u8])>;
+pub(super) type Files = Vec<(&'static str, &'static [u8])>;
 type Result7 = (Orin, Result<bool, End>);
 
 /// Those of the steps before, with lists in the netlist that step 7 accepts.
-fn our_files() -> &'static Files {
+pub(super) fn our_files() -> &'static Files {
     static FILES: OnceLock<Files> = OnceLock::new();
     FILES.get_or_init(|| {
         let mut all = files().clone();
@@ -446,7 +446,7 @@ fn step_7_follows_only_case_1() {
     let usual = Choice::USUAL;
     assert_eq!(
         [5, 6, 7, 99].map(|limit| highest_step(limit, usual)),
-        [5, 6, 7, 7]
+        [5, 6, 7, 8]
     );
 }
 

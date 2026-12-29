@@ -4,7 +4,8 @@
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
 //! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`, step 6 in
-//! `copy.rs`, step 7 in `compute.rs`.
+//! `copy.rs`, step 7 in `compute.rs`, and step 8, on the same channel, in
+//! `vector_run.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -26,6 +27,7 @@ use super::context_lists;
 use super::context_walk;
 use super::copy::{self, Case, Choice};
 use super::copy_report::Explained;
+use super::image::Image;
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
 use super::pmu_walk;
@@ -34,11 +36,14 @@ use super::probe;
 use super::programs::{self, Running};
 use super::region::{High, Ours, Region};
 use super::regs::{self, Register};
+use super::vector;
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 7;
+pub const LAST_STEP: u32 = 8;
 /// The one that copies. It needs a [`Choice`].
 pub const COPY_STEP: u32 = 6;
+/// The one that makes the first context. All after it need our kernels.
+pub const CONTEXT_STEP: u32 = 7;
 
 /// The first one that runs signed firmware.
 const FIRST_SIGNED_STEP: u32 = 4;
@@ -101,6 +106,9 @@ pub trait Board {
     /// A firmware file, checked. Those that the permitted steps need are
     /// there.
     fn firmware(&self, name: &str) -> Option<&'static [u8]>;
+    /// Our compiled kernels, checked against their manifest. Asked only with a
+    /// limit of 8 or more.
+    fn kernels(&self) -> Option<Image<'static>>;
     /// A counter that always runs, and its counts per second.
     fn now(&mut self) -> u64;
     fn frequency(&self) -> u64;
@@ -289,6 +297,8 @@ pub enum Failure {
     FecsRefused(&'static str, u32, Option<u32>),
     /// The same without an answer.
     FecsSilent(&'static str, Option<u32>, Option<u32>),
+    /// Step 8: which launch, counted from 1, and what is wrong with it.
+    Launch(u32, vector::Wrong),
 }
 
 impl fmt::Display for Failure {
@@ -679,6 +689,7 @@ impl fmt::Display for Failure {
                 f.write_str(", its error word ")?;
                 status(f, error)
             }
+            Self::Launch(number, why) => write!(f, "launch {number}: {why}"),
         }
     }
 }
@@ -698,6 +709,12 @@ impl<'a, B: Board> Going<'a, B> {
             started,
             limit_ms,
         }
+    }
+
+    /// Another step begins, with its own limit.
+    pub(super) fn renew(&mut self, limit_ms: u64) {
+        self.started = self.board.now();
+        self.limit_ms = limit_ms;
     }
 
     /// Before everything a step does: housekeeping, then whether it may go
@@ -893,6 +910,17 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
             ));
         }
     }
+    if limit > CONTEXT_STEP {
+        let kernels = board.kernels();
+        let usable = kernels.ok_or("they are not there");
+        if let Err(why) = usable.and_then(|image| vector::check_kernels(&image)) {
+            board.say(format_args!(
+                "NOTE: step 8 needs our kernels: {why}. Nothing beyond step {CONTEXT_STEP} is \
+                 done"
+            ));
+            limit = CONTEXT_STEP;
+        }
+    }
     let running = match go_through(board, limit) {
         Ok(Some(running)) => running,
         Ok(None) => return End::RunOn,
@@ -924,7 +952,16 @@ pub(super) fn go_through<B: Board>(
     limit: u32,
 ) -> Result<Option<Running<B::Registers>>, End> {
     let mut gpu = Gpu::Untouched;
-    for step in 1..=limit {
+    let kernels = (limit > CONTEXT_STEP).then(|| board.kernels()).flatten();
+    // Without them step 7 is the last one, whoever asks.
+    let limit = match kernels {
+        Some(_) => limit,
+        None => limit.min(CONTEXT_STEP),
+    };
+    let mut done = 0;
+    while done < limit {
+        // Step 7 goes on to step 8, whose kernels run on its channel.
+        let mut step = done + 1;
         let run_on = |why| (why, End::RunOn);
         let result = match (step, core::mem::replace(&mut gpu, Gpu::Untouched)) {
             (1, _) => look(board).map_err(run_on),
@@ -944,9 +981,8 @@ pub(super) fn go_through<B: Board>(
             (COPY_STEP, Gpu::Running(running)) => {
                 copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
             }
-            (_, Gpu::Running(running)) => {
-                compute::compute(board, running).map(|running| gpu = Gpu::Running(running))
-            }
+            (_, Gpu::Running(running)) => compute::compute(board, running, kernels, &mut step)
+                .map(|running| gpu = Gpu::Running(running)),
         };
         if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
@@ -982,6 +1018,7 @@ pub(super) fn go_through<B: Board>(
                 return Err(off);
             }
         }
+        done = step;
     }
     Ok(match gpu {
         Gpu::Running(running) => Some(running),

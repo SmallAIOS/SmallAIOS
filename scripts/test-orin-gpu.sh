@@ -4,8 +4,8 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 7, with stand-ins for NVIDIA's
-# firmware files). The hardware-independent
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 8, with stand-ins for NVIDIA's
+# firmware files and for our compiled kernels). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
 #
@@ -176,12 +176,111 @@ stand_in 7 3000000 > "$work/model/weights.bin"
 stand_in 8 100 > "$work/model/config.json"
 (cd "$work/model" && sha256sum weights.bin config.json > "$work/sums"; mv "$work/sums" SHA256SUMS)
 
+# Our compiled kernels: an invented image of the shape that `just gpu-kernels`
+# makes, and its manifest. gpu_test_launch.rs knows the first word of each code.
+for c in good changed no-manifest long other; do mkdir "$work/kernels-$c"; done
+python3 -I - "$work" <<'PY' || { echo "FAIL: no kernels"; exit 1; }
+import hashlib, pathlib, struct, sys
+ADDRESS, NUMBER = (8, 0x21F500), (4, 0x11F000)
+KERNELS = [("write_last", 1024, 8, 0x1A570001, [ADDRESS, NUMBER]),
+           ("vector_add", 768, 12, 0x5ADD0001, [ADDRESS] * 3 + [NUMBER]),
+           ("pass_on", 256, 11, 0x9A550001, [ADDRESS, NUMBER])]
+# The last one has a barrier and shared memory, as an image without any is
+# refused: nobody has seen one.
+SHARED = 4096
+def words(*values):
+    return struct.pack(f"<{len(values)}I", *values)
+def attribute(number, *values):
+    return bytes([4, number, 4 * len(values), 0]) + words(*values)
+def image(kernels):
+    count = len(kernels)
+    bank, code = 9 + count, 9 + 2 * count
+    strings, symbols = bytearray(1), bytearray(24)
+    def symbol(name, kind, section, size=0):
+        symbols.extend(struct.pack("<IHHQQ", len(strings), kind, section, 0, size))
+        strings.extend(name.encode() + b"\0")
+        return len(symbols) // 24 - 1
+    banks = []
+    for i, (name, *_) in enumerate(kernels):
+        symbol(".text." + name, 3, code + i)
+        banks.append(symbol(".nv.constant0." + name, 3, bank + i))
+    first = len(symbols) // 24
+    own = [symbol(k[0], 0x1012, code + i, k[1]) for i, k in enumerate(kernels)]
+    info = b"".join(attribute(n, o, v) for k, o in zip(kernels, own)
+                    for n, v in ((0x2F, k[2]), (0x11, 0), (0x12, 0)))
+    # Name, kind, flags, link, info, alignment, bytes of an entry, content.
+    parts = [[".shstrtab", 3, 0, 0, 0, 1, 0, None], [".strtab", 3, 0, 0, 0, 1, 0, strings],
+             [".symtab", 2, 0, 2, first, 8, 24, symbols], [".debug_frame", 1, 0, 0, 0, 1, 0, b"Z" * 40],
+             [".nv.info", 0x70000000, 0, 3, 0, 4, 0, info]]
+    for i, (name, size, _, _, parameters) in enumerate(kernels):
+        end, each = 0, []
+        for n, (length, form) in enumerate(parameters):
+            each.append(attribute(0x17, 0, end << 16 | n, form))
+            end += length
+        parts.append([".nv.info." + name, 0x70000000, 0x40, 3, code + i, 4, 0, b"".join([
+            attribute(0x36, 2), attribute(0x37, 126), bytes([1, 0x35, 0, 0]),
+            attribute(0x0A, banks[i], end << 16 | 0x160), bytes([3, 0x19, end, 0]), *each[::-1],
+            bytes([3, 0x1B, 0xFF, 0]), attribute(0x1C, 16, size - 16),
+            attribute(0x1E, 0) if name == "pass_on" else b""])])
+    ends = [word for n in range(1, 5) for word in (0, 2**32 - n)]
+    parts += [[".nv.callgraph", 0x70000001, 0, 3, 0, 4, 8, words(*ends)],
+              [".nv.rel.action", 0x7000000B, 0, 0, 0, 8, 8, words(0x73, 0, 0x11000000, 0x36050025)],
+              [".rel.debug_frame", 9, 0x40, 3, 4, 8, 16, b"\xa5" * 32]]
+    for i, k in enumerate(kernels):
+        parts.append([".nv.constant0." + k[0], 1, 0x42, 0, code + i, 4, 0,
+                      bytes(0x160 + sum(length for length, _ in k[4]))])
+    for i, (name, size, registers, mark, _) in enumerate(kernels):
+        parts.append([".text." + name, 1, 6 | (name == "pass_on") << 20, 3, registers << 24 | own[i], 128, 0,
+                      words(mark, *(0x9E3779B1 * n & 0xFFFFFFFF for n in range(1, size // 4)))])
+    parts.append([".nv.shared.pass_on", 8, 0x43, 0, code + count - 1, 16, 0, b""])
+    names, places = bytearray(1), []
+    for part in parts:
+        places.append(len(names))
+        names += part[0].encode() + b"\0"
+    parts[0][7] = names
+    file, rows, loaded = bytearray(64), bytes(64), []
+    for (name, kind, flags, link, about, align, entry, content), place in zip(parts, places):
+        file += bytes(-len(file) % align)
+        if name.startswith((".text.", ".nv.constant")):
+            loaded += [len(file), len(file) + len(content)]
+        size = SHARED if kind == 8 else len(content)
+        shared = len(file)
+        rows += struct.pack("<IIQQQQIIQQ", place, kind, flags, 0, len(file), size, link, about, align, entry)
+        file += content
+    file += bytes(-len(file) % 8)
+    table = len(file)
+    file += rows
+    segments, start, length = len(file), min(loaded), max(loaded) - min(loaded)
+    for kind, rights, at, size, memory in ((6, 5, segments, 224, 224), (1, 5, start, length, length),
+                                           (1, 6, shared, 0, SHARED), (1, 5, segments, 224, 224)):
+        file += struct.pack("<IIQQQQQQ", kind, rights, at, 0, 0, size, memory, 8)
+    file[:64] = struct.pack("<4s5B7xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0x33, 7, 2, 0xBE, 0x7E, 0, segments,
+                            table, 0x570557, 64, 56, 4, 64, len(parts) + 1, 1)
+    return bytes(file)
+def write(what, file, kernels, change=lambda file: file, manifest=True):
+    here = pathlib.Path(sys.argv[1]) / f"kernels-{what}"
+    digest = hashlib.sha256(file).hexdigest()
+    (here / "kernels-sm_87.cubin").write_bytes(change(file))
+    text = f"smallaios-gpu-kernels 1 sm_87\ntool rustc x\nptxas-options --opt-level=3\n" \
+        f"source {digest} 5 src/lib.rs\nimage {digest} {len(file)} kernels-sm_87.cubin\n"
+    text += "".join(f"kernel {k[0]} barriers={int(k[0] == 'pass_on')}\n" for k in kernels)
+    if manifest:
+        (here / "kernels-sm_87.manifest").write_text(text)
+good = image(KERNELS)
+write("good", good, KERNELS)
+write("changed", good, KERNELS, lambda file: file[:2000] + bytes([file[2000] ^ 1]) + file[2001:])
+write("no-manifest", good, KERNELS, manifest=False)
+write("long", good, KERNELS, lambda file: file + bytes((1 << 20) + 1 - len(file)))
+write("other", image(KERNELS[::2]), KERNELS[::2])
+PY
+
 good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0 0x1000000 0x0 0x18000000 0x0 0x1000000>; };'
 
 # boot <name> <content of the step file, "none" or "directory">
 #      <GPU node, "good" or "none"> <flags[:temperatures]>
 #      <pattern that ends the run> [seconds to go on after it, default 3]
-# With variables: fw=<which firmware directory>, memory=<size>, model=yes,
+# With variables: fw=<which firmware directory>, kernels=<which of our
+# compiled kernels>, memory=<size>, model=yes,
 # screen=yes, copy=, launch= and probe=<content of copy.txt, launch.txt and
 # probe.txt>.
 boot() {
@@ -209,6 +308,7 @@ boot() {
         [ "$step" != none ] || mmd -i "$d/img" ::/gpu
         mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
     fi
+    [ -z "${kernels:-}" ] || mcopy -i "$d/img" "$work/kernels-$kernels"/* ::/gpu/
     for file in copy launch probe; do
         [ -n "${!file+set}" ] || continue
         printf "${!file}" > "$d/$file.txt"
@@ -310,7 +410,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run eight         '8'        good none "$beat"
+run nine          '9'        good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -389,6 +489,19 @@ fw=acr probe=1 run context-probe "$sevens" good none "$cut_now"
 for what in no-answer bind save no-marks bundle ready class stuck guard hot; do
     fw=acr run context-$what   "$sevens" good gpu-context@$what "$forever"
 done
+# Step 8: our own kernels, on the channel of step 7. Without them step 7 is the
+# last one.
+eights='8\r\n'
+fw=acr kernels=good run vector-good "$eights" good none "$cut_now" 14
+fw=acr run vector-none         "$eights" good none "$cut_now"
+for what in changed no-manifest long other; do
+    fw=acr kernels=$what run vector-$what "$eights" good none "$cut_now"
+done
+fw=acr kernels=good copy=2 run vector-case-2 "$eights" good none "$cut_now"
+fw=acr kernels=good run vector-not-asked "$sevens" good none "$cut_now"
+for what in wrong-number late-result hang hot; do
+    fw=acr kernels=good run vector-$what "$eights" good gpu-vector@$what "$forever"
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -398,7 +511,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 7: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 8: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -464,7 +577,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect eight       'it says 8, and this image knows steps up to 7: step limit 0' "$beat" "$untouched" "$never"
+expect nine        'it says 9, and this image knows steps up to 8: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -812,6 +925,49 @@ expect context-guard "${context_c2[@]}" 'changed a byte at 0x' 'a guard band has
     "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
     '!step 7 of 7 done|The board runs on|CUT THE POWER NOW|THE COMPUTE CONTEXT WORKS'
 
+# Step 8.
+vector_start=('Step limit 8, from' 'Step 6 will be: case 1'
+    "${next}Reading our kernels, .gpu.kernels-sm_87.cubin and .gpu.kernels-sm_87.manifest"
+    'Our kernels: [0-9]+ bytes at 0x.*, 3 in it, checksum and shape right' 'Calling ExitBootServices' "$terms"
+    'mark C2 is there after' 'GPU step 7 of 8 done' 'GPU step 8: our first kernels, 201 launches, one at a time'
+    "${next}ring the doorbell 0xbb0090 for launch 1 of 201: vector_add" 'test. launch 1, bank at 0x'
+    'vector_add, the first time: 1 of 1 right' "${next}ring the doorbell for vector_add, launches 1 to 25 of 100"
+    'test. launch 2, bank at 0x' "${next}ring the doorbell for vector_add, launches 51 to 75 of 100")
+expect vector-good "${vector_start[@]}" "${next}ring the doorbell for vector_add, launches 76 to 100 of 100" \
+    'vector_add, 100 times: 100 of 100 right' "${next}ring the doorbell for write_last, launches 1 to 25 of 100" \
+    'write_last did 1000 rounds in at most' 'write_last, the 99 long ones: 99 of 99 right' 'the channel is off after' \
+    'code, constants, descriptors, inputs and results are as they must be' \
+    'OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared. Error words not seen: 0' \
+    'guard bands unchanged' 'GPU step 8 of 8 done' 'Now the GPU is watched for 12 s' \
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|NOTE: (the chip|it does)|instead of'
+no_kernels() { # <name> <reason>
+    expect vector-$1 'Step limit 8, from' "${next}Reading our kernels" "$2" \
+        'NOTE: without our kernels nothing beyond step 7 is done: step limit 7 instead of 8' \
+        'Calling ExitBootServices' 'THE COMPUTE CONTEXT WORKS: both marks are there' 'GPU step 7 of 7 done' \
+        "${cut_after[@]}" '!GPU step 8|vector_add, |Our kernels: '
+}
+no_kernels none '.gpu.kernels-sm_87.cubin: opening failed, status=0x800000000000000E'
+no_kernels no-manifest '.gpu.kernels-sm_87.manifest: opening failed, status=0x800000000000000E'
+no_kernels long '.gpu.kernels-sm_87.cubin: too large, 1048577 bytes'
+no_kernels changed 'our kernels: GPU kernels: its checksum is not that of its manifest'
+no_kernels other 'our kernels: there is no vector_add or no write_last in it'
+expect vector-case-2 'Step 6 will be: case 2' 'step limit 6 instead of 8' 'GPU step 6 of 6 done' "${cut_after[@]}" \
+    '!GPU step 7|Reading our kernels'
+expect vector-not-asked 'GPU step 7 of 7 done' "${cut_after[@]}" '!GPU step 8|kernels-sm_87'
+vector_fails() { # <name> <reason> <pattern after it>...
+    local name=$1 why=$2
+    shift 2
+    expect vector-$name "${vector_start[@]}" "Step 8 has failed .*: $why" 'the last launch is number 57 of 201' "$@" \
+        "GPU step 8 of 8 FAILED: $why" "${unknown4[@]}" '!step 8 of 8 done|CUT THE POWER NOW|OUR KERNELS RUN|to 100 of 100'
+}
+vector_fails wrong-number 'launch 57: 1 of 1024 results are wrong, first number 1000: ' ' stopped after'
+vector_fails late-result 'launch 57: the kernel ended after its report: at the first look number 0 was not there' \
+    ' stopped after'
+expect vector-late-result 'the late result is there' 'has failed'
+vector_fails hang 'launch 57: its mark did not come in 1000 ms' 'NOT stopped after'
+vector_fails hot 'told to stop: the chip is too hot' 'NOT stopped after'
+
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
 # the descriptor that it gave to ACR.
@@ -897,6 +1053,7 @@ for log in $(grep -al 'stack for the GPU steps' "$logs"/*.log); do
     [ "${kib:-99}" -le 56 ] || fail "$(basename "$log" .log)" "the GPU steps used $kib KiB of the stack"
 done
 expect context-good 'stack for the GPU steps, KiB: [0-9]+$'
+expect vector-good 'stack for the GPU steps, KiB: [0-9]+$'
 
 # Files and memory that are not used after all are free again.
 usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }
@@ -907,7 +1064,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good pmu-good copy-good context-good; do
+for name in fw-good high everything acr-good pmu-good copy-good context-good vector-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -932,7 +1089,10 @@ for n, size, at in files:
 if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
-assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11, "context-good": 11}.get(sys.argv[1], 1), files
+assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11, "context-good": 11,
+                      "vector-good": 11}.get(sys.argv[1], 1), files
+for size, at in re.findall(r"Our kernels: (\d+) bytes at 0x(\w+)", log):
+    used["kernels"] = (int(at, 16), int(at, 16) + int(size))
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
 assert not inside, inside
 print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
@@ -943,4 +1103,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 7, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 8, $(find "$logs" -name '*.log' | wc -l) boots"

@@ -23,6 +23,8 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
+use super::vector_simulator::Kernels;
+
 /// Microseconds.
 type After = u64;
 pub const EVER: u64 = u64::MAX;
@@ -192,13 +194,15 @@ pub struct Copy {
     pub is_saved: bool,
     /// The compute class is refused on its subchannel.
     pub refuses_class: bool,
+    /// Step 8.
+    pub kernels: Kernels,
     /// The CPU may not change this memory: start and length.
     pub guarded: Vec<(u64, u64)>,
 
     pub doorbells: usize,
     pub submits: Vec<u32>,
     pub written_to_stop: Vec<(u32, u32)>,
-    now: u64,
+    pub now: u64,
     reset: Reset,
     forgotten: Vec<u64>,
     root: u32,
@@ -244,8 +248,12 @@ struct Known {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Work {
+pub enum Work {
     Mark(u64, u32),
+    /// The mark of a launch, with the time or without it, and one word of a
+    /// kernel's.
+    Report(u64, u32, bool),
+    Word(u64, u32),
     /// From, to, bytes.
     Copy(u64, u64, usize),
     Change(u64, u8),
@@ -285,6 +293,7 @@ impl Copy {
             is_saved: false,
             refuses_class: false,
             guarded: Vec::new(),
+            kernels: Kernels::new(),
             doorbells: 0,
             submits: Vec::new(),
             written_to_stop: Vec::new(),
@@ -380,7 +389,10 @@ impl Copy {
     /// Whether [`Copy::instead`] has a say.
     pub fn has_instead(&self, raw: u32) -> bool {
         let mut values = self.values.iter().chain(&self.after_submit);
-        self.graphics && (values.any(|(o, _)| *o == raw) || self.mute.contains(&raw))
+        self.graphics
+            && (values.any(|(o, _)| *o == raw)
+                || self.mute.contains(&raw)
+                || self.kernels.silent.contains(&raw))
     }
 
     pub fn raised(&self, offset: u32) -> u32 {
@@ -389,7 +401,8 @@ impl Copy {
 
     /// What a register reads instead of what a good chip says.
     fn instead(&mut self, offset: u32) -> Option<u32> {
-        if self.mute.contains(&offset) && self.written.contains(&offset) {
+        let is_silent = self.doorbells > 2 && self.kernels.silent.contains(&offset);
+        if is_silent || self.mute.contains(&offset) && self.written.contains(&offset) {
             self.refused = true;
             return Some(0xbadf_5040);
         }
@@ -430,7 +443,21 @@ impl Copy {
         } else {
             (start..start + length).step_by(64).collect()
         };
-        for line in all {
+        // Most of them are as both sides know them. Hundreds of launches look at
+        // the same memory, so this is quick.
+        let mut seen = self.seen.range(start..start + length).peekable();
+        let mut memory = self.memory.range(start..start + length).peekable();
+        let mut is_known = |line: &u64| {
+            while seen.next_if(|(at, _)| *at < line).is_some() {}
+            while memory.next_if(|(at, _)| *at < line).is_some() {}
+            let seen = seen.next_if(|(at, _)| *at == line);
+            // SAFETY: a line of the test's own memory, which it cleans.
+            let cpu = unsafe { (*line as *const [u8; 64]).read_volatile() };
+            seen == memory.next_if(|(at, _)| *at == line)
+                && seen.is_some_and(|(_, old)| *old == cpu)
+        };
+        let changed: Vec<u64> = all.into_iter().filter(|line| !is_known(line)).collect();
+        for line in changed {
             // SAFETY: a line of the test's own memory, which it cleans.
             let mut cpu = unsafe { (line as *const [u8; 64]).read_volatile() };
             let before = self.seen.get(&line);
@@ -469,13 +496,31 @@ impl Copy {
             return;
         }
         if self.graphics {
-            panic!("{line:#x} was changed while the chip knows the channel");
+            assert!(
+                self.may_change_for_a_launch(line, new),
+                "{line:#x} was changed while the chip knows the channel"
+            );
+            return;
         }
         let source = self.walk(self.root_of(known), 0x44_0000).map(|(m, _)| m);
         assert!(
             source.is_some_and(|source| inside(source + 0x1_0000, 0x1_0000)),
             "{line:#x} was changed while the chip knows the channel"
         );
+    }
+
+    pub fn memory_line(&self, line: u64) -> [u8; 64] {
+        self.memory[&line]
+    }
+
+    /// What was last given to this method on the engine's subchannel.
+    pub fn method_value(&self, method: u32) -> Option<u32> {
+        self.methods.get(&(1, method)).copied()
+    }
+
+    /// Where the channel sees this, read-only or not.
+    pub fn walk_ours(&self, place: u64) -> u64 {
+        self.shown(place, false)
     }
 
     pub fn word(&self, address: u64) -> u32 {
@@ -585,6 +630,14 @@ impl Copy {
                 // An engine in reset writes nothing.
                 _ if self.reset != Reset::Out => {}
                 Work::Mark(address, number) => self.write_word(address, number),
+                Work::Report(address, number, is_silent) => {
+                    let time = if is_silent { 0 } else { now * 1000 };
+                    self.write_word(address + 8, time as u32);
+                    self.write_word(address + 12, (time >> 32) as u32);
+                    self.write_word(address, number);
+                    self.kernels.is_marked();
+                }
+                Work::Word(address, word) => self.write_word(address, word),
                 Work::Copy(from, to, bytes) => self.copy(from, to, bytes),
                 Work::Change(address, bits) => self.write_byte(address, |byte| byte ^ bits),
                 Work::Raise(register, bits) => {
@@ -598,7 +651,9 @@ impl Copy {
                 .iter()
                 .any(|event| self.raised.get(event).is_some_and(|bits| *bits != 0));
             self.left[0] |= !waits && now - at >= self.leaves[0];
-            self.left[1] |= self.left[0] && now - at >= self.leaves[1];
+            // It waits for the end of a kernel.
+            let runs = self.kernel_runs();
+            self.left[1] |= !runs && self.left[0] && now - at >= self.leaves[1];
             if self.left == [true; 2] && !self.saved {
                 self.saved = true;
                 self.save();
@@ -686,8 +741,8 @@ impl Copy {
         }
     }
 
-    fn later(&mut self, after: After, work: Work) {
-        if after != EVER {
+    pub fn later(&mut self, after: After, work: Work) {
+        if after < EVER / 2 {
             self.work.push((self.now + after, work));
         }
     }
@@ -756,6 +811,9 @@ impl Copy {
     /// The first lines of step 7, all on subchannel 1.
     fn graphics_method(&mut self, stage: usize, subchannel: u32, method: u32, value: u32) {
         assert_eq!(subchannel, 1);
+        if stage > 1 {
+            return self.launch_method(stage, method, value);
+        }
         let get = |method: u32| self.methods.get(&(1, method)).copied();
         let (mark_at, wrong) = self.marks[stage];
         let mark = match (stage, method) {
@@ -999,6 +1057,10 @@ impl Copy {
                 assert_eq!(value & !0x8000_00ff, 0, "{value:#x}");
                 *self.raised.entry(offset).or_default() &= !value;
             }
+            0x7_0010 => {
+                self.flush_results();
+                return false;
+            }
             0xbb_0090 => self.ring_the_doorbell(value),
             C => self.write_channel(value),
             _ if offset == CE + 0x14 => {
@@ -1124,5 +1186,8 @@ impl Copy {
             assert!(self.is_saved, "a channel before its image was saved");
         }
         self.channel = Some(known);
+        if self.graphics {
+            self.open_for_launches(self.root_of(known));
+        }
     }
 }

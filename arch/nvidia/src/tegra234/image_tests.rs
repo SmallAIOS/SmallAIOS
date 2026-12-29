@@ -963,6 +963,8 @@ fn the_image_of_this_pc_is_read() {
         (1024, [8, 0, 0, 0x16c], vec![Address, Number])
     );
     assert_eq!(shape("block_dot"), (1664, [16, 1, 4096, 0x17c], adds));
+    // Step 8 takes it.
+    assert_eq!(super::vector::check_kernels(&image), Ok(()));
     // A second reader of the same file: the vendor's.
     let tool = std::env::var("CUOBJDUMP");
     let tool = tool.unwrap_or("/usr/local/cuda-12.6/bin/cuobjdump".to_string());

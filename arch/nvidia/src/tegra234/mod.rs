@@ -29,7 +29,7 @@
 //! | Step 6 uses only the copy engine's own runlist, PBDMA and channel table, step 7 only the graphics engine's | the window's `may_use_...` take what the device table and the runlist said, and a window for a new step knows none |
 //! | The GPU finds only a channel that was checked where it lies | the window's `bind_bar2` and `name_runlist` take what only a second reader makes: a [`channel_walk::CheckedChannel`] or a [`context_walk::CheckedChannel`] |
 //! | One channel for the copy and one for the graphics engine in a boot | `submit` consumes a [`region::OneChannel`], of which the region gives out one for each, and nothing after a failure rings the doorbell |
-//! | No doorbell before the submit | `ring` takes what `submit` returns |
+//! | No doorbell before the submit | `ring` takes what `submit` returns, and step 8 rings only with a checked launch: `start` in `vector_run.rs` |
 //! | The GPU cannot write to memory above the region | the page tables refuse it for a piece of [`region::High`] |
 //! | The graphics engine stays out of reset | the window's `switch_engines` writes nothing without its bit |
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
@@ -38,6 +38,7 @@
 //! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
 //! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
 //! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
+//! | Kernels write only to memory of their own | the channel's tables show everything else that a kernel can reach as read-only, but its marks and descriptors; `vector.rs` looks at all of it after each part of step 8 |
 //! | FECS and the graphics engine get only a context that was checked where it lies | the window's `ask_fecs` and `write_buffers` take a [`context_walk::CheckedContext`], and only the second reader makes one |
 //! | The channel gets only an image that FECS has saved | [`context_walk::SavedImage`] needs FECS's own five marks |
 //! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them, and the window takes nothing but their entries |
@@ -92,6 +93,8 @@ pub mod region;
 pub mod regs;
 mod report;
 pub mod steps;
+pub mod vector;
+mod vector_run;
 pub mod window;
 
 #[cfg(test)]
@@ -134,6 +137,10 @@ mod simulator;
 mod sources;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_simulator;
+#[cfg(all(test, unix))]
+mod vector_tests;
 
 pub use commands::Form;
 pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};

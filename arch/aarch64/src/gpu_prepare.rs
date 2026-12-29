@@ -16,7 +16,8 @@
 //! for the probe after step 6. If anything is wrong with that, there is none.
 //!
 //! Step 7 begins where the usual copy of step 6 has ended. With another case the
-//! step limit falls to 6, and the probe is left out when step 7 follows.
+//! step limit falls to 6, and the probe is left out when step 7 follows. Step 8
+//! needs our own kernels as well: `gpu_kernels.rs`.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
@@ -29,6 +30,7 @@ use smallaios_arch_nvidia::tegra234::{
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
 use crate::gpu::{hardware, read_small, say, say_next};
+use crate::gpu_kernels;
 use crate::uart;
 use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{put, CallError, FileError, Files, Loaded, Opened, Pages};
@@ -135,7 +137,7 @@ pub unsafe fn before_exit(image: Handle, system_table: *const SystemTable, limit
             return limit;
         } else {
             match choose(image, system_table, limit) {
-                Ok(limit) => return limit,
+                Ok(limit) => return gpu_kernels::before_exit(image, system_table, limit),
                 Err(why) => (why, COPY_STEP - 1),
             }
         }

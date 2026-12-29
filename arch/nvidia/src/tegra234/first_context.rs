@@ -19,6 +19,8 @@
 //! flags are looked at with each wait. So a refused write, or an engine that
 //! hangs, is told with the list and the entry.
 
+use alloc::boxed::Box;
+
 use super::access::{answered, FecsMethod, GivenPage, Window, BIND, MIRRORED, SAVE};
 use super::channel::Contents;
 use super::channel_run::{NO_MEMORY, ROUND_US, SERVE_US};
@@ -26,7 +28,7 @@ use super::compute::{inside, Step};
 use super::context::{build, Wanted};
 use super::context_lists::{Bundles, Registers};
 use super::context_lists::{ContextLists, EachBundles, Kind as _, LongBundles, Methods};
-use super::context_walk::{CheckedContext, Outside};
+use super::context_walk::{CheckedContext, Outside, Work};
 use super::copy_report::Explained;
 use super::devices::{Devices, Host};
 use super::firmware::NETLIST;
@@ -34,6 +36,7 @@ use super::floorsweep::{changes, writes, Parts};
 use super::programs::check_clocks;
 use super::regs::{self, Register};
 use super::steps::{Board, Failure};
+use super::vector::Vector;
 
 pub(super) type FecsMethodOpen = Option<&'static FecsMethod>;
 
@@ -100,6 +103,11 @@ const SM_WORDS: [Register; 4] = [
     regs::SM_ERROR_0,
     regs::SM_ERROR_1,
 ];
+
+/// What the channel's tables show for step 8.
+fn work(vector: &Option<Box<Vector>>) -> &[Work] {
+    vector.as_ref().map_or(&[], |vector| vector.shown())
+}
 
 /// Only more to print, asked before the first write so that nobody is surprised
 /// later.
@@ -464,7 +472,7 @@ impl<B: Board> Step<'_, '_, B> {
     }
 
     /// Have the GPU do this flush. An error answer means "not yet".
-    fn flush(&mut self, register: Register) -> Result<(), Failure> {
+    pub(super) fn flush(&mut self, register: Register) -> Result<(), Failure> {
         self.put(register, regs::FLUSH_GO)?;
         let done = |value| value & regs::FLUSH_BUSY == 0;
         let (took, late) = self.until(register, regs::FE_POWER_MS, done)?;
@@ -504,10 +512,14 @@ impl<B: Board> Step<'_, '_, B> {
             image_bytes: self.own.image_bytes,
             parts,
             contents,
-            launches: false,
+            launches: self.own.kernels.is_some(),
         };
         let region = self.going.board.region().ok_or(Failure::NoMemory)?;
-        let built = build(region, wanted).map_err(Failure::Channel)?;
+        let mut built = build(region, wanted).map_err(Failure::Channel)?;
+        if let Some(kernels) = self.own.kernels.take() {
+            let vector = Vector::make(region, &mut built.channel, contents, &kernels);
+            self.own.vector = Some(vector.map_err(Failure::Channel)?);
+        }
         let rest = region.rest();
         self.serve()?;
         let before = self.roots_before();
@@ -521,7 +533,7 @@ impl<B: Board> Step<'_, '_, B> {
         let outside = Outside {
             inside,
             before: &before,
-            work: &[],
+            work: work(&self.own.vector),
         };
         let context = CheckedContext::check(built, parts, outside, |piece| {
             board.clean_and_invalidate(piece);
@@ -932,12 +944,17 @@ impl<B: Board> Step<'_, '_, B> {
         let outside = Outside {
             inside,
             before: &before,
-            work: &[],
+            work: work(&self.own.vector),
         };
         let board = &mut *self.going.board;
-        let memory = saved
+        let mut memory = saved
             .copy(outside, |piece| board.clean_and_invalidate(piece))
             .map_err(Failure::ContextMemory)?;
+        if let Some(vector) = &mut self.own.vector {
+            vector
+                .check(&mut memory, |piece| board.clean_and_invalidate(piece))
+                .map_err(|why| Failure::Launch(0, why))?;
+        }
         let [first, _] = memory.kinds_set();
         self.memory = Some(memory);
         self.serve()?;

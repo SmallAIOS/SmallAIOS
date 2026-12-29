@@ -871,6 +871,30 @@ Written and checked on 2026-12-29, not yet used on a board. In memory, made by `
 | A launch's commands | at 0x400 of the commands, 128 bytes each | | | `LAUNCH_COMMANDS_AT` 0x400, `LAUNCH_COMMANDS_BYTES` 128 |
 | Its mark, and its entry in the ring | at 0x80 of the marks, 64 bytes each; entry 2 | | | `LAUNCH_MARK_AT` 0x80, `LAUNCH_MARK_BYTES` 64, `LAUNCH_ENTRY` 2 |
 | The most launches in a boot, as 8 pages of commands have room for. The most threads in a block | 248; 1024 | our choice | CUDA's limit for a block is 1024 as well | `MOST_LAUNCHES` 248, `MOST_THREADS` 1024 |
+| What the kernels of step 8 read: 32 pages, and where they write: 64 pages, both with bands | 0x10060000, 0x10090000 | needed: 4, as the kernels load single numbers | | `INPUTS_PLACE` 0x10060000, `INPUT_PAGES` 32, `RESULTS_PLACE` 0x10090000, `RESULT_PAGES` 64 |
+| Marks of step 8: the number of the launch from 1 on, added to this | 0x5a080000 | | | `LAUNCH_MARKS` 0x5a080000 |
+| `write_last`: in each round x becomes x times this, plus 1 | 0x9e3779b1 | our kernel, `gpu-kernels/src` | | `LAST_FACTOR` 0x9e3779b1 |
+
+**What an SM says about a kernel that it stopped, step 8.** `hg` is `hw/hw_gr_ga10b.h`. Only for the text of a report; the register is that of the row "SM warp error". None was seen on our board.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| The error in the register's low half | mask 0xffff | `hg:975` | | `WARP_ERROR_MASK` 0xffff |
+| An error of the stack | 0x2 | `hg:977` | | `WARP_STACK` 0x2 |
+| The program counter is no place of an instruction | 0x5 | `hg:978` | | `WARP_COUNTER_ODD` 0x5 |
+| The program counter went too far | 0x6 | `hg:979` | | `WARP_COUNTER_FAR` 0x6 |
+| Registers that do not fit together | 0x8 | `hg:980` | | `WARP_PAIR` 0x8 |
+| An instruction that it does not know or may not run | 0x9 | `hg:981` | | `WARP_INSTRUCTION` 0x9 |
+| A wrong parameter of an instruction | 0xb | `hg:982` | | `WARP_PARAMETER` 0xb |
+| A register that the kernel does not have | 0xd | `hg:983` | | `WARP_REGISTER` 0xd |
+| An address out of range | 0xe | `hg:984` | | `WARP_ADDRESS` 0xe |
+| An address that is not a multiple of its size | 0xf | `hg:985` | | `WARP_ADDRESS_ODD` 0xf |
+| A wrong address space | 0x10 | `hg:986` | | `WARP_SPACE` 0x10 |
+| An address beyond a constant bank | 0x12 | `hg:987` | | `WARP_BANK` 0x12 |
+| A memory fault | 0x17 | `hg:988` | | `WARP_MEMORY_FAULT` 0x17 |
+| A wrong format of a texture | 0x18 | `hg:989` | | `WARP_FORMAT` 0x18 |
+| A wrong layout of a texture | 0x19 | `hg:990` | | `WARP_LAYOUT` 0x19 |
+| Refused by the memory unit | 0x20 | `hg:991` | | `WARP_REFUSED` 0x20 |
 
 ### Fields of the launch descriptor
 

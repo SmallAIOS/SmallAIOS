@@ -207,7 +207,7 @@ impl<'a> Pages<'a> {
     }
 
     /// The first `length` bytes.
-    fn bytes(&mut self, length: usize) -> &mut [u8] {
+    pub(crate) fn bytes(&mut self, length: usize) -> &mut [u8] {
         assert!(length <= self.count * PAGE);
         // SAFETY: ours alone, mapped at its own address, and any content is
         // a valid byte.

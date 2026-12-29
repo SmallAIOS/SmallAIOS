@@ -244,7 +244,7 @@ impl Engine {
                     *left -= u32::from(busy);
                     u32::from(busy || self.hangs)
                 };
-                own | busy(all) | busy(bundle) << 2
+                own | busy(all) | busy(bundle) << 2 | u32::from(copy.kernel_runs())
             }
             0x40_4170 if own & 0x10 != 0 => {
                 let left = &mut self.power;

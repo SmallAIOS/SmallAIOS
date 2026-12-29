@@ -30,14 +30,16 @@
 //! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start; in the watch: `closes`: the PMU closes itself for good; `late-guard`; `gpccs-halts`, which is only told; `hot-later`: too hot after the watch |
 //! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
 //! | `gpu-context@W` | step 7: `no-answer`: the front end's power register does not answer; `bind`: FECS refuses the bind; `save`: it does not answer the save; `no-marks`: it says that it saved, and did not; `bundle`: the engine hangs at bundle 1000, in list 28; `ready`: the second mark does not come; `class`: nor does it, and the engine reports a class error; `stuck`: the channel never leaves; `guard`: a guard band changes; `hot`: too hot from the first change on |
+//! | `gpu-vector@W` | step 8, at launch 57 of 201: `wrong-number`: one bit of a result is wrong; `late-result`: one result comes after the mark; `hang`: the kernel never ends; `hot`: nor does it, and the chip gets too hot |
 //! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
-//! one of a register list. Their number and a sum over addresses and values
-//! are printed when the kernel waits for the engine to be idle, and the script
+//! one of a register list. Their number and a sum over addresses and values are
+//! printed when the kernel waits for the engine to be idle, and the script
 //! compares them with its netlist file. Those of step 5 go to
-//! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`, and those of step 7 to
-//! `gpu_test_context.rs`. The same is done with what goes into the memories of
+//! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`, and those of step
+//! 7 to `gpu_test_context.rs`, and the launches of step 8 to
+//! `gpu_test_launch.rs`. The same is done with what goes into the memories of
 //! the GSP before ACR is started there.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
@@ -59,11 +61,12 @@ use crate::cooling::{counter, frequency};
 use crate::cooling_test::{has, has_parts};
 use crate::gpu_test_context::{self, Engine};
 use crate::gpu_test_copy::{self, device_row, Host};
+use crate::gpu_test_launch;
 use crate::gpu_test_pmu::{later, since_start, Programs};
 use crate::mmio::check_device_page;
 use crate::{cache, gpu_window, uart};
 
-/// The watch after steps 5 to 7: long enough for one look in between.
+/// The watch after steps 5 to 8: long enough for one look in between.
 pub const WATCH_SECONDS: u64 = 12;
 
 /// What was switched on, by bit: power, GPUSYS, FUSE, a GPC.
@@ -255,8 +258,8 @@ fn try_cache() {
 /// Called after memory was cleaned and invalidated.
 pub fn show_cleaned(start: u64, length: u64) {
     look_at_stack();
-    if length == 64 {
-        // Step 6 looks at one line again and again.
+    if length == 64 || gpu_test_launch::is_quiet() {
+        // Step 6 looks at one line again and again, step 8 at everything.
         return;
     }
     uart::puts("[test] cleaned and invalidated 0x");
@@ -435,6 +438,7 @@ pub fn is_hot() -> bool {
         || later("hot-later", 20)
         || gpu_test_copy::since_begin("hot")
         || gpu_test_context::since_begin("hot")
+        || gpu_test_launch::is_hot()
         || probe("hot")
 }
 
@@ -473,6 +477,7 @@ fn gsp_write(offset: u32, value: u32) {
         _ => 1,
     };
     match offset {
+        0x07_0000 | 0x07_0010 => gpu_test_launch::flushed(),
         0x11_03C0 => GSP_RESET.store(true, Relaxed),
         0x11_0040 => MAILBOXES[0].store(value, Relaxed),
         0x11_0044 => MAILBOXES[1].store(value, Relaxed),
@@ -627,7 +632,9 @@ impl Registers for Gpu {
             // One of step 5's.
         } else if (0x40_0000..0x50_0000).contains(&offset) {
             list_write(offset, value);
-        } else if (0x11_0000..0x11_2000).contains(&offset) {
+        } else if (0x11_0000..0x11_2000).contains(&offset)
+            || matches!(offset, 0x07_0000 | 0x07_0010)
+        {
             gsp_write(offset, value);
         } else if (offset, value) == (0x12_004C, 2)
             && !has("gpu-flags-stay")

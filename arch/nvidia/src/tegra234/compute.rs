@@ -16,6 +16,10 @@
 //! **One context and one channel in a boot, no second try.** Every failure is
 //! followed by a report, one try to stop the channel if there is one, a look at
 //! the memory, and the board switches itself off.
+//!
+//! **With a limit of 8** the memory of our kernels is in the channel's tables
+//! from the start, and between the second mark and the stop come the launches
+//! of step 8, see `vector_run.rs`. Without them nothing here is different.
 
 use alloc::boxed::Box;
 
@@ -30,10 +34,13 @@ use super::copy_report::Explained;
 use super::copy_stop::said;
 use super::falcons::Layout;
 use super::first_context::{ErrorWords, FecsMethodOpen, Unfinished};
+use super::image::Image;
 use super::programs::{check_clocks, Known, Running};
 use super::region;
 use super::regs;
 use super::steps::{Board, End, Failure, Going, MEMORY_UNKNOWN, STATE_UNKNOWN};
+use super::vector::Vector;
+use super::vector_run::SmWords;
 
 const STEP_7_MS: u64 = 10_000;
 /// After a failure, how long an answer of FECS is waited for, only to print it.
@@ -74,14 +81,25 @@ pub(super) struct Own {
     /// Memory faults that were there at the first look. None: no answer.
     pub old_faults: Option<u32>,
     pub errors: ErrorWords,
+    /// Which step this is by now: 7, or 8.
+    pub number: u32,
+    /// For step 8: our kernels, until they are in the GPU's memory, that memory,
+    /// and the error words of the SMs.
+    pub kernels: Option<Box<Image<'static>>>,
+    pub vector: Option<Box<Vector>>,
+    pub sm_words: SmWords,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
 }
 
+/// Step 7, and with `kernels` step 8 behind it. `number` is the step that has
+/// come to its end, or has failed.
 #[inline(never)]
 pub(super) fn compute<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
+    kernels: Option<Image<'static>>,
+    number: &mut u32,
 ) -> Result<Running<B::Registers>, (Failure, End)> {
     let going = &mut Going::new(board, STEP_7_MS);
     let Running {
@@ -100,6 +118,7 @@ pub(super) fn compute<B: Board>(
         "GPU step 7: a compute context, and a channel with it on the graphics engine. No kernel \
          runs. Any failure switches the board off"
     ));
+    let has_kernels = kernels.is_some();
     let Some(copied) = copied else {
         return Err((
             Failure::Channel("step 6 has left no memory for it"),
@@ -119,10 +138,15 @@ pub(super) fn compute<B: Board>(
         longest: 0,
         old_faults: None,
         errors: ErrorWords::NONE,
+        number: *number,
+        kernels: kernels.map(Box::new),
+        vector: None,
+        sm_words: SmWords::NONE,
         times: [0; 7],
     };
     let mut step = Step::<B>::new(&mut window, &mut pmu, going, Reached::Look, own);
-    let mut result = step.run();
+    let mut result = step.run(has_kernels);
+    *number = step.own.number;
     if let Err(why) = result {
         step.report(why);
         step.end_after_failure();
@@ -168,7 +192,7 @@ pub(super) fn inside<B: Board>(board: &mut B) -> Result<(u64, u64), Failure> {
 
 impl<B: Board> Step<'_, '_, B> {
     #[inline(never)]
-    fn run(&mut self) -> Result<(), Failure> {
+    fn run(&mut self, has_kernels: bool) -> Result<(), Failure> {
         let parts = self.look()?;
         self.reached = Reached::Engine;
         self.prepare_engine(&parts)?;
@@ -225,6 +249,10 @@ impl<B: Board> Step<'_, '_, B> {
         self.engine_is_well()?;
         self.new_error_words()?;
         self.tell(&[regs::GR_CLASS_ERROR, regs::FE_ERROR_INFO])?;
+        if has_kernels {
+            self.begin_step_8()?;
+            self.run_kernels(&submitted)?;
+        }
         self.reached = Reached::Stop;
         self.stop()?;
         self.reached = Reached::After;
@@ -390,10 +418,14 @@ impl<B: Board> Step<'_, '_, B> {
     fn look_at_memory(&mut self, passed: bool) -> Result<(), Failure> {
         let before = self.roots_before();
         let inside = inside(self.going.board)?;
+        let (work, launches) = match &self.own.vector {
+            Some(vector) => (vector.shown(), vector.begun()),
+            None => (&[][..], 0),
+        };
         let outside = Outside {
             inside,
             before: &before,
-            work: &[],
+            work,
         };
         let board = &mut *self.going.board;
         let Some(memory) = &self.memory else {
@@ -401,7 +433,7 @@ impl<B: Board> Step<'_, '_, B> {
         };
         if self.reached >= Reached::Submitted {
             memory
-                .look_again(0, outside, |piece| {
+                .look_again(launches, outside, |piece| {
                     board.clean_and_invalidate(piece);
                     let _ = board.boundary();
                 })
@@ -416,13 +448,14 @@ impl<B: Board> Step<'_, '_, B> {
             let _ = board.boundary();
             board.say(format_args!(
                 "the channel's page says it has read {get} entries of its ring{}",
-                if passed && get != 2 {
-                    ". NOTE: that should be 2"
+                if passed && get != 2 + launches as u32 {
+                    ". NOTE: that is another number than the doorbells"
                 } else {
                     ""
                 }
             ));
             self.tell_kind(&[("the first context", first), ("the channel", channel)]);
+            self.look_at_launches(passed)?;
         }
         Ok(())
     }
@@ -458,6 +491,9 @@ impl<B: Board> Step<'_, '_, B> {
             "times: submit {submit} us, mark C1 {a} us, mark C2 {b} us, stop {stop} us, longest \
              wait for the engine {longest} us"
         ));
+        if self.own.number > 7 {
+            return self.kernels_have_run();
+        }
         let not_seen = self.own.errors.not_seen();
         self.going.tell(format_args!(
             "THE COMPUTE CONTEXT WORKS: both marks are there. Error words not seen: {not_seen}. \

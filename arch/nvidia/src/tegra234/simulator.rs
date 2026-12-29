@@ -38,9 +38,11 @@ use super::acr_simulator::Gsp;
 use super::context_simulator::Engine;
 use super::copy::Choice;
 use super::copy_simulator::{Copy, DEVICES, ENGINES};
+use super::image::Image;
 use super::pmu_simulator::Pmu;
 use super::region::{High, Ours, Region};
 use super::steps::{Board, Memory};
+use super::vector_simulator::Program;
 use super::window;
 
 /// Counts per second: one count is a microsecond.
@@ -155,6 +157,10 @@ pub struct Chip {
     pub bad_read: Option<(usize, u32)>,
     /// And that it leaves an error flag.
     pub bad_read_is_noted: bool,
+    /// Registers that give one error answer, noted, after so many good ones
+    /// in step 8.
+    pub bad_turns: Vec<(u32, usize)>,
+    pub is_step_8: bool,
     pub reads: usize,
     /// With the files of step 4.
     pub gsp: Option<Gsp>,
@@ -169,6 +175,8 @@ pub struct Chip {
     is_step_7: bool,
     /// What changes when step 7 begins.
     pub at_step_7: Option<Box<dyn FnOnce(&mut Chip)>>,
+    /// The code of the kernels that it knows, for step 8.
+    pub at_step_8: Option<Vec<(Vec<u8>, Program)>>,
     /// Another treatment of a message, from step 6 on.
     pub treat_in_step_6: Option<(u32, u32, Treatment)>,
     /// Microseconds for an access to a register.
@@ -673,6 +681,18 @@ impl Registers for Gpu {
             chip.posted[2] |= 4 * u32::from(chip.bad_read_is_noted);
             return value;
         }
+        let is_step_8 = chip.is_step_8;
+        let mut turns = chip.bad_turns.iter();
+        if let Some(turn) = turns.position(|(o, _)| is_step_8 && *o == offset) {
+            match chip.bad_turns[turn].1.checked_sub(1) {
+                Some(left) => chip.bad_turns[turn].1 = left,
+                None => {
+                    chip.bad_turns.remove(turn);
+                    chip.posted[2] |= 4;
+                    return 0xbadf_5040;
+                }
+            }
+        }
         if let Some(value) = slow.filter(|_| {
             let mut copy = chip.copy.iter();
             copy.any(|copy| copy.has_instead(offset))
@@ -711,6 +731,7 @@ pub struct Orin {
     pub region: Option<Region>,
     pub high: Option<High>,
     pub choice: Choice,
+    pub kernels: Option<Image<'static>>,
     pub netlist: Option<&'static [u8]>,
     /// The files of step 4, by name.
     pub files: Vec<(&'static str, &'static [u8])>,
@@ -789,6 +810,8 @@ impl Orin {
             kept: Vec::new(),
             bad_read: None,
             bad_read_is_noted: false,
+            bad_turns: Vec::new(),
+            is_step_8: false,
             reads: 0,
             gsp: None,
             pmu: None,
@@ -798,6 +821,7 @@ impl Orin {
             engine: None,
             is_step_7: false,
             at_step_7: None,
+            at_step_8: None,
             treat_in_step_6: None,
             access_takes: 1,
             line_takes: 0,
@@ -826,6 +850,7 @@ impl Orin {
             region: None,
             high: None,
             choice: Choice::USUAL,
+            kernels: None,
             netlist: None,
             files: Vec::new(),
             stray_write: None,
@@ -1011,6 +1036,10 @@ impl Board for Orin {
         self.region.as_mut()
     }
 
+    fn kernels(&self) -> Option<Image<'static>> {
+        self.kernels
+    }
+
     fn choice(&self) -> Choice {
         self.choice
     }
@@ -1081,9 +1110,13 @@ impl Board for Orin {
         let line = line.to_string();
         chip.is_step_5 |= line.starts_with("GPU step 5: ");
         chip.is_step_6 |= line.starts_with("GPU step 6: ");
+        chip.is_step_8 |= line.starts_with("GPU step 8: ");
         if line.starts_with("GPU step 7: ") && !chip.is_step_7 {
             chip.is_step_7 = true;
             chip.copy.as_mut().unwrap().begin_graphics();
+            if let Some(programs) = chip.at_step_8.take() {
+                chip.copy.as_mut().unwrap().kernels.programs = programs;
+            }
             if let Some(change) = chip.at_step_7.take() {
                 change(&mut chip);
             }

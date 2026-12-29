@@ -70,6 +70,8 @@ pub mod gicv3;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
 pub mod gpu;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
+mod gpu_kernels;
+#[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
 mod gpu_prepare;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test;
@@ -77,6 +79,8 @@ mod gpu_test;
 mod gpu_test_context;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test_copy;
+#[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
+mod gpu_test_launch;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test_pmu;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]

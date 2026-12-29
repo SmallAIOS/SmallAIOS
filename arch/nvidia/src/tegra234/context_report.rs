@@ -38,6 +38,10 @@ pub(super) enum Reached {
     MarkC1,
     MarkC2,
     Checks,
+    /// Step 8.
+    FirstLaunch,
+    ManyLaunches,
+    LongLaunches,
     Stop,
     After,
 }
@@ -57,6 +61,9 @@ impl Reached {
             Self::MarkC1 => "with the first commands, the host's own mark",
             Self::MarkC2 => "with the second commands, the compute class and a mark",
             Self::Checks => "with the looks after both marks",
+            Self::FirstLaunch => "with the first vector_add",
+            Self::ManyLaunches => "with the 100 launches of vector_add",
+            Self::LongLaunches => "with the 100 launches of write_last",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
         }
@@ -146,12 +153,17 @@ impl<B: Board> Step<'_, '_, B> {
     /// its turns, and may switch the board off.
     pub(super) fn report(&mut self, why: Failure) {
         let part = self.reached.name();
+        let number = self.own.number;
         let board = &mut *self.going.board;
         let _ = board.boundary();
-        board.say(format_args!("Step 7 has failed {part}: {why}"));
+        board.say(format_args!("Step {number} has failed {part}: {why}"));
         let _ = board.boundary();
         // First: what follows may be refused, too.
-        let _ = show_flags(self.window, board, "step 7");
+        let _ = show_flags(
+            self.window,
+            board,
+            if number == 7 { "step 7" } else { "step 8" },
+        );
         if let Some((region, entry)) = self.own.entry {
             self.going.tell(format_args!(
                 "it was writing list {region}, entry {entry}, or what came before it is refused \
@@ -185,6 +197,7 @@ impl<B: Board> Step<'_, '_, B> {
         self.host = host;
         self.group("memory faults", Some, FAULT);
         self.marks(why);
+        self.tell_last_launch();
         show_pmu(self.window, self.going.board, Some(self.pmu));
         show_memory(self.going.board, self.pmu);
     }

@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::cooling_test::has_parts;
 use crate::gpu_test_copy::Host;
+use crate::gpu_test_launch;
 use crate::uart;
 
 /// Whether step 7 is among the steps, and whether it has written something.
@@ -125,7 +126,7 @@ impl Engine {
             0x50_43f0 => 0x8440_7ffe,
             0x40_9800 if begun => self.answer,
             0x40_9818 if begun => self.error,
-            0x40_0700 if begun => 5 * u32::from(self.hangs),
+            0x40_0700 if begun => 5 * u32::from(self.hangs || gpu_test_launch::hangs()),
             0x40_0100 if Host::class_is_refused() => 1 << 20,
             0x40_0110 if Host::class_is_refused() => 4,
             0x41_a100 | 0x40_9100 if begun => 0x60,

@@ -5,7 +5,8 @@
 //! `orin-ga10b-compute-v1`): this file is the board, the steps are there.
 //!
 //! From step 3 on it also needs firmware files and memory of its own, which
-//! `gpu_prepare.rs` gets while UEFI still runs.
+//! `gpu_prepare.rs` gets while UEFI still runs, and from step 8 on our own
+//! kernels: `gpu_kernels.rs`.
 //!
 //! Nothing here touches the GPU unless the file `\gpu\step.txt` beside the
 //! kernel holds a number above 0.
@@ -16,6 +17,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
+use smallaios_arch_nvidia::tegra234::image::Image;
 use smallaios_arch_nvidia::tegra234::region::{High, Ours, Region};
 use smallaios_arch_nvidia::tegra234::steps::{ask_for_power_cut, MAX_LIMIT_FILE};
 use smallaios_arch_nvidia::tegra234::{self, Board, Choice, End, Memory};
@@ -26,7 +28,7 @@ use smallaios_kernel::work_gate::{self, Reason, Work};
 use crate::cooling::{self, counter, frequency};
 use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{CallError, Opened};
-use crate::{boot_uefi, cache, gpu_prepare, gpu_window, heat, platform, tick, uart};
+use crate::{boot_uefi, cache, gpu_kernels, gpu_prepare, gpu_window, heat, platform, tick, uart};
 
 #[cfg(feature = "cooling-test")]
 pub(crate) use crate::gpu_test as hardware;
@@ -143,7 +145,7 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
 /// it had changed the GPU: then the board is switched off. After steps
-/// 5 to 7 it does not return either: closed programs run on the GPU until
+/// 5 to 8 it does not return either: closed programs run on the GPU until
 /// somebody cuts the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
@@ -302,6 +304,10 @@ impl Board for Orin {
 
     fn firmware(&self, name: &str) -> Option<&'static [u8]> {
         gpu_prepare::firmware(name)
+    }
+
+    fn kernels(&self) -> Option<Image<'static>> {
+        gpu_kernels::kernels()
     }
 
     fn now(&mut self) -> u64 {

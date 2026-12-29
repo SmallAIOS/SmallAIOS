@@ -760,6 +760,33 @@ smallaios_kernel::sourced! {
     MOST_LAUNCHES: usize = 248;
     /// Threads of a block: the most that we ask for.
     MOST_THREADS: u32 = 1024;
+    /// What the kernels of step 8 read, and where they write.
+    INPUTS_PLACE: u64 = 0x1006_0000;
+    INPUT_PAGES: u64 = 32;
+    RESULTS_PLACE: u64 = 0x1009_0000;
+    RESULT_PAGES: u64 = 64;
+    /// The mark of launch 1 is this and 1. `write_last` multiplies by the other
+    /// in each round.
+    LAUNCH_MARKS: u32 = 0x5a08_0000;
+    LAST_FACTOR: u32 = 0x9e37_79b1;
+
+    /// Step 8: what the low half of an SM's warp error says.
+    WARP_ERROR_MASK: u32 = 0xffff;
+    WARP_STACK: u32 = 2;
+    WARP_COUNTER_ODD: u32 = 5;
+    WARP_COUNTER_FAR: u32 = 6;
+    WARP_PAIR: u32 = 8;
+    WARP_INSTRUCTION: u32 = 9;
+    WARP_PARAMETER: u32 = 0xb;
+    WARP_REGISTER: u32 = 0xd;
+    WARP_ADDRESS: u32 = 0xe;
+    WARP_ADDRESS_ODD: u32 = 0xf;
+    WARP_SPACE: u32 = 0x10;
+    WARP_BANK: u32 = 0x12;
+    WARP_MEMORY_FAULT: u32 = 0x17;
+    WARP_FORMAT: u32 = 0x18;
+    WARP_LAYOUT: u32 = 0x19;
+    WARP_REFUSED: u32 = 0x20;
 
     /// Step 7: the memory of the first context. Pages of both sets of tables, the
     /// second with one more if the launches are in it, and of what only the

@@ -17,9 +17,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+use crate::cooling::counter;
 use crate::cooling_test::has_parts;
 use crate::gpu_test::change_byte;
 use crate::gpu_test_context;
+use crate::gpu_test_launch;
 use crate::uart;
 
 /// Whether step 6 has made its first change.
@@ -168,6 +170,8 @@ pub struct Host {
     loaded: bool,
     get: u32,
     stage: u32,
+    /// Step 8: where the GPU sees the descriptor of the next launch.
+    descriptor: u64,
     /// Step 7: the graphics engine's runlist.
     graphics: bool,
 }
@@ -184,6 +188,7 @@ impl Host {
             loaded: false,
             get: 0,
             stage: 0,
+            descriptor: 0,
             graphics: false,
         }
     }
@@ -350,7 +355,7 @@ impl Host {
             _ if offset == L + 0x88 => self.submit(value),
             _ if offset == L + 0x98 => {
                 let stays = if self.graphics {
-                    gpu_test_context::wrong("stuck")
+                    gpu_test_context::wrong("stuck") || gpu_test_launch::hangs()
                 } else {
                     wrong("stuck")
                 };
@@ -402,9 +407,11 @@ impl Host {
         assert_eq!(token, if self.graphics { 1 } else { 0x1_0001 });
         assert!(self.enabled);
         self.loaded = true;
-        uart::puts("[test] doorbell ");
-        uart::put_dec(u64::from(self.stage));
-        uart::puts("\n");
+        if !gpu_test_launch::is_quiet() {
+            uart::puts("[test] doorbell ");
+            uart::put_dec(u64::from(self.stage));
+            uart::puts("\n");
+        }
         let put = Self::get(self.user + 0x8c);
         assert_eq!(put, self.stage + 1);
         if wrong("reset") {
@@ -461,14 +468,27 @@ impl Host {
                             last[slot(0x158)] = value;
                             let stays_out = gpu_test_context::wrong("ready")
                                 || gpu_test_context::wrong("hot")
+                                || gpu_test_launch::hangs()
                                 || Self::class_is_refused();
                             if method == 0x168 && !stays_out {
-                                self.mark(u64::from(last[3]) << 32 | u64::from(last[2]), last[0]);
+                                let place = u64::from(last[3]) << 32 | u64::from(last[2]);
+                                self.mark(place, last[0]);
+                                if value == 0 {
+                                    // Four words, with the time.
+                                    let time = counter();
+                                    self.mark(place + 8, time as u32);
+                                    self.mark(place + 12, (time >> 32) as u32);
+                                }
                             }
                             if method == 0x168 && gpu_test_context::wrong("guard") {
                                 // SAFETY: the last byte of the second guard.
                                 unsafe { change_byte(MEMORY[0][1].load(Relaxed) - 1) };
                             }
+                        }
+                        0x2b4 => self.descriptor = u64::from(value) << 8,
+                        0x2c0 => {
+                            assert_eq!(value, 3);
+                            gpu_test_launch::start(self.instance, self.descriptor);
                         }
                         0x110 | 0x21c | 0x2a0 | 0x2a4 | 0x7b0 | 0x7b4 => {}
                         _ => panic!("another method of the compute class"),
