@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use smallaios_kernel::work_gate::Reason;
 
 use super::copy::{Case, Choice};
-use super::copy_simulator::{Copy, C0, EVER, L0, P0};
+use super::copy_simulator::{Copy, Place, C0, EVER, L0, P0};
 use super::copy_tests::{each_of, of_pmu, FENCES, FLAGS};
 use super::first_context_tests::our_files;
 use super::image::{Image, Kind};
@@ -445,6 +445,7 @@ fn results_that_are_not_right_end_the_step() {
                 place_of(*launch)
             ),
         );
+        has_not(board, "was still under way");
         has(board, "stopped after ");
         has_not(board, "NOT stopped");
         has(
@@ -567,7 +568,7 @@ fn an_error_word_that_is_new_ends_the_step() {
     ];
     for word in [
         0x40_0108, 0x40_4000, 0x40_7020, 0x50_2c90, 0x50_4508, 0x50_5d08, 0x50_4730, 0x50_47b0,
-        0x50_4734, 0x50_5fb4, 0x50_57b0, 0x40_9818, 0x40_9c18,
+        0x50_4734, 0x50_5fb4, 0x50_57b0,
     ] {
         cases.extend([
             (1, FIRST, word, 0x40),
@@ -576,6 +577,10 @@ fn an_error_word_that_is_new_ends_the_step() {
         ]);
     }
     cases.push((1, FIRST, 0x40_0100, 1 << 20));
+    cases.push((60, MANY, 0x40_9c18, 1 << 19));
+    // The highest bit of each kind that counts.
+    cases.push((60, MANY, 0x50_4730, 1 << 15));
+    cases.push((60, MANY, 0x50_4734, 1 << 12));
     each_of(&cases, |(launch, part, register, bits)| {
         let result = host(move |host| host.events = vec![(launch + 1, 10, register, bits)]);
         failed(
@@ -583,6 +588,57 @@ fn an_error_word_that_is_new_ends_the_step() {
             &format!("{part}the GPU reports a fault: {register:#08x} "),
         );
     });
+}
+
+/// Bits that name no error, and FECS's error word without an event.
+#[test]
+fn other_bits_of_the_error_words_are_only_told() {
+    let cases = [
+        (0x50_4730, 1 << 16),
+        (0x50_5fb0, 1 << 24),
+        (0x50_4734, 1 << 13),
+        (0x50_5fb4, 1),
+        (0x40_9818, 0x40),
+        (0x40_9c18, 0x40),
+        (0x40_9c18, 1 << 21),
+    ];
+    each_of(&cases, |(register, bits)| {
+        let result = host(move |host| host.events = vec![(61, 10, register, bits)]);
+        passed_with(&result, &format!("NOTE: {register:#08x} "));
+    });
+}
+
+/// The mark has said that the engine was idle, so the bit takes no pass away.
+#[test]
+fn an_engine_that_seems_busy_after_a_mark_is_only_told() {
+    let result = host(|host| host.events = vec![(2, 650, 0x40_0700, 1)]);
+    passed_with(
+        &result,
+        "after the last mark: 0x400700 graphics engine status: 0x",
+    );
+    assert_eq!(text(&result.0).matches("NOTE: still busy 5").count(), 3);
+    // An event in this wait still counts.
+    let result = host(|host| {
+        host.events = vec![(2, 650, 0x40_0700, 1), (2, 200_000, 0x40_0100, 1 << 21)];
+    });
+    failed(
+        &result,
+        &format!("{FIRST}the GPU reports a fault: 0x400100"),
+    );
+}
+
+/// What the chip says of the kind of the saved state is no stray write.
+#[test]
+fn the_kind_of_the_saved_state_may_be_set_while_kernels_run() {
+    let stray = |bits| host(move |host| host.strays = vec![(60, 10, Place::Instance, 0x210, bits)]);
+    passed_with(
+        &stray(8),
+        "NOTE: in the instance block of the channel the bit for the kind",
+    );
+    failed(
+        &stray(0x10),
+        &format!("{MANY}the memory of the context is not right: "),
+    );
 }
 
 /// Before the first launch it is no error of a launch.
@@ -798,6 +854,11 @@ fn the_gate_closes_between_two_launches() {
         );
         let bells = step_8(&result.0).iter().filter(|e| **e == DOORBELL).count();
         assert_eq!(bells, launch - 1);
+        has(
+            &result.0,
+            &format!("the last launch is number {launch} of 201. "),
+        );
+        has(&result.0, "its doorbell was not rung, ");
         has(&result.0, "stopped after ");
         has_not(&result.0, "NOT stopped");
         // And when all work must stop.
@@ -809,6 +870,18 @@ fn the_gate_closes_between_two_launches() {
     let time = doorbell(&good, 201) + 40_000;
     let result = go(|board| board.stop_at = Some((time, Reason::FanStopped)));
     assert_eq!(result.1, Err(UNKNOWN));
+    has_not(&result.0, "its doorbell was not rung");
+    // While one runs.
+    let time = doorbell(&good, 57) + 20_000;
+    let result = go(|board| {
+        board.stop_at = Some((time, Reason::TooHot));
+        board.chip.borrow_mut().at_step_7 = Some(Box::new(|chip: &mut Chip| {
+            let kernels = &mut chip.copy.as_mut().unwrap().kernels;
+            kernels.faults = vec![(56, Fault::NeverEnds)];
+        }));
+    });
+    failed(&result, &format!("{MANY}told to stop: the chip is too hot"));
+    has(&result.0, "it was still under way when the step ended for");
 }
 
 #[test]
@@ -865,9 +938,7 @@ fn only_these_registers_must_answer() {
         0x7_0000,
         0x7_0010,
         0x40_0100,
-        0x40_0700,
         0x40_9100,
-        0x40_9818,
         0x40_9c18,
         0x41_a100,
         L0 + 0x8c,
@@ -880,7 +951,7 @@ fn only_these_registers_must_answer() {
     assert!(must.iter().all(|o| all.contains(o)), "{all:x?}");
     let is_needed = |o: &u32| must.contains(o) || FENCES.contains(o) || FLAGS.contains(o);
     let may_be_silent = all.iter().filter(|o| !is_needed(o)).count();
-    assert_eq!(may_be_silent, 28, "{all:x?}");
+    assert_eq!(may_be_silent, 30, "{all:x?}");
     each_of(&all, |offset| {
         let result = kernels(move |kernels| kernels.silent = vec![offset]);
         if !is_needed(&offset) {

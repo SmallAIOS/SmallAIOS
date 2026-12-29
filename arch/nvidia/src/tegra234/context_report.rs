@@ -197,7 +197,7 @@ impl<B: Board> Step<'_, '_, B> {
         self.host = host;
         self.group("memory faults", Some, FAULT);
         self.marks(why);
-        self.tell_last_launch();
+        self.tell_last_launch(why);
         show_pmu(self.window, self.going.board, Some(self.pmu));
         show_memory(self.going.board, self.pmu);
     }

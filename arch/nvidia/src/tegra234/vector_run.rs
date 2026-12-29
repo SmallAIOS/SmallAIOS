@@ -40,13 +40,15 @@ const LAUNCHES_PER_LINE: usize = 25;
 /// How many looks for a mark come between two looks at what may have gone wrong.
 const LOOKS_PER_TROUBLE: u32 = 10;
 
-/// The error words of the SMs, two for each. In step 8 one that was 0 before the
-/// first launch must stay 0.
-const SM_WORDS: [Register; 4] = [
-    regs::WARP_ERROR_0,
-    regs::WARP_ERROR_1,
-    regs::SM_ERROR_0,
-    regs::SM_ERROR_1,
+/// The error words of the SMs, two for each, and the bits that name an error:
+/// of the first the low half, and of the second those that the SM is told to
+/// report. If none of these was set before the first launch, none may be later.
+/// The other bits are only told.
+const SM_WORDS: [(Register, u32); 4] = [
+    (regs::WARP_ERROR_0, regs::WARP_ERROR_MASK),
+    (regs::WARP_ERROR_1, regs::WARP_ERROR_MASK),
+    (regs::SM_ERROR_0, regs::SM_ERRORS_MORE),
+    (regs::SM_ERROR_1, regs::SM_ERRORS_MORE),
 ];
 const TPCS: usize = regs::TPC_COUNT as usize;
 
@@ -305,14 +307,16 @@ impl<B: Board> Step<'_, '_, B> {
         let entries = ready.launch.entries();
         memory.fill_ring_up_to(entries).ok_or(NO_MEMORY)?;
         self.going.board.clean_and_invalidate(line);
-        self.window.ring(submitted)
+        self.window.ring(submitted)?;
+        self.own.rung += 1;
+        Ok(())
     }
 
     /// The SMs' words before the first launch.
     #[inline(never)]
     fn first_sm_words(&mut self) -> Result<(), Failure> {
         self.pmu.settle(self.window, self.going)?;
-        for (kind, word) in SM_WORDS.into_iter().enumerate() {
+        for (kind, (word, _)) in SM_WORDS.into_iter().enumerate() {
             for (tpc, register) in (0..regs::TPC_COUNT).map_while(|t| word.row(t)).enumerate() {
                 let value = self.ask(register)?;
                 self.own.sm_words.0[kind][tpc] = value;
@@ -321,18 +325,18 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(())
     }
 
-    /// A word of an SM that was 0 before the first launch must still be 0.
+    /// An SM that had no error before the first launch must still have none.
     #[inline(never)]
     fn judge_sm_words(&mut self) -> Result<(), Failure> {
         self.pmu.settle(self.window, self.going)?;
-        for (kind, word) in SM_WORDS.into_iter().enumerate() {
+        for (kind, (word, errors)) in SM_WORDS.into_iter().enumerate() {
             for (tpc, register) in (0..regs::TPC_COUNT).map_while(|t| word.row(t)).enumerate() {
                 let Some(first) = self.own.sm_words.0[kind][tpc] else {
                     continue;
                 };
                 match self.ask(register)? {
                     None => self.own.sm_words.0[kind][tpc] = None,
-                    Some(now) if now != 0 && first == 0 => {
+                    Some(now) if now & errors != 0 && first & errors == 0 => {
                         return Err(Failure::Event(register, now));
                     }
                     Some(_) => {}
@@ -347,7 +351,7 @@ impl<B: Board> Step<'_, '_, B> {
     #[inline(never)]
     fn after_part(&mut self, name: &str, times: &Times, first: usize) -> Result<(), Failure> {
         self.serve()?;
-        self.until_idle(regs::GR_BUSY)?;
+        self.tell_whether_idle("the last mark")?;
         self.judge_sm_words()?;
         self.engine_is_well()?;
         self.new_error_words()?;
@@ -475,14 +479,16 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(())
     }
 
-    /// For the report: the last launch, as far as its memory says something.
-    pub(super) fn tell_last_launch(&mut self) {
+    /// For the report: the last launch, as far as its memory says something, and
+    /// whether it had its time.
+    pub(super) fn tell_last_launch(&mut self, why: Failure) {
         let Some(begun) = self.own.vector.as_ref().map(|vector| vector.begun()) else {
             return;
         };
         let Some(launch) = begun.checked_sub(1) else {
             return;
         };
+        let is_rung = self.own.rung == begun;
         let which = regs::LAUNCH_ENTRY + launch;
         let board = &mut *self.going.board;
         let mark = self.memory.as_ref().map(|memory| {
@@ -499,6 +505,17 @@ impl<B: Board> Step<'_, '_, B> {
             mark.unwrap_or(0),
             number(launch)
         ));
+        if !is_rung {
+            self.going.tell(format_args!(
+                "its doorbell was not rung, so there can be neither mark nor results"
+            ));
+        } else if mark != Some(number(launch))
+            && !matches!(why, Failure::Launch(..) | Failure::Event(..))
+        {
+            self.going.tell(format_args!(
+                "it was still under way when the step ended for another reason"
+            ));
+        }
         if let Some((place, [a, b, c, d], [e, f, g, h])) = last {
             self.going.tell(format_args!(
                 "its first results, at GPU address {place:#x}: {a:#010x} {b:#010x} {c:#010x} \

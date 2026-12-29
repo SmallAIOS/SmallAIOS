@@ -87,6 +87,8 @@ pub(super) struct Own {
     /// and the error words of the SMs.
     pub kernels: Option<Box<Image<'static>>>,
     pub vector: Option<Box<Vector>>,
+    /// Launches whose doorbell was rung.
+    pub rung: usize,
     pub sm_words: SmWords,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
@@ -141,6 +143,7 @@ pub(super) fn compute<B: Board>(
         number: *number,
         kernels: kernels.map(Box::new),
         vector: None,
+        rung: 0,
         sm_words: SmWords::NONE,
         times: [0; 7],
     };
@@ -245,7 +248,7 @@ impl<B: Board> Step<'_, '_, B> {
             self.tell(&[regs::FECS_NO_CONTEXT])?;
         }
         self.reached = Reached::Checks;
-        self.tell_whether_idle()?;
+        self.tell_whether_idle("mark C2")?;
         self.engine_is_well()?;
         self.new_error_words()?;
         self.tell(&[regs::GR_CLASS_ERROR, regs::FE_ERROR_INFO])?;
@@ -259,15 +262,19 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(())
     }
 
-    /// Mark C2 comes only once the engine was idle, so this proves nothing more.
+    /// Mark C2, and the mark of a launch, come only once the engine was idle, so
+    /// this proves nothing more after them.
     /// And by NVIDIA's driver the bit can say "busy" for no reason when no
     /// context is loaded, which may be so by now. So it is waited for, and what
     /// it says is only told.
     #[inline(never)]
-    fn tell_whether_idle(&mut self) -> Result<(), Failure> {
+    pub(super) fn tell_whether_idle(&mut self, mark: &str) -> Result<(), Failure> {
         // From here on a flag is this register's.
         self.pmu.settle(self.window, self.going)?;
         let register = regs::GR_STATUS;
+        if self.is_silent(register) {
+            return Ok(());
+        }
         let (mut last, mut answer, mut errors) = (0, None, 0);
         let ended = self.wait(regs::LIST_MS, |step| {
             last = step.window.read_unjudged(register)?;
@@ -284,7 +291,7 @@ impl<B: Board> Step<'_, '_, B> {
             return Ok(());
         }
         self.going.tell(format_args!(
-            "NOTE: still busy {} us after mark C2: {}. The mark says that it was idle",
+            "NOTE: still busy {} us after {mark}: {}. The mark says that it was idle",
             ended.took,
             Explained(register, value)
         ));

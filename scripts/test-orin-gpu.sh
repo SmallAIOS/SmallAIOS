@@ -940,7 +940,7 @@ expect vector-good "${vector_start[@]}" "${next}ring the doorbell for vector_add
     'OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared. Error words not seen: 0' \
     'guard bands unchanged' 'GPU step 8 of 8 done' 'Now the GPU is watched for 12 s' \
     'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
-    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|NOTE: (the chip|it does)|instead of'
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|NOTE: (the chip|it does)|instead of|Going on|still busy|does not answer'
 no_kernels() { # <name> <reason>
     expect vector-$1 'Step limit 8, from' "${next}Reading our kernels" "$2" \
         'NOTE: without our kernels nothing beyond step 7 is done: step limit 7 instead of 8' \
@@ -966,7 +966,9 @@ vector_fails late-result 'launch 57: the kernel ended after its report: at the f
     ' stopped after'
 expect vector-late-result 'the late result is there' 'has failed'
 vector_fails hang 'launch 57: its mark did not come in 1000 ms' 'NOT stopped after'
-vector_fails hot 'told to stop: the chip is too hot' 'NOT stopped after'
+vector_fails hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
+    'NOT stopped after'
+expect vector-hang '!still under way|doorbell was not rung'
 
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
