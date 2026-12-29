@@ -63,8 +63,9 @@ No signed firmware, no GPU memory access.
 - [x] 7.1 Make the Rust kernel crate with the wrappers for shared memory, barrier and fused multiply-add, and `vectorAdd`; verify on the build PC's GPU (`sm_86`) against the CPU
 - [x] 7.2 Write the kernel build script: Rust to PTX, `ptxas` to image, manifest; verify two clean builds give the same checksum, a wrong version of either tool is refused, and PTX with a call, or with another number of barriers than declared, is refused
 - [x] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header. (`image.rs`, `launch.rs`, `launch_walk.rs`. The test of our real image is run by hand, since no image may be in the repository. A kernel with shared memory is refused at the launch until its sizes in the descriptor have a source: before step 9)
-- [ ] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests. (Done on the PC: the commands, `launch_commands.rs`, and the CPU's half, `finish.rs`, behind a trait. Open: that trait on the window, with the limits of step 8 and a test in the simulator, once step 7's channel is there)
-- [ ] 7.5 On the board, attended: `vectorAdd`, then the long kernel that writes last; verify all results over 100 launches
+- [x] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests. (The commands are in `launch_commands.rs`, the CPU's half in `finish.rs`, and on the window, with the limits of step 8, in `vector_run.rs`. The simulator refuses another order)
+- [x] 7.4a Write step 8 as design decision 23 has it: kernels from the stick, 201 launches, all results compared; verify on the PC and in QEMU with wrong, late and missing results, a kernel that never ends, writes beside the results, error answers and silent registers
+- [ ] 7.5 On the board, attended, in one visit with two cold starts: step limit 7, and only if that log is good step limit 8, by the visit sheet; verify all results of 1 + 100 launches of `vector_add` and 100 of `write_last`
 - [ ] 7.6 On the board, attended: the endless kernel; verify it stops within 10 seconds and `vectorAdd` works afterwards, or record that it does not and that the board switched off
 
 ## 8. Matrix product: step 9

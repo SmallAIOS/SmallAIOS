@@ -551,7 +551,7 @@ sync && umount "$STICK"
 
 `step.txt` is the switch. Without it, or with anything but a permitted number in
 it, the GPU stays untouched. `0`: untouched. `1`: ask the power controller, read
-no GPU register. `2`: all of this sheet. `3`, `4` and `5`: also the next ones.
+no GPU register. `2`: all of this sheet. `3` to `8`: also the next ones, each with a sheet of its own below.
 
 ### Step 0, in L4T
 
@@ -1298,6 +1298,116 @@ out of NVIDIA's files.
 
 ---
 
+## Our first kernels: the visit sheet for step 8
+
+For step 8 of OpenSpec `orin-ga10b-compute-v1`. On the channel of step 7 the
+kernel starts programs of our own on the GPU: `vector_add` once, then 100 times,
+then `write_last` 100 times. After each launch it compares all 1024 results with
+its own. **It has not run on a board yet.**
+
+**One visit, two boots, each from a cold start.** The first has step limit 7 and
+the sheet above. The second has step limit 8, and it needs a go.
+
+The terms of the sheets for steps 4 and 5 apply in full. **A person stays at the
+board all the time,** with the plug in reach.
+
+> **A kernel that hangs cannot be stopped.** The kernel tries once to take the
+> channel off and then switches the board off. If the board does not go off, or
+> `[power] STILL ON` appears, **cut the power at once.**
+
+### Prepare the stick on the PC
+
+The same eleven files as before, the new kernel, and two small files of our own,
+made on this PC. They are not in the repository and must not be passed on.
+
+```bash
+just build-kernel-uefi-gpu
+just gpu-kernels
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+cp build/gpu-kernels/kernels-sm_87.cubin \
+   build/gpu-kernels/kernels-sm_87.manifest "$STICK/gpu/"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+echo 7 > "$STICK/gpu/step.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt" "$STICK/gpu/probe.txt"
+sync && umount "$STICK"
+```
+
+`sm_87`, not `sm_86`: that one is for the PC's GPU.
+
+### Boot 1: step limit 7
+
+By the sheet above. When the board asks for it, cut the power.
+
+**Then the log is read, before anything else.** Boot 2 needs all of these:
+
+- `GPU step 7 of 7 done`, and the watch to its end.
+- `THE COMPUTE CONTEXT WORKS … Error words not seen: 0`.
+- No `NOTE:` that nobody can explain.
+- The person who reads the log says "go". **No answer means no boot 2.**
+
+### Boot 2: step limit 8
+
+On the PC, or on any machine that can write the stick:
+
+```bash
+echo 8 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
+```
+
+**Ten seconds without power,** then stick in, log running, plug in.
+
+Before `Calling ExitBootServices` there must be `Step limit 8` and `Our kernels: …
+checksum and shape right`. With `step limit 7 instead of 8` something is wrong with
+the two files: the line before says what. The board then repeats step 7, which is
+harmless and tells nothing new: cut the power, put it right, start again.
+
+Up to `mark C2 is there` everything is as in boot 1. Then:
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 7 of 8 done. Its channel stays for step 8 …` | |
+| `[gpu]  GPU step 8: our first kernels, 201 launches, one at a time …` | It begins |
+| `>> [gpu]  ring the doorbell 0xbb0090 for launch 1 of 201 …` | **The first program of ours on this GPU** |
+| `[gpu]  vector_add, the first time: 1 of 1 right. From doorbell to mark … us …` | **It has computed.** Note the time |
+| `>> [gpu]  ring the doorbell for vector_add, launches 1 to 25 of 100`, and so on | A line for every 25 launches |
+| `[gpu]  vector_add, 100 times: 100 of 100 right …` | Note the times |
+| `[gpu]  write_last did 1000 rounds in at most … us. The next ones do …` | Note both. The next ones take about 20 ms each |
+| `[gpu]  write_last, the 99 long ones: 99 of 99 right …` | Note the times |
+| `[gpu]  the clock in their reports: …` | Note both |
+| `[gpu]  NOTE: the chip has written to … descriptors, in words that we leave at 0: …` | A finding, not a failure |
+| `[gpu]  the channel is off after … us`, and the lines of the last look | As in boot 1 |
+| `[gpu]  OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared …` | **Passed** |
+| `[gpu]  guard bands unchanged`, `[gpu]  GPU step 8 of 8 done` | **Leave the power on** |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As before |
+| `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it** |
+| `[gpu]  Step 8 has failed …: …` | Which part, which launch, and the reason. Then the report |
+| `[gpu]  the last launch is number … of 201. Its mark: …`, `its first results …` | **Note them** |
+| `[gpu]  GPU step 8 of 8 FAILED: …` | The power goes off within a few seconds |
+
+Step 8 should take about five seconds, 30 at most. `temp_c` should rise by a few
+degrees at most.
+
+### What a failure points to
+
+The first line that fits counts, and only one thing changes between two runs.
+
+| Seen | Most likely | Next |
+|---|---|---|
+| `its mark did not come`, and an SM warp error | Its text says what: an address, a register, an instruction | The parameters, the tables, or the number of registers |
+| `its mark did not come`, no error, the engine busy | The settings for shared memory in the launch descriptor | One of them |
+| `its mark is there, and no result` | The kernel's constant bank, or it was never started | The offsets of its parameters |
+| `… of 1024 results are wrong` | Which numbers: a block of 256 is one group of threads | The first number and both values |
+| `the kernel ended after its report` | The wait for the kernel's end | The order of the report |
+| `its results were right at first and are not any more` | Another launch, or a cache written late | Which place |
+| `the memory beside the results changed`, `the launch's …` | A wrong address, or the chip's own use | **No further run** before the cause is known |
+| `no new work is accepted`, `told to stop` | The temperature or the fan | Its reason |
+| Only the stop fails | As in step 7 | Not needed for the kernels |
+
+**Do not repeat a failed step 8.** Set `step.txt` to `0` and bring back the whole
+serial log.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -1315,7 +1425,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No computing on the GPU (only the visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No model on the GPU (only the visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

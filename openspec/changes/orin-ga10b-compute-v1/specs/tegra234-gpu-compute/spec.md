@@ -194,15 +194,45 @@ The kernel SHALL accept only GPU kernel images of the one format version it know
 - **WHEN** an image was made by a compiler with another format version
 - **THEN** it is refused and serial shows both versions
 
+#### Scenario: No usable image on the stick
+- **WHEN** the step file permits step 8 and the image or its manifest is missing, too large, damaged, or lacks one of the kernels that the step runs
+- **THEN** the step limit falls to 7, serial says why, and steps 1 to 7 run as without a request for step 8
+
 ### Requirement: A result counts only when it is in memory
-A launch SHALL count as finished only when the GPU kernel has ended and its writes are visible to the CPU.
+A launch SHALL count as finished only when the GPU kernel has ended and its writes are visible to the CPU. Before a launch, the place for its results SHALL hold other values than the right ones. In step 8 every number of every launch SHALL be compared with the CPU's.
 
 #### Scenario: Long kernel that writes last
 - **WHEN** a kernel writes its result at the very end of a long run
 - **THEN** the CPU never sees the launch as finished with an old value in the buffer
 
+#### Scenario: Result that comes after the report
+- **WHEN** a result is wrong at the first look and right a moment later
+- **THEN** the step fails, and serial says that the kernel ended after its report
+
+#### Scenario: One wrong number
+- **WHEN** one of the 1024 numbers of any launch differs in one bit
+- **THEN** the step fails, no further launch starts, and serial names the launch, the number, and both values
+
+### Requirement: Kernels change nothing but their results
+After each part of step 8 and at its end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure. In a descriptor, words that the kernel leaves at 0 MAY change, and that SHALL be told.
+
+#### Scenario: Write beside the results
+- **WHEN** a byte between two results has changed
+- **THEN** the step fails, although all results are right
+
+### Requirement: Error words of the shader units count when they are new
+An error word of a shader unit that was 0 before the first launch and is not any more SHALL be a failure also when all results are right. One that does not answer SHALL be counted on serial and SHALL NOT be a failure.
+
+#### Scenario: New error word with right results
+- **WHEN** all results of a part are right and the error word of a shader unit is not 0 any more
+- **THEN** the step fails with that word
+
+#### Scenario: Shader unit does not answer
+- **WHEN** the error word of a shader unit gives only error answers
+- **THEN** the step passes, and the last line says how many words were not seen
+
 ### Requirement: Launches obey the temperature rules
-Each launch SHALL hold a permit from the work gate, and the gate SHALL be asked between launches. One launch SHALL be planned to take at most 1 second, and no second one SHALL run at the same time. Work told to stop SHALL end within 10 seconds, or the board switches off. GPU core clocks SHALL stay at or below 408 MHz until the matrix product test has passed on the board, and SHALL never be requested above 918 MHz.
+Each launch SHALL hold a permit from the work gate, and the gate SHALL be asked between launches. One launch SHALL be planned to take at most 1 second, and no second one SHALL run at the same time. Work told to stop SHALL end within 10 seconds, or the board switches off. Step 8 SHALL take at most 30 seconds in all. GPU core clocks SHALL stay at or below 408 MHz until the matrix product test has passed on the board, and SHALL never be requested above 918 MHz.
 
 #### Scenario: Chip gets too hot
 - **WHEN** the monitor orders work to stop during a run
