@@ -743,7 +743,8 @@ minutes. Steps 1 to 3 run as before. Then the kernel starts the first closed
 program on this board: NVIDIA's signed loader, called ACR. It copies three more
 signed programs into the protected memory and checks them. We start none of
 those; whether the loader starts the one for the PMU is not known, and the line
-`PMU after ACR` is there to show it. **This step has not run on a board yet.**
+`PMU after ACR` is there to show it. **It passed
+on an Orin NX 16 GB with firmware 36.4.7 on 2026-12-29.**
 
 The terms of the first sheet apply in full: **this step runs NVIDIA's firmware.**
 It is your own copy, unmodified, under the licence of your L4T release, and not

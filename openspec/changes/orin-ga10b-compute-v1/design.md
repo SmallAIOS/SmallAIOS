@@ -248,6 +248,8 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **Is the PMU's program running after a pass?** The sources disagree (`sources.md`, "The PMU after ACR"). So after ACR has halted the kernel reads the PMU's core, boot ROM result and state again and prints them. If one differs from before the start, serial says `THE PMU IS NOT AS BEFORE`. That is no failure, but then closed code may be running that nobody has given its arguments, and guards and image are not looked at again. *Until the owner decides otherwise,* the person at the board cuts the power right after `done` in that case, and does not let it run on.
 
+**Seen on the board, 2026-12-29:** ACR does not start it. The core stayed halted and the boot ROM without a result; only the state's bit 12, "memories being cleared", went away. Bit 12 alone is therefore no sign of a running program, and the note is to look at the core and the boot ROM's result only.
+
 **Not after an unclean step 3.** Step 3 passes over a ring fault that the reset may have left, and says `NOT A CLEAN PASS`. Somebody has to look at that before closed code runs, and within one boot nobody can. So step 4 changes nothing, prints its report, and the board switches off.
 
 **An error answer is never a result.** While a core runs or is locked, its registers may read 0xbadfxxxx, whose last bits can look like "passed" or "halted". The wait counts such answers as "not yet", never looks at a bit of them, and prints how many there were. It looks once more after its limit and calls that value late. A failure word that was there before the start is believed only at the limit; a pass that was there before the start ends the step.

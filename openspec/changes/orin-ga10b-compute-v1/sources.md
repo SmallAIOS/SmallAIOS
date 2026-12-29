@@ -264,7 +264,7 @@ Plain addresses, not shifted and without extra bits (`acr/nvgpu_acr_interface.h:
 
 ## GPU registers, step 4
 
-Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose; NVIDIA's own is beside it. Our board has not run this step. "both" are the two projects, on Nano boards. No register of the PMU is written, and none of clocks, fuses or voltage.
+Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose; NVIDIA's own is beside it. What our board answered is in "Seen in the first run" below. "both" are the two projects, on Nano boards. No register of the PMU is written, and none of clocks, fuses or voltage.
 
 | Constant | Value | Primary | Also | In code |
 |---|---|---|---|---|
@@ -296,6 +296,25 @@ Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose; NV
 | Only for the report: GSP bus error | 0x110168 address, 0x11016c state, valid if bit 31 is set | `hw/hw_pgsp_ga10b.h:171` to `:175` | | `GSP_BUS_ERROR_ADDRESS` 0x110168, `GSP_BUS_ERROR_STATE` 0x11016c, `ERROR_VALID_BIT` 31 |
 | Only for the report: memory fault | address 0x100e4c, 0x100e50; source 0x100e54, 0x100e58, engine in the bits 0x1ff; information 0x100e5c, valid if bit 31 is set; state 0x100e60 | `hw/hw_fb_ga10b.h:228` to `:260` | | `FAULT_ADDRESS_LOW` 0x100e4c, `FAULT_ADDRESS_HIGH` 0x100e50, `FAULT_SOURCE_LOW` 0x100e54, `FAULT_SOURCE_HIGH` 0x100e58, `FAULT_ENGINE_MASK` 0x1ff, `FAULT_INFO` 0x100e5c, `FAULT_STATE` 0x100e60 |
 | Only for the report: cache settings, time stamp control. NVIDIA writes both before ACR, we do not | 0x17e39c, 0xcc8c | `hw/hw_ltc_ga10b.h:343`; `hw/hw_smcarb_ga10b.h:85` | | `CACHE_SETTINGS` 0x17e39c, `TIME_STAMPS` 0xcc8c |
+
+**Seen in the first run,** 2026-12-29, Orin NX 16 GB with firmware 36.4.7, from a cold start. It passed at the first try.
+
+| What | Value |
+|---|---|
+| GSP: RISC-V core, no falcon core | 1, 1 |
+| GSP before our reset: state, core, boot ROM | 0x1b733, 0x10, 0: halted, never started, not locked, bit 12 set |
+| GSP after our reset: state | 0x1a733, bit 12 clear after 103 µs |
+| Its memories | 65536 bytes for code, 65536 for data, no errors |
+| Boot ROM | 0x3, pass, 1106 µs after the start |
+| ACR | halted 18.4 ms after that, with the memory at 204 MHz and the GPC at 306 MHz |
+| Mailboxes | 0 and 0x2. The second still holds the high half of our address |
+| Error flags left by ACR; memory errors; PMU bus error | none; none; 0 |
+| How the GSP reaches memory, 0x110600 to 0x110610 | 0xbadf5620: closed to us after ACR. Our reads set bit 2 of the bus errors, which the kernel cleared |
+| PMU before: reset, state, core, boot ROM | 0, 0x1b733, 0x10, 0 |
+| PMU after: state, core, boot ROM | 0x1a733, 0x10, 0 |
+| Our copy of the image, the 4 MiB behind it, the guards | unchanged |
+
+So ACR did **not** start the PMU's program: its core is halted as before and its boot ROM has no result. Only bit 12 of its state went away, "memories being cleared". That ACR reset the PMU, and so had them cleared, is inferred.
 
 **The PMU before ACR.** NVIDIA's driver does nothing to it on this path. `nvgpu_pmu_early_init` (`common/pmu/pmu.c:234`) only sets up memory of the driver. The reset, `nvgpu_pmu_reset` (`common/pmu/pmu.c:175`), writes 0x10a3c0 and is reached from two places: the start of an unsigned PMU program (`common/pmu/fw/fw_ns_bootstrap.c:59`), and the start of a signed one on discrete GPUs, after ACR (`common/pmu/pmu_rtos_init.c:388`). So no source asks for a write to the PMU before ACR, and ours has none. NVIDIA takes for granted that the PMU is out of reset and does not say so. We look, and do not start ACR if it is not.
 
