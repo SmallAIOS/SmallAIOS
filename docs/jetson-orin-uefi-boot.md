@@ -954,9 +954,8 @@ and a few bytes of its messages; nothing out of NVIDIA's files.
 
 For step 6 of OpenSpec `orin-ga10b-compute-v1`. Steps 1 to 5 run as before. Then
 one of the GPU's own copy engines copies 64 KiB from one place in our memory to
-another. It is the first time that the GPU itself follows our commands. **It has
-not run on a board yet,** and nobody has reported a copy with exactly these
-settings.
+another. It is the first time that the GPU itself follows our commands. **All
+three cases passed on an Orin NX on 2026-12-29.**
 
 There are three questions, and **each needs a boot of its own from a cold start,**
 about eight minutes each:

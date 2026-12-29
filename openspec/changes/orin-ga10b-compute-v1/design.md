@@ -342,6 +342,16 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 *What no kernel can fence:* the programs run with the rights that their signature gives them, as under Linux. This is the first step after which that goes on until the power is off.
 
 ### 20. Step 6 makes one copy, with nothing but our own addresses
+
+**On the board,** 2026-12-29, image `f39c4766…`, commit 53d2715d, launch form 1, three cold starts, each passed at the first try:
+
+| Case | Mark A | Mark B | Stop | Result |
+|---|---|---|---|---|
+| 1, low memory | 103 us | 103 us | 7 us | all 65536 bytes right |
+| 2, source not cleaned | 103 us | 102 us | 7 us | all right, so **not decided**: the GPU sees the CPU's caches, or they were written out in time. Cleaning stays |
+| 3, source at 0x45df55000 and up | 103 us | 102 us | 6 us | all right: the GPU reads above 0x280000000 |
+
+Copy engine 2 was taken, on the runlist at 0xc00400 with its channel table at 0xc22000. The guards and the 4 MiB behind were unchanged in every look, the 120 s of each watch were quiet, and it was 38.3 °C at most. In case 3 the probe of decision 21 followed: all 140 registers answered. Several "error words" are not zero when all is well (0x404000, 0x404490, 0x404600, 0x405840, 0x405a14, 0x406018 and 0x408030 read 0x80000000, 0x4041b0 reads 0x00200000), so no rule may demand zero there.
 **The engine.** A copy engine from instance 2 on, with a runlist of its own, chosen from the device table. The two others share the graphics engine's runlist and would need FECS. All copy engines go through reset together, as NVIDIA does; the graphics engine's bit stays, and the code cannot write a value without it.
 
 **The channel** is not privileged, and its commands hold only virtual addresses, so the page tables of decision 9 are the fence. Five things are named to the chip by their address in memory all the same: the runlist, the instance block, the channel's own page, BAR2's instance block, and the page tables themselves. A second reader (`channel_walk.rs`) looks at every word of them where it lies in memory, decodes the commands, and states the format in decimal without the builder's constants. Only what it returns can be given to the chip. The source can only be read by the GPU.
