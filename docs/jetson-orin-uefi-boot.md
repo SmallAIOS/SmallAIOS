@@ -1334,6 +1334,14 @@ sync && umount "$STICK"
 
 `sm_87`, not `sm_86`: that one is for the PC's GPU.
 
+Then let the kernel's own parser read the image on the PC. A refusal costs a minute
+here and a visit at the board:
+
+```bash
+ORIN_GPU_KERNELS="$PWD/build/gpu-kernels" cargo test -p smallaios-arch-nvidia \
+  --features tegra234 -- --ignored the_image_of_this_pc
+```
+
 ### Boot 1: step limit 7
 
 By the sheet above. When the board asks for it, cut the power.
@@ -1341,7 +1349,9 @@ By the sheet above. When the board asks for it, cut the power.
 **Then the log is read, before anything else.** Boot 2 needs all of these:
 
 - `GPU step 7 of 7 done`, and the watch to its end.
-- `THE COMPUTE CONTEXT WORKS … Error words not seen: 0`.
+- `THE COMPUTE CONTEXT WORKS … Error words not seen: 0`, and no line `NOTE: SM warp
+  error …` or `NOTE: SM global error … does not answer`. Step 8 would pass without
+  these words, but nobody would see an error that leaves the results alone.
 - No `NOTE:` that nobody can explain.
 - The person who reads the log says "go". **No answer means no boot 2.**
 
@@ -1357,11 +1367,20 @@ sync && umount "$STICK"
 **Ten seconds without power,** then stick in, log running, plug in.
 
 Before `Calling ExitBootServices` there must be `Step limit 8` and `Our kernels: …
-checksum and shape right`. With `step limit 7 instead of 8` something is wrong with
-the two files: the line before says what. The board then repeats step 7, which is
-harmless and tells nothing new: cut the power, put it right, start again.
+checksum and shape right`. Another line there says that step 8 will not run. Nothing
+is lost then, only the earlier steps would run.
 
-Up to `mark C2 is there` everything is as in boot 1. Then:
+| Line | What is wrong on the stick |
+|---|---|
+| `… step limit 7 instead of 8` | One of the two files of our kernels is missing or is not the right one. The line before says what |
+| `… step limit 6 instead of 8` | `copy.txt` asks for case 2 or 3. Remove it |
+| `… step limit 5 instead of 8` | `copy.txt` or `launch.txt` cannot be read, or says something that it may not. Remove both |
+| `… step limit 2 instead of 8` | A firmware file is missing or is not the right one, or there was no room in memory. The line begins with its name |
+
+Cut the power, put the files right and start again. That is safe at any line.
+
+Up to `mark C2 is there` everything is as in boot 1. C1 still means only that the
+channel runs, and C2 that the compute class was selected. Then:
 
 | Line | Meaning |
 |---|---|
@@ -1374,6 +1393,8 @@ Up to `mark C2 is there` everything is as in boot 1. Then:
 | `[gpu]  write_last did 1000 rounds in at most … us. The next ones do …` | Note both. The next ones take about 20 ms each |
 | `[gpu]  write_last, the 99 long ones: 99 of 99 right …` | Note the times |
 | `[gpu]  the clock in their reports: …` | Note both |
+| `[gpu]  NOTE: still busy … us after the last mark …` | A finding, not a failure. The marks and the results count |
+| `[gpu]  NOTE: … SM warp error …`, `NOTE: … SM global error …` | Only bits that name no error, or an old error. A new one ends the step |
 | `[gpu]  NOTE: the chip has written to … descriptors, in words that we leave at 0: …` | A finding, not a failure |
 | `[gpu]  the channel is off after … us`, and the lines of the last look | As in boot 1 |
 | `[gpu]  OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared …` | **Passed** |
@@ -1382,17 +1403,21 @@ Up to `mark C2 is there` everything is as in boot 1. Then:
 | `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it** |
 | `[gpu]  Step 8 has failed …: …` | Which part, which launch, and the reason. Then the report |
 | `[gpu]  the last launch is number … of 201. Its mark: …`, `its first results …` | **Note them** |
+| `[gpu]  its doorbell was not rung …`, `it was still under way when the step ended for another reason` | Then mark and results of that launch say nothing |
 | `[gpu]  GPU step 8 of 8 FAILED: …` | The power goes off within a few seconds |
 
-Step 8 should take about five seconds, 30 at most. `temp_c` should rise by a few
+Step 8 should take three to ten seconds, 30 at most: the 99 long launches alone take
+two, and it prints about 40 lines. `temp_c` should rise by a few
 degrees at most.
 
 ### What a failure points to
 
 The first line that fits counts, and only one thing changes between two runs.
+`Step 7 has failed …` can come here, too: then the table on its sheet counts.
 
 | Seen | Most likely | Next |
 |---|---|---|
+| A refused write (`flags left by step 8` are not 0) | The doorbell or a flush | The address that the report shows. There may be none, as on the sheet for step 7. Then the last `>>` line and the number of the launch count |
 | `its mark did not come`, and an SM warp error | Its text says what: an address, a register, an instruction | The parameters, the tables, or the number of registers |
 | `its mark did not come`, no error, the engine busy | The settings for shared memory in the launch descriptor | One of them |
 | `its mark is there, and no result` | The kernel's constant bank, or it was never started | The offsets of its parameters |

@@ -221,11 +221,15 @@ After each part of step 8 and at its end, the kernel SHALL look at the code, the
 - **THEN** the step fails, although all results are right
 
 ### Requirement: Error words of the shader units count when they are new
-An error word of a shader unit that was 0 before the first launch and is not any more SHALL be a failure also when all results are right. One that does not answer SHALL be counted on serial and SHALL NOT be a failure.
+If an error word of a shader unit named no error before the first launch and names one later, that SHALL be a failure also when all results are right. In the warp error the low 16 bits name an error, in the global error those bits that the unit is told to report. Other bits SHALL only be told. One that does not answer SHALL be counted on serial and SHALL NOT be a failure.
 
 #### Scenario: New error word with right results
-- **WHEN** all results of a part are right and the error word of a shader unit is not 0 any more
+- **WHEN** all results of a part are right and the error word of a shader unit now names an error
 - **THEN** the step fails with that word
+
+#### Scenario: Other bits in an error word
+- **WHEN** a bit is set that names no error, or the engine's status still says "busy" after the last mark of a part
+- **THEN** serial shows it, and the step goes on
 
 #### Scenario: Shader unit does not answer
 - **WHEN** the error word of a shader unit gives only error answers
