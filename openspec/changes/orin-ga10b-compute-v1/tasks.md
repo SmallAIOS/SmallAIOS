@@ -57,8 +57,8 @@ No signed firmware, no GPU memory access.
 
 ## 7. First kernel: steps 8 and 8b
 
-- [ ] 7.1 Make the Rust kernel crate with the wrappers for shared memory, barrier and fused multiply-add, and `vectorAdd`; verify on the build PC's GPU (`sm_86`) against the CPU
-- [ ] 7.2 Write the kernel build script: Rust to PTX, `ptxas` to image, manifest; verify two clean builds give the same checksum, a wrong version of either tool is refused, and PTX with a call, or with another number of barriers than declared, is refused
+- [x] 7.1 Make the Rust kernel crate with the wrappers for shared memory, barrier and fused multiply-add, and `vectorAdd`; verify on the build PC's GPU (`sm_86`) against the CPU
+- [x] 7.2 Write the kernel build script: Rust to PTX, `ptxas` to image, manifest; verify two clean builds give the same checksum, a wrong version of either tool is refused, and PTX with a call, or with another number of barriers than declared, is refused
 - [ ] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header
 - [ ] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests
 - [ ] 7.5 On the board, attended: `vectorAdd`, then the long kernel that writes last; verify all results over 100 launches

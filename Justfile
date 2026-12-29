@@ -363,6 +363,21 @@ test-all:
 test-group group:
     python3 scripts/test_matrix.py --run {{group}}
 
+# Our own GPU kernels for the Orin: build/gpu-kernels/ (needs ptxas 12.6.85).
+# Never commit or pass on the images: see gpu-kernels/README.md
+gpu-kernels *options:
+    python3 scripts/build_gpu_kernels.py {{options}}
+
+# Lint the GPU kernels and test their build. Needs no GPU, and no ptxas either
+test-gpu-kernels:
+    cd gpu-kernels && {{cargo}} fmt --check
+    cd gpu-kernels && {{cargo}} clippy --locked --release --target nvptx64-nvidia-cuda -Zbuild-std=core -- -D warnings
+    python3 scripts/test_build_gpu_kernels.py
+
+# Run the GPU kernels on this PC's GPU (sm_86) and compare with the CPU
+run-gpu-kernels *options:
+    python3 scripts/run_gpu_kernels.py {{options}}
+
 # List test groups, floors, and exclusions
 test-matrix:
     python3 scripts/test_matrix.py --list

@@ -182,6 +182,8 @@ So "in Rust" means Rust with small assembly wrappers, kept in one module, on uns
 - Every kernel with a barrier is tested with several block sizes against the CPU.
 - A kernel that cannot meet these rules is written with `nvcc`, on its own.
 
+The build enforces the first two in the PTX, and more strictly: every way through a kernel passes each barrier exactly once, so no barrier stands in any loop. The third needs care: with its barrier removed, the dot product over shared memory still gave right results on the PC (2026-12-29). `pass_on`, where each thread needs the value of a slower one, was then wrong in 60 of 60 runs with blocks of 64 threads and more. It is the kernel that shows whether a barrier works, on the board too.
+
 **Tests before the board:** the same source built for `sm_86` runs on the build PC's GPU, through the driver installed there. This checks the arithmetic, not our bare-metal launch, and not the `sm_87` machine code.
 
 Our image parser accepts exactly the container version `ptxas` 12.6 writes; Rust and `nvcc` kernels share it, since both go through the same assembler. Anything unknown is refused. The launch descriptor is written from NVIDIA's published class headers.
