@@ -207,6 +207,20 @@ impl<R: Registers> Window<R> {
         self.with_list(regs::STEP_6, false)
     }
 
+    /// The same with what the probe after step 6 may touch: at first nothing of
+    /// any runlist, PBDMA or channel table.
+    pub(super) fn for_probe(self) -> Self {
+        self.with_list(regs::PROBE, false)
+    }
+
+    /// From now on also these registers of one unit, and never for a write.
+    pub(super) fn may_only_read(&mut self, part: Part) {
+        self.may_use(Part {
+            write: false,
+            ..part
+        });
+    }
+
     fn may_use(&mut self, part: Part) {
         if let Some(free) = self.ours.iter_mut().find(|part| part.is_none()) {
             *free = Some(part);

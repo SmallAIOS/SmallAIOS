@@ -145,7 +145,8 @@ good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0
 #      <GPU node, "good" or "none"> <flags[:temperatures]>
 #      <pattern that ends the run> [seconds to go on after it, default 3]
 # With variables: fw=<which firmware directory>, memory=<size>, model=yes,
-# screen=yes, copy= and launch=<content of copy.txt and launch.txt>.
+# screen=yes, copy=, launch= and probe=<content of copy.txt, launch.txt and
+# probe.txt>.
 boot() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
     local d=$work/$name log=$logs/$name.log temperatures=40250
@@ -171,7 +172,7 @@ boot() {
         [ "$step" != none ] || mmd -i "$d/img" ::/gpu
         mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
     fi
-    for file in copy launch; do
+    for file in copy launch probe; do
         [ -n "${!file+set}" ] || continue
         printf "${!file}" > "$d/$file.txt"
         mcopy -i "$d/img" "$d/$file.txt" "::/gpu/$file.txt"
@@ -332,6 +333,16 @@ fw=acr launch=3 run copy-form-3 "$sixes" good none 'step 1 of 5'
 for what in reset no-mark no-copy wrong-byte band guard stuck hot; do
     fw=acr run copy-$what      "$sixes" good gpu-copy@$what "$forever"
 done
+# The probe after a pass. Whatever it finds, the board asks for the power cut.
+fw=acr probe='1\r\n' run probe-good "$sixes" good none "$cut_now" 14
+fw=acr probe=0 run probe-0     "$sixes" good none "$cut_now"
+fw=acr probe=yes run probe-yes "$sixes" good none "$cut_now"
+fw=acr probe=1 run probe-5     "$fives" good none "$cut_now"
+fw=acr probe=1 run probe-stuck "$sixes" good gpu-copy@stuck "$forever"
+for what in silent flags-stay; do
+    fw=acr probe=1 run probe-$what "$sixes" good gpu-probe@$what "$cut_now"
+done
+fw=acr probe=1 run probe-hot   "$sixes" good gpu-probe@hot "$forever"
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -666,6 +677,33 @@ copy_fails hot     'told to stop: the chip is too hot' "$off_all"
 expect copy-guard  "${prepared6[@]}" "${stage_b[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
     "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
     '!step 6 of 6 done|The board runs on|CUT THE POWER NOW'
+
+# The probe. Without the file nobody speaks of it.
+expect copy-good '!probe|0x404170'
+probed=('GPU step 6 of 6 done' 'watched for 1[0-9] of 12 s' 'Now the probe: ' "${next}probe, group 1, the chip: read 0x022430"
+    'the probe has begun')
+cut_after=("$cut_now" 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH')
+expect probe-good  'Step 6 will be: case 1.*After a pass and the watch: the probe' "${probed[@]}" \
+    "${next}probe, group 2, needed before the first write: read 0x404170" "${next}probe, group 3, .*: read 0xc00000" \
+    "${next}probe, group 4, its first PBDMA: read 0x040108" "${next}probe, group 4, its channel 1: read 0xc20004" \
+    "${next}probe, group 5, " "${next}probe, group 6, " "${next}probe, group 7, " "${next}probe, group 8, " \
+    "${next}probe, group 9, .*: read 0x5043f0 0x409614 0x41a614" 'The probe is done: 140 registers read, 0 gave' "${cut_after[@]}"
+expect probe-good  "$cut_now" 'heartbeat .*fan=full' "$cut_now" 'heartbeat' '!LEFT OUT|ERROR FLAGS'
+[ "$(grep -ac 'probe 0x[0-9a-f]* ' "$logs/probe-good.log")" = 140 ] || fail probe-good "not one line for each register"
+expect probe-0     'GPU step 6 of 6 done' "${cut_after[@]}" '!Now the probe|0x404170'
+expect probe-yes   'NOTE: .gpu.probe.txt: the file for the probe must say 0 or 1: no probe' 'Step 6 will be: case 1' \
+    'GPU step 6 of 6 done' "${cut_after[@]}" '!Now the probe|0x404170'
+expect probe-5     'GPU step 5 of 5 done' "${cut_after[@]}" '!Now the probe|0x404170|step 6'
+expect probe-stuck 'the channel did not leave in 200 ms' "$cut" '!Now the probe|0x404170|CUT THE POWER NOW'
+expect probe-silent "${probed[@]}" 'ERROR FLAGS: ring 0x0 0x1' '0x022430 number of GPCs: 0xbadf1201 NO ANSWER' \
+    '0x41a614 .*: 0xbadf1201 NO ANSWER' 'The probe is done: 140 registers read, 117 gave an error answer' "${cut_after[@]}"
+expect probe-flags-stay "${probed[@]}" '0x022430 number of GPCs: 0xbadf1201 NO ANSWER' \
+    'NOTE: the probe ended early, after 3 registers, 3 of them with an error answer: the error flags cannot be cleared' \
+    "${cut_after[@]}" '!group 2'
+expect probe-hot   "${probed[@]}" 'NOTE: the probe ended early, .*: told to stop: the chip is too hot. Step 6 has passed' \
+    "NVIDIA's programs must stop, and only the power stops them: the chip is too hot" "$cut" \
+    "Switching off: too hot while NVIDIA's programs still run on the GPU" 'PSCI SYSTEM_OFF' '\[host\] switched-off' \
+    "$never" '!FAILED|has failed|work did not stop|The probe is done'
 
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and

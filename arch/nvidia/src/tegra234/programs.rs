@@ -41,7 +41,7 @@ pub(super) struct Running<R> {
 }
 
 impl<R> Running<R> {
-    /// For step 6, and after it.
+    /// For step 6, and for the probe after it.
     pub fn into_parts(self) -> (Window<R>, Pmu) {
         (self.window, self.pmu)
     }
@@ -433,23 +433,31 @@ fn look_after<B: Board>(
 pub(super) fn watch<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
-) -> Result<(), (Failure, End)> {
+) -> Result<Running<B::Registers>, (Failure, End)> {
     let Running {
         mut window,
         mut pmu,
     } = gpu;
-    let window = &mut window;
+    let result = watch_these(board, &mut window, &mut pmu);
+    result.map(|()| Running { window, pmu })
+}
+
+fn watch_these<B: Board>(
+    board: &mut B,
+    window: &mut Window<B::Registers>,
+    pmu: &mut Pmu,
+) -> Result<(), (Failure, End)> {
     let limit = B::WATCH_SECONDS + WATCH_LATE_SECONDS;
     let going = &mut Going::new(board, limit * 1000);
     going.tell(format_args!(
         "Now the GPU is watched for {} s. Do not cut the power yet",
         B::WATCH_SECONDS
     ));
-    let result = keep_watch(window, going, &mut pmu);
+    let result = keep_watch(window, going, pmu);
     if let Err(why) = result {
-        report(window, going.board, Some(&mut pmu), Part::Watch, why);
+        report(window, going.board, Some(pmu), Part::Watch, why);
     }
-    let after = look_after(window, going, &pmu, result.is_err());
+    let after = look_after(window, going, pmu, result.is_err());
     match (result, after) {
         (Ok(()), after) => after,
         (Err(why), Ok(())) => Err((why, STATE_UNKNOWN)),

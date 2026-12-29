@@ -269,6 +269,12 @@ impl Copy {
 
     // Memory.
 
+    /// What is new in this memory was written by the PMU.
+    pub fn not_by_the_cpu(&mut self, start: u64, length: u64) {
+        self.seen
+            .retain(|line, _| !(start..start + length).contains(line));
+    }
+
     /// The CPU cleans and forgets this memory.
     pub fn seen(&mut self, start: u64, length: u64, now: u64) {
         self.go_on(now);

@@ -34,6 +34,7 @@
 //! | The graphics engine stays out of reset | the window's `switch_engines` writes nothing without its bit |
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
 //! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
+//! | The probe after step 6 writes nothing to the graphics engine or its runlist | the window's `may_only_read`, and its list has them only to read |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
@@ -62,6 +63,7 @@ mod pmu_log;
 mod pmu_memory;
 pub mod pmu_walk;
 mod prepare;
+mod probe;
 mod programs;
 pub mod region;
 pub mod regs;
@@ -87,6 +89,8 @@ mod pmu_simulator;
 mod pmu_tests;
 #[cfg(all(test, unix))]
 mod prepare_tests;
+#[cfg(all(test, unix))]
+mod probe_tests;
 #[cfg(test)]
 mod simulator;
 #[cfg(test)]
@@ -96,4 +100,5 @@ mod tests;
 
 pub use commands::Form;
 pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};
+pub use probe::{parse_probe, MAX_PROBE_FILE};
 pub use steps::{parse_limit, run, Board, End, Memory, COPY_STEP, LAST_STEP};

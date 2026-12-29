@@ -29,6 +29,7 @@
 //! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
 //! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start; in the watch: `closes`: the PMU closes itself for good; `late-guard`; `gpccs-halts`, which is only told; `hot-later`: too hot after the watch |
 //! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
+//! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
@@ -52,6 +53,7 @@ use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
 use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 
 use crate::boot_uefi::heap_region;
+use crate::cooling::{counter, frequency};
 use crate::cooling_test::{has, has_parts};
 use crate::gpu_test_copy::{self, device_row, Host};
 use crate::gpu_test_pmu::{later, since_start, Programs};
@@ -352,12 +354,53 @@ static GSP_WORDS: AtomicU32 = AtomicU32::new(0);
 static STARTS: AtomicU32 = AtomicU32::new(0);
 static GSP_RESET: AtomicBool = AtomicBool::new(false);
 
+/// Whether the probe has begun.
+static PROBED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a flag asks for this fault, once the probe has begun.
+fn probe(what: &str) -> bool {
+    PROBED.load(Relaxed) && has_parts("gpu-probe@", what)
+}
+
+/// What a register of the probe's own reads if that is not zero.
+fn probe_read(offset: u32) -> Option<u32> {
+    let lists = [
+        regs::PROBE_CHIP,
+        regs::PROBE_BEFORE_WRITES,
+        regs::PROBE_ERROR_WORDS,
+        regs::PROBE_ENGINE_REPORT,
+        regs::PROBE_GPC_REPORT,
+        regs::PROBE_SM_REPORT,
+        regs::PROBE_DOUBTFUL,
+    ];
+    let mut rows = lists
+        .into_iter()
+        .flatten()
+        .flat_map(|register| (0..).map_while(|row| register.row(row)));
+    if !rows.any(|row| row.offset() == offset) {
+        return None;
+    }
+    if !PROBED.swap(true, Relaxed) {
+        uart::puts("[test] the probe has begun\n");
+    }
+    if probe("hot") {
+        // Long enough for the temperature monitor to look.
+        let start = counter();
+        while counter().wrapping_sub(start) < frequency() / 50 {}
+    }
+    (probe("silent") || probe("flags-stay")).then(|| {
+        REFUSED.store(offset, Relaxed);
+        0xBADF_1201
+    })
+}
+
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
     (STARTS.load(Relaxed) > 0 && acr("hot"))
         || since_start("hot")
         || later("hot-later", 20)
         || gpu_test_copy::since_begin("hot")
+        || probe("hot")
 }
 
 fn gsp_read(offset: u32) -> Option<u32> {
@@ -465,6 +508,9 @@ impl Registers for Gpu {
     fn read(&mut self, offset: u32) -> u32 {
         must_be_awake(offset);
         let ring = has("gpu-ring-stuck");
+        if let Some(value) = probe_read(offset) {
+            return value;
+        }
         if let Some(value) = kept(offset) {
             let wrong = u32::from(offset == 0x10_0CC8 && has("gpu-page"));
             return value.load(Relaxed) ^ wrong;
@@ -536,7 +582,10 @@ impl Registers for Gpu {
             list_write(offset, value);
         } else if (0x11_0000..0x11_2000).contains(&offset) {
             gsp_write(offset, value);
-        } else if (offset, value) == (0x12_004C, 2) && !has("gpu-flags-stay") {
+        } else if (offset, value) == (0x12_004C, 2)
+            && !has("gpu-flags-stay")
+            && !probe("flags-stay")
+        {
             REFUSED.store(0, Relaxed);
         }
     }

@@ -27,6 +27,7 @@ use super::netlist::Refusal;
 use super::node::{self, NodeError};
 use super::pmu_walk;
 use super::prepare::{self, Prepared};
+use super::probe;
 use super::programs::{self, Running};
 use super::region::{High, Ours, Region};
 use super::regs::{self, Register};
@@ -794,7 +795,8 @@ enum Gpu<R> {
     Running(Running<R>),
 }
 
-/// Do the steps up to `limit`, and after the last one watch the GPU. Call
+/// Do the steps up to `limit`, and after the last one watch the GPU. After
+/// step 6 comes the probe, if it is wanted; it changes nothing of the end. Call
 /// once, with work accepted.
 pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     let limit = limit.min(LAST_STEP);
@@ -804,7 +806,12 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
         Err(end) => return end,
     };
     match programs::watch(board, running) {
-        Ok(()) => End::CutThePower,
+        Ok(running) => {
+            if limit >= COPY_STEP && board.choice().probe {
+                probe::probe(board, running);
+            }
+            End::CutThePower
+        }
         Err((why, off)) => {
             board.say(format_args!(
                 "The watch after GPU step {limit} FAILED: {why}. The board switches itself off. \

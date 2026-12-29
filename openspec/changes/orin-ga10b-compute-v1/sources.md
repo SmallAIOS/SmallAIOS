@@ -547,6 +547,113 @@ In memory, made by `channel.rs`, `instance.rs` and `commands.rs`. `both`, `E` an
 | Launch, form 1: NVIDIA's 0x3185 without its two bits for addresses of memory | method 0x300 with 0x185 | `common/ce/ce_app.c:252` to `:335`. What the bits mean is a conclusion from their use | not seen on any board without these bits | `METHOD_LAUNCH` 0x300, `LAUNCH_HOST_MARK` 0x185 |
 | Launch, form 2: EwokOS's, with the engine's own semaphore | 0x18e; methods 0x240 to 0x248 address, high half first, and number | `ewokos` only | `E` ran it, on a privileged channel | `LAUNCH_OWN_MARK` 0x18e, `METHOD_COPY_MARK` 0x240 |
 
+## GPU registers, the probe after step 6
+
+Checked on 2026-12-29 against the cited lines. Only read, once each, after step 6 has passed and was watched, and only if `\gpu\probe.txt` asks for it: which of them answer on our board? Step 7 needs them. A row here says what the register is called, not that it answers or what its value means.
+
+**No side effect of a read is known for any of them.** NVIDIA's driver reads all but three itself, in its error handlers, its dumps or its setup, and clears an error only by a write (`hal/gr/intr/gr_intr_gm20b_fusa.c:121` to `:257`, `hal/gr/intr/gr_intr_gv11b_fusa.c:1852` to `:1884`). None is a data port that counts on. The three are the enables 0x40013c, 0x400130 and 0x400138, which it only writes. 0x409614 and 0x41a614 it reads only to let a write arrive (`hal/gr/init/gr_init_ga10b_fusa.c:47` to `:76`), so they stand last. This is no proof: no document says so in words.
+
+Never read, since they do not answer: 0x10a168, 0x10a16c, 0x409168, 0x40916c, 0x41a168, 0x41a16c, and 0x110600 to 0x110610.
+
+The registers of the graphics engine's runlist, its PBDMA and channel 1 that the probe also reads have their rows under step 6.
+
+**Chip**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Number of GPCs | 0x22430 | `hw/hw_top_ga10b.h:62` |  | `GPCS_THERE` 0x22430 |
+| TPCs in a GPC | 0x22434 | `hw/hw_top_ga10b.h:64` |  | `TPCS_THERE` 0x22434 |
+| Memory unit debug control | 0x100cc4 | `hw/hw_fb_ga10b.h:99` |  | `MMU_DEBUG` 0x100cc4 |
+
+**Needed before the first write of step 7**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Front end power mode | 0x404170 | `hw/hw_gr_ga10b.h:1046` |  | `FE_POWER_MODE` 0x404170 |
+| Graphics debug 2 | 0x400088 | `hw/hw_gr_ga10b.h:1092` |  | `GR_DEBUG_2` 0x400088 |
+| Graphics debug 0 | 0x400080 | `hw/hw_gr_ga10b.h:1089` |  | `GR_DEBUG_0` 0x400080 |
+| PD distribution | 0x4064c0 | `hw/hw_gr_ga10b.h:609` |  | `PD_DISTRIBUTION` 0x4064c0 |
+| PE, attributes | 0x41980c | `hw/hw_gr_ga10b.h:853` |  | `PE_VAF` 0x41980c |
+| PES, VSC | 0x41be08 | `hw/hw_gr_ga10b.h:998` |  | `PES_VSC` 0x41be08 |
+| SM texture and memory control | 0x419bd8 | `hw/hw_gr_ga10b.h:1080` |  | `SM_TEXIO` 0x419bd8 |
+| SM dispatch control | 0x419ba4 | `hw/hw_gr_ga10b.h:1084` |  | `SM_DISPATCH` 0x419ba4 |
+| MPC debug | 0x419c04 | `hw/hw_gr_ga10b.h:855` |  | `MPC_DEBUG` 0x419c04 |
+| SM warp errors, reported ones | 0x504728 | `hw/hw_gr_ga10b.h:867` |  | `WARP_ERRORS_ON` 0x504728 |
+| SM global errors, reported ones | 0x50472c | `hw/hw_gr_ga10b.h:425` |  | `SM_ERRORS_ON` 0x50472c |
+
+**Error words**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Graphics exceptions | 0x400108 | `hw/hw_gr_ga10b.h:94` |  | `GR_EXCEPTIONS` 0x400108 |
+| Front end error | 0x404000 | `hw/hw_gr_ga10b.h:414` |  | `FE_ERROR` 0x404000 |
+| SKED error | 0x407020 | `hw/hw_gr_ga10b.h:671` |  | `SKED_ERROR` 0x407020 |
+| GPC exceptions | 0x502c90 | `hw/hw_gr_ga10b.h:148` |  | `GPC_EXCEPTIONS` 0x502c90 |
+| TPC exceptions | 0x504508, one every 0x800 for 4 TPCs | `hw/hw_gr_ga10b.h:150` |  | `TPC_EXCEPTIONS` 0x504508 |
+| SM warp error | 0x504730, 0x5047b0, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:974` |  | `WARP_ERROR_0` 0x504730, `WARP_ERROR_1` 0x5047b0 |
+| SM global error | 0x504734, 0x5047b4, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:437` |  | `SM_ERROR_0` 0x504734, `SM_ERROR_1` 0x5047b4 |
+
+**Report, graphics engine**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Graphics status 1 | 0x400604 | `hw/hw_gr_ga10b.h:141` |  | `GR_STATUS_1` 0x400604 |
+| Graphics engine status word | 0x40060c | `hw/hw_gr_ga10b.h:147` |  | `GR_ENGINE_STATUS` 0x40060c |
+| Graphics activity 0 | 0x400380 | `hw/hw_gr_ga10b.h:152` |  | `GR_ACTIVITY_0` 0x400380 |
+| Graphics activity 1 | 0x400384 | `hw/hw_gr_ga10b.h:153` |  | `GR_ACTIVITY_1` 0x400384 |
+| Graphics activity 4 | 0x400390 | `hw/hw_gr_ga10b.h:155` |  | `GR_ACTIVITY_4` 0x400390 |
+| Class error | 0x400110 | `hw/hw_gr_ga10b.h:78` |  | `GR_CLASS_ERROR` 0x400110 |
+| Graphics exceptions 1 | 0x400118 | `hw/hw_gr_ga10b.h:105` |  | `GR_EXCEPTIONS_1` 0x400118 |
+| FECS interrupts | 0x400144 | `hw/hw_gr_ga10b.h:77` |  | `GR_FECS_INTERRUPTS` 0x400144 |
+| Graphics interrupts, enabled | 0x40013c | `hw/hw_gr_ga10b.h:80` |  | `GR_INTERRUPTS_ON` 0x40013c |
+| Graphics exceptions 1, enabled | 0x400130 | `hw/hw_gr_ga10b.h:117` |  | `GR_EXCEPTIONS_1_ON` 0x400130 |
+| Graphics exceptions, enabled | 0x400138 | `hw/hw_gr_ga10b.h:106` |  | `GR_EXCEPTIONS_ON` 0x400138 |
+| Trapped method | 0x400704 | `hw/hw_gr_ga10b.h:124` |  | `TRAPPED_ADDRESS` 0x400704 |
+| Trapped data, low | 0x400708 | `hw/hw_gr_ga10b.h:130` |  | `TRAPPED_LOW` 0x400708 |
+| Trapped data, high | 0x40070c | `hw/hw_gr_ga10b.h:131` |  | `TRAPPED_HIGH` 0x40070c |
+| Trapped data, macro | 0x400710 | `hw/hw_gr_ga10b.h:132` |  | `TRAPPED_MACRO` 0x400710 |
+| Front end error, more | 0x4041b0 | `hw/hw_gr_ga10b.h:417` |  | `FE_ERROR_INFO` 0x4041b0 |
+| Front end, waiting for idle | 0x404194 | `hw/hw_gr_ga10b.h:180` |  | `FE_IDLE_INFO` 0x404194 |
+| Macro engine error | 0x404490 | `hw/hw_gr_ga10b.h:463` |  | `MACRO_ERROR` 0x404490 |
+| Macro engine error, more | 0x404494 | `hw/hw_gr_ga10b.h:466` |  | `MACRO_ERROR_INFO` 0x404494 |
+| MEMFMT error | 0x404600 | `hw/hw_gr_ga10b.h:467` |  | `MEMFMT_ERROR` 0x404600 |
+| DS error | 0x405840 | `hw/hw_gr_ga10b.h:632` |  | `DS_ERROR` 0x405840 |
+| SSYNC error | 0x405a14 | `hw/hw_gr_ga10b.h:673` |  | `SSYNC_ERROR` 0x405a14 |
+| PD error | 0x406018 | `hw/hw_gr_ga10b.h:595` |  | `PD_ERROR` 0x406018 |
+| SKED activity | 0x407054 | `hw/hw_gr_ga10b.h:166` |  | `SKED_ACTIVITY` 0x407054 |
+| SCC error | 0x408030 | `hw/hw_gr_ga10b.h:668` |  | `SCC_ERROR` 0x408030 |
+
+**Report, GPC**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| GPC memory unit error | 0x501424 | `hw/hw_gr_ga10b.h:1222` |  | `GPC_MMU_ERROR` 0x501424 |
+| GPC activity 0 | 0x502c80 | `hw/hw_gr_ga10b.h:167` |  | `GPC_ACTIVITY_0` 0x502c80 |
+| GPC activity 1 | 0x502c84 | `hw/hw_gr_ga10b.h:168` |  | `GPC_ACTIVITY_1` 0x502c84 |
+| GPC activity 2 | 0x502c88 | `hw/hw_gr_ga10b.h:169` |  | `GPC_ACTIVITY_2` 0x502c88 |
+| GPC activity 3 | 0x502c8c | `hw/hw_gr_ga10b.h:170` |  | `GPC_ACTIVITY_3` 0x502c8c |
+| GPCCS error | 0x502c98 | `hw/hw_gr_ga10b.h:406` |  | `GPCCS_ERROR` 0x502c98 |
+| GPC activity 4 | 0x502c9c | `hw/hw_gr_ga10b.h:171` |  | `GPC_ACTIVITY_4` 0x502c9c |
+| TPC activity | 0x504500, one every 0x800 for 4 TPCs | `hw/hw_gr_ga10b.h:172` |  | `TPC_ACTIVITY` 0x504500 |
+
+**Report, SM**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| SM debugger status | 0x504700, 0x504780, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:971` |  | `SM_STATUS_0` 0x504700, `SM_STATUS_1` 0x504780 |
+| SM valid warps, low | 0x504708, 0x504788, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:962` |  | `WARPS_VALID_0_0` 0x504708, `WARPS_VALID_0_1` 0x504788 |
+| SM valid warps, high | 0x50470c, 0x50478c, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:963` |  | `WARPS_VALID_1_0` 0x50470c, `WARPS_VALID_1_1` 0x50478c |
+| SM warp error, address low | 0x504738, 0x5047b8, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:996` |  | `WARP_ERROR_LOW_0` 0x504738, `WARP_ERROR_LOW_1` 0x5047b8 |
+| SM warp error, address high | 0x50473c, 0x5047bc, one every 0x800 for 4 TPCs, two SMs 0x80 apart | `hw/hw_gr_ga10b.h:997` |  | `WARP_ERROR_HIGH_0` 0x50473c, `WARP_ERROR_HIGH_1` 0x5047bc |
+
+**Doubtful, so read last**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| SM level 1 tags, control | 0x5043f0 | `hw/hw_gr_ga10b.h:1265` |  | `SM_L1_TAGS` 0x5043f0 |
+| FECS context switch reset | 0x409614 | `hw/hw_gr_ga10b.h:558` |  | `FECS_CONTEXT_RESET` 0x409614 |
+| GPCCS context switch reset | 0x41a614 | `hw/hw_gr_ga10b.h:563` |  | `GPCCS_CONTEXT_RESET` 0x41a614 |
+
 ## GPU registers, steps 7 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.

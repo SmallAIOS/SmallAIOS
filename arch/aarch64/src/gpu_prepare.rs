@@ -12,13 +12,16 @@
 //! For step 6 also what the person at the board has chosen, from
 //! `\gpu\copy.txt` and `\gpu\launch.txt`, and if that needs it a little high
 //! memory. If anything is wrong there, the step limit falls to 5: another
-//! choice than the one that was meant would waste a visit.
+//! choice than the one that was meant would waste a visit. `\gpu\probe.txt` asks
+//! for the probe after step 6. If anything is wrong with that, there is none.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use smallaios_arch_nvidia::tegra234::firmware::{self, FIRST_STEP};
 use smallaios_arch_nvidia::tegra234::region::{High, Region, ASK, HIGH_ASK, SIZE};
-use smallaios_arch_nvidia::tegra234::{parse_choice, Case, Choice, COPY_STEP, MAX_CHOICE_FILE};
+use smallaios_arch_nvidia::tegra234::{
+    parse_choice, parse_probe, Case, Choice, COPY_STEP, MAX_CHOICE_FILE, MAX_PROBE_FILE,
+};
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
 use crate::gpu::{hardware, read_small, say, say_next};
@@ -219,6 +222,31 @@ unsafe fn reserve(
     Ok(pages)
 }
 
+/// Whether `\gpu\probe.txt` asks for the probe. It is no reason to do without
+/// step 6.
+///
+/// # Safety
+/// As for [`before_exit`].
+unsafe fn is_probe_wanted(services: &BootServices, image: Handle) -> bool {
+    let mut buffer = [0; MAX_PROBE_FILE + 1];
+    // SAFETY: as the caller promises.
+    let content = match unsafe { read_small(services, image, "probe.txt", &mut buffer) } {
+        Ok(length) => Some(&buffer[..length]),
+        Err((_, Status::NOT_FOUND)) => None,
+        Err((what, status)) => {
+            say(format_args!(
+                "NOTE: \\gpu\\probe.txt: {what} failed, status={:#x}: no probe",
+                status.0
+            ));
+            return false;
+        }
+    };
+    parse_probe(content).unwrap_or_else(|why| {
+        say(format_args!("NOTE: \\gpu\\probe.txt: {why}: no probe"));
+        false
+    })
+}
+
 /// What the files for step 6 say, and the memory for it.
 ///
 /// # Safety
@@ -241,7 +269,9 @@ unsafe fn choose(image: Handle, system_table: *const SystemTable) -> Result<(), 
         };
     }
     let content = |i: usize| lengths[i].map(|length| &contents[i][..length]);
-    let choice = parse_choice(content(0), content(1)).map_err(Failure::Choice)?;
+    let mut choice = parse_choice(content(0), content(1)).map_err(Failure::Choice)?;
+    // SAFETY: as above.
+    choice.probe = unsafe { is_probe_wanted(services, image) };
     say(format_args!("Step 6 will be: {choice}"));
     let mut high = None;
     if choice.case == Case::High {

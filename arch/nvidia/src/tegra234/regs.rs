@@ -1169,6 +1169,78 @@ registers! {
     PBDMA_DATA_0: Pbdma, Read, "PBDMA method data 0" = 0x0400c4, PBDMAS, PBDMA_STRIDE;
     PBDMA_CONFIG: Pbdma, Read, "PBDMA configuration" = 0x0400f4, PBDMAS, PBDMA_STRIDE;
     PBDMA_CHANNEL: Pbdma, Read, "PBDMA channel" = 0x0400fc, PBDMAS, PBDMA_STRIDE;
+
+    // Only for the probe after step 6: step 7 will need them, and nobody knows
+    // which of them answer on this board.
+    GPCS_THERE: DeviceTable, Read, "number of GPCs" = 0x022430;
+    TPCS_THERE: DeviceTable, Read, "TPCs in a GPC" = 0x022434;
+    MMU_DEBUG: MemoryUnit, Read, "memory unit debug control" = 0x100cc4;
+    FE_POWER_MODE: Graphics, Read, "front end power mode" = 0x404170;
+    GR_DEBUG_2: Graphics, Read, "graphics debug 2" = 0x400088;
+    GR_DEBUG_0: Graphics, Read, "graphics debug 0" = 0x400080;
+    PD_DISTRIBUTION: Graphics, Read, "PD distribution" = 0x4064c0;
+    PE_VAF: Gpcs, Read, "PE, attributes" = 0x41980c;
+    PES_VSC: Gpcs, Read, "PES, VSC" = 0x41be08;
+    SM_TEXIO: Gpcs, Read, "SM texture and memory control" = 0x419bd8;
+    SM_DISPATCH: Gpcs, Read, "SM dispatch control" = 0x419ba4;
+    MPC_DEBUG: Gpcs, Read, "MPC debug" = 0x419c04;
+    WARP_ERRORS_ON: Gpc0, Read, "SM warp errors, reported ones" = 0x504728;
+    SM_ERRORS_ON: Gpc0, Read, "SM global errors, reported ones" = 0x50472c;
+    GR_EXCEPTIONS: Graphics, Read, "graphics exceptions" = 0x400108;
+    FE_ERROR: Graphics, Read, "front end error" = 0x404000;
+    SKED_ERROR: Graphics, Read, "SKED error" = 0x407020;
+    GPC_EXCEPTIONS: Gpc0, Read, "GPC exceptions" = 0x502c90;
+    TPC_EXCEPTIONS: Gpc0, Read, "TPC exceptions" = 0x504508, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_0: Gpc0, Read, "SM warp error, SM 0" = 0x504730, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_1: Gpc0, Read, "SM warp error, SM 1" = 0x5047b0, TPC_COUNT, TPC_STRIDE;
+    SM_ERROR_0: Gpc0, Read, "SM global error, SM 0" = 0x504734, TPC_COUNT, TPC_STRIDE;
+    SM_ERROR_1: Gpc0, Read, "SM global error, SM 1" = 0x5047b4, TPC_COUNT, TPC_STRIDE;
+    GR_STATUS_1: Graphics, Read, "graphics status 1" = 0x400604;
+    GR_ENGINE_STATUS: Graphics, Read, "graphics engine status word" = 0x40060c;
+    GR_ACTIVITY_0: Graphics, Read, "graphics activity 0" = 0x400380;
+    GR_ACTIVITY_1: Graphics, Read, "graphics activity 1" = 0x400384;
+    GR_ACTIVITY_4: Graphics, Read, "graphics activity 4" = 0x400390;
+    GR_CLASS_ERROR: Graphics, Read, "class error" = 0x400110;
+    GR_EXCEPTIONS_1: Graphics, Read, "graphics exceptions 1" = 0x400118;
+    GR_FECS_INTERRUPTS: Graphics, Read, "FECS interrupts" = 0x400144;
+    GR_INTERRUPTS_ON: Graphics, Read, "graphics interrupts, enabled" = 0x40013c;
+    GR_EXCEPTIONS_1_ON: Graphics, Read, "graphics exceptions 1, enabled" = 0x400130;
+    GR_EXCEPTIONS_ON: Graphics, Read, "graphics exceptions, enabled" = 0x400138;
+    TRAPPED_ADDRESS: Graphics, Read, "trapped method" = 0x400704;
+    TRAPPED_LOW: Graphics, Read, "trapped data, low" = 0x400708;
+    TRAPPED_HIGH: Graphics, Read, "trapped data, high" = 0x40070c;
+    TRAPPED_MACRO: Graphics, Read, "trapped data, macro" = 0x400710;
+    FE_ERROR_INFO: Graphics, Read, "front end error, more" = 0x4041b0;
+    FE_IDLE_INFO: Graphics, Read, "front end, waiting for idle" = 0x404194;
+    MACRO_ERROR: Graphics, Read, "macro engine error" = 0x404490;
+    MACRO_ERROR_INFO: Graphics, Read, "macro engine error, more" = 0x404494;
+    MEMFMT_ERROR: Graphics, Read, "MEMFMT error" = 0x404600;
+    DS_ERROR: Graphics, Read, "DS error" = 0x405840;
+    SSYNC_ERROR: Graphics, Read, "SSYNC error" = 0x405a14;
+    PD_ERROR: Graphics, Read, "PD error" = 0x406018;
+    SKED_ACTIVITY: Graphics, Read, "SKED activity" = 0x407054;
+    SCC_ERROR: Graphics, Read, "SCC error" = 0x408030;
+    GPC_MMU_ERROR: Gpc0, Read, "GPC memory unit error" = 0x501424;
+    GPC_ACTIVITY_0: Gpc0, Read, "GPC activity 0" = 0x502c80;
+    GPC_ACTIVITY_1: Gpc0, Read, "GPC activity 1" = 0x502c84;
+    GPC_ACTIVITY_2: Gpc0, Read, "GPC activity 2" = 0x502c88;
+    GPC_ACTIVITY_3: Gpc0, Read, "GPC activity 3" = 0x502c8c;
+    GPCCS_ERROR: Gpc0, Read, "GPCCS error" = 0x502c98;
+    GPC_ACTIVITY_4: Gpc0, Read, "GPC activity 4" = 0x502c9c;
+    TPC_ACTIVITY: Gpc0, Read, "TPC activity" = 0x504500, TPC_COUNT, TPC_STRIDE;
+    SM_STATUS_0: Gpc0, Read, "SM debugger status, SM 0" = 0x504700, TPC_COUNT, TPC_STRIDE;
+    SM_STATUS_1: Gpc0, Read, "SM debugger status, SM 1" = 0x504780, TPC_COUNT, TPC_STRIDE;
+    WARPS_VALID_0_0: Gpc0, Read, "SM valid warps, low, SM 0" = 0x504708, TPC_COUNT, TPC_STRIDE;
+    WARPS_VALID_0_1: Gpc0, Read, "SM valid warps, low, SM 1" = 0x504788, TPC_COUNT, TPC_STRIDE;
+    WARPS_VALID_1_0: Gpc0, Read, "SM valid warps, high, SM 0" = 0x50470c, TPC_COUNT, TPC_STRIDE;
+    WARPS_VALID_1_1: Gpc0, Read, "SM valid warps, high, SM 1" = 0x50478c, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_LOW_0: Gpc0, Read, "SM warp error, address low, SM 0" = 0x504738, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_LOW_1: Gpc0, Read, "SM warp error, address low, SM 1" = 0x5047b8, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_HIGH_0: Gpc0, Read, "SM warp error, address high, SM 0" = 0x50473c, TPC_COUNT, TPC_STRIDE;
+    WARP_ERROR_HIGH_1: Gpc0, Read, "SM warp error, address high, SM 1" = 0x5047bc, TPC_COUNT, TPC_STRIDE;
+    SM_L1_TAGS: Gpc0, Read, "SM level 1 tags, control" = 0x5043f0;
+    FECS_CONTEXT_RESET: Fecs, Read, "FECS context switch reset" = 0x409614;
+    GPCCS_CONTEXT_RESET: Gpccs, Read, "GPCCS context switch reset" = 0x41a614;
 }
 
 /// All that step 2 may touch.
@@ -1480,4 +1552,246 @@ pub const STEP_6: &[Register] = &[
     PMU_BUS_CONTROL,
     PMU_WORDS,
     PMU_DEBUG,
+];
+
+/// The probe: chip.
+pub const PROBE_CHIP: &[Register] = &[GPCS_THERE, TPCS_THERE, MMU_DEBUG];
+
+/// The probe: needed before the first write of step 7.
+pub const PROBE_BEFORE_WRITES: &[Register] = &[
+    FE_POWER_MODE,
+    GR_DEBUG_2,
+    GR_DEBUG_0,
+    PD_DISTRIBUTION,
+    PE_VAF,
+    PES_VSC,
+    SM_TEXIO,
+    SM_DISPATCH,
+    MPC_DEBUG,
+    WARP_ERRORS_ON,
+    SM_ERRORS_ON,
+];
+
+/// The probe: error words.
+pub const PROBE_ERROR_WORDS: &[Register] = &[
+    GR_EXCEPTIONS,
+    FE_ERROR,
+    SKED_ERROR,
+    GPC_EXCEPTIONS,
+    TPC_EXCEPTIONS,
+    WARP_ERROR_0,
+    WARP_ERROR_1,
+    SM_ERROR_0,
+    SM_ERROR_1,
+];
+
+/// The probe: report, graphics engine.
+pub const PROBE_ENGINE_REPORT: &[Register] = &[
+    GR_STATUS_1,
+    GR_ENGINE_STATUS,
+    GR_ACTIVITY_0,
+    GR_ACTIVITY_1,
+    GR_ACTIVITY_4,
+    GR_CLASS_ERROR,
+    GR_EXCEPTIONS_1,
+    GR_FECS_INTERRUPTS,
+    GR_INTERRUPTS_ON,
+    GR_EXCEPTIONS_1_ON,
+    GR_EXCEPTIONS_ON,
+    TRAPPED_ADDRESS,
+    TRAPPED_LOW,
+    TRAPPED_HIGH,
+    TRAPPED_MACRO,
+    FE_ERROR_INFO,
+    FE_IDLE_INFO,
+    MACRO_ERROR,
+    MACRO_ERROR_INFO,
+    MEMFMT_ERROR,
+    DS_ERROR,
+    SSYNC_ERROR,
+    PD_ERROR,
+    SKED_ACTIVITY,
+    SCC_ERROR,
+];
+
+/// The probe: report, GPC.
+pub const PROBE_GPC_REPORT: &[Register] = &[
+    GPC_MMU_ERROR,
+    GPC_ACTIVITY_0,
+    GPC_ACTIVITY_1,
+    GPC_ACTIVITY_2,
+    GPC_ACTIVITY_3,
+    GPCCS_ERROR,
+    GPC_ACTIVITY_4,
+    TPC_ACTIVITY,
+];
+
+/// The probe: report, SM.
+pub const PROBE_SM_REPORT: &[Register] = &[
+    SM_STATUS_0,
+    SM_STATUS_1,
+    WARPS_VALID_0_0,
+    WARPS_VALID_0_1,
+    WARPS_VALID_1_0,
+    WARPS_VALID_1_1,
+    WARP_ERROR_LOW_0,
+    WARP_ERROR_LOW_1,
+    WARP_ERROR_HIGH_0,
+    WARP_ERROR_HIGH_1,
+];
+
+/// The probe: doubtful, so read last.
+pub const PROBE_DOUBTFUL: &[Register] = &[SM_L1_TAGS, FECS_CONTEXT_RESET, GPCCS_CONTEXT_RESET];
+
+/// The probe reads these of the graphics engine's runlist, and then of the first
+/// PBDMA there, without a write to either.
+pub const PROBE_RUNLIST: &[Register] = &[
+    RUNLIST_CONFIG,
+    RUNLIST_CHANNELS,
+    RUNLIST_DOORBELL,
+    RUNLIST_PBDMA,
+    RUNLIST_PBDMA_2,
+    RUNLIST_WRITE_BACK,
+    RUNLIST_GATING,
+    RUNLIST_GATING_2,
+    RUNLIST_SUBMITTED,
+    RUNLIST_OFF,
+    RUNLIST_EVENTS,
+    RUNLIST_STATE,
+    ENGINE_STATUS,
+    RUNLIST_LIMIT,
+    RUNLIST_PERMIT,
+];
+pub const PROBE_PBDMA: &[Register] = &[
+    PBDMA_EVENTS_0,
+    PBDMA_EVENTS_1,
+    PBDMA_SCHEDULE,
+    PBDMA_METHOD_0,
+    PBDMA_METHOD_1,
+    PBDMA_METHOD_2,
+    PBDMA_METHOD_3,
+];
+
+/// Everything the probe may touch: the groups above, and beside them the
+/// graphics engine's runlist and what belongs to it, which the window lets it
+/// only read, the error flags, and what serves the PMU.
+pub const PROBE: &[Register] = &[
+    GPCS_THERE,
+    TPCS_THERE,
+    MMU_DEBUG,
+    FE_POWER_MODE,
+    GR_DEBUG_2,
+    GR_DEBUG_0,
+    PD_DISTRIBUTION,
+    PE_VAF,
+    PES_VSC,
+    SM_TEXIO,
+    SM_DISPATCH,
+    MPC_DEBUG,
+    WARP_ERRORS_ON,
+    SM_ERRORS_ON,
+    GR_EXCEPTIONS,
+    FE_ERROR,
+    SKED_ERROR,
+    GPC_EXCEPTIONS,
+    TPC_EXCEPTIONS,
+    WARP_ERROR_0,
+    WARP_ERROR_1,
+    SM_ERROR_0,
+    SM_ERROR_1,
+    GR_STATUS_1,
+    GR_ENGINE_STATUS,
+    GR_ACTIVITY_0,
+    GR_ACTIVITY_1,
+    GR_ACTIVITY_4,
+    GR_CLASS_ERROR,
+    GR_EXCEPTIONS_1,
+    GR_FECS_INTERRUPTS,
+    GR_INTERRUPTS_ON,
+    GR_EXCEPTIONS_1_ON,
+    GR_EXCEPTIONS_ON,
+    TRAPPED_ADDRESS,
+    TRAPPED_LOW,
+    TRAPPED_HIGH,
+    TRAPPED_MACRO,
+    FE_ERROR_INFO,
+    FE_IDLE_INFO,
+    MACRO_ERROR,
+    MACRO_ERROR_INFO,
+    MEMFMT_ERROR,
+    DS_ERROR,
+    SSYNC_ERROR,
+    PD_ERROR,
+    SKED_ACTIVITY,
+    SCC_ERROR,
+    GPC_MMU_ERROR,
+    GPC_ACTIVITY_0,
+    GPC_ACTIVITY_1,
+    GPC_ACTIVITY_2,
+    GPC_ACTIVITY_3,
+    GPCCS_ERROR,
+    GPC_ACTIVITY_4,
+    TPC_ACTIVITY,
+    SM_STATUS_0,
+    SM_STATUS_1,
+    WARPS_VALID_0_0,
+    WARPS_VALID_0_1,
+    WARPS_VALID_1_0,
+    WARPS_VALID_1_1,
+    WARP_ERROR_LOW_0,
+    WARP_ERROR_LOW_1,
+    WARP_ERROR_HIGH_0,
+    WARP_ERROR_HIGH_1,
+    SM_L1_TAGS,
+    FECS_CONTEXT_RESET,
+    GPCCS_CONTEXT_RESET,
+    DEVICE_TABLE,
+    DEVICE_ROWS,
+    RUNLIST_CONFIG,
+    RUNLIST_CHANNELS,
+    RUNLIST_DOORBELL,
+    RUNLIST_PBDMA,
+    RUNLIST_PBDMA_2,
+    RUNLIST_WRITE_BACK,
+    RUNLIST_GATING,
+    RUNLIST_GATING_2,
+    RUNLIST_SUBMITTED,
+    RUNLIST_OFF,
+    RUNLIST_EVENTS,
+    RUNLIST_STATE,
+    ENGINE_STATUS,
+    RUNLIST_LIMIT,
+    RUNLIST_PERMIT,
+    PBDMA_EVENTS_0,
+    PBDMA_EVENTS_1,
+    PBDMA_SCHEDULE,
+    PBDMA_METHOD_0,
+    PBDMA_METHOD_1,
+    PBDMA_METHOD_2,
+    PBDMA_METHOD_3,
+    CHANNEL_1,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    BUS_ERRORS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
+    PMU_STATE,
+    PMU_CPU,
+    PMU_INTERRUPTS,
+    PMU_INTERRUPT_MASK,
+    PMU_INTERRUPT_TARGET,
+    PMU_INTERRUPTS_CLEAR,
+    PMU_SIZES,
+    PMU_DATA_PLACE,
+    PMU_DATA,
+    PMU_LOG_WRITTEN,
+    PMU_LOG_READ,
+    PMU_MESSAGE_HEAD,
+    PMU_MESSAGE_TAIL,
+    PMU_BUS_ERROR,
 ];

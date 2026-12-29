@@ -975,11 +975,12 @@ impl Board for Orin {
         let (start, length) = (memory.start(), memory.length());
         chip.events.push(Event::Cleaned(start, length));
         chip.cleaned.push((start, length));
-        if let Some(pmu) = &mut chip.pmu {
-            pmu.seen(start, length);
-        }
+        let by_the_pmu = chip.pmu.as_mut().is_some_and(|pmu| pmu.seen(start, length));
         let time = chip.time;
         if let Some(copy) = chip.copy() {
+            if by_the_pmu {
+                copy.not_by_the_cpu(start, length);
+            }
             copy.seen(start, length, time);
         }
         // Only now does the CPU see what the GPU did.

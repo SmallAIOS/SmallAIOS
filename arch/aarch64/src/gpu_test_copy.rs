@@ -230,6 +230,9 @@ impl Host {
                 _ => 0,
             },
             _ if offset == P + 0x15c => group,
+            // The graphics engine's runlist, only for the probe.
+            0xc0_0004 => 0xc2_000b,
+            0xc0_0010 => 0x8004_0000,
             _ => return None,
         })
     }

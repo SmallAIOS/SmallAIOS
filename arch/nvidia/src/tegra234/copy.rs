@@ -62,6 +62,8 @@ pub enum Case {
 pub struct Choice {
     pub case: Case,
     pub form: Form,
+    /// Whether the probe comes after the watch.
+    pub probe: bool,
 }
 
 impl Choice {
@@ -69,6 +71,7 @@ impl Choice {
     pub const USUAL: Self = Self {
         case: Case::Low,
         form: Form::HostMark,
+        probe: false,
     };
 }
 
@@ -82,6 +85,11 @@ impl fmt::Display for Choice {
         f.write_str(match self.form {
             Form::HostMark => "; launch form 1, NVIDIA's, the host leaves the mark",
             Form::OwnMark => "; launch form 2, EwokOS's, the engine leaves the mark",
+        })?;
+        f.write_str(if self.probe {
+            ". After a pass and the watch: the probe"
+        } else {
+            ""
         })
     }
 }
@@ -89,9 +97,9 @@ impl fmt::Display for Choice {
 /// Longest content of each of the two files. Read one byte more to notice.
 pub const MAX_CHOICE_FILE: usize = 16;
 
-/// The choice from the contents of the two files, `None` for one that is not
-/// there. An error says why step 6 must not start: a wrong case costs a whole
-/// visit.
+/// The choice, without the probe, from the contents of the two files, `None`
+/// for one that is not there. An error says why step 6 must not start: a wrong
+/// case costs a whole visit.
 pub fn parse_choice(case: Option<&[u8]>, form: Option<&[u8]>) -> Result<Choice, &'static str> {
     let digit = |content: &[u8]| match content.trim_ascii() {
         [digit] if content.len() <= MAX_CHOICE_FILE => Some(*digit),
@@ -108,7 +116,11 @@ pub fn parse_choice(case: Option<&[u8]>, form: Option<&[u8]>) -> Result<Choice, 
         Some(Some(b'2')) => Form::OwnMark,
         Some(_) => return Err("the file for the launch form must say 1 or 2"),
     };
-    Ok(Choice { case, form })
+    Ok(Choice {
+        case,
+        form,
+        probe: false,
+    })
 }
 
 /// Registers that are looked at for trouble, or only tell more. One that gave

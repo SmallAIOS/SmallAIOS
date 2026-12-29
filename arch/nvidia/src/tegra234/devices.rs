@@ -166,6 +166,17 @@ impl Devices {
         Ok(bits)
     }
 
+    /// Which of the runlists that we have registers for is the graphics
+    /// engine's. Only the probe after step 6 looks at it.
+    pub fn graphics_runlist(&self) -> Option<u32> {
+        let mut engines = self.each().filter(|device| {
+            device.kind() == regs::DEVICE_GRAPHICS
+                && device.is_engine()
+                && device.count == regs::DEVICE_ROWS_MOST
+        });
+        runlist_number(engines.next()?.runlist())
+    }
+
     /// The copy engine to use: the first one with a runlist of its own.
     pub fn choose(&self) -> Result<CopyEngine, Failure> {
         let fits = |device: &&Device| {
@@ -209,8 +220,16 @@ pub(super) struct CopyEngine {
 }
 
 /// One register of several of a kind. The number is one of those there are.
-fn one(register: Register, number: u32) -> Register {
+pub(super) fn one(register: Register, number: u32) -> Register {
     register.row(number).unwrap_or(register)
+}
+
+/// So many bytes of registers of a unit, only to look at.
+pub(super) fn only_to_read(unit: Unit, first: Register, bytes: u32) -> Part {
+    Part {
+        write: false,
+        ..part(unit, first, bytes)
+    }
 }
 
 fn part(unit: Unit, first: Register, bytes: u32) -> Part {
@@ -269,11 +288,25 @@ pub(super) struct Host {
 }
 
 /// The number of a PBDMA, if its address is the one that belongs to it.
-fn pbdma_number(value: u32) -> Option<u32> {
+pub(super) fn pbdma_number(value: u32) -> Option<u32> {
     let number = value & regs::PBDMA_NUMBER_MASK;
     let first = regs::PBDMA_PUT.row(number)?;
     let valid = value >> regs::PBDMA_VALID_BIT & 1 == 1;
     (valid && value & regs::PBDMA_ADDRESS_MASK == first.offset()).then_some(number)
+}
+
+/// The number of a channel table, from what a runlist says about it, if it is
+/// one that we have registers for.
+pub(super) fn channel_table(channels: u32) -> Option<u32> {
+    let table = channels & !regs::CHANNELS_MASK;
+    let mut tables = 0..regs::RUNLISTS;
+    let found = tables.find(|number| {
+        let first = regs::CHANNEL_1.row(*number);
+        first.is_some_and(|first| {
+            first.offset() == table + regs::CHANNEL_BYTES * regs::CHANNEL_NUMBER
+        })
+    });
+    found.filter(|_| channels & regs::CHANNELS_MASK == regs::CHANNELS_2048)
 }
 
 impl Host {
@@ -294,16 +327,9 @@ impl Host {
             ))
         };
         // The first table is the graphics engine's.
-        let table = (1..regs::RUNLISTS).find(|number| {
-            let first = regs::CHANNEL_1.row(*number);
-            let table = channels & !regs::CHANNELS_MASK;
-            first.is_some_and(|first| {
-                first.offset() == table + regs::CHANNEL_BYTES * regs::CHANNEL_NUMBER
-            })
-        });
-        let table = match table {
-            Some(table) if channels & regs::CHANNELS_MASK == regs::CHANNELS_2048 => table,
-            _ => return wrong(regs::RUNLIST_CHANNELS, channels),
+        let table = channel_table(channels).filter(|number| *number != 0);
+        let Some(table) = table else {
+            return wrong(regs::RUNLIST_CHANNELS, channels);
         };
         let number = doorbell >> regs::DOORBELL_SHIFT;
         if number >= regs::DOORBELL_END {

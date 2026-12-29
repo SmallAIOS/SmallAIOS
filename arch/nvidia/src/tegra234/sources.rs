@@ -255,6 +255,7 @@ fn numbers_are_only_where_they_are_compared() {
         "pmu_simulator.rs",
         "pmu_tests.rs",
         "prepare_tests.rs",
+        "probe_tests.rs",
         "regs.rs",
         "simulator.rs",
         "sources.rs",
@@ -279,11 +280,11 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 31,
+        looked_at, 32,
         "access, acr, acr_files, acr_image, acr_walk, channel, channel_walk, commands, copy, \
          copy_report, copy_stop, devices, falcons, firmware, instance, lines, mod, netlist, node, \
-         page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, programs, \
-         region, report, steps, window"
+         page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, probe, \
+         programs, region, report, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.
     let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/tegra234/gpu.rs");

@@ -315,16 +315,20 @@ impl Pmu {
         u64::from(memory(last, 0)) >> 8 << 12
     }
 
-    /// The CPU has forgotten what it knew of this memory.
-    pub fn seen(&mut self, start: u64, length: u64) {
+    /// The CPU has forgotten what it knew of this memory. Returns whether the
+    /// PMU had written there.
+    pub fn seen(&mut self, start: u64, length: u64) -> bool {
+        let mut any = false;
         let inside = |place: &u64| (start..start + length).contains(place);
         for (place, bytes) in self.unseen.extract_if(.., |(place, _)| inside(place)) {
+            any = true;
             for (at, byte) in (place..).zip(bytes) {
                 // SAFETY: in the memory of the test's region, as `start`
                 // checked before anything was written.
                 unsafe { (at as *mut u8).write_volatile(byte) };
             }
         }
+        any
     }
 
     /// A register, or `None` if it is none of these.
