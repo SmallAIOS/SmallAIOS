@@ -1184,23 +1184,33 @@ plug in. Stay at the board, with the plug in reach, until the power is off.
 
 Before `Calling ExitBootServices` there must be: `Step limit 7`, eleven times
 `checksum right`, `Memory for the GPU: 64 MiB …`, and `Step 6 will be: case 1, low
-memory; launch form 1 …`. With `step limit 6 instead of 7` a small file is still
-there: cut the power, put it right, start again.
+memory; launch form 1 …`. Another line there says that step 7 will not run. Nothing
+is lost then, only the earlier steps would run.
+
+| Line | What is wrong on the stick |
+|---|---|
+| `… step limit 6 instead of 7` | `copy.txt` asks for case 2 or 3. Remove it |
+| `… step limit 5 instead of 7` | `copy.txt` or `launch.txt` cannot be read, or says something that it may not. Remove both |
+| `… step limit 2 instead of 7` | A firmware file is missing or is not the right one, or there was no room in memory. The line begins with its name. Copy the eleven files again, as on the sheet for step 5 |
+
+Cut the power, put the files right and start again. That is safe at any line.
 
 Up to `GPU step 6 of 7 done` everything is as on the sheets before. There is no
 watch between steps 6 and 7.
 
 ### Step 7
 
-It should take about one second, ten at most.
+It should take one to five seconds, ten at most: it prints about 160 lines.
 
 | Line | Meaning |
 |---|---|
 | `[gpu]  GPU step 7: a compute context, and a channel with it on the graphics engine …` | It begins. At first it only reads |
 | about 60 lines `[gpu]  0x… name: value` | How everything was before. Any value is good to know |
+| `[gpu]  the debug pages of step 3 for the GPCs: 0x… 0x…` | The same two numbers as in step 3 |
 | `[gpu]  taken: graphics engine, runlist at 0xc00000` | The engine that it will use |
 | `[gpu]  NOTE: … does not answer …`, `NOTE: … gave … error answers before a good one`, `NOTE: not as in step 5. It runs` | A finding, not a failure |
-| `… FAILED: … does not answer`, `… it is not 0 any more`, `… is not empty` | It ended before its first change of this step; the board switches off all the same |
+| `[gpu]  NOTE: … reads 0x…, wanted 0x… in the bits 0x…. Going on` | A setting does not read back as it was written. A finding: **note the line** |
+| `… FAILED: … does not answer`, `… it is not 0 any more`, `… is not empty`, `an engine on the graphics engine's runlist is in reset …`, `debug page … after a write, wanted …` | It ended before its first change of this step; the board switches off all the same |
 | `>> [gpu]  write 0x400614, … The first change of this step` | **The first change** |
 | `[gpu]  memory for the context: …All checked in memory` | What FECS and the engine will use, checked by a second reader |
 | `>> [gpu]  write 0x404170, 0x409614 and 0x41a614: reset the engine's context state …` | |
@@ -1215,14 +1225,16 @@ It should take about one second, ten at most.
 | `[gpu]  the channel has its copy of the image. All checked in memory` | |
 | `[gpu]  before: 0x… …: 0x80000000` | Error words that were there before. Not an error |
 | `>> [gpu]  submit the runlist: write 0xc00088 …`, `enable the channel …` | The GPU knows the channel |
-| `[gpu]  mark C1 is there after … us …` | **The compute class was selected** |
-| `[gpu]  mark C2 is there after … us …` | The engine was idle afterwards |
+| `[gpu]  mark C1 is there after … us …` | **The channel runs:** the host has read its commands. Nothing is said about the compute class yet |
+| `[gpu]  mark C2 is there after … us …` | **The compute class was selected,** and the engine was idle afterwards |
+| `[gpu]  NOTE: still busy … us after mark C2 …` | A finding. The mark counts |
+| `[gpu]  NOTE: in the instance block of … the bit for the kind of its saved state is set …` | A finding |
 | `[gpu]  the channel is off after … us` | |
 | `[gpu]  the memory of step 6 is as it was`, `the context's memory is as it must be …` | Note how many words of the channel's own image changed |
 | `[gpu]  times: …`, two lines | Note them |
 | `[gpu]  THE COMPUTE CONTEXT WORKS: both marks are there. Error words not seen: …` | **Passed.** Note the number |
 | `[gpu]  guard bands unchanged`, `[gpu]  GPU step 7 of 7 done` | **Leave the power on** |
-| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As after step 5 |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As after step 5. Only FECS's ready word may end in other digits than there, for example `0x7d511` instead of `0x7d500` |
 | `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** It comes again every ten seconds |
 | `[gpu]  Step 7 has failed …: …` | How far it came, and the reason. Then the report |
 | `[gpu]  it was writing list …, entry …` | **Note both** |
@@ -1252,13 +1264,16 @@ thing changes between two runs.
 | Seen | Most likely | Next |
 |---|---|---|
 | Ends while it only looked | A register that answered to the probe does not now | Which one; whether the step needs it |
-| Refused write in or after list 5 | A register that the CPU may not write | Which address the report shows; nothing else |
+| `an engine on the graphics engine's runlist is in reset` | Step 6 has not left all copy engines out of reset | `0x000600` at the look, and what step 6 wrote there |
+| `debug page for … after a write` | Something has changed step 3's pages in the memory unit | Which value; NVIDIA's two programs that ran since. **No further run** before the cause is known |
+| Refused write in or after list 5 | A register that the CPU may not write | Which address the report shows; nothing else. **There may be none:** the ring keeps an address, but the bus only sets its flag (`bus 0x4`, both ring words 0). Then the list and the entry count, and the refused write is that one or one before it in the same list |
 | FECS refuses the bind | Instance block, header or tables | FECS's error word; the memory fault in the report |
 | Hangs early in list 4 | A buffer of the engine | The 34 settings; then one kind of page less |
 | Hangs late in list 4, or in 28 or 34 | Something of the set-up is missing | The settings that NVIDIA's driver makes and we left out |
 | FECS does not save, or marks are missing | Size or header of the image | The size that FECS told; its error word |
 | No mark C1, `the engine is in reset, or was` | The runlist's other engines | `0x000600` in the log |
-| No mark C1, no event | The channel's copy of the context, or the runlist | The runlist's state; the current context in the report |
+| No mark C1, no event | The runlist, the doorbell, or the channel's tables: the class is not asked for yet | The runlist's state; the current context in the report |
+| Mark C1, no C2, no event | The context was not loaded, or the engine hangs | The current context (`0x409b00`), FECS's words and the engine's status in the report |
 | Mark C1, no C2, class error | The compute class | The method and its value in the report |
 | Mark C1, no C2, a memory fault | The channel's tables | Its kind and address say which |
 | Something beside our memory changed | Ours, or the chip's | **No further run** before the cause is known |

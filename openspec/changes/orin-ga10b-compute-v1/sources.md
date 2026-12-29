@@ -689,7 +689,7 @@ The parts that need no register access. Checked on 2026-12-29 against the cited 
 
 | Constant | Value | Primary | Also | In code |
 |---|---|---|---|---|
-| Words 132 and 133: the header, bit 2 "virtual" | at 0x210, 4 | `hw/hw_ram_ga10b.h:82` to `:87`; `hal/fifo/ramin_gv11b_fusa.c` | both | `INSTANCE_CONTEXT_AT` 0x210, `INSTANCE_CONTEXT_FORM` 4 |
+| Words 132 and 133: the header, bit 2 "virtual"; bit 3, how the state was saved, may be set by the engine | at 0x210, 4 | `hw/hw_ram_ga10b.h:82` to `:87`; `hal/fifo/ramin_gv11b_fusa.c` | both | `INSTANCE_CONTEXT_AT` 0x210, `INSTANCE_CONTEXT_FORM` 4 |
 | Kind of header | at 0xc, 0x21 | `hc:66`, `:67`; `common/gr/subctx.c:131` to `:159` | `slm-os` | `HEADER_KIND_AT` 0xc, `HEADER_KIND` 0x21 |
 | Address of the image: high half, low half | at 0x78, at 0x7c | `hc:111`, `:112` | `slm-os` | `IMAGE_HIGH_AT` 0x78, `IMAGE_LOW_AT` 0x7c |
 | Patches: how many, only in the image; address, low half, then high at 0x18 | at 0x10, at 0x14 | `hc:68` to `:71` | `slm-os` | `PATCH_COUNT_AT` 0x10, `PATCH_PLACE_AT` 0x14 |
@@ -765,11 +765,11 @@ Checked on 2026-12-29 against the cited lines. `hg` is `hw/hw_gr_ga10b.h`, `gi`x
 |---|---|---|---|---|
 | Engines out of reset; only read. The graphics engine is bit 12 | 0x600 | `hw/hw_mc_ga10b.h:74` | as in step 6 | `ENGINES_SEEN` 0x600 |
 | BAR2's instance block; only read | 0x1714 | as in step 6 | seen on our board | `BAR2_SEEN` 0x1714 |
-| The hub's debug pages, only read: for writes, for reads | 0x100cc8, 0x100ccc | as in step 3 | seen on our board | `DEBUG_WRITE_SEEN` 0x100cc8, `DEBUG_READ_SEEN` 0x100ccc |
+| The hub's debug pages, only compared with what step 3 wrote: for writes, for reads. Without an answer nothing depends on them | 0x100cc8, 0x100ccc | as in step 3 | read back on our board in step 3, before ACR; not asked since | `DEBUG_WRITE_SEEN` 0x100cc8, `DEBUG_READ_SEEN` 0x100ccc |
 | FECS's error word, only read | 0x409818 | `hg:572`, word 6 | seen on our board | `FECS_ERROR_SEEN` 0x409818 |
 | Kinds of work of the engine | 0x400614 | `hg:142`; `gi`ga10b_fusa.c:369 | both | `ENGINE_KINDS` 0x400614 |
 | GPCs' copy of the hub's memory unit control | 0x418880 | `hg:1052`; `gi`ga10b_fusa.c:126 to :152 | both | `GPCS_MMU` 0x418880 |
-| GPCs' copies: of 0x100cc4, 0x100cc8, 0x100ccc, 0x100ec0 | 0x4188b0, 0x4188b4, 0x4188b8, 0x4188ac | `hg:1063`, `:1067`, `:1068`, `:1069`; the same function | both | `GPCS_MMU_DEBUG` 0x4188b0, `GPCS_DEBUG_WRITE` 0x4188b4, `GPCS_DEBUG_READ` 0x4188b8, `GPCS_SLICES` 0x4188ac |
+| GPCs' copies: of 0x100cc4; of the pages that step 3 gave to 0x100cc8 and 0x100ccc; of 0x100ec0, which has answered on our board in step 3 only | 0x4188b0, 0x4188b4, 0x4188b8, 0x4188ac | `hg:1063`, `:1067`, `:1068`, `:1069`; the same function | both | `GPCS_MMU_DEBUG` 0x4188b0, `GPCS_DEBUG_WRITE` 0x4188b4, `GPCS_DEBUG_READ` 0x4188b8, `GPCS_SLICES` 0x4188ac |
 | Two masks of what the GPCs' memory unit counts, both 0 | 0x418890, 0x418894 | `hg:1061`, `:1062`; the same function | both | `GPCS_COUNT_UNITS` 0x418890, `GPCS_COUNT_REQUESTS` 0x418894 |
 | Which events FECS shows to the host | 0x409c24 | `hg:548` to `:557`; `gf`gv11b_fusa.c:164 | both | `FECS_EVENTS_ON` 0x409c24 |
 | Front end's power | 0x404170 | `hg:1046`; `gi`gm20b_fusa.c:271 | both; read on our board: 0 | `FE_POWER` 0x404170 |

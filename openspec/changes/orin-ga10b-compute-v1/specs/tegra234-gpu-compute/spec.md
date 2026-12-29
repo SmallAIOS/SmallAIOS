@@ -118,6 +118,24 @@ Step 7 SHALL run only after the usual copy of step 6 has passed in the same boot
 - **WHEN** the step file permits step 7 and the file for the case says 2 or 3
 - **THEN** the step limit falls to 6, serial says why, and the copy runs
 
+#### Scenario: A setting reads back otherwise
+- **WHEN** a setting of the engine was written, no error flag is set, and it reads back with another value
+- **THEN** serial shows both values and the step goes on
+
+### Requirement: The GPCs get only addresses of our memory
+Step 7 SHALL give the GPCs' memory unit the two debug pages that step 3 took from the GPU's region, and SHALL NOT take them from a register. If the hub's memory unit answers with other addresses, the step SHALL end before its first write.
+
+#### Scenario: The hub names other memory
+- **WHEN** the hub's debug page register reads an address that step 3 did not write
+- **THEN** the step fails, serial shows both values, and nothing of the graphics engine was written
+
+### Requirement: Every engine on the graphics runlist is out of reset
+Before its first write step 7 SHALL take from the device table all engines on the graphics engine's runlist, and SHALL end if one of them is in reset.
+
+#### Scenario: A copy engine beside it is in reset
+- **WHEN** copy engine 0 is on the graphics runlist and its reset bit is 0
+- **THEN** the step fails with the bits read and wanted, and nothing of the graphics engine was written
+
 ### Requirement: FECS is waited for and never asked twice at once
 The kernel SHALL clear FECS's old answer and see it gone before it asks for a bind or a save, SHALL wait at most 2 seconds for either answer, and SHALL NOT ask anything more while an answer is outstanding. An error answer in a wait SHALL count as "not yet". While lists are written and in every wait, the PMU's program and the temperature SHALL be looked after at least every 100 ms.
 
