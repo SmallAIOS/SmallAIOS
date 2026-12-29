@@ -73,6 +73,14 @@ After its work, and after every failure from the submit on, the kernel SHALL dis
 - **WHEN** a register that only tells more gives an error answer
 - **THEN** serial says so once, it is not asked again, and the step goes on
 
+#### Scenario: One error answer in a wait
+- **WHEN** a register that is waited for gives an error answer and then a good one
+- **THEN** serial names the register, the error flag that it left is cleared, and the step goes on
+
+#### Scenario: The channel reports its own fault
+- **WHEN** both marks came and the copy is right, but the channel says that its PBDMA or its engine had a fault
+- **THEN** the step fails with that reason
+
 ### Requirement: A probe after the copy only reads and never fails it
 After the copy has passed and was watched, the kernel SHALL read the registers that the next step needs, each once, only if a file on the boot medium asks for it. It SHALL write nothing but what clears error flags and serves the PMU, and no outcome of it SHALL count as a failure of the copy.
 

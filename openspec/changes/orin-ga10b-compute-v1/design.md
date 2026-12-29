@@ -171,6 +171,8 @@ The CPU cleans what the GPU will read and invalidates what it will have written,
 
 Cleaning stays, whatever the answer is.
 
+**What this case cannot see:** a stray write of the GPU into the source itself. The CPU still holds newer lines of it, and when they are written out they cover whatever the GPU had written there. The page tables show the source read-only, and in cases 1 and 3 every byte of it is compared.
+
 ### 11. Polling, no GPU interrupts
 Interrupts stay masked in the GPU and are not enabled in our interrupt controller. The graphics engine's own enable register is set by one of the register lists of step 3; the mask at the top, written in step 2, is what keeps its interrupts off. A fault then appears as a timeout, so every timeout reads and prints the fault registers of the channel, the memory unit and the graphics engine. Both projects work this way.
 
@@ -350,6 +352,21 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **What decides, and what only tells more.** The first run of step 5 failed on registers that never answer. So the step has two ways to read. A register that it needs must answer. Any other one that gives an error answer is told once, its error flag is cleared, and it is not asked again: number and parts of the copy engines, their options, events, errors and binding, the second PBDMA, gating, limits, and the state of memory faults.
 
+- **What we write and then read back** belongs to the second kind, with one exception: the runlist's permits, write-back and events, the events of the PBDMA, the engine's options, and 0x1714 for BAR2. Reading back proves nothing if there is no answer. Such a register is written all the same, event registers with all ones, and the marks and the comparison decide. A wrong value that does come back still ends the step. The exception is the runlist's address (0xc00880, 0xc00884): the GPU follows it, so it must read back right before the submit.
+- **In a wait** an error answer means "not yet". If a good one follows, the register and the number of error answers are told and the flag is cleared. Otherwise the flag would end the step a moment later, without a name.
+- **Before anything that may clear a flag** the flags are looked at, so that a refused write is never taken for a silent register.
+- **Bits that the chip works out itself** (a channel is busy or on its engine; the PBDMAs' events in the runlist's) get 1 ms to follow. NVIDIA's driver does not say how fast they are.
+- **An event of the runlist's second PBDMA** is a note. That PBDMA gets nothing of ours, and we do not write to it. If the runlist did put our channel there and it failed, no mark would come, and the report shows both.
+- **After a pass** two registers are looked at that may hold an error without an event: the runlist's state (bit 13) and the copy engine's launch error. That is a loud note and no failure. A fault that the channel itself reports before it is cleared is a failure.
+
+Two tests hold this down. One gives each read of the step an error answer in turn. The other makes each register silent for good and has the list of those that may end the step.
+
+**Where the channels are.** The runlist says it itself. That the tables follow each other every 0x2000 bytes is our conclusion. So any place in the space from 0xc20000 to 0xca0000 is taken that is aligned to a table's size and is not the table of the graphics engine's runlist, which is read for this. One behind the first four is told. The only register used there is the one of channel 1.
+
+**No time between "into reset" and "out of it".** NVIDIA's driver for this chip writes, reads until the value is there, and writes the next, for all copy engines together (`ga10b_mc_enable_engine`, `nvgpu_mc_reset_devtype`). It has no other wait before or after. Its 500 µs for copy engines are in the code for older chips. Ours does the same.
+
+**From when on there is something to stop.** The GPU knows nothing of the channel before the write to 0xc00888. If the runlist's address does not read back right, there is a report and no stop. From that write on every failure has one.
+
 **What the person chooses.** `\gpu\copy.txt` says 1, 2 or 3 for the case (decisions 9 and 10), `\gpu\launch.txt` says 1 or 2 for the form of the command. Without the files both are 1. Anything else in one of them, or no high memory for case 3, lowers the step limit to 5, and serial says why: a case other than the one that was meant would cost a visit.
 
 **Not seen on any board.** Each value has a source, and no source has them all together. NVIDIA's driver uses 0x3185 on a privileged channel with addresses of memory. SLM-OS has the channel and never copied. EwokOS's copy ran on an Orin Nano and differs from ours in this, in the order in which we would take the differences back, one in a run:
@@ -381,6 +398,8 @@ What a failure points to first is in the visit sheet. A failure of stage A does 
 | 0x104028 must answer | an error answer is told, and the buffer stays as large as it is. 0, or more than 9 parts, ends the step |
 | An unanswered event register ends the step | is told; the marks and the comparison decide |
 | Waits for the memory unit 10 ms, and late is a failure | the 50 ms of step 5, and `LATE` is printed |
+| Events of both PBDMAs in the runlist's events are errors | only those of the first, which is ours |
+| The channel's table is one of four | any of 64 places, but not the graphics engine's |
 | The number of entries read must be 2 | another number is a note: the manual says that it may lag behind |
 | A changed word in the channel's page is a failure | in its first 512 bytes a note, behind them a failure |
 | Launch form: a change of the image | chosen by a file |

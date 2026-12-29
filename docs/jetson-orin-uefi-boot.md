@@ -1036,6 +1036,9 @@ It should take about one second, ten at most.
 | `[gpu]  copy engine …, doorbell number …, PBDMA …, channel 1 at 0x…` | Note it |
 | about 15 lines `[gpu]  0x… name: value` | How everything was before. Any value is good to know |
 | `[gpu]  NOTE: … does not answer, it reads 0xbad… Not asked again` | A finding, not a failure |
+| `[gpu]  NOTE: … gave … error answers before a good one`, `NOTE: … written to 0x… all the same`, `ERROR FLAGS: …` | The same |
+| `[gpu]  NOTE: this runlist's channel table is at a place that we did not expect …` | A finding: note the number of `channel 1 at 0x…` |
+| `[gpu]  NOTE: events of the second PBDMA, which gets nothing of ours: …` | A finding |
 | `… FAILED: … is not empty`, `… in use already`, `no copy engine that this step can use …` | It ended before its first change; the board switches off all the same |
 | `>> [gpu]  write 0x000600: all copy engines into reset and out of it …` | **The first change of this step** |
 | `[gpu]  0x104028 parts of the copy engines: …` | Note it |
@@ -1052,6 +1055,7 @@ It should take about one second, ten at most.
 | `>> [gpu]  disable the channel …, and take it off …`, `the channel is off after … us` | |
 | `[gpu]  NOTE: the chip has written to the method buffer …` | A finding |
 | `[gpu]  the 4 MiB behind the channel's memory are unchanged` | It wrote nothing where it should not have |
+| `[gpu]  NOTE: AN ERROR WITHOUT AN EVENT, look at it before the next boot: …` | It may pass all the same. **No boot 2 or 3 before the owner has seen it** |
 | `[gpu]  times: …` | Note them |
 | `[gpu]  THE COPY WORKS. Case 1: 65536 bytes are right` | **Passed** |
 | `[gpu]  THE COPY WORKS. Case 2: …` | Passed, with one of three answers: `Cleaning is needed, and stays`, the same with a number of lines, or `NOT DECIDED`. **Note which** |
@@ -1073,6 +1077,26 @@ It should take about one second, ten at most.
 
 `temp_c` should behave as after step 5: 33 to 38 °C there.
 
+### Where it may stop
+
+Registers that nobody has read on this board may stop the board itself: then
+nothing new comes, not even a heartbeat, and the last `>>` line names the place.
+**Wait ten seconds, note that line, cut the power.** The most likely ones first:
+
+| Last line | What it touches |
+|---|---|
+| `>> [gpu]  write 0x001714: where BAR2's instance block is` | BAR2. No step before has touched it |
+| `>> [gpu]  read the runlist of this engine, from 0x…` | The runlist, its PBDMA and the channel's table |
+| `>> [gpu]  write 0x000600: …`, then `>> [gpu]  read the copy engine, 0x104028 and from 0x…` | The copy engine right after its reset |
+| `>> [gpu]  write 0xc00b00, 0xc00828, and clear old events …` | The first writes to the runlist |
+| `>> [gpu]  submit the runlist …`, `>> [gpu]  enable the channel …` | The GPU reads our structures |
+| `>> [gpu]  ring the doorbell …. Stage A` or `Stage B` | The GPU fetches commands, or copies |
+| `>> [gpu]  disable the channel …`, `>> [gpu]  submit an empty runlist …` | The channel is taken off |
+| After a failure: `>> [gpu]  read …` | A register of the report. The reason stands above it, in `Step 6 has failed` |
+
+`>> [gpu]  read the fences 0x1221fc and 0x1241fc, then the error flags` comes in
+between, after a register that did not answer. The `NOTE` before it has the name.
+
 ### What a failure points to
 
 For the owner, after the visit. The first line that fits counts, and only one
@@ -1088,11 +1112,13 @@ thing changes between two runs.
 | No mark A, a memory fault | Page tables | Its kind and address say which |
 | Mark A, then `without a valid context` | Subchannel, or the method buffer | Bit 10 of the runlist's configuration, in the report |
 | Mark A, then a launch error, or no mark B and no event | The command | **`launch.txt` = 2** |
+| The same, and `0x104100 copy engine of this part: …` never shows the number of the engine that was taken | No part of the copy engines works for ours | The map, before any second form. Without an answer there it says nothing |
 | Mark A, then `a method that is privileged` | The channel's rights | A new decision, not a quick change |
 | Mark B, and the copy is complete only later | The command's end | `launch.txt` = 2 |
 | Mark B, wrong data | Addresses or line lengths | The first bytes of the target |
 | Something beside our memory changed | Ours, or the chip's | **No further run** before the cause is known |
 | Only the stop fails | Its order | Not needed for step 7 |
+| The stop fails with `channel 1 … had a fault` | The channel had a fault that nothing else reported | The report's PBDMA and copy engine |
 
 ### When to cut the power
 
