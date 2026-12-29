@@ -12,7 +12,7 @@
 
 #![cfg(all(feature = "cooling-test", feature = "orin-gpu", target_os = "uefi"))]
 
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::region::SIZE;
 
@@ -20,8 +20,9 @@ use crate::cooling::{counter, frequency};
 use crate::cooling_test::has_parts;
 use crate::uart;
 
-/// Whether the PMU was started.
+/// Whether the PMU was started, and when.
 static STARTED: AtomicBool = AtomicBool::new(false);
+static STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a flag asks for this fault of the programs.
 fn wrong(what: &str) -> bool {
@@ -31,6 +32,11 @@ fn wrong(what: &str) -> bool {
 /// The same, once the PMU was started.
 pub fn since_start(what: &str) -> bool {
     STARTED.load(Relaxed) && wrong(what)
+}
+
+/// The same, some seconds after the start: in the watch, or after it.
+pub fn later(what: &str, seconds: u64) -> bool {
+    since_start(what) && counter().wrapping_sub(STARTED_AT.load(Relaxed)) >= seconds * frequency()
 }
 
 const LINES: [&[u8]; 5] = [
@@ -78,6 +84,8 @@ pub struct Programs {
     ring: [u8; RING],
     place: usize,
     lines: usize,
+    /// It has written where it may not.
+    strayed: bool,
     written: usize,
     read: usize,
     commands: [u32; 2],
@@ -105,6 +113,7 @@ impl Programs {
             ring: [0; RING],
             place: 0,
             lines: 0,
+            strayed: false,
             written: log_from,
             read: log_from,
             commands: [0; 2],
@@ -128,7 +137,7 @@ impl Programs {
         let never = wrong("locked") || wrong("hot");
         let starts = Self::since(self.started).is_some_and(|ms| ms < OPENS || never);
         let works = Self::since(self.command_came).is_some_and(|ms| ms < CLOSED);
-        starts || works
+        starts || works || later("closes", 4)
     }
 
     /// Memory of the kernel, at an address that the kernel gave to the GPU.
@@ -165,6 +174,11 @@ impl Programs {
 
     /// What the program has done by now.
     fn go_on(&mut self) {
+        if !self.strayed && later("late-guard", 4) {
+            self.strayed = true;
+            // SAFETY: the first byte of the second guard.
+            unsafe { crate::gpu_test::change_byte(self.region + SIZE) };
+        }
         if self.is_closed() || self.started.is_none() {
             return;
         }
@@ -214,6 +228,7 @@ impl Programs {
             0x50_0c34 => 0xc,
             0x40_9800 => self.ready,
             0x40_9818 => 0x98 * u32::from(self.fecs_started && wrong("fecs-98")),
+            0x41_a100 => 0x10 * u32::from(later("gpccs-halts", 4)),
             0x40_9280 if self.done == 2 => 0xaf88,
             0x10_b65c if started => 3,
             0x10_a0f4 if started => 0x1_8733 | u32::from(self.is_closed()) << 13,
@@ -298,6 +313,7 @@ impl Programs {
         assert!(self.started.is_none(), "the PMU is started twice");
         uart::puts("[test] PMU started\n");
         self.started = Some(counter());
+        STARTED_AT.store(counter(), Relaxed);
         STARTED.store(true, Relaxed);
         let told = u64::from(self.told[0]) | u64::from(self.told[1] ^ 0x8060_0000) << 32;
         assert_eq!(self.get(told).to_le_bytes(), *b"MRVN");

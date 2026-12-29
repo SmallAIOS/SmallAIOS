@@ -12,7 +12,7 @@
 //! after a pass the GPU is watched and then somebody must cut the power.
 
 use super::access::{answered, Window};
-use super::acr::{self, bring_out, look_for_strays, tell_flags, Loaded};
+use super::acr::{self, bring_out, look_for_strays, rest_change, tell_flags, Loaded};
 use super::falcons;
 use super::pmu::{Command, Pmu};
 use super::pmu_memory::build;
@@ -468,32 +468,39 @@ fn keep_watch<B: Board>(
     pmu: &mut Pmu,
 ) -> Result<(), Failure> {
     let start = going.board.now();
-    let (mut cores, mut clocks) = (start, start);
-    let mut told = [None; 3];
+    let mut cores = Cores::first_look(window, going, pmu)?;
+    // When these were last looked at, and when the PMU was last open.
+    let (mut cores_at, mut clocks, mut open_at) = (start, start, start);
     loop {
         let round = going.board.now();
-        if let Some(open) = pmu.attend(window, going)? {
-            pmu.messages_if_any(window, going, &open)?;
+        let open = pmu.attend(window, going)?;
+        if let Some(open) = &open {
+            open_at = going.board.now();
+            pmu.messages_if_any(window, going, open)?;
+        } else if going.since(open_at) >= regs::ANSWER_MS * 1000 {
+            // Its errors, its log and whether it has halted are seen only
+            // while it is open.
+            return Err(Failure::PmuGone(regs::ANSWER_MS));
         }
-        if going.since(cores) >= WATCH_CORES_US {
-            cores = going.board.now();
-            look_at_cores(window, going, &mut told)?;
+        // The last round is one in which the PMU was looked at.
+        let ended = open.is_some() && going.since(start) >= B::WATCH_SECONDS * 1_000_000;
+        if ended || going.since(cores_at) >= WATCH_CORES_US {
+            cores_at = going.board.now();
+            cores.look(window, going, pmu)?;
         }
-        let ended = going.since(start) >= B::WATCH_SECONDS * 1_000_000;
         if ended || going.since(clocks) >= WATCH_CLOCKS_US {
             clocks = going.board.now();
             pmu.settle(window, going)?;
             check_clocks(going)?;
-            if let Some(address) = guard_change(going.board) {
-                return Err(Failure::GuardChanged(address));
-            }
+            look_beside(window, going)?;
             let seconds = going.since(start) / 1_000_000;
             going.tell(format_args!(
-                "watched for {seconds} of {} s: guard bands unchanged",
+                "watched for {seconds} of {} s: guard bands and the 4 MiB behind unchanged",
                 B::WATCH_SECONDS
             ));
         }
         if ended {
+            cores.tell(going, "at the end of the watch");
             return pmu.finish_log(going);
         }
         while going.since(round) < WATCH_ROUND_US {
@@ -502,23 +509,165 @@ fn keep_watch<B: Board>(
     }
 }
 
-/// Tell what the cores say when it is something new.
-fn look_at_cores<B: Board>(
+/// Whether the programs wrote beside their memory. What they wrote may still
+/// be in the GPU's cache, so that is brought out first. The caller looks at
+/// all of the memory after a failure, and says which one counts most.
+fn look_beside<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
-    told: &mut [Option<u32>; 3],
 ) -> Result<(), Failure> {
-    let registers = [regs::PMU_BOOT_RESULT, regs::FECS_READY, regs::FECS_ERROR];
-    let mut now = [None; 3];
-    for (now, register) in now.iter_mut().zip(registers) {
-        *now = Some(window.read_unjudged(register)?);
+    bring_out(window, going).map_err(|(why, _)| why)?;
+    let _ = going.board.boundary();
+    let guard = guard_change(going.board).map(Failure::GuardChanged);
+    let _ = going.board.boundary();
+    let rest = rest_change(going.board).map(Failure::RestChanged);
+    guard.or(rest).map_or(Ok(()), Err)
+}
+
+/// What tells how the cores are, read once a second in the watch.
+const WATCHED: [Register; 10] = [
+    regs::PMU_BOOT_RESULT,
+    regs::FECS_READY,
+    regs::FECS_ERROR,
+    regs::FECS_CPU,
+    regs::GPCCS_CPU,
+    regs::GR_INTERRUPTS,
+    regs::FECS_OUTSIDE_ADDRESS,
+    regs::FECS_OUTSIDE_STATE,
+    regs::GPCCS_OUTSIDE_ADDRESS,
+    regs::GPCCS_OUTSIDE_STATE,
+];
+
+/// The values of [`WATCHED`]. Nobody has seen on this board what they are
+/// while these programs run. So a change is told loudly, and is no failure.
+struct Cores {
+    values: [u32; WATCHED.len()],
+    /// Bits that were 1, and bits that were 0, at any time.
+    ones: [u32; WATCHED.len()],
+    zeros: [u32; WATCHED.len()],
+    /// It gave an error answer, and is not asked again: that sets error flags,
+    /// which must stay free for what the programs do.
+    silent: [bool; WATCHED.len()],
+    told: u32,
+}
+
+impl Cores {
+    /// Some of them were never read before on this board.
+    fn first_look<B: Board>(
+        window: &mut Window<B::Registers>,
+        going: &mut Going<'_, B>,
+        pmu: &mut Pmu,
+    ) -> Result<Self, Failure> {
+        going.next(format_args!(
+            "read FECS and GPCCS, {:#08x}, {:#08x}, {:#08x}, {:#08x}, {:#08x}, {:#08x} and \
+             {:#08x}, now and once a second",
+            regs::FECS_CPU.offset(),
+            regs::GPCCS_CPU.offset(),
+            regs::GR_INTERRUPTS.offset(),
+            regs::FECS_OUTSIDE_ADDRESS.offset(),
+            regs::FECS_OUTSIDE_STATE.offset(),
+            regs::GPCCS_OUTSIDE_ADDRESS.offset(),
+            regs::GPCCS_OUTSIDE_STATE.offset()
+        ))?;
+        let mut cores = Self {
+            values: [0; WATCHED.len()],
+            ones: [0; WATCHED.len()],
+            zeros: [0; WATCHED.len()],
+            silent: [false; WATCHED.len()],
+            told: 0,
+        };
+        let values = cores.read(window, going, pmu)?;
+        cores.values = values;
+        cores.ones = values;
+        cores.zeros = values.map(|value| !value);
+        cores.tell(going, "at the start of the watch");
+        Ok(cores)
     }
-    if now != *told {
-        *told = now;
-        let [boot, ready, error] = now.map(Option::unwrap_or_default);
+
+    /// Read those that answer. One that does not is told, and the flag that it
+    /// leaves is cleared.
+    fn read<B: Board>(
+        &mut self,
+        window: &mut Window<B::Registers>,
+        going: &mut Going<'_, B>,
+        pmu: &mut Pmu,
+    ) -> Result<[u32; WATCHED.len()], Failure> {
+        // So that a flag after this is one of these reads.
+        pmu.settle(window, going)?;
+        let mut values = self.values;
+        let mut refusals = [false; WATCHED.len()];
+        for (number, register) in WATCHED.into_iter().enumerate() {
+            if !self.silent[number] {
+                values[number] = window.read_unjudged(register)?;
+                refusals[number] = answered(register, values[number]).is_err();
+            }
+        }
+        if refusals.contains(&true) {
+            no_ring_fault(refused(window, going, &[])?)?;
+        }
+        for (number, register) in WATCHED.into_iter().enumerate() {
+            if refusals[number] {
+                self.silent[number] = true;
+                going.tell(format_args!(
+                    "NOTE: {} at {:#08x} does not answer, it reads {:#010x}. Not asked again",
+                    register.name(),
+                    register.offset(),
+                    values[number]
+                ));
+            }
+        }
+        Ok(values)
+    }
+
+    /// Tell every bit that is now as it never was before. So nothing new is
+    /// missed, and a bit that goes to and fro does not fill the log.
+    fn look<B: Board>(
+        &mut self,
+        window: &mut Window<B::Registers>,
+        going: &mut Going<'_, B>,
+        pmu: &mut Pmu,
+    ) -> Result<(), Failure> {
+        let values = self.read(window, going, pmu)?;
+        for (number, register) in WATCHED.into_iter().enumerate() {
+            let (before, now) = (self.values[number], values[number]);
+            if now & !self.ones[number] | !now & !self.zeros[number] != 0 {
+                self.told += 1;
+                going.tell(format_args!(
+                    "NOTE: CHANGED IN THE WATCH: {} at {:#08x} reads {now:#x}, and {before:#x} \
+                     before{}",
+                    register.name(),
+                    register.offset(),
+                    if [regs::FECS_CPU, regs::GPCCS_CPU].contains(&register)
+                        && now >> regs::CORE_HALTED_BIT & 1 == 1
+                    {
+                        ". IT HAS HALTED"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            self.ones[number] |= now;
+            self.zeros[number] |= !now;
+        }
+        self.values = values;
+        Ok(())
+    }
+
+    fn tell<B: Board>(&self, going: &mut Going<'_, B>, when: &str) {
+        let [boot, ready, error, fecs, gpccs, graphics, a, b, c, d] = self.values;
         going.tell(format_args!(
-            "PMU boot ROM {boot:#x}, FECS ready word {ready:#x}, error word {error:#x}"
+            "{when}: PMU boot ROM {boot:#x}, FECS ready word {ready:#x}, error word {error:#x}"
         ));
+        going.tell(format_args!(
+            "{when}: FECS core {fecs:#x}, GPCCS core {gpccs:#x}, graphics interrupts \
+             {graphics:#x}, access outside: FECS {a:#x} {b:#x}, GPCCS {c:#x} {d:#x}"
+        ));
+        if self.told > 0 {
+            going.tell(format_args!(
+                "NOTE: {} times something CHANGED IN THE WATCH, see above. No failure, but a \
+                 finding",
+                self.told
+            ));
+        }
     }
-    Ok(())
 }

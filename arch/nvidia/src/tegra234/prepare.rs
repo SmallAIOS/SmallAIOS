@@ -502,6 +502,8 @@ pub(super) fn refused<B: Board>(
     going.board.say(format_args!(
         "ERROR FLAGS: ring {ring:#x} {gpcs:#x}, bus {bus:#x}"
     ));
+    // Two more lines may come, and those of the caller.
+    let _ = going.board.boundary();
     show_refused(window, going.board, lists, [ring, gpcs])?;
     going.board.flush();
 

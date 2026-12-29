@@ -232,7 +232,7 @@ impl Gsp {
             // Those of the next step are not the matter here.
             let of_step_4 = self.flush_busy_after.get(self.flushes_after - 1);
             let later = self.flush_busy_later;
-            let later = later.filter(|(number, _)| number + 4 == self.flushes_after);
+            let later = later.filter(|(number, _)| number + 4 <= self.flushes_after);
             let usual = later.map_or(self.flush_busy, |(_, busy)| busy);
             of_step_4.copied().unwrap_or(usual)
         } else {

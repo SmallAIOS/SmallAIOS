@@ -164,7 +164,9 @@ pub fn run() {
         End::RunOn => {}
         End::SwitchOff(why) => cooling::power_off(why),
         End::CutThePower => loop {
-            ask_for_power_cut(&mut board);
+            if let Err(why) = ask_for_power_cut(&mut board) {
+                cooling::power_off(why);
+            }
         },
     }
 }

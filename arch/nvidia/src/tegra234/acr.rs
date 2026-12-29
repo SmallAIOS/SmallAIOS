@@ -617,6 +617,13 @@ pub(super) fn bring_out<B: Board>(
     Ok(())
 }
 
+/// The first changed byte in the memory behind all that was handed out.
+pub(super) fn rest_change<B: Board>(board: &mut B) -> Option<u64> {
+    let rest = board.region()?.rest();
+    board.clean_and_invalidate(rest);
+    board.region()?.rest_change()
+}
+
 /// Whether anything was written to memory that nobody was given, behind all
 /// that was handed out and in the guards. `behind` is what the caller knows of.
 pub(super) fn look_for_strays<B: Board>(
@@ -624,10 +631,7 @@ pub(super) fn look_for_strays<B: Board>(
     behind: Option<Failure>,
     last: &str,
 ) -> Result<(), (Failure, End)> {
-    if let Some(rest) = board.region().map(|region| region.rest()) {
-        board.clean_and_invalidate(rest);
-    }
-    let rest = board.region().and_then(|region| region.rest_change());
+    let rest = rest_change(board);
     if behind.is_none() && rest.is_none() {
         board.say(format_args!(
             "the {} MiB behind {last} are unchanged",

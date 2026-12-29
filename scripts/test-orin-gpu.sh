@@ -306,9 +306,11 @@ fw=acr run acr-wpr-small       "$fours" good gpu-wpr-small "$forever"
 # goes on cooling. Every failure switches it off.
 fives='5\r\n' cut_now="DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW"
 fw=acr run pmu-good            "$fives" good none "$cut_now" 14
-for what in locked no-init command-stays result halted fecs-98 fecs-stuck hot fast-clock guard panic; do
+for what in locked no-init command-stays result halted fecs-98 fecs-stuck hot fast-clock guard panic \
+    closes late-guard hot-later; do
     fw=acr run pmu-$what       "$fives" good gpu-pmu@$what "$forever"
 done
+fw=acr run pmu-gpccs-halts     "$fives" good gpu-pmu@gpccs-halts "$cut_now"
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -523,8 +525,13 @@ loaded=("${initialized[@]}" '"set region" came back: 0a' 'give the PMU the comma
 expect pmu-good    "${loaded[@]}" 'FECS, ready: there after' "FECS's watchdog" "ask FECS for the size of a context" \
     'the image of a context has 0x7d500 bytes' 'clocks: GPC 0 306000000 Hz' 'guard bands unchanged' \
     'GPU step 5 of 5 done' 'Now the GPU is watched for 12 s. Do not cut the power yet' \
-    'watched for 1[0-9] of 12 s: guard bands unchanged' "$cut_now" 'heartbeat .*fan=full' "$cut_now" 'heartbeat' \
-    'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|no further GPU'
+    "${next}read FECS and GPCCS, 0x409100" 'at the start of the watch: FECS core 0x0, GPCCS core 0x0' \
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' 'at the end of the watch: FECS core 0x0' \
+    "$cut_now" 'heartbeat .*fan=full' "$cut_now" 'heartbeat' \
+    'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|no further GPU|CHANGED IN THE WATCH'
+expect pmu-gpccs-halts "${loaded[@]}" 'GPU step 5 of 5 done' \
+    'NOTE: CHANGED IN THE WATCH: GPCCS core at 0x41a100 reads 0x10, and 0x0 before. IT HAS HALTED' \
+    'NOTE: 1 times something CHANGED IN THE WATCH' "$cut_now" 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON'
 report5=('flags left by step 5: ring' "${next}read the PMU's state" "${next}read the PMU, from 0x10b388, as long as it is open")
 faults=("${next}read memory faults, from 0x100e4c")
 pmu_fails() { # <name> <reason> <pattern before it>...
@@ -543,6 +550,19 @@ pmu_fails fecs-stuck "FECS is not ready: .* reads 0x0, .* 0x0" "${loaded[@]}"
 pmu_fails hot      'told to stop: the chip is too hot' "${running[@]}"
 pmu_fails fast-clock 'the GPC 0 clock runs at 409000000 Hz' "${loaded[@]}"
 expect pmu-fast-clock '!Now the GPU is watched'
+watch_fails() { # <name> <reason> <why it goes off>
+    expect pmu-$1 "${loaded[@]}" 'GPU step 5 of 5 done' 'Now the GPU is watched for 12 s' \
+        "Step 5 has failed in the watch after it: $2" "${report5[@]}" "${faults[@]}" \
+        "The watch after GPU step 5 FAILED: $2" "$cut" "Switching off: $3" 'PSCI SYSTEM_OFF' '\[host\] switched-off' \
+        "$never" '!CUT THE POWER NOW|The board runs on'
+}
+watch_fails closes 'for 3000 ms the PMU was closed or gave only error answers' \
+    'a GPU step failed after it had changed the GPU'
+watch_fails late-guard 'a guard band has changed, first at 0x' "a write outside the GPU's memory"
+expect pmu-hot-later "${loaded[@]}" 'GPU step 5 of 5 done' "$cut_now" \
+    "NVIDIA's programs must stop, and only the power stops them: the chip is too hot" "$cut" \
+    "Switching off: too hot while NVIDIA's programs still run on the GPU" 'PSCI SYSTEM_OFF' '\[host\] switched-off' \
+    "$never" '!FAILED|has failed|work did not stop'
 expect pmu-guard   "${running[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
     "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
     '!step 5 of 5 done|The board runs on|CUT THE POWER NOW'

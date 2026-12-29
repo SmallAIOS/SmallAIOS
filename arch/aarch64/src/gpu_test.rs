@@ -27,7 +27,7 @@
 //! | `gpu-busy` | the graphics engine never becomes idle |
 //! | `gpu-wpr-small` | the protected memory is smaller than the image for ACR |
 //! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
-//! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start |
+//! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start; in the watch: `closes`: the PMU closes itself for good; `late-guard`; `gpccs-halts`, which is only told; `hot-later`: too hot after the watch |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
@@ -52,7 +52,7 @@ use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 
 use crate::boot_uefi::heap_region;
 use crate::cooling_test::{has, has_parts};
-use crate::gpu_test_pmu::{since_start, Programs};
+use crate::gpu_test_pmu::{later, since_start, Programs};
 use crate::mmio::check_device_page;
 use crate::{cache, gpu_window, uart};
 
@@ -347,7 +347,7 @@ static GSP_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    (STARTS.load(Relaxed) > 0 && acr("hot")) || since_start("hot")
+    (STARTS.load(Relaxed) > 0 && acr("hot")) || since_start("hot") || later("hot-later", 20)
 }
 
 fn gsp_read(offset: u32) -> Option<u32> {

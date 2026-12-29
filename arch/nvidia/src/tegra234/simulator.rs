@@ -389,6 +389,10 @@ impl Chip {
         let time = self.time;
         if let Some(pmu) = self.pmu() {
             pmu.go_on(time);
+            let strays = pmu.late_strays();
+            if !strays.is_empty() {
+                self.gsp.as_mut().unwrap().written_by_gpu(&strays);
+            }
         }
         self.times.push(self.time);
         if let Some((at, address)) = self.stray {
@@ -575,6 +579,15 @@ impl Registers for Gpu {
         if let Some((_, flags)) = chip.flags_at.take_if(|(at, _)| *at == offset) {
             for i in 0..3 {
                 chip.posted[i] |= flags[i];
+            }
+        }
+        let by_a_program = chip.pmu.as_mut().and_then(|pmu| {
+            let age = pmu.age();
+            pmu.flags_later.take_if(|(at, _)| *at <= age)
+        });
+        if let Some((_, flags)) = by_a_program {
+            for (posted, flags) in chip.posted.iter_mut().zip(flags) {
+                *posted |= flags;
             }
         }
         // What was posted arrives before the fence answers.

@@ -113,6 +113,10 @@ pub(super) struct Pmu {
     /// The next message, where our commands may be, and the last of each.
     next_message: u32,
     heap: u32,
+    /// We took a message, and do not know whether the PMU has heard of it.
+    unheard: bool,
+    /// The answer to the last command has come.
+    answered: bool,
     last_message: Option<u32>,
     last_command: Option<u32>,
 }
@@ -134,6 +138,8 @@ impl Pmu {
             looked: now,
             next_message: 0,
             heap: 0,
+            unheard: false,
+            answered: false,
             last_message: None,
             last_command: None,
         }
@@ -271,6 +277,26 @@ impl Pmu {
         window: &mut Of<B>,
         going: &mut Going<'_, B>,
         (what, limit_ms): (&'static str, u64),
+        look: impl FnMut(
+            &mut Self,
+            &mut Of<B>,
+            &mut Going<'_, B>,
+            Option<Open>,
+        ) -> Result<Option<T>, Failure>,
+    ) -> Result<T, Failure> {
+        let start = going.board.now();
+        let found = self.wait_quietly(window, going, (what, limit_ms), look)?;
+        let took = going.since(start);
+        going.tell(format_args!("{what}: there after {took} us"));
+        Ok(found)
+    }
+
+    /// The same without a line at the end.
+    fn wait_quietly<B: Board, T>(
+        &mut self,
+        window: &mut Of<B>,
+        going: &mut Going<'_, B>,
+        (what, limit_ms): (&'static str, u64),
         mut look: impl FnMut(
             &mut Self,
             &mut Of<B>,
@@ -284,8 +310,6 @@ impl Pmu {
             let open = self.attend(window, going)?;
             let found = look(self, window, going, open);
             if let Some(found) = self.not_yet(found)? {
-                let took = going.since(start);
-                going.tell(format_args!("{what}: there after {took} us"));
                 return Ok(found);
             }
             if late {
@@ -347,6 +371,19 @@ impl Pmu {
         self.memory.read_message(slot).ok_or(NONE)
     }
 
+    /// Tell the PMU that a message was taken, unless it has heard. It may close
+    /// before we have seen that: then this is asked again in a later round, and
+    /// the message is not taken twice.
+    fn acknowledge<B: Board>(&mut self, window: &mut Of<B>) -> Result<(), Failure> {
+        if self.unheard {
+            if position::<B>(window, regs::PMU_MESSAGE_TAIL)? != self.next_message {
+                set(window, regs::PMU_MESSAGE_TAIL, self.next_message)?;
+            }
+            self.unheard = false;
+        }
+        Ok(())
+    }
+
     /// Wait for the first message. It has a form of its own, and says it more
     /// than fills its place, so only what we need is looked at.
     pub fn wait_for_init<B: Board>(
@@ -355,46 +392,53 @@ impl Pmu {
         going: &mut Going<'_, B>,
     ) -> Result<Init, Failure> {
         let what = ("the PMU's first message", regs::ANSWER_MS);
+        let mut taken = None;
         self.wait(window, going, what, |pmu, window, going, open| {
             if open.is_none() {
                 return Ok(None);
             }
-            let head = position::<B>(window, regs::PMU_MESSAGE_HEAD)?;
-            let tail = position::<B>(window, regs::PMU_MESSAGE_TAIL)?;
-            if head == tail {
-                return Ok(None);
+            if taken.is_none() {
+                let head = position::<B>(window, regs::PMU_MESSAGE_HEAD)?;
+                let tail = position::<B>(window, regs::PMU_MESSAGE_TAIL)?;
+                if head == tail {
+                    return Ok(None);
+                }
+                pmu.last_message = Some(tail);
+                let init = read_init(&pmu.fetch(going.board, tail)?)?;
+                pmu.heap = init.heap[0].next_multiple_of(regs::HEAP_ALIGN);
+                pmu.next_message = next(tail);
+                pmu.unheard = true;
+                taken = Some(init);
             }
-            pmu.last_message = Some(tail);
-            let init = read_init(&pmu.fetch(going.board, tail)?)?;
-            pmu.heap = init.heap[0].next_multiple_of(regs::HEAP_ALIGN);
-            pmu.next_message = next(tail);
-            set(window, regs::PMU_MESSAGE_TAIL, next(tail))?;
-            Ok(Some(init))
+            pmu.acknowledge::<B>(window)?;
+            Ok(taken)
         })
     }
 
-    /// Take all messages, and say whether the answer to `wanted` is there.
+    /// Take all messages. When the answer to `wanted` is among them, this is
+    /// kept, so that it is not lost if the PMU closes meanwhile.
     pub fn messages<B: Board>(
         &mut self,
         window: &mut Of<B>,
         going: &mut Going<'_, B>,
         _: &Open,
         wanted: Option<Command>,
-    ) -> Result<bool, Failure> {
+    ) -> Result<(), Failure> {
+        self.acknowledge::<B>(window)?;
         let head = position::<B>(window, regs::PMU_MESSAGE_HEAD)?;
-        let mut answered = false;
         for _ in 0..regs::QUEUE_LENGTH {
             if self.next_message == head {
                 break;
             }
             let message = self.fetch(going.board, self.next_message)?;
-            // The next one must have room, whatever this one says.
-            set(window, regs::PMU_MESSAGE_TAIL, next(self.next_message))?;
             self.last_message = Some(self.next_message);
             self.next_message = next(self.next_message);
-            answered |= self.judge(&message, wanted)?;
+            self.unheard = true;
+            // Before the PMU hears of it, which may fail.
+            self.answered |= self.judge(&message, wanted)?;
+            self.acknowledge::<B>(window)?;
         }
-        Ok(answered)
+        Ok(())
     }
 
     /// The same when nothing is awaited. The PMU may close meanwhile.
@@ -472,26 +516,32 @@ impl Pmu {
             regs::PMU_COMMAND_HEAD.offset(),
             command.name()
         ))?;
-        if self.look::<B>(window)?.is_none() {
-            return Err(Failure::Pmu("it closed itself before the command"));
-        }
-        // Not read back: it closes itself now.
-        window.write_quietly(regs::PMU_COMMAND_HEAD, next(slot))?;
+        self.answered = false;
+        // The lines took time, so it is looked at once more, right before the
+        // write. Nothing was sent yet: if it is closed, we wait.
+        self.wait_quietly(window, going, what, |pmu, window, _, _| {
+            if pmu.look::<B>(window)?.is_none() {
+                return Ok(None);
+            }
+            // Not read back: it closes itself now.
+            window.write_quietly(regs::PMU_COMMAND_HEAD, next(slot))?;
+            Ok(Some(()))
+        })?;
         going.pause(command.pause_us());
 
-        let (mut taken, mut answered) = (false, false);
+        let mut taken = false;
         let what = (command.name(), regs::ANSWER_MS);
         let waited = self.wait(window, going, what, |pmu, window, going, open| {
             let Some(open) = open else { return Ok(None) };
-            answered |= pmu.messages(window, going, &open, Some(command))?;
+            pmu.messages(window, going, &open, Some(command))?;
             taken = position::<B>(window, regs::PMU_COMMAND_TAIL)? == next(slot);
-            Ok((taken && answered).then_some(()))
+            Ok((taken && pmu.answered).then_some(()))
         });
         waited.map_err(|why| match why {
             Failure::Silent(..) => Failure::NoReply {
                 command: command.name(),
                 taken,
-                answered,
+                answered: self.answered,
             },
             other => other,
         })?;

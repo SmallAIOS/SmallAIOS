@@ -202,10 +202,7 @@ impl WalkedPmu {
         surface.part(start, COMMAND)
     }
 
-    /// The memory of a command, and a copy of its first bytes. Clean before.
-    pub(super) fn command(&self, slot: u32) -> Option<Ours> {
-        self.pieces.surface.part(command(slot)?, COMMAND)
-    }
+    /// A copy of a command's first bytes. Clean before.
     pub(super) fn read_command(&self, slot: u32) -> Option<[u8; 64]> {
         self.copy(command(slot)?)
     }

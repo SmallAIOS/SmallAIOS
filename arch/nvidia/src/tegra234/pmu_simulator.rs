@@ -71,6 +71,8 @@ pub struct Pmu {
     pub closed: Vec<(After, After)>,
     /// Registers that read so from some time on.
     pub later: Vec<(After, u32, u32)>,
+    /// From then on these error flags are set, once.
+    pub flags_later: Option<(After, [u32; 3])>,
     /// Writes to these registers are lost, so often.
     pub lost: Vec<(u32, u32)>,
     /// What the programs change in memory, as offsets into the region.
@@ -82,9 +84,15 @@ pub struct Pmu {
     pub late: Option<(u64, u32)>,
     pub size: (u64, u32),
 
-    /// This read of a register of the PMU's, counted from the end of step 4 on,
-    /// finds it closed.
-    pub refuse_read: Option<usize>,
+    /// The same later than the start, and events that it sends.
+    pub late_writes: Vec<(After, u64)>,
+    pub late_messages: Vec<(After, [u8; 4])>,
+
+    /// These reads of registers of the PMU's, counted from the end of step 4
+    /// on, find it closed.
+    pub refuse_reads: Vec<usize>,
+    /// From then on all of them give only error answers.
+    pub silent_from: After,
     reads: usize,
 
     pub starts: u32,
@@ -96,8 +104,10 @@ pub struct Pmu {
     told: [u32; 2],
     forgotten: bool,
     root: u32,
-    kept: Vec<(u32, u32)>,
-    data: Vec<u8>,
+    /// Settings that were written, or were there before.
+    pub kept: Vec<(u32, u32)>,
+    /// The data memory. The end of it tells of the log.
+    pub data: Vec<u8>,
     place: u32,
     logged: usize,
     written: u32,
@@ -161,13 +171,17 @@ impl Pmu {
             replies: [Reply::good(1), Reply::good(2)],
             closed: Vec::new(),
             later: Vec::new(),
+            flags_later: None,
             lost: Vec::new(),
             writes: Vec::new(),
             fecs: vec![(2000, 1)],
             fecs_error: 0,
             late: None,
             size: (3000, 0x7_d500),
-            refuse_read: None,
+            late_writes: Vec::new(),
+            late_messages: Vec::new(),
+            refuse_reads: Vec::new(),
+            silent_from: EVER,
             reads: 0,
             starts: 0,
             commands: Vec::new(),
@@ -234,7 +248,7 @@ impl Pmu {
                 break;
             }
             for byte in text {
-                let at = DATA_BYTES - 16 - ring as usize + self.written as usize;
+                let at = self.data.len() - 16 - ring as usize + self.written as usize;
                 self.data[at] = *byte;
                 self.written = (self.written + 1) % ring;
             }
@@ -244,6 +258,13 @@ impl Pmu {
         if !self.init_sent && self.init_at <= age && taken as usize >= self.log_wanted {
             self.init_sent = true;
             self.message(self.init);
+        }
+        let is_due = |(at, _): &mut (After, [u8; 4])| *at <= age;
+        let due: Vec<_> = self.late_messages.extract_if(.., is_due).collect();
+        for (_, bytes) in due {
+            let mut message = [0; 64];
+            message[4..8].copy_from_slice(&bytes);
+            self.message(message);
         }
         let Some((at, slot)) = self.sent else { return };
         let reply = self.replies[self.done.min(1)].clone();
@@ -267,6 +288,13 @@ impl Pmu {
             self.sent = None;
             self.done += 1;
         }
+    }
+
+    /// What a program has written to memory since the last time.
+    pub fn late_strays(&mut self) -> Vec<u64> {
+        let age = self.age();
+        let due = self.late_writes.extract_if(.., |(at, _)| *at <= age);
+        due.map(|(_, place)| place).collect()
     }
 
     fn message(&mut self, bytes: [u8; 64]) {
@@ -326,7 +354,8 @@ impl Pmu {
             return None;
         }
         self.reads += 1;
-        if self.started.is_some() && self.refuse_read == Some(self.reads - 1) {
+        let silent = self.refuse_reads.contains(&(self.reads - 1)) || age >= self.silent_from;
+        if self.started.is_some() && silent {
             self.refused = true;
             return Some(0xbadf_5620);
         }
@@ -368,11 +397,11 @@ impl Pmu {
         Some(match offset {
             0x10_a040 => self.told[0],
             0x10_a044 => self.told[1],
-            0x10_a108 => 256 << 9 | 256,
+            0x10_a108 => (self.data.len() as u32 / 256) << 9 | 256,
             0x10_a1c4 => {
                 let at = self.place as usize;
                 self.place += 4;
-                let about = DATA_BYTES - 16;
+                let about = self.data.len() - 16;
                 match at.checked_sub(about) {
                     Some(at) => self.about[at / 4],
                     None => u32::from_le_bytes(self.data[at..][..4].try_into().unwrap()),
@@ -394,8 +423,9 @@ impl Pmu {
 
     fn read_cores(&mut self, offset: u32) -> Option<u32> {
         let since = |at: u64| self.now - at;
-        let later = self.later.iter().find(|(_, o, _)| *o == offset);
-        if let Some((.., value)) = later.filter(|(at, ..)| *at <= self.age()) {
+        let age = self.age();
+        let mut later = self.later.iter().rev();
+        if let Some((.., value)) = later.find(|(at, o, _)| *at <= age && *o == offset) {
             return Some(*value);
         }
         Some(match offset {

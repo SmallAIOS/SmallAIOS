@@ -16,7 +16,7 @@ use super::region::tests::lend;
 use super::regs;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
 use super::simulator::{Chip, Orin, Treatment, SECOND};
-use super::steps::{ask_for_power_cut, run, Board, End};
+use super::steps::{ask_for_power_cut, go_through, run, Board, End};
 
 const STRAY: End = End::SwitchOff("a write outside the GPU's memory");
 const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
@@ -43,6 +43,33 @@ fn with(change: impl FnOnce(&mut Chip)) -> (Orin, End) {
 
 fn pmu(change: impl FnOnce(&mut Pmu)) -> (Orin, End) {
     with(|chip| change(chip.pmu.as_mut().unwrap()))
+}
+
+/// Step 5 without the watch, for tests with many runs. It must pass, with the
+/// good run's log.
+fn passes_with_log(change: impl FnOnce(&mut Pmu), log: &[String]) -> Orin {
+    let board = lend(|region| {
+        let mut board = Orin::with_programs(region, files());
+        change(board.chip.borrow_mut().pmu.as_mut().unwrap());
+        let end = go_through(&mut board, 5).map(|running| running.is_some());
+        assert_eq!(end, Ok(true), "{}", text(&board));
+        board.region = None;
+        board
+    });
+    assert_eq!(says(&board), log);
+    assert_eq!(starts(&board), 1);
+    assert_eq!(board.chip.borrow().flags, [0; 3]);
+    no_long_gap(&board);
+    board
+}
+
+/// What the PMU's program says.
+fn says(board: &Orin) -> Vec<String> {
+    let all = text(board);
+    let lines = all
+        .lines()
+        .filter_map(|line| line.strip_prefix("PMU says: "));
+    lines.map(String::from).collect()
 }
 
 /// The text of step 5 and what follows.
@@ -97,8 +124,11 @@ fn passed((board, end): &(Orin, End)) {
         board,
         "GPU step 5 of 5 done\nNow the GPU is watched for 120 s",
     );
-    has(board, "watched for 120 of 120 s: guard bands unchanged");
-    assert!(text(board).ends_with("guard bands unchanged") || text(board).contains("NOTE"));
+    has(
+        board,
+        "watched for 120 of 120 s: guard bands and the 4 MiB behind unchanged",
+    );
+    assert!(text(board).contains("\nat the end of the watch: PMU boot ROM"));
     has_not(board, "FAILED");
     assert_eq!(starts(board), 1);
     no_long_gap(board);
@@ -154,8 +184,12 @@ fn in_commands(result: &(Orin, End), why: &str) {
 }
 
 fn in_cores(result: &(Orin, End), why: &str) {
+    in_cores_with(result, why, UNKNOWN);
+}
+
+fn in_cores_with(result: &(Orin, End), why: &str, end: End) {
     let part = "with FECS and GPCCS";
-    failed(result, &format!("{part}: {why}"), UNKNOWN, 1);
+    failed(result, &format!("{part}: {why}"), end, 1);
 }
 
 fn in_watch(result: &(Orin, End), why: &str, end: End) {
@@ -234,12 +268,21 @@ fn a_good_run_writes_exactly_this() {
         flush(0x7_0000),
         flush(0x7_0010),
         flush(0x7_0000),
-        // After the watch.
-        flush(0x7_0000),
-        flush(0x7_0010),
-        flush(0x7_0000),
     ];
-    assert_eq!(writes, wanted);
+    // Every ten seconds of the watch, and after it.
+    let in_watch = [0x7_0000, 0x7_0010, 0x7_0000].map(flush).repeat(12 + 1);
+    assert_eq!(writes, [&wanted[..], &in_watch].concat());
+    // What it reports to us is taken off it, and nothing else.
+    let cleared = events.iter().filter_map(|event| match event {
+        Wrote(0x10_a004, value) => Some(*value),
+        _ => None,
+    });
+    let cleared: Vec<_> = cleared.collect();
+    assert!(!cleared.is_empty() && cleared.iter().all(|value| *value == 0xc0));
+    has_not(&board, "has no log that we know");
+    has_not(&board, "is open before its start");
+    // Once, for what was refused before the PMU opened.
+    assert_eq!(text(&board).matches("when we asked it").count(), 1);
 }
 
 fn writes_high(writes: &[(u32, u32)]) -> u64 {
@@ -312,9 +355,15 @@ fn what_a_good_run_says() {
         "the 4 MiB behind the PMU's memory are unchanged",
         "GPU step 5 of 5 done",
         "Now the GPU is watched for 120 s. Do not cut the power yet",
-        "PMU boot ROM 0x3, FECS ready word 0x7d500, error word 0x0",
-        "watched for 10 of 120 s: guard bands unchanged",
-        "watched for 120 of 120 s: guard bands unchanged",
+        ">> read FECS and GPCCS, 0x409100, 0x41a100, 0x400100, 0x409168, 0x40916c, 0x41a168 and \
+         0x41a16c, now and once a second",
+        "at the start of the watch: PMU boot ROM 0x3, FECS ready word 0x7d500, error word 0x0",
+        "at the start of the watch: FECS core 0x0, GPCCS core 0x0, graphics interrupts 0x0, \
+         access outside: FECS 0x0 0x0, GPCCS 0x0 0x0",
+        ">> write 0x070000, 0x070010 and the first again",
+        "watched for 10 of 120 s: guard bands and the 4 MiB behind unchanged",
+        "watched for 120 of 120 s: guard bands and the 4 MiB behind unchanged",
+        "at the end of the watch: FECS core 0x0, GPCCS core 0x0",
         "the 4 MiB behind the PMU's memory are unchanged",
     ] {
         let at = rest.find(line);
@@ -392,7 +441,7 @@ fn afterwards_somebody_is_asked_to_cut_the_power() {
     for _ in 0..3 {
         let accesses = board.chip.borrow().reads_and_writes;
         let (before, looks) = (board.now(), board.boundaries.len());
-        ask_for_power_cut(&mut board);
+        assert_eq!(ask_for_power_cut(&mut board), Ok(()));
         let took = board.now() - before;
         assert!((10 * SECOND..11 * SECOND).contains(&took), "{took}");
         assert!(board.boundaries.len() > looks + 1000);
@@ -404,6 +453,33 @@ fn afterwards_somebody_is_asked_to_cut_the_power() {
         assert_eq!(board.chip.borrow().reads_and_writes, accesses);
     }
     no_long_gap(&board);
+}
+
+/// Too hot after the watch: the board goes off at once, and says why.
+#[test]
+fn work_that_must_stop_after_the_watch_switches_the_board_off() {
+    for (reason, why) in [
+        (Reason::TooHot, "too hot while NVIDIA's programs still run"),
+        (Reason::TemperatureUnknown, "temperature unknown while NV"),
+        (Reason::FanStopped, "the fan stopped while NVIDIA's prog"),
+        (Reason::PoweringOff, "told to stop while NVIDIA's program"),
+    ] {
+        for later in [0, 5 * SECOND] {
+            let (mut board, end) = go(|_| {});
+            assert_eq!(end, End::CutThePower);
+            let begins = board.now();
+            board.stop_at = Some((begins + later, reason));
+            let result = ask_for_power_cut(&mut board);
+            assert!(result.unwrap_err().starts_with(why), "{result:?}");
+            assert!(board.now() - begins < later + SECOND / 5);
+            has(
+                &board,
+                &format!("NVIDIA's programs must stop, and only the power stops them: {reason}"),
+            );
+            assert!(text(&board).ends_with("CUT THE POWER AT ONCE"));
+            assert_eq!(text(&board).contains("CUT THE POWER NOW"), later > 0);
+        }
+    }
 }
 
 #[test]
@@ -506,6 +582,8 @@ fn another_gpc_than_ours_ends_it_before_the_start() {
         no_start(&result, "");
         has(&result.0, why);
     }
+    let both = value(0x50_0c34, 0x3);
+    has(&both.0, "at 0x500c30 reads 0x30003, and we know");
     no_start(
         &value(0x50_0c50, 0xbadf_1201),
         "PES that are there at 0x500c50",
@@ -539,6 +617,23 @@ fn the_settings_before_the_start() {
         no_start(&read(offset, wrong), "PMU mailbox ");
         let result = with(|chip| chip.refuse.push((offset, [0x100, 0, 0])));
         no_start(&result, "the GPU refused an access");
+    }
+    // Bits that are set already stay set.
+    let set = [
+        (0x17_e2b4, 0x00b0_0000),
+        (0x10_0c80, 0x0a00_0000),
+        (0x10_0800, 0x0200_0004),
+    ];
+    let result = pmu(|pmu| pmu.kept.extend(set));
+    passed(&result);
+    has_not(&result.0, "not as wanted");
+    for (offset, value) in [
+        (0x17_e2b4, 0x00b0_0000),
+        (0x10_0c80, 0x0210_8000),
+        (0x10_0800, 0x0200_0004),
+        (0x4c20, 0x0200_0004),
+    ] {
+        assert!(step_5(&result.0).contains(&Wrote(offset, value)));
     }
     // Nothing went to the memory unit before it was ready, or after.
     let never = read(0x10_0c80, 0);
@@ -584,38 +679,111 @@ fn the_boot_rom_and_the_lock() {
 }
 
 /// Between two rounds the PMU may close at any moment. That is told, and what
-/// we had in hand comes again.
-#[test]
-fn a_door_that_closes_in_our_face_does_no_harm() {
-    let good = go(|_| {});
-    let log = |board: &Orin| -> Vec<String> {
-        let all = text(board);
-        let lines = all.lines().filter(|line| line.starts_with("PMU says"));
-        lines.map(String::from).collect()
-    };
-    let reads = |board: &Orin| {
-        let events = step_5(board);
-        let start = events.iter().position(|e| *e == START).unwrap();
-        let end = |e: &Event| matches!(e, Said(line) if line.starts_with("GPU step 5 of 5"));
-        let end = events.iter().position(end).unwrap();
-        let read = |e: &&Event| matches!(e, Read(0x10_a000..0x10_c000));
-        let before = events[..start].iter().filter(read).count();
-        before..before + events[start..end].iter().filter(read).count()
-    };
-    // Each read of the PMU's in turn is refused, as if it had just closed.
-    let all = reads(&good.0);
-    assert!(all.len() > 200);
-    for number in all.step_by(3) {
-        let result = pmu(|pmu| pmu.refuse_read = Some(number));
-        let board = &result.0;
-        passed(&result);
-        assert_eq!(log(board), log(&good.0), "read {number}");
-        assert_eq!(board.chip.borrow().flags, [0; 3]);
+/// we had in hand comes again. Each read of the PMU's in turn is refused, as if
+/// it had just closed: every fourth here, since each is a whole run.
+fn close_the_door_at(part: usize) {
+    let good = passes_with_log(|_| {}, &says(&go(|_| {}).0));
+    let log = says(&good);
+    let all = pmu_reads(&good, |_| true);
+    assert!(all.len() > 350, "{}", all.len());
+    for number in all.into_iter().skip(part).step_by(4) {
+        passes_with_log(|pmu| pmu.refuse_reads.push(number), &log);
     }
 }
 
 #[test]
+fn a_door_that_closes_in_our_face_does_no_harm_1() {
+    close_the_door_at(0);
+}
+
+#[test]
+fn a_door_that_closes_in_our_face_does_no_harm_2() {
+    close_the_door_at(1);
+}
+
+#[test]
+fn a_door_that_closes_in_our_face_does_no_harm_3() {
+    close_the_door_at(2);
+}
+
+#[test]
+fn a_door_that_closes_in_our_face_does_no_harm_4() {
+    close_the_door_at(3);
+}
+
+/// The numbers of the reads of these registers of the PMU's, as the simulator
+/// counts them, from its start to the end of the step.
+fn pmu_reads(board: &Orin, wanted: impl Fn(u32) -> bool) -> Vec<usize> {
+    let events = step_5(board);
+    let start = events.iter().position(|e| *e == START).unwrap();
+    let reads = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Read(offset @ 0x10_a000..0x10_c000) => Some((at, *offset)),
+            _ => None,
+        });
+    let numbered = reads.enumerate();
+    let numbered = numbered.filter(|(_, (at, offset))| *at > start && wanted(*offset));
+    numbered.map(|(number, _)| number).collect()
+}
+
+/// A PMU that sends an event with the answer, and closes itself while we take
+/// both: neither is lost, and neither is taken twice.
+#[test]
+fn two_messages_and_a_closed_door() {
+    let event = |pmu: &mut Pmu| {
+        for reply in &mut pmu.replies {
+            reply.messages.push([0x13, 8, 4, 0]);
+        }
+    };
+    let log = says(&pmu(event).0);
+    let events = log
+        .iter()
+        .filter(|line| line.contains("(event of unit 0x13"));
+    assert_eq!(events.count(), 2);
+    let good = passes_with_log(event, &log);
+    // Those of the queue's two positions.
+    let reads = pmu_reads(&good, |offset| matches!(offset, 0x10_a4c8 | 0x10_a4cc));
+    assert!(reads.len() >= 20, "{}", reads.len());
+    for number in reads {
+        let refuse = |pmu: &mut Pmu| {
+            event(pmu);
+            pmu.refuse_reads.push(number);
+        };
+        passes_with_log(refuse, &log);
+    }
+}
+
+#[test]
+fn refusals_are_told_three_times() {
+    let good = go(|_| {}).0;
+    let told = |board: &Orin| -> Vec<String> {
+        let all = text(board);
+        let lines = all.lines();
+        let lines = lines.filter_map(|line| line.strip_prefix("NOTE: the PMU was closed"));
+        lines
+            .map(|line| line.split(". ").next().unwrap().into())
+            .collect()
+    };
+    let first = " when we asked it, 2 times so far";
+    assert_eq!(told(&good), [first]);
+    // Reads of the PMU's in the watch, a second and more apart.
+    let result = pmu(|pmu| pmu.refuse_reads = vec![1000, 1200, 1400, 1600, 1800]);
+    passed(&result);
+    let more = [3, 4].map(|count| format!(" when we asked it, {count} times so far"));
+    assert_eq!(told(&result.0), [&[first.into()], &more[..]].concat());
+    assert_eq!(result.0.chip.borrow().flags, [0; 3]);
+}
+
+#[test]
 fn a_refusal_that_is_not_ours_ends_it() {
+    // Nothing of ours was refused before the PMU opened.
+    let result = with(|chip| {
+        chip.pmu.as_mut().unwrap().silent = 0;
+        chip.refuse.push((0x10_b388, [0, 0, 4]));
+    });
+    in_commands(&result, "the GPU refused an access or had an error (ring ");
     // While we have none ourselves, and the flag alone would look the same.
     let at = |offset, flags| with(|chip| chip.flags_at = Some((offset, flags)));
     for flags in [[0, 0, 4], [1, 0, 0], [0, 1, 0], [0, 0, 8], [0, 0, 0xc]] {
@@ -651,6 +819,11 @@ fn the_pmus_own_errors_end_it() {
     }
     // Others, and "halted" alone, are no error.
     passed(&pmu(|pmu| pmu.later.push((40_000, 0x10_a008, 0x10))));
+    // Before the first command there is none to show.
+    let early = pmu(|pmu| pmu.later.push((40_000, 0x10_b388, 0x90)));
+    after_start(&early, "the PMU's program: it has halted");
+    has_not(&early.0, "last command");
+    has_not(&early.0, "last message");
     for bits in [4, 1, 0x8000] {
         let later = (40_000, 0x10_a7b0, bits | 2);
         let result = pmu(|pmu| pmu.later.push(later));
@@ -789,6 +962,71 @@ fn a_command_that_goes_wrong() {
     in_commands(&result, "PMU commands, taken at 0x10a824 reads 0x10");
 }
 
+/// When something was written after the PMU's start, and what.
+fn written(board: &Orin, wanted: u32) -> Vec<(u64, u32)> {
+    let chip = board.chip.borrow();
+    let access = |e: &&Event| matches!(e, Read(_) | Wrote(..));
+    let accesses = chip.events.iter().filter(access);
+    let timed: Vec<_> = accesses.zip(&chip.times).collect();
+    let (_, start) = timed.iter().find(|(e, _)| **e == START).unwrap();
+    let writes = timed.iter().filter_map(|(event, time)| match event {
+        Wrote(offset, value) if *offset == wanted => Some((*time - *start, *value)),
+        _ => None,
+    });
+    writes.collect()
+}
+
+/// The next access of the PMU's after a command.
+fn left_alone_for(board: &Orin, from: u64) -> u64 {
+    let chip = board.chip.borrow();
+    let access = |e: &&Event| matches!(e, Read(_) | Wrote(..));
+    let accesses = chip.events.iter().filter(access);
+    let timed: Vec<_> = accesses.zip(&chip.times).collect();
+    let (_, start) = timed.iter().find(|(e, _)| **e == START).unwrap();
+    let of_pmu =
+        |e: &Event| matches!(e, Read(o) | Wrote(o, _) if matches!(o, 0x10_a000..0x10_c000));
+    let next = timed
+        .iter()
+        .find(|(event, time)| of_pmu(event) && **time > *start + from);
+    *next.unwrap().1 - *start - from
+}
+
+/// The PMU closes itself at once, and nobody may touch it before that.
+#[test]
+fn after_a_command_the_pmu_is_left_alone() {
+    // Without a log, whose lines would take the time.
+    let (board, _) = pmu(|pmu| {
+        pmu.log.clear();
+        pmu.log_wanted = 0;
+    });
+    let commands = written(&board, 0x10_a804);
+    let pauses: Vec<_> = commands
+        .iter()
+        .map(|(at, _)| left_alone_for(&board, *at))
+        .collect();
+    assert_eq!(pauses.len(), 2);
+    assert!((2000..2500).contains(&pauses[0]), "{pauses:?}");
+    assert!((5000..5500).contains(&pauses[1]), "{pauses:?}");
+}
+
+/// It closes itself while the line about the command is printed. Nothing was
+/// sent yet, so that costs nothing.
+#[test]
+fn a_command_waits_until_the_pmu_is_open() {
+    let good = go(|_| {}).0;
+    for (sent, (at, _)) in written(&good, 0x10_a804).into_iter().enumerate() {
+        let closed = |to| pmu(|pmu| pmu.closed.push((at - 20_000, to)));
+        passed(&closed(at + 50_000));
+        passed(&closed(at + 2_900_000));
+        let never = closed(EVER);
+        in_commands(
+            &never,
+            "the PMU, open for a command did not come in 3000 ms",
+        );
+        assert_eq!(written(&never.0, 0x10_a804).len(), sent);
+    }
+}
+
 fn ended_line(text: &[u8]) -> Vec<u8> {
     [text, &[0]].concat()
 }
@@ -796,9 +1034,17 @@ fn ended_line(text: &[u8]) -> Vec<u8> {
 #[test]
 fn the_log_is_read_in_time() {
     // Around the end of the ring, at every place in a word.
+    let good = says(&go(|_| {}).0);
     for log_from in 0x3f0 - 70..0x3f0 {
-        passed(&pmu(|pmu| pmu.log_from = log_from));
+        passes_with_log(|pmu| pmu.log_from = log_from, &good);
     }
+    // As large as the memory before what tells of it, and a byte too large.
+    passed(&pmu(|pmu| pmu.data = vec![0; 1024]));
+    let result = pmu(|pmu| {
+        pmu.data = vec![0; 1024 - 256];
+        pmu.log.clear();
+    });
+    after_start(&result, "the PMU's log cannot be read: its size is 0x3f0");
     // Much more than fits, and more lines than we print.
     let result = pmu(|pmu| {
         for number in 0..90u64 {
@@ -843,6 +1089,71 @@ fn a_line_without_an_end_does_not_stop_the_pmu() {
         .acknowledged
         .clone();
     assert_eq!(last.last(), Some(&276));
+}
+
+/// Text without an end stays in the ring for 100 ms after the last change,
+/// unless it fills more than half of it.
+#[test]
+fn when_a_line_without_an_end_is_taken() {
+    let taken = |log: &[(u64, usize)]| {
+        let result = pmu(|pmu| {
+            let line = |(at, length): &(u64, usize)| (*at, vec![b'u'; *length]);
+            pmu.log = log.iter().map(line).collect();
+            pmu.log_wanted = 0;
+            // The kernel waits for it meanwhile, with a look every millisecond.
+            pmu.init_at = 1_000_000;
+        });
+        passed(&result);
+        written(&result.0, 0x10_a83c)
+    };
+    let all = |log: &[(u64, usize)], from: u64| {
+        let taken = taken(log);
+        let whole = log.iter().map(|(_, length)| *length as u32).sum();
+        let [(at, up_to)] = taken[..] else {
+            panic!("{taken:?}")
+        };
+        assert_eq!(up_to, whole);
+        assert!((from..from + 5000).contains(&at), "{log:?}: {at}");
+    };
+    all(&[(500_000, 505)], 500_000);
+    all(&[(500_000, 504)], 600_000);
+    all(&[(500_000, 5)], 600_000);
+    // More of it came meanwhile.
+    all(&[(500_000, 5), (580_000, 5)], 680_000);
+}
+
+/// What does not fit or is too much for serial is counted.
+#[test]
+fn what_nobody_sees_is_counted() {
+    let more = |count: u64, length: usize| {
+        pmu(|pmu| {
+            for number in 0..count {
+                let line = ended_line(&vec![b'x'; length]);
+                pmu.log.push((30_100 + number, line));
+            }
+        })
+    };
+    // With the five before them, 64 lines are printed and no more.
+    let result = more(59, 9);
+    assert_eq!(says(&result.0).len(), 64);
+    has_not(&result.0, "more lines and");
+    let result = more(90, 9);
+    assert_eq!(says(&result.0).len(), 64);
+    has(
+        &result.0,
+        "NOTE: 31 more lines and 0 bytes of the PMU's log are not shown",
+    );
+    // Here lines are cut where nothing more fitted.
+    let result = more(90, 99);
+    let all = text(&result.0);
+    let note = all.lines().find(|line| line.contains(" more lines and "));
+    let words: Vec<_> = note.unwrap().split(' ').collect();
+    let bytes: usize = words[5].parse().unwrap();
+    let shown = says(&result.0).concat().matches('x').count();
+    assert_eq!(words[1], "0");
+    // Of the bytes that are neither, each ended a line.
+    let ends = 90 * 100 - shown - bytes;
+    assert!(ends > 0 && ends <= 90, "{shown} {bytes}");
 }
 
 #[test]
@@ -1059,6 +1370,222 @@ fn what_the_programs_write_to_our_memory_is_found() {
     failed_after(64 << 20, "a guard band has changed, first at 0x", STRAY);
 }
 
+/// A write to a place that it may not use and one beside its memory: the
+/// second counts more, and both are told.
+#[test]
+fn two_wrong_writes_are_both_told() {
+    let first = our_pages().1;
+    let result = pmu(|pmu| pmu.writes.extend([first + 4096, 64 << 20]));
+    in_cores_with(&result, "a guard band has changed, first at 0x", STRAY);
+    has(
+        &result.0,
+        "also: the memory of the PMU's program is not right: its crash dump, byte 0x0",
+    );
+}
+
+/// A program that writes beside its memory a while after its start. The GPU
+/// keeps it in its cache until it is told to bring it out.
+#[test]
+fn a_late_stray_write_is_found_within_ten_seconds() {
+    let behind = our_pages().1 + 269 * 4096;
+    for (place, why) in [
+        (64 << 20, "a guard band has changed, first at 0x"),
+        (
+            behind,
+            "memory that nobody was given has changed, first at 0x",
+        ),
+    ] {
+        let result = pmu(|pmu| pmu.late_writes.push((15 * SECOND, place)));
+        in_watch(&result, why, STRAY);
+        has(&result.0, "watched for 10 of 120 s");
+        has_not(&result.0, "watched for 20 of 120 s");
+    }
+}
+
+/// The flushes of step 5 have gone well, and the next one never ends. Without it nobody knows what was written.
+#[test]
+fn a_flush_that_does_not_end_in_the_watch() {
+    let result = with(|chip| chip.gsp.as_mut().unwrap().flush_busy_later = Some((5, u32::MAX)));
+    in_watch(
+        &result,
+        "memory flush at 0x070000 did not get there in time",
+        NOT_WRITTEN,
+    );
+    has(&result.0, "guards and image NOT KNOWN");
+}
+
+/// Its errors, its log and its core are seen only while it is open.
+#[test]
+fn the_watch_must_see_the_pmu() {
+    let gone = "for 3000 ms the PMU was closed or gave only error answers";
+    for from in [
+        3 * SECOND,
+        60 * SECOND,
+        119 * SECOND,
+        120 * SECOND + 500_000,
+    ] {
+        in_watch(&pmu(|pmu| pmu.closed.push((from, EVER))), gone, UNKNOWN);
+        in_watch(&pmu(|pmu| pmu.silent_from = from), gone, UNKNOWN);
+    }
+    // Not when it opens in time, also around the end. The watch began about a
+    // second after the start.
+    for from in [3 * SECOND, 60 * SECOND, 120 * SECOND] {
+        passed(&pmu(|pmu| pmu.closed.push((from, from + 2_900_000))));
+    }
+    // It must be open at the end.
+    let result = pmu(|pmu| pmu.closed.push((120 * SECOND, 122 * SECOND + 900_000)));
+    passed(&result);
+    assert!(text(&result.0).contains("watched for 121 of 120 s"));
+    // And it has the time between one round and the next.
+    passed(&pmu(|pmu| {
+        for second in 3..118 {
+            let from = second * SECOND;
+            pmu.closed.push((from, from + 900_000));
+        }
+    }));
+}
+
+/// It ends some time, whatever takes so long.
+#[test]
+fn the_watch_takes_150_seconds_at_most() {
+    let begins = go(|_| {}).0.boundaries.last().copied().unwrap() - 60 * SECOND;
+    let (board, end) = go(|board| {
+        board.boundary_slow_from = begins;
+        board.boundary_takes = 8 * SECOND;
+    });
+    assert_eq!(end, UNKNOWN);
+    has(
+        &board,
+        "in the watch after it: it took longer than 150000 ms",
+    );
+}
+
+#[test]
+fn messages_in_the_watch() {
+    let message = |bytes| pmu(|pmu| pmu.late_messages.push((50 * SECOND, bytes)));
+    passed_with(
+        &message([0x13, 8, 4, 0]),
+        "PMU says: (event of unit 0x13, 8 bytes)",
+    );
+    in_watch(
+        &message([0x0a, 44, 0, 2]),
+        &format!("{INIT}not an answer to us"),
+        UNKNOWN,
+    );
+}
+
+/// Nobody has seen what is normal, so a change is told and is no failure.
+#[test]
+fn a_change_of_the_cores_is_told_loudly() {
+    let cores = [
+        (0x40_9100, 0x10, "FECS core"),
+        (0x41_a100, 0x10, "GPCCS core"),
+        (0x40_9168, 0x1234, "FECS access outside, address"),
+        (0x40_916c, 0x8000_0000, "FECS access outside, state"),
+        (0x41_a168, 0x1234, "GPCCS access outside, address"),
+        (0x41_a16c, 0x8000_0000, "GPCCS access outside, state"),
+        (0x40_0100, 0x8000_0000, "graphics engine interrupts"),
+        (0x40_9818, 0x21, "FECS error word"),
+    ];
+    let changed = "NOTE: CHANGED IN THE WATCH: ";
+    for (offset, value, name) in cores {
+        let result = pmu(|pmu| pmu.later.push((30 * SECOND, offset, value)));
+        passed_with(
+            &result,
+            &format!("{changed}{name} at {offset:#08x} reads {value:#x}, and 0x0 before"),
+        );
+        has(
+            &result.0,
+            "NOTE: 1 times something CHANGED IN THE WATCH, see above",
+        );
+        let halted = matches!(offset, 0x40_9100 | 0x41_a100);
+        let text = text(&result.0);
+        assert_eq!(text.contains("IT HAS HALTED"), halted);
+        assert_eq!(text.matches(changed).count(), 1);
+        // As it is from the start, it is only shown.
+        let result = pmu(|pmu| pmu.later.push((0, offset, value)));
+        if offset != 0x40_9818 {
+            passed(&result);
+            has(&result.0, &format!("{value:#x}"));
+        }
+        has_not(&result.0, changed);
+    }
+    has_not(&go(|_| {}).0, changed);
+}
+
+/// A core that sleeps and wakes is told once, and a halt after that as well.
+#[test]
+fn a_bit_that_goes_to_and_fro_does_not_fill_the_log() {
+    let result = pmu(|pmu| {
+        for second in 5..100u64 {
+            let value = if second < 90 {
+                0x20 * (second as u32 % 2)
+            } else {
+                0x10
+            };
+            pmu.later.push((second * SECOND, 0x40_9100, value));
+        }
+    });
+    passed(&result);
+    let all = text(&result.0);
+    assert_eq!(all.matches("CHANGED IN THE WATCH: ").count(), 2);
+    has(&result.0, "reads 0x20, and 0x0 before\n");
+    has(&result.0, "reads 0x10, and 0x20 before. IT HAS HALTED");
+    has(&result.0, "NOTE: 2 times something CHANGED");
+}
+
+#[test]
+fn the_cores_are_read_once_a_second() {
+    let result = go(|_| {});
+    passed(&result);
+    let events = step_5(&result.0);
+    for offset in [0x40_9168, 0x41_a168, 0x40_0100] {
+        let reads = events.iter().filter(|e| **e == Read(offset)).count();
+        assert!((100..=125).contains(&reads), "{offset:#x}: {reads}");
+    }
+}
+
+/// Some of these registers were never read on this board.
+#[test]
+fn a_core_register_that_does_not_answer_is_not_asked_again() {
+    for (offset, flags) in [
+        (0x41_a168, [0, 1, 0]),
+        (0x40_9168, [0x100, 0, 0]),
+        (0x40_0100, [0, 0, 4]),
+        (0x41_a16c, [0x100, 1, 4]),
+        (0x40_916c, [0; 3]),
+    ] {
+        let result = with(|chip| {
+            chip.values.push((offset, 0xbadf_1201));
+            chip.flags_at = Some((offset, flags));
+        });
+        passed_with(
+            &result,
+            &format!("at {offset:#08x} does not answer, it reads 0xbadf1201. Not asked again"),
+        );
+        let events = step_5(&result.0);
+        let reads = events.iter().filter(|e| **e == Read(offset)).count();
+        assert_eq!(reads, 1, "{offset:#x}");
+        assert_eq!(result.0.chip.borrow().flags, [0; 3]);
+        has_not(&result.0, "CHANGED IN THE WATCH");
+    }
+    // It answers at first.
+    let later = (30 * SECOND, 0x41_a100, 0xbadf_1201);
+    let result = pmu(|pmu| pmu.later.push(later));
+    passed_with(&result, "GPCCS core at 0x41a100 does not answer");
+    has(&result.0, "CHANGED IN THE WATCH: GPCCS core");
+    // A flag without an error answer is not ours.
+    let not_ours = "the GPU refused an access or had an error";
+    let result = with(|chip| chip.flags_at = Some((0x41_a168, [0, 1, 0])));
+    in_watch(&result, not_ours, UNKNOWN);
+    // Nor is one that was there before our read got such an answer.
+    let result = pmu(|pmu| {
+        pmu.flags_later = Some((29 * SECOND, [0x100, 0, 0]));
+        pmu.later.push((29 * SECOND + 1, 0x41_a100, 0xbadf_1201));
+    });
+    in_watch(&result, not_ours, UNKNOWN);
+}
+
 #[test]
 fn without_the_flush_nothing_is_known() {
     // Four of step 4's after its start, and the last of these is for ever.
@@ -1165,7 +1692,24 @@ fn the_report_has_all_of_it() {
             _ => {}
         }
     }
-    has(&result.0, "0x40980");
+    // Six values on a line, each line with its first address.
+    let zeros = " 0x0".repeat(5);
+    has(
+        &result.0,
+        &format!("\n0x409800 FECS mailboxes: 0x2{zeros}\n"),
+    );
+    has(
+        &result.0,
+        &format!("\n0x409818 FECS mailboxes: 0x0{zeros}\n"),
+    );
+    has(
+        &result.0,
+        &format!("\n0x502830 GPCCS mailboxes: 0x0{zeros}\n"),
+    );
+    // Bytes of a dump only if there are some.
+    has(&result.0, "the PMU's crash dump: 0 bytes not zero");
+    has_not(&result.0, "crash dump: 0000");
+    has(&result.0, "last command: 01000000");
 }
 
 /// Of the PMU's memory, each byte that we write or leave zero counts.
@@ -1200,6 +1744,10 @@ fn every_byte_of_the_pmus_memory_is_looked_at() {
             }
         }
         assert!((0..6).all(|number| walked.is_as_built(number)));
+        // The queues have 16 places.
+        let places = |slot| [walked.read_command(slot), walked.read_message(slot)];
+        assert_eq!(places(15), [Some([0; 64]); 2]);
+        assert_eq!(places(16), [None; 2]);
     });
 }
 

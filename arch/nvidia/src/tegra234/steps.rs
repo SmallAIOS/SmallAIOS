@@ -215,6 +215,8 @@ pub enum Failure {
         taken: bool,
         answered: bool,
     },
+    /// During the watch nobody could look at the PMU for so many milliseconds.
+    PmuGone(u64),
     /// The result of a command.
     CommandFailed(&'static str, u8),
     PmuNotStarted,
@@ -474,6 +476,11 @@ impl fmt::Display for Failure {
                     _ => "it answered and did not take the command",
                 }
             ),
+            Self::PmuGone(limit) => write!(
+                f,
+                "for {limit} ms the PMU was closed or gave only error answers, so nobody knows \
+                 what its program does"
+            ),
             Self::CommandFailed(command, result) => {
                 write!(f, "the PMU could not do \"{command}\", result {result:#x}")
             }
@@ -690,10 +697,34 @@ enum Gpu<R> {
     Running(Running<R>),
 }
 
-/// Do the steps up to `limit`, none after one that failed, and look at the
-/// guard bands after each. Call once, with work accepted.
+/// Do the steps up to `limit`, and after the last one watch the GPU. Call
+/// once, with work accepted.
 pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     let limit = limit.min(LAST_STEP);
+    let running = match go_through(board, limit) {
+        Ok(Some(running)) => running,
+        Ok(None) => return End::RunOn,
+        Err(end) => return end,
+    };
+    match programs::watch(board, running) {
+        Ok(()) => End::CutThePower,
+        Err((why, off)) => {
+            board.say(format_args!(
+                "The watch after GPU step {limit} FAILED: {why}. The board switches itself off. \
+                 This is intended"
+            ));
+            warn_before_off(board, limit);
+            off
+        }
+    }
+}
+
+/// The steps alone: none after one that failed, and a look at the guard bands
+/// after each. Returns the GPU if programs run on it now.
+pub(super) fn go_through<B: Board>(
+    board: &mut B,
+    limit: u32,
+) -> Result<Option<Running<B::Registers>>, End> {
     let mut gpu = Gpu::Untouched;
     for step in 1..=limit {
         let run_on = |why| (why, End::RunOn);
@@ -729,7 +760,7 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
         if let Err(why) = guards {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
             warn_before_off(board, step);
-            return STRAY_WRITE;
+            return Err(STRAY_WRITE);
         }
         if step > FIRST_SIGNED_STEP {
             // Here the lines of a failure are many.
@@ -741,7 +772,7 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
                 board.say(format_args!(
                     "No further GPU access in this boot. The board runs on"
                 ));
-                return End::RunOn;
+                return Err(End::RunOn);
             }
             Err((_, off)) => {
                 board.say(format_args!(
@@ -749,30 +780,21 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
                      intended"
                 ));
                 warn_before_off(board, step);
-                return off;
+                return Err(off);
             }
         }
     }
-    let Gpu::Running(running) = gpu else {
-        return End::RunOn;
-    };
-    match programs::watch(board, running) {
-        Ok(()) => End::CutThePower,
-        Err((why, off)) => {
-            board.say(format_args!(
-                "The watch after GPU step {limit} FAILED: {why}. The board switches itself off. \
-                 This is intended"
-            ));
-            warn_before_off(board, limit);
-            off
-        }
-    }
+    Ok(match gpu {
+        Gpu::Running(running) => Some(running),
+        _ => None,
+    })
 }
 
 /// Say that the power must be cut, and look after the temperature for ten
-/// seconds.
-pub fn ask_for_power_cut<B: Board>(board: &mut B) {
-    let _ = board.boundary();
+/// seconds. An error is the reason to switch the board off at once: work must
+/// stop, and nothing but the power stops these programs.
+pub fn ask_for_power_cut<B: Board>(board: &mut B) -> Result<(), &'static str> {
+    may_run_on(board)?;
     board.say(format_args!(
         "DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW. Do not restart without \
          that. The board stays cooled"
@@ -780,10 +802,29 @@ pub fn ask_for_power_cut<B: Board>(board: &mut B) {
     let start = board.now();
     let wait = board.frequency() * ASK_AGAIN_SECONDS;
     while board.now().wrapping_sub(start) < wait {
-        // Too hot, and it switches the board off itself.
-        let _ = board.boundary();
+        may_run_on(board)?;
         board.idle();
     }
+    Ok(())
+}
+
+/// Look after the temperature while NVIDIA's programs run and nothing else is
+/// left to do.
+fn may_run_on<B: Board>(board: &mut B) -> Result<(), &'static str> {
+    board.boundary().map_err(|why| {
+        board.say(format_args!(
+            "NVIDIA's programs must stop, and only the power stops them: {why}"
+        ));
+        warn_before_off(board, LAST_STEP);
+        match why {
+            Reason::TooHot => "too hot while NVIDIA's programs still run on the GPU",
+            Reason::TemperatureUnknown => {
+                "temperature unknown while NVIDIA's programs still run on the GPU"
+            }
+            Reason::FanStopped => "the fan stopped while NVIDIA's programs still run on the GPU",
+            _ => "told to stop while NVIDIA's programs still run on the GPU",
+        }
+    })
 }
 
 /// From step 4 on closed code may still be running when a step has failed.
