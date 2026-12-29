@@ -343,7 +343,7 @@ Checked on 2026-12-29 against the cited lines. The format is NVIDIA's "version 2
 
 Checked on 2026-12-29 against the cited lines. "both" are the two projects, on Nano boards; nothing of this has run on ours. "Ours" marks a choice of ours. The walker (`pmu_walk.rs`) states the structures again in decimal and takes nothing from here.
 
-**Nothing is written** to the PMU's reset 0x10a3c0, its boot configuration 0x10b668, the binding of an instance block 0x10a480, its clock gating, its other command queue 0x10a800, or any interrupt enable: on this path NVIDIA's driver does not either, or the program does it itself. No message about power gating, load sampling or clocks is ever sent. The two commands are the whole of `Command` in `pmu.rs`.
+**Nothing is written** to the PMU's reset 0x10a3c0, its boot configuration 0x10b668, the binding of an instance block 0x10a480, its other command queue 0x10a800, or any interrupt enable: on this path NVIDIA's driver does not either, or the program does it itself. Nor to its clock gating, and there NVIDIA's driver does: on this path it writes 0x10a134, 0x10aa74, 0x10ae74 and 0x10aa70 right before the start values and the start (`common/pmu/pmu_rtos_init.c:399` to `:403`; `hal/power_features/cg/ga10b_gating_reglist.c:144` to `:146`, `:311`), with its two switches for that on (`os/linux/platform_ga10b_tegra.c:772`, `:773`). We leave it out on purpose: it saves power, and `slm-os` starts the PMU without it. If the boot ROM fails, it is a suspect (design decision 19). No message about power gating, load sampling or clocks is ever sent. The two commands are the whole of `Command` in `pmu.rs`.
 
 **PMU, before the start and its start**
 
@@ -389,7 +389,7 @@ Checked on 2026-12-29 against the cited lines. "both" are the two projects, on N
 | Its watchdog | method 0x21 with 0x3fffffff. NVIDIA waits for no answer; we pause 100 µs like `slm-os` | `hal/gr/falcon/gr_falcon_ga100.c:52` to `:61` | `slm-os` | `METHOD_WATCHDOG` 0x21, `WATCHDOG_LONGEST` 0x3fffffff, `WATCHDOG_PAUSE_US` 100 |
 | Size of a context's image | method 0x10 with 0. Ours: the answer is from 0x10000 to 0x200000, and a multiple of 256 or a note | `hal/gr/falcon/gr_falcon_gm20b_fusa.c:682` to `:732` | `slm-os` got 0x7d500 on a Nano | `METHOD_IMAGE_SIZE` 0x10, `IMAGE_SIZE_LEAST` 0x10000, `IMAGE_SIZE_MOST` 0x200000, `IMAGE_SIZE_UNIT` 256 |
 
-**Only for the report**
+**Only for the report,** and what the watch reads once a second: the cores of FECS and GPCCS (above), their access outside, and the graphics engine's interrupts. A change there is only told
 
 | Constant | Value | Primary | Also | In code |
 |---|---|---|---|---|

@@ -918,10 +918,16 @@ It should take a few seconds, ten at most.
 | `[gpu]  FECS says: the image of a context has 0x… bytes` | FECS answers. Other boards say about `0x7d500`; note yours. This is the proof we want |
 | `[gpu]  NOTE: the PMU was closed when we asked it …` | Harmless, and may come up to three times |
 | `[gpu]  guard bands unchanged`, `[gpu]  GPU step 5 of 5 done` | **Passed.** Leave the power on |
-| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | A line every ten seconds, and heartbeats as always |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | Three lines every ten seconds, and heartbeats as always |
+| `>> [gpu]  read FECS and GPCCS, 0x409100, …`, then twice `[gpu]  at the start of the watch: …` | **Note the core values of FECS and GPCCS:** nobody has seen them on this board while the programs run. `0x10` would mean halted. `NOTE: … does not answer … Not asked again` is a finding, not a failure |
+| `[gpu]  watched for … of 120 s: guard bands and the 4 MiB behind unchanged` | Good. Before each look the GPU's cache is written to memory |
+| `[gpu]  NOTE: CHANGED IN THE WATCH: … reads …, and … before` | **Note the time.** FECS or GPCCS is not as it was. Nobody knows yet what is normal, so this is a finding and no failure, also with `IT HAS HALTED`. The board goes on |
+| `[gpu]  at the end of the watch: …` | The same values once more |
 | `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** The line comes again every ten seconds; the board stays cooled until then |
+| `[gpu]  NVIDIA's programs must stop, and only the power stops them: …` | After `DONE`: the chip got too hot, or its temperature is unknown. The board switches itself off at once, and `[power] Switching off: … while NVIDIA's programs still run on the GPU` says why. The step itself has passed |
 | `[gpu]  Step 5 has failed …: …` | How far it came, and the reason. Then a long report, up to about 100 lines |
-| `[gpu]  GPU step 5 of 5 FAILED: …`, or `The watch after GPU step 5 FAILED: …` | The board switches itself off within a few seconds |
+| `[gpu]  GPU step 5 of 5 FAILED: …`, or `The watch after GPU step 5 FAILED: …` | The board switches itself off within a few seconds. After a failure of the watch the step itself has passed: `GPU step 5 of 5 done` stands above |
+| `… for 3000 ms the PMU was closed or gave only error answers …` | Only in the watch: the PMU let nobody look at it for three seconds. It may have crashed, or it may rest that way when it has nothing to do: nobody knows yet. Bring back the log |
 | `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
 
 `temp_c` should behave as after step 4, some degrees above it at most.

@@ -275,6 +275,10 @@ After the start the kernel SHALL look whether the PMU is open before it accesses
 - **WHEN** an access of ours gets an error answer, and the only flag set is the one for a refused access
 - **THEN** serial tells it, the flag is cleared, and the step goes on
 
+#### Scenario: The PMU closes before a command
+- **WHEN** the PMU is closed at the last look before a command is given
+- **THEN** the command waits until the PMU is open, and the step fails only if that takes longer than 3 seconds
+
 #### Scenario: A flag that is not ours
 - **WHEN** an error flag is set and no access of ours got an error answer
 - **THEN** the step fails
@@ -293,9 +297,24 @@ After a passed step 5 the kernel SHALL watch the GPU for 120 seconds and look at
 - **WHEN** step 5 and the watch have passed
 - **THEN** serial says that NVIDIA's programs still run and that the power must be cut, and the heartbeats go on
 
+#### Scenario: Too hot after the watch
+- **WHEN** work is told to stop while the kernel asks for the power to be cut
+- **THEN** the board switches off at once, and the reason names the temperature and NVIDIA's programs
+
+### Requirement: The watch sees what the programs do
+The watch after step 5 SHALL fail when the PMU cannot be looked at for 3 seconds. At least every 10 seconds it SHALL bring what the GPU wrote out of its cache and then look at the guard bands and the memory behind. It SHALL print the state of FECS and GPCCS at its start and its end, and tell a change in between.
+
 #### Scenario: The PMU stops during the watch
-- **WHEN** the PMU's core halts after `done`
+- **WHEN** the PMU's core halts after `done`, or the PMU stays closed or gives only error answers for 3 seconds
 - **THEN** the report is printed and the board switches off
+
+#### Scenario: Stray write during the watch
+- **WHEN** a program writes into a guard band during the watch, and the GPU keeps that in its cache
+- **THEN** the next look finds it within about 10 seconds, the report is printed, and the board switches off
+
+#### Scenario: FECS or GPCCS changes during the watch
+- **WHEN** the core of FECS or GPCCS reads otherwise than before, during the watch
+- **THEN** serial tells the register with both values, and the watch goes on
 
 ### Requirement: A failure in step 5 leaves a full report
 After any failure in step 5 or its watch the kernel SHALL print, by reads only and group by group, the error flags with the refused address, the PMU as long as it is open, the rest of its log, memory faults, what the program wrote into its memory, and, once the first command was due, FECS and GPCCS.

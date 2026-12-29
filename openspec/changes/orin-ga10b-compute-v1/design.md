@@ -288,17 +288,23 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **Its log comes first.** The program writes text into a ring in its own memory and *stops until somebody has read it*, long before the ring is full. A kernel that only waits for the first message waits for ever, and that looks like a dead PMU. So every wait of this step serves the log. Text is copied and acknowledged at once and printed later, one line per round, because a line takes 27 ms on serial. A line ends with a zero byte; if the ring gets nearly full without one, it is acknowledged all the same.
 
-**A closed PMU is not asked.** While it starts and while it works on a command, the PMU closes its registers: an access is refused, reads 0xbadfxxxx and leaves a bus error flag. So each round looks at the one register that says so, and touches others only if it is open. The PMU can still close between the look and the access. Then, and only if our own access got an error answer, exactly that one flag is told and cleared. Any other flag ends the step. The refused address is not judged: NVIDIA's driver says that it may be wrong for this kind of error.
+**A closed PMU is not asked.** While it starts and while it works on a command, the PMU closes its registers: an access is refused, reads 0xbadfxxxx and leaves a bus error flag. So each round looks at the one register that says so, and touches others only if it is open. The PMU can still close between the look and the access. That costs one round and nothing else: what was already taken from the PMU is kept, and a command that was not sent yet waits until it is open again, 3 seconds at most. Then, and only if our own access got an error answer, exactly that one flag is told and cleared. Any other flag ends the step. The refused address is not judged: NVIDIA's driver says that it may be wrong for this kind of error.
 
 **Its error interrupts are looked at in every round** in which it is open, although we use no interrupt: a new one fails the step at once, and so does any new bit in its bus error register.
 
 **The TPCs' numbers come between the first message and the first command,** as in both references. FECS reads them when it starts. The order follows from the two PES of the GPC; a GPC with another layout than two PES with two TPCs each ends the step before anything is written.
 
-**Memory.** One builder, and a walker that shares no value with it and reads the finished memory: every byte of start values, instance block and tables is what the documents say, or zero, and the tables lead to exactly the three pieces they should. The mailboxes and the start take only what the walker passed. Afterwards the parts that the program has no business in are looked at again, with the guards and the 4 MiB behind.
+**Memory.** One builder, and a walker that shares no value with it and reads the finished memory: every byte of start values, instance block and tables is what the documents say, or zero, and the tables lead to exactly two pieces, the surface with the queues, and the trace. The program gets three more by their address in memory, without page tables: start values, crash dump and instance block. The mailboxes and the start take only what the walker passed. Afterwards the parts that the program has no business in are looked at again, with the guards and the 4 MiB behind.
 
 **A pass** is: the boot ROM accepts the program; the PMU opens; its first message has the right form; both commands are taken, answered, and their result, which the program writes into the command itself, is zero; FECS says that it is ready; FECS then answers a question, the size of a context, with a number that makes sense; no error flag, no new error of the PMU's, clocks as before, guards and our memory unchanged. FECS's "ready" alone would not do: it says that a program started, not that it answers.
 
-**The watch.** The programs go on after the step. So the kernel looks after them for 120 more seconds: the log, clocks, cores, error bits and guards, and all the memory once more at the end. Then a line on serial says that the power has to be cut, once every ten seconds, and the board stays cooled until somebody does it. The kernel does nothing else any more.
+**The watch.** The programs go on after the step. So the kernel looks after them for 120 more seconds: the log, clocks, cores, error bits and guards, and all the memory once more at the end. Then a line on serial says that the power has to be cut, once every ten seconds, and the board stays cooled until somebody does it. The kernel does nothing else any more. If the chip gets too hot then, or nobody knows its temperature, the board switches itself off at once and gives that as the reason.
+
+*The PMU must be seen.* Its errors, its log and a halted core show only while it is open. If no round finds it open for 3 seconds, the watch fails, and it ends only with a round that did. Whether the program closes itself when it has nothing to do is not known; if the board shows that it does, this limit is the first suspect.
+
+*The memory* is looked at every ten seconds, guards and the 4 MiB behind, each time after the three flushes. Without them a stray write could stay in the GPU's cache until the end of the watch.
+
+*FECS and GPCCS* are read once a second: core, access outside, the graphics engine's interrupts, and FECS's ready and error words. Nobody has seen on this board what is normal there. So the values are printed at the start and at the end, a change is a loud note and no failure, and a register that gives an error answer is told, its flag cleared, and not asked again.
 
 **A failure** gives the reason, how far the step came, and a report by reads only, one group after the other: flags and refused address, the PMU as long as it is open, the rest of its log, FECS and GPCCS once the commands had begun, memory faults, and what the program wrote into its dump. Then the board switches itself off. Every try costs a cold start, so the report is long.
 
@@ -306,7 +312,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 | Seen | First suspect |
 |---|---|
-| Boot ROM fails or never ends | what ACR left. NVIDIA writes the PMU's clock gating before its start, and we do not |
+| Boot ROM fails or never ends | what ACR left. NVIDIA writes the PMU's clock gating before its start (0x10a134, 0x10aa74, 0x10ae74, 0x10aa70), and we do not |
 | Boot ROM passed, stays closed, or a memory fault | start values and tables; then the kind of memory of the instance block |
 | Open, its log read, no first message | the same |
 | First message, command not taken | our reading of the log |
