@@ -387,6 +387,17 @@ What a failure points to first is in the visit sheet. A failure of stage A does 
 
 *Alternative:* the graphics engine's runlist, which step 7 needs anyway. It would mix the first channel with FECS and a context image.
 
+### 21. A probe after step 6 asks which registers of step 7 answer
+
+Our first run of step 5 failed only because a pass depended on registers that never answer on this board. Step 7 will need about a hundred that nobody has read here. So after step 6 has passed and was watched, and before the line that asks to cut the power, the kernel can read each of them once: 140 reads in nine groups, those that a pass of step 7 needs first and the doubtful ones last. The list is in `sources.md`.
+
+- **Off by default.** `\gpu\probe.txt` = 1 asks for it. Unlike the two files of decision 20, a wrong content does not lower the step limit: it means no probe, with a note. The probe is no reason to do without the copy.
+- **It cannot turn the pass into a failure.** An error answer is told. Flags that stay, a fault of the ring, something wrong with the PMU, or 20 s end the probe with a note, and the request for the power cut follows. Only what would also end the wait after it, such as a chip that is too hot, switches the board off, and that wait does it.
+- **It only reads.** It has a list of its own. The runlist, PBDMA and channel of the graphics engine come from the device table and from the runlist, and the window permits them only for reading. The only writes are those that clear error flags and those that serve the PMU.
+- **Eight registers at a time.** The line before them names each. Then come the reads, the flags, and the values, one on a line, with a look at the temperature and the PMU before each.
+- **No read with a known side effect.** None had to be left out for that. The registers that never answered in that run (0x10a168 and five others) are never read.
+- An answer in the idle state after step 6 does not promise one in step 7, which asks again.
+
 ## Risks / Trade-offs
 
 - **A register access stops the board** → power and clocks first, any refusal ends the step, two locks on registers, a `>>` line before each new part, a person with a hand on the power.

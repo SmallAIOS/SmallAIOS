@@ -73,6 +73,21 @@ After its work, and after every failure from the submit on, the kernel SHALL dis
 - **WHEN** a register that only tells more gives an error answer
 - **THEN** serial says so once, it is not asked again, and the step goes on
 
+### Requirement: A probe after the copy only reads and never fails it
+After the copy has passed and was watched, the kernel SHALL read the registers that the next step needs, each once, only if a file on the boot medium asks for it. It SHALL write nothing but what clears error flags and serves the PMU, and no outcome of it SHALL count as a failure of the copy.
+
+#### Scenario: A register does not answer
+- **WHEN** a read of the probe gives an error answer
+- **THEN** the kernel prints that, clears the error flags, and goes on with the next group
+
+#### Scenario: Error flags stay
+- **WHEN** the flags cannot be cleared
+- **THEN** the probe ends with a note, and the kernel asks for the power to be cut as after every pass
+
+#### Scenario: Nobody asked
+- **WHEN** there is no file for the probe, or it says something else than it may
+- **THEN** no register of the probe is read, and the copy runs all the same
+
 ### Requirement: Kernel images are checked before they are loaded
 The kernel SHALL accept only GPU kernel images of the one format version it knows, and SHALL refuse an image with a wrong checksum, sizes beyond the file, or unknown entries. A refused image SHALL NOT reach GPU memory.
 

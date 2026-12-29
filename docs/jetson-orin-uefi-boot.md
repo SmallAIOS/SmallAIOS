@@ -990,13 +990,20 @@ just build-kernel-uefi-gpu
 cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
 ls "$STICK/gpu/firmware" | wc -l     # 11
 echo 6 > "$STICK/gpu/step.txt"
-rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt" "$STICK/gpu/probe.txt"
 sync && umount "$STICK"
 ```
 
 For boot 2: `echo 2 > "$STICK/gpu/copy.txt"`; for boot 3: `echo 3 > …`.
 `launch.txt` stays away, unless the owner asks for the second form of the command
 after a failure in stage B: then `echo 2 > "$STICK/gpu/launch.txt"`.
+
+**The probe, for the last boot of the visit:** `echo 1 > "$STICK/gpu/probe.txt"`.
+After a pass and the watch the kernel then reads 140 registers once each, to learn
+which of those that step 7 needs answer on this board. It only reads, and step 6
+has passed whatever it finds. The first boot of case 1 does without it. Any other
+content than `0` or `1` means no probe, with a `NOTE`, and step 6 runs all the
+same.
 
 ### Start
 
@@ -1009,6 +1016,8 @@ Before `Calling ExitBootServices` there must be: `Step limit 6`, eleven times
 - `Step 6 will be: case …; launch form …`. **Compare it with what you want.** If it
   is not that, cut the power before `GPU power-up in 1 s`.
 - in boot 3 also `High memory for the GPU: 0x… to 0x…`.
+- with the probe, at the end of the first of these lines, `After a pass and the
+  watch: the probe`.
 
 With `step limit 5 instead of 6` step 6 does not start: one of the two files says
 something else than it may, or there is no high memory. The line says which. The
@@ -1049,6 +1058,12 @@ It should take about one second, ten at most.
 | `[gpu]  THE COPY WORKS. Case 3: high memory works …` | Passed |
 | `[gpu]  guard bands unchanged`, `[gpu]  GPU step 6 of 6 done` | **Leave the power on** |
 | `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As after step 5, with the same lines |
+| `[gpu]  Now the probe: which registers of step 7 answer? …` | Only with `probe.txt`, and it takes a few seconds. **Leave the power on.** Step 6 has passed already |
+| `>> [gpu]  probe, group 1, the chip: read 0x022430 …` up to group 9 | The registers that it reads next, eight at most. If the board stops here, this line names them: cut the power, and keep the log |
+| `[gpu]  probe 0x… name: value`, or `… NO ANSWER` | **What we want to know.** Both are good results |
+| `[gpu]  ERROR FLAGS: …` and the lines after it | Left by a register that did not answer, and cleared |
+| `[gpu]  The probe is done: 140 registers read, … gave an error answer` | 132 if the chip does not say where the graphics PBDMA is |
+| `[gpu]  NOTE: the probe ended early, …` | A finding, not a failure. The lines before it still count |
 | `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** It comes again every ten seconds |
 | `[gpu]  Step 6 has failed …: …` | How far it came, and the reason. Then the report |
 | `[gpu]  the target: …` | After a failure: whether anything was copied |
