@@ -11,8 +11,11 @@
 //! switches the board off, after the GPU was asked all that may explain it, and
 //! after a pass the GPU is watched and then somebody must cut the power.
 
+use alloc::boxed::Box;
+
 use super::access::{answered, Window};
 use super::acr::{self, bring_out, look_for_strays, rest_change, tell_flags, Loaded};
+use super::channel_walk::CheckedChannel;
 use super::falcons;
 use super::pmu::{Command, Pmu};
 use super::pmu_memory::build;
@@ -34,22 +37,25 @@ const WATCH_CLOCKS_US: u64 = 10_000_000;
 /// The watch must end some time, also when a round takes long.
 const WATCH_LATE_SECONDS: u64 = 30;
 
-/// The GPU after step 5. The programs run.
+/// The GPU after step 5, 6 or 7. The programs run.
 pub(super) struct Running<R> {
-    window: Window<R>,
-    pmu: Pmu,
+    pub window: Window<R>,
+    pub pmu: Box<Pmu>,
+    pub known: Known,
 }
 
-impl<R> Running<R> {
-    /// For step 6, and for the probe after it.
-    pub fn into_parts(self) -> (Window<R>, Pmu) {
-        (self.window, self.pmu)
-    }
-    pub const fn new(window: Window<R>, pmu: Pmu) -> Self {
-        Self { window, pmu }
-    }
+/// What a step has learned for those after it.
+pub(super) struct Known {
+    /// The parts of the GPC.
+    pub layout: falcons::Layout,
+    /// The size of a context's image, from FECS.
+    pub image_bytes: u32,
+    /// The memory of step 6, whose channel is off. BAR2 still shows the method
+    /// buffer.
+    pub copied: Option<Box<CheckedChannel>>,
 }
 
+#[inline(never)]
 pub(super) fn start<B: Board>(
     board: &mut B,
     gpu: Loaded<B::Registers>,
@@ -75,8 +81,16 @@ pub(super) fn start<B: Board>(
     // The PMU knows its memory from the mailboxes on, so also without a start.
     let after = look_after(&mut window, going, &pmu, result.is_err());
     match (result, after) {
-        (Ok(()), Ok(())) => Ok(Running { window, pmu }),
-        (Ok(()), Err((why, end))) => {
+        (Ok(image_bytes), Ok(())) => Ok(Running {
+            window,
+            pmu,
+            known: Known {
+                layout,
+                image_bytes,
+                copied: None,
+            },
+        }),
+        (Ok(_), Err((why, end))) => {
             report(&mut window, going.board, Some(&mut pmu), part, why);
             Err((why, end))
         }
@@ -110,10 +124,11 @@ pub(super) fn check_clocks<B: Board>(going: &mut Going<'_, B>) -> Result<(), Fai
 
 /// Everything before the PMU hears of us: is the chip as step 4 left it, the
 /// settings that NVIDIA's driver makes here, and the memory for the program.
+#[inline(never)]
 fn before<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
-) -> Result<(Pmu, OnePmuStart, falcons::Layout), Failure> {
+) -> Result<(Box<Pmu>, OnePmuStart, falcons::Layout), Failure> {
     check_clocks(going)?;
     let at_rest = check_pmu(window, going)?;
     let layout = falcons::look(window, going)?;
@@ -141,7 +156,7 @@ fn before<B: Board>(
     ));
     forget_tables(window, going, &memory)?;
     let now = going.board.now();
-    Ok((Pmu::new(memory, at_rest, now), start, layout))
+    Ok((Box::new(Pmu::new(memory, at_rest, now)), start, layout))
 }
 
 /// The PMU must be out of reset, stopped, and not started yet. Returns its
@@ -286,7 +301,9 @@ fn forget_tables<B: Board>(
     acr::wait(window, going, unit, done, limit).map(drop)
 }
 
-/// Everything from the first moment on that the PMU knows our memory.
+/// Everything from the first moment on that the PMU knows our memory. Returns
+/// the size of a context's image.
+#[inline(never)]
 fn run<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
@@ -294,7 +311,7 @@ fn run<B: Board>(
     start: OnePmuStart,
     layout: &falcons::Layout,
     part: &mut Part,
-) -> Result<(), Failure> {
+) -> Result<u32, Failure> {
     going.next(format_args!(
         "write the PMU's mailboxes {:#08x} and {:#08x}",
         regs::PMU_MAILBOX_0.offset(),
@@ -335,7 +352,7 @@ fn run<B: Board>(
     pmu.command(window, going, Command::Load)?;
     *part = Part::Cores;
     falcons::start(pmu, window, going)?;
-    falcons::ask_image_size(pmu, window, going)?;
+    let image_bytes = falcons::ask_image_size(pmu, window, going)?;
 
     pmu.finish_log(going)?;
     // Once more, so that nothing of the end is missed.
@@ -352,7 +369,8 @@ fn run<B: Board>(
         Ok(Some(()))
     })?;
     pmu.settle(window, going)?;
-    check_clocks(going)
+    check_clocks(going)?;
+    Ok(image_bytes)
 }
 
 /// The boot ROM checks the program, then the program opens the PMU. Until then
@@ -389,6 +407,7 @@ fn until_it_opens<B: Board>(
 
 /// What did the programs do to our memory? Goes on when no more work is
 /// permitted, but gives the temperature monitor its turns.
+#[inline(never)]
 fn look_after<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
@@ -430,18 +449,17 @@ fn look_after<B: Board>(
 
 /// The programs go on after the step, so somebody must look at them for a
 /// while. It ends with the last look at the memory.
+#[inline(never)]
 pub(super) fn watch<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
 ) -> Result<Running<B::Registers>, (Failure, End)> {
-    let Running {
-        mut window,
-        mut pmu,
-    } = gpu;
-    let result = watch_these(board, &mut window, &mut pmu);
-    result.map(|()| Running { window, pmu })
+    let mut gpu = gpu;
+    let result = watch_these(board, &mut gpu.window, &mut gpu.pmu);
+    result.map(|()| gpu)
 }
 
+#[inline(never)]
 fn watch_these<B: Board>(
     board: &mut B,
     window: &mut Window<B::Registers>,

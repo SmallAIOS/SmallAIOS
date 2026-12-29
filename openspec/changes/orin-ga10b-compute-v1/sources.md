@@ -755,6 +755,63 @@ The parts that need no register access. Checked on 2026-12-29 against the cited 
 | Bundle: which one, "go idle", which subcontext (bits 25:20) | 0xffff, 0xe100, 0x3f00000 | `hg:380`, `:381`; `hal/gr/init/gr_init_gm20b.h:29` |  | `BUNDLE_MASK` 0xffff, `BUNDLE_GO_IDLE` 0xe100, `SUBCONTEXT_BITS` 0x3f00000 |
 | Method: class in bits 15:0, trigger. The classes in region 7: graphics, 2D, compute | 0xffff, 0x80000000, 0xc797, 0x902d | `hg:454`, `:455`; `include/nvgpu/class.h`; the file |  | `METHOD_CLASS_MASK` 0xffff, `METHOD_TRIGGER` 0x80000000, `CLASS_GRAPHICS` 0xc797, `CLASS_2D` 0x902d |
 
+## GPU registers, step 7
+
+Checked on 2026-12-29 against the cited lines. `hg` is `hw/hw_gr_ga10b.h`, `gi`x.c means `hal/gr/init/gr_init_`x.c, `gf`x.c means `hal/gr/falcon/gr_falcon_`x.c, `oc` is `common/gr/obj_ctx.c`. "Both" are `ewokos` and `slm-os`. "Read on our board" is the probe of 2026-12-29: all 140 registers answered, with the engine idle.
+
+**Registers that step 7 writes, or looks at under a name of its own.** The same register can have a row above, where an earlier step or the probe uses it.
+
+| Register | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Engines out of reset; only read. The graphics engine is bit 12 | 0x600 | `hw/hw_mc_ga10b.h:74` | as in step 6 | `ENGINES_SEEN` 0x600 |
+| BAR2's instance block; only read | 0x1714 | as in step 6 | seen on our board | `BAR2_SEEN` 0x1714 |
+| The hub's debug pages, only read: for writes, for reads | 0x100cc8, 0x100ccc | as in step 3 | seen on our board | `DEBUG_WRITE_SEEN` 0x100cc8, `DEBUG_READ_SEEN` 0x100ccc |
+| FECS's error word, only read | 0x409818 | `hg:572`, word 6 | seen on our board | `FECS_ERROR_SEEN` 0x409818 |
+| Kinds of work of the engine | 0x400614 | `hg:142`; `gi`ga10b_fusa.c:369 | both | `ENGINE_KINDS` 0x400614 |
+| GPCs' copy of the hub's memory unit control | 0x418880 | `hg:1052`; `gi`ga10b_fusa.c:126 to :152 | both | `GPCS_MMU` 0x418880 |
+| GPCs' copies: of 0x100cc4, 0x100cc8, 0x100ccc, 0x100ec0 | 0x4188b0, 0x4188b4, 0x4188b8, 0x4188ac | `hg:1063`, `:1067`, `:1068`, `:1069`; the same function | both | `GPCS_MMU_DEBUG` 0x4188b0, `GPCS_DEBUG_WRITE` 0x4188b4, `GPCS_DEBUG_READ` 0x4188b8, `GPCS_SLICES` 0x4188ac |
+| Two masks of what the GPCs' memory unit counts, both 0 | 0x418890, 0x418894 | `hg:1061`, `:1062`; the same function | both | `GPCS_COUNT_UNITS` 0x418890, `GPCS_COUNT_REQUESTS` 0x418894 |
+| Which events FECS shows to the host | 0x409c24 | `hg:548` to `:557`; `gf`gv11b_fusa.c:164 | both | `FECS_EVENTS_ON` 0x409c24 |
+| Front end's power | 0x404170 | `hg:1046`; `gi`gm20b_fusa.c:271 | both; read on our board: 0 | `FE_POWER` 0x404170 |
+| Reset of the engine's context state, system part and GPCs | 0x409614, 0x41a614 | `hg:558`, `:563`; `gi`ga10b_fusa.c:45 to :77 | both; read on our board: 0x110, 0xa20 | `FECS_CONTEXT_HOLD` 0x409614, `GPCCS_CONTEXT_HOLD` 0x41a614 |
+| FECS's answer to a method; the method's value and number | 0x409800, 0x409500, 0x409504 | `hg:572`, `:518`, `:519`; `gf`gm20b_fusa.c:682 to :731 | written on our board in step 5 | `FECS_ANSWER` 0x409800, `FECS_ARGUMENT` 0x409500, `FECS_CALL` 0x409504 |
+| FECS's current context, set to none | 0x409b00 | `hg:510`; `gf`gm20b_fusa.c:672 | written on our board in step 5 | `FECS_NO_CONTEXT` 0x409b00 |
+| All SMs: clear global errors; warp and global errors to report | 0x419eb4, 0x419ea8, 0x419eac | `hg:436`, `:866`, `:424`; `hal/gr/intr/gr_intr_ga10b_fusa.c:284` | both | `SM_ERRORS_CLEAR` 0x419eb4, `WARP_ERRORS_SET` 0x419ea8, `SM_ERRORS_SET` 0x419eac |
+| Debug 2, debug 0 | 0x400088, 0x400080 | `hg:1092`, `:1089` | read on our board: 0xfe06bfe7, 0x3003d2 | `GR_DEBUG_2_SET` 0x400088, `GR_DEBUG_0_SET` 0x400080 |
+| PD, PE, PES | 0x4064c0, 0x41980c, 0x41be08 | `hg:609`, `:853`, `:998`; `gi`ga10b_fusa.c:304 | read on our board: 0x80400280, 0x10, 0x24 | `PD_SET` 0x4064c0, `PE_VAF_SET` 0x41980c, `PES_VSC_SET` 0x41be08 |
+| SM texture and memory, SM dispatch, MPC | 0x419bd8, 0x419ba4, 0x419c04 | `hg:1080`, `:1084`, `:855` | read on our board: 0x33f, 0x3d07eb, 0x6f0 | `SM_TEXIO_SET` 0x419bd8, `SM_DISPATCH_SET` 0x419ba4, `MPC_DEBUG_SET` 0x419c04 |
+| Limits for going idle: graphics, compute | 0x404154, 0x404160 | `hg:442`, `:445`; `gi`ga10b_fusa.c:79 | both | `GO_IDLE_LIMIT` 0x404154, `GO_IDLE_LIMIT_COMPUTE` 0x404160 |
+| Bundles: address, value, high value, how they go | 0x400200, 0x400204, 0x40020c, 0x400208 | `hg:379` to `:384`; `gi`gm20b_fusa.c:487; `gi`tu104.c:107 to :154 | both | `BUNDLE_ADDRESS` 0x400200, `BUNDLE_VALUE` 0x400204, `BUNDLE_VALUE_HIGH` 0x40020c, `BUNDLE_CONFIG` 0x400208 |
+| Start values of methods: class and method, value | 0x404488, 0x40448c | `hg:453`, `:456`; `gi`gm20b_fusa.c:357 | both | `METHOD_ADDRESS` 0x404488, `METHOD_VALUE` 0x40448c |
+
+**Values, bits and limits.**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Number of GPCs, and of TPCs in one: bits 4:0. Their product is the 8 TPCs of the chip's type | 0x1f | `hw/hw_top_ga10b.h:62`, `:64` | read on our board: 2 and 4 | `THERE_MASK` 0x1f |
+| Errors in the engine's interrupts: refused method, bits 4 and 5; FECS, 19; class, 20; exception, 21. Bit 5 has no name in this header | 0x380030 | `hg:66` to `:76` | `ewokos` for bit 5 | `GRAPHICS_ERRORS` 0x380030 |
+| Of the class error, its number | 0xffff | `hg:79` |  | `CLASS_ERROR_MASK` 0xffff |
+| Of the trapped method: the method, the subchannel | bits 0x3ffc, from bit 16 on 7 | `hg:125`, `:126` |  | `TRAPPED_METHOD_MASK` 0x3ffc, `TRAPPED_SUBCHANNEL_SHIFT` 16, `TRAPPED_SUBCHANNEL_MASK` 7 |
+| The error words of most units have an enable in bit 31, which is no error; so do 0x404000, 0x404490, 0x404600, 0x405840, 0x405a14, 0x406018, 0x408030. SKED's word has none | 0x80000000 | `hg:416`, `:465`, `:469`, `:634`, `:675`, `:597`, `:670` | read on our board: all seven are 0x80000000 | `ERROR_WORD_ENABLED` 0x80000000 |
+| FECS has corrected a memory error by itself: bit 21 | 0x200000 | `hg:544` |  | `FECS_CORRECTED` 0x200000 |
+| Both cores run and wait: bits 5 and 6. Only bit 4, halted, ends the step | 0x60 | [seen on our board in step 5] |  | `CORES_WAIT` 0x60 |
+| The engine's status: busy; a bundle is under way | bits 1 and 4 | `hg:135` to `:140` | both | `GR_BUSY` 1, `GR_BUNDLE_BUSY` 4 |
+| Our limits: idle and each entry of a list; an answer of FECS (NVIDIA: 3 s) | 500 ms, 2000 ms | ours |  | `LIST_MS` 500, `FECS_METHOD_MS` 2000 |
+| 3D, compute, copies in line, 2D | 0xf | `hg:143` to `:146`; `gi`ga10b_fusa.c:369 | both | `ENGINE_ALL` 0xf |
+| What of the hub's control goes to the GPCs | 0x0b00087d | `gi`ga10b_fusa.c:126 to :152; the bits from `hg:1053` on | both | `GPCS_MMU_MASK` 0x0b00087d |
+| Events that FECS shows | 0x7f0003 | `hg:549` to `:557` | both | `FECS_EVENTS` 0x7f0003 |
+| Front end's power: on for good, by itself; asked, and gone when done; our limit (NVIDIA: 2 ms) | 0x12, 0x10, 0x10; 10 ms | `hg:1047` to `:1051` | both | `FE_POWER_ON` 0x12, `FE_POWER_AUTO` 0x10, `FE_POWER_ASKED` 0x10, `FE_POWER_MS` 10 |
+| Context state held in reset, and free; between them 10 us | 0x10, 0x110; 0x20, 0xa20 | `hg:558` to `:569`; `gi`ga10b_fusa.c:45 to :77 | both | `FECS_CONTEXT_HELD` 0x10, `FECS_CONTEXT_FREE` 0x110, `GPCCS_CONTEXT_HELD` 0x20, `GPCCS_CONTEXT_FREE` 0xa20, `CONTEXT_RESET_US` 10 |
+| A context for FECS: address in units of 4 KiB, system memory, valid | 0xb0000000 | `gf`gm20b_fusa.c:908; `hg:511` to `:517` | both | `CONTEXT_FORM` 0xb0000000 |
+| Method "bind": number; bits to clear, done, refused | 3; 0x30, 0x10, 0x20 | `gf`gm20b_fusa.c:817; `gf`ga10b_fusa.c:78 | both | `METHOD_BIND` 3, `BIND_BITS` 0x30, `BIND_DONE` 0x10, `BIND_REFUSED` 0x20 |
+| Method "save": number; bits to clear, done, refused | 9; 3, 1, 2 | `oc:772`; `gf`gm20b_fusa.c; `hg:575`, `:576` | both | `METHOD_SAVE` 9, `SAVE_BITS` 3, `SAVE_DONE` 1, `SAVE_REFUSED` 2 |
+| SM errors to report beside those that are set: warp, global | 0x0f85eb64, 0x1174 | `hal/gr/intr/gr_intr_ga10b_fusa.c:284` | both | `WARP_ERRORS_MORE` 0x0f85eb64, `SM_ERRORS_MORE` 0x1174 |
+| Debug 2: unit of a limit, bit 27; graphics and compute go idle by themselves, bits 17 and 18 | 0x8000000, 0x60000 | `hg:1093` to `:1101` | `slm-os` | `LIMIT_UNIT` 0x8000000, `AUTO_IDLE` 0x60000 |
+| Limits for going idle at the end | 0x1800, 0x40 | `hg:444`, `:447` | both | `IDLE_LIMIT` 0x1800, `IDLE_LIMIT_COMPUTE` 0x40 |
+| Bits that are set in PE, PES and PD | 0x10, 4, 0x80000000 | `hg:854`, `:999`, `:610` | both | `PE_VAF_MORE` 0x10, `PES_VSC_MORE` 4, `PD_MORE` 0x80000000 |
+| Bundles without the pipe's own mode | 0x80000000 | `hg:386` | both | `BUNDLES_DIRECT` 0x80000000 |
+| Number of the subcontext in a bundle's address, and how many there are | from bit 20 on; 64 | `hg:381`; `gi`gv11b_fusa.c:803 to :868 | both | `SUBCONTEXT_SHIFT` 20, `SUBCONTEXTS` 64 |
+
 ## Launch of a kernel, step 8
 
 Written and checked on 2026-12-29, not yet used on a board. In memory, made by `launch.rs` and `launch_commands.rs`, and read by `image.rs`. `qmd` is `clc7c0qmd.h`, `cl` is `clc7c0.h`, both of `open-gpu-doc`. "Our build" is the image that `scripts/build_gpu_kernels.py` makes with `ptxas` 12.6.85, read by us and compared with what NVIDIA's `cuobjdump -elf` 12.6 prints about it.

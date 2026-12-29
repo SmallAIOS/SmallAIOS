@@ -42,7 +42,10 @@
 
 #![cfg(all(feature = "cooling-test", target_os = "uefi"))]
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::tegra234::bpmp::{
@@ -58,14 +61,30 @@ pub fn has(flag: &str) -> bool {
 }
 
 pub fn has_parts(first: &str, second: &str) -> bool {
-    crate::cooling::device_tree()
-        .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("flags"))
-        .is_some_and(|flags| {
-            flags.split(|&b| b == 0).any(|f| {
-                f.strip_prefix(first.as_bytes())
-                    .is_some_and(|rest| rest == second.as_bytes())
-            })
+    flags().is_some_and(|flags| {
+        flags.split(|&b| b == 0).any(|f| {
+            f.strip_prefix(first.as_bytes())
+                .is_some_and(|rest| rest == second.as_bytes())
         })
+    })
+}
+
+/// The flags in the device tree. Looked for once: that takes most of a
+/// millisecond, and the pretended GPU asks with each access to a register.
+fn flags() -> Option<&'static [u8]> {
+    static PLACE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static LENGTH: AtomicUsize = AtomicUsize::new(0);
+    let place = PLACE.load(Acquire);
+    if !place.is_null() {
+        // SAFETY: both are from the slice below, and the device tree stays.
+        return Some(unsafe { core::slice::from_raw_parts(place, LENGTH.load(Relaxed)) });
+    }
+    let found = crate::cooling::device_tree()?
+        .by_path("/smallaios-test")?
+        .property("flags")?;
+    LENGTH.store(found.len(), Relaxed);
+    PLACE.store(found.as_ptr().cast_mut(), Release);
+    Some(found)
 }
 
 /// Fail here if a flag asks for it. Points: `before-fan`, `after-fan`,

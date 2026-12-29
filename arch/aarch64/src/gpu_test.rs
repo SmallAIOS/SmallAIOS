@@ -29,14 +29,16 @@
 //! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
 //! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start; in the watch: `closes`: the PMU closes itself for good; `late-guard`; `gpccs-halts`, which is only told; `hot-later`: too hot after the watch |
 //! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
+//! | `gpu-context@W` | step 7: `no-answer`: the front end's power register does not answer; `bind`: FECS refuses the bind; `save`: it does not answer the save; `no-marks`: it says that it saved, and did not; `bundle`: the engine hangs at bundle 1000, in list 28; `ready`: the second mark does not come; `class`: nor does it, and the engine reports a class error; `stuck`: the channel never leaves; `guard`: a guard band changes; `hot`: too hot from the first change on |
 //! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
 //! are printed when the kernel waits for the engine to be idle, and the script
 //! compares them with its netlist file. Those of step 5 go to
-//! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`. The same is done with what goes into
-//! the memories of the GSP before ACR is started there.
+//! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`, and those of step 7 to
+//! `gpu_test_context.rs`. The same is done with what goes into the memories of
+//! the GSP before ACR is started there.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
 //! their list is `gpu_test_firmware.list`.
@@ -55,12 +57,13 @@ use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 use crate::boot_uefi::heap_region;
 use crate::cooling::{counter, frequency};
 use crate::cooling_test::{has, has_parts};
+use crate::gpu_test_context::{self, Engine};
 use crate::gpu_test_copy::{self, device_row, Host};
 use crate::gpu_test_pmu::{later, since_start, Programs};
 use crate::mmio::check_device_page;
 use crate::{cache, gpu_window, uart};
 
-/// The watch after step 5 or 6: long enough for one look in between.
+/// The watch after steps 5 to 7: long enough for one look in between.
 pub const WATCH_SECONDS: u64 = 12;
 
 /// What was switched on, by bit: power, GPUSYS, FUSE, a GPC.
@@ -156,10 +159,36 @@ pub fn region_below() -> u64 {
 /// The GPU's memory, for `gpu-wpr-region`.
 static REGION: AtomicU64 = AtomicU64::new(0);
 
+/// How far the stack has grown, seen from here. UEFI's is all there is, with
+/// 128 KiB, and before `gpu::run` about 7 KiB of them are in use.
+static STACK_TOP: AtomicU64 = AtomicU64::new(0);
+static STACK_USED: AtomicU64 = AtomicU64::new(0);
+
+pub fn stack_begins() {
+    let local = 0u8;
+    STACK_TOP.store(&raw const local as u64, Relaxed);
+}
+
+/// Called with each access to a register, and when memory was cleaned: both
+/// are at the end of long ways. Tells each further 4 KiB once.
+fn look_at_stack() {
+    let local = 0u8;
+    let used = STACK_TOP
+        .load(Relaxed)
+        .saturating_sub(&raw const local as u64)
+        / 4096;
+    if used > STACK_USED.fetch_max(used, Relaxed) {
+        uart::puts("[test] stack for the GPU steps, KiB: ");
+        uart::put_dec(used * 4 + 4);
+        uart::puts("\n");
+    }
+}
+
 /// Print what the script compares with the GPU's memory: where this kernel's
 /// image, stack, page tables and device tree are. The heap, the files and the
 /// screen have lines of their own.
-pub fn show_memory(region: Option<&Region>, high: Option<&High>) {
+pub fn show_memory(region: Option<&Region>, high: Option<&High>, limit: u32) {
+    gpu_test_context::step_limit(limit);
     let Some(region) = region else { return };
     gpu_test_copy::remember([Some(region.span()), high.map(High::span)]);
     REGION.store(region.base(), Relaxed);
@@ -225,6 +254,7 @@ fn try_cache() {
 
 /// Called after memory was cleaned and invalidated.
 pub fn show_cleaned(start: u64, length: u64) {
+    look_at_stack();
     if length == 64 {
         // Step 6 looks at one line again and again.
         return;
@@ -364,6 +394,10 @@ fn probe(what: &str) -> bool {
 
 /// What a register of the probe's own reads if that is not zero.
 fn probe_read(offset: u32) -> Option<u32> {
+    // Step 7 reads some of these, and then there is no probe.
+    if gpu_test_context::is_wanted() {
+        return None;
+    }
     let lists = [
         regs::PROBE_CHIP,
         regs::PROBE_BEFORE_WRITES,
@@ -400,6 +434,7 @@ pub fn is_hot() -> bool {
         || since_start("hot")
         || later("hot-later", 20)
         || gpu_test_copy::since_begin("hot")
+        || gpu_test_context::since_begin("hot")
         || probe("hot")
 }
 
@@ -488,7 +523,7 @@ fn gsp_start() {
     }
 }
 
-pub struct Gpu(Programs, Host);
+pub struct Gpu(Programs, Host, Engine);
 
 impl Gpu {
     pub fn new() -> Self {
@@ -500,13 +535,18 @@ impl Gpu {
             }
             uart::puts("[test] every page of the window was read\n");
         }
-        Self(Programs::new(REGION.load(Relaxed)), Host::new())
+        Self(
+            Programs::new(REGION.load(Relaxed)),
+            Host::new(),
+            Engine::new(),
+        )
     }
 }
 
 impl Registers for Gpu {
     fn read(&mut self, offset: u32) -> u32 {
         must_be_awake(offset);
+        look_at_stack();
         let ring = has("gpu-ring-stuck");
         if let Some(value) = probe_read(offset) {
             return value;
@@ -517,6 +557,9 @@ impl Registers for Gpu {
         }
         if offset == 0x2_2804 && has("gpu-table") {
             return 0xC000_000B;
+        }
+        if let Some(value) = self.2.read(offset) {
+            return value;
         }
         if let Some(value) = self.1.read(offset).or_else(|| device_row(offset)) {
             return value;
@@ -569,11 +612,14 @@ impl Registers for Gpu {
 
     fn write(&mut self, offset: u32, value: u32) {
         must_be_awake(offset);
+        look_at_stack();
         if let Some(register) = kept(offset) {
             register.store(value, Relaxed);
             if offset == ENGINES {
                 self.1.engines(value);
             }
+        } else if self.2.write(offset, value) {
+            // One of step 7's.
         } else if self.1.write(offset, value) {
             // One of step 6's.
         } else if self.0.write(offset, value) {

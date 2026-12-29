@@ -7,6 +7,7 @@
 use alloc::{vec, vec::Vec};
 
 use super::channel::Contents;
+use super::channel_run::ChannelMemory;
 use super::context::{build, Built, Wanted, NAMES};
 use super::context_walk::{
     BeforeSave, CheckedChannel, CheckedContext, Outside, SavedImage, Work, Wrong,
@@ -203,7 +204,7 @@ const POOL: usize = 14;
 const ACCESS_MAP: usize = 17;
 
 /// Section 4.6 of the plan.
-const PAIRS: [(u32, u32); 34] = [
+pub(super) const PAIRS: [(u32, u32); 34] = [
     (0x40800c, 0x0008_0400),
     (0x408010, 0x8000_0000),
     (0x419004, 0x0008_0400),
@@ -340,7 +341,7 @@ const WRITES: [(u32, u32); 37] = [
 ];
 
 /// Section 5.3 of the plan.
-fn floorsweeping(numbers: [(u32, u32); 8], tpcs: u32, of_tpcs: u32) -> Vec<Step> {
+pub(super) fn floorsweeping(numbers: [(u32, u32); 8], tpcs: u32, of_tpcs: u32) -> Vec<Step> {
     let change = |register, clear, set| Step::Change {
         register,
         clear,
@@ -951,17 +952,20 @@ fn the_copy_differs_only_where_it_must() {
 fn strays_after_the_copy_are_found() {
     with_channel(|mut channel, at, outside| {
         assert_eq!(channel.runlist(), at[RUNLIST]);
-        let line = channel.fill_ring_up_to(2).unwrap();
+        channel.fill_ring_up_to(2).unwrap();
+        let line = channel.shared_line().unwrap();
         assert_eq!(peek(at[USER] + 0x8c), 2);
         assert_eq!((line.start(), line.length()), (at[USER] + 0x80, 64));
         let [one, two] = SEED.numbers();
         for (which, number) in [(0, one), (1, two)] {
-            let (line, found) = channel.mark(which).unwrap();
-            assert_eq!(found, number);
+            let line = channel.mark_line(which).unwrap();
+            assert_eq!(channel.number(which), Some(number));
+            assert_eq!(channel.mark(which), Some(0));
             assert_eq!(line.start(), at[MARKS] + 64 * which as u64);
             poke(line.start(), number);
+            assert_eq!(channel.mark(which), Some(number));
         }
-        assert_eq!(channel.mark(2), None);
+        assert_eq!(channel.number(2), None);
         // What is theirs to write: their part of both instance blocks, the
         // channel's own page, both headers, the channel's image, the buffers.
         for free in [

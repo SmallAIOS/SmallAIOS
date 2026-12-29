@@ -10,6 +10,7 @@ use core::fmt;
 
 use super::access::answered;
 use super::acr::Seen;
+use super::channel_run::{self, ChannelMemory, Kind};
 use super::copy::Step;
 use super::devices::one;
 use super::pmu::Bytes;
@@ -60,7 +61,7 @@ type Bits = &'static [(u32, &'static str)];
 
 /// The texts for registers whose bits each say one thing. From NVIDIA's
 /// headers for this chip, and its manuals for the sister chips.
-const BITS: [(Register, Bits); 10] = [
+const BITS: [(Register, Bits); 14] = [
     (
         regs::PBDMA_EVENTS_0,
         &[
@@ -167,6 +168,50 @@ const BITS: [(Register, Bits); 10] = [
         &[(regs::ENGINE_FAULTED_BIT, "it had a fault"), (31, "busy")],
     ),
     (regs::PBDMA_METHOD_0, &[(31, "a method is waiting")]),
+    (
+        regs::GR_INTERRUPTS,
+        &[
+            (0, "a notification"),
+            (1, "a semaphore"),
+            (4, "a method that the engine does not know"),
+            (5, "a class that it does not know"),
+            (6, "a wrong notification"),
+            (7, "a debug method"),
+            (8, "a method for the CPU"),
+            (16, "a buffer notification"),
+            (19, "FECS reports an error"),
+            (20, "class error"),
+            (21, "an exception of one of its units"),
+        ],
+    ),
+    (
+        regs::FECS_INTERRUPTS,
+        &[
+            (16, "a fault while it switched contexts"),
+            (17, "a method that its program does not know"),
+            (19, "its watchdog"),
+            (21, "a memory error, corrected"),
+            (22, "a memory error, NOT corrected"),
+        ],
+    ),
+    (
+        regs::GR_EXCEPTIONS,
+        &[
+            (0, "front end"),
+            (1, "MEMFMT"),
+            (2, "PD"),
+            (3, "SCC"),
+            (4, "DS"),
+            (5, "SSYNC"),
+            (7, "macro engine"),
+            (8, "SKED"),
+            (24, "GPC"),
+        ],
+    ),
+    (
+        regs::GR_STATUS,
+        &[(0, "busy"), (1, "a method waits"), (2, "a bundle waits")],
+    ),
 ];
 
 /// The launch error of the copy engine, by number.
@@ -255,7 +300,7 @@ impl fmt::Display for Explained {
     }
 }
 
-const RUNLIST: &[Register] = &[
+pub(super) const RUNLIST: &[Register] = &[
     regs::RUNLIST_CONFIG,
     regs::RUNLIST_CHANNELS,
     regs::RUNLIST_DOORBELL,
@@ -277,7 +322,7 @@ const RUNLIST: &[Register] = &[
     regs::RUNLIST_PERMIT,
 ];
 
-const PBDMA: &[Register] = &[
+pub(super) const PBDMA: &[Register] = &[
     regs::PBDMA_EVENTS_0,
     regs::PBDMA_EVENTS_1,
     regs::PBDMA_SCHEDULE,
@@ -308,7 +353,7 @@ const COPY: &[Register] = &[
     regs::COPY_CONTROL,
 ];
 
-const FAULT: &[Register] = &[
+pub(super) const FAULT: &[Register] = &[
     regs::FAULT_STATE,
     regs::FAULT_INFO,
     regs::FAULT_ADDRESS_LOW,
@@ -319,6 +364,35 @@ const FAULT: &[Register] = &[
 
 /// Of the channel's own page: the words that the chip writes.
 const USER: [usize; 10] = [16, 17, 18, 19, 22, 23, 24, 34, 35, 36];
+
+impl<B: Board, K: Kind> channel_run::Step<'_, '_, B, K> {
+    /// Read and print, whatever they answer.
+    pub(super) fn group(
+        &mut self,
+        name: &str,
+        ours: impl Fn(Register) -> Option<Register>,
+        registers: &[Register],
+    ) {
+        let Some(first) = registers.first().and_then(|first| ours(*first)) else {
+            return;
+        };
+        let _ = self.going.board.boundary();
+        self.going
+            .board
+            .announce(format_args!("read {name}, at {:#08x}", first.offset()));
+        for register in registers.iter().filter_map(|register| ours(*register)) {
+            if self.is_silent(register) {
+                continue;
+            }
+            // Not on the list: nothing to show.
+            if let Ok(value) = self.window.read_unjudged(register) {
+                self.going
+                    .tell(format_args!("{}", Explained(register, value)));
+            }
+        }
+        self.going.board.flush();
+    }
+}
 
 impl<B: Board> Step<'_, '_, B> {
     /// Everything that may explain the failure. The temperature monitor gets
@@ -338,8 +412,9 @@ impl<B: Board> Step<'_, '_, B> {
             self.group("the channel", |_| Some(host.channel()), &[regs::CHANNEL_1]);
             self.group("the PBDMA", |r| Some(host.pbdma(r)), PBDMA);
             self.group("the runlist", |r| Some(host.runlist(r)), RUNLIST);
-            if self.reached >= Reached::EnginesOn {
-                self.group("the copy engine", |r| Some(host.copy(r)), COPY);
+            let engine = host.copy_engine();
+            if let Some(engine) = engine.filter(|_| self.reached >= Reached::EnginesOn) {
+                self.group("the copy engine", |r| Some(engine.copy(r)), COPY);
                 self.group("the copy engines", Some, &[regs::COPY_PARTS]);
             }
             // Last, since they may not answer.
@@ -364,32 +439,6 @@ impl<B: Board> Step<'_, '_, B> {
         self.channel_memory(get);
         show_pmu(self.window, self.going.board, Some(self.pmu));
         show_memory(self.going.board, self.pmu);
-    }
-
-    fn group(
-        &mut self,
-        name: &str,
-        ours: impl Fn(Register) -> Option<Register>,
-        registers: &[Register],
-    ) {
-        let Some(first) = registers.first().and_then(|first| ours(*first)) else {
-            return;
-        };
-        let _ = self.going.board.boundary();
-        self.going
-            .board
-            .announce(format_args!("read {name}, at {:#08x}", first.offset()));
-        for register in registers.iter().filter_map(|register| ours(*register)) {
-            if self.is_silent(register) {
-                continue;
-            }
-            // Not on the list: nothing to show.
-            if let Ok(value) = self.window.read_unjudged(register) {
-                self.going
-                    .tell(format_args!("{}", Explained(register, value)));
-            }
-        }
-        self.going.board.flush();
     }
 
     /// What the chip has written to memory, as far as it is there now.

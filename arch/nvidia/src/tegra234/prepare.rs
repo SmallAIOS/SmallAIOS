@@ -48,6 +48,7 @@ pub(super) struct Prepared<R> {
     pub ring_fault: u32,
 }
 
+#[inline(never)]
 pub(super) fn prepare<B: Board>(
     board: &mut B,
     gpu: Identified<B::Registers>,

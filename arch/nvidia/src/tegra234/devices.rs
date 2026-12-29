@@ -166,15 +166,35 @@ impl Devices {
         Ok(bits)
     }
 
-    /// Which of the runlists that we have registers for is the graphics
-    /// engine's. Only the probe after step 6 looks at it.
-    pub fn graphics_runlist(&self) -> Option<u32> {
-        let mut engines = self.each().filter(|device| {
+    fn graphics(&self) -> impl Iterator<Item = &Device> {
+        self.each().filter(|device| {
             device.kind() == regs::DEVICE_GRAPHICS
                 && device.is_engine()
                 && device.count == regs::DEVICE_ROWS_MOST
-        });
-        runlist_number(engines.next()?.runlist())
+        })
+    }
+
+    /// Which of the runlists that we have registers for is the graphics
+    /// engine's. Steps 6 and the probe after it look at it, and do not use it.
+    pub fn graphics_runlist(&self) -> Option<u32> {
+        runlist_number(self.graphics().next()?.runlist())
+    }
+
+    /// The graphics engine for step 7: the only one, the first on its runlist,
+    /// with the reset number that no step ever writes.
+    pub fn graphics_engine(&self) -> Result<Engine, Failure> {
+        let wrong = |why| Err(Failure::DeviceRows(why));
+        let mut all = self.graphics();
+        let (Some(device), None) = (all.next(), all.next()) else {
+            return wrong("it does not have one graphics engine");
+        };
+        if (device.number(), device.place(), device.reset()) != (0, 0, regs::GRAPHICS_RESET) {
+            return wrong("its graphics engine has other numbers than we know");
+        }
+        match runlist_number(device.runlist()) {
+            Some(runlist) => Ok(Engine::Graphics(GraphicsEngine { runlist })),
+            None => wrong("its graphics engine has a runlist that we have no registers for"),
+        }
     }
 
     /// The copy engine to use: the first one with a runlist of its own.
@@ -243,9 +263,6 @@ fn part(unit: Unit, first: Register, bytes: u32) -> Part {
 
 impl CopyEngine {
     /// A register of its runlist, of its own.
-    pub fn runlist(&self, register: Register) -> Register {
-        one(register, self.runlist)
-    }
     pub fn copy(&self, register: Register) -> Register {
         one(register, self.number)
     }
@@ -254,10 +271,6 @@ impl CopyEngine {
         1 << self.reset
     }
 
-    pub(super) fn runlist_part(&self) -> Part {
-        let first = self.runlist(regs::RUNLIST_CONFIG);
-        part(Unit::Runlist, first, regs::RUNLIST_STRIDE)
-    }
     pub(super) fn part(&self) -> Part {
         let first = self.copy(regs::COPY_STATUS);
         part(Unit::CopyEngine, first, regs::COPY_STRIDE)
@@ -271,15 +284,61 @@ impl fmt::Display for CopyEngine {
             "copy engine {}, reset number {}, runlist at {:#x}",
             self.number,
             self.reset,
-            self.runlist(regs::RUNLIST_CONFIG).offset()
+            one(regs::RUNLIST_CONFIG, self.runlist).offset()
         )
+    }
+}
+
+/// The graphics engine, which computes, too. Only the device table makes one.
+#[derive(Debug)]
+pub(super) struct GraphicsEngine {
+    runlist: u32,
+}
+
+/// The engine behind the runlist that a step uses.
+#[derive(Debug)]
+pub(super) enum Engine {
+    Copy(CopyEngine),
+    Graphics(GraphicsEngine),
+}
+
+impl Engine {
+    /// A register of its runlist, of its own.
+    pub fn runlist(&self, register: Register) -> Register {
+        let (Self::Copy(CopyEngine { runlist, .. }) | Self::Graphics(GraphicsEngine { runlist })) =
+            self;
+        one(register, *runlist)
+    }
+    pub(super) fn runlist_part(&self) -> Part {
+        let first = self.runlist(regs::RUNLIST_CONFIG);
+        part(Unit::Runlist, first, regs::RUNLIST_STRIDE)
+    }
+    /// Where it shows its events, and those that are trouble.
+    pub fn events(&self) -> (Register, u32) {
+        match self {
+            Self::Copy(engine) => (engine.copy(regs::COPY_EVENTS), u32::MAX),
+            Self::Graphics(_) => (regs::GR_INTERRUPTS, regs::GRAPHICS_ERRORS),
+        }
+    }
+}
+
+impl fmt::Display for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Copy(engine) => engine.fmt(f),
+            Self::Graphics(_) => write!(
+                f,
+                "graphics engine, runlist at {:#x}",
+                self.runlist(regs::RUNLIST_CONFIG).offset()
+            ),
+        }
     }
 }
 
 /// What stands between a runlist and its engine, by number.
 #[derive(Debug)]
 pub(super) struct Host {
-    engine: CopyEngine,
+    engine: Engine,
     doorbell: u32,
     pbdma: u32,
     /// A second PBDMA, which never gets anything of ours.
@@ -314,11 +373,12 @@ pub(super) fn channel_table(channels: u32) -> Option<u32> {
 
 impl Host {
     /// From what the runlist says about its channels, its doorbell, and its
-    /// PBDMA. What it says about a second one ends nothing. Nor does the
-    /// graphics engine's runlist, whose channel table must be another one: if it
-    /// does not answer, that is the first.
+    /// PBDMA. What it says about a second one ends nothing. Nor does what the
+    /// graphics engine's runlist says about its channels, `of_graphics`. A copy
+    /// engine must have another channel table than that one: if it did not
+    /// answer, that is the first.
     pub fn new(
-        engine: CopyEngine,
+        engine: Engine,
         [channels, doorbell, pbdma]: [u32; 3],
         other: Option<u32>,
         of_graphics: Option<u32>,
@@ -330,8 +390,11 @@ impl Host {
                 "that is not what we have registers for",
             ))
         };
-        let not_ours = of_graphics.and_then(channel_table).unwrap_or(0);
-        let table = channel_table(channels).filter(|number| *number != not_ours);
+        let not_ours = match engine {
+            Engine::Copy(_) => of_graphics.and_then(channel_table).or(Some(0)),
+            Engine::Graphics(_) => None,
+        };
+        let table = channel_table(channels).filter(|number| Some(*number) != not_ours);
         let Some(table) = table else {
             return wrong(regs::RUNLIST_CHANNELS, channels);
         };
@@ -342,18 +405,22 @@ impl Host {
         let Some(first) = pbdma_number(pbdma) else {
             return wrong(regs::RUNLIST_PBDMA, pbdma);
         };
+        let expected = match engine {
+            // As many as there are runlists, one after the other.
+            Engine::Copy(_) => (1..regs::RUNLISTS).contains(&table),
+            Engine::Graphics(_) => table == 0,
+        };
         Ok(Self {
             engine,
             doorbell: number,
             pbdma: first,
             other: other.and_then(pbdma_number).filter(|other| *other != first),
             table,
-            // As many as there are runlists, one after the other.
-            expected: (1..regs::RUNLISTS).contains(&table),
+            expected,
         })
     }
 
-    pub const fn engine(&self) -> &CopyEngine {
+    pub const fn engine(&self) -> &Engine {
         &self.engine
     }
     pub const fn is_expected(&self) -> bool {
@@ -365,8 +432,12 @@ impl Host {
     pub fn runlist(&self, register: Register) -> Register {
         self.engine.runlist(register)
     }
-    pub fn copy(&self, register: Register) -> Register {
-        self.engine.copy(register)
+    /// The copy engine of step 6. Step 7 has none.
+    pub const fn copy_engine(&self) -> Option<&CopyEngine> {
+        match &self.engine {
+            Engine::Copy(engine) => Some(engine),
+            Engine::Graphics(_) => None,
+        }
     }
     pub fn pbdma(&self, register: Register) -> Register {
         one(register, self.pbdma)

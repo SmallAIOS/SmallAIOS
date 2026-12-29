@@ -199,3 +199,46 @@ pub(super) fn steps(parts: &Parts) -> [Step; STEPS] {
     list.row(regs::CWD_NUMBERS, regs::CWD_NUMBERS_WORDS, numbers);
     list.all
 }
+
+/// One write of [`steps`] for the window. Only [`writes`] makes one.
+#[derive(Debug)]
+pub(super) struct PartWrite {
+    register: u32,
+    value: u32,
+}
+
+impl PartWrite {
+    pub const fn get(&self) -> (u32, u32) {
+        (self.register, self.value)
+    }
+}
+
+/// The first part of [`steps`]: the registers of which only some bits change,
+/// with the bits to clear and those to set.
+pub(super) fn changes(parts: &Parts) -> impl Iterator<Item = (regs::Register, u32, u32)> {
+    let registers = [
+        regs::SM_TEXIO_SET,
+        regs::SM_DISPATCH_SET,
+        regs::GR_DEBUG_0_SET,
+        regs::MPC_DEBUG_SET,
+    ];
+    steps(parts).into_iter().filter_map(move |step| match step {
+        Step::Change {
+            register,
+            clear,
+            set,
+        } => {
+            let known = registers.iter().find(|known| known.offset() == register);
+            known.map(|known| (*known, clear, set))
+        }
+        Step::Write { .. } => None,
+    })
+}
+
+/// The rest of it, in its order.
+pub(super) fn writes(parts: &Parts) -> impl Iterator<Item = PartWrite> {
+    steps(parts).into_iter().filter_map(|step| match step {
+        Step::Change { .. } => None,
+        Step::Write { register, value } => Some(PartWrite { register, value }),
+    })
+}

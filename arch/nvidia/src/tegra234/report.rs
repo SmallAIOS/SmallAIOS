@@ -106,6 +106,7 @@ const FAULTS: &[Register] = &[
 ];
 
 /// The temperature monitor gets its turns, and may switch the board off.
+#[inline(never)]
 pub(super) fn report<B: Board>(
     window: &mut Window<B::Registers>,
     board: &mut B,

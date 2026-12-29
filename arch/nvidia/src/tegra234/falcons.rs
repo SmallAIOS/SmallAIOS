@@ -6,6 +6,7 @@
 //! NVIDIA's closed programs run on them.
 
 use super::access::Window;
+use super::floorsweep::Parts;
 use super::pmu::Pmu;
 use super::regs;
 use super::steps::{Board, Failure, Going};
@@ -49,9 +50,22 @@ pub(super) fn places(masks: [u32; 2]) -> Option<[u32; TPCS]> {
 }
 
 /// What the GPC says about its parts.
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Layout {
     pes: u32,
+    masks: [u32; regs::PES_COUNT as usize],
     places: [u32; TPCS],
+}
+
+impl Layout {
+    /// Which TPCs each PES has, as [`regs::PES_TPCS`] says.
+    pub const fn masks(&self) -> [u32; regs::PES_COUNT as usize] {
+        self.masks
+    }
+    /// The same parts for step 7, which knows only those of our board.
+    pub fn parts(&self) -> Result<Parts, &'static str> {
+        Parts::known(self.pes, self.masks, self.places)
+    }
 }
 
 /// Only reads. A GPC that we do not know ends the step.
@@ -84,7 +98,7 @@ pub(super) fn look<B: Board>(
     }
     let both = masks[0] | masks[1] << 16;
     let places = places(masks).ok_or(Failure::Layout(regs::PES_TPCS, both))?;
-    Ok(Layout { pes, places })
+    Ok(Layout { pes, masks, places })
 }
 
 /// Which PES are in use, and each TPC's number. FECS reads it when it starts.

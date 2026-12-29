@@ -17,7 +17,7 @@
 //! and only its types give out addresses.
 
 use super::buffers::{Pairs, PAIRS};
-use super::channel::Contents;
+use super::channel::{fill_host_part, fill_runlist, Contents};
 use super::floorsweep::Parts;
 use super::instance::{fill_instance, put, put_long};
 use super::launch_commands;
@@ -205,7 +205,7 @@ pub(super) fn build(region: &mut Region, wanted: Wanted<'_>) -> Result<Built, &'
         put_long(block, regs::INSTANCE_CONTEXT_AT, header);
     }
     fill_host_part(&mut pieces.instance);
-    fill_runlist(&mut pieces);
+    fill_runlist(&mut pieces.runlist, &pieces.user, &pieces.instance);
     pieces.headers.iter_mut().for_each(fill_header);
 
     let shared = [
@@ -260,51 +260,6 @@ fn fill_ring(pieces: &mut Pieces, [first, second]: [u32; 2]) {
         let place = regs::COMMANDS_PLACE + at as u64;
         let words = (words.len() as u64) << (32 + regs::RING_WORDS_SHIFT);
         put_long(&mut pieces.ring, entry * 8, place | words);
-    }
-}
-
-// The next two are the same in `channel.rs`, whose own are private. They
-// belong in one place.
-
-/// The part of the instance block in which the host finds the ring. The
-/// channel is not privileged. Its method buffer is that of step 6.
-fn fill_host_part(block: &mut Piece) {
-    let ring = regs::RING_PLACE;
-    let size = regs::RING_ENTRIES_LOG2 << regs::HOST_RING_SIZE_SHIFT;
-    let channel = regs::CHANNEL_NUMBER << regs::HOST_CHANNEL_SHIFT;
-    for (at, word) in [
-        (regs::HOST_SIGNATURE_AT, regs::HOST_SIGNATURE),
-        (regs::HOST_ACQUIRE_AT, regs::HOST_ACQUIRE),
-        (regs::HOST_RING_AT, ring as u32),
-        (regs::HOST_RING_AT + 4, (ring >> 32) as u32 | size),
-        (regs::HOST_HEADER_AT, regs::HOST_HEADER),
-        (regs::HOST_DEVICE_AT, regs::HOST_DEVICE),
-        (regs::HOST_TARGET_AT, regs::CONTEXTS_VALID),
-        (regs::HOST_CONFIG_AT, regs::HOST_CONFIG),
-        (regs::HOST_EVENTS_AT, regs::HOST_EVENTS),
-        (regs::HOST_CHANNEL_AT, channel),
-    ] {
-        put(block, at, word);
-    }
-    put_long(block, regs::METHOD_BUFFER_AT, regs::METHOD_BUFFER_PLACE);
-}
-
-/// A group with one channel. Each runlist has a table of channels of its own,
-/// so this one is number 1 as well.
-fn fill_runlist(pieces: &mut Pieces) {
-    let (user, instance) = (pieces.user.address(), pieces.instance.address());
-    let entries = [
-        regs::RUNLIST_GROUP,
-        1,
-        regs::CHANNEL_NUMBER,
-        0,
-        user as u32 | regs::RUNLIST_USERD_FORM,
-        (user >> 32) as u32,
-        instance as u32 | regs::RUNLIST_CHANNEL_FORM,
-        (instance >> 32) as u32,
-    ];
-    for (at, word) in (0..).step_by(4).zip(entries) {
-        put(&mut pieces.runlist, at, word);
     }
 }
 

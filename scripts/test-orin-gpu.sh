@@ -4,7 +4,7 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 6, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 7, with stand-ins for NVIDIA's
 # firmware files). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
@@ -46,9 +46,10 @@ dtc -q -I dtb -O dts "$work/virt.dtb" > "$work/virt.dts"
 stand_in() { yes "SmallAIOS stand-in for step $1" | head -c "$2"; }
 one=NETC_img_prod_encrypted.bin
 # The netlist file: the regions and sizes of NVIDIA's, from sources.md, with an
-# invented content. Prints the number of list writes and the sum over them that
-# gpu_test.rs prints, too.
-list_writes=$(python3 -I - "$work/netlist" <<'PY'
+# invented content. Prints two lines, each with a number of writes and the sum
+# over them, as gpu_test.rs prints them, too: of the lists of step 3, and of
+# those of step 7 with the ports that they go through.
+all_writes=$(python3 -I - "$work/netlist" <<'PY'
 import struct, sys
 SIZES = {
     0: 5632, 1: 35072, 2: 4096, 3: 20224, 4: 7480, 5: 6732, 7: 13608, 11: 684, 12: 492, 13: 240,
@@ -59,6 +60,18 @@ SIZES = {
 }
 # For each list, in the order of the writes: where its writes go.
 LISTS = {48: (0x404000, 128), 49: (0x405800, 192), 50: (0x40A200, 64), 51: (0x418900, 4)}
+# The five lists of step 7. 0xe100 waits until the engine is idle.
+ZEROS = [0x408004, 0x40800C, 0x408070, 0x4181DC, 0x418810, 0x418E24, 0x419004, 0x419034, 0x419848,
+         0x419C2C, 0x419E00, 0x419E04]
+registers = [(0x404800 + 4 * i, 0, 0xA0000000 | i) for i in range(561)]
+for i, address in enumerate(ZEROS):
+    registers[40 * (i + 1)] = (address, 0, 0)
+bundles = [(i, i // 2 * 7) for i in range(934)] + [(0x100E100, 0)]
+bundles[500] = (0xE100, 0)
+each = [(0x200 + i, 1 + i // 4) for i in range(21)] + [(0xE100, 0)]
+long = [(0x300 + i, 2 + i // 3, 3) for i in range(66)] + [(0xE100, 0, 0)]
+methods = [(i << 16 | (0xC797, 0x902D, 0xC7C0)[i % 3], i // 5) for i in range(1701)]
+CONTEXT = {5: registers, 4: bundles, 28: each, 34: long, 7: methods}
 table = b""
 content = b""
 lists = {}
@@ -70,17 +83,41 @@ for region, size in SIZES.items():
         lists[region] = [w for i in range(size // 8)
                          for w in (first + 4 * (i % count), region << 24 | 7919 * i)]
         content += struct.pack(f"<{size // 4}I", *lists[region])
+    elif region in CONTEXT:
+        words = [word for entry in CONTEXT[region] for word in entry]
+        assert len(words) * 4 == size
+        content += struct.pack(f"<{len(words)}I", *words)
     else:
         content += bytes(0x80 | i & 0x7F for i in range(size))
 content += bytes(-len(content) % 8)
 open(sys.argv[1], "wb").write(struct.pack("<II", 0, len(SIZES)) + table + bytes(4) + content)
-total = 0
-for region in LISTS:
-    for word in lists[region]:
+def show(words):
+    total = 0
+    for word in words:
         total = (total ^ word) * 0x01000193 & 0xFFFFFFFF
-print(f"{sum(len(words) // 2 for words in lists.values())}, sum {total}")
+    print(f"{len(words) // 2}, sum {total}")
+show([word for region in LISTS for word in lists[region]])
+# A value stays in its port until another one comes.
+writes = [word for address, _, value in registers for word in (address, value)]
+def through(ports, start, entries):
+    last = None
+    for address, *values in entries:
+        if values != last:
+            for port, value in zip(ports, values):
+                writes.extend((port, value))
+            last = values
+        writes.extend((start, address))
+BUNDLE = (0x400204, 0x40020C)
+through(BUNDLE, 0x400200, bundles)
+through(BUNDLE, 0x400200, [(address | sub << 20, value) for address, value in each[:-1]
+                           for sub in range(64)] + each[-1:])
+through(BUNDLE, 0x400200, long)
+through((0x40448C,), 0x404488, [(address | 1 << 31, value) for address, value in methods])
+show(writes)
 PY
 ) || { echo "FAIL: no netlist"; exit 1; }
+list_writes=${all_writes%%$'\n'*}
+context_writes=${all_writes##*$'\n'}
 # The ten files of step 4: names, sizes and headers of NVIDIA's, from sources.md,
 # and an invented content.
 mkdir "$work/files-acr"
@@ -273,7 +310,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run seven         '7'        good none "$beat"
+run eight         '8'        good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -343,6 +380,15 @@ for what in silent flags-stay; do
     fw=acr probe=1 run probe-$what "$sixes" good gpu-probe@$what "$cut_now"
 done
 fw=acr probe=1 run probe-hot   "$sixes" good gpu-probe@hot "$forever"
+# Step 7: a compute context. It needs the usual case of step 6, and leaves out
+# the probe.
+sevens='7\r\n'
+fw=acr run context-good        "$sevens" good none "$cut_now" 14
+fw=acr copy=2 run context-case-2 "$sevens" good none "$cut_now"
+fw=acr probe=1 run context-probe "$sevens" good none "$cut_now"
+for what in no-answer bind save no-marks bundle ready class stuck guard hot; do
+    fw=acr run context-$what   "$sevens" good gpu-context@$what "$forever"
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -352,7 +398,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 6: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 7: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -418,7 +464,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect seven       'it says 7, and this image knows steps up to 6: step limit 0' "$beat" "$untouched" "$never"
+expect eight       'it says 8, and this image knows steps up to 7: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -546,7 +592,7 @@ expect acr-panic   "${started[@]}" 'PANIC' 'Switching off: a fatal error after t
 prepared5=('Step limit 5, from' 'Reading the firmware for steps up to 5' "$terms" 'step 4 of 5 done'
     "GPU step 5: NVIDIA's signed programs for the PMU, FECS and GPCCS")
 running=("${prepared5[@]}" 'clocks: GPC 0 306000000 Hz' 'PMU: reset 0x0, state 0x1a733, core 0x10, boot ROM 0x0'
-    "${next}read the parts of GPC 0" 'GPC 0: PES 0x3 with TPCs 0x3 and 0xc' "${next}read and write 0x17e2b4"
+    "${next}read the parts of GPC 0" 'GPC 0: PES 0x3 with TPCs 0x5 and 0xa' "${next}read and write 0x17e2b4"
     'memory for the PMU: .*All checked in memory' "${next}write 0x070000 twice" "${next}write the PMU's mailboxes 0x10a040"
     "${next}start the PMU: write 0x10b388" 'PMU started')
 opened=("${running[@]}" "${next}look after the PMU" 'PMU says: stand-in program: line 1')
@@ -705,6 +751,64 @@ expect probe-hot   "${probed[@]}" 'NOTE: the probe ended early, .*: told to stop
     "Switching off: too hot while NVIDIA's programs still run on the GPU" 'PSCI SYSTEM_OFF' '\[host\] switched-off' \
     "$never" '!FAILED|has failed|work did not stop|The probe is done'
 
+# Step 7. The numbers of the lists are 5, 4, 28, 34 and 7, in this order.
+context_look=('Step limit 7, from' 'Reading the firmware for steps up to 7' 'Step 6 will be: case 1' "$terms"
+    'step 5 of 7 done' 'THE COPY WORKS. Case 1' 'GPU step 6 of 7 done'
+    'GPU step 7: a compute context, and a channel with it on the graphics engine. No kernel runs'
+    "${next}read the graphics engine and FECS, 0x400700" "${next}read how many units there are, 0x022430"
+    "${next}read all registers whose value matters or changes later, from 0x")
+context_bind=("${context_look[@]}" 'taken: ' "${next}write 0x400614, .* The first change of this step"
+    "${next}write which units there are: 0x419bd8" 'memory for the context: .*All checked in memory'
+    "${next}write 0x404170, 0x409614 and 0x41a614: reset the engine's context state"
+    "${next}write 0x409800, 0x409500 and 0x409504: ask FECS to ")
+context_lists=("${context_bind[@]}" 'FECS has bound the image at 0x' 'FECS was asked to .*: done after'
+    "${next}write list 5 of the netlist, 561 entries" 'list 5 is written after'
+    "${next}write list 4 of the netlist, 935 entries" 'list 4 is written after'
+    "${next}write list 28 of the netlist, 22 entries")
+context_save=("${context_lists[@]}" 'list 28 is written after' "${next}write list 34 of the netlist, 67 entries"
+    "${next}write list 7 of the netlist, 1701 entries" 'list 7 is written after'
+    "test. writes of the first context's lists: $context_writes\$")
+context_c2=("${context_save[@]}" 'FECS has saved the first image: all five marks are there'
+    'the channel has its copy of the image. All checked in memory'
+    'the GPU has the list of the graphics engine, found the image at 0x' "${next}ring the doorbell 0xbb0090. Commands C1"
+    'mark C1 is there after' "${next}ring the doorbell 0xbb0090. Commands C2")
+context_stop=("${context_c2[@]}" 'mark C2 is there after')
+expect context-good "${context_stop[@]}" 'the memory of step 6 is as it was' "the context's memory is as it must be" \
+    'it has read 2 entries of its ring' 'the 4 MiB behind the memory of the context are unchanged' \
+    'THE COMPUTE CONTEXT WORKS: both marks are there' 'guard bands unchanged' \
+    'GPU step 7 of 7 done' 'Now the GPU is watched for 12 s' \
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|probe|ERROR FLAGS'
+expect context-case-2 'Step 6 will be: case 2' 'NOTE: step 7 follows only case 1 of step 6: step limit 6 instead of 7' \
+    'GPU step 6 of 6 done' "${cut_after[@]}" '!GPU step 7'
+expect context-probe 'Step 6 will be: case 1' 'NOTE: the probe comes only when step 6 is the last one. It will be left out' 'GPU step 7 of 7 done' "${cut_after[@]}" \
+    '!Now the probe|probe, group'
+context_fails() { # <name> <reason> <pattern before it>...
+    local name=$1 why=$2
+    shift 2
+    expect context-$name "$@" "Step 7 has failed .*: $why" "GPU step 7 of 7 FAILED: $why" "${unknown4[@]}" \
+        '!step 7 of 7 done|CUT THE POWER NOW|THE COMPUTE CONTEXT WORKS|doorbell 2'
+}
+context_fails no-answer '.*0x404170.*0xbadf1201' "${context_look[@]}"
+expect context-no-answer "!the GPCs' memory unit from|write 0x400614"
+context_fails bind 'FECS .*0x7' "${context_bind[@]}" 'FECS has bound the image at 0x'
+expect context-bind '!write list 5'
+context_fails bundle '.*list 28.*' "${context_lists[@]}"
+expect context-bundle '!write list 34'
+context_fails save 'FECS .*' "${context_save[@]}"
+context_fails no-marks '.*mark.*' "${context_save[@]}"
+for what in save no-marks; do
+    expect context-$what '!has saved the first image|Commands C1'
+done
+context_fails ready 'mark C2 did not come in 1000 ms' "${context_c2[@]}"
+context_fails class 'the GPU reports .*0x400100.*' "${context_c2[@]}"
+# From the first change on. The temperature is read once a second.
+context_fails hot  'told to stop: the chip is too hot' "${context_look[@]}" "${next}write 0x400614"
+context_fails stuck 'the channel did not leave in' "${context_stop[@]}"
+expect context-guard "${context_c2[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
+    "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
+    '!step 7 of 7 done|The board runs on|CUT THE POWER NOW|THE COMPUTE CONTEXT WORKS'
+
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
 # the descriptor that it gave to ACR.
@@ -782,6 +886,15 @@ assert any(word & ~0x1F == 0xD50B7E20 for word in words), "no dc civac"
 print("PASS fw-good: guards and pages are cleaned and invalidated")
 PY
 
+# The steps run on UEFI's stack, which is 128 KiB. Half of it must be enough: an
+# interrupt and a panic need some, too, and the real driver's is a little smaller.
+# shellcheck disable=SC2013
+for log in $(grep -al 'stack for the GPU steps' "$logs"/*.log); do
+    kib=$(sed -nE 's/^.*stack for the GPU steps, KiB: ([0-9]+)$/\1/p' "$log" | tail -1)
+    [ "${kib:-99}" -le 56 ] || fail "$(basename "$log" .log)" "the GPU steps used $kib KiB of the stack"
+done
+expect context-good 'stack for the GPU steps, KiB: [0-9]+$'
+
 # Files and memory that are not used after all are free again.
 usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }
 for name in changed short long missing none; do
@@ -791,7 +904,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good pmu-good copy-good; do
+for name in fw-good high everything acr-good pmu-good copy-good context-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -816,7 +929,7 @@ for n, size, at in files:
 if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
-assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11}.get(sys.argv[1], 1), files
+assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11, "context-good": 11}.get(sys.argv[1], 1), files
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
 assert not inside, inside
 print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
@@ -827,4 +940,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 6, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 7, $(find "$logs" -name '*.log' | wc -l) boots"

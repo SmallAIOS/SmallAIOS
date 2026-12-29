@@ -74,6 +74,8 @@ mod gpu_prepare;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
+mod gpu_test_context;
+#[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test_copy;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test_pmu;

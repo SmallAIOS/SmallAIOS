@@ -80,6 +80,8 @@ pub struct Pmu {
     /// FECS: when it says what after its start, and in its error word.
     pub fecs: Vec<(u64, u32)>,
     pub fecs_error: u32,
+    /// TPCs of each PES.
+    pub masks: [u32; 2],
     /// A late answer to the first method, and the answer to the second.
     pub late: Option<(u64, u32)>,
     pub size: (u64, u32),
@@ -176,6 +178,7 @@ impl Pmu {
             writes: Vec::new(),
             fecs: vec![(2000, 1)],
             fecs_error: 0,
+            masks: [3, 0xc],
             late: None,
             size: (3000, 0x7_d500),
             late_writes: Vec::new(),
@@ -346,8 +349,8 @@ impl Pmu {
             0x10_0c80 => return Some(kept.map_or(0x0800_0000, |(_, v)| *v) | 0x10_8000),
             0x10_0800 | 0x4c20 => return Some(kept.map_or(4, |(_, v)| *v)),
             0x4c7c => return Some(2),
-            0x50_0c30 => return Some(3),
-            0x50_0c34 => return Some(0xc),
+            0x50_0c30 => return Some(self.masks[0]),
+            0x50_0c34 => return Some(self.masks[1]),
             0x50_0c50 => return Some(3),
             0x50_01d0 | 0x50_0c10..0x50_0c20 | 0x50_4608 | 0x50_4e08 | 0x50_5608 | 0x50_5e08 => {
                 return Some(kept.map_or(0, |(_, v)| *v));

@@ -16,6 +16,10 @@
 //! knows BAR2, a doorbell before the channel is enabled, a second channel, a
 //! change of memory that the chip is using, a channel forgotten before it was
 //! taken off.
+//!
+//! From step 7 on the same host serves the graphics engine's runlist instead,
+//! and `context_simulator.rs` has the engine. Then nobody may touch the copy
+//! engine's runlist, PBDMA and channel any more.
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -30,6 +34,28 @@ pub const P2: u32 = 0x4_2800;
 pub const C: u32 = 0xc2_6004;
 pub const CE: u32 = 0x10_4500;
 const TOKEN: u32 = 0x12_0001;
+/// The same of the graphics engine.
+pub const L0: u32 = 0xc0_0000;
+pub const P0: u32 = 0x4_0000;
+pub const C0: u32 = 0xc2_0004;
+/// What our board said about them, where it is not 0.
+const GRAPHICS: [(u32, u32); 15] = [
+    (L, 0x410),
+    (L + 0x04, 0xc2_000b),
+    (L + 0x10, 0x8004_0000),
+    (L + 0x14, 0x8004_0801),
+    (L + 0x28, 0x64),
+    (L + 0x54, 0xef8a),
+    (L + 0x108, 0x300),
+    (L + 0x200, 0x02f1_06d0),
+    (L + 0x220, 0x803f_ffff),
+    (L + 0x300, 0x7ff),
+    (P + 0x15c, 0x02d5_06ed),
+    (P + 0xc0, 0x5_2aec),
+    (P + 0xc8, 0x43_0380),
+    (P + 0xd0, 0x47_3fdc),
+    (P + 0xac, 0),
+];
 /// The bits of the four copy engines in 0x600, and of ours.
 pub const RESETS: u32 = 1 << 6 | 1 << 7 | 1 << 8 | 1 << 21;
 pub const OURS: u32 = 1 << 21;
@@ -77,6 +103,8 @@ pub enum Place {
     TablesOfBar2,
     /// An address in memory.
     Memory(u64),
+    /// What the channel sees there.
+    Seen(u64),
 }
 
 /// How the copy engine reads the source.
@@ -141,6 +169,15 @@ pub struct Copy {
     pub context: Option<Context>,
     /// The engine stands still when asked.
     pub holds: bool,
+
+    /// Step 7: the graphics engine's runlist.
+    graphics: bool,
+    /// FECS has saved the first image, so a channel may have its copy.
+    pub is_saved: bool,
+    /// The compute class is refused on its subchannel.
+    pub refuses_class: bool,
+    /// The CPU may not change this memory: start and length.
+    pub guarded: Vec<(u64, u64)>,
 
     pub doorbells: usize,
     pub submits: Vec<u32>,
@@ -228,6 +265,10 @@ impl Copy {
             state: 1,
             context: None,
             holds: true,
+            graphics: false,
+            is_saved: false,
+            refuses_class: false,
+            guarded: Vec::new(),
             doorbells: 0,
             submits: Vec::new(),
             written_to_stop: Vec::new(),
@@ -257,7 +298,76 @@ impl Copy {
 
     /// Bits of events from before step 6.
     pub fn raise(&mut self, register: u32, bits: u32) {
+        let register = self.own(register);
         *self.raised.entry(register).or_default() |= bits;
+    }
+
+    /// Step 7 begins. Memory stays, and BAR2.
+    pub fn begin_graphics(&mut self) {
+        assert!(self.submits.is_empty() || self.submits == [2, 0]);
+        let new = Self::new();
+        *self = Self {
+            graphics: true,
+            marks: [(100, 0), (700, 0)],
+            submitted: 1,
+            leaves: [2, 5],
+            now: self.now,
+            reset: self.reset,
+            forgotten: core::mem::take(&mut self.forgotten),
+            mmu: self.mmu,
+            root: self.root,
+            bar2: self.bar2,
+            bar2_busy: 0,
+            engines_late: 0,
+            memory: core::mem::take(&mut self.memory),
+            seen: core::mem::take(&mut self.seen),
+            raised: BTreeMap::new(),
+            ..new
+        };
+    }
+
+    pub fn has_forgotten(&self, root: u64) -> bool {
+        self.forgotten.contains(&root)
+    }
+
+    /// The registers of the runlist, PBDMA and channel that serve now, by the
+    /// names that this file has for them.
+    fn own(&self, offset: u32) -> u32 {
+        if !self.graphics {
+            return offset;
+        }
+        match offset {
+            0xc0_0800..0xc0_0c00 | 0x4_2000..0x4_3000 | 0xc2_6000..0xc2_8000 => {
+                panic!("{offset:#x} of the copy engine in step 7")
+            }
+            0x10_4000..0x10_5000 | 0x2_2444 => panic!("{offset:#x} in step 7"),
+            L0..0xc0_0400 => offset - L0 + L,
+            P0..0x4_1000 => offset - P0 + P,
+            C0 => C,
+            0xc2_0000..0xc2_0800 => panic!("{offset:#x} is another channel"),
+            _ => offset,
+        }
+    }
+
+    /// Bits that change in a register once it was written.
+    pub fn stays(&self, raw: u32) -> u32 {
+        let mut stays = self.stays.iter().filter(|(o, _)| *o == raw);
+        let bits = stays.next().map_or(0, |(_, bits)| *bits);
+        if self.written.contains(&raw) {
+            bits
+        } else {
+            0
+        }
+    }
+
+    /// Whether [`Copy::instead`] has a say.
+    pub fn has_instead(&self, raw: u32) -> bool {
+        let mut values = self.values.iter().chain(&self.after_submit);
+        self.graphics && (values.any(|(o, _)| *o == raw) || self.mute.contains(&raw))
+    }
+
+    pub fn raised(&self, offset: u32) -> u32 {
+        self.raised.get(&offset).copied().unwrap_or(0)
     }
 
     /// What a register reads instead of what a good chip says.
@@ -323,6 +433,11 @@ impl Copy {
     /// After the submit the CPU writes only its word of the shared page, and
     /// the source.
     fn may_change(&self, line: u64, new: &[u8; 64]) {
+        let mut guarded = self.guarded.iter();
+        assert!(
+            !guarded.any(|(start, length)| (*start..start + length).contains(&line)),
+            "the CPU changes {line:#x}, which FECS uses"
+        );
         let Some(known) = self.channel else { return };
         let inside = |start: u64, length: u64| (start..start + length).contains(&line);
         if inside(known.user, 512) {
@@ -336,6 +451,9 @@ impl Copy {
             }
             return;
         }
+        if self.graphics {
+            panic!("{line:#x} was changed while the chip knows the channel");
+        }
         let source = self.walk(self.root_of(known), 0x44_0000).map(|(m, _)| m);
         assert!(
             source.is_some_and(|source| inside(source + 0x1_0000, 0x1_0000)),
@@ -343,18 +461,18 @@ impl Copy {
         );
     }
 
-    fn word(&self, address: u64) -> u32 {
+    pub fn word(&self, address: u64) -> u32 {
         let line = self.memory.get(&(address / 64 * 64));
         let line = line.unwrap_or_else(|| panic!("{address:#x} was not cleaned"));
         let at = (address % 64) as usize;
         u32::from_le_bytes(line[at..at + 4].try_into().unwrap())
     }
 
-    fn long(&self, address: u64) -> u64 {
+    pub fn long(&self, address: u64) -> u64 {
         u64::from(self.word(address + 4)) << 32 | u64::from(self.word(address))
     }
 
-    fn write_byte(&mut self, address: u64, change: impl FnOnce(u8) -> u8) {
+    pub fn write_byte(&mut self, address: u64, change: impl FnOnce(u8) -> u8) {
         let number = address / 64 * 64;
         let line = self.memory.entry(number).or_insert_with(|| {
             // SAFETY: only tests say where something is changed, and choose
@@ -368,7 +486,7 @@ impl Copy {
         *byte = change(*byte);
     }
 
-    fn write_word(&mut self, address: u64, word: u32) {
+    pub fn write_word(&mut self, address: u64, word: u32) {
         for (at, byte) in (address..).zip(word.to_le_bytes()) {
             self.write_byte(at, |_| byte);
         }
@@ -376,7 +494,7 @@ impl Copy {
 
     /// Five levels, each with its lowest bit, entries and their size. Returns
     /// the memory and whether it may be written.
-    fn walk(&self, root: u64, place: u64) -> Option<(u64, bool)> {
+    pub fn walk(&self, root: u64, place: u64) -> Option<(u64, bool)> {
         let levels = [
             (47, 4, 8),
             (38, 512, 8),
@@ -406,7 +524,7 @@ impl Copy {
         self.long(known.instance + 0x200) >> 12 << 12
     }
 
-    fn shown(&self, place: u64, write: bool) -> u64 {
+    pub fn shown(&self, place: u64, write: bool) -> u64 {
         let known = self.channel.expect("no channel");
         let found = self.walk(self.root_of(known), place);
         let (memory, may_write) = found.unwrap_or_else(|| panic!("nothing at {place:#x}"));
@@ -436,6 +554,7 @@ impl Copy {
                 self.long((u64::from(self.bar2 & 0x0fff_ffff) << 12) + 0x200) >> 12 << 12
             }
             Place::Memory(address) => address,
+            Place::Seen(place) => self.shown(place, true),
         }
     }
 
@@ -473,6 +592,13 @@ impl Copy {
     /// The chip writes the state of the channel to its two pages.
     fn save(&mut self) {
         let known = self.channel.unwrap();
+        if self.graphics {
+            // FECS writes the engine's state to the channel's image, and
+            // something to its header.
+            for (place, word) in [(0x810_00f4, 1), (0x810_4320, 77), (0x800_0070, 3)] {
+                self.write_word(self.shown(place, true), word);
+            }
+        }
         for at in [0x08, 0x48, 0x1fc] {
             self.write_word(known.instance + at, 0x1234_5678);
         }
@@ -503,7 +629,7 @@ impl Copy {
     }
 
     fn ring_the_doorbell(&mut self, value: u32) {
-        assert_eq!(value, TOKEN);
+        assert_eq!(value, if self.graphics { 1 } else { TOKEN });
         assert!(self.enabled, "the channel is not enabled");
         assert!(self.preempted.is_none(), "the channel was taken off");
         let stage = self.doorbells;
@@ -536,7 +662,7 @@ impl Copy {
             self.later(*after, Work::Change(address, *bits));
         }
         for (_, after, register, bits) in self.events.clone().iter().filter(|e| e.0 == stage) {
-            self.later(*after, Work::Raise(*register, *bits));
+            self.later(*after, Work::Raise(self.own(*register), *bits));
         }
         if self.context.is_some() && stage == 1 {
             self.later(100, Work::Raise(P + 0x148, 1 << 31));
@@ -567,6 +693,9 @@ impl Copy {
     }
 
     fn method(&mut self, stage: usize, subchannel: u32, method: u32, value: u32) {
+        if self.graphics {
+            return self.graphics_method(stage, subchannel, method, value);
+        }
         let get = |method: u32| self.methods.get(&(subchannel, method)).copied();
         let long = |high, low| u64::from(get(high).unwrap()) << 32 | u64::from(get(low).unwrap());
         let (mark_at, wrong) = self.marks[stage];
@@ -605,6 +734,61 @@ impl Copy {
             (0, 0x5c..=0x68) | (4, 0x240..=0x248 | 0x400..=0x41c) => {}
             other => panic!("the method {other:x?}"),
         }
+    }
+
+    /// The first lines of step 7, all on subchannel 1.
+    fn graphics_method(&mut self, stage: usize, subchannel: u32, method: u32, value: u32) {
+        assert_eq!(subchannel, 1);
+        let get = |method: u32| self.methods.get(&(1, method)).copied();
+        let (mark_at, wrong) = self.marks[stage];
+        let mark = match (stage, method) {
+            (0, 0x6c) => {
+                assert_eq!((get(0x68), value), (Some(0), 1));
+                [0x60, 0x5c, 0x64]
+            }
+            (0, 0x5c..=0x68) => return,
+            (1, 0) => {
+                assert_eq!(value, 0xc7c0);
+                // The copy of the image, and what must be another one in it.
+                let image = |at: u64| self.word(self.shown(0x810_0000 + at, true));
+                assert_eq!(image(0xfc), 0x600d_c0de, "no image");
+                assert_eq!([image(0x10), image(0x14)], [34, 0x801_0000]);
+                assert_eq!([image(0xa0), image(0xa4)], [2, 0x850_0000]);
+                assert_eq!([image(0xf4), image(0xf8)], [0, 0]);
+                if self.refuses_class {
+                    self.marks[1].0 = EVER;
+                    self.raised.insert(0x40_0100, 1 << 20);
+                }
+                return;
+            }
+            (1, 0x168) => {
+                assert_eq!(get(0), Some(0xc7c0), "no class");
+                assert_eq!(value, 8);
+                assert_eq!(
+                    [get(0x2a4), get(0x7b4)],
+                    [Some(0xfe00_0000), Some(0xff00_0000)]
+                );
+                assert_eq!(
+                    [get(0x21c), get(0x110), get(0x15c)],
+                    [Some(0x1011), Some(0), Some(0)]
+                );
+                [0x164, 0x160, 0x158]
+            }
+            (1, 0x2a0 | 0x2a4 | 0x7b0 | 0x7b4 | 0x21c | 0x110 | 0x158..=0x164) => return,
+            other => panic!("the method {other:x?}"),
+        };
+        let [high, low, number] = mark.map(|method| get(method).unwrap());
+        let place = self.shown(u64::from(high) << 32 | u64::from(low), true);
+        self.later(mark_at, Work::Mark(place, number ^ wrong));
+    }
+
+    /// Everything that this set of tables shows: the pages in memory.
+    pub fn pages(&self, root: u64) -> Vec<u64> {
+        let ranges = [(0x40_0000, 0x43_0000), (0x800_0000, 0x860_0000)];
+        let places = ranges.into_iter().flat_map(|(a, b)| (a..b).step_by(4096));
+        places
+            .filter_map(|place| self.walk(root, place).map(|(memory, _)| memory))
+            .collect()
     }
 
     // Registers.
@@ -661,10 +845,15 @@ impl Copy {
     /// A register, or `None` if it is none of these.
     pub fn read(&mut self, offset: u32, now: u64) -> Option<u32> {
         self.go_on(now);
-        let offset = self.place(offset);
-        if let Some(value) = self.instead(offset) {
+        let raw = if self.graphics {
+            offset
+        } else {
+            self.place(offset)
+        };
+        if let Some(value) = self.instead(raw) {
             return Some(value);
         }
+        let offset = if self.graphics { self.own(raw) } else { raw };
         let known = matches!(
             offset,
             0x2_2444 | 0x10_0c80 | 0x10_0e4c..0x10_0e64 | 0x1710 | 0x1714
@@ -673,19 +862,27 @@ impl Copy {
         if !known {
             return None;
         }
-        let kept = |default: u32| self.kept.get(&offset).copied().unwrap_or(default);
+        let of_board = GRAPHICS.iter().filter(|_| self.graphics);
+        let of_board = of_board
+            .clone()
+            .find(|(o, _)| *o == offset)
+            .map(|(_, v)| *v);
+        let rest = |of_ours: u32| match of_board {
+            Some(value) => value,
+            None if self.graphics => 0,
+            None => of_ours,
+        };
+        let kept = |default: u32| self.kept.get(&offset).copied().unwrap_or(rest(default));
         let raised = self.raised.get(&offset).copied().unwrap_or(0);
         let gone = |i: usize| self.submits.is_empty() || self.left[i] || !self.enabled_once();
         let of_group = |i: usize| {
             if gone(i) {
-                0
+                rest(0)
             } else {
                 self.state << 13 | 0x1_0001
             }
         };
-        let changed = self.written.contains(&offset);
-        let mut stays = self.stays.iter().filter(|(o, _)| changed && *o == offset);
-        let stays = stays.next().map_or(0, |(_, bits)| *bits);
+        let stays = self.stays(raw);
         let value = match offset {
             0x2_2444 => 4,
             0x10_0c80 => self.mmu[self.forgotten.len().min(2)],
@@ -719,17 +916,17 @@ impl Copy {
                 u32::from(self.enabled) << 1 | on | raised | 0xc8 * u32::from(still)
             }
             _ if (L..L + 0x400).contains(&offset) => match offset - L {
-                0x00 => 0x400,
-                0x04 => self.table | 0xb,
-                0x08 => 0x12_0000,
-                0x10 => 0x8004_2004,
-                0x14 => 0x8004_2805,
+                0x00 => rest(0x400),
+                0x04 => rest(self.table | 0xb),
+                0x08 => rest(0x12_0000),
+                0x10 => rest(0x8004_2004),
+                0x14 => rest(0x8004_2805),
                 0x80 => self.list[0],
                 0x84 => self.list[1],
                 0x8c => {
                     let since = self.now - self.submitted_at;
                     let pending = !self.submits.is_empty() && since < self.submitted;
-                    u32::from(pending) << 15 | 2
+                    u32::from(pending) << 15 | rest(2)
                 }
                 0x100 => {
                     let [first, second] = [P, P2].map(|of| u32::from(self.waits(of)));
@@ -737,9 +934,9 @@ impl Copy {
                 }
                 0x200 => of_group(1) | raised,
                 0x28 | 0x94 | 0x98 | 0x300 => kept(0),
-                0x50 => 0x4042,
-                0x220 => 0x8000_1000,
-                _ => raised,
+                0x50 => rest(0x4042),
+                0x220 => rest(0x8000_1000),
+                _ => rest(0) | raised,
             },
             _ if (P..P + 0x800).contains(&offset) => match offset - P {
                 0x15c => of_group(0),
@@ -749,6 +946,7 @@ impl Copy {
                 0xc8 | 0xd0 | 0xd8 if self.context == Some(Context::NeedsMethods) => {
                     kept(0x8004_0000 + offset)
                 }
+                0xc0 | 0xc8 | 0xd0 | 0xd8 if self.graphics => kept(0),
                 _ => raised,
             },
             _ if (P2..P2 + 0x800).contains(&offset) => raised,
@@ -766,9 +964,14 @@ impl Copy {
     /// Returns whether this register is one of these.
     pub fn write(&mut self, offset: u32, value: u32, now: u64) -> bool {
         self.go_on(now);
-        let offset = self.place(offset);
-        self.refused |= self.refuse.contains(&offset);
-        self.written.push(offset);
+        let raw = if self.graphics {
+            offset
+        } else {
+            self.place(offset)
+        };
+        self.refused |= self.refuse.contains(&raw);
+        self.written.push(raw);
+        let offset = if self.graphics { self.own(raw) } else { raw };
         let is_context = |register: u32, bits: u32| register == P + 0x148 && bits >> 31 == 1;
         match offset {
             0x10_0cb8 => {
@@ -913,6 +1116,9 @@ impl Copy {
         );
         // The page that both write is empty at first.
         assert!((0..128).all(|i| self.word(known.user + i * 4) == 0));
+        if self.graphics {
+            assert!(self.is_saved, "a channel before its image was saved");
+        }
         self.channel = Some(known);
     }
 }

@@ -18,6 +18,7 @@
 use core::fmt;
 
 use super::channel::{Built, Contents, Pieces, What, NAMES};
+use super::channel_run::ChannelMemory;
 use super::commands::Form;
 use super::page_tables::Rights;
 use super::page_walk::{self, Checked, Run};
@@ -92,6 +93,30 @@ pub(super) struct After {
     pub buffer_changed: Option<usize>,
 }
 
+impl ChannelMemory for CheckedChannel {
+    fn runlist(&self) -> u64 {
+        self.pieces.runlist.address()
+    }
+    fn shared_line(&self) -> Option<Ours> {
+        self.pieces.user.part(136, 8)
+    }
+    fn fill_ring_up_to(&mut self, entries: u32) -> Option<()> {
+        self.pieces.user.put(140, entries)
+    }
+    fn read_up_to(&self) -> Option<u32> {
+        self.pieces.user.view().word(136)
+    }
+    fn mark_line(&self, which: usize) -> Option<Ours> {
+        self.pieces.marks.part(which.checked_mul(64)?, 4)
+    }
+    fn number(&self, which: usize) -> Option<u32> {
+        self.contents.numbers().get(which).copied()
+    }
+    fn mark(&self, which: usize) -> Option<u32> {
+        self.pieces.marks.view().word(which.checked_mul(64)?)
+    }
+}
+
 impl CheckedChannel {
     /// `inside` is the region, without its guards. `clean` must clean and
     /// invalidate, so that this sees what the GPU will.
@@ -143,9 +168,6 @@ impl CheckedChannel {
     }
 
     /// What the GPU gets by its address in memory.
-    pub(super) const fn runlist(&self) -> u64 {
-        self.pieces.runlist.address()
-    }
     pub(super) const fn bar2_block(&self) -> u64 {
         self.pieces.bar2.address()
     }
@@ -398,32 +420,14 @@ impl CheckedChannel {
         self.source = What::Second;
     }
 
-    /// The line of the channel's own page that we and the chip both write.
-    /// Clean and invalidate it before and after [`Self::fill_ring_up_to`].
-    pub(super) fn shared_line(&self) -> Option<Ours> {
-        self.pieces.user.part(136, 8)
-    }
-    /// How many entries of the ring are ready.
-    pub(super) fn fill_ring_up_to(&mut self, entries: u32) -> Option<()> {
-        self.pieces.user.put(140, entries)
-    }
-    /// How many the chip has read, as far as it has said.
-    pub(super) fn read_up_to(&self) -> Option<u32> {
-        self.pieces.user.view().word(136)
+    /// Zero the method buffer again, for the channel of step 7. Only while the
+    /// GPU knows no channel. Clean and invalidate it after this.
+    pub(super) fn clear_buffer(&mut self) -> Ours {
+        self.pieces.buffer.bytes().fill(0);
+        self.pieces.buffer.memory()
     }
     pub(super) const fn user(&self) -> View<'_> {
         self.pieces.user.view()
-    }
-
-    /// The memory of mark A or B, the number in it, and the one that must come.
-    pub(super) fn mark_line(&self, which: usize) -> Option<Ours> {
-        self.pieces.marks.part(which * 64, 4)
-    }
-    pub(super) fn mark(&self, which: usize) -> Option<u32> {
-        self.pieces.marks.view().word(which * 64)
-    }
-    pub(super) fn number(&self, which: usize) -> Option<u32> {
-        self.contents.numbers().get(which).copied()
     }
 
     /// Look at everything again, after the channel was taken off. Clean first.

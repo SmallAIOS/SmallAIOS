@@ -70,37 +70,81 @@ pub trait Kind {
     }
 }
 
-/// Write the value to a register.
+/// Write the value to a register. Like the other entries, only a list makes
+/// one: so the window writes nothing that was not looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Register {
-    pub address: u32,
-    pub value: u32,
+    address: u32,
+    value: u32,
 }
 
 /// Hand a bundle to the engine. `go_idle`: it does nothing but wait until all
 /// before it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bundle {
-    pub address: u32,
-    pub value: u32,
-    pub go_idle: bool,
+    address: u32,
+    value: u32,
+    go_idle: bool,
 }
 
 /// The same with a value of 64 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LongBundle {
-    pub address: u32,
-    pub low: u32,
-    pub high: u32,
-    pub go_idle: bool,
+    address: u32,
+    low: u32,
+    high: u32,
+    go_idle: bool,
 }
 
 /// The value of a method of one of the engine's classes. The address has not
 /// yet the bit that starts the write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Method {
-    pub address: u32,
-    pub value: u32,
+    address: u32,
+    value: u32,
+}
+
+impl Register {
+    pub const fn address(&self) -> u32 {
+        self.address
+    }
+    pub const fn value(&self) -> u32 {
+        self.value
+    }
+}
+
+impl Bundle {
+    pub const fn address(&self) -> u32 {
+        self.address
+    }
+    pub const fn value(&self) -> u32 {
+        self.value
+    }
+    pub const fn is_go_idle(&self) -> bool {
+        self.go_idle
+    }
+}
+
+impl LongBundle {
+    pub const fn address(&self) -> u32 {
+        self.address
+    }
+    /// The low half, and the high one.
+    pub const fn halves(&self) -> [u32; 2] {
+        [self.low, self.high]
+    }
+    pub const fn is_go_idle(&self) -> bool {
+        self.go_idle
+    }
+}
+
+impl Method {
+    pub const fn address(&self) -> u32 {
+        self.address
+    }
+    pub const fn value(&self) -> u32 {
+        self.value
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

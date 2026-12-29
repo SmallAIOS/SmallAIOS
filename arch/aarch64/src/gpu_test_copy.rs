@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! TEST BUILDS ON QEMU ONLY. Stands in for the host and the copy engine of the
-//! Orin's GPU: part of `gpu_test.rs`, for step 6.
+//! Orin's GPU: part of `gpu_test.rs`, for step 6. In step 7 the same host serves
+//! the graphics engine's runlist, and `gpu_test_context.rs` has that engine.
 //!
 //! It finds the channel through the runlist in the kernel's memory, walks the
 //! kernel's page tables, reads the commands and does what they say. So the
@@ -18,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::cooling_test::has_parts;
 use crate::gpu_test::change_byte;
+use crate::gpu_test_context;
 use crate::uart;
 
 /// Whether step 6 has made its first change.
@@ -74,6 +76,13 @@ const L: u32 = 0xc0_0800;
 const P: u32 = 0x4_2000;
 const C: u32 = 0xc2_6004;
 const CE: u32 = 0x10_4500;
+/// The same of the graphics engine.
+const L0: u32 = 0xc0_0000;
+const P0: u32 = 0x4_0000;
+const C0: u32 = 0xc2_0004;
+
+/// The compute class was refused.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 /// Registers that keep what is written, and what is in them before.
 const KEPT: [(u32, u32); 13] = [
@@ -114,6 +123,8 @@ pub struct Host {
     loaded: bool,
     get: u32,
     stage: u32,
+    /// Step 7: the graphics engine's runlist.
+    graphics: bool,
 }
 
 impl Host {
@@ -128,6 +139,38 @@ impl Host {
             loaded: false,
             get: 0,
             stage: 0,
+            graphics: false,
+        }
+    }
+
+    pub fn class_is_refused() -> bool {
+        REFUSED.load(Relaxed)
+    }
+
+    /// The registers of the runlist, PBDMA and channel that serve now, by the
+    /// names of this file. The host serves the graphics engine from the first
+    /// look at the number for its doorbell on.
+    fn own(&mut self, offset: u32) -> u32 {
+        if !self.graphics && offset == L0 + 8 && gpu_test_context::is_wanted() {
+            assert!(!self.loaded && !self.enabled);
+            let bar2 = self.kept(0x1714);
+            *self = Self {
+                engines: self.engines,
+                graphics: true,
+                ..Self::new()
+            };
+            for (_, bits) in &mut self.events {
+                *bits = 0;
+            }
+            self.write(0x1714, bar2);
+        }
+        match offset {
+            _ if !self.graphics => offset,
+            L0..0xc0_0400 => offset - L0 + L,
+            P0..0x4_1000 => offset - P0 + P,
+            C0 => C,
+            0xc0_0800..0xc0_0c00 | 0x4_2000..0x4_3000 | C => panic!("the copy engine's"),
+            _ => offset,
         }
     }
 
@@ -151,12 +194,12 @@ impl Host {
         address as *mut u32
     }
 
-    fn get(address: u64) -> u32 {
+    pub fn get(address: u64) -> u32 {
         // SAFETY: looked at in `place`: the GPU's own.
         unsafe { Self::place(address).read_volatile() }
     }
 
-    fn put(address: u64, value: u32) {
+    pub fn put(address: u64, value: u32) {
         // SAFETY: as above, and the GPU may write there.
         unsafe { Self::place(address).write_volatile(value) }
     }
@@ -167,7 +210,7 @@ impl Host {
 
     /// Through the page tables that an instance block names: five levels, each
     /// with its lowest bit, entries, and bytes of one.
-    fn walk(instance: u64, place: u64, write: bool) -> u64 {
+    pub fn walk(instance: u64, place: u64, write: bool) -> u64 {
         let mut table = Self::long(instance + 0x200) >> 12 << 12;
         for (shift, entries, bytes) in [
             (47, 4, 8),
@@ -200,6 +243,7 @@ impl Host {
 
     /// A register, or `None` if it is none of these.
     pub fn read(&mut self, offset: u32) -> Option<u32> {
+        let offset = self.own(offset);
         if let Some((_, value)) = self.events.iter().find(|(known, _)| *known == offset) {
             return Some(*value);
         }
@@ -221,6 +265,14 @@ impl Host {
                 }
             }
             C => u32::from(self.enabled) << 1 | 0xc0 * u32::from(self.loaded),
+            _ if self.graphics && (L..L + 0x400).contains(&offset) => match offset - L {
+                0x00 => 0x410,
+                0x04 => 0xc2_000b,
+                0x10 => 0x8004_0000,
+                0x14 => 0x8004_0801,
+                0x200 => group,
+                _ => 0,
+            },
             _ if (L..L + 0x400).contains(&offset) => match offset - L {
                 0x00 => 0x400,
                 0x04 => 0xc2_600b,
@@ -240,6 +292,7 @@ impl Host {
 
     /// Returns whether this register is one of these.
     pub fn write(&mut self, offset: u32, value: u32) -> bool {
+        let offset = self.own(offset);
         if let Some((_, bits)) = self.events.iter_mut().find(|(known, _)| *known == offset) {
             *bits &= !value;
             return true;
@@ -255,7 +308,12 @@ impl Host {
             C => self.enabled = value & 1 == 0 && value & 2 != 0,
             _ if offset == L + 0x88 => self.submit(value),
             _ if offset == L + 0x98 => {
-                if self.loaded && !wrong("stuck") {
+                let stays = if self.graphics {
+                    gpu_test_context::wrong("stuck")
+                } else {
+                    wrong("stuck")
+                };
+                if self.loaded && !stays {
                     self.loaded = false;
                     self.save();
                 }
@@ -282,6 +340,12 @@ impl Host {
         let buffer = u64::from(Self::get(self.instance + 0x220))
             | u64::from(Self::get(self.instance + 0x224)) << 32;
         Self::walk(bar2, buffer, true);
+        if self.graphics {
+            uart::puts("[test] the GPU has the list of the graphics engine, found the image at 0x");
+            uart::put_hex(Self::walk(self.instance, 0x810_0000, true));
+            uart::puts("\n");
+            return;
+        }
         let earlier = &raw mut EARLIER;
         for (i, at) in (0..BLOCK_BYTES / 4).zip((0x45_0000..).step_by(4)) {
             let word = Self::get(Self::walk(self.instance, at, false));
@@ -294,7 +358,7 @@ impl Host {
     }
 
     fn ring(&mut self, token: u32) {
-        assert_eq!(token, 0x12_0001);
+        assert_eq!(token, if self.graphics { 1 } else { 0x12_0001 });
         assert!(self.enabled);
         self.loaded = true;
         uart::puts("[test] doorbell ");
@@ -307,7 +371,7 @@ impl Host {
             self.raise(P + 0x108, 1 << 24);
             return;
         }
-        if self.stage == 0 && (wrong("no-mark") || wrong("hot")) {
+        if !self.graphics && self.stage == 0 && (wrong("no-mark") || wrong("hot")) {
             return;
         }
         let ring = u64::from(Self::get(self.instance + 0x48))
@@ -326,6 +390,7 @@ impl Host {
         let word = |i: u64| Self::get(Self::walk(self.instance, start + 4 * i, false));
         // What the methods from 0x5c, 0x240 and 0x400 on were given.
         let (mut mark, mut own_mark, mut copy) = ([0; 5], [0; 3], [0; 8]);
+        let mut last = [0; 5];
         let mut i = 0;
         while i < words {
             let header = word(i);
@@ -336,6 +401,37 @@ impl Host {
                 let method = ((header & 0xfff) + n) * 4;
                 let slot = |first: u32| ((method - first) / 4) as usize;
                 match (channel, method) {
+                    (1, _) if self.graphics => match method {
+                        0x5c..=0x6c => {
+                            mark[slot(0x5c)] = value;
+                            if method == 0x6c {
+                                self.mark(u64::from(mark[1]) << 32 | u64::from(mark[0]), mark[2]);
+                            }
+                        }
+                        0 => {
+                            assert_eq!(value, 0xc7c0);
+                            let image = Self::walk(self.instance, 0x810_0000, true);
+                            assert_eq!(Self::get(image + 0xfc), 0x600d_c0de);
+                            if gpu_test_context::wrong("class") {
+                                REFUSED.store(true, Relaxed);
+                            }
+                        }
+                        0x158..=0x168 => {
+                            last[slot(0x158)] = value;
+                            let stays_out = gpu_test_context::wrong("ready")
+                                || gpu_test_context::wrong("hot")
+                                || Self::class_is_refused();
+                            if method == 0x168 && !stays_out {
+                                self.mark(u64::from(last[3]) << 32 | u64::from(last[2]), last[0]);
+                            }
+                            if method == 0x168 && gpu_test_context::wrong("guard") {
+                                // SAFETY: the last byte of the second guard.
+                                unsafe { change_byte(MEMORY[0][1].load(Relaxed) - 1) };
+                            }
+                        }
+                        0x110 | 0x21c | 0x2a0 | 0x2a4 | 0x7b0 | 0x7b4 => {}
+                        _ => panic!("another method of the compute class"),
+                    },
                     (0, 0x5c..=0x6c) => {
                         mark[slot(0x5c)] = value;
                         if method == 0x6c {

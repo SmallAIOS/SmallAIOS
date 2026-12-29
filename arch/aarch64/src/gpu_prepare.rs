@@ -14,13 +14,17 @@
 //! memory. If anything is wrong there, the step limit falls to 5: another
 //! choice than the one that was meant would waste a visit. `\gpu\probe.txt` asks
 //! for the probe after step 6. If anything is wrong with that, there is none.
+//!
+//! Step 7 begins where the usual copy of step 6 has ended. With another case the
+//! step limit falls to 6, and the probe is left out when step 7 follows.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use smallaios_arch_nvidia::tegra234::firmware::{self, FIRST_STEP};
 use smallaios_arch_nvidia::tegra234::region::{High, Region, ASK, HIGH_ASK, SIZE};
 use smallaios_arch_nvidia::tegra234::{
-    parse_choice, parse_probe, Case, Choice, COPY_STEP, MAX_CHOICE_FILE, MAX_PROBE_FILE,
+    highest_step, parse_choice, parse_probe, Case, Choice, COPY_STEP, MAX_CHOICE_FILE,
+    MAX_PROBE_FILE,
 };
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
@@ -129,10 +133,11 @@ pub unsafe fn before_exit(image: Handle, system_table: *const SystemTable, limit
             (why, FIRST_STEP - 1)
         } else if limit < COPY_STEP {
             return limit;
-        } else if let Err(why) = choose(image, system_table) {
-            (why, COPY_STEP - 1)
         } else {
-            return limit;
+            match choose(image, system_table, limit) {
+                Ok(limit) => return limit,
+                Err(why) => (why, COPY_STEP - 1),
+            }
         }
     };
     uart::puts(TAG);
@@ -247,11 +252,16 @@ unsafe fn is_probe_wanted(services: &BootServices, image: Handle) -> bool {
     })
 }
 
-/// What the files for step 6 say, and the memory for it.
+/// What the files for step 6 say, and the memory for it. Returns the limit that
+/// this choice permits.
 ///
 /// # Safety
 /// As for [`before_exit`].
-unsafe fn choose(image: Handle, system_table: *const SystemTable) -> Result<(), Failure> {
+unsafe fn choose(
+    image: Handle,
+    system_table: *const SystemTable,
+    limit: u32,
+) -> Result<u32, Failure> {
     // SAFETY: as the caller promises.
     let services = unsafe { &*(*system_table).boot_services };
     let mut contents = [[0; MAX_CHOICE_FILE + 1]; 2];
@@ -273,6 +283,16 @@ unsafe fn choose(image: Handle, system_table: *const SystemTable) -> Result<(), 
     // SAFETY: as above.
     choice.probe = unsafe { is_probe_wanted(services, image) };
     say(format_args!("Step 6 will be: {choice}"));
+    let highest = highest_step(limit, choice);
+    if highest < limit {
+        say(format_args!(
+            "NOTE: step 7 follows only case 1 of step 6: step limit {highest} instead of {limit}"
+        ));
+    } else if limit > COPY_STEP && choice.probe {
+        say(format_args!(
+            "NOTE: the probe comes only when step 6 is the last one. It will be left out"
+        ));
+    }
     let mut high = None;
     if choice.case == Case::High {
         // UEFI gives the highest memory that is free, on our board above
@@ -299,5 +319,5 @@ unsafe fn choose(image: Handle, system_table: *const SystemTable) -> Result<(), 
         CHOICE = choice;
         HIGH = high;
     }
-    Ok(())
+    Ok(highest)
 }

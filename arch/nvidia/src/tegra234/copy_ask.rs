@@ -1,7 +1,7 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How step 6 reads and writes registers when some of them may not answer.
+//! How steps 6 and 7 read and write registers when some of them may not answer.
 //!
 //! An error answer leaves an error flag, and there is one flag for everything.
 //! So who gets such an answer and goes on must say which register it was, and
@@ -11,7 +11,7 @@
 //! taken for a silent register.
 
 use super::access::answered;
-use super::copy::{Step, ROUND_US};
+use super::channel_run::{Kind, Step, ROUND_US};
 use super::copy_report::Explained;
 use super::prepare::{no_ring_fault, refused};
 use super::regs::{self, Register};
@@ -26,22 +26,16 @@ struct Seen {
     errors: u32,
 }
 
-impl<B: Board> Step<'_, '_, B> {
-    pub fn is_silent(&self, register: Register) -> bool {
-        self.silent.contains(&Some(register))
-    }
-
+impl<B: Board, K: Kind> Step<'_, '_, B, K> {
     /// The flag that an error answer has left. A fault of the ring is more than
     /// that, and ends the step.
-    fn clear_flag(&mut self) -> Result<(), Failure> {
+    pub(super) fn clear_flag(&mut self) -> Result<(), Failure> {
         no_ring_fault(refused(self.window, self.going, &[])?).map(drop)
     }
 
     /// This register gave an error answer, and is not asked again.
     fn silence(&mut self, register: Register, value: u32) -> Result<(), Failure> {
-        if let Some(free) = self.silent.iter_mut().find(|place| place.is_none()) {
-            *free = Some(register);
-        }
+        self.remember_silent(register);
         self.going.tell(format_args!(
             "NOTE: {} at {:#08x} does not answer, it reads {value:#010x}. Not asked again",
             register.name(),

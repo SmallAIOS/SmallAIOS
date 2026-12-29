@@ -142,8 +142,8 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
-/// it had changed the GPU: then the board is switched off. After step 5
-/// or 6 it does not return either: closed programs run on the GPU until
+/// it had changed the GPU: then the board is switched off. After steps
+/// 5 to 7 it does not return either: closed programs run on the GPU until
 /// somebody cuts the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
@@ -167,13 +167,15 @@ pub fn run() {
     };
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::try_partial_window(LIKE);
+    #[cfg(feature = "cooling-test")]
+    crate::gpu_test::stack_begins();
     let mut board = Orin {
         work,
         region: gpu_prepare::take_region(),
         high: gpu_prepare::take_high(),
     };
     #[cfg(feature = "cooling-test")]
-    crate::gpu_test::show_memory(board.region.as_ref(), board.high.as_ref());
+    crate::gpu_test::show_memory(board.region.as_ref(), board.high.as_ref(), limit);
     match tegra234::run(&mut board, limit) {
         End::RunOn => {}
         End::SwitchOff(why) => cooling::power_off(why),

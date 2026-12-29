@@ -46,7 +46,7 @@ fn zero(which: usize) -> usize {
     40 * (which + 1)
 }
 
-fn invented() -> Vec<u8> {
+pub(super) fn invented() -> Vec<u8> {
     let mut file = good();
     for entry in 0..561 {
         // 0x404800 to 0x4050c0: nothing in there is refused.
@@ -112,31 +112,34 @@ fn invented_lists_are_handed_out_as_they_are() {
         [935, 561, 1701, 22, 67, 3286]
     );
     let register = lists.registers.get(3).unwrap();
-    assert_eq!((register.address, register.value), (0x40480c, 0xa000_0003));
+    assert_eq!(
+        (register.address(), register.value()),
+        (0x40480c, 0xa000_0003)
+    );
     let register = lists.registers.get(zero(4)).unwrap();
-    assert_eq!((register.address, register.value), (0x418810, 0));
+    assert_eq!((register.address(), register.value()), (0x418810, 0));
     let bundle = lists.bundles.get(9).unwrap();
     assert_eq!(
-        (bundle.address, bundle.value, bundle.go_idle),
+        (bundle.address(), bundle.value(), bundle.is_go_idle()),
         (9, 63, false)
     );
-    let idle = |entry| lists.bundles.get(entry).unwrap().go_idle;
+    let idle = |entry| lists.bundles.get(entry).unwrap().is_go_idle();
     let idle: Vec<_> = (0..935).filter(|entry| idle(*entry)).collect();
     assert_eq!(idle, [500, 934]);
     let bundle = lists.each_bundles.get(20).unwrap();
     assert_eq!(
-        (bundle.address, bundle.value, bundle.go_idle),
+        (bundle.address(), bundle.value(), bundle.is_go_idle()),
         (0x214, 1, false)
     );
-    assert!(lists.each_bundles.get(21).unwrap().go_idle);
+    assert!(lists.each_bundles.get(21).unwrap().is_go_idle());
     let bundle = lists.long_bundles.get(65).unwrap();
     assert_eq!(
-        (bundle.address, bundle.low, bundle.high, bundle.go_idle),
-        (0x341, 2, 3, false)
+        (bundle.address(), bundle.halves(), bundle.is_go_idle()),
+        (0x341, [2, 3], false)
     );
-    assert!(lists.long_bundles.get(66).unwrap().go_idle);
+    assert!(lists.long_bundles.get(66).unwrap().is_go_idle());
     let method = lists.methods.get(1700).unwrap();
-    assert_eq!((method.address, method.value), (0x06a4_c7c0, 5));
+    assert_eq!((method.address(), method.value()), (0x06a4_c7c0, 5));
     // Nothing behind the end.
     for entry in [1701, usize::MAX / 8, usize::MAX] {
         assert!(lists.methods.get(entry).is_none());
@@ -285,7 +288,7 @@ fn the_real_lists_are_accepted_for_step_7() {
         Ok(lists) => {
             let denied = |entry: &usize| {
                 let register = lists.registers.get(*entry).unwrap();
-                ZEROS.contains(&register.address)
+                ZEROS.contains(&register.address())
             };
             let zeros = (0..lists.registers.count()).filter(denied).count();
             std::println!(

@@ -17,6 +17,7 @@
 //! has invalidated its caches.
 
 use alloc::{
+    boxed::Box,
     format,
     rc::Rc,
     string::{String, ToString},
@@ -34,6 +35,7 @@ use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
 use super::acr_simulator::Gsp;
+use super::context_simulator::Engine;
 use super::copy::Choice;
 use super::copy_simulator::{Copy, DEVICES};
 use super::pmu_simulator::Pmu;
@@ -162,6 +164,11 @@ pub struct Chip {
     /// For step 6.
     pub copy: Option<Copy>,
     is_step_6: bool,
+    /// For step 7.
+    pub engine: Option<Engine>,
+    is_step_7: bool,
+    /// What changes when step 7 begins.
+    pub at_step_7: Option<Box<dyn FnOnce(&mut Chip)>>,
     /// Another treatment of a message, from step 6 on.
     pub treat_in_step_6: Option<(u32, u32, Treatment)>,
     /// Microseconds for a line on serial. Only counted with step 5, whose
@@ -240,6 +247,12 @@ impl Chip {
         self.copy.as_mut().filter(|_| self.is_step_6)
     }
 
+    /// The graphics engine, from step 7 on, and the host.
+    fn engine(&mut self) -> Option<(&mut Engine, &mut Copy)> {
+        let engine = self.engine.as_mut().filter(|_| self.is_step_7);
+        engine.zip(self.copy.as_mut())
+    }
+
     /// Registers whose value depends on how often they were read.
     fn slow_register(&mut self, offset: u32) -> Option<u32> {
         let (time, engines) = (self.time, self.engines);
@@ -252,6 +265,12 @@ impl Chip {
             if value.is_some() {
                 return value;
             }
+        }
+        let of_engine = self
+            .engine()
+            .and_then(|(engine, copy)| engine.read(offset, time, copy));
+        if of_engine.is_some() {
+            return of_engine;
         }
         if let Some(value) = self.pmu().and_then(|pmu| pmu.read(offset)) {
             return Some(value);
@@ -312,6 +331,10 @@ impl Chip {
             Some(copy) => copy.write(offset, value, time),
             None => false,
         };
+        let of_engine = self
+            .engine()
+            .is_some_and(|(engine, copy)| engine.write(offset, value, time, copy));
+        let of_copy = of_copy || of_engine;
         let cleaned = core::mem::take(&mut self.cleaned);
         let of_pmu = !of_copy
             && self
@@ -647,6 +670,12 @@ impl Registers for Gpu {
             chip.posted[2] |= 4 * u32::from(chip.bad_read_is_noted);
             return value;
         }
+        if let Some(value) = slow.filter(|_| {
+            let mut copy = chip.copy.iter();
+            copy.any(|copy| copy.has_instead(offset))
+        }) {
+            return value;
+        }
         if let Some((_, value)) = chip.kept.iter().rev().find(|(o, _)| *o == offset) {
             return *value;
         }
@@ -763,6 +792,9 @@ impl Orin {
             is_step_5: false,
             copy: None,
             is_step_6: false,
+            engine: None,
+            is_step_7: false,
+            at_step_7: None,
             treat_in_step_6: None,
             line_takes: 0,
             gpc_rate_later: None,
@@ -836,6 +868,14 @@ impl Orin {
         Self::with_programs(region, files).with(|chip| {
             chip.copy = Some(Copy::new());
             chip.devices = DEVICES.to_vec();
+        })
+    }
+
+    /// The same for step 7.
+    pub fn with_context(region: Region, files: &[(&'static str, &'static [u8])]) -> Self {
+        Self::with_copy(region, files).with(|chip| {
+            chip.engine = Some(Engine::new());
+            chip.pmu.as_mut().unwrap().masks = [5, 0xa];
         })
     }
 
@@ -1036,6 +1076,13 @@ impl Board for Orin {
         let line = line.to_string();
         chip.is_step_5 |= line.starts_with("GPU step 5: ");
         chip.is_step_6 |= line.starts_with("GPU step 6: ");
+        if line.starts_with("GPU step 7: ") && !chip.is_step_7 {
+            chip.is_step_7 = true;
+            chip.copy.as_mut().unwrap().begin_graphics();
+            if let Some(change) = chip.at_step_7.take() {
+                change(&mut chip);
+            }
+        }
         let line = Event::Said(line);
         chip.time += chip.line_takes;
         chip.events.push(line);

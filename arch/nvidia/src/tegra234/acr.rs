@@ -71,6 +71,7 @@ pub(super) struct Loaded<R> {
 }
 
 /// Step 4.
+#[inline(never)]
 pub(super) fn load<B: Board>(
     board: &mut B,
     gpu: Prepared<B::Registers>,

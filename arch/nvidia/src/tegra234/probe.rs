@@ -11,6 +11,7 @@
 //! note. If work must stop, the caller's next look at the temperature finds
 //! that out, too.
 
+use alloc::boxed::Box;
 use core::fmt;
 
 use super::access::{answered, Window};
@@ -44,14 +45,15 @@ pub fn parse_probe(content: Option<&[u8]>) -> Result<bool, &'static str> {
 
 struct Probe<'a, 'b, B: Board> {
     window: Window<B::Registers>,
-    pmu: Pmu,
+    pmu: Box<Pmu>,
     going: &'a mut Going<'b, B>,
     read: u32,
     silent: u32,
 }
 
+#[inline(never)]
 pub(super) fn probe<B: Board>(board: &mut B, gpu: Running<B::Registers>) {
-    let (window, pmu) = gpu.into_parts();
+    let Running { window, pmu, .. } = gpu;
     let going = &mut Going::new(board, PROBE_MS);
     going.tell(format_args!(
         "Now the probe: which registers of step 7 answer? It only reads, and step 6 has passed \

@@ -960,6 +960,73 @@ smallaios_kernel::sourced! {
     METHOD_TRIGGER: u32 = 0x8000_0000;
     CLASS_GRAPHICS: u32 = 0xc797;
     CLASS_2D: u32 = 0x902d;
+    /// Step 7: how many units there are, and what the graphics engine tells.
+    /// Refused method, FECS's error, class error, exception.
+    THERE_MASK: u32 = 0x1f;
+    GRAPHICS_ERRORS: u32 = 0x38_0030;
+    /// No error: that the unit reports them.
+    ERROR_WORD_ENABLED: u32 = 0x8000_0000;
+    CLASS_ERROR_MASK: u32 = 0xffff;
+    TRAPPED_METHOD_MASK: u32 = 0x3ffc;
+    TRAPPED_SUBCHANNEL_SHIFT: u32 = 16;
+    TRAPPED_SUBCHANNEL_MASK: u32 = 7;
+    /// FECS has corrected a memory error by itself. All other events are errors.
+    FECS_CORRECTED: u32 = 0x20_0000;
+    /// Both cores: they run, and wait for work.
+    CORES_WAIT: u32 = 0x60;
+    /// Of [`GR_STATUS`]: the engine works; it still takes a bundle.
+    GR_BUSY: u32 = 1;
+    GR_BUNDLE_BUSY: u32 = 4;
+    /// Our limits, for idle and in the lists, for FECS, for the step.
+    LIST_MS: u64 = 500;
+    FECS_METHOD_MS: u64 = 2000;
+    /// All four kinds of work; what the GPCs' memory unit gets of the hub's.
+    ENGINE_ALL: u32 = 0xf;
+    GPCS_MMU_MASK: u32 = 0x0b00_087d;
+    /// FECS shows its events.
+    FECS_EVENTS: u32 = 0x7f_0003;
+    /// The front end's power: on for good, or by itself; the bit to ask with,
+    /// which goes when it is done.
+    FE_POWER_ON: u32 = 0x12;
+    FE_POWER_AUTO: u32 = 0x10;
+    FE_POWER_ASKED: u32 = 0x10;
+    FE_POWER_MS: u64 = 10;
+    /// The engine's context state, into reset and out of it.
+    FECS_CONTEXT_HELD: u32 = 0x10;
+    FECS_CONTEXT_FREE: u32 = 0x110;
+    GPCCS_CONTEXT_HELD: u32 = 0x20;
+    GPCCS_CONTEXT_FREE: u32 = 0xa20;
+    CONTEXT_RESET_US: u64 = 10;
+    /// What FECS gets for a context: its instance block in units of 4 KiB, and
+    /// these bits.
+    CONTEXT_FORM: u32 = 0xb000_0000;
+    /// FECS's methods "bind" and "save", and the bits of its answer: what to
+    /// clear before, done, refused.
+    METHOD_BIND: u32 = 3;
+    BIND_BITS: u32 = 0x30;
+    BIND_DONE: u32 = 0x10;
+    BIND_REFUSED: u32 = 0x20;
+    METHOD_SAVE: u32 = 9;
+    SAVE_BITS: u32 = 3;
+    SAVE_DONE: u32 = 1;
+    SAVE_REFUSED: u32 = 2;
+    /// Which errors of the SMs are reported.
+    WARP_ERRORS_MORE: u32 = 0x0f85_eb64;
+    SM_ERRORS_MORE: u32 = 0x1174;
+    /// Of [`GR_DEBUG_2`]: a limit in microseconds; both "go idle by itself".
+    LIMIT_UNIT: u32 = 0x800_0000;
+    AUTO_IDLE: u32 = 0x6_0000;
+    /// The limits for "go idle", for graphics and for compute.
+    IDLE_LIMIT: u32 = 0x1800;
+    IDLE_LIMIT_COMPUTE: u32 = 0x40;
+    /// Of [`PE_VAF`], [`PES_VSC`] and [`PD_DISTRIBUTION`].
+    PE_VAF_MORE: u32 = 0x10;
+    PES_VSC_MORE: u32 = 4;
+    PD_MORE: u32 = 0x8000_0000;
+    /// Bundles go where they say; and in the address the subcontext.
+    BUNDLES_DIRECT: u32 = 0x8000_0000;
+    SUBCONTEXT_SHIFT: u32 = 20;
+    SUBCONTEXTS: u32 = 64;
 }
 
 /// A field of the launch descriptor: its first and its last bit.
@@ -1210,6 +1277,14 @@ pub enum Use {
     Submit,
     /// Written only for a channel that was submitted.
     Doorbell,
+    /// Read, and only these bits of it are ever changed.
+    Change(u32),
+    /// Written only with what another register reads.
+    Mirror,
+    /// Written only for a context that was checked.
+    Context,
+    /// Written only with the entries of checked lists.
+    ListPort,
 }
 
 /// A register, or a row of them that differ only in their number. The fields
@@ -1238,7 +1313,13 @@ impl Register {
     pub const fn may_read(&self) -> bool {
         !matches!(
             self.allowed,
-            Use::Write | Use::LoadPort | Use::Submit | Use::Doorbell
+            Use::Write
+                | Use::LoadPort
+                | Use::Submit
+                | Use::Doorbell
+                | Use::Mirror
+                | Use::Context
+                | Use::ListPort
         )
     }
     pub const fn may_write(&self, value: u32) -> bool {
@@ -1608,7 +1689,60 @@ registers! {
     SM_L1_TAGS: Gpc0, Read, "SM level 1 tags, control" = 0x5043f0;
     FECS_CONTEXT_RESET: Fecs, Read, "FECS context switch reset" = 0x409614;
     GPCCS_CONTEXT_RESET: Gpccs, Read, "GPCCS context switch reset" = 0x41a614;
+
+    // From step 7 on. Many are those of the probe, which may be written now.
+    /// The registers of [`ENGINES_ON`], [`BAR2_BLOCK`], [`DEBUG_WRITE_PAGE`],
+    /// [`DEBUG_READ_PAGE`] and [`FECS_ERROR`], which step 7 only looks at.
+    ENGINES_SEEN: Engines, Read, "engine enables" = 0x000600;
+    BAR2_SEEN: Bus, Read, "BAR2's instance block" = 0x001714;
+    DEBUG_WRITE_SEEN: MemoryUnit, Read, "debug page for writes" = 0x100cc8;
+    DEBUG_READ_SEEN: MemoryUnit, Read, "debug page for reads" = 0x100ccc;
+    FECS_ERROR_SEEN: Fecs, Read, "FECS error word" = 0x409818;
+    ENGINE_KINDS: Graphics, Within(ENGINE_ALL), "kinds of work of the engine" = 0x400614;
+    /// The GPCs' copies of the hub's settings.
+    GPCS_MMU: Gpcs, Mirror, "GPCs' memory unit control" = 0x418880;
+    GPCS_MMU_DEBUG: Gpcs, Mirror, "GPCs' memory unit debug control" = 0x4188b0;
+    GPCS_DEBUG_WRITE: Gpcs, Mirror, "GPCs' debug page for writes" = 0x4188b4;
+    GPCS_DEBUG_READ: Gpcs, Mirror, "GPCs' debug page for reads" = 0x4188b8;
+    GPCS_SLICES: Gpcs, Mirror, "GPCs' count of cache slices" = 0x4188ac;
+    GPCS_COUNT_UNITS: Gpcs, Within(NOTHING), "GPCs' memory unit, counted units" = 0x418890;
+    GPCS_COUNT_REQUESTS: Gpcs, Within(NOTHING), "GPCs' memory unit, counted requests" = 0x418894;
+    FECS_EVENTS_ON: Fecs, Within(FECS_EVENTS), "FECS interrupts for the host, enabled" = 0x409c24;
+    FE_POWER: Graphics, Within(FE_POWER_ON), "front end power mode" = 0x404170;
+    FECS_CONTEXT_HOLD: Fecs, Within(FECS_CONTEXT_FREE), "FECS context switch reset" = 0x409614;
+    GPCCS_CONTEXT_HOLD: Gpccs, Within(GPCCS_CONTEXT_FREE), "GPCCS context switch reset" = 0x41a614;
+    /// The register of [`FECS_READY`], and of its two for methods and of the
+    /// context: nothing is written there but for a checked context.
+    FECS_ANSWER: Fecs, Change(FECS_ANSWER_BITS), "FECS ready word" = 0x409800;
+    FECS_ARGUMENT: Fecs, Context, "FECS method data" = 0x409500;
+    FECS_CALL: Fecs, Context, "FECS method" = 0x409504;
+    FECS_NO_CONTEXT: Fecs, Within(NOTHING), "FECS current context" = 0x409b00;
+    SM_ERRORS_CLEAR: Gpcs, Write, "SM global errors, clear" = 0x419eb4;
+    WARP_ERRORS_SET: Gpcs, Write, "SM warp errors to report" = 0x419ea8;
+    SM_ERRORS_SET: Gpcs, Write, "SM global errors to report" = 0x419eac;
+    GR_DEBUG_2_SET: Graphics, Change(GR_DEBUG_2_BITS), "graphics debug 2" = 0x400088;
+    PD_SET: Graphics, Change(PD_MORE), "PD distribution" = 0x4064c0;
+    PE_VAF_SET: Gpcs, Change(PE_VAF_MORE), "PE, attributes" = 0x41980c;
+    PES_VSC_SET: Gpcs, Change(PES_VSC_MORE), "PES, VSC" = 0x41be08;
+    SM_TEXIO_SET: Gpcs, Change(RANGE_CHECK_MASK), "SM texture and memory control" = 0x419bd8;
+    SM_DISPATCH_SET: Gpcs, Change(SUPPRESS_MASK), "SM dispatch control" = 0x419ba4;
+    GR_DEBUG_0_SET: Graphics, Change(SLOW_DRAIN), "graphics debug 0" = 0x400080;
+    MPC_DEBUG_SET: Gpcs, Change(SKEW), "MPC debug" = 0x419c04;
+    GO_IDLE_LIMIT: Graphics, Within(IDLE_LIMIT), "limit for going idle" = 0x404154;
+    GO_IDLE_LIMIT_COMPUTE: Graphics, Within(IDLE_LIMIT_COMPUTE), "limit for going idle, compute" = 0x404160;
+    BUNDLE_CONFIG: Graphics, Within(BUNDLES_DIRECT), "how bundles go" = 0x400208;
+    BUNDLE_ADDRESS: Graphics, ListPort, "bundle" = 0x400200;
+    BUNDLE_VALUE: Graphics, ListPort, "bundle's value" = 0x400204;
+    BUNDLE_VALUE_HIGH: Graphics, ListPort, "bundle's value, high" = 0x40020c;
+    METHOD_ADDRESS: Graphics, ListPort, "start value of a method" = 0x404488;
+    METHOD_VALUE: Graphics, ListPort, "start value of a method, value" = 0x40448c;
 }
+
+/// Only 0 may be written.
+const NOTHING: u32 = 0;
+/// The answers of both of FECS's methods, and all that changes in the register.
+const FECS_ANSWER_BITS: u32 = BIND_BITS | SAVE_BITS;
+const GR_DEBUG_2_BITS: u32 = LIMIT_UNIT | AUTO_IDLE;
 
 /// All that step 2 may touch.
 pub const STEP_2: &[Register] = &[
@@ -1844,6 +1978,224 @@ pub const STEP_6: &[Register] = &[
     COPY_ERROR,
     COPY_MAP,
     COPY_STATUS,
+    RUNLIST_CONFIG,
+    RUNLIST_PBDMA_2,
+    RUNLIST_GATING,
+    RUNLIST_GATING_2,
+    RUNLIST_STATE,
+    RUNLIST_BAD_GROUP,
+    ENGINE_STATUS_1,
+    ENGINE_INSTANCE_LOW,
+    ENGINE_INSTANCE_HIGH,
+    RUNLIST_LIMIT,
+    RUNLIST_LIMIT_INFO,
+    PBDMA_PUT,
+    PBDMA_SIGNATURE,
+    PBDMA_GET,
+    PBDMA_COMMANDS_GET,
+    PBDMA_COMMANDS_GET_HIGH,
+    PBDMA_RING_LOW,
+    PBDMA_RING_HIGH,
+    PBDMA_FETCHED,
+    PBDMA_COMMANDS_PUT,
+    PBDMA_COMMANDS_PUT_HIGH,
+    PBDMA_HEADER,
+    PBDMA_DATA_0,
+    PBDMA_CONFIG,
+    PBDMA_CHANNEL,
+    DEVICE_TABLE,
+    DEVICE_ROWS,
+    MMU_STATE,
+    TABLES_ROOT,
+    TABLES_FORGET,
+    MEMORY_FLUSH,
+    CACHE_FLUSH,
+    FAULT_ADDRESS_LOW,
+    FAULT_ADDRESS_HIGH,
+    FAULT_SOURCE_LOW,
+    FAULT_SOURCE_HIGH,
+    FAULT_INFO,
+    FAULT_STATE,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    BUS_ERRORS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
+    PMU_RESET,
+    PMU_STATE,
+    PMU_CPU,
+    PMU_BOOT_RESULT,
+    PMU_INTERRUPTS,
+    PMU_INTERRUPT_MASK,
+    PMU_INTERRUPT_TARGET,
+    PMU_INTERRUPTS_CLEAR,
+    PMU_SIZES,
+    PMU_DATA_PLACE,
+    PMU_DATA,
+    PMU_LOG_WRITTEN,
+    PMU_LOG_READ,
+    PMU_COMMAND_HEAD,
+    PMU_COMMAND_TAIL,
+    PMU_MESSAGE_HEAD,
+    PMU_MESSAGE_TAIL,
+    PMU_ECC,
+    PMU_INSTANCE,
+    PMU_BUS_ERROR,
+    PMU_BUS_ERROR_FECS,
+    PMU_BUS_ERROR_HOST,
+    PMU_BUS_ADDRESS,
+    PMU_BUS_DATA,
+    PMU_BUS_LIMIT,
+    PMU_BUS_CONTROL,
+    PMU_WORDS,
+    PMU_DEBUG,
+];
+
+/// All that step 7 may touch beside the four checked lists and the engine's own
+/// settings of `floorsweep.rs` and `buffers.rs`, which the window takes only
+/// from their types. Of the units with several of a kind only ours. On purpose
+/// not here: the engine's reset, channel access, every interrupt enable towards
+/// the CPU, clock gating, BAR1, the copy engines.
+pub const STEP_7: &[Register] = &[
+    ENGINES_SEEN,
+    BAR2_SEEN,
+    DEBUG_WRITE_SEEN,
+    DEBUG_READ_SEEN,
+    ENGINE_KINDS,
+    GPCS_MMU,
+    GPCS_MMU_DEBUG,
+    GPCS_DEBUG_WRITE,
+    GPCS_DEBUG_READ,
+    GPCS_SLICES,
+    GPCS_COUNT_UNITS,
+    GPCS_COUNT_REQUESTS,
+    FECS_EVENTS_ON,
+    FE_POWER,
+    FECS_CONTEXT_HOLD,
+    GPCCS_CONTEXT_HOLD,
+    FECS_ANSWER,
+    FECS_ARGUMENT,
+    FECS_CALL,
+    FECS_NO_CONTEXT,
+    SM_ERRORS_CLEAR,
+    WARP_ERRORS_SET,
+    SM_ERRORS_SET,
+    GR_DEBUG_2_SET,
+    PD_SET,
+    PE_VAF_SET,
+    PES_VSC_SET,
+    SM_TEXIO_SET,
+    SM_DISPATCH_SET,
+    GR_DEBUG_0_SET,
+    MPC_DEBUG_SET,
+    GO_IDLE_LIMIT,
+    GO_IDLE_LIMIT_COMPUTE,
+    BUNDLE_CONFIG,
+    BUNDLE_ADDRESS,
+    BUNDLE_VALUE,
+    BUNDLE_VALUE_HIGH,
+    METHOD_ADDRESS,
+    METHOD_VALUE,
+    GPCS_THERE,
+    TPCS_THERE,
+    MMU_DEBUG,
+    MMU_SLICES,
+    PES_TPCS,
+    WARP_ERRORS_ON,
+    SM_ERRORS_ON,
+    GR_EXCEPTIONS,
+    FE_ERROR,
+    SKED_ERROR,
+    GPC_EXCEPTIONS,
+    TPC_EXCEPTIONS,
+    WARP_ERROR_0,
+    WARP_ERROR_1,
+    SM_ERROR_0,
+    SM_ERROR_1,
+    GR_STATUS_1,
+    GR_ENGINE_STATUS,
+    GR_ACTIVITY_0,
+    GR_ACTIVITY_1,
+    GR_ACTIVITY_4,
+    GR_CLASS_ERROR,
+    GR_EXCEPTIONS_1,
+    GR_FECS_INTERRUPTS,
+    GR_INTERRUPTS_ON,
+    GR_EXCEPTIONS_1_ON,
+    GR_EXCEPTIONS_ON,
+    TRAPPED_ADDRESS,
+    TRAPPED_LOW,
+    TRAPPED_HIGH,
+    TRAPPED_MACRO,
+    FE_ERROR_INFO,
+    FE_IDLE_INFO,
+    MACRO_ERROR,
+    MACRO_ERROR_INFO,
+    MEMFMT_ERROR,
+    DS_ERROR,
+    SSYNC_ERROR,
+    PD_ERROR,
+    SKED_ACTIVITY,
+    SCC_ERROR,
+    GPC_MMU_ERROR,
+    GPC_ACTIVITY_0,
+    GPC_ACTIVITY_1,
+    GPC_ACTIVITY_2,
+    GPC_ACTIVITY_3,
+    GPCCS_ERROR,
+    GPC_ACTIVITY_4,
+    TPC_ACTIVITY,
+    SM_STATUS_0,
+    SM_STATUS_1,
+    WARPS_VALID_0_0,
+    WARPS_VALID_0_1,
+    WARPS_VALID_1_0,
+    WARPS_VALID_1_1,
+    WARP_ERROR_LOW_0,
+    WARP_ERROR_LOW_1,
+    WARP_ERROR_HIGH_0,
+    WARP_ERROR_HIGH_1,
+    SM_L1_TAGS,
+    GR_STATUS,
+    GR_INTERRUPTS,
+    FECS_WORDS,
+    FECS_ERROR_SEEN,
+    FECS_INTERRUPTS,
+    FECS_CPU,
+    FECS_MEMORY,
+    FECS_PLACE,
+    FECS_STATUS,
+    FECS_IDLE,
+    GPCCS_CPU,
+    FAULT_CLEAR,
+    DOORBELL,
+    RUNLIST_CHANNELS,
+    RUNLIST_DOORBELL,
+    RUNLIST_PBDMA,
+    RUNLIST_WRITE_BACK,
+    RUNLIST_LOW,
+    RUNLIST_HIGH,
+    RUNLIST_SUBMIT,
+    RUNLIST_SUBMITTED,
+    RUNLIST_OFF,
+    RUNLIST_PREEMPT,
+    RUNLIST_EVENTS,
+    RUNLIST_PERMIT,
+    ENGINE_STATUS,
+    CHANNEL_1,
+    PBDMA_EVENTS_0,
+    PBDMA_EVENTS_1,
+    PBDMA_SCHEDULE,
+    PBDMA_TARGET,
+    PBDMA_METHOD_0,
+    PBDMA_METHOD_1,
+    PBDMA_METHOD_2,
+    PBDMA_METHOD_3,
     RUNLIST_CONFIG,
     RUNLIST_PBDMA_2,
     RUNLIST_GATING,

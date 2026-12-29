@@ -187,7 +187,7 @@ const STOP: &str = "with the stop of the channel, after both stages: ";
 const LAST: &str = "with the last looks: ";
 
 /// What serves the PMU, which may come in other portions.
-fn of_pmu(offset: u32) -> bool {
+pub(super) fn of_pmu(offset: u32) -> bool {
     matches!(offset, 0x10_a000..0x10_c000)
 }
 
@@ -620,8 +620,13 @@ fn registers_that_never_answer_change_nothing() {
 }
 
 /// Many runs, several at a time.
-fn each_of<T: core::marker::Copy + Sync>(all: &[T], look: impl Fn(T) + Sync) {
+pub(super) fn each_of<T: core::marker::Copy + Sync>(all: &[T], look: impl Fn(T) + Sync) {
     extern crate std;
+    // One test after the other: each thread takes much of the address space.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(12)) {
@@ -649,15 +654,15 @@ fn read_in_step_6(board: &Orin) -> Vec<u32> {
 }
 
 /// The rows of the device table: what they say decides everything.
-fn of_table(offset: u32) -> bool {
+pub(super) fn of_table(offset: u32) -> bool {
     offset == 0x2_24fc || matches!(offset, 0x2_2800..0x2_3000)
 }
 
 /// The two that every look at the error flags begins with. Their values mean
 /// nothing, so they are not judged, but the flag stays and ends the step.
-const FENCES: [u32; 2] = [0x12_21fc, 0x12_41fc];
+pub(super) const FENCES: [u32; 2] = [0x12_21fc, 0x12_41fc];
 /// The error flags themselves.
-const FLAGS: [u32; 3] = [0x12_0058, 0x12_005c, 0x1100];
+pub(super) const FLAGS: [u32; 3] = [0x12_0058, 0x12_005c, 0x1100];
 
 /// Without an answer of these for good there is no pass. Any other register may
 /// be silent, whether or not it takes what is written to it.

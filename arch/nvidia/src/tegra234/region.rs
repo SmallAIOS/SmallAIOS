@@ -83,6 +83,7 @@ pub struct Region {
     start: Option<OneStart>,
     pmu_start: Option<OnePmuStart>,
     channel: Option<OneChannel>,
+    graphics_channel: Option<OneChannel>,
 }
 
 /// The right to start NVIDIA's signed loader (ACR), which runs once in a power
@@ -96,8 +97,8 @@ pub struct OneStart(());
 #[derive(Debug)]
 pub struct OnePmuStart(());
 
-/// The right to submit a runlist with a channel, for the first copy: one copy
-/// in a boot, and no second try.
+/// The right to submit a runlist with a channel. There are two in a boot, one
+/// for the copy engine and one for the graphics engine, and no second try.
 #[derive(Debug)]
 pub struct OneChannel(());
 
@@ -305,6 +306,7 @@ impl Region {
             start: Some(OneStart(())),
             pmu_start: Some(OnePmuStart(())),
             channel: Some(OneChannel(())),
+            graphics_channel: Some(OneChannel(())),
         }
     }
 
@@ -317,8 +319,14 @@ impl Region {
         self.pmu_start.take()
     }
 
+    /// For the first copy.
     pub(super) const fn take_channel(&mut self) -> Option<OneChannel> {
         self.channel.take()
+    }
+
+    /// For the graphics engine.
+    pub(super) const fn take_graphics_channel(&mut self) -> Option<OneChannel> {
+        self.graphics_channel.take()
     }
 
     /// The memory behind all that was handed out. It is nobody's, so it stays
@@ -827,6 +835,7 @@ pub(super) mod tests {
             start: None,
             pmu_start: None,
             channel: None,
+            graphics_channel: None,
         };
         let mut end = region.base();
         for (bytes, align) in [(1, PAGE), (PAGE, PAGE), (5000, 1 << 17), (PAGE, ALIGN)] {

@@ -1,6 +1,6 @@
 # TEST BUILDS ON QEMU ONLY. Stand-ins for the firmware files of the GPU, made
 # by scripts/test-orin-gpu.sh. Format as in scripts/orin-gpu-firmware.list.
-23d7cb34db0bc1e9e08cc5d141220b594e146aaaa09908868928710582f76827 136048 NETC_img_prod_encrypted.bin 3
+e73a17de31de09b552a031bcbdbcf48c284231c7685652537bd18ad5a5025d29 136048 NETC_img_prod_encrypted.bin 3
 63320d6f4f8ac0fbf87565e43b39215fdee1b15e4474388942b5bbc7f4bc08e7 2048 acr-gsp.manifest.encrypt.bin.out.bin.prod 4
 e34a8ed814b6b0260c1dfe7ea428f96d9eee3fce87b67bc287c78fca78595043 28672 acr-gsp.text.encrypt.bin.prod 4
 a5a264ab3eb94f1ce3869b7ee482ad25bba7415d8ff811fd7c827baad5f2e2b9 9472 acr-gsp.data.encrypt.bin.prod 4

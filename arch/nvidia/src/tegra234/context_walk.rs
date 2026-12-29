@@ -18,10 +18,12 @@
 //! 2. [`SavedImage`]: FECS has saved it, by its own five marks.
 //! 3. [`CheckedChannel`]: the channel has its copy, and may be submitted.
 
+use alloc::boxed::Box;
 use core::fmt;
 use core::ops::Range;
 
 use super::buffers::Pairs;
+use super::channel_run::ChannelMemory;
 use super::context::{self, Built, Pieces, NAMES};
 use super::floorsweep::Parts;
 use super::launch_walk::Around;
@@ -210,7 +212,7 @@ struct All {
 
 /// Memory with which FECS may make the first context.
 #[derive(Debug)]
-pub struct CheckedContext(All);
+pub struct CheckedContext(Box<All>);
 
 /// What was in the image just before FECS saved it. Only to be told: FECS has
 /// known the image since the bind.
@@ -225,7 +227,7 @@ pub struct BeforeSave {
 /// An image that FECS has saved. Nobody writes to it from here on.
 #[derive(Debug)]
 pub struct SavedImage {
-    all: All,
+    all: Box<All>,
     sum: u64,
     /// The first byte behind the size that FECS told, that is not 0. Only to
     /// be told.
@@ -235,7 +237,7 @@ pub struct SavedImage {
 /// Memory with which the channel may be submitted.
 #[derive(Debug)]
 pub struct CheckedChannel {
-    all: All,
+    all: Box<All>,
     sum: u64,
 }
 
@@ -810,7 +812,7 @@ impl CheckedContext {
             image_bytes,
             numbers,
         } = built;
-        let all = All {
+        let all = Box::new(All {
             pieces,
             first: Checked::new(first, &mut clean).map_err(Wrong::Tables)?,
             channel: Checked::new(channel, &mut clean).map_err(Wrong::Tables)?,
@@ -818,7 +820,7 @@ impl CheckedContext {
             image_bytes,
             numbers,
             tpcs: parts.tpcs(),
-        };
+        });
         all.look(When::Fresh, outside, clean)?;
         Ok(Self(all))
     }
@@ -910,6 +912,30 @@ impl SavedImage {
     }
 }
 
+impl ChannelMemory for CheckedChannel {
+    fn runlist(&self) -> u64 {
+        self.all.pieces.runlist.address()
+    }
+    fn shared_line(&self) -> Option<Ours> {
+        self.all.pieces.user.part(136, 8)
+    }
+    fn fill_ring_up_to(&mut self, entries: u32) -> Option<()> {
+        self.all.pieces.user.put(140, entries)
+    }
+    fn read_up_to(&self) -> Option<u32> {
+        self.all.pieces.user.view().word(136)
+    }
+    fn mark_line(&self, which: usize) -> Option<Ours> {
+        self.all.pieces.marks.part(which.checked_mul(64)?, 4)
+    }
+    fn number(&self, which: usize) -> Option<u32> {
+        self.all.numbers.get(which).copied()
+    }
+    fn mark(&self, which: usize) -> Option<u32> {
+        self.all.pieces.marks.view().word(which.checked_mul(64)?)
+    }
+}
+
 impl CheckedChannel {
     fn look(&self, when: When, outside: Outside<'_>, clean: impl FnMut(Ours)) -> Result<(), Wrong> {
         self.all.look(when, outside, clean)?;
@@ -931,36 +957,24 @@ impl CheckedChannel {
         self.all.look_at_copy()
     }
 
-    /// What the runlist register gets: an address in memory.
-    pub(super) const fn runlist(&self) -> u64 {
-        self.all.pieces.runlist.address()
-    }
     /// The root of the channel's tables.
     pub(super) const fn root(&self) -> u64 {
         self.all.channel.address()
     }
 
-    /// How many entries of the ring are ready. The line of memory comes back,
-    /// which must be cleaned and invalidated before and after.
-    pub(super) fn fill_ring_up_to(&mut self, entries: u32) -> Option<Ours> {
-        let user = &mut self.all.pieces.user;
-        user.put(140, entries)?;
-        user.part(136, 8)
-    }
-
-    /// The line with the first or the second mark, and the number that must
-    /// come.
-    pub(super) fn mark(&self, which: usize) -> Option<(Ours, u32)> {
-        let number = self.all.numbers.get(which)?;
-        let line = self.all.pieces.marks.part(which.checked_mul(64)?, 4)?;
-        Some((line, *number))
+    /// In how many words the channel's image is another one than the first by
+    /// now. Clean and invalidate before.
+    pub(super) fn words_written(&self) -> usize {
+        let [from, to] = self.all.pieces.images.each_ref().map(Piece::view);
+        let places = (0..self.all.image_bytes).step_by(4);
+        places.filter(|at| from.word(*at) != to.word(*at)).count()
     }
 
     /// What a launch of step 8 needs of the channel.
     pub(super) fn around<'a>(&'a mut self, data: &'a [&'a Piece]) -> Around<'a> {
         let All {
             pieces, channel, ..
-        } = &mut self.all;
+        } = &mut *self.all;
         Around {
             tables: channel,
             ring: &mut pieces.ring,

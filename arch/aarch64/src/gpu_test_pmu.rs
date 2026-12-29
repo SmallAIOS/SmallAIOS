@@ -224,8 +224,10 @@ impl Programs {
         Some(match offset {
             0x1100 => self.bus_errors,
             0x4c7c => 2,
-            0x50_0c30 | 0x50_0c50 => 3,
-            0x50_0c34 => 0xc,
+            // As on our board: TPCs 0 and 2, and 1 and 3.
+            0x50_0c30 => 5,
+            0x50_0c34 => 0xa,
+            0x50_0c50 => 3,
             0x40_9800 => self.ready,
             0x40_9818 => 0x98 * u32::from(self.fecs_started && wrong("fecs-98")),
             0x41_a100 => 0x10 * u32::from(later("gpccs-halts", 4)),

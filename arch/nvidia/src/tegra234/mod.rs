@@ -26,9 +26,9 @@
 //! | The PMU gets only the commands "set region" and "load", never one about power, clocks or load sampling | `pmu::Command` has no other |
 //! | No register of the running PMU's before a look whether it is open | its functions want a `pmu::Open`, the simulator looks again |
 //! | After step 5 only a power cut: no second try, no warm restart | [`End`] has nothing else for it |
-//! | Only the copy engine's own runlist, PBDMA and channel table, never the graphics engine's | the window's `may_use_...` take what the device table and the runlist said, and [`access::Window`] knows no other |
-//! | The GPU finds only a channel that was checked where it lies | the window's `bind_bar2` and `submit` take a [`channel_walk::CheckedChannel`] |
-//! | One channel and one copy in a boot | `submit` consumes the one [`region::OneChannel`], and nothing after a failure rings the doorbell |
+//! | Step 6 uses only the copy engine's own runlist, PBDMA and channel table, step 7 only the graphics engine's | the window's `may_use_...` take what the device table and the runlist said, and a window for a new step knows none |
+//! | The GPU finds only a channel that was checked where it lies | the window's `bind_bar2` and `name_runlist` take what only a second reader makes: a [`channel_walk::CheckedChannel`] or a [`context_walk::CheckedChannel`] |
+//! | One channel for the copy and one for the graphics engine in a boot | `submit` consumes a [`region::OneChannel`], of which the region gives out one for each, and nothing after a failure rings the doorbell |
 //! | No doorbell before the submit | `ring` takes what `submit` returns |
 //! | The GPU cannot write to memory above the region | the page tables refuse it for a piece of [`region::High`] |
 //! | The graphics engine stays out of reset | the window's `switch_engines` writes nothing without its bit |
@@ -38,9 +38,11 @@
 //! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
 //! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
 //! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
-//! | FECS and the graphics engine get only a context that was checked where it lies | [`context_walk::CheckedContext`], and only the second reader makes one |
+//! | FECS and the graphics engine get only a context that was checked where it lies | the window's `ask_fecs` and `write_buffers` take a [`context_walk::CheckedContext`], and only the second reader makes one |
 //! | The channel gets only an image that FECS has saved | [`context_walk::SavedImage`] needs FECS's own five marks |
-//! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them |
+//! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them, and the window takes nothing but their entries |
+//! | Of a register that others use as well only our bits change | `Use::Change` in [`regs`] names them, the window's `change` looks |
+//! | A method of FECS that got no answer is followed by none | `first_context.rs` asks for "bind" and "save" once each, and ends with the first failure |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
@@ -51,10 +53,13 @@ pub mod acr_image;
 pub mod acr_walk;
 mod buffers;
 mod channel;
+mod channel_run;
 pub mod channel_walk;
 mod commands;
+mod compute;
 mod context;
 pub mod context_lists;
+mod context_report;
 pub mod context_walk;
 mod copy;
 mod copy_ask;
@@ -64,6 +69,7 @@ mod devices;
 mod falcons;
 mod finish;
 pub mod firmware;
+mod first_context;
 mod floorsweep;
 pub mod image;
 mod instance;
@@ -96,12 +102,16 @@ mod acr_simulator;
 mod acr_tests;
 #[cfg(test)]
 mod context_lists_tests;
+#[cfg(test)]
+mod context_simulator;
 #[cfg(all(test, unix))]
 mod context_tests;
 #[cfg(test)]
 mod copy_simulator;
 #[cfg(all(test, unix))]
 mod copy_tests;
+#[cfg(all(test, unix))]
+mod first_context_tests;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]
@@ -128,4 +138,4 @@ mod tests;
 pub use commands::Form;
 pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};
 pub use probe::{parse_probe, MAX_PROBE_FILE};
-pub use steps::{parse_limit, run, Board, End, Memory, COPY_STEP, LAST_STEP};
+pub use steps::{highest_step, parse_limit, run, Board, End, Memory, COPY_STEP, LAST_STEP};

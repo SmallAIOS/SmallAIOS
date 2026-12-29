@@ -234,20 +234,7 @@ pub(super) fn build(
     let root = root_of_bar2 | u64::from(regs::INSTANCE_ROOT_FORM);
     put_long(&mut pieces.bar2, regs::INSTANCE_ROOT_AT, root);
 
-    let (user, instance) = (pieces.user.address(), pieces.instance.address());
-    let entries = [
-        regs::RUNLIST_GROUP,
-        1,
-        regs::CHANNEL_NUMBER,
-        0,
-        user as u32 | regs::RUNLIST_USERD_FORM,
-        (user >> 32) as u32,
-        instance as u32 | regs::RUNLIST_CHANNEL_FORM,
-        (instance >> 32) as u32,
-    ];
-    for (index, word) in entries.into_iter().enumerate() {
-        put(&mut pieces.runlist, index * 4, word);
-    }
+    fill_runlist(&mut pieces.runlist, &pieces.user, &pieces.instance);
 
     let [first, second] = contents.numbers();
     let lists = [
@@ -273,8 +260,8 @@ pub(super) fn build(
 
 /// The part of the instance block in which the host finds the ring, and keeps
 /// the state of the channel while another one runs. The channel is not
-/// privileged.
-fn fill_host_part(block: &mut Piece) {
+/// privileged. In both steps its method buffer is that of step 6.
+pub(super) fn fill_host_part(block: &mut Piece) {
     // The upper half of the ring's address is zero.
     let ring = regs::RING_PLACE;
     let size = regs::RING_ENTRIES_LOG2 << regs::HOST_RING_SIZE_SHIFT;
@@ -297,4 +284,23 @@ fn fill_host_part(block: &mut Piece) {
         put(block, at, word);
     }
     put_long(block, regs::METHOD_BUFFER_AT, regs::METHOD_BUFFER_PLACE);
+}
+
+/// A group with one channel. Each runlist has a table of channels of its own,
+/// so the one of step 7 is number 1 as well.
+pub(super) fn fill_runlist(runlist: &mut Piece, user: &Piece, instance: &Piece) {
+    let (user, instance) = (user.address(), instance.address());
+    let entries = [
+        regs::RUNLIST_GROUP,
+        1,
+        regs::CHANNEL_NUMBER,
+        0,
+        user as u32 | regs::RUNLIST_USERD_FORM,
+        (user >> 32) as u32,
+        instance as u32 | regs::RUNLIST_CHANNEL_FORM,
+        (instance >> 32) as u32,
+    ];
+    for (at, word) in (0..).step_by(4).zip(entries) {
+        put(runlist, at, word);
+    }
 }

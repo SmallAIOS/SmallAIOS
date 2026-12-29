@@ -17,8 +17,12 @@ use core::fmt;
 
 use super::acr_files::LoaderPart;
 use super::acr_walk::Walked;
+use super::channel_run::ChannelMemory;
 use super::channel_walk::CheckedChannel;
-use super::devices::{CopyEngine, Host};
+use super::context_lists as lists;
+use super::context_walk::{self, CheckedContext};
+use super::devices::{CopyEngine, Engine, Host};
+use super::floorsweep::PartWrite;
 use super::netlist::RegisterList;
 use super::pmu_walk::WalkedPmu;
 use super::region::{OneChannel, OnePmuStart, OneStart, Piece};
@@ -48,9 +52,68 @@ pub struct Window<R> {
     list: &'static [Register],
     /// Whether it writes register lists, too.
     lists: bool,
+    /// Whether it writes what belongs to the first context: checked lists and
+    /// the engine's own settings.
+    contexts: bool,
     /// Of the units with several of a kind, those that may be touched.
     ours: [Option<Part>; PARTS],
 }
+
+/// A setting of the hub's that the GPCs must have, too.
+#[derive(Debug)]
+pub(super) struct Mirrored {
+    from: Register,
+    to: Register,
+    mask: u32,
+}
+
+/// All of them, in the order of NVIDIA's driver.
+pub(super) const MIRRORED: [Mirrored; 5] = {
+    const fn all(from: Register, to: Register) -> Mirrored {
+        Mirrored {
+            from,
+            to,
+            mask: u32::MAX,
+        }
+    }
+    [
+        Mirrored {
+            from: regs::MMU_STATE,
+            to: regs::GPCS_MMU,
+            mask: regs::GPCS_MMU_MASK,
+        },
+        all(regs::MMU_DEBUG, regs::GPCS_MMU_DEBUG),
+        all(regs::DEBUG_WRITE_SEEN, regs::GPCS_DEBUG_WRITE),
+        all(regs::DEBUG_READ_SEEN, regs::GPCS_DEBUG_READ),
+        all(regs::MMU_SLICES, regs::GPCS_SLICES),
+    ]
+};
+
+/// A method of FECS that gets a context, and the bits of its answer.
+#[derive(Debug)]
+pub(super) struct FecsMethod {
+    number: u32,
+    pub name: &'static str,
+    pub bits: u32,
+    pub done: u32,
+    pub refused: u32,
+}
+
+pub(super) const BIND: FecsMethod = FecsMethod {
+    number: regs::METHOD_BIND,
+    name: "bind the first context",
+    bits: regs::BIND_BITS,
+    done: regs::BIND_DONE,
+    refused: regs::BIND_REFUSED,
+};
+
+pub(super) const SAVE: FecsMethod = FecsMethod {
+    number: regs::METHOD_SAVE,
+    name: "save the first context",
+    bits: regs::SAVE_BITS,
+    done: regs::SAVE_DONE,
+    refused: regs::SAVE_REFUSED,
+};
 
 /// Step 6: two runlists, two PBDMAs, a channel and a copy engine.
 const PARTS: usize = 6;
@@ -171,6 +234,7 @@ impl<R: Registers> Window<R> {
             registers,
             list,
             lists: false,
+            contexts: false,
             ours: [None; PARTS],
         };
         let value = window.read(regs::IDENTITY, going)?;
@@ -185,6 +249,7 @@ impl<R: Registers> Window<R> {
             registers: self.registers,
             list,
             lists,
+            contexts: false,
             ours: [None; PARTS],
         }
     }
@@ -210,6 +275,15 @@ impl<R: Registers> Window<R> {
         self.with_list(regs::STEP_6, false)
     }
 
+    /// The same with what step 7 may touch: at first nothing of any runlist,
+    /// PBDMA or channel table.
+    pub(super) fn for_step_7(self) -> Self {
+        Self {
+            contexts: true,
+            ..self.with_list(regs::STEP_7, false)
+        }
+    }
+
     /// The same with what the probe after step 6 may touch: at first nothing of
     /// any runlist, PBDMA or channel table.
     pub(super) fn for_probe(self) -> Self {
@@ -231,7 +305,7 @@ impl<R: Registers> Window<R> {
     }
 
     /// From now on also the runlist of this engine.
-    pub(super) fn may_use_runlist(&mut self, engine: &CopyEngine) {
+    pub(super) fn may_use_runlist(&mut self, engine: &Engine) {
         self.may_use(engine.runlist_part());
     }
 
@@ -494,6 +568,23 @@ impl<R: Registers> Window<R> {
         self.forget(if of_bar2 { bar2 } else { own })
     }
 
+    /// The same for the tables of the first context, before FECS gets it.
+    pub(super) fn forget_context_tables(
+        &mut self,
+        context: &CheckedContext,
+    ) -> Result<(), Failure> {
+        let [first, _] = context.roots();
+        self.forget(first)
+    }
+
+    /// The same for the tables of the graphics channel, before its submit.
+    pub(super) fn forget_graphics_tables(
+        &mut self,
+        memory: &context_walk::CheckedChannel,
+    ) -> Result<(), Failure> {
+        self.forget(memory.root())
+    }
+
     fn forget(&mut self, root: u64) -> Result<(), Failure> {
         // The region lies far too low for this to fail.
         let root =
@@ -560,7 +651,7 @@ impl<R: Registers> Window<R> {
     pub(super) fn name_runlist(
         &mut self,
         host: &Host,
-        memory: &CheckedChannel,
+        memory: &impl ChannelMemory,
     ) -> Result<(), Failure> {
         let list = memory.runlist();
         let low = host.runlist(regs::RUNLIST_LOW);
@@ -591,6 +682,121 @@ impl<R: Registers> Window<R> {
     /// Tell the GPU that there are new commands for the channel.
     pub(super) fn ring(&mut self, submitted: &Submitted) -> Result<(), Failure> {
         self.write_as(Use::Doorbell, regs::DOORBELL, submitted.token)
+    }
+
+    /// Clear some bits of a register, set others, and leave the rest. Returns
+    /// what it read and what it was given. Without an answer nothing is written,
+    /// so this may be tried again.
+    pub(super) fn change(
+        &mut self,
+        register: Register,
+        clear: u32,
+        set: u32,
+    ) -> Result<(u32, u32), Failure> {
+        let allowed = matches!(register.allowed(), Use::Change(bits) if (clear | set) & !bits == 0);
+        self.look_up(register, allowed, true)?;
+        let old = self.read_quietly(register)?;
+        let new = old & !clear | set;
+        self.registers.write(register.offset(), new);
+        Ok((old, new))
+    }
+
+    /// Give the GPCs their copy of one of the hub's settings. Returns the
+    /// register and what it was given. Without an answer nothing is written.
+    pub(super) fn mirror(&mut self, which: &Mirrored) -> Result<(Register, u32), Failure> {
+        let value = self.read_quietly(which.from)? & which.mask;
+        self.write_as(Use::Mirror, which.to, value)?;
+        Ok((which.to, value))
+    }
+
+    /// Ask FECS to bind the first context, or to save it: only one that was
+    /// checked has such an address. The old answer must be cleared before.
+    pub(super) fn ask_fecs(
+        &mut self,
+        context: &CheckedContext,
+        method: &FecsMethod,
+    ) -> Result<(), Failure> {
+        // The region lies far too low for this to be cut.
+        let block = (context.block() >> regs::PAGE_SHIFT) as u32;
+        self.write_as(
+            Use::Context,
+            regs::FECS_ARGUMENT,
+            block | regs::CONTEXT_FORM,
+        )?;
+        self.write_as(Use::Context, regs::FECS_CALL, method.number)
+    }
+
+    /// For a register of a table that was checked as a whole, and that is on no
+    /// list of ours.
+    fn write_checked(&mut self, address: u32, value: u32) -> Result<(), Failure> {
+        if !self.contexts {
+            return Err(Failure::NotListed(regs::BUNDLE_ADDRESS));
+        }
+        self.registers.write(address, value);
+        Ok(())
+    }
+
+    /// One of the settings that say which units there are.
+    pub(super) fn write_part(&mut self, step: &PartWrite) -> Result<(), Failure> {
+        let (register, value) = step.get();
+        self.write_checked(register, value)
+    }
+
+    /// All settings that say where the engine's buffers are. The patches in the
+    /// checked context say the same.
+    pub(super) fn write_buffers(&mut self, context: &CheckedContext) -> Result<(), Failure> {
+        context
+            .pairs()
+            .try_for_each(|(register, value)| self.write_checked(register, value))
+    }
+
+    /// One start value of a register.
+    pub(super) fn write_register(&mut self, entry: &lists::Register) -> Result<(), Failure> {
+        self.write_checked(entry.address(), entry.value())
+    }
+
+    /// One bundle. The value goes first, and only if it is another one than the
+    /// `last`.
+    pub(super) fn write_bundle(
+        &mut self,
+        entry: &lists::Bundle,
+        subcontext: u32,
+        last: &mut Option<u32>,
+    ) -> Result<(), Failure> {
+        let value = entry.value();
+        if last.replace(value) != Some(value) {
+            self.write_as(Use::ListPort, regs::BUNDLE_VALUE, value)?;
+        }
+        let address = entry.address() | subcontext << regs::SUBCONTEXT_SHIFT;
+        self.write_as(Use::ListPort, regs::BUNDLE_ADDRESS, address)
+    }
+
+    /// The same with a value of 64 bits: both halves if one is another.
+    pub(super) fn write_long_bundle(
+        &mut self,
+        entry: &lists::LongBundle,
+        last: &mut Option<[u32; 2]>,
+    ) -> Result<(), Failure> {
+        let value = entry.halves();
+        if last.replace(value) != Some(value) {
+            self.write_as(Use::ListPort, regs::BUNDLE_VALUE, value[0])?;
+            self.write_as(Use::ListPort, regs::BUNDLE_VALUE_HIGH, value[1])?;
+        }
+        self.write_as(Use::ListPort, regs::BUNDLE_ADDRESS, entry.address())
+    }
+
+    /// One start value of a method.
+    pub(super) fn write_method(
+        &mut self,
+        entry: &lists::Method,
+        last: &mut Option<u32>,
+    ) -> Result<(), Failure> {
+        let value = entry.value();
+        if last.replace(value) != Some(value) {
+            self.write_as(Use::ListPort, regs::METHOD_VALUE, value)?;
+        }
+        let address = entry.address() | regs::METHOD_TRIGGER;
+        self.write_as(Use::ListPort, regs::METHOD_ADDRESS, address)
     }
 
     /// A write that only the stop of a channel after a failure needs.

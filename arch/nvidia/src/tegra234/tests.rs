@@ -194,7 +194,7 @@ fn step_1_only_asks() {
 #[test]
 fn without_its_memory_and_files_step_3_ends_at_once() {
     // A limit beyond the image is the image's own.
-    for (limit, last) in [(3, 3), (99, 6)] {
+    for (limit, last) in [(3, 3), (99, 7)] {
         let board = go(Orin::new(), limit);
         has(&board, &format!("GPU step 2 of {last} done"));
         has(
@@ -870,7 +870,8 @@ fn the_limit_is_a_plain_number_this_image_knows() {
         (b"4", Ok(4)),
         (b"5", Ok(5)),
         (b"6", Ok(6)),
-        (b"7", Err(LimitError::TooHigh(7))),
+        (b"7", Ok(7)),
+        (b"8", Err(LimitError::TooHigh(8))),
         (b"99", Err(LimitError::TooHigh(99))),
         (b"4294967298", Err(LimitError::TooHigh(u32::MAX))),
         (b"0000000000000002", Ok(2)),

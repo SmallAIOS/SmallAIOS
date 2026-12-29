@@ -1,15 +1,18 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! One try to stop the channel after step 6 has failed. The board goes off
-//! next, whatever comes of it. But a copy engine that still works may write
-//! meanwhile, so it is taken off, and then put into reset in every case.
+//! One try to stop the channel after step 6 or 7 has failed. The board goes
+//! off next, whatever comes of it. But an engine that still works may write
+//! meanwhile, so the channel is taken off. A copy engine is then put into reset
+//! in every case, the graphics engine never: FECS runs in it.
 //!
 //! No error ends this, and nothing here waits for long.
 
 use super::access::answered;
-use super::copy::Step;
-use super::copy_report::{Explained, Reached};
+use super::channel_run::{Kind, Step};
+use super::copy;
+use super::copy_report::Explained;
+use super::devices::Host;
 use super::prepare::pass_fences;
 use super::regs::{self, Register};
 use super::steps::Board;
@@ -27,15 +30,26 @@ const METHODS: [Register; 4] = [
     regs::PBDMA_METHOD_3,
 ];
 
-impl<B: Board> Step<'_, '_, B> {
-    pub(super) fn stop_after_failure(&mut self) {
-        if self.reached < Reached::Submitted {
-            // The GPU knows no channel.
-            return;
-        }
-        let Some(host) = self.host.take() else {
-            return;
-        };
+/// Whether the channel is off its PBDMA and off its engine, and since when
+/// this was tried.
+pub(super) struct Off {
+    pub pbdma: bool,
+    pub engine: bool,
+    pub start: u64,
+}
+
+pub(super) const fn said(off: bool) -> &'static str {
+    if off {
+        "off"
+    } else {
+        "NOT off"
+    }
+}
+
+impl<B: Board, K: Kind> Step<'_, '_, B, K> {
+    /// Only for a channel that the GPU knows.
+    pub(super) fn take_off(&mut self) -> Option<Off> {
+        let host = self.host.take()?;
         let start = self.going.board.now();
         let _ = self.going.board.boundary();
         self.going.board.announce(format_args!(
@@ -77,32 +91,12 @@ impl<B: Board> Step<'_, '_, B> {
         let engine = host.runlist(regs::ENGINE_STATUS);
         let off_pbdma = self.until_gone(schedule, false, clear);
         let off_engine = self.until_gone(engine, true, clear);
-        if !off_engine {
-            self.hold(host.copy(regs::COPY_CONTROL));
-        }
-        self.going.board.announce(format_args!(
-            "write {:#08x}: the copy engine into reset, for good",
-            regs::ENGINES_SWITCH.offset()
-        ));
-        let in_reset = self.switch_engines(host.engine().bit(), false);
-        let took = self.going.since(start);
-        let said = |off| if off { "off" } else { "NOT off" };
-        self.going.tell(format_args!(
-            "{} after {took} us: the channel is {} its PBDMA and {} its engine, and the copy \
-             engine is {} reset",
-            match in_reset {
-                Ok(()) => "stopped",
-                Err(_) => "NOT stopped",
-            },
-            said(off_pbdma),
-            said(off_engine),
-            if in_reset.is_ok() { "in" } else { "NOT in" }
-        ));
-        if let Err(why) = in_reset {
-            self.going.tell(format_args!("also: {why}"));
-        }
-        let _ = pass_fences(self.window);
         self.host = Some(host);
+        Some(Off {
+            pbdma: off_pbdma,
+            engine: off_engine,
+            start,
+        })
     }
 
     /// A write whose refusal changes nothing here.
@@ -194,6 +188,42 @@ impl<B: Board> Step<'_, '_, B> {
             }
         }
         self.set(more_events, value);
+    }
+}
+
+impl<B: Board> copy::Step<'_, '_, B> {
+    pub(super) fn stop_after_failure(&mut self) {
+        let Some(engine) = self.host.as_ref().and_then(Host::copy_engine) else {
+            return;
+        };
+        let (control, bit) = (engine.copy(regs::COPY_CONTROL), engine.bit());
+        let Some(off) = self.take_off() else {
+            return;
+        };
+        if !off.engine {
+            self.hold(control);
+        }
+        self.going.board.announce(format_args!(
+            "write {:#08x}: the copy engine into reset, for good",
+            regs::ENGINES_SWITCH.offset()
+        ));
+        let in_reset = self.switch_engines(bit, false);
+        let took = self.going.since(off.start);
+        self.going.tell(format_args!(
+            "{} after {took} us: the channel is {} its PBDMA and {} its engine, and the copy \
+             engine is {} reset",
+            match in_reset {
+                Ok(()) => "stopped",
+                Err(_) => "NOT stopped",
+            },
+            said(off.pbdma),
+            said(off.engine),
+            if in_reset.is_ok() { "in" } else { "NOT in" }
+        ));
+        if let Err(why) = in_reset {
+            self.going.tell(format_args!("also: {why}"));
+        }
+        let _ = pass_fences(self.window);
     }
 
     /// Ask the copy engine to stand still where it is.

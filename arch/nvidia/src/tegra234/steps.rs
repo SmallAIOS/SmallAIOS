@@ -4,7 +4,7 @@
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
 //! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`, step 6 in
-//! `copy.rs`.
+//! `copy.rs`, step 7 in `compute.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -21,7 +21,10 @@ use super::acr::{self, Loaded};
 use super::acr_files;
 use super::acr_walk::{Bounds, Wrong};
 use super::channel_walk;
-use super::copy::{self, Choice};
+use super::compute;
+use super::context_lists;
+use super::context_walk;
+use super::copy::{self, Case, Choice};
 use super::copy_report::Explained;
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
@@ -33,7 +36,7 @@ use super::region::{High, Ours, Region};
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 6;
+pub const LAST_STEP: u32 = 7;
 /// The one that copies. It needs a [`Choice`].
 pub const COPY_STEP: u32 = 6;
 
@@ -267,6 +270,22 @@ pub enum Failure {
     CopiedLater(&'static str, u64),
     /// The channel is still on its PBDMA or engine: what they last said.
     NotStopped([Option<u32>; 2]),
+    /// Numbers of GPCs and of TPCs in one.
+    Units([u32; 2]),
+    /// It got there, but only after so many microseconds, and the limit in
+    /// milliseconds.
+    Late(Register, u64, u64),
+    /// The netlist breaks a rule of step 7.
+    ContextFile(context_lists::Refused),
+    /// The memory of step 7, looked at before its use or after.
+    ContextMemory(context_walk::Wrong),
+    /// The engine did not take an entry of a list, or did not become idle after
+    /// it: region, entry, last status.
+    ListHung(u32, usize, Option<u32>),
+    /// What FECS was asked for, its answer, and its error word.
+    FecsRefused(&'static str, u32, u32),
+    /// The same without an answer.
+    FecsSilent(&'static str, Option<u32>, Option<u32>),
 }
 
 impl fmt::Display for Failure {
@@ -612,6 +631,42 @@ impl fmt::Display for Failure {
                 f.write_str(", engine ")?;
                 status(f, engine)
             }
+            Self::Units([gpcs, tpcs]) => write!(
+                f,
+                "the chip has {gpcs} GPCs with {tpcs} TPCs each, wanted {} TPCs in all",
+                regs::TPCS_OF_THE_TYPE
+            ),
+            Self::Late(register, took, limit) => write!(
+                f,
+                "{} at {:#08x} got there too late, after {took} us, and the limit is {limit} ms",
+                register.name(),
+                register.offset()
+            ),
+            Self::ContextFile(why) => write!(f, "the netlist file: {why}"),
+            Self::ContextMemory(wrong) => {
+                write!(f, "the memory of the context is not right: {wrong}")
+            }
+            Self::ListHung(region, entry, last) => {
+                write!(
+                    f,
+                    "the engine hung in list {region} at entry {entry}, its last status is "
+                )?;
+                status(f, last)
+            }
+            Self::FecsRefused(what, answer, error) => write!(
+                f,
+                "FECS refused to {what}: its answer is {answer:#x}, its error word {error:#x}"
+            ),
+            Self::FecsSilent(what, last, error) => {
+                write!(
+                    f,
+                    "FECS did not answer in {} ms when asked to {what}: its answer word is ",
+                    regs::FECS_METHOD_MS
+                )?;
+                status(f, last)?;
+                f.write_str(", its error word ")?;
+                status(f, error)
+            }
         }
     }
 }
@@ -795,11 +850,37 @@ enum Gpu<R> {
     Running(Running<R>),
 }
 
-/// Do the steps up to `limit`, and after the last one watch the GPU. After
-/// step 6 comes the probe, if it is wanted; it changes nothing of the end. Call
-/// once, with work accepted.
+/// The highest step that this choice permits. Step 7 follows only the usual
+/// copy: the two others ask a question of their own, and leave memory that the
+/// CPU has written after the check.
+pub fn highest_step(limit: u32, choice: Choice) -> u32 {
+    if limit > COPY_STEP && choice.case != Case::Low {
+        COPY_STEP
+    } else {
+        limit.min(LAST_STEP)
+    }
+}
+
+/// Do the steps up to `limit`, and after the last one watch the GPU. If that is
+/// step 6, then comes the probe, if it is wanted; it changes nothing of the
+/// end. Call once, with work accepted.
+#[inline(never)]
 pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
-    let limit = limit.min(LAST_STEP);
+    let mut limit = limit.min(LAST_STEP);
+    if limit > COPY_STEP {
+        let highest = highest_step(limit, board.choice());
+        if highest < limit {
+            board.say(format_args!(
+                "NOTE: step 7 follows only case 1 of step 6. Nothing beyond step {highest} is \
+                 done"
+            ));
+            limit = highest;
+        } else if board.choice().probe {
+            board.say(format_args!(
+                "NOTE: the probe comes only when step 6 is the last one. It is left out"
+            ));
+        }
+    }
     let running = match go_through(board, limit) {
         Ok(Some(running)) => running,
         Ok(None) => return End::RunOn,
@@ -807,7 +888,7 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     };
     match programs::watch(board, running) {
         Ok(running) => {
-            if limit >= COPY_STEP && board.choice().probe {
+            if limit == COPY_STEP && board.choice().probe {
                 probe::probe(board, running);
             }
             End::CutThePower
@@ -825,6 +906,7 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
 
 /// The steps alone: none after one that failed, and a look at the guard bands
 /// after each. Returns the GPU if programs run on it now.
+#[inline(never)]
 pub(super) fn go_through<B: Board>(
     board: &mut B,
     limit: u32,
@@ -847,8 +929,11 @@ pub(super) fn go_through<B: Board>(
             (_, Gpu::Loaded(loaded)) => {
                 programs::start(board, loaded).map(|running| gpu = Gpu::Running(running))
             }
-            (_, Gpu::Running(running)) => {
+            (COPY_STEP, Gpu::Running(running)) => {
                 copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
+            }
+            (_, Gpu::Running(running)) => {
+                compute::compute(board, running).map(|running| gpu = Gpu::Running(running))
             }
         };
         if let Err((why, _)) = result {
@@ -977,6 +1062,7 @@ const CLOCKS: [(&str, u32); 5] = [
 ];
 
 /// Step 1. Touches no GPU register and changes nothing.
+#[inline(never)]
 fn look<B: Board>(board: &mut B) -> Result<(), Failure> {
     board.say(format_args!("GPU step 1: look. Changes nothing"));
     node::check(board.device_tree()).map_err(Failure::Node)?;
@@ -1036,6 +1122,7 @@ pub(super) fn hertz([low, high]: [u32; 2]) -> u64 {
 }
 
 /// Time for the person at the board to cut the power.
+#[inline(never)]
 fn count_down<B: Board>(board: &mut B) -> Result<(), Failure> {
     let start = board.now();
     let second = board.frequency();
@@ -1136,6 +1223,7 @@ fn start_gpc_clock<B: Board>(
 }
 
 /// Step 2.
+#[inline(never)]
 fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers>, Failure> {
     let mut going = Going::new(board, STEP_2_MS);
     let going = &mut going;
