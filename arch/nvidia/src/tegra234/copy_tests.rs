@@ -4,6 +4,7 @@
 //! Step 6 on the simulated board.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use smallaios_kernel::work_gate::Reason;
 
@@ -214,7 +215,8 @@ fn a_good_run_writes_exactly_this() {
         (L + 0x300, 0x8000_07ff),
         (L + 0x28, 0x64),
         (P + 0x108, 0x0100_0000),
-        (L + 0x100, 0x330),
+        // Bit 16 still shows the event that was just cleared.
+        (L + 0x100, 0x1_0330),
         (0x7_0000, 1),
         (0x10_0cb8, root << 4 | 2),
         (0x10_0cbc, 0x8000_0001),
@@ -415,7 +417,7 @@ fn what_does_not_fit_ends_it_before_the_first_write() {
         ),
         (
             L + 0x04,
-            0xc2_800b,
+            0xca_000b,
             "that is not what we have registers for",
         ),
         (L + 0x04, 0xbadf_5040, "runlist's channel table at 0xc00804"),
@@ -617,6 +619,324 @@ fn registers_that_never_answer_change_nothing() {
     }
 }
 
+/// Many runs, several at a time.
+fn each_of<T: core::marker::Copy + Sync>(all: &[T], look: impl Fn(T) + Sync) {
+    extern crate std;
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(12)) {
+            scope.spawn(|| {
+                while let Some(one) = all.get(next.fetch_add(1, Relaxed)) {
+                    look(*one);
+                }
+            });
+        }
+    });
+}
+
+/// The registers that step 6 reads in a good run, but for those of the PMU.
+fn read_in_step_6(board: &Orin) -> Vec<u32> {
+    let mut all: Vec<_> = step_6(board)
+        .iter()
+        .filter_map(|event| match event {
+            Read(offset) if !of_pmu(*offset) => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The rows of the device table: what they say decides everything.
+fn of_table(offset: u32) -> bool {
+    offset == 0x2_24fc || matches!(offset, 0x2_2800..0x2_3000)
+}
+
+/// The two that every look at the error flags begins with. Their values mean
+/// nothing, so they are not judged, but the flag stays and ends the step.
+const FENCES: [u32; 2] = [0x12_21fc, 0x12_41fc];
+/// The error flags themselves.
+const FLAGS: [u32; 3] = [0x12_0058, 0x12_005c, 0x1100];
+
+/// Without an answer of these for good there is no pass. Any other register may
+/// be silent, whether or not it takes what is written to it.
+#[test]
+fn only_these_registers_must_answer() {
+    let must = [
+        // The switch of the engines.
+        0x600,
+        // Runlist: its table, doorbell, PBDMA, address, state, whether it is
+        // off, and its engine.
+        L + 0x04,
+        L + 0x08,
+        L + 0x10,
+        L + 0x80,
+        L + 0x84,
+        L + 0x8c,
+        L + 0x94,
+        L + 0x200,
+        // The channel, and what is on the PBDMA.
+        C,
+        P + 0x15c,
+        // Whether old page tables are forgotten, whether BAR2 is ready, and
+        // whether the GPU's cache is written out.
+        0x10_0c80,
+        0x1710,
+        0x7_0000,
+        0x7_0010,
+    ];
+    let (good, _) = go(|_| {});
+    let all = read_in_step_6(&good);
+    let is_needed =
+        |o: &u32| of_table(*o) || must.contains(o) || FENCES.contains(o) || FLAGS.contains(o);
+    assert!(must.iter().all(|o| all.contains(o)));
+    let may_be_silent = all.iter().filter(|o| !is_needed(o)).count();
+    assert_eq!(may_be_silent, 21, "{all:x?}");
+    let both: Vec<_> = all.iter().flat_map(|o| [(*o, false), (*o, true)]).collect();
+    each_of(&both, |(offset, refuses)| {
+        let result = copy(|copy| {
+            copy.values = vec![(offset, NO)];
+            if refuses {
+                copy.refuse = vec![offset];
+            }
+        });
+        if !is_needed(&offset) {
+            passed_with(&result, &format!("at {offset:#08x} does not answer"));
+            return;
+        }
+        assert!(result.1.is_err(), "{offset:#x}");
+        let all = text(&result.0);
+        let at = all.find("Step 6 has failed").unwrap();
+        let why = all[at..].lines().next().unwrap();
+        let named = why.contains(&format!("at {offset:#08x}"));
+        assert!(FENCES.contains(&offset) || named, "{why}");
+    });
+}
+
+/// What was written cannot be read back: that is told, and proves nothing.
+#[test]
+fn a_register_that_falls_silent_ends_nothing() {
+    for offset in [CE + 0x14, L + 0x300, L + 0x28, P + 0x108, L + 0x100, 0x1714] {
+        let result = copy(|copy| copy.mute = vec![offset]);
+        passed_with(&result, &format!("at {offset:#08x} does not answer"));
+    }
+    // Of the runlist's address the GPU makes use, so it must be right.
+    for offset in [L + 0x80, L + 0x84] {
+        let result = copy(|copy| copy.mute = vec![offset]);
+        failed(&result, &format!("{SUBMIT}runlist's address"), 0);
+    }
+}
+
+/// Every read of the step gives an error answer once, which leaves an error
+/// flag. Before the first change that may end the step, with the register's
+/// name. After it, only where nothing can be done without the answer.
+#[test]
+fn one_error_answer_ends_nothing_without_a_name() {
+    let (good, _) = go(|_| {});
+    let before = {
+        let all = good.events();
+        let reads = |events: &[Event]| events.iter().filter(|e| matches!(e, Read(_))).count();
+        reads(&all) - reads(&step_6(&good))
+    };
+    let reads: Vec<_> = step_6(&good)
+        .iter()
+        .filter_map(|event| match event {
+            Read(offset) => Some(*offset),
+            _ => None,
+        })
+        .collect();
+    let first_change = {
+        let events = step_6(&good);
+        let at = events.iter().position(|e| matches!(e, Wrote(0x600, _)));
+        let earlier = &events[..at.unwrap()];
+        earlier.iter().filter(|e| matches!(e, Read(_))).count()
+    };
+    // After the first change: the switch of the engines, the runlist's address,
+    // and the flush of the GPU's cache.
+    let once = [0x600, L + 0x80, L + 0x84, 0x7_0000, 0x7_0010];
+    let later = AtomicUsize::new(0);
+    let numbered: Vec<_> = reads.iter().copied().enumerate().collect();
+    each_of(&numbered, |(i, offset)| {
+        let result = with(|chip| {
+            chip.bad_read = Some((before + i + 1, NO));
+            chip.bad_read_is_noted = true;
+        });
+        let events = step_6(&result.0);
+        let same = events.iter().filter(|e| matches!(e, Read(_))).nth(i);
+        assert_eq!(same, Some(&Read(offset)));
+        if result.1.is_ok() {
+            passed(&result);
+            later.fetch_add(usize::from(i > first_change), Relaxed);
+            return;
+        }
+        if FENCES.contains(&offset) {
+            return;
+        }
+        let all = text(&result.0);
+        let named = format!("at {offset:#08x} does not answer");
+        assert!(all.contains(&named), "{all}");
+        let may_end = i <= first_change || once.contains(&offset) || FLAGS.contains(&offset);
+        assert!(may_end, "read {i}, {offset:#x}:\n{all}");
+    });
+    assert!(later.into_inner() > 100);
+}
+
+/// What was there on the second PBDMA before is none of our business, and we
+/// cannot clear it.
+#[test]
+fn events_of_the_second_pbdma_are_only_told() {
+    let note = "NOTE: events of the second PBDMA, which gets nothing of ours: 0xc00900 runlist \
+                events: 0x00020000, events of the second PBDMA";
+    let result = copy(|copy| copy.raise(P2 + 0x108, 1 << 24));
+    passed_with(&result, note);
+    has(
+        &result.0,
+        "0x042908 PBDMA events 0: 0x01000000, the engine is in",
+    );
+    assert_eq!(
+        text(&result.0)
+            .matches("NOTE: events of the second")
+            .count(),
+        1
+    );
+    // Nor does one that comes meanwhile.
+    for stage in [0, 1] {
+        let result = copy(|copy| copy.events = vec![(stage, 50, P2 + 0x148, 1 << 3)]);
+        passed_with(&result, note);
+    }
+    // Our own shows there, too.
+    let result = copy(|copy| copy.events = vec![(0, 50, L + 0x100, 1 << 18)]);
+    failed(&result, &format!("{A}the GPU reports a fault: 0xc00900"), 1);
+}
+
+/// Bits that the chip works out itself may lag behind, for a while.
+#[test]
+fn a_status_may_need_a_moment() {
+    for lag in [0, 1, 900] {
+        let result = copy(|copy| {
+            copy.lag = lag;
+            copy.raise(C, 0x10);
+        });
+        passed(&result);
+    }
+    // But not for ever. The lines on serial take a while, too.
+    let result = copy(|copy| copy.lag = 100_000);
+    failed(
+        &result,
+        &format!("{SETUP}runlist events at 0xc00900 reads 0x1"),
+        0,
+    );
+    let result = copy(|copy| copy.lag = 5000);
+    failed(
+        &result,
+        &format!("{STOP}channel 1 at 0xc26004 reads 0xc8"),
+        2,
+    );
+}
+
+/// The chip says where the channels are.
+#[test]
+fn the_channel_table_may_be_elsewhere() {
+    let unexpected = "NOTE: this runlist's channel table is at a place that we did not expect";
+    has_not(&go(|_| {}).0, unexpected);
+    for table in [0xc2_8000, 0xc4_0000, 0xc9_e000] {
+        let result = copy(|copy| copy.table = table);
+        passed_with(&result, unexpected);
+        assert!(writes(&result.0).contains(&(table + 4, 2)));
+        assert!(!writes(&result.0).iter().any(|(o, _)| *o == C));
+    }
+    // It is never the graphics engine's, wherever that is.
+    let result = copy(|copy| copy.values = vec![(0xc0_0004, 0xc2_600b)]);
+    failed(
+        &result,
+        &format!("{LOOK}0xc00804 runlist's channel table: 0x00c2600b: that is not what"),
+        0,
+    );
+    let result = copy(|copy| {
+        copy.table = 0xc2_0000;
+        copy.values = vec![(0xc0_0004, NO)];
+    });
+    failed(&result, LOOK, 0);
+}
+
+/// An event of the channel itself is a failure, even if the copy is good. Two
+/// registers that tell of an error without an event make a loud note.
+#[test]
+fn errors_that_nobody_reports_are_found() {
+    for (bits, text) in [
+        (0x10, "its PBDMA had a fault"),
+        (0x20, "its engine had a fault"),
+    ] {
+        for stage in [0, 1] {
+            let result = copy(|copy| copy.events = vec![(stage, 50, C, bits)]);
+            failed(
+                &result,
+                &format!("{STOP}the GPU reports a fault: 0xc26004"),
+                2,
+            );
+            has(&result.0, text);
+        }
+    }
+    for (offset, bits, text) in [
+        (L + 0x108, 1 << 13, "the runlist could not be fetched"),
+        (CE + 0x18, 2, "launch error: 0x00000002, alignment"),
+    ] {
+        let result = copy(|copy| copy.events = vec![(1, 50, offset, bits)]);
+        passed_with(&result, "NOTE: AN ERROR WITHOUT AN EVENT");
+        has(&result.0, text);
+    }
+    has_not(&go(|_| {}).0, "AN ERROR WITHOUT AN EVENT");
+}
+
+/// A register that does not answer must not hide that a write was refused.
+#[test]
+fn a_silent_register_hides_no_refusal() {
+    let result = copy(|copy| {
+        copy.refuse = vec![0xbb_0090];
+        // First asked while the channel runs.
+        copy.values = vec![(CE + 0x10, 0)];
+        copy.after_submit = vec![(CE + 0x10, NO), (L + 0x100, NO)];
+    });
+    failed(
+        &result,
+        &format!("{A}the GPU refused an access or had an error"),
+        1,
+    );
+}
+
+/// Mark B alone is missing: which part of the copy engines works for which?
+#[test]
+fn without_mark_b_the_map_of_the_engines_is_told() {
+    let result = copy(|copy| copy.marks[1].0 = EVER);
+    failed(&result, &format!("{B}mark B did not come"), 2);
+    has(&result.0, "0x104100 copy engine of this part: 0x0000000f");
+    has(&result.0, "0x104114 copy engine of this part: 0x00000003");
+    let result = copy(|copy| copy.marks[0].0 = EVER);
+    has_not(&result.0, "0x104100");
+}
+
+/// Too hot, or something wrong with the PMU, after everything went well: there
+/// is a report all the same.
+#[test]
+fn the_last_moment_has_a_report_too() {
+    let (good, _) = go(|_| {});
+    let time = {
+        let events = good.events();
+        let is_last = |e: &Event| matches!(e, Said(line) if line.contains("behind the channel's memory are unchanged"));
+        let at = events.iter().position(is_last).unwrap();
+        let access = |e: &&Event| matches!(e, Read(_) | Wrote(..));
+        let chip = good.chip.borrow();
+        chip.times[events[..at].iter().filter(access).count()]
+    };
+    let result = go(|board| board.stop_at = Some((time - 1000, Reason::TooHot)));
+    failed(
+        &result,
+        &format!("{LAST}told to stop: the chip is too hot"),
+        2,
+    );
+}
+
 /// Faults from before step 6, and what the driver may clear of them.
 #[test]
 fn old_faults_are_cleared() {
@@ -651,10 +971,16 @@ fn what_is_not_kept_ends_the_setup() {
         (L + 0x28, 1),
         (P + 0x108, 1 << 13),
         (L + 0x100, 1 << 12),
+        // An event of our own PBDMA that never goes from the runlist's.
+        (L + 0x100, 1 << 16),
+        (L + 0x100, 1 << 18),
+        (0x1714, 1),
     ] {
+        let part = if offset == 0x1714 { MEMORY } else { SETUP };
         // Read back wrong: with these bits changed.
         let result = copy(|copy| copy.stays = vec![(offset, bits)]);
-        failed(&result, SETUP, 0);
+        failed(&result, part, 0);
+        has(&result.0, &format!("at {offset:#08x} reads 0x"));
     }
     // "Idle" may come back at once.
     passed(&copy(|copy| copy.stays = vec![(L + 0x100, 0x30)]));
@@ -709,7 +1035,7 @@ fn each_wait_for_the_memory_ends() {
     let result = copy(|copy| copy.bar2_busy = u32::MAX);
     failed(
         &result,
-        &format!("{MEMORY}state of BAR1 and BAR2 at 0x001710 did not get there in time"),
+        &format!("{MEMORY}state of BAR1 and BAR2 at 0x001710 did not get there in 10 ms"),
         0,
     );
     let result = copy(|copy| copy.values = vec![(0x7_0000, 1)]);
@@ -731,6 +1057,13 @@ fn the_submit() {
         &format!("{SUBMIT}{why}: its last value is 0x8002"),
         0,
     );
+    // Its address does not get there: no submit, so there is nothing to stop.
+    for offset in [L + 0x80, L + 0x84] {
+        let result = copy(|copy| copy.values = vec![(offset, 0x5000)]);
+        failed(&result, &format!("{SUBMIT}runlist's address"), 0);
+        assert!(!writes(&result.0).iter().any(|(o, _)| *o == L + 0x88));
+        has_not(&result.0, "one try to stop the channel");
+    }
     // Too late is a failure, too.
     let result = copy(|copy| copy.submitted = 501_000);
     failed(&result, &format!("{SUBMIT}{why}: its last value is 0x"), 0);
@@ -995,6 +1328,15 @@ fn the_stop() {
         failed(&result, &format!("{STOP}the channel did not leave"), 2);
         has(&result.0, "the copy engine does not stand still when asked");
         has(&result.0, "stopped after ");
+    }
+    // A state that nobody knows is not "gone".
+    for state in [2, 3, 4] {
+        let result = copy(|copy| {
+            copy.state = state;
+            copy.leaves = [EVER; 2];
+        });
+        failed(&result, &format!("{STOP}the channel did not leave"), 2);
+        passed(&copy(|copy| copy.state = state));
     }
     // The engine cannot be put into reset either.
     let result = copy(|copy| {

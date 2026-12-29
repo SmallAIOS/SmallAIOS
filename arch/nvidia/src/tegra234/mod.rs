@@ -47,6 +47,7 @@ mod channel;
 pub mod channel_walk;
 mod commands;
 mod copy;
+mod copy_ask;
 mod copy_report;
 mod copy_stop;
 mod devices;

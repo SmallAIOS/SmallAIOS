@@ -36,7 +36,7 @@ min_tests = 5000
 name = "fs-features"
 crates = ["smallaios-fs"]
 features = ["smallaios-fs/fs-flash", "smallaios-fs/fs-flash-mock", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-overlay-mounts", "smallaios-fs/fs-squashfs-zstd", "smallaios-fs/fs-squashfs-xz", "smallaios-fs/fs-squashfs-gzip", "smallaios-fs/fs-squashfs-lz4", "smallaios-fs/fs-test-helpers", "smallaios-fs/fs-block-virtio", "smallaios-fs/fs-block-nvme", "smallaios-fs/fs-block-ahci", "smallaios-fs/fs-block-sdhci"]
-min_tests = 1210
+min_tests = 1222
 
 [[group]]
 # Consumed by .github/workflows/fs-interop.yml (image round-trip job);
@@ -116,7 +116,7 @@ min_tests = 470
 name = "orin-gpu"
 crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
 features = ["smallaios-arch-nvidia/tegra234"]
-min_tests = 1210
+min_tests = 1222
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist

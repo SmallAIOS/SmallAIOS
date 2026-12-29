@@ -11,6 +11,7 @@ use core::fmt;
 use super::access::answered;
 use super::acr::Seen;
 use super::copy::Step;
+use super::devices::one;
 use super::pmu::Bytes;
 use super::prepare::show_flags;
 use super::regs::{self, Register};
@@ -26,6 +27,8 @@ pub(super) enum Reached {
     EnginesOn,
     /// From here the GPU has addresses of ours.
     Memory,
+    /// It gets the runlist's address.
+    Submit,
     /// And from here it knows the channel.
     Submitted,
     MarkA,
@@ -42,7 +45,7 @@ impl Reached {
             Self::Engines => "with the reset of the copy engines",
             Self::EnginesOn => "with the setup of engine and runlist",
             Self::Memory => "with the channel's memory",
-            Self::Submitted => "with the submit of the channel",
+            Self::Submit | Self::Submitted => "with the submit of the channel",
             Self::MarkA => "in stage A, the mark without a copy",
             Self::MarkB => "in stage B, the copy",
             Self::Compare => "with the first look at the copy",
@@ -57,7 +60,7 @@ type Bits = &'static [(u32, &'static str)];
 
 /// The texts for registers whose bits each say one thing. From NVIDIA's
 /// headers for this chip, and its manuals for the sister chips.
-const BITS: [(Register, Bits); 9] = [
+const BITS: [(Register, Bits); 10] = [
     (
         regs::PBDMA_EVENTS_0,
         &[
@@ -126,6 +129,7 @@ const BITS: [(Register, Bits); 9] = [
             (7, "poisoned data"),
         ],
     ),
+    (regs::COPY_STATUS, &[(0, "busy")]),
     (
         regs::CHANNEL_1,
         &[
@@ -299,7 +303,7 @@ const COPY: &[Register] = &[
     regs::COPY_EVENTS,
     regs::COPY_ERROR,
     regs::COPY_BOUND,
-    regs::COPY_INSTANCE,
+    regs::COPY_STATUS,
     regs::COPY_OPTIONS,
     regs::COPY_CONTROL,
 ];
@@ -337,6 +341,13 @@ impl<B: Board> Step<'_, '_, B> {
             if self.reached >= Reached::EnginesOn {
                 self.group("the copy engine", |r| Some(host.copy(r)), COPY);
                 self.group("the copy engines", Some, &[regs::COPY_PARTS]);
+            }
+            // Last, since they may not answer.
+            if self.reached == Reached::MarkB {
+                let all = (0..regs::COPY_MAPS).map(|part| one(regs::COPY_MAP, part));
+                let mut maps = [regs::COPY_MAP; regs::COPY_MAPS as usize];
+                maps.iter_mut().zip(all).for_each(|(map, one)| *map = one);
+                self.group("which parts the copy engines have", Some, &maps);
             }
             if host.other_pbdma(regs::PBDMA_PUT).is_some() {
                 self.group("the second PBDMA", |r| host.other_pbdma(r), &PBDMA[..4]);

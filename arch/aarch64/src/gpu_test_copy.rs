@@ -215,6 +215,7 @@ impl Host {
                 assert_ne!(self.engines & OURS, 0, "the copy engine is in reset");
                 match offset {
                     0x10_4028 => 0x30,
+                    0x10_4100..=0x10_4114 => 0xf,
                     _ if (CE..CE + 0x80).contains(&offset) => 0,
                     _ => panic!("not our copy engine"),
                 }

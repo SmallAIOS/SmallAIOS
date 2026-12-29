@@ -49,8 +49,11 @@ pub struct Window<R> {
     /// Whether it writes register lists, too.
     lists: bool,
     /// Of the units with several of a kind, those that may be touched.
-    ours: [Option<Part>; 5],
+    ours: [Option<Part>; PARTS],
 }
+
+/// Step 6: two runlists, two PBDMAs, a channel and a copy engine.
+const PARTS: usize = 6;
 
 /// The registers of one of several units of a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +171,7 @@ impl<R: Registers> Window<R> {
             registers,
             list,
             lists: false,
-            ours: [None; 5],
+            ours: [None; PARTS],
         };
         let value = window.read(regs::IDENTITY, going)?;
         if value >> regs::CHIP_SHIFT & regs::CHIP_MASK != regs::CHIP_GA10B {
@@ -182,7 +185,7 @@ impl<R: Registers> Window<R> {
             registers: self.registers,
             list,
             lists,
-            ours: [None; 5],
+            ours: [None; PARTS],
         }
     }
 
@@ -543,22 +546,22 @@ impl<R: Registers> Window<R> {
 
     /// Tell the GPU where BAR2's instance block is. BAR2 shows the engine the
     /// method buffer, and nothing else.
-    pub(super) fn bind_bar2(&mut self, memory: &CheckedChannel) -> Result<(), Failure> {
+    /// Returns the value.
+    pub(super) fn bind_bar2(&mut self, memory: &CheckedChannel) -> Result<u32, Failure> {
         // The region lies far too low for this to be cut.
         let block = (memory.bar2_block() >> regs::PAGE_SHIFT) as u32;
         let value = block | regs::BAR2_FORM;
         self.write_as(Use::Bar2, regs::BAR2_BLOCK, value)?;
-        self.must_read(regs::BAR2_BLOCK, u32::MAX, value)
+        Ok(value)
     }
 
-    /// Give the GPU our runlist, with the one channel. There is one
-    /// [`OneChannel`] in a boot, and this takes it.
-    pub(super) fn submit(
+    /// Tell the GPU where our runlist is. It does nothing with it before the
+    /// submit.
+    pub(super) fn name_runlist(
         &mut self,
-        _: OneChannel,
         host: &Host,
         memory: &CheckedChannel,
-    ) -> Result<Submitted, Failure> {
+    ) -> Result<(), Failure> {
         let list = memory.runlist();
         let low = host.runlist(regs::RUNLIST_LOW);
         let high = host.runlist(regs::RUNLIST_HIGH);
@@ -566,7 +569,13 @@ impl<R: Registers> Window<R> {
         self.write_as(Use::RunlistLow, low, values[0])?;
         self.write_as(Use::RunlistHigh, high, values[1])?;
         self.must_read(low, u32::MAX, values[0])?;
-        self.must_read(high, u32::MAX, values[1])?;
+        self.must_read(high, u32::MAX, values[1])
+    }
+
+    /// Give the GPU this runlist, with the one channel. There is one
+    /// [`OneChannel`] in a boot, and this takes it. After an error the GPU got
+    /// nothing.
+    pub(super) fn submit(&mut self, _: OneChannel, host: &Host) -> Result<Submitted, Failure> {
         let submit = host.runlist(regs::RUNLIST_SUBMIT);
         self.write_as(Use::Submit, submit, regs::RUNLIST_ENTRIES)?;
         Ok(Submitted {

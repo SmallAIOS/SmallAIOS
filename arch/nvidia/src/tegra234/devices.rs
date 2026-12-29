@@ -259,7 +259,7 @@ impl CopyEngine {
         part(Unit::Runlist, first, regs::RUNLIST_STRIDE)
     }
     pub(super) fn part(&self) -> Part {
-        let first = self.copy(regs::COPY_INSTANCE);
+        let first = self.copy(regs::COPY_STATUS);
         part(Unit::CopyEngine, first, regs::COPY_STRIDE)
     }
 }
@@ -285,6 +285,8 @@ pub(super) struct Host {
     /// A second PBDMA, which never gets anything of ours.
     other: Option<u32>,
     table: u32,
+    /// Whether its channel table is one of those that we know of.
+    expected: bool,
 }
 
 /// The number of a PBDMA, if its address is the one that belongs to it.
@@ -296,10 +298,11 @@ pub(super) fn pbdma_number(value: u32) -> Option<u32> {
 }
 
 /// The number of a channel table, from what a runlist says about it, if it is
-/// one that we have registers for.
+/// one that we have registers for: where a table of this size can lie, in the
+/// space from the graphics engine's on.
 pub(super) fn channel_table(channels: u32) -> Option<u32> {
     let table = channels & !regs::CHANNELS_MASK;
-    let mut tables = 0..regs::RUNLISTS;
+    let mut tables = 0..regs::CHANNEL_TABLES;
     let found = tables.find(|number| {
         let first = regs::CHANNEL_1.row(*number);
         first.is_some_and(|first| {
@@ -311,13 +314,14 @@ pub(super) fn channel_table(channels: u32) -> Option<u32> {
 
 impl Host {
     /// From what the runlist says about its channels, its doorbell, and its
-    /// PBDMA. What it says about a second one ends nothing.
+    /// PBDMA. What it says about a second one ends nothing. Nor does the
+    /// graphics engine's runlist, whose channel table must be another one: if it
+    /// does not answer, that is the first.
     pub fn new(
         engine: CopyEngine,
-        channels: u32,
-        doorbell: u32,
-        pbdma: u32,
+        [channels, doorbell, pbdma]: [u32; 3],
         other: Option<u32>,
+        of_graphics: Option<u32>,
     ) -> Result<Self, Failure> {
         let wrong = |register, value| {
             Err(Failure::Runlist(
@@ -326,8 +330,8 @@ impl Host {
                 "that is not what we have registers for",
             ))
         };
-        // The first table is the graphics engine's.
-        let table = channel_table(channels).filter(|number| *number != 0);
+        let not_ours = of_graphics.and_then(channel_table).unwrap_or(0);
+        let table = channel_table(channels).filter(|number| *number != not_ours);
         let Some(table) = table else {
             return wrong(regs::RUNLIST_CHANNELS, channels);
         };
@@ -344,11 +348,16 @@ impl Host {
             pbdma: first,
             other: other.and_then(pbdma_number).filter(|other| *other != first),
             table,
+            // As many as there are runlists, one after the other.
+            expected: (1..regs::RUNLISTS).contains(&table),
         })
     }
 
     pub const fn engine(&self) -> &CopyEngine {
         &self.engine
+    }
+    pub const fn is_expected(&self) -> bool {
+        self.expected
     }
     pub const fn doorbell(&self) -> u32 {
         self.doorbell

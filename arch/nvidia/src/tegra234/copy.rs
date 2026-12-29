@@ -19,7 +19,7 @@
 //! after it, and gives the temperature monitor its turns.
 //!
 //! A register that only tells more never ends the step when it does not
-//! answer: see [`Step::ask`].
+//! answer: see `copy_ask.rs`.
 
 use core::fmt;
 
@@ -29,11 +29,10 @@ use super::channel::{build, Contents, What};
 use super::channel_walk::CheckedChannel;
 use super::commands::Form;
 use super::copy_report::{Explained, Reached};
-use super::devices::{Devices, Host};
+use super::devices::{one, only_to_read, Devices, Host};
 use super::pmu::Pmu;
-use super::prepare::{no_ring_fault, refused};
 use super::programs::{check_clocks, Running};
-use super::regs::{self, Register};
+use super::regs::{self, Register, Unit};
 use super::steps::{Board, End, Failure, Going, STATE_UNKNOWN};
 
 const STEP_6_MS: u64 = 10_000;
@@ -43,7 +42,7 @@ const SERVE_US: u64 = 10_000;
 /// what may have gone wrong.
 const MARK_ROUND_US: u64 = 100;
 const LOOKS_PER_TROUBLE: u32 = 10;
-const ROUND_US: u64 = 100;
+pub(super) const ROUND_US: u64 = 100;
 
 /// The three questions, one in a boot. The person at the board chooses by a
 /// file.
@@ -135,23 +134,26 @@ pub(super) struct Step<'a, 'b, B: Board> {
     pub reached: Reached,
     pub host: Option<Host>,
     pub memory: Option<CheckedChannel>,
-    silent: [Option<Register>; MOST_SILENT],
+    pub silent: [Option<Register>; MOST_SILENT],
     /// Since when every look has found the PMU closed.
     closed_at: Option<u64>,
     /// Errors of the fault buffers that were there before.
     old_faults: u32,
+    /// Events of the runlist's second PBDMA that were there before, or were
+    /// told.
+    old_second: u32,
     /// How long the submit and the two marks took, and the stop.
     took: [u64; 4],
 }
 
 /// How a wait ended.
-struct Ended<T> {
+pub(super) struct Ended<T> {
     /// None: it did not come.
-    found: Option<T>,
+    pub found: Option<T>,
     /// Microseconds.
-    took: u64,
+    pub took: u64,
     /// It came, but only after the limit.
-    late: bool,
+    pub late: bool,
 }
 
 pub(super) fn copy<B: Board>(
@@ -175,6 +177,7 @@ pub(super) fn copy<B: Board>(
         silent: [None; MOST_SILENT],
         closed_at: None,
         old_faults: 0,
+        old_second: 0,
         took: [0; 4],
     };
     let mut result = step.run(choice);
@@ -242,7 +245,7 @@ impl<B: Board> Step<'_, '_, B> {
 
     /// Look again and again, and look after the PMU between. After the limit
     /// there is one more look, so that what came late is told as such.
-    fn wait<T>(
+    pub fn wait<T>(
         &mut self,
         limit_ms: u64,
         mut look: impl FnMut(&mut Self) -> Result<Option<T>, Failure>,
@@ -266,46 +269,6 @@ impl<B: Board> Step<'_, '_, B> {
         }
     }
 
-    pub fn is_silent(&self, register: Register) -> bool {
-        self.silent.contains(&Some(register))
-    }
-
-    /// Read a register that the step can do without. None if it gives an error
-    /// answer: that is told, the error flag that it may leave is cleared, and it
-    /// is not asked again.
-    pub fn ask(&mut self, register: Register) -> Result<Option<u32>, Failure> {
-        if self.is_silent(register) {
-            return Ok(None);
-        }
-        let value = self.window.read_unjudged(register)?;
-        if answered(register, value).is_ok() {
-            return Ok(Some(value));
-        }
-        if let Some(free) = self.silent.iter_mut().find(|place| place.is_none()) {
-            *free = Some(register);
-        }
-        self.going.tell(format_args!(
-            "NOTE: {} at {:#08x} does not answer, it reads {value:#010x}. Not asked again",
-            register.name(),
-            register.offset()
-        ));
-        no_ring_fault(refused(self.window, self.going, &[])?)?;
-        Ok(None)
-    }
-
-    /// Read registers that only tell more, and print them.
-    fn tell(&mut self, registers: &[Register]) -> Result<(), Failure> {
-        // Now a flag that comes is ours.
-        self.pmu.settle(self.window, self.going)?;
-        for register in registers {
-            if let Some(value) = self.ask(*register)? {
-                self.going
-                    .tell(format_args!("{}", Explained(*register, value)));
-            }
-        }
-        Ok(())
-    }
-
     fn host(&self) -> Result<&Host, Failure> {
         self.host.as_ref().ok_or(NO_HOST)
     }
@@ -321,6 +284,8 @@ impl<B: Board> Step<'_, '_, B> {
     /// Everything before the first write. Nothing is asked of the copy
     /// engines: they are in reset.
     fn look(&mut self) -> Result<u32, Failure> {
+        // A flag from before is not ours to clear.
+        self.pmu.settle(self.window, self.going)?;
         let devices = Devices::read(self.window, self.going)?;
         self.going
             .tell(format_args!("device table: {} rows", devices.rows));
@@ -355,8 +320,23 @@ impl<B: Board> Step<'_, '_, B> {
         let doorbell = self.need(engine.runlist(regs::RUNLIST_DOORBELL))?;
         let pbdma = self.need(engine.runlist(regs::RUNLIST_PBDMA))?;
         let second = self.ask(engine.runlist(regs::RUNLIST_PBDMA_2))?;
-        let host = Host::new(engine, channels, doorbell, pbdma, second)?;
+        let of_graphics = match devices.graphics_runlist() {
+            Some(number) => {
+                let theirs = one(regs::RUNLIST_CHANNELS, number);
+                let part = only_to_read(Unit::Runlist, theirs, regs::REGISTER_BYTES);
+                self.window.may_only_read(part);
+                self.ask(theirs)?
+            }
+            None => None,
+        };
+        let host = Host::new(engine, [channels, doorbell, pbdma], second, of_graphics)?;
         self.going.tell(format_args!("{host}"));
+        if !host.is_expected() {
+            self.going.tell(format_args!(
+                "NOTE: this runlist's channel table is at a place that we did not expect. The \
+                 chip says so itself, so it is taken"
+            ));
+        }
         self.window.may_use_host(&host);
 
         let idle: [(Register, u32, &'static str); 5] = [
@@ -439,7 +419,7 @@ impl<B: Board> Step<'_, '_, B> {
         self.going.next(format_args!(
             "read the copy engine, {:#08x} and from {:#08x}",
             regs::COPY_PARTS.offset(),
-            host.copy(regs::COPY_INSTANCE).offset()
+            host.copy(regs::COPY_STATUS).offset()
         ))?;
         let [bound, events, options] =
             [regs::COPY_BOUND, regs::COPY_EVENTS, regs::COPY_OPTIONS].map(|r| host.copy(r));
@@ -471,15 +451,17 @@ impl<B: Board> Step<'_, '_, B> {
                 .tell(format_args!("{}", Explained(options, value)));
             if value & regs::COPY_BARRIERS == 0 {
                 let wanted = value | regs::COPY_BARRIERS;
-                self.window.write_quietly(options, wanted)?;
-                let barriers = regs::COPY_BARRIERS;
-                self.window.must_read(options, barriers, barriers)?;
+                self.put(options, wanted)?;
+                self.see(options, regs::COPY_BARRIERS, regs::COPY_BARRIERS)?;
             }
         }
         self.prepare_runlist()
     }
 
     /// Clear what is left over, and set what all drivers set.
+    ///
+    /// None of these registers has answered on our board before, and what they
+    /// read decides nothing: without an answer they are written all the same.
     fn prepare_runlist(&mut self) -> Result<(), Failure> {
         self.serve()?;
         let host = self.host.as_ref().ok_or(NO_HOST)?;
@@ -502,32 +484,57 @@ impl<B: Board> Step<'_, '_, B> {
         self.pmu.settle(self.window, self.going)?;
         self.clear_faults()?;
         let bits = regs::RUNLIST_PERMIT_ALL;
-        let value = self.window.read_quietly(permit)? | bits;
-        self.window.write_quietly(permit, value)?;
-        self.window.must_read(permit, bits, bits)?;
-        self.window
-            .write_quietly(write_back, regs::WRITE_BACK_100_US)?;
-        self.window
-            .must_read(write_back, u32::MAX, regs::WRITE_BACK_100_US)?;
+        let value = self.ask(permit)?.unwrap_or(0) | bits;
+        self.put(permit, value)?;
+        self.see(permit, bits, bits)?;
+        self.tell(&[write_back])?;
+        self.put(write_back, regs::WRITE_BACK_100_US)?;
+        self.see(write_back, u32::MAX, regs::WRITE_BACK_100_US)?;
         for (register, errors) in [
             (of_pbdma[0], u32::MAX),
             (of_pbdma[1], u32::MAX),
             (events, regs::RUNLIST_ERRORS),
         ] {
-            let value = self.window.read_quietly(register)?;
-            if value != 0 {
-                self.going
-                    .tell(format_args!("cleared: {}", Explained(register, value)));
-                self.window.write_quietly(register, value)?;
-                self.window.must_read(register, errors, 0)?;
+            match self.ask(register)? {
+                Some(0) => {}
+                Some(value) => {
+                    self.going
+                        .tell(format_args!("cleared: {}", Explained(register, value)));
+                    self.put(register, value)?;
+                    self.see(register, errors, 0)?;
+                }
+                // Whatever may be there: each bit is cleared by writing it.
+                None => self.put(register, u32::MAX)?,
             }
         }
-        if self.window.read_quietly(channel)? != 0 {
-            self.window.write_quietly(channel, regs::CHANNEL_CLEAR)?;
-            self.window.must_read(channel, regs::CHANNEL_IN_USE, 0)?;
+        self.second_pbdma()?;
+        if self.read(channel)? != 0 {
+            self.put(channel, regs::CHANNEL_CLEAR)?;
+            self.becomes(channel, regs::CHANNEL_IN_USE, 0)?;
         }
         // A refused write in here: no channel.
         self.pmu.settle(self.window, self.going)
+    }
+
+    /// Events of the runlist's second PBDMA show in the runlist's, too. It gets
+    /// nothing of ours, and we may not clear them: they are told, and count as
+    /// nothing.
+    fn second_pbdma(&mut self) -> Result<(), Failure> {
+        let host = self.host()?;
+        let events = host.runlist(regs::RUNLIST_EVENTS);
+        let of_second = [regs::PBDMA_EVENTS_0, regs::PBDMA_EVENTS_1].map(|r| host.other_pbdma(r));
+        let now = self.ask(events)?.unwrap_or(0) & regs::RUNLIST_SECOND_PBDMA;
+        if now & !self.old_second != 0 {
+            self.old_second |= now;
+            self.going.tell(format_args!(
+                "NOTE: events of the second PBDMA, which gets nothing of ours: {}",
+                Explained(events, now)
+            ));
+            for register in of_second.into_iter().flatten() {
+                self.tell(&[register])?;
+            }
+        }
+        Ok(())
     }
 
     /// Clear old memory faults, so that a new one shows.
@@ -541,8 +548,8 @@ impl<B: Board> Step<'_, '_, B> {
                 "NOTE: an old memory fault, cleared: {}",
                 Explained(regs::FAULT_STATE, state)
             ));
-            self.window.write_quietly(regs::FAULT_CLEAR, old)?;
-            self.window.must_read(regs::FAULT_CLEAR, old, 0)?;
+            self.put(regs::FAULT_CLEAR, old)?;
+            self.see(regs::FAULT_CLEAR, old, 0)?;
         }
         // Nobody can clear these, and there is no fault buffer.
         self.old_faults = state & regs::FAULT_BUFFER_ERRORS;
@@ -600,25 +607,28 @@ impl<B: Board> Step<'_, '_, B> {
         let (unit, limit) = (regs::MMU_STATE, regs::MMU_MS);
         for of_bar2 in [false, true] {
             let room = |value| value & regs::MMU_ROOM != 0;
-            acr::wait(self.window, self.going, unit, room, limit)?;
+            self.until(unit, limit, room)?;
             self.going.check()?;
             self.window.forget_channel_tables(&memory, of_bar2)?;
             let done = |value| value & regs::MMU_DONE != 0;
-            acr::wait(self.window, self.going, unit, done, limit)?;
+            let (took, late) = self.until(unit, limit, done)?;
+            self.going.tell(format_args!(
+                "old page tables are forgotten after {took} us{}",
+                if late { ", LATE" } else { "" }
+            ));
         }
         self.serve()?;
         self.going.next(format_args!(
             "write {:#08x}: where BAR2's instance block is",
             regs::BAR2_BLOCK.offset()
         ))?;
-        self.window.bind_bar2(&memory)?;
-        self.window.wait_quietly(
-            regs::BAR_STATE,
-            (regs::BAR2_BUSY, 0),
-            regs::BAR2_ROUNDS,
-            ROUND_US,
-            self.going,
-        )?;
+        self.tell(&[regs::BAR2_BLOCK])?;
+        let value = self.window.bind_bar2(&memory)?;
+        self.was_put(regs::BAR2_BLOCK, value)?;
+        self.see(regs::BAR2_BLOCK, u32::MAX, value)?;
+        self.until(regs::BAR_STATE, regs::BAR2_MS, |value| {
+            value & regs::BAR2_BUSY == 0
+        })?;
         self.memory = Some(memory);
         self.pmu.settle(self.window, self.going)
     }
@@ -639,46 +649,44 @@ impl<B: Board> Step<'_, '_, B> {
              channel",
             host.runlist(regs::RUNLIST_SUBMIT).offset()
         ))?;
+        self.reached = Reached::Submit;
+        self.window.name_runlist(host, memory)?;
+        // Not with an address that may not have got there.
+        self.pmu.settle(self.window, self.going)?;
+        let submitted = self.window.submit(once, host)?;
         self.reached = Reached::Submitted;
-        let submitted = self.window.submit(once, host, memory)?;
         self.took[0] = self.until_submitted(state)?;
         let (events, more) = {
             let host = self.host()?;
             let events = host.runlist(regs::RUNLIST_EVENTS);
             (events, host.runlist(regs::RUNLIST_STATE))
         };
-        let value = self.window.read_quietly(events)?;
-        if value >> regs::RUNLIST_BAD_GROUP_BIT & 1 == 1 {
-            return Err(Failure::Event(events, value));
+        match self.ask(events)? {
+            Some(value) if value >> regs::RUNLIST_BAD_GROUP_BIT & 1 == 1 => {
+                return Err(Failure::Event(events, value));
+            }
+            _ => {}
         }
         self.tell(&[more])?;
         self.going.next(format_args!(
             "enable the channel: write {:#08x}",
             channel.offset()
         ))?;
-        self.window.write_quietly(channel, regs::CHANNEL_ENABLE)?;
-        let enabled = regs::CHANNEL_ENABLED;
-        self.window.must_read(channel, enabled, enabled)?;
-        self.pmu.settle(self.window, self.going)?;
+        self.put(channel, regs::CHANNEL_ENABLE)?;
+        self.becomes(channel, regs::CHANNEL_ENABLED, regs::CHANNEL_ENABLED)?;
         Ok(submitted)
     }
 
     fn until_submitted(&mut self, state: Register) -> Result<u64, Failure> {
-        let mut last = None;
-        let ended = self.wait(regs::SUBMIT_MS, |step| {
-            // An error answer means "not yet", and no bit of it is looked at.
-            let value = step.window.read_unjudged(state)?;
-            last = answered(state, value).ok();
-            Ok(last.filter(|value| value >> regs::SUBMIT_PENDING_BIT & 1 == 0))
-        })?;
-        if ended.found.is_none() || ended.late {
+        let done = |value: u32| value >> regs::SUBMIT_PENDING_BIT & 1 == 0;
+        let (took, late) = self.until(state, regs::SUBMIT_MS, done)?;
+        if late {
+            let last = self.window.read_quietly(state).ok();
             return Err(Failure::NeverThere(state, last, regs::SUBMIT_MS));
         }
-        self.going.tell(format_args!(
-            "the GPU has taken the list after {} us",
-            ended.took
-        ));
-        Ok(ended.took)
+        self.going
+            .tell(format_args!("the GPU has taken the list after {took} us"));
+        Ok(took)
     }
 
     /// What may have gone wrong while the channel runs. Only real answers
@@ -699,6 +707,9 @@ impl<B: Board> Step<'_, '_, B> {
                 1 << regs::ENGINE_FAULTED_BIT,
             ),
         ];
+        // A flag from before says that a write was refused, and `ask` would
+        // clear it. An event says more, so it goes first.
+        let before = self.pmu.settle(self.window, self.going);
         for (register, errors) in all {
             match self.ask(register)? {
                 Some(value) if value & errors != 0 => {
@@ -707,7 +718,7 @@ impl<B: Board> Step<'_, '_, B> {
                 _ => {}
             }
         }
-        Ok(())
+        before
     }
 
     /// Fill the ring by one entry, ring the doorbell, and wait for the mark
@@ -804,7 +815,9 @@ impl<B: Board> Step<'_, '_, B> {
             regs::STATE_LOADED | regs::STATE_SAVING => !now,
             regs::STATE_LOADING => !next,
             regs::STATE_SWITCHING => !is_engine && !now && !next,
-            _ => true,
+            regs::STATE_EMPTY => true,
+            // No state that we know, so it may have our group.
+            _ => false,
         }
     }
 
@@ -825,22 +838,24 @@ impl<B: Board> Step<'_, '_, B> {
             channel.offset(),
             preempt.offset()
         ))?;
-        self.window.write_quietly(channel, regs::CHANNEL_DISABLE)?;
-        self.window.must_read(channel, regs::CHANNEL_ENABLED, 0)?;
-        self.window.write_quietly(preempt, regs::PREEMPT_GROUP)?;
+        self.put(channel, regs::CHANNEL_DISABLE)?;
+        self.becomes(channel, regs::CHANNEL_ENABLED, 0)?;
+        self.put(preempt, regs::PREEMPT_GROUP)?;
         let mut event = None;
         let mut last = [None; 2];
+        let mut errors = [0; 2];
         let ended = self.wait(regs::PREEMPT_MS, |step| {
             let mut gone = true;
-            for ((register, is_engine), last) in status.into_iter().zip(&mut last) {
+            let each = status.into_iter().zip(&mut last).zip(&mut errors);
+            for (((register, is_engine), last), errors) in each {
                 let value = step.window.read_unjudged(register)?;
                 *last = answered(register, value).ok();
+                *errors += u32::from(last.is_none());
                 gone &= last.is_some_and(|value| Self::is_gone(value, is_engine));
             }
             for register in events {
                 // One that waits keeps the PBDMA from letting go.
-                let value = step.window.read_unjudged(register)?;
-                if value != 0 && answered(register, value).is_ok() {
+                if let Some(value) = step.ask(register)?.filter(|value| *value != 0) {
                     event = event.or(Some((register, value)));
                     step.window.write_quietly(register, value)?;
                 }
@@ -854,13 +869,20 @@ impl<B: Board> Step<'_, '_, B> {
         if let Some((register, value)) = event {
             return Err(Failure::Event(register, value));
         }
+        for ((register, _), errors) in status.into_iter().zip(errors) {
+            self.forgive(register, errors)?;
+        }
         self.going
             .tell(format_args!("the channel is off after {} us", ended.took));
-        let value = self.window.read_quietly(channel)?;
+        let value = self.read(channel)?;
         self.going
             .tell(format_args!("{}", Explained(channel, value)));
-        self.window.write_quietly(channel, regs::CHANNEL_CLEAR)?;
-        self.window.must_read(channel, regs::CHANNEL_IN_USE, 0)?;
+        if value & (regs::CHANNEL_PBDMA_FAULTED | regs::CHANNEL_ENGINE_FAULTED) != 0 {
+            // It would be gone with the next write.
+            return Err(Failure::Event(channel, value));
+        }
+        self.put(channel, regs::CHANNEL_CLEAR)?;
+        self.becomes(channel, regs::CHANNEL_IN_USE, 0)?;
         let host = self.host.as_ref().ok_or(NO_HOST)?;
         self.going.next(format_args!(
             "submit an empty runlist: write {:#08x}",
@@ -952,7 +974,6 @@ impl<B: Board> Step<'_, '_, B> {
 
     /// The last looks, and the answer.
     fn finish(&mut self, choice: Choice) -> Result<(), Failure> {
-        self.serve()?;
         let result = self.last_looks();
         if let Err(why) = result {
             self.report(why);
@@ -968,8 +989,24 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(())
     }
 
+    /// Whatever they find, there is a report.
     fn last_looks(&mut self) -> Result<(), Failure> {
+        self.serve()?;
         self.trouble()?;
+        self.second_pbdma()?;
+        let host = self.host()?;
+        let refused = 1 << regs::RUNLIST_REFUSED_BIT;
+        for (register, bits) in [
+            (host.runlist(regs::RUNLIST_STATE), refused),
+            (host.copy(regs::COPY_ERROR), regs::COPY_ERROR_MASK),
+        ] {
+            if let Some(value) = self.ask(register)?.filter(|value| value & bits != 0) {
+                self.going.tell(format_args!(
+                    "NOTE: AN ERROR WITHOUT AN EVENT, look at it before the next boot: {}",
+                    Explained(register, value)
+                ));
+            }
+        }
         self.pmu.settle(self.window, self.going)?;
         check_clocks(self.going)
     }

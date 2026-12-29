@@ -111,6 +111,14 @@ pub struct Copy {
     pub stays: Vec<(u32, u32)>,
     /// Writes to these leave an error flag.
     pub refuse: Vec<u32>,
+    /// Registers that do not answer any more once they were written.
+    pub mute: Vec<u32>,
+    /// Where the table of our channel is.
+    pub table: u32,
+    /// How long bits that follow other registers still show what was before.
+    pub lag: After,
+    cleared: Option<u64>,
+    quiet: BTreeMap<u32, u64>,
     written: Vec<u32>,
     /// How often 0x600 reads wrong after a write.
     pub engines_late: u32,
@@ -204,6 +212,11 @@ impl Copy {
             after_submit: Vec::new(),
             stays: Vec::new(),
             refuse: Vec::new(),
+            mute: Vec::new(),
+            table: 0xc2_6000,
+            lag: 200,
+            cleared: None,
+            quiet: BTreeMap::new(),
             written: Vec::new(),
             engines_late: 2,
             engines_stuck: 0,
@@ -249,6 +262,10 @@ impl Copy {
 
     /// What a register reads instead of what a good chip says.
     fn instead(&mut self, offset: u32) -> Option<u32> {
+        if self.mute.contains(&offset) && self.written.contains(&offset) {
+            self.refused = true;
+            return Some(0xbadf_5040);
+        }
         let after = self
             .after_submit
             .iter()
@@ -621,16 +638,37 @@ impl Copy {
         value ^ (engines ^ value) & self.engines_stuck
     }
 
+    /// Our channel, wherever its table is.
+    const fn place(&self, offset: u32) -> u32 {
+        if offset == self.table + 4 {
+            C
+        } else {
+            offset
+        }
+    }
+
+    /// Whether an event of this PBDMA waits, or shows although it is gone.
+    fn waits(&self, first: u32) -> bool {
+        [first + 0x108, first + 0x148].iter().any(|event| {
+            self.raised.get(event).is_some_and(|bits| *bits != 0)
+                || self
+                    .quiet
+                    .get(event)
+                    .is_some_and(|at| self.now - at < self.lag)
+        })
+    }
+
     /// A register, or `None` if it is none of these.
     pub fn read(&mut self, offset: u32, now: u64) -> Option<u32> {
         self.go_on(now);
+        let offset = self.place(offset);
         if let Some(value) = self.instead(offset) {
             return Some(value);
         }
         let known = matches!(
             offset,
             0x2_2444 | 0x10_0c80 | 0x10_0e4c..0x10_0e64 | 0x1710 | 0x1714
-                | 0x4_0000..0x4_3000 | 0xc0_0000..0xc3_0000 | 0x10_4000..0x10_5000
+                | 0x4_0000..0x4_3000 | 0xc0_0000..0xd0_0000 | 0x10_4000..0x10_5000
         );
         if !known {
             return None;
@@ -663,6 +701,9 @@ impl Copy {
                 assert_eq!(self.reset, Reset::Out, "CHIP STOPS: {offset:#x} in reset");
                 match offset {
                     0x10_4028 => 0x30,
+                    // Four parts for nobody, then two for engines 2 and 3.
+                    0x10_4100..0x10_4110 => 0xf,
+                    0x10_4110 | 0x10_4114 => (offset - 0x10_4110) / 4 + 2,
                     _ if offset == CE + 0x14 => kept(0),
                     _ if offset == CE + 0x1c => {
                         let asked = kept(0);
@@ -674,11 +715,12 @@ impl Copy {
             }
             C => {
                 let on = u32::from(!gone(0)) << 6 | u32::from(!gone(1)) << 7;
-                u32::from(self.enabled) << 1 | on | raised
+                let still = self.cleared.is_some_and(|at| self.now - at < self.lag);
+                u32::from(self.enabled) << 1 | on | raised | 0xc8 * u32::from(still)
             }
             _ if (L..L + 0x400).contains(&offset) => match offset - L {
                 0x00 => 0x400,
-                0x04 => 0xc2_600b,
+                0x04 => self.table | 0xb,
                 0x08 => 0x12_0000,
                 0x10 => 0x8004_2004,
                 0x14 => 0x8004_2805,
@@ -690,8 +732,8 @@ impl Copy {
                     u32::from(pending) << 15 | 2
                 }
                 0x100 => {
-                    let tree = self.raised.get(&(P + 0x108)).is_some_and(|bits| *bits != 0);
-                    raised | u32::from(tree) << 16
+                    let [first, second] = [P, P2].map(|of| u32::from(self.waits(of)));
+                    raised | first << 16 | second << 17
                 }
                 0x200 => of_group(1) | raised,
                 0x28 | 0x94 | 0x98 | 0x300 => kept(0),
@@ -709,7 +751,9 @@ impl Copy {
                 }
                 _ => raised,
             },
-            _ if (P2..P2 + 0x800).contains(&offset) => 0,
+            _ if (P2..P2 + 0x800).contains(&offset) => raised,
+            // The graphics engine's table.
+            0xc0_0004 => 0xc2_000b,
             _ => panic!("{offset:#x} is not of our runlist"),
         };
         Some(value ^ stays)
@@ -722,6 +766,7 @@ impl Copy {
     /// Returns whether this register is one of these.
     pub fn write(&mut self, offset: u32, value: u32, now: u64) -> bool {
         self.go_on(now);
+        let offset = self.place(offset);
         self.refused |= self.refuse.contains(&offset);
         self.written.push(offset);
         let is_context = |register: u32, bits: u32| register == P + 0x148 && bits >> 31 == 1;
@@ -782,6 +827,9 @@ impl Copy {
             _ if (P..P + 0x800).contains(&offset) => match offset - P {
                 0x108 | 0x148 => {
                     let comes_back = is_context(offset, value) && self.context.is_some();
+                    if self.raised.get(&offset).is_some_and(|bits| *bits != 0) {
+                        self.quiet.insert(offset, now);
+                    }
                     *self.raised.entry(offset).or_default() &= !value;
                     if comes_back {
                         *self.raised.entry(offset).or_default() |= 1 << 31;
@@ -807,7 +855,7 @@ impl Copy {
                 }
                 _ => panic!("{offset:#x} := {value:#x}"),
             },
-            0x4_0000..0x4_3000 | 0xc0_0000..0xc3_0000 | 0x10_4000..0x10_5000 => {
+            0x4_0000..0x4_3000 | 0xc0_0000..0xd0_0000 | 0x10_4000..0x10_5000 => {
                 panic!("{offset:#x} := {value:#x} is not ours")
             }
             _ => return false,
@@ -831,6 +879,7 @@ impl Copy {
                 let is_off = self.submits.is_empty() || self.left == [true; 2];
                 assert!(is_off && !self.enabled, "the channel is still in use");
                 self.raised.remove(&C);
+                self.cleared = Some(self.now);
             }
             _ => panic!("channel 1 := {value:#x}"),
         }

@@ -151,6 +151,8 @@ pub struct Chip {
     kept: Vec<(u32, u32)>,
     /// This read, counted from the first of all, gives this value.
     pub bad_read: Option<(usize, u32)>,
+    /// And that it leaves an error flag.
+    pub bad_read_is_noted: bool,
     pub reads: usize,
     /// With the files of step 4.
     pub gsp: Option<Gsp>,
@@ -642,6 +644,7 @@ impl Registers for Gpu {
             chip.posted[2] |= 4;
         }
         if let Some((_, value)) = chip.bad_read.filter(|(at, _)| *at == chip.reads) {
+            chip.posted[2] |= 4 * u32::from(chip.bad_read_is_noted);
             return value;
         }
         if let Some((_, value)) = chip.kept.iter().rev().find(|(o, _)| *o == offset) {
@@ -753,6 +756,7 @@ impl Orin {
             keeps_wrong: Vec::new(),
             kept: Vec::new(),
             bad_read: None,
+            bad_read_is_noted: false,
             reads: 0,
             gsp: None,
             pmu: None,

@@ -467,6 +467,10 @@ smallaios_kernel::sourced! {
     /// [`ENGINES_SWITCH`] has so many bits.
     ENGINES_BITS: u32 = 32;
     ENGINES_ROUNDS: u32 = 100;
+    /// For a status that the chip works out itself.
+    STATUS_ROUNDS: u32 = 10;
+    REGISTER_BYTES: u32 = 4;
+    COPY_MAPS: u32 = 6;
     /// The bits of [`COPY_PARTS`] that we have a method buffer for.
     COPY_PARTS_MOST: u32 = 9;
     /// In [`COPY_OPTIONS`], and in [`COPY_CONTROL`]: hold, and it does.
@@ -481,6 +485,7 @@ smallaios_kernel::sourced! {
     RUNLISTS: u32 = 4;
     RUNLIST_STRIDE: u32 = 0x400;
     CHANNEL_TABLE_BYTES: u32 = 0x2000;
+    CHANNEL_TABLES: u32 = 64;
     CHANNEL_BYTES: u32 = 4;
     PBDMAS: u32 = 6;
     PBDMA_STRIDE: u32 = 0x800;
@@ -511,8 +516,9 @@ smallaios_kernel::sourced! {
     PREEMPT_GROUP: u32 = 0x100_0001;
     PREEMPT_ALL: u32 = 0;
     /// In [`RUNLIST_EVENTS`]: a switch took too long, a bad group, events of
-    /// the two PBDMAs. In [`RUNLIST_STATE`]: a list could not be fetched.
-    RUNLIST_ERRORS: u32 = 0xf_1007;
+    /// the first PBDMA, which is ours; those of the second. In [`RUNLIST_STATE`]: a list could not be fetched.
+    RUNLIST_ERRORS: u32 = 0x5_1007;
+    RUNLIST_SECOND_PBDMA: u32 = 0xa_0000;
     RUNLIST_BAD_GROUP_BIT: u32 = 12;
     RUNLIST_REFUSED_BIT: u32 = 13;
     /// In [`ENGINE_STATUS`]: it had a fault. There and in [`PBDMA_SCHEDULE`]:
@@ -520,6 +526,7 @@ smallaios_kernel::sourced! {
     ENGINE_FAULTED_BIT: u32 = 30;
     STATE_SHIFT: u32 = 13;
     STATE_MASK: u32 = 7;
+    STATE_EMPTY: u32 = 0;
     STATE_LOADED: u32 = 1;
     STATE_SAVING: u32 = 5;
     STATE_LOADING: u32 = 6;
@@ -552,7 +559,7 @@ smallaios_kernel::sourced! {
     /// For [`BAR2_BLOCK`], and in [`BAR_STATE`]: it still works on it.
     BAR2_FORM: u32 = 0xb000_0000;
     BAR2_BUSY: u32 = 0xc;
-    BAR2_ROUNDS: u32 = 100;
+    BAR2_MS: u64 = 10;
     /// In [`FAULT_STATE`]: errors of the fault buffers, and what can be cleared,
     /// which has the faults that nobody could record. A fault's kind in
     /// [`FAULT_INFO`].
@@ -1127,7 +1134,7 @@ registers! {
     RUNLIST_EVENTS: Runlist, Both, "runlist events" = 0xc00100, RUNLISTS, RUNLIST_STRIDE;
     RUNLIST_PERMIT: Runlist, Both, "runlist permits" = 0xc00300, RUNLISTS, RUNLIST_STRIDE;
     ENGINE_STATUS: Runlist, Read, "state of the runlist's engine" = 0xc00200, RUNLISTS, RUNLIST_STRIDE;
-    CHANNEL_1: Channels, Both, "channel 1" = 0xc20004, RUNLISTS, CHANNEL_TABLE_BYTES;
+    CHANNEL_1: Channels, Both, "channel 1" = 0xc20004, CHANNEL_TABLES, CHANNEL_TABLE_BYTES;
     PBDMA_EVENTS_0: Pbdma, Both, "PBDMA events 0" = 0x040108, PBDMAS, PBDMA_STRIDE;
     PBDMA_EVENTS_1: Pbdma, Both, "PBDMA events 1" = 0x040148, PBDMAS, PBDMA_STRIDE;
     PBDMA_SCHEDULE: Pbdma, Read, "PBDMA schedule state" = 0x04015c, PBDMAS, PBDMA_STRIDE;
@@ -1143,7 +1150,8 @@ registers! {
     COPY_BOUND: CopyEngine, Read, "copy engine bound" = 0x104404, COPY_ENGINES, COPY_STRIDE;
     COPY_EVENTS: CopyEngine, Read, "copy engine events" = 0x104410, COPY_ENGINES, COPY_STRIDE;
     COPY_ERROR: CopyEngine, Read, "copy engine launch error" = 0x104418, COPY_ENGINES, COPY_STRIDE;
-    COPY_INSTANCE: CopyEngine, Read, "copy engine instance" = 0x104400, COPY_ENGINES, COPY_STRIDE;
+    COPY_MAP: Engines, Read, "copy engine of this part" = 0x104100, COPY_MAPS, REGISTER_BYTES;
+    COPY_STATUS: CopyEngine, Read, "copy engine status" = 0x104400, COPY_ENGINES, COPY_STRIDE;
     RUNLIST_CONFIG: Runlist, Read, "runlist configuration" = 0xc00000, RUNLISTS, RUNLIST_STRIDE;
     RUNLIST_PBDMA_2: Runlist, Read, "runlist's second PBDMA" = 0xc00014, RUNLISTS, RUNLIST_STRIDE;
     RUNLIST_GATING: Runlist, Read, "runlist clock gating" = 0xc00050, RUNLISTS, RUNLIST_STRIDE;
@@ -1475,7 +1483,8 @@ pub const STEP_6: &[Register] = &[
     COPY_BOUND,
     COPY_EVENTS,
     COPY_ERROR,
-    COPY_INSTANCE,
+    COPY_MAP,
+    COPY_STATUS,
     RUNLIST_CONFIG,
     RUNLIST_PBDMA_2,
     RUNLIST_GATING,
