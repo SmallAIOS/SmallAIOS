@@ -1,0 +1,376 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The GPU's own table of its devices, and which copy engine step 6 takes from
+//! it, with the runlist, the PBDMA and the channel table that belong to it.
+//!
+//! None of these numbers is known before a board has said them. So each is
+//! read and compared with what the register lists in `regs.rs` cover. One
+//! outside of that is no sign of a broken board: the lists must then be
+//! widened, after somebody has looked at the printed table.
+
+use core::fmt;
+
+use super::access::{Part, Window};
+use super::regs::{self, Register, Unit};
+use super::steps::{Board, Failure, Going};
+
+/// The rows of one device, zero where there is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Device {
+    pub rows: [u32; regs::DEVICE_ROWS_MOST as usize],
+    count: u32,
+}
+
+impl Device {
+    pub const fn kind(&self) -> u32 {
+        self.rows[0] >> regs::DEVICE_TYPE_SHIFT & regs::DEVICE_TYPE_MASK
+    }
+    pub const fn number(&self) -> u32 {
+        self.rows[0] >> regs::DEVICE_NUMBER_SHIFT & regs::DEVICE_NUMBER_MASK
+    }
+    pub const fn is_engine(&self) -> bool {
+        self.rows[1] >> regs::DEVICE_IS_ENGINE_BIT & 1 == 1
+    }
+    pub const fn reset(&self) -> u32 {
+        self.rows[1] & regs::DEVICE_RESET_MASK
+    }
+    /// Where the registers of its runlist begin.
+    const fn runlist(&self) -> u32 {
+        self.rows[2] & regs::DEVICE_RUNLIST_MASK
+    }
+    /// Its number on that runlist.
+    const fn place(&self) -> u32 {
+        self.rows[2] & regs::DEVICE_PLACE_MASK
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c] = self.rows;
+        write!(
+            f,
+            "type {}, number {}: {a:#010x} {b:#010x} {c:#010x}",
+            self.kind(),
+            self.number()
+        )?;
+        if self.is_engine() {
+            write!(
+                f,
+                ", engine, reset {}, runlist {:#x}, its engine {}",
+                self.reset(),
+                self.runlist(),
+                self.place()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Read the whole table. `each` gets every device. Returns the number of rows.
+pub(super) fn read_table<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+    mut each: impl FnMut(Device) -> Result<(), Failure>,
+) -> Result<u32, Failure> {
+    going.next(format_args!(
+        "read the device table, {:#08x} and from {:#08x}",
+        regs::DEVICE_TABLE.offset(),
+        regs::DEVICE_ROWS.offset()
+    ))?;
+    let table = window.read_quietly(regs::DEVICE_TABLE)?;
+    let rows = table >> regs::TABLE_ROWS_SHIFT;
+    if table & regs::TABLE_VERSION_MASK != regs::TABLE_VERSION
+        || !(1..=regs::TABLE_ROWS_MOST).contains(&rows)
+    {
+        return Err(Failure::DeviceTable(table));
+    }
+    let mut read = |index| {
+        let row = regs::DEVICE_ROWS.row(index);
+        window.read_quietly(row.ok_or(Failure::DeviceTable(table))?)
+    };
+    let mut index = 0;
+    while index < rows {
+        let first = read(index)?;
+        index += 1;
+        if first == 0 {
+            continue;
+        }
+        let mut device = Device {
+            rows: [first, 0, 0],
+            count: 1,
+        };
+        let mut last = first;
+        while last >> regs::ROW_MORE_BIT & 1 == 1 {
+            if index == rows {
+                return Err(Failure::DeviceRows("its last device is cut off"));
+            }
+            if device.count == regs::DEVICE_ROWS_MOST {
+                return Err(Failure::DeviceRows("a device has too many rows"));
+            }
+            last = read(index)?;
+            device.rows[device.count as usize] = last;
+            device.count += 1;
+            index += 1;
+        }
+        each(device)?;
+    }
+    Ok(rows)
+}
+
+/// How many devices we remember.
+const MOST: usize = 64;
+
+/// All devices of the table.
+pub(super) struct Devices {
+    all: [Option<Device>; MOST],
+    pub rows: u32,
+}
+
+impl Devices {
+    pub fn read<B: Board>(
+        window: &mut Window<B::Registers>,
+        going: &mut Going<'_, B>,
+    ) -> Result<Self, Failure> {
+        let mut all = [None; MOST];
+        let mut free = all.iter_mut();
+        let rows = read_table(window, going, |device| {
+            let place = free.next();
+            *place.ok_or(Failure::DeviceRows("it has too many devices"))? = Some(device);
+            Ok(())
+        })?;
+        Ok(Self { all, rows })
+    }
+
+    pub fn each(&self) -> impl Iterator<Item = &Device> {
+        self.all.iter().flatten()
+    }
+
+    pub fn copy_engines(&self) -> impl Iterator<Item = &Device> {
+        self.each()
+            .filter(|device| device.kind() == regs::DEVICE_COPY)
+    }
+
+    /// The bits of all copy engines in [`regs::ENGINES_SWITCH`].
+    pub fn copy_resets(&self) -> Result<u32, Failure> {
+        let mut bits = 0;
+        for device in self.copy_engines().filter(|device| device.is_engine()) {
+            let reset = device.reset();
+            if reset >= regs::ENGINES_BITS || reset == regs::GRAPHICS_RESET {
+                return Err(Failure::NoCopyEngine(
+                    "one of them has a reset number that cannot be right",
+                ));
+            }
+            bits |= 1 << reset;
+        }
+        Ok(bits)
+    }
+
+    /// The copy engine to use: the first one with a runlist of its own.
+    pub fn choose(&self) -> Result<CopyEngine, Failure> {
+        let fits = |device: &&Device| {
+            let shared = self
+                .each()
+                .filter(|other| other.is_engine() && other.runlist() == device.runlist());
+            device.is_engine()
+                && device.count == regs::DEVICE_ROWS_MOST
+                && (regs::COPY_FIRST..regs::COPY_ENGINES).contains(&device.number())
+                && device.place() == 0
+                && shared.count() == 1
+                && runlist_number(device.runlist()).is_some()
+        };
+        let found = self.copy_engines().filter(fits).min_by_key(|d| d.number());
+        let device = found.ok_or(Failure::NoCopyEngine(
+            "none has a runlist of its own that we have registers for",
+        ))?;
+        Ok(CopyEngine {
+            number: device.number(),
+            reset: device.reset(),
+            // It fits, so there is one.
+            runlist: runlist_number(device.runlist()).unwrap_or(0),
+        })
+    }
+}
+
+/// Which of the runlists this is that we have registers for.
+fn runlist_number(address: u32) -> Option<u32> {
+    (0..regs::RUNLISTS).find(|number| {
+        let first = regs::RUNLIST_CONFIG.row(*number);
+        first.is_some_and(|first| first.offset() == address)
+    })
+}
+
+/// The copy engine of step 6. Only the device table makes one.
+#[derive(Debug)]
+pub(super) struct CopyEngine {
+    number: u32,
+    reset: u32,
+    runlist: u32,
+}
+
+/// One register of several of a kind. The number is one of those there are.
+fn one(register: Register, number: u32) -> Register {
+    register.row(number).unwrap_or(register)
+}
+
+fn part(unit: Unit, first: Register, bytes: u32) -> Part {
+    Part {
+        unit,
+        start: first.offset(),
+        bytes,
+        write: true,
+    }
+}
+
+impl CopyEngine {
+    /// A register of its runlist, of its own.
+    pub fn runlist(&self, register: Register) -> Register {
+        one(register, self.runlist)
+    }
+    pub fn copy(&self, register: Register) -> Register {
+        one(register, self.number)
+    }
+    /// Its bit in [`regs::ENGINES_SWITCH`].
+    pub const fn bit(&self) -> u32 {
+        1 << self.reset
+    }
+
+    pub(super) fn runlist_part(&self) -> Part {
+        let first = self.runlist(regs::RUNLIST_CONFIG);
+        part(Unit::Runlist, first, regs::RUNLIST_STRIDE)
+    }
+    pub(super) fn part(&self) -> Part {
+        let first = self.copy(regs::COPY_INSTANCE);
+        part(Unit::CopyEngine, first, regs::COPY_STRIDE)
+    }
+}
+
+impl fmt::Display for CopyEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "copy engine {}, reset number {}, runlist at {:#x}",
+            self.number,
+            self.reset,
+            self.runlist(regs::RUNLIST_CONFIG).offset()
+        )
+    }
+}
+
+/// What stands between a runlist and its engine, by number.
+#[derive(Debug)]
+pub(super) struct Host {
+    engine: CopyEngine,
+    doorbell: u32,
+    pbdma: u32,
+    /// A second PBDMA, which never gets anything of ours.
+    other: Option<u32>,
+    table: u32,
+}
+
+/// The number of a PBDMA, if its address is the one that belongs to it.
+fn pbdma_number(value: u32) -> Option<u32> {
+    let number = value & regs::PBDMA_NUMBER_MASK;
+    let first = regs::PBDMA_PUT.row(number)?;
+    let valid = value >> regs::PBDMA_VALID_BIT & 1 == 1;
+    (valid && value & regs::PBDMA_ADDRESS_MASK == first.offset()).then_some(number)
+}
+
+impl Host {
+    /// From what the runlist says about its channels, its doorbell, and its
+    /// PBDMA. What it says about a second one ends nothing.
+    pub fn new(
+        engine: CopyEngine,
+        channels: u32,
+        doorbell: u32,
+        pbdma: u32,
+        other: Option<u32>,
+    ) -> Result<Self, Failure> {
+        let wrong = |register, value| {
+            Err(Failure::Runlist(
+                engine.runlist(register),
+                value,
+                "that is not what we have registers for",
+            ))
+        };
+        // The first table is the graphics engine's.
+        let table = (1..regs::RUNLISTS).find(|number| {
+            let first = regs::CHANNEL_1.row(*number);
+            let table = channels & !regs::CHANNELS_MASK;
+            first.is_some_and(|first| {
+                first.offset() == table + regs::CHANNEL_BYTES * regs::CHANNEL_NUMBER
+            })
+        });
+        let table = match table {
+            Some(table) if channels & regs::CHANNELS_MASK == regs::CHANNELS_2048 => table,
+            _ => return wrong(regs::RUNLIST_CHANNELS, channels),
+        };
+        let number = doorbell >> regs::DOORBELL_SHIFT;
+        if number >= regs::DOORBELL_END {
+            return wrong(regs::RUNLIST_DOORBELL, doorbell);
+        }
+        let Some(first) = pbdma_number(pbdma) else {
+            return wrong(regs::RUNLIST_PBDMA, pbdma);
+        };
+        Ok(Self {
+            engine,
+            doorbell: number,
+            pbdma: first,
+            other: other.and_then(pbdma_number).filter(|other| *other != first),
+            table,
+        })
+    }
+
+    pub const fn engine(&self) -> &CopyEngine {
+        &self.engine
+    }
+    pub const fn doorbell(&self) -> u32 {
+        self.doorbell
+    }
+    pub fn runlist(&self, register: Register) -> Register {
+        self.engine.runlist(register)
+    }
+    pub fn copy(&self, register: Register) -> Register {
+        self.engine.copy(register)
+    }
+    pub fn pbdma(&self, register: Register) -> Register {
+        one(register, self.pbdma)
+    }
+    /// The same of the second one, if there is one.
+    pub fn other_pbdma(&self, register: Register) -> Option<Register> {
+        self.other.and_then(|number| register.row(number))
+    }
+    pub fn channel(&self) -> Register {
+        one(regs::CHANNEL_1, self.table)
+    }
+
+    pub(super) fn parts(&self) -> [Option<Part>; 3] {
+        let of = |first| part(Unit::Pbdma, first, regs::PBDMA_STRIDE);
+        [
+            Some(of(self.pbdma(regs::PBDMA_PUT))),
+            self.other_pbdma(regs::PBDMA_PUT).map(|first| Part {
+                write: false,
+                ..of(first)
+            }),
+            Some(part(Unit::Channels, self.channel(), regs::CHANNEL_BYTES)),
+        ]
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}, doorbell number {}, PBDMA {} at {:#x}, channel 1 at {:#x}",
+            self.engine,
+            self.doorbell,
+            self.pbdma,
+            self.pbdma(regs::PBDMA_PUT).offset(),
+            self.channel().offset()
+        )?;
+        if let Some(other) = self.other {
+            write!(f, ", second PBDMA {other}")?;
+        }
+        Ok(())
+    }
+}

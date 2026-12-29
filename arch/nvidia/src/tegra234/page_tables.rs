@@ -152,6 +152,8 @@ impl Tables {
     /// it is already in these tables, so nobody can write through one address
     /// what is read-only at another.
     ///
+    /// Refused also if it asks to write memory above the region.
+    ///
     /// If the tables run out of memory halfway, what was written stays, and
     /// the check afterwards refuses these tables.
     pub fn map(&mut self, piece: &Piece, place: u64, rights: Rights) -> Result<(), &'static str> {
@@ -175,6 +177,9 @@ impl Tables {
             if overlap(address, length, other.address, other.length) {
                 return Err("the memory is in these tables already");
             }
+        }
+        if rights.write && piece.is_read_only() {
+            return Err("the GPU may never write to this memory");
         }
         if self.count == MOST {
             return Err("too many pieces for one set of tables");

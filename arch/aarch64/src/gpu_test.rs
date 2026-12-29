@@ -28,12 +28,13 @@
 //! | `gpu-wpr-small` | the protected memory is smaller than the image for ACR |
 //! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
 //! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start; in the watch: `closes`: the PMU closes itself for good; `late-guard`; `gpccs-halts`, which is only told; `hot-later`: too hot after the watch |
+//! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
 //! are printed when the kernel waits for the engine to be idle, and the script
 //! compares them with its netlist file. Those of step 5 go to
-//! `gpu_test_pmu.rs`. The same is done with what goes into
+//! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`. The same is done with what goes into
 //! the memories of the GSP before ACR is started there.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
@@ -46,17 +47,18 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Registers;
-use smallaios_arch_nvidia::tegra234::region::{Region, SIZE};
+use smallaios_arch_nvidia::tegra234::region::{High, Region, SIZE};
 use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
 use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 
 use crate::boot_uefi::heap_region;
 use crate::cooling_test::{has, has_parts};
+use crate::gpu_test_copy::{self, device_row, Host};
 use crate::gpu_test_pmu::{later, since_start, Programs};
 use crate::mmio::check_device_page;
 use crate::{cache, gpu_window, uart};
 
-/// The watch after step 5: long enough for one look in between.
+/// The watch after step 5 or 6: long enough for one look in between.
 pub const WATCH_SECONDS: u64 = 12;
 
 /// What was switched on, by bit: power, GPUSYS, FUSE, a GPC.
@@ -155,8 +157,9 @@ static REGION: AtomicU64 = AtomicU64::new(0);
 /// Print what the script compares with the GPU's memory: where this kernel's
 /// image, stack, page tables and device tree are. The heap, the files and the
 /// screen have lines of their own.
-pub fn show_memory(region: Option<&Region>) {
+pub fn show_memory(region: Option<&Region>, high: Option<&High>) {
     let Some(region) = region else { return };
+    gpu_test_copy::remember([Some(region.span()), high.map(High::span)]);
     REGION.store(region.base(), Relaxed);
     try_cache();
     extern "C" {
@@ -220,6 +223,10 @@ fn try_cache() {
 
 /// Called after memory was cleaned and invalidated.
 pub fn show_cleaned(start: u64, length: u64) {
+    if length == 64 {
+        // Step 6 looks at one line again and again.
+        return;
+    }
     uart::puts("[test] cleaned and invalidated 0x");
     uart::put_hex(start);
     uart::puts(", bytes ");
@@ -347,7 +354,10 @@ static GSP_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    (STARTS.load(Relaxed) > 0 && acr("hot")) || since_start("hot") || later("hot-later", 20)
+    (STARTS.load(Relaxed) > 0 && acr("hot"))
+        || since_start("hot")
+        || later("hot-later", 20)
+        || gpu_test_copy::since_begin("hot")
 }
 
 fn gsp_read(offset: u32) -> Option<u32> {
@@ -435,7 +445,7 @@ fn gsp_start() {
     }
 }
 
-pub struct Gpu(Programs);
+pub struct Gpu(Programs, Host);
 
 impl Gpu {
     pub fn new() -> Self {
@@ -447,7 +457,7 @@ impl Gpu {
             }
             uart::puts("[test] every page of the window was read\n");
         }
-        Self(Programs::new(REGION.load(Relaxed)))
+        Self(Programs::new(REGION.load(Relaxed)), Host::new())
     }
 }
 
@@ -458,6 +468,12 @@ impl Registers for Gpu {
         if let Some(value) = kept(offset) {
             let wrong = u32::from(offset == 0x10_0CC8 && has("gpu-page"));
             return value.load(Relaxed) ^ wrong;
+        }
+        if offset == 0x2_2804 && has("gpu-table") {
+            return 0xC000_000B;
+        }
+        if let Some(value) = self.1.read(offset).or_else(|| device_row(offset)) {
+            return value;
         }
         if let Some(value) = self.0.read(offset) {
             return value;
@@ -489,14 +505,6 @@ impl Registers for Gpu {
                 let size = if has("gpu-wpr-small") { 0x20 } else { 0x7E0 };
                 (start as u32 + if offset == 0x1F_A820 { size } else { 0 }) << 4
             }
-            // A device table with a copy engine and the graphics engine.
-            0x02_24FC => 0x0060_0002,
-            0x02_2800 => 0x9300_0000,
-            0x02_2804 => 0x4000_0002,
-            0x02_280C => 0x8000_0000,
-            0x02_2810 if has("gpu-table") => 0xC000_000B,
-            0x02_2810 => 0xC000_000C,
-            0x02_2814 => 1,
             0x02_0200 if has("gpu-clock-stopped") => 2,
             0x12_006C | 0x10_0EC0 => 4,
             0x12_005C => u32::from(REFUSED.load(Relaxed) != 0),
@@ -517,6 +525,11 @@ impl Registers for Gpu {
         must_be_awake(offset);
         if let Some(register) = kept(offset) {
             register.store(value, Relaxed);
+            if offset == ENGINES {
+                self.1.engines(value);
+            }
+        } else if self.1.write(offset, value) {
+            // One of step 6's.
         } else if self.0.write(offset, value) {
             // One of step 5's.
         } else if (0x40_0000..0x50_0000).contains(&offset) {

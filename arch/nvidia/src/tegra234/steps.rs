@@ -3,7 +3,8 @@
 
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
-//! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`.
+//! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`, step 6 in
+//! `copy.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -19,16 +20,21 @@ use super::access::{Powered, Registers, Window};
 use super::acr::{self, Loaded};
 use super::acr_files;
 use super::acr_walk::{Bounds, Wrong};
+use super::channel_walk;
+use super::copy::{self, Choice};
+use super::copy_report::Explained;
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
 use super::pmu_walk;
 use super::prepare::{self, Prepared};
 use super::programs::{self, Running};
-use super::region::{Ours, Region};
+use super::region::{High, Ours, Region};
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 5;
+pub const LAST_STEP: u32 = 6;
+/// The one that copies. It needs a [`Choice`].
+pub const COPY_STEP: u32 = 6;
 
 /// The first one that runs signed firmware.
 const FIRST_SIGNED_STEP: u32 = 4;
@@ -80,6 +86,11 @@ pub trait Board {
     fn memory(&self, index: usize) -> Option<Memory>;
     /// The memory set aside for the GPU. There with a limit of 3 or more.
     fn region(&mut self) -> Option<&mut Region>;
+    /// What the person at the board wants of step 6. Asked only with a limit
+    /// of 6 or more.
+    fn choice(&self) -> Choice;
+    /// The memory above the region, if the choice needs it and it is there.
+    fn high(&mut self) -> Option<&mut High>;
     /// Write what the CPU's caches hold of this memory to memory where it
     /// differs, and forget it, so that the next read is from memory.
     fn clean_and_invalidate(&mut self, memory: Ours);
@@ -228,6 +239,33 @@ pub enum Failure {
     /// word and its error word.
     Fecs(u32, Option<u32>),
     ImageSize(u32),
+    /// The graphics engine is in reset: the engines as they are.
+    GraphicsOff(u32),
+    /// Why step 6 finds no copy engine in the device table.
+    NoCopyEngine(&'static str),
+    /// Something of the runlist or its engine is not as it must be.
+    Runlist(Register, u32, &'static str),
+    /// Which parts the copy engines have.
+    CopyParts(u32),
+    /// The channel cannot be made.
+    Channel(&'static str),
+    /// Its memory, looked at before the submit or after.
+    ChannelMemory(channel_walk::Wrong),
+    /// An event or a fault while the channel was in use.
+    Event(Register, u32),
+    /// The mark did not come in so many milliseconds. How much of the ring the
+    /// chip has read.
+    NoMark(&'static str, u64, u32),
+    /// It came, but only after so many microseconds.
+    LateMark(&'static str, u64),
+    /// Another number is there: which mark, the number, and the one wanted.
+    WrongMark(&'static str, u32, u32),
+    /// The target is wrong: what, and its address. The second one is for the
+    /// second look, after the first had found it right.
+    Copied(&'static str, u64),
+    CopiedLater(&'static str, u64),
+    /// The channel is still on its PBDMA or engine: what they last said.
+    NotStopped([Option<u32>; 2]),
 }
 
 impl fmt::Display for Failure {
@@ -514,6 +552,65 @@ impl fmt::Display for Failure {
                 regs::IMAGE_SIZE_LEAST,
                 regs::IMAGE_SIZE_MOST
             ),
+            Self::GraphicsOff(value) => write!(
+                f,
+                "the graphics engine is not out of reset, or would be put into it: {:#08x} reads \
+                 {value:#x}. Nothing was written there",
+                regs::ENGINES_SWITCH.offset()
+            ),
+            Self::NoCopyEngine(why) => write!(
+                f,
+                "no copy engine that this step can use: {why}. See the device table above"
+            ),
+            Self::Runlist(register, value, why) => {
+                write!(f, "{}: {why}", Explained(register, value))
+            }
+            Self::CopyParts(value) => write!(
+                f,
+                "{} at {:#08x} reads {value:#x}, wanted 1 to {} bits set",
+                regs::COPY_PARTS.name(),
+                regs::COPY_PARTS.offset(),
+                regs::COPY_PARTS_MOST
+            ),
+            Self::Channel(why) => write!(f, "the channel cannot be made: {why}"),
+            Self::ChannelMemory(wrong) => {
+                write!(f, "the memory of the channel is not right: {wrong}")
+            }
+            Self::Event(register, value) => {
+                write!(f, "the GPU reports a fault: {}", Explained(register, value))
+            }
+            Self::NoMark(which, limit, get) => write!(
+                f,
+                "mark {which} did not come in {limit} ms. The channel's page says it has read \
+                 {get} entries of its ring"
+            ),
+            Self::LateMark(which, took) => write!(
+                f,
+                "mark {which} came too late, after {took} us. The channel works, but not as it \
+                 should"
+            ),
+            Self::WrongMark(which, value, wanted) => {
+                write!(f, "mark {which} is {value:#010x}, wanted {wanted:#010x}")
+            }
+            Self::Copied(what, address) => write!(
+                f,
+                "the copy is wrong: {what} at {address:#x} is not as in the source"
+            ),
+            Self::CopiedLater(what, address) => write!(
+                f,
+                "the copy was right at first and is not any more: {what} at {address:#x}. \
+                 Something wrote after it had ended"
+            ),
+            Self::NotStopped([pbdma, engine]) => {
+                write!(
+                    f,
+                    "the channel did not leave in {} ms: PBDMA ",
+                    regs::PREEMPT_MS
+                )?;
+                status(f, pbdma)?;
+                f.write_str(", engine ")?;
+                status(f, engine)
+            }
         }
     }
 }
@@ -743,10 +840,8 @@ pub(super) fn go_through<B: Board>(
             (_, Gpu::Loaded(loaded)) => {
                 programs::start(board, loaded).map(|running| gpu = Gpu::Running(running))
             }
-            // There is no step after that.
             (_, Gpu::Running(running)) => {
-                gpu = Gpu::Running(running);
-                Ok(())
+                copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
             }
         };
         if let Err((why, _)) = result {
@@ -851,12 +946,19 @@ pub fn check_guards<B: Board>(board: &mut B) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The same without a word: the address of the first changed byte.
+/// The same without a word: the address of the first changed byte. The memory
+/// above the region has guards, too.
 pub(super) fn guard_change<B: Board>(board: &mut B) -> Option<u64> {
     for guard in board.region()?.guards() {
         board.clean_and_invalidate(guard);
     }
-    board.region()?.first_change()
+    if let Some(guards) = board.high().map(|high| high.guards()) {
+        for guard in guards {
+            board.clean_and_invalidate(guard);
+        }
+    }
+    let low = board.region()?.first_change();
+    low.or_else(|| board.high()?.first_change())
 }
 
 const CLOCKS: [(&str, u32); 5] = [

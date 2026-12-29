@@ -428,17 +428,131 @@ Checked on 2026-12-29 against the cited lines. "both" are the two projects, on N
 | "Set region" | function 0, 20 bytes, region 1 | `include/nvgpu/pmu/pmuif/acr.h:117`; `common/pmu/lsfm/lsfm_sw_gv100.c:41` to `:70` | both | `REGION_FUNCTION` 0, `REGION_BYTES` 20, `REGION_NUMBER` 1 |
 | "Load" | function 3, 32 bytes, programs 0xc: FECS and GPCCS | `include/nvgpu/pmu/pmuif/acr.h:120`; `common/pmu/lsfm/lsfm_sw_gv100.c:72` to `:126` | both | `LOAD_FUNCTION` 3, `LOAD_BYTES` 32, `LOAD_PROGRAMS` 0xc |
 
-## GPU registers, steps 6 to 8
+## GPU registers, step 6
+
+Checked on 2026-12-29 against the cited lines. `E` is EwokOS's `ga10b_fifo.c`, `ga10b_ce.c` or `ga10b_regs.h`, whose copy ran on an Orin Nano; `S` is SLM-OS, which has run only compute. `runlist.ref`, `pbdma.ref`, `ram.ref` and `ce.ref` are NVIDIA's manuals `open-gpu-doc` `manuals/ampere/ga100/dev_runlist.ref.txt`, `dev_pbdma.ref.txt`, `dev_ram.ref.txt` and `ga102/dev_ce.ref.txt` (MIT): sister chips, so they say what a name means and not that it is so here. **Of the runlist, PBDMA, channel, copy engine, doorbell and BAR2 registers none was ever read on our board.** What is copied, the way we do it, was not seen on any board: design decision 20 lists the differences from EwokOS's copy.
+
+A register with several of a kind is given with the first; the code computes the others and permits only those of the engine that it has chosen. The walker (`channel_walk.rs`) states every structure again in decimal and takes nothing from here.
+
+**Nothing is written** to any interrupt enable or vector (runlist 0x120 to 0x160, PBDMA 0x170 to 0x1a8, copy engine 0x10440c, 0x104424, 0x10442c): we look and take no interrupts. Nor to the clock gating of runlists and copy engines, which NVIDIA's driver does set (`hal/power_features/cg/ga10b_gating_reglist.c:63`, `:239`): it saves power. Nor to the limit for a context switch.
+
+**Which engine**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Type of a copy engine in the device table; how many there are | type 19; 0x22444, bits 0x1f. A difference is only a note | `include/nvgpu/device.h:108`; `hw/hw_top_ga10b.h:74`, `:75` |  | `DEVICE_COPY` 19, `COPY_COUNT` 0x22444, `COPY_COUNT_MASK` 0x1f |
+| Which one: the first from instance 2 on, with a runlist of its own | 2 and 3 have one on the boards of both projects; 0 and 1 share the graphics engine's. Registers for 4, one every 0x80 | `hal/fifo/ramfc_ga10b_fusa.c:52` to `:60`; `hw/hw_ce_ga10b.h:75` | both | `COPY_FIRST` 2, `COPY_ENGINES` 4, `COPY_STRIDE` 0x80 |
+| In a device's third row: its runlist's registers, and its place there | bits 0x3fffc00, in place; bits 3 | `hw/hw_top_ga10b.h:97` to `:99` | `E` | `DEVICE_RUNLIST_MASK` 0x3fffc00, `DEVICE_PLACE_MASK` 3 |
+| Runlists that we have registers for | 4 from 0xc00000 on, one every 0x400. Seen from the table and from `E`; the number for the doorbell does not follow the place | `hw/hw_top_ga10b.h:98` | both | `RUNLISTS` 4, `RUNLIST_STRIDE` 0x400 |
+
+**Engines and what may be left over**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Engine enables, the register of `ENGINES_ON` | 0x600, 32 bits. The copy engines' bits off, then on, each read back whole; the graphics bit stays. 0x1000 after step 3 on our board. Limit, ours: 100 times 100 µs, NVIDIA 500 µs | `hal/mc/mc_ga10b_fusa.c:72`, `:181`; `common/ce/ce.c:34` | both | `ENGINES_SWITCH` 0x600, `ENGINES_BITS` 32, `ENGINES_ROUNDS` 100 |
+| Parts of the copy engines. Each needs room in the method buffer | 0x104028, one bit for each. Up to 9 fit into 4 pages: 135 × (13 × 9 + 2) bytes | `hw/hw_ce_ga10b.h:92`; `hal/ce/ce_ga10b_fusa.c:249`; `hal/fifo/tsg_gv11b_fusa.c:112` to `:134` |  | `COPY_PARTS` 0x104028, `COPY_PARTS_MOST` 9 |
+| Copy engine options: writes in order without waiting for another | 0x104414 + 0x80 i, bit 8. Set only if it is not | `hw/hw_ce_ga10b.h:93` to `:95` |  | `COPY_OPTIONS` 0x104414, `COPY_BARRIERS` 8 |
+| Memory fault, state: to clear | 0x100e60, the register of `FAULT_STATE`. The bits 0x800000ff are written back: a recorded fault, and eight kinds of dropped ones, which NVIDIA reports, too, before the recorded one | `hw/hw_fb_ga10b.h:249` to `:270`; `hal/fb/fb_mmu_fault_gv11b_fusa.c:486` to `:503` | `S` | `FAULT_CLEAR` 0x100e60, `FAULTS_CLEARABLE` 0x800000ff |
+| The same: errors of the fault buffers, which we do not have | bits 0x1fc00 | `hw/hw_fb_ga10b.h:258` to `:266` |  | `FAULT_BUFFER_ERRORS` 0x1fc00 |
+| A fault's kind | of 0x100e5c the bits 0x1f | `hw/hw_fb_ga10b.h:240`; `hal/mm/mmu_fault/mmu_fault_gv11b_fusa.c:64` to `:80` |  | `FAULT_KIND_MASK` 0x1f |
+
+**Runlist**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Configuration, only looked at: subchannel 4 is for a copy engine | 0xc00000, bit 10 | `runlist.ref:22` to `:35` |  | `RUNLIST_CONFIG` 0xc00000, `SUBCHANNEL_4_BIT` 10 |
+| Its channel table: how many channels, and where | 0xc00004: bits 0xf must say 11, 2048 channels; the rest is the address in place | `hw/hw_runlist_ga10b.h:62` to `:65` | `E` | `RUNLIST_CHANNELS` 0xc00004, `CHANNELS_MASK` 0xf, `CHANNELS_2048` 11 |
+| Its number for the doorbell | 0xc00008, from bit 16 on. Ours: below 0x80 | `hw/hw_runlist_ga10b.h:66`, `:67` | `E` | `RUNLIST_DOORBELL` 0xc00008, `DOORBELL_SHIFT` 16, `DOORBELL_END` 0x80 |
+| Its two PBDMAs. The first is ours: the runlist's entry asks for it | 0xc00010 and 0xc00014: bit 31 valid, bits 0xff its number, bits 0x3fffc00 its address in place | `hw/hw_runlist_ga10b.h:70` to `:76` | `E` | `RUNLIST_PBDMA` 0xc00010, `RUNLIST_PBDMA_2` 0xc00014, `PBDMA_VALID_BIT` 31, `PBDMA_NUMBER_MASK` 0xff, `PBDMA_ADDRESS_MASK` 0x3fffc00 |
+| How often the chip writes a channel's page back | 0xc00028 := 0x64, 100 µs | `hw/hw_runlist_ga10b.h:77` to `:79` | both | `RUNLIST_WRITE_BACK` 0xc00028, `WRITE_BACK_100_US` 0x64 |
+| What the doorbell may do | 0xc00300, set the bits 0x800007ff | `hw/hw_runlist_ga10b.h:161` to `:164`; `hal/fifo/usermode_ga10b_fusa.c:89` | both. `E`: without it the doorbell does nothing | `RUNLIST_PERMIT` 0xc00300, `RUNLIST_PERMIT_ALL` 0x800007ff |
+| Submit: address low and high, then the number of entries | 0xc00080 with 3 for memory beside the CPU's caches, 0xc00084, 0xc00088 | `hw/hw_runlist_ga10b.h:138` to `:149`; `hal/fifo/runlist_fifo_ga10b_fusa.c:53` | both | `RUNLIST_LOW` 0xc00080, `RUNLIST_IN_MEMORY` 3, `RUNLIST_HIGH` 0xc00084, `RUNLIST_SUBMIT` 0xc00088 |
+| Submit, not done yet | 0xc0008c, bit 15. Limit, ours, 500 ms; NVIDIA 3000 | `hw/hw_runlist_ga10b.h:150`, `:151` | both | `RUNLIST_SUBMITTED` 0xc0008c, `SUBMIT_PENDING_BIT` 15, `SUBMIT_MS` 500 |
+| Off | 0xc00094, 1 | `hw/hw_runlist_ga10b.h:152` to `:154` |  | `RUNLIST_OFF` 0xc00094, `RUNLIST_IS_OFF` 1 |
+| Take a group off, or all of the runlist | 0xc00098 := 0x1000001, our group 1, after a pass; := 0, all, after a failure. Limit, ours, 200 ms for each part | `hw/hw_runlist_ga10b.h:155` to `:160`; `hal/fifo/preempt_gv11b_fusa.c:64` to `:361` |  | `RUNLIST_PREEMPT` 0xc00098, `PREEMPT_GROUP` 0x1000001, `PREEMPT_ALL` 0, `PREEMPT_MS` 200 |
+| Events; those that mean an error | 0xc00100. The bits 0xf1007: 0 to 2 a switch took too long, 12 a bad group, 16 to 19 events of the PBDMAs. The others tell "idle" and "taken off" | `hw/hw_runlist_ga10b.h:174` to `:182` | `runlist.ref:167` to `:230` | `RUNLIST_EVENTS` 0xc00100, `RUNLIST_ERRORS` 0xf1007, `RUNLIST_BAD_GROUP_BIT` 12 |
+| State: the list could not be fetched | 0xc00108, bit 13. Only printed | `runlist.ref:374` |  | `RUNLIST_STATE` 0xc00108, `RUNLIST_REFUSED_BIT` 13 |
+| State of its engine: which group, which state, which comes next | 0xc00200: bits 0xfff, from bit 13 on 7, from bit 16 on; bit 30 it had a fault. `PBDMA_SCHEDULE` has the same fields | `hw/hw_runlist_ga10b.h:80` to `:93`; `hw/hw_pbdma_ga10b.h:227` to `:235` |  | `ENGINE_STATUS` 0xc00200, `GROUP_MASK` 0xfff, `STATE_SHIFT` 13, `STATE_MASK` 7, `NEXT_GROUP_SHIFT` 16, `ENGINE_FAULTED_BIT` 30 |
+| The states | 1 has a group, 5 saves it, 6 loads the next, 7 switches. In 7 an engine may not have begun to save | `hw/hw_runlist_ga10b.h:84` to `:87`; `hal/fifo/preempt_gv11b_fusa.c:64` to `:361` |  | `STATE_LOADED` 1, `STATE_SAVING` 5, `STATE_LOADING` 6, `STATE_SWITCHING` 7 |
+| Only printed: clock gating, bad group, second status, instance block, limit for a switch and the late one | 0xc00050, 0xc00054, 0xc00174, 0xc00204, 0xc00210, 0xc00214, 0xc00220, 0xc00224 | `hal/power_features/cg/ga10b_gating_reglist.c:239`; `hw/hw_runlist_ga10b.h:94`, `:183`, `:198`, `:213` | `runlist.ref:569`, `:610`, `:620` | `RUNLIST_GATING` 0xc00050, `RUNLIST_GATING_2` 0xc00054, `RUNLIST_BAD_GROUP` 0xc00174, `ENGINE_STATUS_1` 0xc00204, `ENGINE_INSTANCE_LOW` 0xc00210, `ENGINE_INSTANCE_HIGH` 0xc00214, `RUNLIST_LIMIT` 0xc00220, `RUNLIST_LIMIT_INFO` 0xc00224 |
+
+**Channel and doorbell**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Our channel in the runlist's table; tables that we have registers for | 0xc20004: channel 1, 4 bytes for each. A table every 0x2000 bytes: that is a conclusion from 2048 channels | `hw/hw_runlist_ga10b.h:100`, `:101` | `E` | `CHANNEL_1` 0xc20004, `CHANNEL_BYTES` 4, `CHANNEL_TABLE_BYTES` 0x2000 |
+| Read there: enabled; in use | 2; 0xca: enabled, busy, on a PBDMA, on an engine | `hw/hw_runlist_ga10b.h:102` to `:115` |  | `CHANNEL_ENABLED` 2, `CHANNEL_IN_USE` 0xca |
+| Read there: its PBDMA had a fault, its engine had one | 0x10, 0x20. The first has no name for reading in NVIDIA's driver | `hw/hw_runlist_ga10b.h:108`, `:135` | `runlist.ref:662` to `:742` | `CHANNEL_PBDMA_FAULTED` 0x10, `CHANNEL_ENGINE_FAULTED` 0x20 |
+| Written there: enable, disable, forget the two faults, clear all | 2, 3, 0x11, 0x21, 0xffffffff | `hw/hw_runlist_ga10b.h:131` to `:137`; `hal/fifo/channel_ga10b_fusa.c:59` to `:131` | both | `CHANNEL_ENABLE` 2, `CHANNEL_DISABLE` 3, `CHANNEL_FORGET_PBDMA_FAULT` 0x11, `CHANNEL_FORGET_ENGINE_FAULT` 0x21, `CHANNEL_CLEAR` 0xffffffff |
+| Doorbell | 0xbb0090, which is 0xb80000 + 0x30090, := the channel and the runlist's number above bit 16 | `hw/hw_func_ga10b.h:62`, `:63`; `hal/fifo/usermode_tu104.c:58` | both | `DOORBELL` 0xbb0090 |
+| Limits, ours: each of the two marks | 1000 ms, looked for every 100 µs |  |  | `MARK_MS` 1000 |
+
+**PBDMA**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Registers for | 6, one every 0x800 | `hw/hw_pbdma_ga10b.h:141`, `:65` | both | `PBDMAS` 6, `PBDMA_STRIDE` 0x800 |
+| Events. Any bit is an error. Written back to clear | 0x40108 and 0x40148. Bit 24 of the first comes from an engine's reset, so they are cleared after it | `hw/hw_pbdma_ga10b.h:139` to `:159` | `E` saw bit 24 with the engine in reset; `pbdma.ref:2724` to `:3188` | `PBDMA_EVENTS_0` 0x40108, `PBDMA_EVENTS_1` 0x40148 |
+| Its state | 0x4015c | `hw/hw_pbdma_ga10b.h:227` |  | `PBDMA_SCHEDULE` 0x4015c |
+| "Context not valid" keeps a channel from leaving. If a method waits for subchannel 4 and there is none: throw the methods away | bit 31 of the second events. 0x400c0, 0x400c8, 0x400d0, 0x400d8: from bit 16 on 7 is the subchannel; bit 31 clear, so with 0x7fffffff, throws it away. Only after a failure | `pbdma.ref:3130` to `:3170`; `hw/hw_pbdma_ga10b.h:105` to `:117`, `:159` |  | `CONTEXT_NOT_VALID_BIT` 31, `PBDMA_METHOD_0` 0x400c0, `PBDMA_METHOD_1` 0x400c8, `PBDMA_METHOD_2` 0x400d0, `PBDMA_METHOD_3` 0x400d8, `METHOD_SUBCHANNEL_SHIFT` 16, `METHOD_SUBCHANNEL_MASK` 7, `METHOD_NOT_VALID` 0x7fffffff |
+| Else say that there are contexts | 0x400ac, the bits 0x30000. The same word is in the instance block | same; `hw/hw_pbdma_ga10b.h:218` to `:222` | both | `PBDMA_TARGET` 0x400ac, `CONTEXTS_VALID` 0x30000 |
+| Only printed: ring, put, get, fetched; commands, get and put; header; first word; configuration; channel; signature | 0x40048, 0x4004c, 0x40000, 0x40014, 0x40050; 0x40018, 0x4001c, 0x4005c, 0x40060; 0x40084; 0x400c4; 0x400f4; 0x400fc; 0x40010 | `hw/hw_pbdma_ga10b.h:64` to `:87`, `:128`, `:131`, `:223` | `pbdma.ref:1147` | `PBDMA_RING_LOW` 0x40048, `PBDMA_RING_HIGH` 0x4004c, `PBDMA_PUT` 0x40000, `PBDMA_GET` 0x40014, `PBDMA_FETCHED` 0x40050, `PBDMA_COMMANDS_GET` 0x40018, `PBDMA_COMMANDS_GET_HIGH` 0x4001c, `PBDMA_COMMANDS_PUT` 0x4005c, `PBDMA_COMMANDS_PUT_HIGH` 0x40060, `PBDMA_HEADER` 0x40084, `PBDMA_DATA_0` 0x400c4, `PBDMA_CONFIG` 0x400f4, `PBDMA_CHANNEL` 0x400fc, `PBDMA_SIGNATURE` 0x40010 |
+
+**Copy engine**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Only printed, and none ends the step without an answer: instance, bound, events, launch error | 0x104400, 0x104404, 0x104410, 0x104418 with the number in the bits 0xf | `hw/hw_ce_ga10b.h:74` to `:88`, `:104` to `:113` | `ce.ref:107`, `:149` to `:177`, `:204` to `:219` | `COPY_INSTANCE` 0x104400, `COPY_BOUND` 0x104404, `COPY_EVENTS` 0x104410, `COPY_ERROR` 0x104418, `COPY_ERROR_MASK` 0xf |
+| Hold still, after a failure: asked for, and done | 0x10441c, 0x100 is set and the rest kept; 0x200. Limit, ours: 100 times 100 µs | `hw/hw_ce_ga10b.h:121` to `:124`; `hal/ce/ce_gv11b_fusa.c:160` to `:166` | `ce.ref:220` to `:227` | `COPY_CONTROL` 0x10441c, `COPY_HOLD` 0x100, `COPY_HOLDS` 0x200, `HOLD_ROUNDS` 100 |
+| What the bits and numbers of the events and errors mean | the tables of `copy_report.rs`, in decimal | the lines named above; `runlist.ref:167` to `:230`, `pbdma.ref:2724` to `:3188` | `ce.ref:149` to `:219` | None: text for the report; nothing is decided by it |
+
+**BAR2 and the memory unit**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| State of the memory unit, the register of `MMU_CONTROL` | 0x100c80. With `MMU_ROOM` and `MMU_DONE` of step 5. 0x2018001 on our board after step 5 | `hal/fb/fb_gm20b_fusa.c:76` to `:154` | `E` | `MMU_STATE` 0x100c80 |
+| BAR2's instance block: virtual, beside the CPU's caches | 0x1714 := address >> 12 with 0xb0000000 | `hw/hw_bus_ga10b.h:74` to `:81`; `hal/bus/bus_gp10b_fusa.c:33` | `E` | `BAR2_BLOCK` 0x1714, `BAR2_FORM` 0xb0000000 |
+| Still working on it | 0x1710, bits 0xc. Limit, ours: 100 times 100 µs; NVIDIA 5 ms | `hw/hw_bus_ga10b.h:82` to `:86` | `E` | `BAR_STATE` 0x1710, `BAR2_BUSY` 0xc, `BAR2_ROUNDS` 100 |
+
+## Channel structures, step 6
+
+In memory, made by `channel.rs`, `instance.rs` and `commands.rs`. `both`, `E` and `S` as above.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Our channel, and our group | 1 and 1, so that 0 stays "nothing" |  | `S` 1, `E` 0 | `CHANNEL_NUMBER` 1 |
+| Instance block, word 4: signature | at 0x10, 0xc76f, the class of the channel | `hw/hw_ram_ga10b.h:118`; `include/nvgpu/class.h:103`; `hal/fifo/ramfc_ga10b_fusa.c` | `E` ran with it | `HOST_SIGNATURE_AT` 0x10, `HOST_SIGNATURE` 0xc76f |
+| Word 12: how long to try for a semaphore | at 0x30, 0x102 | `hw/hw_ram_ga10b.h:123`; `hw/hw_pbdma_ga10b.h:121`, `:122` | `S` | `HOST_ACQUIRE_AT` 0x30, `HOST_ACQUIRE` 0x102 |
+| Words 18, 19: the ring's place, and its size as a power of 2 | at 0x48; from bit 16 of the next word on. 2 to the power of 9 is 512 entries, one page | `hw/hw_ram_ga10b.h:129`, `:130`; `hw/hw_pbdma_ga10b.h:66` to `:71` | both | `HOST_RING_AT` 0x48, `HOST_RING_SIZE_SHIFT` 16, `RING_ENTRIES_LOG2` 9 |
+| Word 33: header | at 0x84, 0x20400000 | `hw/hw_ram_ga10b.h:133`; `hw/hw_pbdma_ga10b.h:88` to `:92` | both | `HOST_HEADER_AT` 0x84, `HOST_HEADER` 0x20400000 |
+| Word 37: subdevice | at 0x94, 0x30000001 | `hw/hw_ram_ga10b.h:135`; `hw/hw_pbdma_ga10b.h:102` to `:104` | both | `HOST_DEVICE_AT` 0x94, `HOST_DEVICE` 0x30000001 |
+| Word 43: target, `CONTEXTS_VALID` and engine 0 of the runlist | at 0xac | `hw/hw_ram_ga10b.h:136`; `hw/hw_pbdma_ga10b.h:220` to `:222` | both | `HOST_TARGET_AT` 0xac |
+| Word 61: write the channel's page back. **Not** privileged, which would be 256 more | at 0xf4, 0x1000 | `hw/hw_ram_ga10b.h:138`; `hw/hw_pbdma_ga10b.h:133`, `:135` | `S`. `E` is privileged | `HOST_CONFIG_AT` 0xf4, `HOST_CONFIG` 0x1000 |
+| Word 57: 32 would let the copy engine use addresses of memory | 0 | `hw/hw_ram_ga10b.h:137`; `hw/hw_pbdma_ga10b.h:138` | `S`. `E` has 32 | None: never set, and the walker refuses it |
+| Word 62: where events go | at 0xf8, 0x80000000 | `hw/hw_ram_ga10b.h:140`; `hal/fifo/ramfc_ga10b_fusa.c` | both, with vector 0 | `HOST_EVENTS_AT` 0xf8, `HOST_EVENTS` 0x80000000 |
+| Word 63: the channel's number | at 0xfc, from bit 16 on | `hw/hw_ram_ga10b.h:139`; `hw/hw_pbdma_ga10b.h:225`, `:226` | both | `HOST_CHANNEL_AT` 0xfc, `HOST_CHANNEL_SHIFT` 16 |
+| Words 136, 137: the method buffer, as BAR2 sees it | at 0x220. 4 pages at 0x200000, a place of our choice | `hw/hw_ram_ga10b.h:90`, `:91`; `hal/fifo/tsg_gv11b_fusa.c:112` to `:134` | `E`. `ram.ref:267`: for the methods of an engine that had a fault. Its first word counts them (`tsg_gv11b_fusa.c:76`) | `METHOD_BUFFER_AT` 0x220, `METHOD_BUFFER_PAGES` 4, `METHOD_BUFFER_PLACE` 0x200000 |
+| Words 128 to 422: the page tables | as in step 5 | above | both | None: shared with step 5, `instance.rs` |
+| The channel's own page (USERD): 512 bytes. Word 35, how far the ring is filled, is ours; word 34 and the rest are the chip's | bytes 140 and 136 | `hw/hw_ram_ga10b.h:141` to `:150` | `ram.ref:535` to `:600` | None: `channel_walk.rs` alone writes and reads it, in decimal |
+| Runlist: a group with one channel, 2 entries of 16 bytes | 0x80030001, then 1 channel, group 1 | `hw/hw_ram_ga10b.h:151` to `:153`, `:168` to `:172`; `hal/fifo/runlist_ram_gv11b_fusa.c:46` to `:114` | both | `RUNLIST_GROUP` 0x80030001, `RUNLIST_ENTRIES` 2 |
+| Its channel: added to the address of the page and of the instance block | 0xf0, both beside the CPU's caches; 1, the channel's number | `hw/hw_ram_ga10b.h:154` to `:166` | both | `RUNLIST_USERD_FORM` 0xf0, `RUNLIST_CHANNEL_FORM` 1 |
+| An entry of the ring | the address of commands; in the second word how many, from bit 10 on | `hw/hw_pbdma_ga10b.h:62`, `:63` | both | `RING_WORDS_SHIFT` 10 |
+| Where the GPU sees ring, commands, marks, source and target, ours | 0x400000, 0x410000, 0x420000, 0x440000, 0x480000. 5 pages of tables are enough |  |  | `RING_PLACE` 0x400000, `COMMANDS_PLACE` 0x410000, `MARKS_PLACE` 0x420000, `SOURCE_PLACE` 0x440000, `TARGET_PLACE` 0x480000, `CHANNEL_TABLE_PAGES` 5 |
+| What is copied, ours; where mark B and the second list of commands are | 0x10000 bytes with as much before and behind; at 0x40, another line of the caches; at 0x100 |  |  | `COPY_BYTES` 0x10000, `MARK_B_AT` 0x40, `COMMANDS_B_AT` 0x100 |
+| Guards of the high memory, ours | 64 KiB on each side | design decision 9 |  | `HIGH_GUARD_KIB` 64 |
+| A command: methods in a row; how many; subchannel | 0x20000000, from bit 16 on, from bit 13 on. 4 is for copy engines | `common/ce/ce_app.c:252` to `:335`; `pbdma.ref:1042` to `:1110` | both | `COMMAND_IN_A_ROW` 0x20000000, `COMMAND_COUNT_SHIFT` 16, `COMMAND_SUBCHANNEL_SHIFT` 13, `COPY_SUBCHANNEL` 4 |
+| The host's semaphore: address, number and release | methods 0x5c to 0x6c. Release 1; with 0x100001 only when the engine is idle and has written all | `hal/sync/sema_cmdbuf_gv11b.c:41` to `:99`; `pbdma.ref:3849` | `S` | `METHOD_MARK` 0x5c, `MARK_NOW` 1, `MARK_WHEN_IDLE` 0x100001 |
+| Class of the copy engine | method 0 with 0xc7b5 | `include/nvgpu/class.h:99`; `common/ce/ce_app.c:350` | `E` | `METHOD_CLASS` 0, `COPY_CLASS` 0xc7b5 |
+| Source; target, distances of lines, bytes and lines | methods 0x400 and 0x408 on | `common/ce/ce_app.c:252` to `:335` | `E` | `METHOD_SOURCE` 0x400, `METHOD_TARGET` 0x408 |
+| Launch, form 1: NVIDIA's 0x3185 without its two bits for addresses of memory | method 0x300 with 0x185 | `common/ce/ce_app.c:252` to `:335`. What the bits mean is a conclusion from their use | not seen on any board without these bits | `METHOD_LAUNCH` 0x300, `LAUNCH_HOST_MARK` 0x185 |
+| Launch, form 2: EwokOS's, with the engine's own semaphore | 0x18e; methods 0x240 to 0x248 address, high half first, and number | `ewokos` only | `E` ran it, on a privileged channel | `LAUNCH_OWN_MARK` 0x18e, `METHOD_COPY_MARK` 0x240 |
+
+## GPU registers, steps 7 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.
 
 | Constant | Value | Primary | Step |
 |---|---|---|---|
-| GPU cache: invalidate. The two flushes are step 4's | 0x70004 | `hw/hw_flush_ga10b.h:62` | 6 |
-| Channel memory: instance block 4 KB, fixed part 512 B | | `hw/hw_ram_ga10b.h:116`, `:117` | 6 |
-| Doorbell | 0xb80000 + 0x30090 | `hw/hw_func_ga10b.h:62`, `:63` | 6 |
-| Runlist submit, preempt, disable | runlist base + 0x80 to 0x88, 0x98, 0x94 | `hw/hw_runlist_ga10b.h:138` to `:155` | 6 |
-| Memory fault: address, information, status | 0x100e4c to 0x100e60 | `hw/hw_fb_ga10b.h:228` to `:249` | 6 |
 | Graphics engine interrupts, exceptions | 0x400100, 0x400108 | `hw/hw_gr_ga10b.h:66`, `:94` | 7 |
 | Shader fault and its address | 0x504730, 0x504738 | `hw/hw_gr_ga10b.h:974`, `:996` | 8 |
 | Launch: descriptor address, start | 0x02b4, 0x02c0 | `clc7c0.h:441`, `:456` | 8 |

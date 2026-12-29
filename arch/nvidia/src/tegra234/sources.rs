@@ -249,6 +249,8 @@ fn numbers_are_only_where_they_are_compared() {
         "acr_reference.rs",
         "acr_simulator.rs",
         "acr_tests.rs",
+        "copy_simulator.rs",
+        "copy_tests.rs",
         "page_tests.rs",
         "pmu_simulator.rs",
         "pmu_tests.rs",
@@ -277,9 +279,10 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 23,
-        "access, acr, acr_files, acr_image, acr_walk, falcons, firmware, lines, mod, netlist, \
-         node, page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, programs, \
+        looked_at, 31,
+        "access, acr, acr_files, acr_image, acr_walk, channel, channel_walk, commands, copy, \
+         copy_report, copy_stop, devices, falcons, firmware, instance, lines, mod, netlist, node, \
+         page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, programs, \
          region, report, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.

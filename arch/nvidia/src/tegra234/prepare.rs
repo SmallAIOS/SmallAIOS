@@ -17,6 +17,7 @@
 
 use super::access::{answered, Registers, Window};
 use super::acr_walk::Bounds;
+use super::devices::read_table;
 use super::firmware;
 use super::netlist::{Netlist, RegisterList};
 use super::region::{Piece, PAGE};
@@ -121,56 +122,17 @@ fn find_graphics_engine<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
 ) -> Result<(), Failure> {
-    going.next(format_args!(
-        "read the device table, {:#08x} and from {:#08x}",
-        regs::DEVICE_TABLE.offset(),
-        regs::DEVICE_ROWS.offset()
-    ))?;
-    let table = window.read_quietly(regs::DEVICE_TABLE)?;
-    let rows = table >> regs::TABLE_ROWS_SHIFT;
-    if table & regs::TABLE_VERSION_MASK != regs::TABLE_VERSION
-        || !(1..=regs::TABLE_ROWS_MOST).contains(&rows)
-    {
-        return Err(Failure::DeviceTable(table));
-    }
-    let mut read = |index| {
-        let row = regs::DEVICE_ROWS.row(index);
-        window.read_quietly(row.ok_or(Failure::DeviceTable(table))?)
-    };
     let mut found = None;
-    let mut index = 0;
-    while index < rows {
-        let first = read(index)?;
-        index += 1;
-        if first == 0 {
-            continue;
-        }
-        let mut device = [first, 0, 0];
-        let mut last = first;
-        let mut count = 1;
-        while last >> regs::ROW_MORE_BIT & 1 == 1 {
-            if index == rows {
-                return Err(Failure::DeviceRows("its last device is cut off"));
-            }
-            if count == regs::DEVICE_ROWS_MOST {
-                return Err(Failure::DeviceRows("a device has too many rows"));
-            }
-            last = read(index)?;
-            device[count as usize] = last;
-            count += 1;
-            index += 1;
-        }
-        let kind = first >> regs::DEVICE_TYPE_SHIFT & regs::DEVICE_TYPE_MASK;
-        let number = first >> regs::DEVICE_NUMBER_SHIFT & regs::DEVICE_NUMBER_MASK;
-        if (kind, number) == (regs::DEVICE_GRAPHICS, 0) && found.replace(device).is_some() {
+    let rows = read_table(window, going, |device| {
+        let is_graphics = (device.kind(), device.number()) == (regs::DEVICE_GRAPHICS, 0);
+        if is_graphics && found.replace(device).is_some() {
             return Err(Failure::DeviceRows("it has two graphics engines 0"));
         }
-    }
+        Ok(())
+    })?;
     let device = found.ok_or(Failure::DeviceRows("it has no graphics engine 0"))?;
-    if device[1] >> regs::DEVICE_IS_ENGINE_BIT & 1 == 0
-        || device[1] & regs::DEVICE_RESET_MASK != regs::GRAPHICS_RESET
-    {
-        return Err(Failure::Engine(device));
+    if !device.is_engine() || device.reset() != regs::GRAPHICS_RESET {
+        return Err(Failure::Engine(device.rows));
     }
     going.board.say(format_args!(
         "device table: {rows} rows, graphics engine 0 has reset number {}",

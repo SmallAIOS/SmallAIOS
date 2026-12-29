@@ -236,7 +236,16 @@ fn message(slot: u32) -> Option<usize> {
 
 /// The first byte that is not as in these words. Everything else is zero.
 fn compare(memory: View<'_>, words: &[(usize, u32)]) -> Option<usize> {
-    let mut next = 0;
+    compare_from(0, memory, words)
+}
+
+/// The same from a byte on.
+pub(super) fn compare_from(
+    start: usize,
+    memory: View<'_>,
+    words: &[(usize, u32)],
+) -> Option<usize> {
+    let mut next = start;
     for (at, word) in words {
         let wrong = memory
             .not_zero(next..*at)
@@ -250,7 +259,7 @@ fn compare(memory: View<'_>, words: &[(usize, u32)]) -> Option<usize> {
 }
 
 /// Lower and upper half.
-const fn halves(long: u64) -> [u32; 2] {
+pub(super) const fn halves(long: u64) -> [u32; 2] {
     [(long % (1 << 32)) as u32, (long >> 32) as u32]
 }
 
@@ -299,6 +308,12 @@ fn wrong_surface(memory: View<'_>, used: bool) -> Option<usize> {
 
 /// One address space with these page tables.
 fn wrong_instance(memory: View<'_>, root: u64) -> Option<usize> {
+    compare(memory, &space_words(root))
+}
+
+/// What an instance block says about address spaces: all words that are not
+/// zero, the first ones about the only one there is.
+pub(super) fn space_words(root: u64) -> [(usize, u32); 6 + 63] {
     let [low, high] = halves(root);
     // System memory beside the CPU's caches, volatile, format 2, big pages of
     // 64 KiB.
@@ -317,5 +332,5 @@ fn wrong_instance(memory: View<'_>, root: u64) -> Option<usize> {
     for (number, (at, _)) in words.iter_mut().skip(6).enumerate() {
         *at = 688 + 16 * number;
     }
-    compare(memory, &words)
+    words
 }

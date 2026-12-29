@@ -1103,7 +1103,7 @@ fn step_4_may_touch_only_its_own_list() {
     ];
     wanted.sort();
     assert_eq!(offsets, wanted);
-    let written = regs::STEP_4.iter().filter(|r| r.may_write());
+    let written = regs::STEP_4.iter().filter(|r| r.may_write(0));
     let mut written: Vec<_> = written.map(|r| r.offset()).collect();
     written.sort();
     assert_eq!(

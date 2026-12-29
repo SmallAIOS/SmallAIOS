@@ -26,6 +26,12 @@
 //! | The PMU gets only the commands "set region" and "load", never one about power, clocks or load sampling | `pmu::Command` has no other |
 //! | No register of the running PMU's before a look whether it is open | its functions want a `pmu::Open`, the simulator looks again |
 //! | After step 5 only a power cut: no second try, no warm restart | [`End`] has nothing else for it |
+//! | Only the copy engine's own runlist, PBDMA and channel table, never the graphics engine's | the window's `may_use_...` take what the device table and the runlist said, and [`access::Window`] knows no other |
+//! | The GPU finds only a channel that was checked where it lies | the window's `bind_bar2` and `submit` take a [`channel_walk::CheckedChannel`] |
+//! | One channel and one copy in a boot | `submit` consumes the one [`region::OneChannel`], and nothing after a failure rings the doorbell |
+//! | No doorbell before the submit | `ring` takes what `submit` returns |
+//! | The GPU cannot write to memory above the region | the page tables refuse it for a piece of [`region::High`] |
+//! | The graphics engine stays out of reset | the window's `switch_engines` writes nothing without its bit |
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
 //! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
@@ -36,8 +42,16 @@ mod acr;
 pub mod acr_files;
 pub mod acr_image;
 pub mod acr_walk;
+mod channel;
+pub mod channel_walk;
+mod commands;
+mod copy;
+mod copy_report;
+mod copy_stop;
+mod devices;
 mod falcons;
 pub mod firmware;
+mod instance;
 pub mod lines;
 pub mod netlist;
 pub mod node;
@@ -61,6 +75,10 @@ mod acr_reference;
 mod acr_simulator;
 #[cfg(all(test, unix))]
 mod acr_tests;
+#[cfg(test)]
+mod copy_simulator;
+#[cfg(all(test, unix))]
+mod copy_tests;
 #[cfg(all(test, unix))]
 mod page_tests;
 #[cfg(test)]
@@ -76,4 +94,6 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-pub use steps::{parse_limit, run, Board, End, Memory, LAST_STEP};
+pub use commands::Form;
+pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};
+pub use steps::{parse_limit, run, Board, End, Memory, COPY_STEP, LAST_STEP};

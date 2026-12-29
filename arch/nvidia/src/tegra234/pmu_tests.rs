@@ -1817,7 +1817,7 @@ fn step_5_may_touch_only_its_own_list() {
     let mut found = Vec::new();
     for register in regs::STEP_5 {
         for row in (0..32).map_while(|index| register.row(index)) {
-            if row.may_write() {
+            if row.may_write(0) {
                 found.push(row.offset());
             } else if !row.may_read() || special.contains(&row.offset()) {
                 assert!(special.contains(&row.offset()), "{:#x}", row.offset());

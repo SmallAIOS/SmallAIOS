@@ -165,7 +165,11 @@ pub(crate) struct Pages<'a> {
 }
 
 impl<'a> Pages<'a> {
-    unsafe fn new(services: &'a BootServices, bytes: u64) -> Result<Self, FileError> {
+    /// Pages wherever UEFI likes.
+    ///
+    /// # Safety
+    /// Boot services must be running, for as long as the result exists.
+    pub(crate) unsafe fn new(services: &'a BootServices, bytes: u64) -> Result<Self, FileError> {
         unsafe { Self::ask(services, bytes, ALLOCATE_ANY_PAGES, 0) }
     }
 

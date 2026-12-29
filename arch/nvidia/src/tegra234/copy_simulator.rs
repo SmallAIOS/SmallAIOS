@@ -1,0 +1,863 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The host and the copy engine of the pretend Orin: part of `simulator.rs`,
+//! and like that one written from the documents and not with the driver's
+//! constants.
+//!
+//! It sees memory only as the CPU has cleaned it, line by line, and the CPU
+//! sees what it writes only after it has forgotten its own copy. It finds the
+//! channel through the runlist, walks the page tables itself, and does what
+//! the commands say.
+//!
+//! It panics at whatever a driver must never do: a copy engine asked while it
+//! is in reset, the graphics engine put into reset, a runlist, PBDMA or channel
+//! that is not ours, a submit before the GPU has forgotten old page tables or
+//! knows BAR2, a doorbell before the channel is enabled, a second channel, a
+//! change of memory that the chip is using, a channel forgotten before it was
+//! taken off.
+
+use alloc::{collections::BTreeMap, vec::Vec};
+
+/// Microseconds.
+type After = u64;
+pub const EVER: u64 = u64::MAX;
+
+/// Registers of our runlist, PBDMA and channel, and of the copy engine.
+pub const L: u32 = 0xc0_0800;
+pub const P: u32 = 0x4_2000;
+pub const P2: u32 = 0x4_2800;
+pub const C: u32 = 0xc2_6004;
+pub const CE: u32 = 0x10_4500;
+const TOKEN: u32 = 0x12_0001;
+/// The bits of the four copy engines in 0x600, and of ours.
+pub const RESETS: u32 = 1 << 6 | 1 << 7 | 1 << 8 | 1 << 21;
+pub const OURS: u32 = 1 << 21;
+
+/// Twenty rows: the graphics engine, four copy engines, two of which have
+/// runlists of their own, an empty one, and two without an engine.
+pub const DEVICES: [u32; 20] = [
+    0x8000_0020,
+    0xc000_000c,
+    0x00c0_0000,
+    0x9300_0021,
+    0xc000_0006,
+    0x00c0_0001,
+    0x9301_0022,
+    0xc000_0007,
+    0x00c0_0002,
+    0x9302_0023,
+    0xc000_0015,
+    0x00c0_0800,
+    0x9303_0024,
+    0xc000_0008,
+    0x00c0_0c00,
+    0x9500_0012,
+    0x0011_0000,
+    0,
+    0x9600_0013,
+    0x0012_0000,
+];
+
+/// Places in the memory of the channel, for changes that nobody asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// With the bands before them.
+    Source,
+    Target,
+    Buffer,
+    User,
+    Ring,
+    Commands,
+    Marks,
+    Instance,
+    Bar2,
+    Runlist,
+    Tables,
+    TablesOfBar2,
+    /// An address in memory.
+    Memory(u64),
+}
+
+/// How the copy engine reads the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    /// What the CPU has cleaned.
+    Memory,
+    /// What the CPU has, cleaned or not: these lines of each two.
+    Caches([bool; 2]),
+    /// Addresses only up to this bit.
+    Cut(u32),
+}
+
+pub struct Copy {
+    /// When after the doorbell each mark comes, and which bits of it are wrong.
+    pub marks: [(After, u32); 2],
+    /// When the copy is done, and how many bytes of it.
+    pub copied: (After, usize),
+    pub reads: Reads,
+    /// Changes of memory: after which doorbell (0, 1) and when, where, and
+    /// which bits of a byte.
+    pub strays: Vec<(usize, After, Place, usize, u8)>,
+    /// The same after the channel was taken off: words that are written.
+    pub on_save: Vec<(Place, usize, u32)>,
+    /// Bits that come in a register: after which doorbell, when, where. They
+    /// stay until they are written back.
+    pub events: Vec<(usize, After, u32, u32)>,
+    /// Registers that read so in step 6, and those that do after the submit.
+    pub values: Vec<(u32, u32)>,
+    pub after_submit: Vec<(u32, u32)>,
+    /// Registers that read with these bits changed once they were written.
+    pub stays: Vec<(u32, u32)>,
+    /// Writes to these leave an error flag.
+    pub refuse: Vec<u32>,
+    written: Vec<u32>,
+    /// How often 0x600 reads wrong after a write.
+    pub engines_late: u32,
+    /// Which bits of it never change.
+    pub engines_stuck: u32,
+    /// What 0x100c80 reads after so many times that the GPU was told to forget.
+    pub mmu: [u32; 3],
+    /// Bits of an event that comes with the preempt.
+    pub at_preempt: Option<(u32, u32)>,
+    /// How often BAR2 reads as busy.
+    pub bar2_busy: u32,
+    /// When a submit is done.
+    pub submitted: After,
+    /// When the PBDMA, and the engine, let go after the preempt.
+    pub leaves: [After; 2],
+    /// Instead of "loaded", how both read meanwhile.
+    pub state: u32,
+    /// "No valid context" comes back until the methods are thrown away, or
+    /// until the PBDMA is told that there are contexts.
+    pub context: Option<Context>,
+    /// The engine stands still when asked.
+    pub holds: bool,
+
+    pub doorbells: usize,
+    pub submits: Vec<u32>,
+    pub written_to_stop: Vec<(u32, u32)>,
+    now: u64,
+    reset: Reset,
+    forgotten: Vec<u64>,
+    root: u32,
+    bar2: u32,
+    list: [u32; 2],
+    channel: Option<Known>,
+    submitted_at: u64,
+    enabled: bool,
+    get: u32,
+    work: Vec<(u64, Work)>,
+    kept: BTreeMap<u32, u32>,
+    /// Bits of events, by register.
+    raised: BTreeMap<u32, u32>,
+    preempted: Option<u64>,
+    left: [bool; 2],
+    saved: bool,
+    methods: BTreeMap<(u32, u32), u32>,
+    /// Memory as the GPU sees it, in lines of 64 bytes, and as the CPU saw it
+    /// last.
+    memory: BTreeMap<u64, [u8; 64]>,
+    seen: BTreeMap<u64, [u8; 64]>,
+    refused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Context {
+    NeedsMethods,
+    NeedsTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reset {
+    Before,
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    instance: u64,
+    user: u64,
+    runlist: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    Mark(u64, u32),
+    /// From, to, bytes.
+    Copy(u64, u64, usize),
+    Change(u64, u8),
+    Raise(u32, u32),
+}
+
+impl Copy {
+    pub fn new() -> Self {
+        Self {
+            marks: [(300, 0), (900, 0)],
+            copied: (500, 0x1_0000),
+            reads: Reads::Memory,
+            strays: Vec::new(),
+            on_save: Vec::new(),
+            events: Vec::new(),
+            values: Vec::new(),
+            after_submit: Vec::new(),
+            stays: Vec::new(),
+            refuse: Vec::new(),
+            written: Vec::new(),
+            engines_late: 2,
+            engines_stuck: 0,
+            mmu: [0x0210_8000; 3],
+            at_preempt: None,
+            bar2_busy: 1,
+            submitted: 150,
+            leaves: [40, 90],
+            state: 1,
+            context: None,
+            holds: true,
+            doorbells: 0,
+            submits: Vec::new(),
+            written_to_stop: Vec::new(),
+            now: 0,
+            reset: Reset::Before,
+            forgotten: Vec::new(),
+            root: 0,
+            bar2: 0,
+            list: [0; 2],
+            channel: None,
+            submitted_at: 0,
+            enabled: false,
+            get: 0,
+            work: Vec::new(),
+            kept: BTreeMap::new(),
+            // What the resets of a cold start leave.
+            raised: [(P + 0x108, 1 << 24), (L + 0x100, 0x330)].into(),
+            preempted: None,
+            left: [false; 2],
+            saved: false,
+            methods: BTreeMap::new(),
+            memory: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            refused: false,
+        }
+    }
+
+    /// Bits of events from before step 6.
+    pub fn raise(&mut self, register: u32, bits: u32) {
+        *self.raised.entry(register).or_default() |= bits;
+    }
+
+    /// What a register reads instead of what a good chip says.
+    fn instead(&mut self, offset: u32) -> Option<u32> {
+        let after = self
+            .after_submit
+            .iter()
+            .filter(|_| !self.submits.is_empty());
+        let mut all = after.chain(&self.values);
+        let (_, value) = *all.find(|(o, _)| *o == offset)?;
+        self.refused |= matches!(value >> 16, 0xbadf | 0xbad0 | 0xffff);
+        Some(value)
+    }
+
+    pub fn was_refused(&mut self) -> bool {
+        core::mem::take(&mut self.refused)
+    }
+
+    pub fn is_in_reset(&self) -> bool {
+        self.reset == Reset::In
+    }
+
+    // Memory.
+
+    /// The CPU cleans and forgets this memory.
+    pub fn seen(&mut self, start: u64, length: u64, now: u64) {
+        self.go_on(now);
+        assert_eq!((start % 64, length % 64), (0, 0));
+        // Of the large parts, which nobody was given, only what is known.
+        let all: Vec<u64> = if length > 0x10_0000 {
+            let known = self.memory.range(start..start + length);
+            known.map(|(line, _)| *line).collect()
+        } else {
+            (start..start + length).step_by(64).collect()
+        };
+        for line in all {
+            // SAFETY: a line of the test's own memory, which it cleans.
+            let mut cpu = unsafe { (line as *const [u8; 64]).read_volatile() };
+            let before = self.seen.get(&line);
+            if before != Some(&cpu) {
+                if before.is_some() {
+                    self.may_change(line, &cpu);
+                }
+                self.memory.insert(line, cpu);
+            }
+            cpu = self.memory[&line];
+            self.seen.insert(line, cpu);
+            // SAFETY: the same.
+            unsafe { (line as *mut [u8; 64]).write_volatile(cpu) };
+        }
+    }
+
+    /// After the submit the CPU writes only its word of the shared page, and
+    /// the source.
+    fn may_change(&self, line: u64, new: &[u8; 64]) {
+        let Some(known) = self.channel else { return };
+        let inside = |start: u64, length: u64| (start..start + length).contains(&line);
+        if inside(known.user, 512) {
+            assert_eq!(line, known.user + 128, "not the ring's line");
+            let old = self.memory[&line];
+            for at in (0..64).filter(|at| !(12..16).contains(at)) {
+                assert_eq!(
+                    new[at], old[at],
+                    "the CPU wrote over what the chip had written, or beside its word"
+                );
+            }
+            return;
+        }
+        let source = self.walk(self.root_of(known), 0x44_0000).map(|(m, _)| m);
+        assert!(
+            source.is_some_and(|source| inside(source + 0x1_0000, 0x1_0000)),
+            "{line:#x} was changed while the chip knows the channel"
+        );
+    }
+
+    fn word(&self, address: u64) -> u32 {
+        let line = self.memory.get(&(address / 64 * 64));
+        let line = line.unwrap_or_else(|| panic!("{address:#x} was not cleaned"));
+        let at = (address % 64) as usize;
+        u32::from_le_bytes(line[at..at + 4].try_into().unwrap())
+    }
+
+    fn long(&self, address: u64) -> u64 {
+        u64::from(self.word(address + 4)) << 32 | u64::from(self.word(address))
+    }
+
+    fn write_byte(&mut self, address: u64, change: impl FnOnce(u8) -> u8) {
+        let number = address / 64 * 64;
+        let line = self.memory.entry(number).or_insert_with(|| {
+            // SAFETY: only tests say where something is changed, and choose
+            // their own memory.
+            let line = unsafe { (number as *const [u8; 64]).read_volatile() };
+            // The CPU has not changed it, and has not seen this either.
+            self.seen.insert(number, line);
+            line
+        });
+        let byte = &mut line[(address % 64) as usize];
+        *byte = change(*byte);
+    }
+
+    fn write_word(&mut self, address: u64, word: u32) {
+        for (at, byte) in (address..).zip(word.to_le_bytes()) {
+            self.write_byte(at, |_| byte);
+        }
+    }
+
+    /// Five levels, each with its lowest bit, entries and their size. Returns
+    /// the memory and whether it may be written.
+    fn walk(&self, root: u64, place: u64) -> Option<(u64, bool)> {
+        let levels = [
+            (47, 4, 8),
+            (38, 512, 8),
+            (29, 512, 8),
+            (21, 256, 16),
+            (12, 512, 8),
+        ];
+        let mut table = root;
+        for (shift, entries, bytes) in levels {
+            let number = place >> shift & (entries - 1);
+            let entry = self.long(table + number * bytes + bytes - 8);
+            if entry & 0b110 != 0b110 {
+                return None;
+            }
+            let memory = (entry >> 8 & 0x1ff_ffff) << 12;
+            if shift == 12 {
+                assert_eq!(entry & 1, 1, "an entry that is not valid");
+                return Some((memory | place & 0xfff, entry & 0x40 == 0));
+            }
+            assert_eq!(entry & 1, 0);
+            table = memory;
+        }
+        None
+    }
+
+    fn root_of(&self, known: Known) -> u64 {
+        self.long(known.instance + 0x200) >> 12 << 12
+    }
+
+    fn shown(&self, place: u64, write: bool) -> u64 {
+        let known = self.channel.expect("no channel");
+        let found = self.walk(self.root_of(known), place);
+        let (memory, may_write) = found.unwrap_or_else(|| panic!("nothing at {place:#x}"));
+        assert!(may_write || !write, "{place:#x} is read-only");
+        memory
+    }
+
+    fn find(&self, place: Place) -> u64 {
+        let known = || self.channel.expect("no channel");
+        match place {
+            Place::Source => self.shown(0x44_0000, false),
+            Place::Target => self.shown(0x48_0000, true),
+            Place::Ring => self.shown(0x40_0000, false),
+            Place::Commands => self.shown(0x41_0000, false),
+            Place::Marks => self.shown(0x42_0000, true),
+            Place::Buffer => {
+                let block = u64::from(self.bar2 & 0x0fff_ffff) << 12;
+                let root = self.long(block + 0x200) >> 12 << 12;
+                self.walk(root, 0x20_0000).expect("no method buffer").0
+            }
+            Place::User => known().user,
+            Place::Instance => known().instance,
+            Place::Runlist => known().runlist,
+            Place::Bar2 => u64::from(self.bar2 & 0x0fff_ffff) << 12,
+            Place::Tables => self.root_of(known()),
+            Place::TablesOfBar2 => {
+                self.long((u64::from(self.bar2 & 0x0fff_ffff) << 12) + 0x200) >> 12 << 12
+            }
+            Place::Memory(address) => address,
+        }
+    }
+
+    // Work.
+
+    pub fn go_on(&mut self, now: u64) {
+        self.now = now;
+        self.work.sort_by_key(|(at, _)| *at);
+        while self.work.first().is_some_and(|(at, _)| *at <= now) {
+            match self.work.remove(0).1 {
+                // An engine in reset writes nothing.
+                _ if self.reset != Reset::Out => {}
+                Work::Mark(address, number) => self.write_word(address, number),
+                Work::Copy(from, to, bytes) => self.copy(from, to, bytes),
+                Work::Change(address, bits) => self.write_byte(address, |byte| byte ^ bits),
+                Work::Raise(register, bits) => {
+                    *self.raised.entry(register).or_default() |= bits;
+                }
+            }
+        }
+        if let Some(at) = self.preempted {
+            // An event that waits keeps the PBDMA from letting go.
+            let waits = [P + 0x108, P + 0x148]
+                .iter()
+                .any(|event| self.raised.get(event).is_some_and(|bits| *bits != 0));
+            self.left[0] |= !waits && now - at >= self.leaves[0];
+            self.left[1] |= self.left[0] && now - at >= self.leaves[1];
+            if self.left == [true; 2] && !self.saved {
+                self.saved = true;
+                self.save();
+            }
+        }
+    }
+
+    /// The chip writes the state of the channel to its two pages.
+    fn save(&mut self) {
+        let known = self.channel.unwrap();
+        for at in [0x08, 0x48, 0x1fc] {
+            self.write_word(known.instance + at, 0x1234_5678);
+        }
+        for word in [16, 17, 18, 19, 22, 23, 24] {
+            self.write_word(known.user + word * 4, 0x41_0000 + word as u32);
+        }
+        self.write_word(known.user + 0x88, self.get);
+        for (place, at, word) in core::mem::take(&mut self.on_save) {
+            self.write_word(self.find(place) + at as u64, word);
+        }
+    }
+
+    fn copy(&mut self, from: u64, to: u64, bytes: usize) {
+        for at in (0..bytes as u64).step_by(4) {
+            let source = self.shown(from + at, false);
+            let word = match self.reads {
+                Reads::Memory => self.word(source),
+                // SAFETY: the source, which is the test's own memory.
+                Reads::Caches(lines) if lines[(at / 64 % 2) as usize] => unsafe {
+                    (source as *const u32).read_volatile()
+                },
+                Reads::Caches(_) => self.word(source),
+                Reads::Cut(bit) if source >> bit != 0 => 0x5555_0000 | at as u32,
+                Reads::Cut(_) => self.word(source),
+            };
+            self.write_word(self.shown(to + at, true), word);
+        }
+    }
+
+    fn ring_the_doorbell(&mut self, value: u32) {
+        assert_eq!(value, TOKEN);
+        assert!(self.enabled, "the channel is not enabled");
+        assert!(self.preempted.is_none(), "the channel was taken off");
+        let stage = self.doorbells;
+        self.doorbells += 1;
+        let known = self.channel.unwrap();
+        let put = self.word(known.user + 0x8c);
+        assert_eq!(put, stage as u32 + 1, "one entry for each doorbell");
+        // The host's part of the instance block.
+        let block = |at: u64| self.word(known.instance + at);
+        assert_eq!(block(0x10), 0xc76f, "the signature");
+        assert_eq!(block(0xfc) >> 16 & 0xfff, 1, "the channel's number");
+        assert_ne!(block(0xf4) & 0x1000, 0, "it writes its page back");
+        assert_eq!(block(0xf4) & 0x100, 0, "a privileged channel");
+        assert_eq!(self.long(known.instance + 0x220), 0x20_0000);
+        self.find(Place::Buffer);
+        let size = 1 << (block(0x4c) >> 16 & 0x1f);
+        let ring = u64::from(block(0x48)) | u64::from(block(0x4c) & 0xff) << 32;
+        while self.get != put {
+            let entry = self.long(self.shown(ring + 8 * u64::from(self.get % size), false));
+            self.do_commands(
+                stage,
+                entry & 0xff_ffff_fffc,
+                (entry >> 42) as usize & 0x1f_ffff,
+            );
+            self.get += 1;
+        }
+        self.write_word(known.user + 0x88, self.get);
+        for (_, after, place, at, bits) in self.strays.clone().iter().filter(|s| s.0 == stage) {
+            let address = self.find(*place).wrapping_add_signed(*at as isize as i64);
+            self.later(*after, Work::Change(address, *bits));
+        }
+        for (_, after, register, bits) in self.events.clone().iter().filter(|e| e.0 == stage) {
+            self.later(*after, Work::Raise(*register, *bits));
+        }
+        if self.context.is_some() && stage == 1 {
+            self.later(100, Work::Raise(P + 0x148, 1 << 31));
+        }
+    }
+
+    fn later(&mut self, after: After, work: Work) {
+        if after != EVER {
+            self.work.push((self.now + after, work));
+        }
+    }
+
+    fn do_commands(&mut self, stage: usize, start: u64, words: usize) {
+        let words: Vec<u32> = (0..words as u64)
+            .map(|i| self.word(self.shown(start + 4 * i, false)))
+            .collect();
+        let mut words = words.into_iter();
+        while let Some(header) = words.next() {
+            assert_eq!(header >> 29, 1, "{header:#x}");
+            let subchannel = header >> 13 & 7;
+            for index in 0..header >> 16 & 0x1fff {
+                let method = ((header & 0xfff) + index) * 4;
+                let value = words.next().expect("cut off");
+                self.methods.insert((subchannel, method), value);
+                self.method(stage, subchannel, method, value);
+            }
+        }
+    }
+
+    fn method(&mut self, stage: usize, subchannel: u32, method: u32, value: u32) {
+        let get = |method: u32| self.methods.get(&(subchannel, method)).copied();
+        let long = |high, low| u64::from(get(high).unwrap()) << 32 | u64::from(get(low).unwrap());
+        let (mark_at, wrong) = self.marks[stage];
+        match (subchannel, method) {
+            (0, 0x6c) => {
+                assert_eq!(get(0x68), Some(0));
+                assert_eq!(value & 0xf, 1, "not a release");
+                assert_eq!(value >> 20 & 1, stage as u32, "it must wait for the engine");
+                let place = long(0x60, 0x5c);
+                let number = get(0x64).unwrap() ^ wrong;
+                let place = self.shown(place, true);
+                self.later(mark_at, Work::Mark(place, number));
+            }
+            (4, 0) => assert_eq!(value, 0xc7b5),
+            (4, 0x300) => {
+                assert_eq!(get(0), Some(0xc7b5), "no class");
+                assert_eq!(value & 0x3000, 0, "physical addresses");
+                assert!(matches!(value, 0x185 | 0x18e), "{value:#x}");
+                assert_eq!(get(0x41c), Some(1));
+                let bytes = get(0x418).unwrap() as usize;
+                assert_eq!(bytes, 0x1_0000);
+                let (from, to) = (long(0x400, 0x404), long(0x408, 0x40c));
+                assert_eq!((from, to), (0x45_0000, 0x49_0000));
+                let (at, bytes) = self.copied;
+                let mark = (value == 0x18e).then(|| {
+                    (
+                        self.shown(long(0x240, 0x244), true),
+                        get(0x248).unwrap() ^ wrong,
+                    )
+                });
+                self.later(at, Work::Copy(from, to, bytes));
+                if let Some((place, number)) = mark {
+                    self.later(mark_at, Work::Mark(place, number));
+                }
+            }
+            (0, 0x5c..=0x68) | (4, 0x240..=0x248 | 0x400..=0x41c) => {}
+            other => panic!("the method {other:x?}"),
+        }
+    }
+
+    // Registers.
+
+    /// 0x600, whose other bits belong to `simulator.rs`.
+    pub fn read_engines(&mut self, engines: u32) -> u32 {
+        if let Some(value) = self.instead(0x600) {
+            return value;
+        }
+        if self.engines_late > 0 && self.reset != Reset::Before {
+            self.engines_late -= u32::from(self.engines_late != u32::MAX);
+            return engines ^ OURS;
+        }
+        engines
+    }
+
+    pub fn write_engines(&mut self, engines: u32, value: u32) -> u32 {
+        assert_ne!(value & 1 << 12, 0, "the graphics engine into reset");
+        assert_eq!((engines ^ value) & !RESETS, 0, "another engine");
+        self.refused |= self.refuse.contains(&0x600);
+        self.engines_late = self.engines_late.max(1);
+        match (self.reset, value & RESETS) {
+            (Reset::Before, 0) => self.reset = Reset::In,
+            (Reset::In, RESETS) if self.channel.is_none() => self.reset = Reset::Out,
+            (Reset::Out, left) => {
+                assert_eq!(left, RESETS & !OURS, "only ours, after a failure");
+                self.reset = Reset::In;
+            }
+            other => panic!("0x600: {other:x?}"),
+        }
+        value ^ (engines ^ value) & self.engines_stuck
+    }
+
+    /// A register, or `None` if it is none of these.
+    pub fn read(&mut self, offset: u32, now: u64) -> Option<u32> {
+        self.go_on(now);
+        if let Some(value) = self.instead(offset) {
+            return Some(value);
+        }
+        let known = matches!(
+            offset,
+            0x2_2444 | 0x10_0c80 | 0x10_0e4c..0x10_0e64 | 0x1710 | 0x1714
+                | 0x4_0000..0x4_3000 | 0xc0_0000..0xc3_0000 | 0x10_4000..0x10_5000
+        );
+        if !known {
+            return None;
+        }
+        let kept = |default: u32| self.kept.get(&offset).copied().unwrap_or(default);
+        let raised = self.raised.get(&offset).copied().unwrap_or(0);
+        let gone = |i: usize| self.submits.is_empty() || self.left[i] || !self.enabled_once();
+        let of_group = |i: usize| {
+            if gone(i) {
+                0
+            } else {
+                self.state << 13 | 0x1_0001
+            }
+        };
+        let changed = self.written.contains(&offset);
+        let mut stays = self.stays.iter().filter(|(o, _)| changed && *o == offset);
+        let stays = stays.next().map_or(0, |(_, bits)| *bits);
+        let value = match offset {
+            0x2_2444 => 4,
+            0x10_0c80 => self.mmu[self.forgotten.len().min(2)],
+            0x10_0e60 => raised,
+            0x10_0e4c..0x10_0e60 => raised,
+            0x1714 => self.bar2,
+            0x1710 => {
+                let busy = self.bar2_busy > 0;
+                self.bar2_busy -= u32::from(busy && self.bar2_busy != u32::MAX);
+                u32::from(busy) << 2 | 3
+            }
+            0x10_4000..0x10_5000 => {
+                assert_eq!(self.reset, Reset::Out, "CHIP STOPS: {offset:#x} in reset");
+                match offset {
+                    0x10_4028 => 0x30,
+                    _ if offset == CE + 0x14 => kept(0),
+                    _ if offset == CE + 0x1c => {
+                        let asked = kept(0);
+                        asked | u32::from(asked & 0x100 != 0 && self.holds) << 9
+                    }
+                    _ if (CE..CE + 0x80).contains(&offset) => raised,
+                    _ => panic!("{offset:#x} is not our copy engine"),
+                }
+            }
+            C => {
+                let on = u32::from(!gone(0)) << 6 | u32::from(!gone(1)) << 7;
+                u32::from(self.enabled) << 1 | on | raised
+            }
+            _ if (L..L + 0x400).contains(&offset) => match offset - L {
+                0x00 => 0x400,
+                0x04 => 0xc2_600b,
+                0x08 => 0x12_0000,
+                0x10 => 0x8004_2004,
+                0x14 => 0x8004_2805,
+                0x80 => self.list[0],
+                0x84 => self.list[1],
+                0x8c => {
+                    let since = self.now - self.submitted_at;
+                    let pending = !self.submits.is_empty() && since < self.submitted;
+                    u32::from(pending) << 15 | 2
+                }
+                0x100 => {
+                    let tree = self.raised.get(&(P + 0x108)).is_some_and(|bits| *bits != 0);
+                    raised | u32::from(tree) << 16
+                }
+                0x200 => of_group(1) | raised,
+                0x28 | 0x94 | 0x98 | 0x300 => kept(0),
+                0x50 => 0x4042,
+                0x220 => 0x8000_1000,
+                _ => raised,
+            },
+            _ if (P..P + 0x800).contains(&offset) => match offset - P {
+                0x15c => of_group(0),
+                0x14 => self.get,
+                0xac => kept(0),
+                0xc0 if self.context == Some(Context::NeedsMethods) => kept(0x8004_00c0),
+                0xc8 | 0xd0 | 0xd8 if self.context == Some(Context::NeedsMethods) => {
+                    kept(0x8004_0000 + offset)
+                }
+                _ => raised,
+            },
+            _ if (P2..P2 + 0x800).contains(&offset) => 0,
+            _ => panic!("{offset:#x} is not of our runlist"),
+        };
+        Some(value ^ stays)
+    }
+
+    const fn enabled_once(&self) -> bool {
+        self.enabled || self.preempted.is_some()
+    }
+
+    /// Returns whether this register is one of these.
+    pub fn write(&mut self, offset: u32, value: u32, now: u64) -> bool {
+        self.go_on(now);
+        self.refused |= self.refuse.contains(&offset);
+        self.written.push(offset);
+        let is_context = |register: u32, bits: u32| register == P + 0x148 && bits >> 31 == 1;
+        match offset {
+            0x10_0cb8 => {
+                assert_eq!(value & 0xf, 2, "not memory outside the CPU's caches");
+                self.root = value;
+            }
+            0x10_0cbc => {
+                assert_eq!(value, 0x8000_0001);
+                self.forgotten.push(u64::from(self.root >> 4) << 12);
+            }
+            0x1714 => {
+                assert_eq!(value >> 28, 0xb);
+                assert_eq!(self.reset, Reset::Out);
+                assert!(self.bar2 == 0, "BAR2 twice");
+                self.bar2 = value;
+                let root = self.find(Place::TablesOfBar2);
+                assert!(self.forgotten.contains(&root), "old page tables of BAR2");
+                self.find(Place::Buffer);
+            }
+            0x10_0e60 => {
+                assert_eq!(value & !0x8000_00ff, 0, "{value:#x}");
+                *self.raised.entry(offset).or_default() &= !value;
+            }
+            0xbb_0090 => self.ring_the_doorbell(value),
+            C => self.write_channel(value),
+            _ if offset == CE + 0x14 => {
+                self.kept.insert(offset, value);
+            }
+            _ if offset == CE + 0x1c => {
+                assert!(self.preempted.is_some(), "it holds only after a failure");
+                self.kept.insert(offset, value);
+            }
+            _ if (L..L + 0x400).contains(&offset) => match offset - L {
+                0x28 | 0x300 => {
+                    self.kept.insert(offset, value);
+                }
+                0x94 => {
+                    self.written_to_stop.push((offset, value));
+                    self.kept.insert(offset, value);
+                }
+                0x80 | 0x84 => self.list[(offset - L - 0x80) as usize / 4] = value,
+                0x88 => self.submit(value),
+                0x98 => {
+                    assert!(value == 0 || value == 0x100_0001);
+                    assert!(!self.enabled, "the channel is still enabled");
+                    self.preempted = Some(now);
+                    if let Some((register, bits)) = self.at_preempt {
+                        self.raise(register, bits);
+                    }
+                }
+                0x100 => {
+                    *self.raised.entry(offset).or_default() &= !value;
+                }
+                _ => panic!("{offset:#x} := {value:#x}"),
+            },
+            _ if (P..P + 0x800).contains(&offset) => match offset - P {
+                0x108 | 0x148 => {
+                    let comes_back = is_context(offset, value) && self.context.is_some();
+                    *self.raised.entry(offset).or_default() &= !value;
+                    if comes_back {
+                        *self.raised.entry(offset).or_default() |= 1 << 31;
+                    }
+                }
+                0xac => {
+                    assert_eq!(value, 0x3_0000);
+                    self.written_to_stop.push((offset, value));
+                    self.kept.insert(offset, value);
+                    if self.context == Some(Context::NeedsTarget) {
+                        self.context = None;
+                    }
+                }
+                0xc0 | 0xc8 | 0xd0 | 0xd8 => {
+                    assert_eq!(value >> 31, 0, "a method of ours");
+                    self.written_to_stop.push((offset, value));
+                    self.kept.insert(offset, value);
+                    if offset - P == 0xd8 && self.context == Some(Context::NeedsMethods) {
+                        self.context = None;
+                        // The others were thrown away before it.
+                        assert_eq!(self.written_to_stop.len() % 4, 1);
+                    }
+                }
+                _ => panic!("{offset:#x} := {value:#x}"),
+            },
+            0x4_0000..0x4_3000 | 0xc0_0000..0xc3_0000 | 0x10_4000..0x10_5000 => {
+                panic!("{offset:#x} := {value:#x} is not ours")
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn write_channel(&mut self, value: u32) {
+        match value {
+            2 => {
+                assert_eq!(self.submits, [2], "enabled before the submit");
+                assert!(self.now - self.submitted_at >= self.submitted);
+                self.enabled = true;
+            }
+            3 => self.enabled = false,
+            0x11 | 0x21 => {
+                self.written_to_stop.push((C, value));
+                *self.raised.entry(C).or_default() &= !(value & 0x30);
+            }
+            0xffff_ffff => {
+                let is_off = self.submits.is_empty() || self.left == [true; 2];
+                assert!(is_off && !self.enabled, "the channel is still in use");
+                self.raised.remove(&C);
+            }
+            _ => panic!("channel 1 := {value:#x}"),
+        }
+    }
+
+    fn submit(&mut self, value: u32) {
+        assert_eq!(self.reset, Reset::Out);
+        self.submitted_at = self.now;
+        self.submits.push(value);
+        if value == 0 {
+            assert_eq!(self.left, [true; 2], "an empty list too early");
+            return;
+        }
+        assert_eq!((value, self.submits.len()), (2, 1), "a second submit");
+        assert_ne!(self.bar2, 0, "without BAR2");
+        assert!(!self.raised.contains_key(&(P + 0x108)) || self.raised[&(P + 0x108)] == 0);
+        assert_eq!(self.list[0] & 0xfff, 3);
+        let runlist = u64::from(self.list[1]) << 32 | u64::from(self.list[0] & !0xfff);
+        let word = |i: u64| self.word(runlist + 4 * i);
+        // One group with one channel, both number 1.
+        assert_eq!([word(0), word(1), word(2)], [0x8003_0001, 1, 1]);
+        assert_eq!((word(4) & 0x1ff, word(6) & 0xfff), (0xf0, 1));
+        let known = Known {
+            user: u64::from(word(5)) << 32 | u64::from(word(4) & !0x1ff),
+            instance: u64::from(word(7)) << 32 | u64::from(word(6) & !0xfff),
+            runlist,
+        };
+        assert!(
+            self.forgotten.contains(&self.root_of(known)),
+            "the GPU may still know old page tables"
+        );
+        // The page that both write is empty at first.
+        assert!((0..128).all(|i| self.word(known.user + i * 4) == 0));
+        self.channel = Some(known);
+    }
+}

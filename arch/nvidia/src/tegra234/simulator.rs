@@ -34,8 +34,10 @@ use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
 use super::acr_simulator::Gsp;
+use super::copy::Choice;
+use super::copy_simulator::{Copy, DEVICES};
 use super::pmu_simulator::Pmu;
-use super::region::{Ours, Region};
+use super::region::{High, Ours, Region};
 use super::steps::{Board, Memory};
 use super::window;
 
@@ -155,6 +157,11 @@ pub struct Chip {
     /// For step 5.
     pub pmu: Option<Pmu>,
     is_step_5: bool,
+    /// For step 6.
+    pub copy: Option<Copy>,
+    is_step_6: bool,
+    /// Another treatment of a message, from step 6 on.
+    pub treat_in_step_6: Option<(u32, u32, Treatment)>,
     /// Microseconds for a line on serial. Only counted with step 5, whose
     /// lines come while a program waits. The steps before print up to four
     /// between two looks at the temperature.
@@ -226,8 +233,24 @@ impl Chip {
         self.pmu.as_mut().filter(|_| self.is_step_5)
     }
 
+    /// The host and the copy engine, from step 6 on.
+    fn copy(&mut self) -> Option<&mut Copy> {
+        self.copy.as_mut().filter(|_| self.is_step_6)
+    }
+
     /// Registers whose value depends on how often they were read.
     fn slow_register(&mut self, offset: u32) -> Option<u32> {
+        let (time, engines) = (self.time, self.engines);
+        if let Some(copy) = self.copy() {
+            let value = if offset == 0x600 {
+                Some(copy.read_engines(engines))
+            } else {
+                copy.read(offset, time)
+            };
+            if value.is_some() {
+                return value;
+            }
+        }
         if let Some(value) = self.pmu().and_then(|pmu| pmu.read(offset)) {
             return Some(value);
         }
@@ -278,17 +301,27 @@ impl Chip {
         // Step 2 writes only these.
         let harmless = matches!((offset, value), (0xb8_1610, _) | (0x12_004c, 4));
         assert!(self.told || harmless, "{offset:#x} without a warning");
+        let (time, engines) = (self.time, self.engines);
+        let of_copy = match self.copy() {
+            Some(copy) if offset == 0x600 => {
+                self.engines = copy.write_engines(engines, value);
+                true
+            }
+            Some(copy) => copy.write(offset, value, time),
+            None => false,
+        };
         let cleaned = core::mem::take(&mut self.cleaned);
-        let of_pmu = self
-            .pmu()
-            .is_some_and(|pmu| pmu.write((offset, value), &cleaned));
+        let of_pmu = !of_copy
+            && self
+                .pmu()
+                .is_some_and(|pmu| pmu.write((offset, value), &cleaned));
         self.cleaned = cleaned;
         match (offset, value) {
             (0x10_b388, _) if of_pmu => {
                 let writes = self.pmu.as_ref().unwrap().writes.clone();
                 self.gsp.as_mut().unwrap().written_by_gpu(&writes);
             }
-            _ if of_pmu => {}
+            _ if of_pmu || of_copy => {}
             (0xb8_1610, 0xffff_ffff) | (0x1140, 0x9c00_01fc) => {}
             (0x12_004c, 4) => self.ring_started = true,
             (0x12_004c, 2) => {
@@ -361,6 +394,12 @@ impl Chip {
         } else if matches!(offset, 0x1140 | 0x10_0c10 | 0x10_0cc8 | 0x10_0ccc) {
             self.kept.push((offset, value));
         }
+    }
+
+    /// Whether the last access was refused by the PMU or the host.
+    fn was_refused(&mut self) -> bool {
+        let of_pmu = self.pmu.as_mut().is_some_and(Pmu::was_refused);
+        self.copy.as_mut().is_some_and(Copy::was_refused) || of_pmu
     }
 
     /// The GPU may write to a page from now on.
@@ -458,9 +497,9 @@ impl Chip {
         let word = |i: usize| self.send[MESSAGE / 4 + i];
         let message = [word(0), word(2), word(3), word(4), word(5)];
         self.send[READ_COUNT / 4] = sent;
-        let treatment = self
-            .treatments
-            .iter()
+        let of_step_6 = self.treat_in_step_6.iter().filter(|_| self.is_step_6);
+        let treatment = of_step_6
+            .chain(&self.treatments)
             .find(|(number, first, _)| (*number, *first) == (message[0], message[1]))
             .map(|(.., treatment)| *treatment);
         if message[0] == 27 {
@@ -599,7 +638,7 @@ impl Registers for Gpu {
         }
         chip.reads += 1;
         let slow = chip.slow_register(offset);
-        if chip.pmu.as_mut().is_some_and(|pmu| pmu.was_refused()) {
+        if chip.was_refused() {
             chip.posted[2] |= 4;
         }
         if let Some((_, value)) = chip.bad_read.filter(|(at, _)| *at == chip.reads) {
@@ -618,7 +657,7 @@ impl Registers for Gpu {
         chip.count(offset);
         chip.events.push(Event::Wrote(offset, value));
         chip.take(offset, value);
-        if chip.pmu.as_mut().is_some_and(|pmu| pmu.was_refused()) {
+        if chip.was_refused() {
             chip.posted[2] |= 4;
         }
     }
@@ -635,6 +674,8 @@ pub struct Orin {
     pub entries: [u64; window::BLOCKS],
     pub memory: Vec<Memory>,
     pub region: Option<Region>,
+    pub high: Option<High>,
+    pub choice: Choice,
     pub netlist: Option<&'static [u8]>,
     /// The files of step 4, by name.
     pub files: Vec<(&'static str, &'static [u8])>,
@@ -716,6 +757,9 @@ impl Orin {
             gsp: None,
             pmu: None,
             is_step_5: false,
+            copy: None,
+            is_step_6: false,
+            treat_in_step_6: None,
             line_takes: 0,
             gpc_rate_later: None,
             span: (0, 0),
@@ -740,6 +784,8 @@ impl Orin {
             .map(|(name, start, end)| Memory { name, start, end })
             .to_vec(),
             region: None,
+            high: None,
+            choice: Choice::USUAL,
             netlist: None,
             files: Vec::new(),
             stray_write: None,
@@ -778,6 +824,14 @@ impl Orin {
         Self::with_files(region, files).with(|chip| {
             chip.pmu = Some(Pmu::new());
             chip.line_takes = 27_000;
+        })
+    }
+
+    /// The same for step 6.
+    pub fn with_copy(region: Region, files: &[(&'static str, &'static [u8])]) -> Self {
+        Self::with_programs(region, files).with(|chip| {
+            chip.copy = Some(Copy::new());
+            chip.devices = DEVICES.to_vec();
         })
     }
 
@@ -908,6 +962,14 @@ impl Board for Orin {
         self.region.as_mut()
     }
 
+    fn choice(&self) -> Choice {
+        self.choice
+    }
+
+    fn high(&mut self) -> Option<&mut High> {
+        self.high.as_mut()
+    }
+
     fn clean_and_invalidate(&mut self, memory: Ours) {
         let mut chip = self.chip.borrow_mut();
         let (start, length) = (memory.start(), memory.length());
@@ -915,6 +977,10 @@ impl Board for Orin {
         chip.cleaned.push((start, length));
         if let Some(pmu) = &mut chip.pmu {
             pmu.seen(start, length);
+        }
+        let time = chip.time;
+        if let Some(copy) = chip.copy() {
+            copy.seen(start, length, time);
         }
         // Only now does the CPU see what the GPU did.
         chip.strayed.retain(|address| {
@@ -964,6 +1030,7 @@ impl Board for Orin {
         let mut chip = self.chip.borrow_mut();
         let line = line.to_string();
         chip.is_step_5 |= line.starts_with("GPU step 5: ");
+        chip.is_step_6 |= line.starts_with("GPU step 6: ");
         let line = Event::Said(line);
         chip.time += chip.line_takes;
         chip.events.push(line);

@@ -82,6 +82,7 @@ pub struct Region {
     /// Until they were taken.
     start: Option<OneStart>,
     pmu_start: Option<OnePmuStart>,
+    channel: Option<OneChannel>,
 }
 
 /// The right to start NVIDIA's signed loader (ACR), which runs once in a power
@@ -95,11 +96,18 @@ pub struct OneStart(());
 #[derive(Debug)]
 pub struct OnePmuStart(());
 
-/// A part of the region that belongs to one use.
+/// The right to submit a runlist with a channel, for the first copy: one copy
+/// in a boot, and no second try.
+#[derive(Debug)]
+pub struct OneChannel(());
+
+/// A part of the region that belongs to one use. Or memory above it, which the
+/// GPU may only read: see [`High`].
 #[derive(Debug)]
 pub struct Piece {
     address: u64,
     length: u64,
+    read_only: bool,
 }
 
 /// Memory of this module's, so mapped as ordinary memory: what cache
@@ -131,6 +139,11 @@ impl Piece {
     }
     pub const fn length(&self) -> u64 {
         self.length
+    }
+
+    /// The GPU may never write there.
+    pub(super) const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// To fill it, before the GPU gets its address.
@@ -291,6 +304,7 @@ impl Region {
             used: 0,
             start: Some(OneStart(())),
             pmu_start: Some(OnePmuStart(())),
+            channel: Some(OneChannel(())),
         }
     }
 
@@ -301,6 +315,10 @@ impl Region {
 
     pub(super) const fn take_pmu_start(&mut self) -> Option<OnePmuStart> {
         self.pmu_start.take()
+    }
+
+    pub(super) const fn take_channel(&mut self) -> Option<OneChannel> {
+        self.channel.take()
     }
 
     /// The memory behind all that was handed out. It is nobody's, so it stays
@@ -349,18 +367,7 @@ impl Region {
     /// Address of the first byte in a guard that has changed, as the CPU sees
     /// it: clean and invalidate the guards first.
     pub fn first_change(&self) -> Option<u64> {
-        for (start, end) in self.layout.guards() {
-            for address in (start..end).step_by(8) {
-                // SAFETY: ours, see `new`. Volatile, because the GPU may
-                // write it.
-                let now = unsafe { (address as *const u64).read_volatile() };
-                let changed = (now ^ pattern(address)).to_le();
-                if changed != 0 {
-                    return Some(address + u64::from(changed.trailing_zeros() / 8));
-                }
-            }
-        }
-        None
+        self.guards().iter().find_map(changed)
     }
 
     /// Hand out the next `bytes`, whole pages, at a multiple of `align`, which
@@ -377,8 +384,104 @@ impl Region {
         Some(Piece {
             address: self.layout.base + offset,
             length,
+            read_only: false,
         })
     }
+}
+
+/// Bytes of the source of the first copy, with what lies before and behind the
+/// data.
+pub(super) const SOURCE: u64 = 3 * regs::COPY_BYTES as u64;
+const HIGH_GUARD: u64 = regs::HIGH_GUARD_KIB << 10;
+/// Bytes of high memory to ask UEFI for: guard, source, guard.
+pub const HIGH_ASK: u64 = HIGH_GUARD + SOURCE + HIGH_GUARD;
+
+/// Memory above the region's limit, for one question: whether the GPU can read
+/// there. It holds the source of one copy, which the GPU's page tables may show
+/// it read-only and in no other way, so a wrong address there can read but not
+/// write. With a guard on each side, as the region has.
+#[derive(Debug)]
+pub struct High {
+    start: u64,
+    source: Option<Piece>,
+}
+
+impl High {
+    /// Whether [`High::new`] would accept this memory. Touches nothing.
+    pub fn check(start: u64, length: u64) -> Result<(), &'static str> {
+        if !start.is_multiple_of(PAGE) || !length.is_multiple_of(PAGE) {
+            return Err("the high memory is not whole pages");
+        }
+        if length < HIGH_ASK {
+            return Err("the high memory is too small");
+        }
+        if start < regs::REGION_BELOW {
+            return Err("the high memory is not high");
+        }
+        let end = start.checked_add(length);
+        if end.is_none_or(|end| end > 1 << regs::MEMORY_BITS) {
+            return Err("the high memory lies too high for an entry");
+        }
+        Ok(())
+    }
+
+    /// Set it up, guards included. On an error nothing was written.
+    ///
+    /// # Safety
+    /// As for [`Region::new`].
+    pub unsafe fn new(start: u64, length: u64) -> Result<Self, &'static str> {
+        Self::check(start, length)?;
+        let high = Self {
+            start,
+            source: Some(Piece {
+                address: start + HIGH_GUARD,
+                length: SOURCE,
+                read_only: true,
+            }),
+        };
+        for guard in high.guards() {
+            for address in (guard.start..guard.start + guard.length).step_by(8) {
+                // SAFETY: inside the memory the caller gives us, aligned.
+                unsafe { (address as *mut u64).write_volatile(pattern(address)) };
+            }
+        }
+        Ok(high)
+    }
+
+    pub fn guards(&self) -> [Ours; 2] {
+        [self.start, self.start + HIGH_GUARD + SOURCE].map(|start| Ours {
+            start,
+            length: HIGH_GUARD,
+        })
+    }
+
+    /// First byte, and first byte after it, guards included.
+    pub const fn span(&self) -> (u64, u64) {
+        (self.start, self.start + HIGH_ASK)
+    }
+
+    /// The first changed byte in a guard, as [`Region::first_change`].
+    pub fn first_change(&self) -> Option<u64> {
+        self.guards().iter().find_map(changed)
+    }
+
+    /// The source, for the first caller.
+    pub(super) const fn take_source(&mut self) -> Option<Piece> {
+        self.source.take()
+    }
+}
+
+/// The first byte of a guard that is not as [`pattern`] says.
+fn changed(guard: &Ours) -> Option<u64> {
+    (guard.start..guard.start + guard.length)
+        .step_by(8)
+        .find_map(|address| {
+            // SAFETY: a guard, which was written when this was set up.
+            // Volatile, because the GPU may write it.
+            let now = unsafe { (address as *const u64).read_volatile() };
+            let changed = (now ^ pattern(address)).to_le();
+            (changed != 0).then(|| address + u64::from(changed.trailing_zeros() / 8))
+        })
 }
 
 /// Fails to compile if one of these could be copied or has something to do
@@ -393,6 +496,8 @@ const _: () = {
     let () = <Piece as Single<_>>::YES;
     let () = <OneStart as Single<_>>::YES;
     let () = <OnePmuStart as Single<_>>::YES;
+    let () = <OneChannel as Single<_>>::YES;
+    let () = <High as Single<_>>::YES;
     assert!(!core::mem::needs_drop::<Region>() && !core::mem::needs_drop::<Piece>());
 };
 
@@ -411,6 +516,48 @@ pub(super) mod tests {
         let layout = Layout::new(start + shift, ASK, u64::MAX).unwrap();
         // SAFETY: inside `memory`, which nothing else uses.
         (unsafe { Region::prepare(layout) }, memory)
+    }
+
+    #[test]
+    fn high_memory_must_be_high_and_not_too_high() {
+        const TOP: u64 = 1 << 37;
+        for (start, length, good) in [
+            (0x2_8000_0000, HIGH_ASK, true),
+            (0x4_3400_0000, HIGH_ASK, true),
+            (TOP - HIGH_ASK, HIGH_ASK, true),
+            (0x2_7fff_f000, HIGH_ASK, false),
+            (0x8000_0000, HIGH_ASK, false),
+            (0x4_3400_0800, HIGH_ASK, false),
+            (0x4_3400_0000, HIGH_ASK - PAGE, false),
+            (0x4_3400_0000, HIGH_ASK + 8, false),
+            (TOP - HIGH_ASK + PAGE, HIGH_ASK, false),
+            (TOP, HIGH_ASK, false),
+            (u64::MAX - PAGE + 1, HIGH_ASK, false),
+        ] {
+            assert_eq!(High::check(start, length).is_ok(), good, "{start:#x}");
+        }
+        assert_eq!(HIGH_ASK, 320 << 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn high_memory_has_guards_and_one_source() {
+        let mut high = high();
+        let (start, end) = high.span();
+        assert_eq!(end - start, 320 << 10);
+        assert_eq!(high.first_change(), None);
+        let source = high.take_source().unwrap();
+        assert_eq!(source.address(), start + (64 << 10));
+        assert_eq!(source.length(), 192 << 10);
+        assert!(source.is_read_only());
+        assert!(high.take_source().is_none());
+        for at in [start, start + (64 << 10) - 1, start + (256 << 10), end - 1] {
+            // SAFETY: a guard of this test's own memory.
+            unsafe { *(at as *mut u8) ^= 0x10 };
+            assert_eq!(high.first_change(), Some(at));
+            // SAFETY: the same.
+            unsafe { *(at as *mut u8) ^= 0x10 };
+        }
     }
 
     /// Lend a new region, on memory of [`Low`] that is used again later. `work`
@@ -445,6 +592,48 @@ pub(super) mod tests {
         work(unsafe { low.0.as_ref().unwrap().region() })
     }
 
+    /// New memory of this process, at this address if that is free. Never given
+    /// back.
+    #[cfg(unix)]
+    fn map(wish: u64, length: u64) -> u64 {
+        extern crate std;
+        use core::ffi::{c_int, c_long, c_void};
+        extern "C" {
+            // From the C library that `std` is linked with.
+            fn mmap(
+                at: *mut c_void,
+                length: usize,
+                protection: c_int,
+                flags: c_int,
+                file: c_int,
+                offset: c_long,
+            ) -> *mut c_void;
+        }
+        /// Private memory without a file.
+        const FLAGS: c_int = if cfg!(target_os = "linux") {
+            0x22
+        } else {
+            0x1002
+        };
+        // SAFETY: asks for new memory. The address is only a wish.
+        let got = unsafe { mmap(wish as *mut c_void, length as usize, 3, FLAGS, -1, 0) };
+        got as u64
+    }
+
+    /// Memory above the limit, near where UEFI has put the model files.
+    #[cfg(unix)]
+    pub fn high() -> High {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(0x4_3400_0000);
+        loop {
+            let got = map(NEXT.fetch_add(HIGH_ASK, Relaxed), HIGH_ASK);
+            if High::check(got, HIGH_ASK).is_ok() {
+                // SAFETY: mapped just now, and nobody else has it.
+                return unsafe { High::new(got, HIGH_ASK) }.unwrap();
+            }
+        }
+    }
+
     /// Memory of this process below the limit, where the real region lies, so
     /// that its addresses fit the GPU's registers. Never given back.
     #[cfg(unix)]
@@ -453,34 +642,14 @@ pub(super) mod tests {
     #[cfg(unix)]
     impl Low {
         pub fn new() -> Self {
-            extern crate std;
-            use core::ffi::{c_int, c_long, c_void};
             use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            extern "C" {
-                // From the C library that `std` is linked with.
-                fn mmap(
-                    at: *mut c_void,
-                    length: usize,
-                    protection: c_int,
-                    flags: c_int,
-                    file: c_int,
-                    offset: c_long,
-                ) -> *mut c_void;
-            }
-            /// Private memory without a file.
-            const FLAGS: c_int = if cfg!(target_os = "linux") {
-                0x22
-            } else {
-                0x1002
-            };
             static NEXT: AtomicU64 = AtomicU64::new(0x1_8000_0000);
             loop {
                 let wish = NEXT.fetch_add(2 * SIZE, Relaxed);
                 assert!(wish + ASK <= regs::REGION_BELOW, "no room below the limit");
-                // SAFETY: asks for new memory. The address is only a wish.
-                let got = unsafe { mmap(wish as *mut c_void, ASK as usize, 3, FLAGS, -1, 0) };
-                if Region::check(got as u64, ASK).is_ok() {
-                    return Self(got as u64);
+                let got = map(wish, ASK);
+                if Region::check(got, ASK).is_ok() {
+                    return Self(got);
                 }
             }
         }
@@ -657,6 +826,7 @@ pub(super) mod tests {
             used: 0,
             start: None,
             pmu_start: None,
+            channel: None,
         };
         let mut end = region.base();
         for (bytes, align) in [(1, PAGE), (PAGE, PAGE), (5000, 1 << 17), (PAGE, ALIGN)] {

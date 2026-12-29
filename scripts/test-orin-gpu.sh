@@ -4,7 +4,7 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 5, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 6, with stand-ins for NVIDIA's
 # firmware files). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
@@ -145,7 +145,7 @@ good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0
 #      <GPU node, "good" or "none"> <flags[:temperatures]>
 #      <pattern that ends the run> [seconds to go on after it, default 3]
 # With variables: fw=<which firmware directory>, memory=<size>, model=yes,
-# screen=yes.
+# screen=yes, copy= and launch=<content of copy.txt and launch.txt>.
 boot() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
     local d=$work/$name log=$logs/$name.log temperatures=40250
@@ -171,6 +171,11 @@ boot() {
         [ "$step" != none ] || mmd -i "$d/img" ::/gpu
         mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
     fi
+    for file in copy launch; do
+        [ -n "${!file+set}" ] || continue
+        printf "${!file}" > "$d/$file.txt"
+        mcopy -i "$d/img" "$d/$file.txt" "::/gpu/$file.txt"
+    done
     [ -z "${model:-}" ] || mcopy -s -i "$d/img" "$work/model" ::/model
     : > "$log"
     timeout 120 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m "${memory:-1G}" \
@@ -267,7 +272,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run six           '6'        good none "$beat"
+run seven         '7'        good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -311,6 +316,22 @@ for what in locked no-init command-stays result halted fecs-98 fecs-stuck hot fa
     fw=acr run pmu-$what       "$fives" good gpu-pmu@$what "$forever"
 done
 fw=acr run pmu-gpccs-halts     "$fives" good gpu-pmu@gpccs-halts "$cut_now"
+# Step 6: one copy. The three questions, both forms of the command, and what a
+# choice that is not clear leads to.
+sixes='6\r\n'
+fw=acr run copy-good           "$sixes" good none "$cut_now" 14
+fw=acr copy=1 launch='2\r\n' run copy-own-mark "$sixes" good none "$cut_now"
+fw=acr copy='2\r\n' run copy-dirty "$sixes" good gpu-copy@old "$cut_now"
+fw=acr copy=2 run copy-seen    "$sixes" good none "$cut_now"
+fw=acr copy=3 memory=10G run copy-high "$sixes" good none "$cut_now"
+fw=acr copy=3 run copy-not-high "$sixes" good none 'step 1 of 5'
+fw=acr copy=4 run copy-4       "$sixes" good none 'step 1 of 5'
+fw=acr copy='' run copy-empty  "$sixes" good none 'step 1 of 5'
+fw=acr copy=1x run copy-1x     "$sixes" good none 'step 1 of 5'
+fw=acr launch=3 run copy-form-3 "$sixes" good none 'step 1 of 5'
+for what in reset no-mark no-copy wrong-byte band guard stuck hot; do
+    fw=acr run copy-$what      "$sixes" good gpu-copy@$what "$forever"
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -320,7 +341,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 5: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 6: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -386,7 +407,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect six         'it says 6, and this image knows steps up to 5: step limit 0' "$beat" "$untouched" "$never"
+expect seven       'it says 7, and this image knows steps up to 6: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -395,7 +416,7 @@ start3=("${prepared[@]}" 'cache maintenance: content the same' 'guard bands unch
     'apart from all memory' 'guard bands unchanged' 'step 2 of 3 done' 'GPU step 3: prepare'
     'netlist ok: 49 regions, lists 133 . 370 . 75 . 4 = 582 writes' "${next}read the device table")
 first="${next}write 0x001140: record bus errors. FIRST CHANGE"
-expect fw-good     "${start3[@]}" 'device table: 6 rows, graphics engine 0 has reset number 12' \
+expect fw-good     "${start3[@]}" 'device table: 9 rows, graphics engine 0 has reset number 12' \
     'before: ring 0x0 0x0, bus 0x0, engines 0x40001002' 'before: pages 0x0 0x0 0x0, cache slices 0x4 0x4 0x4$' \
     'engine clocks: 0x0 0x0 0x0 0x0 0x0 0x0' "$first" "${next}give the memory unit its three pages" \
     'flush page 0x.*: read back right' "${next}reset the graphics engine and GPC 0" 'reset done in' \
@@ -572,6 +593,80 @@ expect pmu-panic   "${running[@]}" 'PANIC' 'Switching off: a fatal error after t
 expect pmu-good    'PMU says: stand-in program: line 5, the last' 'step 5 of 5 done'
 [ "$(grep -ac "$terms" "$logs/pmu-good.log")" = 1 ] || fail pmu-good "the terms are not told exactly once"
 
+# Step 6.
+prepared6=('Step limit 6, from' 'Reading the firmware for steps up to 6')
+chosen() { # <what the choice says> ; sets prepared6
+    prepared6=('Step limit 6, from' 'Reading the firmware for steps up to 6' "Step 6 will be: $1" "$terms"
+        'step 5 of 6 done' "GPU step 6: the first copy, 64 KiB, once: $1" 'device table: 9 rows'
+        "${next}read the runlist of this engine, from 0xc00800"
+        "${next}write 0x000600: all copy engines into reset and out of it, bits 0x200040"
+        "${next}write 0xc00b00, 0xc00828, and clear old events" 'cleared: 0x042108 PBDMA events 0'
+        'page tables 0x.*All checked in memory' "${next}write 0x070000: memory flush"
+        "${next}write 0x001714: where BAR2's instance block is" "${next}submit the runlist: write 0xc00888"
+        'the GPU has the list, found the channel and its source at 0x' "${next}enable the channel: write 0xc26004"
+        "${next}ring the doorbell 0xbb0090. Stage A" 'doorbell 0')
+}
+stage_b=('mark A is there after' "${next}ring the doorbell 0xbb0090. Stage B" 'doorbell 1')
+copied=("${stage_b[@]}" 'all 65536 bytes are right' "${next}disable the channel, 0xc26004, and take it off, 0xc00898"
+    'the channel is off after' "${next}submit an empty runlist" 'it has read 2 entries of its ring'
+    "the 4 MiB behind the channel's memory are unchanged")
+passed=('guard bands unchanged' 'GPU step 6 of 6 done' 'Now the GPU is watched for 12 s'
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'stopped-by-test'
+    "$never" '!FAILED|has failed|STILL ON|no further GPU|doorbell 2|CHANGED IN THE WATCH')
+usual="case 1, low memory; launch form 1, NVIDIA's, the host leaves the mark"
+chosen "$usual"
+expect copy-good   "${prepared6[@]}" "${copied[@]}" 'THE COPY WORKS. Case 1: 65536 bytes are right' "${passed[@]}"
+expect copy-good   "$cut_now" 'heartbeat .*fan=full' "$cut_now" 'heartbeat'
+chosen "case 1, low memory; launch form 2, EwokOS's, the engine leaves the mark"
+expect copy-own-mark "${prepared6[@]}" "${copied[@]}" 'THE COPY WORKS. Case 1: 65536 bytes are right' "${passed[@]}"
+chosen 'case 2, source not cleaned; launch form 1'
+expect copy-dirty  "${prepared6[@]}" "${copied[@]}" \
+    "THE COPY WORKS. Case 2: the GPU reads memory and not the CPU's caches. Cleaning is needed, and stays" "${passed[@]}"
+expect copy-seen   "${prepared6[@]}" "${copied[@]}" 'THE COPY WORKS. Case 2: NOT DECIDED' "${passed[@]}"
+chosen 'case 3, source in high memory; launch form 1'
+expect copy-high   'Step 6 will be: case 3' 'High memory for the GPU: 0x2[89ab][0-9a-f]* to 0x' "${prepared6[@]:3}" \
+    "${copied[@]}" 'THE COPY WORKS. Case 3: high memory works, the GPU reads above 0x280000000' "${passed[@]}"
+python3 -I - "$logs/copy-high.log" <<'PY' || fail copy-high "the source is not in the high memory"
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+start, end = (int(x, 16) for x in re.search(r"High memory for the GPU: 0x(\w+) to 0x(\w+)", log).groups())
+source = int(re.search(r"its source at 0x(\w+)", log)[1], 16)
+sys.exit(not (start >= 0x280000000 and start + 0x20000 == source and end - start == 0x50000))
+PY
+not_chosen() { # <name> <reason>
+    expect copy-$1 'Step limit 6, from' "$2: step limit 5 instead of 6" 'step 1 of 5 done' "$never" '!step 1 of 6'
+}
+not_chosen 4      'copy.txt or .gpu.launch.txt: the file for the case must say 1, 2 or 3'
+not_chosen empty  'copy.txt or .gpu.launch.txt: the file for the case must say 1, 2 or 3'
+not_chosen 1x     'copy.txt or .gpu.launch.txt: the file for the case must say 1, 2 or 3'
+not_chosen form-3 'copy.txt or .gpu.launch.txt: the file for the launch form must say 1 or 2'
+not_chosen not-high 'memory for the GPU: the high memory is not high'
+chosen "$usual"
+stopping=("${next}read the runlist, at 0xc00800" "${next}one try to stop the channel: write 0xc00894, 0xc26004 and 0xc00898"
+    "${next}write 0x000600: the copy engine into reset, for good")
+off_all='stopped after [0-9]* us: the channel is off its PBDMA and off its engine, and the copy engine is in reset'
+copy_fails() { # <name> <reason> <how the stop went> <pattern before it>...
+    local name=$1 why=$2 stop=$3
+    shift 3
+    expect copy-$name "${prepared6[@]}" "$@" "Step 6 has failed .*: $why" "${stopping[@]}" "$stop" \
+        "GPU step 6 of 6 FAILED: $why" "${unknown4[@]}" "!step 6 of 6 done|CUT THE POWER NOW|THE COPY WORKS|doorbell 2"
+}
+copy_fails reset   'the GPU reports a fault: 0x042108 PBDMA events 0: 0x01000000, the engine is in reset, or was' "$off_all"
+expect copy-reset  '!doorbell 1'
+copy_fails no-mark 'mark A did not come in 1000 ms' "$off_all"
+expect copy-no-mark '!doorbell 1'
+copy_fails no-copy 'the copy is wrong: a byte at 0x' "$off_all" "${stage_b[@]}" 'NOT RIGHT'
+expect copy-no-copy 'the target: not one byte was copied'
+copy_fails wrong-byte 'the copy is wrong: a byte at 0x' "$off_all" "${stage_b[@]}" 'changed a byte at 0x' 'NOT RIGHT'
+expect copy-band   "${prepared6[@]}" "${copied[@]:0:4}" 'Step 6 has failed .*: the memory of the channel is not right' \
+    'GPU step 6 of 6 FAILED: the memory of the channel is not right' "${unknown4[@]}" '!step 6 of 6 done|CUT THE POWER NOW|THE COPY WORKS'
+copy_fails stuck   'the channel did not leave in 200 ms: PBDMA ' \
+    'the channel is NOT off its PBDMA and NOT off its engine, and the copy engine is in reset' "${stage_b[@]}" 'all 65536 bytes are right'
+copy_fails hot     'told to stop: the chip is too hot' "$off_all"
+expect copy-guard  "${prepared6[@]}" "${stage_b[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
+    "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
+    '!step 6 of 6 done|The board runs on|CUT THE POWER NOW'
+
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
 # the descriptor that it gave to ACR.
@@ -658,7 +753,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good pmu-good; do
+for name in fw-good high everything acr-good pmu-good copy-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -683,7 +778,7 @@ for n, size, at in files:
 if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
-assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11}.get(sys.argv[1], 1), files
+assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11}.get(sys.argv[1], 1), files
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
 assert not inside, inside
 print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
@@ -694,4 +789,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 5, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 6, $(find "$logs" -name '*.log' | wc -l) boots"

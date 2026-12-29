@@ -8,22 +8,30 @@
 //!
 //! Both or neither. If anything is missing or wrong, all memory goes back to
 //! UEFI and the step limit falls to 2.
+//!
+//! For step 6 also what the person at the board has chosen, from
+//! `\gpu\copy.txt` and `\gpu\launch.txt`, and if that needs it a little high
+//! memory. If anything is wrong there, the step limit falls to 5: another
+//! choice than the one that was meant would waste a visit.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use smallaios_arch_nvidia::tegra234::firmware::{self, FIRST_STEP};
-use smallaios_arch_nvidia::tegra234::region::{Region, ASK, SIZE};
+use smallaios_arch_nvidia::tegra234::region::{High, Region, ASK, HIGH_ASK, SIZE};
+use smallaios_arch_nvidia::tegra234::{parse_choice, Case, Choice, COPY_STEP, MAX_CHOICE_FILE};
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
-use crate::gpu::{hardware, say, say_next};
+use crate::gpu::{hardware, read_small, say, say_next};
 use crate::uart;
 use crate::uefi::{BootServices, Handle, Status, SystemTable};
-use crate::uefi_files::{put, FileError, Files, Loaded, Opened, Pages};
+use crate::uefi_files::{put, CallError, FileError, Files, Loaded, Opened, Pages};
 
 const TAG: &str = "[gpu]  ";
 
 static mut FIRMWARE: Files = Files::NONE;
 static mut REGION: Option<Region> = None;
+static mut HIGH: Option<High> = None;
+static mut CHOICE: Choice = Choice::USUAL;
 
 /// The content of a firmware file that the permitted steps need.
 pub fn firmware(name: &str) -> Option<&'static [u8]> {
@@ -41,6 +49,19 @@ pub fn take_region() -> Option<Region> {
     unsafe { (*region).take() }
 }
 
+/// The memory for case 3 of step 6, once. None in every other case.
+pub fn take_high() -> Option<High> {
+    let high = &raw mut HIGH;
+    // SAFETY: as in `take_region`.
+    unsafe { (*high).take() }
+}
+
+/// What step 6 has to do.
+pub fn choice() -> Choice {
+    // SAFETY: written only by `before_exit`, before anything calls this.
+    unsafe { CHOICE }
+}
+
 enum Failure {
     List(&'static str),
     /// Of a file, or of the directory if there is no name.
@@ -48,6 +69,10 @@ enum Failure {
     NoRoom(FileError),
     BadRoom(&'static str),
     NoHeap,
+    /// One of the two files for step 6.
+    ChoiceFile(&'static str, CallError),
+    Choice(&'static str),
+    NoHigh(FileError),
 }
 
 impl Failure {
@@ -72,6 +97,15 @@ impl Failure {
                 &(HEAP_AT_LEAST >> 20),
                 &" MiB for the heap",
             ]),
+            Self::ChoiceFile(name, (what, status)) => {
+                put(&[&"\\gpu\\", name, &": "]);
+                FileError::Call(what, *status).print();
+            }
+            Self::Choice(why) => put(&[&"\\gpu\\copy.txt or \\gpu\\launch.txt: ", why]),
+            Self::NoHigh(why) => {
+                uart::puts("high memory for the GPU: ");
+                why.print();
+            }
         }
     }
 }
@@ -87,12 +121,19 @@ pub unsafe fn before_exit(image: Handle, system_table: *const SystemTable, limit
         return limit;
     }
     // SAFETY: as the caller promises.
-    let Err(why) = (unsafe { prepare(image, system_table, limit) }) else {
-        return limit;
+    let (why, lower) = unsafe {
+        if let Err(why) = prepare(image, system_table, limit) {
+            (why, FIRST_STEP - 1)
+        } else if limit < COPY_STEP {
+            return limit;
+        } else if let Err(why) = choose(image, system_table) {
+            (why, COPY_STEP - 1)
+        } else {
+            return limit;
+        }
     };
     uart::puts(TAG);
     why.print();
-    let lower = FIRST_STEP - 1;
     put(&[
         &": step limit ",
         &u64::from(lower),
@@ -176,4 +217,57 @@ unsafe fn reserve(
         return Err(Failure::NoHeap);
     }
     Ok(pages)
+}
+
+/// What the files for step 6 say, and the memory for it.
+///
+/// # Safety
+/// As for [`before_exit`].
+unsafe fn choose(image: Handle, system_table: *const SystemTable) -> Result<(), Failure> {
+    // SAFETY: as the caller promises.
+    let services = unsafe { &*(*system_table).boot_services };
+    let mut contents = [[0; MAX_CHOICE_FILE + 1]; 2];
+    let mut lengths = [None; 2];
+    for ((name, buffer), length) in ["copy.txt", "launch.txt"]
+        .into_iter()
+        .zip(&mut contents)
+        .zip(&mut lengths)
+    {
+        // SAFETY: as above.
+        *length = match unsafe { read_small(services, image, name, buffer) } {
+            Ok(length) => Some(length),
+            Err((_, Status::NOT_FOUND)) => None,
+            Err(why) => return Err(Failure::ChoiceFile(name, why)),
+        };
+    }
+    let content = |i: usize| lengths[i].map(|length| &contents[i][..length]);
+    let choice = parse_choice(content(0), content(1)).map_err(Failure::Choice)?;
+    say(format_args!("Step 6 will be: {choice}"));
+    let mut high = None;
+    if choice.case == Case::High {
+        // UEFI gives the highest memory that is free, on our board above
+        // 0x280000000. If not, the question cannot be asked.
+        // SAFETY: as above.
+        let pages = unsafe { Pages::new(services, HIGH_ASK) }.map_err(Failure::NoHigh)?;
+        let (start, length) = pages.place();
+        High::check(start, length).map_err(Failure::BadRoom)?;
+        // SAFETY: as above.
+        if unsafe { heap_after_exit(system_table) } < HEAP_AT_LEAST {
+            return Err(Failure::NoHeap);
+        }
+        // SAFETY: as for the region in `prepare`.
+        let got = unsafe { High::new(start, length) }.map_err(Failure::BadRoom)?;
+        pages.keep();
+        let (first, end) = got.span();
+        say(format_args!(
+            "High memory for the GPU: {first:#x} to {end:#x}, guards included"
+        ));
+        high = Some(got);
+    }
+    // SAFETY: nothing reads them yet.
+    unsafe {
+        CHOICE = choice;
+        HIGH = high;
+    }
+    Ok(())
 }

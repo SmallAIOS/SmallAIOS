@@ -451,6 +451,194 @@ smallaios_kernel::sourced! {
     FECS_TRACES: u32 = 6;
     PMU_MAILBOXES: u32 = 12;
     PMU_DEBUG_WORDS: u32 = 4;
+
+    /// Step 6. Copy engines in the device table, and how many of them
+    /// [`COPY_COUNT`] says. From this number on they have a runlist that is
+    /// not the graphics engine's. How many we have registers for.
+    DEVICE_COPY: u32 = 19;
+    COPY_COUNT_MASK: u32 = 0x1f;
+    COPY_FIRST: u32 = 2;
+    COPY_ENGINES: u32 = 4;
+    COPY_STRIDE: u32 = 0x80;
+    /// In a device's third row: where its runlist's registers are, in place,
+    /// and its number there.
+    DEVICE_RUNLIST_MASK: u32 = 0x3ff_fc00;
+    DEVICE_PLACE_MASK: u32 = 3;
+    /// [`ENGINES_SWITCH`] has so many bits.
+    ENGINES_BITS: u32 = 32;
+    ENGINES_ROUNDS: u32 = 100;
+    /// The bits of [`COPY_PARTS`] that we have a method buffer for.
+    COPY_PARTS_MOST: u32 = 9;
+    /// In [`COPY_OPTIONS`], and in [`COPY_CONTROL`]: hold, and it does.
+    COPY_BARRIERS: u32 = 8;
+    COPY_HOLD: u32 = 0x100;
+    COPY_HOLDS: u32 = 0x200;
+    /// In [`COPY_ERROR`].
+    COPY_ERROR_MASK: u32 = 0xf;
+
+    /// The runlists that we have registers for, and the bytes from one to the
+    /// next; the same for the tables of their channels, and for the PBDMAs.
+    RUNLISTS: u32 = 4;
+    RUNLIST_STRIDE: u32 = 0x400;
+    CHANNEL_TABLE_BYTES: u32 = 0x2000;
+    CHANNEL_BYTES: u32 = 4;
+    PBDMAS: u32 = 6;
+    PBDMA_STRIDE: u32 = 0x800;
+    /// In [`RUNLIST_CONFIG`]: subchannel 4 is for a copy engine.
+    SUBCHANNEL_4_BIT: u32 = 10;
+    /// In [`RUNLIST_CHANNELS`]: 2 to the power of 11 channels, and above it the
+    /// address of their table, in place.
+    CHANNELS_MASK: u32 = 0xf;
+    CHANNELS_2048: u32 = 11;
+    /// In [`RUNLIST_DOORBELL`]: the runlist's number, and the first that is
+    /// none.
+    DOORBELL_SHIFT: u32 = 16;
+    DOORBELL_END: u32 = 0x80;
+    /// In [`RUNLIST_PBDMA`]: valid, its number, its address in place.
+    PBDMA_VALID_BIT: u32 = 31;
+    PBDMA_NUMBER_MASK: u32 = 0xff;
+    PBDMA_ADDRESS_MASK: u32 = 0x3ff_fc00;
+    /// For [`RUNLIST_WRITE_BACK`], and bits to set in [`RUNLIST_PERMIT`].
+    WRITE_BACK_100_US: u32 = 0x64;
+    RUNLIST_PERMIT_ALL: u32 = 0x8000_07ff;
+    /// For [`RUNLIST_LOW`]: in memory beside the CPU's caches. In
+    /// [`RUNLIST_SUBMITTED`]: not done yet.
+    RUNLIST_IN_MEMORY: u32 = 3;
+    SUBMIT_PENDING_BIT: u32 = 15;
+    /// For [`RUNLIST_OFF`], and [`RUNLIST_PREEMPT`]: our group, or all of the
+    /// runlist.
+    RUNLIST_IS_OFF: u32 = 1;
+    PREEMPT_GROUP: u32 = 0x100_0001;
+    PREEMPT_ALL: u32 = 0;
+    /// In [`RUNLIST_EVENTS`]: a switch took too long, a bad group, events of
+    /// the two PBDMAs. In [`RUNLIST_STATE`]: a list could not be fetched.
+    RUNLIST_ERRORS: u32 = 0xf_1007;
+    RUNLIST_BAD_GROUP_BIT: u32 = 12;
+    RUNLIST_REFUSED_BIT: u32 = 13;
+    /// In [`ENGINE_STATUS`]: it had a fault. There and in [`PBDMA_SCHEDULE`]:
+    /// the state, with the group that is there and the next one.
+    ENGINE_FAULTED_BIT: u32 = 30;
+    STATE_SHIFT: u32 = 13;
+    STATE_MASK: u32 = 7;
+    STATE_LOADED: u32 = 1;
+    STATE_SAVING: u32 = 5;
+    STATE_LOADING: u32 = 6;
+    STATE_SWITCHING: u32 = 7;
+    GROUP_MASK: u32 = 0xfff;
+    NEXT_GROUP_SHIFT: u32 = 16;
+
+    /// In [`CHANNEL_1`], read: enabled, on a PBDMA, or on an engine, or busy.
+    /// Two bits of faults, and what is written to change one thing.
+    CHANNEL_ENABLED: u32 = 2;
+    CHANNEL_IN_USE: u32 = 0xca;
+    CHANNEL_PBDMA_FAULTED: u32 = 0x10;
+    CHANNEL_ENGINE_FAULTED: u32 = 0x20;
+    CHANNEL_ENABLE: u32 = 2;
+    CHANNEL_DISABLE: u32 = 3;
+    CHANNEL_FORGET_PBDMA_FAULT: u32 = 0x11;
+    CHANNEL_FORGET_ENGINE_FAULT: u32 = 0x21;
+    CHANNEL_CLEAR: u32 = 0xffff_ffff;
+
+    /// In [`PBDMA_EVENTS_1`]: no context where there must be one. In
+    /// [`PBDMA_TARGET`]: there are two.
+    CONTEXT_NOT_VALID_BIT: u32 = 31;
+    CONTEXTS_VALID: u32 = 0x3_0000;
+    /// In [`PBDMA_METHOD_0`] and the next: which subchannel. All bits but
+    /// "valid".
+    METHOD_SUBCHANNEL_SHIFT: u32 = 16;
+    METHOD_SUBCHANNEL_MASK: u32 = 7;
+    METHOD_NOT_VALID: u32 = 0x7fff_ffff;
+
+    /// For [`BAR2_BLOCK`], and in [`BAR_STATE`]: it still works on it.
+    BAR2_FORM: u32 = 0xb000_0000;
+    BAR2_BUSY: u32 = 0xc;
+    BAR2_ROUNDS: u32 = 100;
+    /// In [`FAULT_STATE`]: errors of the fault buffers, and what can be cleared,
+    /// which has the faults that nobody could record. A fault's kind in
+    /// [`FAULT_INFO`].
+    FAULT_BUFFER_ERRORS: u32 = 0x1_fc00;
+    FAULTS_CLEARABLE: u32 = 0x8000_00ff;
+    FAULT_KIND_MASK: u32 = 0x1f;
+
+    /// Longest waits of step 6: the submit, each of the two words, the stop's
+    /// parts, the engine that holds.
+    SUBMIT_MS: u64 = 500;
+    MARK_MS: u64 = 1000;
+    PREEMPT_MS: u64 = 200;
+    HOLD_ROUNDS: u32 = 100;
+
+    /// The instance block's part for the host: where each word is, and it.
+    HOST_SIGNATURE_AT: usize = 0x10;
+    HOST_SIGNATURE: u32 = 0xc76f;
+    HOST_ACQUIRE_AT: usize = 0x30;
+    HOST_ACQUIRE: u32 = 0x102;
+    HOST_RING_AT: usize = 0x48;
+    HOST_RING_SIZE_SHIFT: u32 = 16;
+    HOST_HEADER_AT: usize = 0x84;
+    HOST_HEADER: u32 = 0x2040_0000;
+    HOST_DEVICE_AT: usize = 0x94;
+    HOST_DEVICE: u32 = 0x3000_0001;
+    HOST_TARGET_AT: usize = 0xac;
+    HOST_CONFIG_AT: usize = 0xf4;
+    HOST_CONFIG: u32 = 0x1000;
+    HOST_EVENTS_AT: usize = 0xf8;
+    HOST_EVENTS: u32 = 0x8000_0000;
+    HOST_CHANNEL_AT: usize = 0xfc;
+    HOST_CHANNEL_SHIFT: u32 = 16;
+    /// Where it says at which address of BAR2 the method buffer is.
+    METHOD_BUFFER_AT: usize = 0x220;
+    METHOD_BUFFER_PAGES: u64 = 4;
+    METHOD_BUFFER_PLACE: u64 = 0x20_0000;
+    /// Our channel, and our group.
+    CHANNEL_NUMBER: u32 = 1;
+    /// The runlist: a group and its one channel, and the forms of the two
+    /// addresses.
+    RUNLIST_GROUP: u32 = 0x8003_0001;
+    RUNLIST_ENTRIES: u32 = 2;
+    RUNLIST_USERD_FORM: u32 = 0xf0;
+    RUNLIST_CHANNEL_FORM: u32 = 1;
+    /// The ring: 2 to the power of 9 entries, each with the place of commands
+    /// and, from this bit of its second word on, how many words.
+    RING_ENTRIES_LOG2: u32 = 9;
+    RING_WORDS_SHIFT: u32 = 10;
+
+    /// Where the GPU sees all this.
+    RING_PLACE: u64 = 0x40_0000;
+    COMMANDS_PLACE: u64 = 0x41_0000;
+    MARKS_PLACE: u64 = 0x42_0000;
+    SOURCE_PLACE: u64 = 0x44_0000;
+    TARGET_PLACE: u64 = 0x48_0000;
+    CHANNEL_TABLE_PAGES: u64 = 5;
+    /// What is copied, the same before and behind it, and the second mark.
+    COPY_BYTES: usize = 0x1_0000;
+    MARK_B_AT: usize = 0x40;
+    /// Where the second list of commands begins.
+    COMMANDS_B_AT: usize = 0x100;
+
+    /// A command's header: several words for methods in a row, how many, the
+    /// subchannel. Methods are counted in words.
+    COMMAND_IN_A_ROW: u32 = 0x2000_0000;
+    COMMAND_COUNT_SHIFT: u32 = 16;
+    COMMAND_SUBCHANNEL_SHIFT: u32 = 13;
+    COPY_SUBCHANNEL: u32 = 4;
+    /// The host's semaphore: address and number, low half first, and the
+    /// release. The second waits until the engine is idle.
+    METHOD_MARK: u32 = 0x5c;
+    MARK_NOW: u32 = 1;
+    MARK_WHEN_IDLE: u32 = 0x10_0001;
+    /// The copy engine: its class, its own semaphore, the launch with both of
+    /// its forms, and what to copy.
+    METHOD_CLASS: u32 = 0;
+    COPY_CLASS: u32 = 0xc7b5;
+    METHOD_COPY_MARK: u32 = 0x240;
+    METHOD_LAUNCH: u32 = 0x300;
+    LAUNCH_HOST_MARK: u32 = 0x185;
+    LAUNCH_OWN_MARK: u32 = 0x18e;
+    METHOD_SOURCE: u32 = 0x400;
+    METHOD_TARGET: u32 = 0x408;
+
+    /// Memory above the region: guards on both sides of the source.
+    HIGH_GUARD_KIB: u64 = 64;
 }
 
 /// First and last address of some registers.
@@ -580,6 +768,11 @@ pub enum Unit {
     Pmu,
     Cache,
     Clocks,
+    Runlist,
+    Pbdma,
+    Channels,
+    CopyEngine,
+    Doorbell,
 }
 
 impl Unit {
@@ -603,6 +796,11 @@ impl Unit {
             Self::Pmu => "PMU",
             Self::Cache => "GPU cache",
             Self::Clocks => "time stamps",
+            Self::Runlist => "runlist",
+            Self::Pbdma => "PBDMA",
+            Self::Channels => "channel table",
+            Self::CopyEngine => "copy engine",
+            Self::Doorbell => "doorbell",
         }
     }
 }
@@ -631,6 +829,21 @@ pub enum Use {
     LoadPort,
     /// Read, and written once in a boot, to start a signed program.
     Start,
+    /// Read, and written only with bits of this value.
+    Within(u32),
+    /// The same, and only by what stops a channel after a failure.
+    ToStop(u32),
+    /// Read, and written only by the window's method for it: which engines are
+    /// out of reset, never without the graphics engine.
+    EnginesOn,
+    /// The same with addresses of what a channel's reader has checked.
+    RunlistLow,
+    RunlistHigh,
+    Bar2,
+    /// Written only to submit a checked runlist, or an empty one.
+    Submit,
+    /// Written only for a channel that was submitted.
+    Doorbell,
 }
 
 /// A register, or a row of them that differ only in their number. The fields
@@ -657,10 +870,17 @@ impl Register {
         self.unit
     }
     pub const fn may_read(&self) -> bool {
-        !matches!(self.allowed, Use::Write | Use::LoadPort)
+        !matches!(
+            self.allowed,
+            Use::Write | Use::LoadPort | Use::Submit | Use::Doorbell
+        )
     }
-    pub const fn may_write(&self) -> bool {
-        matches!(self.allowed, Use::Write | Use::Both)
+    pub const fn may_write(&self, value: u32) -> bool {
+        match self.allowed {
+            Use::Write | Use::Both => true,
+            Use::Within(bits) => value & !bits == 0,
+            _ => false,
+        }
     }
     pub const fn allowed(&self) -> Use {
         self.allowed
@@ -702,13 +922,13 @@ macro_rules! or {
 }
 
 macro_rules! registers {
-    ($($(#[$doc:meta])* $name:ident: $unit:ident, $allowed:ident, $text:literal
+    ($($(#[$doc:meta])* $name:ident: $unit:ident, $allowed:ident $(($bits:expr))?, $text:literal
         = $offset:literal $(, $rows:expr $(, $stride:expr)?)?;)*) => {
         $($(#[$doc])* pub const $name: Register = Register {
             name: $text,
             offset: $offset,
             unit: Unit::$unit,
-            allowed: Use::$allowed,
+            allowed: Use::$allowed $(($bits))?,
             rows: or!(1 $(, $rows)?),
             stride: or!(4 $($(, $stride)?)?),
         };)*
@@ -882,6 +1102,73 @@ registers! {
     GPCCS_WORDS: Gpc0, Read, "GPCCS mailboxes" = 0x502800, FECS_MAILBOXES;
     GPCCS_TRACE: Gpc0, Read, "GPCCS trace words" = 0x5028c0, FECS_TRACES;
     GR_INTERRUPTS: Graphics, Read, "graphics engine interrupts" = 0x400100;
+
+    // From step 6 on.
+    COPY_COUNT: DeviceTable, Read, "number of copy engines" = 0x022444;
+    /// The register of [`ENGINES_ON`].
+    ENGINES_SWITCH: Engines, EnginesOn, "engine enables" = 0x000600;
+    /// The register of [`FAULT_STATE`]. To clear a bit, write it back.
+    FAULT_CLEAR: MemoryUnit, Within(FAULTS_CLEARABLE), "memory fault, state" = 0x100e60;
+    /// The register of [`MMU_CONTROL`].
+    MMU_STATE: MemoryUnit, Read, "memory unit state" = 0x100c80;
+    BAR2_BLOCK: Bus, Bar2, "BAR2's instance block" = 0x001714;
+    BAR_STATE: Bus, Read, "state of BAR1 and BAR2" = 0x001710;
+    DOORBELL: Doorbell, Doorbell, "doorbell" = 0xbb0090;
+    RUNLIST_CHANNELS: Runlist, Read, "runlist's channel table" = 0xc00004, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_DOORBELL: Runlist, Read, "runlist's number for the doorbell" = 0xc00008, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_PBDMA: Runlist, Read, "runlist's PBDMA" = 0xc00010, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_WRITE_BACK: Runlist, Both, "runlist's write-back" = 0xc00028, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_LOW: Runlist, RunlistLow, "runlist's address, low" = 0xc00080, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_HIGH: Runlist, RunlistHigh, "runlist's address, high" = 0xc00084, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_SUBMIT: Runlist, Submit, "runlist submit" = 0xc00088, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_SUBMITTED: Runlist, Read, "runlist submit, state" = 0xc0008c, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_OFF: Runlist, Within(RUNLIST_IS_OFF), "runlist off" = 0xc00094, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_PREEMPT: Runlist, Within(PREEMPT_GROUP), "runlist preempt" = 0xc00098, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_EVENTS: Runlist, Both, "runlist events" = 0xc00100, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_PERMIT: Runlist, Both, "runlist permits" = 0xc00300, RUNLISTS, RUNLIST_STRIDE;
+    ENGINE_STATUS: Runlist, Read, "state of the runlist's engine" = 0xc00200, RUNLISTS, RUNLIST_STRIDE;
+    CHANNEL_1: Channels, Both, "channel 1" = 0xc20004, RUNLISTS, CHANNEL_TABLE_BYTES;
+    PBDMA_EVENTS_0: Pbdma, Both, "PBDMA events 0" = 0x040108, PBDMAS, PBDMA_STRIDE;
+    PBDMA_EVENTS_1: Pbdma, Both, "PBDMA events 1" = 0x040148, PBDMAS, PBDMA_STRIDE;
+    PBDMA_SCHEDULE: Pbdma, Read, "PBDMA schedule state" = 0x04015c, PBDMAS, PBDMA_STRIDE;
+    PBDMA_TARGET: Pbdma, ToStop(CONTEXTS_VALID), "PBDMA target" = 0x0400ac, PBDMAS, PBDMA_STRIDE;
+    PBDMA_METHOD_0: Pbdma, ToStop(METHOD_NOT_VALID), "PBDMA method 0" = 0x0400c0, PBDMAS, PBDMA_STRIDE;
+    PBDMA_METHOD_1: Pbdma, ToStop(METHOD_NOT_VALID), "PBDMA method 1" = 0x0400c8, PBDMAS, PBDMA_STRIDE;
+    PBDMA_METHOD_2: Pbdma, ToStop(METHOD_NOT_VALID), "PBDMA method 2" = 0x0400d0, PBDMAS, PBDMA_STRIDE;
+    PBDMA_METHOD_3: Pbdma, ToStop(METHOD_NOT_VALID), "PBDMA method 3" = 0x0400d8, PBDMAS, PBDMA_STRIDE;
+    COPY_OPTIONS: CopyEngine, Both, "copy engine options" = 0x104414, COPY_ENGINES, COPY_STRIDE;
+    COPY_CONTROL: CopyEngine, Both, "copy engine control" = 0x10441c, COPY_ENGINES, COPY_STRIDE;
+    // The rest only tells more: none of it ends the step if it does not answer.
+    COPY_PARTS: Engines, Read, "parts of the copy engines" = 0x104028;
+    COPY_BOUND: CopyEngine, Read, "copy engine bound" = 0x104404, COPY_ENGINES, COPY_STRIDE;
+    COPY_EVENTS: CopyEngine, Read, "copy engine events" = 0x104410, COPY_ENGINES, COPY_STRIDE;
+    COPY_ERROR: CopyEngine, Read, "copy engine launch error" = 0x104418, COPY_ENGINES, COPY_STRIDE;
+    COPY_INSTANCE: CopyEngine, Read, "copy engine instance" = 0x104400, COPY_ENGINES, COPY_STRIDE;
+    RUNLIST_CONFIG: Runlist, Read, "runlist configuration" = 0xc00000, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_PBDMA_2: Runlist, Read, "runlist's second PBDMA" = 0xc00014, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_GATING: Runlist, Read, "runlist clock gating" = 0xc00050, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_GATING_2: Runlist, Read, "runlist clock gating, second" = 0xc00054, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_STATE: Runlist, Read, "runlist state" = 0xc00108, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_BAD_GROUP: Runlist, Read, "runlist's bad group" = 0xc00174, RUNLISTS, RUNLIST_STRIDE;
+    ENGINE_STATUS_1: Runlist, Read, "state of the runlist's engine, second" = 0xc00204, RUNLISTS, RUNLIST_STRIDE;
+    ENGINE_INSTANCE_LOW: Runlist, Read, "engine's instance block, low" = 0xc00210, RUNLISTS, RUNLIST_STRIDE;
+    ENGINE_INSTANCE_HIGH: Runlist, Read, "engine's instance block, high" = 0xc00214, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_LIMIT: Runlist, Read, "limit for a context switch" = 0xc00220, RUNLISTS, RUNLIST_STRIDE;
+    RUNLIST_LIMIT_INFO: Runlist, Read, "late context switch" = 0xc00224, RUNLISTS, RUNLIST_STRIDE;
+    PBDMA_PUT: Pbdma, Read, "PBDMA ring, put" = 0x040000, PBDMAS, PBDMA_STRIDE;
+    PBDMA_SIGNATURE: Pbdma, Read, "PBDMA signature" = 0x040010, PBDMAS, PBDMA_STRIDE;
+    PBDMA_GET: Pbdma, Read, "PBDMA ring, get" = 0x040014, PBDMAS, PBDMA_STRIDE;
+    PBDMA_COMMANDS_GET: Pbdma, Read, "PBDMA commands, get low" = 0x040018, PBDMAS, PBDMA_STRIDE;
+    PBDMA_COMMANDS_GET_HIGH: Pbdma, Read, "PBDMA commands, get high" = 0x04001c, PBDMAS, PBDMA_STRIDE;
+    PBDMA_RING_LOW: Pbdma, Read, "PBDMA ring, low" = 0x040048, PBDMAS, PBDMA_STRIDE;
+    PBDMA_RING_HIGH: Pbdma, Read, "PBDMA ring, high" = 0x04004c, PBDMAS, PBDMA_STRIDE;
+    PBDMA_FETCHED: Pbdma, Read, "PBDMA ring, fetched" = 0x040050, PBDMAS, PBDMA_STRIDE;
+    PBDMA_COMMANDS_PUT: Pbdma, Read, "PBDMA commands, put low" = 0x04005c, PBDMAS, PBDMA_STRIDE;
+    PBDMA_COMMANDS_PUT_HIGH: Pbdma, Read, "PBDMA commands, put high" = 0x040060, PBDMAS, PBDMA_STRIDE;
+    PBDMA_HEADER: Pbdma, Read, "PBDMA command header" = 0x040084, PBDMAS, PBDMA_STRIDE;
+    PBDMA_DATA_0: Pbdma, Read, "PBDMA method data 0" = 0x0400c4, PBDMAS, PBDMA_STRIDE;
+    PBDMA_CONFIG: Pbdma, Read, "PBDMA configuration" = 0x0400f4, PBDMAS, PBDMA_STRIDE;
+    PBDMA_CHANNEL: Pbdma, Read, "PBDMA channel" = 0x0400fc, PBDMAS, PBDMA_STRIDE;
 }
 
 /// All that step 2 may touch.
@@ -1076,4 +1363,121 @@ pub const STEP_5: &[Register] = &[
     REFUSED_SYS_CODE,
     REFUSED_GPC0_ADDRESS,
     REFUSED_GPC0_CODE,
+];
+
+/// All that step 6 may touch, and of the units with several of a kind only
+/// ours: see [`super::access::Window::may_use`]. On purpose not here: every
+/// interrupt enable, clock gating, BAR1, the GSP, FECS and GPCCS.
+pub const STEP_6: &[Register] = &[
+    COPY_COUNT,
+    ENGINES_SWITCH,
+    FAULT_CLEAR,
+    BAR2_BLOCK,
+    BAR_STATE,
+    DOORBELL,
+    RUNLIST_CHANNELS,
+    RUNLIST_DOORBELL,
+    RUNLIST_PBDMA,
+    RUNLIST_WRITE_BACK,
+    RUNLIST_LOW,
+    RUNLIST_HIGH,
+    RUNLIST_SUBMIT,
+    RUNLIST_SUBMITTED,
+    RUNLIST_OFF,
+    RUNLIST_PREEMPT,
+    RUNLIST_EVENTS,
+    RUNLIST_PERMIT,
+    ENGINE_STATUS,
+    CHANNEL_1,
+    PBDMA_EVENTS_0,
+    PBDMA_EVENTS_1,
+    PBDMA_SCHEDULE,
+    PBDMA_TARGET,
+    PBDMA_METHOD_0,
+    PBDMA_METHOD_1,
+    PBDMA_METHOD_2,
+    PBDMA_METHOD_3,
+    COPY_OPTIONS,
+    COPY_CONTROL,
+    COPY_PARTS,
+    COPY_BOUND,
+    COPY_EVENTS,
+    COPY_ERROR,
+    COPY_INSTANCE,
+    RUNLIST_CONFIG,
+    RUNLIST_PBDMA_2,
+    RUNLIST_GATING,
+    RUNLIST_GATING_2,
+    RUNLIST_STATE,
+    RUNLIST_BAD_GROUP,
+    ENGINE_STATUS_1,
+    ENGINE_INSTANCE_LOW,
+    ENGINE_INSTANCE_HIGH,
+    RUNLIST_LIMIT,
+    RUNLIST_LIMIT_INFO,
+    PBDMA_PUT,
+    PBDMA_SIGNATURE,
+    PBDMA_GET,
+    PBDMA_COMMANDS_GET,
+    PBDMA_COMMANDS_GET_HIGH,
+    PBDMA_RING_LOW,
+    PBDMA_RING_HIGH,
+    PBDMA_FETCHED,
+    PBDMA_COMMANDS_PUT,
+    PBDMA_COMMANDS_PUT_HIGH,
+    PBDMA_HEADER,
+    PBDMA_DATA_0,
+    PBDMA_CONFIG,
+    PBDMA_CHANNEL,
+    DEVICE_TABLE,
+    DEVICE_ROWS,
+    MMU_STATE,
+    TABLES_ROOT,
+    TABLES_FORGET,
+    MEMORY_FLUSH,
+    CACHE_FLUSH,
+    FAULT_ADDRESS_LOW,
+    FAULT_ADDRESS_HIGH,
+    FAULT_SOURCE_LOW,
+    FAULT_SOURCE_HIGH,
+    FAULT_INFO,
+    FAULT_STATE,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    BUS_ERRORS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
+    PMU_RESET,
+    PMU_STATE,
+    PMU_CPU,
+    PMU_BOOT_RESULT,
+    PMU_INTERRUPTS,
+    PMU_INTERRUPT_MASK,
+    PMU_INTERRUPT_TARGET,
+    PMU_INTERRUPTS_CLEAR,
+    PMU_SIZES,
+    PMU_DATA_PLACE,
+    PMU_DATA,
+    PMU_LOG_WRITTEN,
+    PMU_LOG_READ,
+    PMU_COMMAND_HEAD,
+    PMU_COMMAND_TAIL,
+    PMU_MESSAGE_HEAD,
+    PMU_MESSAGE_TAIL,
+    PMU_ECC,
+    PMU_INSTANCE,
+    PMU_BUS_ERROR,
+    PMU_BUS_ERROR_FECS,
+    PMU_BUS_ERROR_HOST,
+    PMU_BUS_ADDRESS,
+    PMU_BUS_DATA,
+    PMU_BUS_LIMIT,
+    PMU_BUS_CONTROL,
+    PMU_WORDS,
+    PMU_DEBUG,
 ];

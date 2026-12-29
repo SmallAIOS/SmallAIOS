@@ -118,6 +118,21 @@ pub(super) fn report<B: Board>(
     let _ = board.boundary();
     // First: what follows may be refused, too.
     let _ = show_flags(window, board, "step 5");
+    show_pmu(window, board, pmu);
+    if part >= Part::Commands {
+        for (name, registers) in CORES {
+            group(window, board, name, registers);
+        }
+    }
+    group(window, board, "memory faults", FAULTS);
+}
+
+/// The PMU's registers as long as it is open, and the rest of its log.
+pub(super) fn show_pmu<B: Board>(
+    window: &mut Window<B::Registers>,
+    board: &mut B,
+    pmu: Option<&mut Pmu>,
+) {
     group(window, board, "the PMU's state", ALWAYS);
 
     let _ = board.boundary();
@@ -144,12 +159,6 @@ pub(super) fn report<B: Board>(
         let open = open.and_then(|()| is_open(window)).is_some();
         pmu.show_rest(window, board, open);
     }
-    if part >= Part::Commands {
-        for (name, registers) in CORES {
-            group(window, board, name, registers);
-        }
-    }
-    group(window, board, "memory faults", FAULTS);
 }
 
 fn is_open<R: super::access::Registers>(window: &mut Window<R>) -> Option<()> {

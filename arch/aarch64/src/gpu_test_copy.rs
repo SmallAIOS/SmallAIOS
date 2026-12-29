@@ -1,0 +1,403 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! TEST BUILDS ON QEMU ONLY. Stands in for the host and the copy engine of the
+//! Orin's GPU: part of `gpu_test.rs`, for step 6.
+//!
+//! It finds the channel through the runlist in the kernel's memory, walks the
+//! kernel's page tables, reads the commands and does what they say. So the
+//! addresses are compared with real ones, which the model in
+//! `smallaios_arch_nvidia` cannot do. What is strict about the order is there.
+//!
+//! QEMU has no caches. What the GPU would see of memory that was not cleaned is
+//! chosen by a flag.
+
+#![cfg(all(feature = "cooling-test", feature = "orin-gpu", target_os = "uefi"))]
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+use crate::cooling_test::has_parts;
+use crate::gpu_test::change_byte;
+use crate::uart;
+
+/// Whether step 6 has made its first change.
+static BEGUN: AtomicBool = AtomicBool::new(false);
+
+/// What the GPU may be given: first address, and the one after the last, of its
+/// memory and of the high memory.
+static MEMORY: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+pub fn remember(spans: [Option<(u64, u64)>; 2]) {
+    for (place, span) in MEMORY.iter().zip(spans) {
+        let (start, end) = span.unwrap_or_default();
+        place[0].store(start, Relaxed);
+        place[1].store(end, Relaxed);
+    }
+}
+
+/// Whether a flag asks for this fault of the copy.
+fn wrong(what: &str) -> bool {
+    has_parts("gpu-copy@", what)
+}
+
+/// The same, once step 6 has changed something.
+pub fn since_begin(what: &str) -> bool {
+    BEGUN.load(Relaxed) && wrong(what)
+}
+
+/// The graphics engine, a copy engine on the same runlist, and one with a
+/// runlist of its own.
+const DEVICES: [u32; 9] = [
+    0x8000_0020,
+    0xc000_000c,
+    0x00c0_0000,
+    0x9300_0021,
+    0xc000_0006,
+    0x00c0_0001,
+    0x9302_0023,
+    0xc000_0015,
+    0x00c0_0800,
+];
+/// Its size and rows.
+pub fn device_row(offset: u32) -> Option<u32> {
+    let row = offset.checked_sub(0x2_2800)? / 4;
+    DEVICES.get(row as usize).copied()
+}
+pub const DEVICE_ROWS: u32 = (DEVICES.len() as u32) << 20 | 2;
+
+/// The bits of both in 0x600, and of ours.
+const RESETS: u32 = 1 << 6 | 1 << 21;
+const OURS: u32 = 1 << 21;
+
+/// Registers of our runlist, PBDMA and channel, and of the copy engine.
+const L: u32 = 0xc0_0800;
+const P: u32 = 0x4_2000;
+const C: u32 = 0xc2_6004;
+const CE: u32 = 0x10_4500;
+
+/// Registers that keep what is written, and what is in them before.
+const KEPT: [(u32, u32); 13] = [
+    (L + 0x28, 0),
+    (L + 0x300, 0),
+    (L + 0x94, 0),
+    (L + 0x80, 0),
+    (L + 0x84, 0),
+    (CE + 0x14, 0),
+    (CE + 0x1c, 0),
+    (0x1714, 0),
+    (P + 0xac, 0),
+    (P + 0xc0, 0),
+    (P + 0xc8, 0),
+    (P + 0xd0, 0),
+    (P + 0xd8, 0),
+];
+/// Events, which go when they are written back. A cold start leaves two.
+const EVENTS: [(u32, u32); 4] = [
+    (P + 0x108, 1 << 24),
+    (P + 0x148, 0),
+    (L + 0x100, 0x330),
+    (0x10_0e60, 0),
+];
+
+const BLOCK_BYTES: usize = 0x1_0000;
+/// The source as it was when the GPU got the list.
+static mut EARLIER: [u32; BLOCK_BYTES / 4] = [0; BLOCK_BYTES / 4];
+
+pub struct Host {
+    kept: [(u32, u32); KEPT.len()],
+    events: [(u32, u32); EVENTS.len()],
+    engines: u32,
+    user: u64,
+    instance: u64,
+    enabled: bool,
+    /// The channel is on its PBDMA and engine.
+    loaded: bool,
+    get: u32,
+    stage: u32,
+}
+
+impl Host {
+    pub const fn new() -> Self {
+        Self {
+            kept: KEPT,
+            events: EVENTS,
+            engines: 0,
+            user: 0,
+            instance: 0,
+            enabled: false,
+            loaded: false,
+            get: 0,
+            stage: 0,
+        }
+    }
+
+    /// A new value of 0x600.
+    pub fn engines(&mut self, value: u32) {
+        if value & RESETS != 0 {
+            BEGUN.store(true, Relaxed);
+        }
+        self.engines = value;
+        // An engine in reset holds nothing.
+        self.loaded &= value & OURS != 0 || wrong("stuck");
+    }
+
+    // Memory. The kernel gave these addresses to the GPU.
+
+    fn place(address: u64) -> *mut u32 {
+        let inside = MEMORY.iter().any(|[start, end]| {
+            (start.load(Relaxed)..end.load(Relaxed).max(4) - 3).contains(&address)
+        });
+        assert!(inside && address.is_multiple_of(4), "not the GPU's memory");
+        address as *mut u32
+    }
+
+    fn get(address: u64) -> u32 {
+        // SAFETY: looked at in `place`: the GPU's own.
+        unsafe { Self::place(address).read_volatile() }
+    }
+
+    fn put(address: u64, value: u32) {
+        // SAFETY: as above, and the GPU may write there.
+        unsafe { Self::place(address).write_volatile(value) }
+    }
+
+    fn long(address: u64) -> u64 {
+        u64::from(Self::get(address + 4)) << 32 | u64::from(Self::get(address))
+    }
+
+    /// Through the page tables that an instance block names: five levels, each
+    /// with its lowest bit, entries, and bytes of one.
+    fn walk(instance: u64, place: u64, write: bool) -> u64 {
+        let mut table = Self::long(instance + 0x200) >> 12 << 12;
+        for (shift, entries, bytes) in [
+            (47, 4, 8),
+            (38, 512, 8),
+            (29, 512, 8),
+            (21, 256, 16),
+            (12, 512, 8),
+        ] {
+            let number = place >> shift & (entries - 1);
+            let entry = Self::long(table + number * bytes + bytes - 8);
+            assert_eq!(entry & 0b110, 0b110, "nothing is shown there");
+            table = (entry >> 8 & 0x1ff_ffff) << 12;
+            if shift == 12 {
+                assert!(entry & 1 == 1 && !(write && entry & 0x40 != 0));
+            }
+        }
+        table | place & 0xfff
+    }
+
+    fn kept(&self, offset: u32) -> u32 {
+        let found = self.kept.iter().find(|(known, _)| *known == offset);
+        found.map_or(0, |(_, value)| *value)
+    }
+
+    fn raise(&mut self, offset: u32, bits: u32) {
+        for (_, value) in self.events.iter_mut().filter(|(known, _)| *known == offset) {
+            *value |= bits;
+        }
+    }
+
+    /// A register, or `None` if it is none of these.
+    pub fn read(&mut self, offset: u32) -> Option<u32> {
+        if let Some((_, value)) = self.events.iter().find(|(known, _)| *known == offset) {
+            return Some(*value);
+        }
+        if self.kept.iter().any(|(known, _)| *known == offset) {
+            return Some(self.kept(offset));
+        }
+        let group = 0x1_2001 * u32::from(self.loaded);
+        Some(match offset {
+            0x2_24fc => DEVICE_ROWS,
+            0x2_2444 => 2,
+            0x1710 => 3,
+            0x10_4000..0x10_5000 => {
+                assert_ne!(self.engines & OURS, 0, "the copy engine is in reset");
+                match offset {
+                    0x10_4028 => 0x30,
+                    _ if (CE..CE + 0x80).contains(&offset) => 0,
+                    _ => panic!("not our copy engine"),
+                }
+            }
+            C => u32::from(self.enabled) << 1 | 0xc0 * u32::from(self.loaded),
+            _ if (L..L + 0x400).contains(&offset) => match offset - L {
+                0x00 => 0x400,
+                0x04 => 0xc2_600b,
+                0x08 => 0x12_0000,
+                0x10 => 0x8004_2004,
+                0x14 => 0x8004_2805,
+                0x200 => group,
+                _ => 0,
+            },
+            _ if offset == P + 0x15c => group,
+            _ => return None,
+        })
+    }
+
+    /// Returns whether this register is one of these.
+    pub fn write(&mut self, offset: u32, value: u32) -> bool {
+        if let Some((_, bits)) = self.events.iter_mut().find(|(known, _)| *known == offset) {
+            *bits &= !value;
+            return true;
+        }
+        if let Some((_, kept)) = self.kept.iter_mut().find(|(known, _)| *known == offset) {
+            *kept = value;
+            return true;
+        }
+        match offset {
+            // Which page tables are to be forgotten: not those of the PMU.
+            0x10_0cb8 | 0x10_0cbc => return BEGUN.load(Relaxed),
+            0xbb_0090 => self.ring(value),
+            C => self.enabled = value & 1 == 0 && value & 2 != 0,
+            _ if offset == L + 0x88 => self.submit(value),
+            _ if offset == L + 0x98 => {
+                if self.loaded && !wrong("stuck") {
+                    self.loaded = false;
+                    self.save();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn submit(&mut self, entries: u32) {
+        if entries == 0 {
+            assert!(!self.loaded && !self.enabled);
+            return;
+        }
+        assert_eq!((entries, self.instance), (2, 0), "a second submit");
+        let list =
+            u64::from(self.kept(L + 0x84)) << 32 | u64::from(self.kept(L + 0x80) >> 12 << 12);
+        let word = |i: u64| Self::get(list + 4 * i);
+        assert_eq!([word(0), word(1), word(2)], [0x8003_0001, 1, 1]);
+        self.user = u64::from(word(5)) << 32 | u64::from(word(4) >> 9 << 9);
+        self.instance = u64::from(word(7)) << 32 | u64::from(word(6) >> 12 << 12);
+        // Where the engine saves itself, through BAR2.
+        let bar2 = u64::from(self.kept(0x1714) & 0x0fff_ffff) << 12;
+        let buffer = u64::from(Self::get(self.instance + 0x220))
+            | u64::from(Self::get(self.instance + 0x224)) << 32;
+        Self::walk(bar2, buffer, true);
+        let earlier = &raw mut EARLIER;
+        for (i, at) in (0..BLOCK_BYTES / 4).zip((0x45_0000..).step_by(4)) {
+            let word = Self::get(Self::walk(self.instance, at, false));
+            // SAFETY: one core, and only the copy reads it, later.
+            unsafe { (*earlier)[i] = word };
+        }
+        uart::puts("[test] the GPU has the list, found the channel and its source at 0x");
+        uart::put_hex(Self::walk(self.instance, 0x45_0000, false));
+        uart::puts("\n");
+    }
+
+    fn ring(&mut self, token: u32) {
+        assert_eq!(token, 0x12_0001);
+        assert!(self.enabled);
+        self.loaded = true;
+        uart::puts("[test] doorbell ");
+        uart::put_dec(u64::from(self.stage));
+        uart::puts("\n");
+        let put = Self::get(self.user + 0x8c);
+        assert_eq!(put, self.stage + 1);
+        if wrong("reset") {
+            // The engine was not reset, it says.
+            self.raise(P + 0x108, 1 << 24);
+            return;
+        }
+        if self.stage == 0 && (wrong("no-mark") || wrong("hot")) {
+            return;
+        }
+        let ring = u64::from(Self::get(self.instance + 0x48))
+            | u64::from(Self::get(self.instance + 0x4c) & 0xff) << 32;
+        while self.get != put {
+            let at = Self::walk(self.instance, ring + 8 * u64::from(self.get), false);
+            let entry = Self::long(at);
+            self.commands(entry & 0xff_ffff_fffc, entry >> 42 & 0x1f_ffff);
+            self.get += 1;
+        }
+        Self::put(self.user + 0x88, self.get);
+        self.stage += 1;
+    }
+
+    fn commands(&mut self, start: u64, words: u64) {
+        let word = |i: u64| Self::get(Self::walk(self.instance, start + 4 * i, false));
+        // What the methods from 0x5c, 0x240 and 0x400 on were given.
+        let (mut mark, mut own_mark, mut copy) = ([0; 5], [0; 3], [0; 8]);
+        let mut i = 0;
+        while i < words {
+            let header = word(i);
+            assert_eq!(header >> 29, 1, "not a command");
+            let (channel, count) = (header >> 13 & 7, header >> 16 & 0x1fff);
+            for n in 0..count {
+                let value = word(i + 1 + u64::from(n));
+                let method = ((header & 0xfff) + n) * 4;
+                let slot = |first: u32| ((method - first) / 4) as usize;
+                match (channel, method) {
+                    (0, 0x5c..=0x6c) => {
+                        mark[slot(0x5c)] = value;
+                        if method == 0x6c {
+                            self.mark(u64::from(mark[1]) << 32 | u64::from(mark[0]), mark[2]);
+                        }
+                    }
+                    (4, 0) => assert_eq!(value, 0xc7b5),
+                    (4, 0x240..=0x248) => own_mark[slot(0x240)] = value,
+                    (4, 0x400..=0x41c) => copy[slot(0x400)] = value,
+                    (4, 0x300) => {
+                        assert_eq!((copy[6], copy[7]), (0x1_0000, 1));
+                        assert_eq!(value & 0x3000, 0);
+                        let long = |i| u64::from(copy[i]) << 32 | u64::from(copy[i + 1]);
+                        self.copy(long(0), long(2));
+                        if value & 0x18 == 8 {
+                            let place = u64::from(own_mark[0]) << 32 | u64::from(own_mark[1]);
+                            self.mark(place, own_mark[2]);
+                        }
+                    }
+                    _ => panic!("another method"),
+                }
+            }
+            i += 1 + u64::from(count);
+        }
+    }
+
+    fn mark(&self, place: u64, number: u32) {
+        Self::put(Self::walk(self.instance, place, true), number);
+    }
+
+    fn copy(&self, from: u64, to: u64) {
+        if wrong("no-copy") {
+            return;
+        }
+        let earlier = &raw const EARLIER;
+        for i in 0..BLOCK_BYTES / 4 {
+            let at = 4 * i as u64;
+            let word = if wrong("old") {
+                // SAFETY: written by the submit, long before.
+                unsafe { (*earlier)[i] }
+            } else {
+                Self::get(Self::walk(self.instance, from + at, false))
+            };
+            Self::put(Self::walk(self.instance, to + at, true), word);
+        }
+        let target = Self::walk(self.instance, to, true);
+        let end = MEMORY[0][1].load(Relaxed);
+        for (what, address) in [
+            ("wrong-byte", target + 0x1234),
+            ("band", target + BLOCK_BYTES as u64 + 5),
+            ("guard", end - 1),
+        ] {
+            if wrong(what) {
+                // SAFETY: the GPU's memory, or its second guard.
+                unsafe { change_byte(address) };
+            }
+        }
+    }
+
+    /// What the chip writes when the channel is taken off.
+    fn save(&self) {
+        for at in [0x08, 0x48, 0x1fc] {
+            Self::put(self.instance + at, 0x1234_5678);
+        }
+        for word in [16, 17, 18, 19, 22, 23, 24] {
+            Self::put(self.user + word * 4, 0x41_0000 + word as u32);
+        }
+    }
+}

@@ -17,10 +17,12 @@ use core::fmt;
 
 use super::acr_files::LoaderPart;
 use super::acr_walk::Walked;
+use super::channel_walk::CheckedChannel;
+use super::devices::{CopyEngine, Host};
 use super::netlist::RegisterList;
 use super::pmu_walk::WalkedPmu;
-use super::region::{OnePmuStart, OneStart, Piece};
-use super::regs::{self, Register, Use};
+use super::region::{OneChannel, OnePmuStart, OneStart, Piece};
+use super::regs::{self, Register, Unit, Use};
 use super::steps::{Board, Failure, Going};
 
 /// The 32-bit registers, by offset. Touching them without power and clock
@@ -46,6 +48,33 @@ pub struct Window<R> {
     list: &'static [Register],
     /// Whether it writes register lists, too.
     lists: bool,
+    /// Of the units with several of a kind, those that may be touched.
+    ours: [Option<Part>; 5],
+}
+
+/// The registers of one of several units of a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Part {
+    pub unit: Unit,
+    /// The first of them, and their bytes.
+    pub start: u32,
+    pub bytes: u32,
+    pub write: bool,
+}
+
+impl Part {
+    fn covers(&self, register: &Register) -> bool {
+        let inside = register.offset().checked_sub(self.start);
+        self.unit == register.unit() && inside.is_some_and(|at| at < self.bytes)
+    }
+}
+
+/// Proof that a channel's runlist was submitted: only then may the doorbell
+/// ring for it.
+#[derive(Debug)]
+pub(super) struct Submitted {
+    /// What the doorbell gets.
+    token: u32,
 }
 
 /// All ones and the GPU's error answers are not values.
@@ -139,6 +168,7 @@ impl<R: Registers> Window<R> {
             registers,
             list,
             lists: false,
+            ours: [None; 5],
         };
         let value = window.read(regs::IDENTITY, going)?;
         if value >> regs::CHIP_SHIFT & regs::CHIP_MASK != regs::CHIP_GA10B {
@@ -147,35 +177,75 @@ impl<R: Registers> Window<R> {
         Ok((window, value))
     }
 
-    /// The same window with what step 3 may touch, and nothing of step 2's.
-    pub(super) fn for_step_3(self) -> Self {
+    fn with_list(self, list: &'static [Register], lists: bool) -> Self {
         Self {
             registers: self.registers,
-            list: regs::STEP_3,
-            lists: true,
+            list,
+            lists,
+            ours: [None; 5],
         }
+    }
+
+    /// The same window with what step 3 may touch, and nothing of step 2's.
+    pub(super) fn for_step_3(self) -> Self {
+        self.with_list(regs::STEP_3, true)
     }
 
     /// The same with what step 4 may touch.
     pub(super) fn for_step_4(self) -> Self {
-        Self {
-            registers: self.registers,
-            list: regs::STEP_4,
-            lists: false,
-        }
+        self.with_list(regs::STEP_4, false)
     }
 
     /// The same with what step 5 may touch.
     pub(super) fn for_step_5(self) -> Self {
-        Self {
-            registers: self.registers,
-            list: regs::STEP_5,
-            lists: false,
+        self.with_list(regs::STEP_5, false)
+    }
+
+    /// The same with what step 6 may touch: at first nothing of any runlist,
+    /// PBDMA, channel table or copy engine.
+    pub(super) fn for_step_6(self) -> Self {
+        self.with_list(regs::STEP_6, false)
+    }
+
+    fn may_use(&mut self, part: Part) {
+        if let Some(free) = self.ours.iter_mut().find(|part| part.is_none()) {
+            *free = Some(part);
         }
     }
 
-    fn look_up(&self, register: Register, permitted: bool) -> Result<(), Failure> {
-        if !permitted || !self.list.iter().any(|known| known.covers(&register)) {
+    /// From now on also the runlist of this engine.
+    pub(super) fn may_use_runlist(&mut self, engine: &CopyEngine) {
+        self.may_use(engine.runlist_part());
+    }
+
+    /// And channel 1 and the PBDMA of this runlist. The other PBDMA, if there
+    /// is one, only to read.
+    pub(super) fn may_use_host(&mut self, host: &Host) {
+        host.parts()
+            .into_iter()
+            .flatten()
+            .for_each(|part| self.may_use(part));
+    }
+
+    /// And the engine itself, after its reset.
+    pub(super) fn may_use_engine(&mut self, engine: &CopyEngine) {
+        self.may_use(engine.part());
+    }
+
+    /// Whether the register is of a unit that there is only one of, or that is
+    /// ours.
+    fn is_ours(&self, register: &Register, write: bool) -> bool {
+        let several = matches!(
+            register.unit(),
+            Unit::Runlist | Unit::Pbdma | Unit::Channels | Unit::CopyEngine
+        );
+        let mut ours = self.ours.iter().flatten();
+        !several || ours.any(|part| part.covers(register) && (part.write || !write))
+    }
+
+    fn look_up(&self, register: Register, permitted: bool, write: bool) -> Result<(), Failure> {
+        let listed = self.list.iter().any(|known| known.covers(&register));
+        if !permitted || !listed || !self.is_ours(&register, write) {
             return Err(Failure::NotListed(register));
         }
         Ok(())
@@ -185,11 +255,11 @@ impl<R: Registers> Window<R> {
     fn prepare<B: Board<Registers = R>>(
         &self,
         register: Register,
-        permitted: bool,
+        (permitted, write): (bool, bool),
         what: &str,
         going: &mut Going<'_, B>,
     ) -> Result<(), Failure> {
-        self.look_up(register, permitted)?;
+        self.look_up(register, permitted, write)?;
         // May print a heartbeat, so it comes before our line.
         going.check()?;
         going.board.announce(format_args!(
@@ -206,7 +276,7 @@ impl<R: Registers> Window<R> {
         register: Register,
         going: &mut Going<'_, B>,
     ) -> Result<u32, Failure> {
-        self.prepare(register, register.may_read(), "read", going)?;
+        self.prepare(register, (register.may_read(), false), "read", going)?;
         answered(register, self.registers.read(register.offset()))
     }
 
@@ -216,7 +286,7 @@ impl<R: Registers> Window<R> {
         value: u32,
         going: &mut Going<'_, B>,
     ) -> Result<(), Failure> {
-        self.prepare(register, register.may_write(), "write", going)?;
+        self.prepare(register, (register.may_write(value), true), "write", going)?;
         self.registers.write(register.offset(), value);
         Ok(())
     }
@@ -231,7 +301,12 @@ impl<R: Registers> Window<R> {
         microseconds: u64,
         going: &mut Going<'_, B>,
     ) -> Result<u32, Failure> {
-        self.prepare(register, register.may_read(), "wait for 0 in", going)?;
+        self.prepare(
+            register,
+            (register.may_read(), false),
+            "wait for 0 in",
+            going,
+        )?;
         self.poll(register, u32::MAX, 0, rounds, microseconds, going)
     }
 
@@ -333,12 +408,12 @@ impl<R: Registers> Window<R> {
 
     /// For a register whose value means nothing, or may look like an error.
     pub(super) fn read_unjudged(&mut self, register: Register) -> Result<u32, Failure> {
-        self.look_up(register, register.may_read())?;
+        self.look_up(register, register.may_read(), false)?;
         Ok(self.registers.read(register.offset()))
     }
 
     pub(super) fn write_quietly(&mut self, register: Register, value: u32) -> Result<(), Failure> {
-        self.look_up(register, register.may_write())?;
+        self.look_up(register, register.may_write(value), true)?;
         self.registers.write(register.offset(), value);
         Ok(())
     }
@@ -348,9 +423,10 @@ impl<R: Registers> Window<R> {
     /// address, so the GPU gets none that is not in its region.
     pub(super) fn give_page(&mut self, register: Register, page: &Piece) -> Result<u32, Failure> {
         // The region lies far too low for this to fail.
-        let value =
-            page_value(register.allowed(), page.address()).ok_or(Failure::NotListed(register))?;
-        self.look_up(register, true)?;
+        let value = page_value(register.allowed(), page.address())
+            .filter(|_| !page.is_read_only())
+            .ok_or(Failure::NotListed(register))?;
+        self.look_up(register, true, true)?;
         self.registers.write(register.offset(), value);
         self.must_read(register, u32::MAX, value)?;
         Ok(value)
@@ -358,7 +434,7 @@ impl<R: Registers> Window<R> {
 
     /// A write in a form of its own, for the methods below.
     fn write_as(&mut self, form: Use, register: Register, value: u32) -> Result<(), Failure> {
-        self.look_up(register, register.allowed() == form)?;
+        self.look_up(register, register.allowed() == form, true)?;
         self.registers.write(register.offset(), value);
         Ok(())
     }
@@ -387,9 +463,24 @@ impl<R: Registers> Window<R> {
 
     /// Make the GPU forget what it may have kept of these page tables.
     pub(super) fn forget_tables(&mut self, memory: &WalkedPmu) -> Result<(), Failure> {
+        self.forget(memory.root())
+    }
+
+    /// The same for the two sets of page tables of a channel: its own, and
+    /// those of BAR2.
+    pub(super) fn forget_channel_tables(
+        &mut self,
+        memory: &CheckedChannel,
+        of_bar2: bool,
+    ) -> Result<(), Failure> {
+        let [own, bar2] = memory.roots();
+        self.forget(if of_bar2 { bar2 } else { own })
+    }
+
+    fn forget(&mut self, root: u64) -> Result<(), Failure> {
         // The region lies far too low for this to fail.
-        let root = page_value(Use::TablesRoot, memory.root())
-            .ok_or(Failure::NotListed(regs::TABLES_ROOT))?;
+        let root =
+            page_value(Use::TablesRoot, root).ok_or(Failure::NotListed(regs::TABLES_ROOT))?;
         self.write_as(Use::TablesRoot, regs::TABLES_ROOT, root)?;
         self.write_quietly(regs::TABLES_FORGET, regs::TABLES_FORGET_ALL)
     }
@@ -419,6 +510,72 @@ impl<R: Registers> Window<R> {
     /// Start NVIDIA's signed program on the PMU, once in a boot.
     pub(super) fn start_pmu(&mut self, _: OnePmuStart, _: &WalkedPmu) -> Result<(), Failure> {
         self.write_as(Use::Start, regs::PMU_START, regs::CORE_START)
+    }
+
+    /// Take engines out of reset or put them there: those of `mask`, and no
+    /// other. Returns what [`regs::ENGINES_SWITCH`] must read then. Nothing is
+    /// written if the graphics engine is not out of reset, or is in the mask.
+    pub(super) fn switch_engines(&mut self, mask: u32, on: bool) -> Result<u32, Failure> {
+        let register = regs::ENGINES_SWITCH;
+        let graphics = 1 << regs::GRAPHICS_RESET;
+        let before = self.read_quietly(register)?;
+        if before & graphics == 0 || mask & graphics != 0 {
+            return Err(Failure::GraphicsOff(before));
+        }
+        let value = if on { before | mask } else { before & !mask };
+        self.write_as(Use::EnginesOn, register, value)?;
+        Ok(value)
+    }
+
+    /// Tell the GPU where BAR2's instance block is. BAR2 shows the engine the
+    /// method buffer, and nothing else.
+    pub(super) fn bind_bar2(&mut self, memory: &CheckedChannel) -> Result<(), Failure> {
+        // The region lies far too low for this to be cut.
+        let block = (memory.bar2_block() >> regs::PAGE_SHIFT) as u32;
+        let value = block | regs::BAR2_FORM;
+        self.write_as(Use::Bar2, regs::BAR2_BLOCK, value)?;
+        self.must_read(regs::BAR2_BLOCK, u32::MAX, value)
+    }
+
+    /// Give the GPU our runlist, with the one channel. There is one
+    /// [`OneChannel`] in a boot, and this takes it.
+    pub(super) fn submit(
+        &mut self,
+        _: OneChannel,
+        host: &Host,
+        memory: &CheckedChannel,
+    ) -> Result<Submitted, Failure> {
+        let list = memory.runlist();
+        let low = host.runlist(regs::RUNLIST_LOW);
+        let high = host.runlist(regs::RUNLIST_HIGH);
+        let values = [list as u32 | regs::RUNLIST_IN_MEMORY, (list >> 32) as u32];
+        self.write_as(Use::RunlistLow, low, values[0])?;
+        self.write_as(Use::RunlistHigh, high, values[1])?;
+        self.must_read(low, u32::MAX, values[0])?;
+        self.must_read(high, u32::MAX, values[1])?;
+        let submit = host.runlist(regs::RUNLIST_SUBMIT);
+        self.write_as(Use::Submit, submit, regs::RUNLIST_ENTRIES)?;
+        Ok(Submitted {
+            token: host.doorbell() << regs::DOORBELL_SHIFT | regs::CHANNEL_NUMBER,
+        })
+    }
+
+    /// Give it an empty one.
+    pub(super) fn submit_nothing(&mut self, host: &Host) -> Result<(), Failure> {
+        self.write_as(Use::Submit, host.runlist(regs::RUNLIST_SUBMIT), 0)
+    }
+
+    /// Tell the GPU that there are new commands for the channel.
+    pub(super) fn ring(&mut self, submitted: &Submitted) -> Result<(), Failure> {
+        self.write_as(Use::Doorbell, regs::DOORBELL, submitted.token)
+    }
+
+    /// A write that only the stop of a channel after a failure needs.
+    pub(super) fn write_to_stop(&mut self, register: Register, value: u32) -> Result<(), Failure> {
+        let allowed = matches!(register.allowed(), Use::ToStop(bits) if value & !bits == 0);
+        self.look_up(register, allowed, true)?;
+        self.registers.write(register.offset(), value);
+        Ok(())
     }
 
     /// A register that must have kept what was written to it.

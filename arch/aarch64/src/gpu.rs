@@ -16,15 +16,15 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
-use smallaios_arch_nvidia::tegra234::region::{Ours, Region};
+use smallaios_arch_nvidia::tegra234::region::{High, Ours, Region};
 use smallaios_arch_nvidia::tegra234::steps::{ask_for_power_cut, MAX_LIMIT_FILE};
-use smallaios_arch_nvidia::tegra234::{self, Board, End, Memory};
+use smallaios_arch_nvidia::tegra234::{self, Board, Choice, End, Memory};
 use smallaios_kernel::fdt::Fdt;
 use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::work_gate::{self, Reason, Work};
 
 use crate::cooling::{self, counter, frequency};
-use crate::uefi::{Handle, Status, SystemTable};
+use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{CallError, Opened};
 use crate::{boot_uefi, cache, gpu_prepare, gpu_window, heat, platform, tick, uart};
 
@@ -66,6 +66,34 @@ pub(crate) fn say_next(line: fmt::Arguments<'_>) {
     let _ = writeln!(Console, ">> [gpu]  {line}");
 }
 
+/// Read a small file in `\gpu`, up to a full buffer. Returns its length.
+///
+/// # Safety
+/// As for [`read_limit`].
+pub(crate) unsafe fn read_small(
+    services: &BootServices,
+    image: Handle,
+    name: &str,
+    buffer: &mut [u8],
+) -> Result<usize, CallError> {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let file = Opened::root(services, image)?
+            .open("gpu")
+            .and_then(|directory| directory.open(name))
+            .map_err(|status| ("opening it", status))?;
+        // A read may stop early: go on until the end or a full buffer.
+        let mut length = 0;
+        while length < buffer.len() {
+            match file.read(&mut buffer[length..])? {
+                0 => break,
+                more => length += more,
+            }
+        }
+        Ok(length)
+    }
+}
+
 /// Read the step file. Without one, or with anything wrong, the limit stays 0.
 /// With 3 or more in it, get ready for that, or fall back to 2.
 ///
@@ -76,27 +104,12 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
     say_next(format_args!("Looking for \\gpu\\step.txt"));
     uart::flush();
     let mut buffer = [0; MAX_LIMIT_FILE + 1];
-    let mut read = || -> Result<usize, CallError> {
-        // SAFETY: as the caller promises.
-        unsafe {
-            let services = &*(*system_table).boot_services;
-            let root = Opened::root(services, image)?;
-            let file = root
-                .open("gpu")
-                .and_then(|directory| directory.open("step.txt"))
-                .map_err(|status| ("opening it", status))?;
-            // A read may stop early: go on until the end or a full buffer.
-            let mut length = 0;
-            while length < buffer.len() {
-                match file.read(&mut buffer[length..])? {
-                    0 => break,
-                    more => length += more,
-                }
-            }
-            Ok(length)
-        }
+    // SAFETY: as the caller promises.
+    let read = unsafe {
+        let services = &*(*system_table).boot_services;
+        read_small(services, image, "step.txt", &mut buffer)
     };
-    let length = match read() {
+    let length = match read {
         Ok(length) => length,
         Err((_, Status::NOT_FOUND)) => {
             say(format_args!(
@@ -129,9 +142,9 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
-/// it had changed the GPU: then the board is switched off. After step 5 it
-/// does not return either: closed programs run on the GPU until somebody cuts
-/// the power, and the board does nothing but cool and say so.
+/// it had changed the GPU: then the board is switched off. After step 5
+/// or 6 it does not return either: closed programs run on the GPU until
+/// somebody cuts the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
     if limit == 0 {
@@ -157,9 +170,10 @@ pub fn run() {
     let mut board = Orin {
         work,
         region: gpu_prepare::take_region(),
+        high: gpu_prepare::take_high(),
     };
     #[cfg(feature = "cooling-test")]
-    crate::gpu_test::show_memory(board.region.as_ref());
+    crate::gpu_test::show_memory(board.region.as_ref(), board.high.as_ref());
     match tegra234::run(&mut board, limit) {
         End::RunOn => {}
         End::SwitchOff(why) => cooling::power_off(why),
@@ -180,6 +194,7 @@ fn idle() {
 struct Orin {
     work: Work<'static>,
     region: Option<Region>,
+    high: Option<High>,
 }
 
 /// A device page in use, to map the window like it.
@@ -257,15 +272,28 @@ impl Board for Orin {
             let end = start.saturating_add(pages.saturating_mul(4096));
             Some(Memory { name, start, end })
         });
-        region.chain(map).nth(index)
+        let high = self.high.iter().map(|high| {
+            let (start, end) = high.span();
+            let name = "the GPU's high memory and its guards";
+            Memory { name, start, end }
+        });
+        region.chain(high).chain(map).nth(index)
     }
 
     fn region(&mut self) -> Option<&mut Region> {
         self.region.as_mut()
     }
 
+    fn choice(&self) -> Choice {
+        gpu_prepare::choice()
+    }
+
+    fn high(&mut self) -> Option<&mut High> {
+        self.high.as_mut()
+    }
+
     fn clean_and_invalidate(&mut self, memory: Ours) {
-        // SAFETY: only `Region` makes an `Ours`, of memory that UEFI gave us
+        // SAFETY: only `Region` and `High` make an `Ours`, of memory that UEFI gave us
         // for the GPU and that the kernel reads itself: so it is mapped.
         unsafe { cache::clean_and_invalidate(memory.start(), memory.length()) };
     }

@@ -40,6 +40,16 @@ pub(super) struct Running<R> {
     pmu: Pmu,
 }
 
+impl<R> Running<R> {
+    /// For step 6, and after it.
+    pub fn into_parts(self) -> (Window<R>, Pmu) {
+        (self.window, self.pmu)
+    }
+    pub const fn new(window: Window<R>, pmu: Pmu) -> Self {
+        Self { window, pmu }
+    }
+}
+
 pub(super) fn start<B: Board>(
     board: &mut B,
     gpu: Loaded<B::Registers>,
@@ -81,7 +91,7 @@ pub(super) fn start<B: Board>(
 
 /// The three clocks. Above our limit the step ends. The power controller tells
 /// what it has set: it would not know if a program in the GPU changed them.
-fn check_clocks<B: Board>(going: &mut Going<'_, B>) -> Result<(), Failure> {
+pub(super) fn check_clocks<B: Board>(going: &mut Going<'_, B>) -> Result<(), Failure> {
     let mut rates = [0; 3];
     let clocks = [gpu::CLK_GPC0, gpu::CLK_GPUSYS, gpu::CLK_EMC];
     for (rate, clock) in rates.iter_mut().zip(clocks) {

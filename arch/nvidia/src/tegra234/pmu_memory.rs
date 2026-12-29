@@ -12,6 +12,7 @@
 //! This file only writes. Whether the result is right says `pmu_walk.rs`, and
 //! only its [`super::pmu_walk::WalkedPmu`] gives out the addresses.
 
+use super::instance::{fill_instance, put, put_long};
 use super::page_tables::{Rights, Tables};
 use super::region::{Piece, Region, PAGE};
 use super::regs;
@@ -47,15 +48,6 @@ impl Pieces {
             &self.instance,
         ]
     }
-}
-
-fn put(piece: &mut Piece, at: usize, word: u32) {
-    piece.bytes()[at..][..4].copy_from_slice(&word.to_le_bytes());
-}
-
-/// The lower half first.
-fn put_long(piece: &mut Piece, at: usize, long: u64) {
-    piece.bytes()[at..][..8].copy_from_slice(&long.to_le_bytes());
 }
 
 /// Take the memory and fill it. It is all zeros before.
@@ -96,18 +88,4 @@ pub(super) fn build(region: &mut Region) -> Result<(Pieces, Tables), &'static st
     let page = (instance >> regs::PAGE_SHIFT) as u32;
     put(told, regs::TOLD_INSTANCE_AT, page | regs::TOLD_INSTANCE);
     Ok((pieces, tables))
-}
-
-/// An instance block for one address space, whose page tables begin at `root`.
-fn fill_instance(block: &mut Piece, root: u64) {
-    // The low bits of a page's address are free for the form.
-    let root = root | u64::from(regs::INSTANCE_ROOT_FORM);
-    put_long(block, regs::INSTANCE_ROOT_AT, root);
-    put(block, regs::INSTANCE_MARK_AT, regs::INSTANCE_MARK);
-    put(block, regs::INSTANCE_IN_USE_AT, 1);
-    let spaces = (regs::INSTANCE_SPACES_AT..).step_by(regs::INSTANCE_SPACE_BYTES);
-    for at in spaces.clone().take(regs::INSTANCE_SPACES).skip(1) {
-        put(block, at, regs::INSTANCE_NO_SPACE);
-    }
-    put_long(block, regs::INSTANCE_SPACES_AT, root);
 }
