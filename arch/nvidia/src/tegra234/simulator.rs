@@ -34,6 +34,7 @@ use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
 use super::acr_simulator::Gsp;
+use super::pmu_simulator::Pmu;
 use super::region::{Ours, Region};
 use super::steps::{Board, Memory};
 use super::window;
@@ -151,6 +152,15 @@ pub struct Chip {
     pub reads: usize,
     /// With the files of step 4.
     pub gsp: Option<Gsp>,
+    /// For step 5.
+    pub pmu: Option<Pmu>,
+    is_step_5: bool,
+    /// Microseconds for a line on serial. Only counted with step 5, whose
+    /// lines come while a program waits. The steps before print up to four
+    /// between two looks at the temperature.
+    pub line_takes: u64,
+    /// The GPC's clock from so long after the PMU's start on.
+    pub gpc_rate_later: Option<(u64, u64)>,
     /// The GPU's memory with its guards, and what of it was cleaned.
     span: (u64, u64),
     cleaned: Vec<(u64, u64)>,
@@ -211,8 +221,16 @@ impl Chip {
         }
     }
 
+    /// The PMU, from step 5 on. Before that `acr_simulator.rs` has it.
+    fn pmu(&mut self) -> Option<&mut Pmu> {
+        self.pmu.as_mut().filter(|_| self.is_step_5)
+    }
+
     /// Registers whose value depends on how often they were read.
     fn slow_register(&mut self, offset: u32) -> Option<u32> {
+        if let Some(value) = self.pmu().and_then(|pmu| pmu.read(offset)) {
+            return Some(value);
+        }
         let delays = &mut self.delays;
         match offset {
             0x12_004c => {
@@ -260,7 +278,17 @@ impl Chip {
         // Step 2 writes only these.
         let harmless = matches!((offset, value), (0xb8_1610, _) | (0x12_004c, 4));
         assert!(self.told || harmless, "{offset:#x} without a warning");
+        let cleaned = core::mem::take(&mut self.cleaned);
+        let of_pmu = self
+            .pmu()
+            .is_some_and(|pmu| pmu.write((offset, value), &cleaned));
+        self.cleaned = cleaned;
         match (offset, value) {
+            (0x10_b388, _) if of_pmu => {
+                let writes = self.pmu.as_ref().unwrap().writes.clone();
+                self.gsp.as_mut().unwrap().written_by_gpu(&writes);
+            }
+            _ if of_pmu => {}
             (0xb8_1610, 0xffff_ffff) | (0x1140, 0x9c00_01fc) => {}
             (0x12_004c, 4) => self.ring_started = true,
             (0x12_004c, 2) => {
@@ -358,6 +386,10 @@ impl Chip {
     fn count(&mut self, offset: u32) {
         self.must_be_awake(offset);
         self.reads_and_writes += 1;
+        let time = self.time;
+        if let Some(pmu) = self.pmu() {
+            pmu.go_on(time);
+        }
         self.times.push(self.time);
         if let Some((at, address)) = self.stray {
             if at == self.reads_and_writes {
@@ -486,7 +518,12 @@ impl Chip {
             }
             (22, 6) => [u32::from(self.clocks.contains(&clock)), 0],
             (22, 1) => {
-                let rate = rate_of(self);
+                let mut rate = rate_of(self);
+                let age = self.pmu().map(|pmu| pmu.age());
+                let later = self.gpc_rate_later;
+                if let Some((_, later)) = later.filter(|(at, _)| Some(*at) <= age) {
+                    rate = later;
+                }
                 [rate as u32, (rate >> 32) as u32]
             }
             (22, 2) => {
@@ -549,6 +586,9 @@ impl Registers for Gpu {
         }
         chip.reads += 1;
         let slow = chip.slow_register(offset);
+        if chip.pmu.as_mut().is_some_and(|pmu| pmu.was_refused()) {
+            chip.posted[2] |= 4;
+        }
         if let Some((_, value)) = chip.bad_read.filter(|(at, _)| *at == chip.reads) {
             return value;
         }
@@ -565,6 +605,9 @@ impl Registers for Gpu {
         chip.count(offset);
         chip.events.push(Event::Wrote(offset, value));
         chip.take(offset, value);
+        if chip.pmu.as_mut().is_some_and(|pmu| pmu.was_refused()) {
+            chip.posted[2] |= 4;
+        }
     }
 }
 
@@ -658,6 +701,10 @@ impl Orin {
             bad_read: None,
             reads: 0,
             gsp: None,
+            pmu: None,
+            is_step_5: false,
+            line_takes: 0,
+            gpc_rate_later: None,
             span: (0, 0),
             cleaned: Vec::new(),
             pages: Vec::new(),
@@ -711,6 +758,14 @@ impl Orin {
         });
         board.chip.borrow_mut().gsp = Some(Gsp::new(base, of_acr));
         board
+    }
+
+    /// The same for step 5.
+    pub fn with_programs(region: Region, files: &[(&'static str, &'static [u8])]) -> Self {
+        Self::with_files(region, files).with(|chip| {
+            chip.pmu = Some(Pmu::new());
+            chip.line_takes = 27_000;
+        })
     }
 
     /// Change the chip before the run.
@@ -845,6 +900,9 @@ impl Board for Orin {
         let (start, length) = (memory.start(), memory.length());
         chip.events.push(Event::Cleaned(start, length));
         chip.cleaned.push((start, length));
+        if let Some(pmu) = &mut chip.pmu {
+            pmu.seen(start, length);
+        }
         // Only now does the CPU see what the GPU did.
         chip.strayed.retain(|address| {
             let seen = (start..start + length).contains(address);
@@ -884,12 +942,18 @@ impl Board for Orin {
 
     fn say_next(&mut self, line: fmt::Arguments<'_>) {
         let line = Event::Announced(line.to_string());
-        self.chip.borrow_mut().events.push(line);
+        let mut chip = self.chip.borrow_mut();
+        chip.time += chip.line_takes;
+        chip.events.push(line);
     }
 
     fn say(&mut self, line: fmt::Arguments<'_>) {
-        let line = Event::Said(line.to_string());
-        self.chip.borrow_mut().events.push(line);
+        let mut chip = self.chip.borrow_mut();
+        let line = line.to_string();
+        chip.is_step_5 |= line.starts_with("GPU step 5: ");
+        let line = Event::Said(line);
+        chip.time += chip.line_takes;
+        chip.events.push(line);
     }
 }
 

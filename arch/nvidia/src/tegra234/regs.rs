@@ -297,6 +297,160 @@ smallaios_kernel::sourced! {
     PAGE_VALID: u64 = 1;
     PAGE_PRIVILEGED: u64 = 0x20;
     PAGE_READ_ONLY: u64 = 0x40;
+
+    /// Step 5. What the PMU's program is told when it starts: bytes, and where
+    /// each thing is. The other bytes are zero.
+    TOLD_BYTES: u32 = 184;
+    TOLD_MAGIC: u32 = 0x4e56_524d;
+    TOLD_SIZE_AT: usize = 4;
+    TOLD_VERSION: u32 = 0x1_0000;
+    TOLD_DUMP_AT: usize = 8;
+    TOLD_DUMP_BYTES_AT: usize = 0x10;
+    TOLD_CLOCK_AT: usize = 0x78;
+    TOLD_CLOCK_HZ: u32 = 204_000_000;
+    TOLD_TRACE_AT: usize = 0x7c;
+    TOLD_SURFACE_AT: usize = 0xa4;
+    TOLD_INSTANCE_AT: usize = 0xb4;
+    /// With a size: through the page tables. With the number of the instance
+    /// block's page: valid, in memory and not through the CPU's caches.
+    TOLD_THROUGH_TABLES: u32 = 0x100_0000;
+    TOLD_INSTANCE: u32 = 0x7000_0000;
+    /// Added to the address of all this, in the PMU's mailboxes.
+    TOLD_PREFIX: u64 = 0x8060_0000_0000_0000;
+    /// The other memory it gets, and where its page tables show it.
+    PMU_DUMP_BYTES: u32 = 8192;
+    PMU_TRACE_BYTES: u32 = 0x4000;
+    PMU_SURFACE_BYTES: u32 = 0x10_0000;
+    PMU_SURFACE_PLACE: u64 = 0x20_0000;
+    PMU_TRACE_PLACE: u64 = 0x31_0000;
+    PMU_TABLE_PAGES: u64 = 5;
+    /// In the surface: our commands, its messages, and its own address.
+    COMMANDS_AT: usize = 0x8200;
+    COMMAND_BYTES: usize = 2048;
+    MESSAGES_AT: usize = 0x1_0200;
+    MESSAGE_BYTES: usize = 64;
+    QUEUE_LENGTH: u32 = 16;
+    SURFACE_SELF_AT: usize = 0x1_0600;
+
+    /// The instance block: where the root of the page tables is and how (in
+    /// memory beside the CPU's caches, volatile, format 2, big pages of
+    /// 64 KiB), its mark, and 64 address spaces of which only the first is
+    /// used.
+    INSTANCE_ROOT_AT: usize = 0x200;
+    INSTANCE_ROOT_FORM: u32 = 0xc07;
+    INSTANCE_MARK_AT: usize = 0x20c;
+    INSTANCE_MARK: u32 = 0xcafe_ca11;
+    INSTANCE_IN_USE_AT: usize = 0x298;
+    INSTANCE_SPACES_AT: usize = 0x2a0;
+    INSTANCE_SPACES: usize = 64;
+    INSTANCE_SPACE_BYTES: usize = 16;
+    INSTANCE_NO_SPACE: u32 = 1;
+
+    /// Set in [`CACHE_MANAGEMENT`]; for [`MMU_CONTROL`], which atomic mode;
+    /// and the same for [`HUB_ATOMIC`]. How many hubs [`HUBS`] says.
+    CACHE_MANAGEMENT_ON: u32 = 0xa0_0000;
+    ATOMIC_MASK: u32 = 0xb00_0000;
+    ATOMIC_MODE: u32 = 0x200_0000;
+    HUBS_SHIFT: u32 = 1;
+    HUBS_MASK: u32 = 3;
+    /// In [`MMU_CONTROL`]: room for a request, and all of them done.
+    MMU_ROOM: u32 = 0xff_0000;
+    MMU_DONE: u32 = 0x8000;
+    /// For [`TABLES_ROOT`], as the pages of [`DEBUG_WRITE_PAGE`], and
+    /// [`TABLES_FORGET`]: everything.
+    TABLES_ROOT_IN_MEMORY: u32 = 2;
+    TABLES_FORGET_ALL: u32 = 0x8000_0001;
+    MMU_MS: u64 = 50;
+
+    /// The bits of [`PES_TPCS`], one for each TPC, and of [`PES_LIVE`]. We
+    /// know a GPC of two PES and four TPCs.
+    PES_TPCS_MASK: u32 = 0xff;
+    PES_LIVE_MASK: u32 = 0xf;
+    PES_COUNT: u32 = 2;
+    TPC_COUNT: u32 = 4;
+    TPC_STRIDE: u32 = 0x800;
+
+    /// Longest waits for the PMU's program and for FECS: its boot ROM, and
+    /// everything else. The pauses after each of the two commands.
+    PMU_BOOT_MS: u64 = 1000;
+    ANSWER_MS: u64 = 3000;
+    PMU_ROUND_US: u64 = 1000;
+    REGION_PAUSE_US: u64 = 2000;
+    LOAD_PAUSE_US: u64 = 5000;
+    /// In [`PMU_INTERRUPTS`]: its watchdog, an access outside, memory errors,
+    /// a memory that does not answer, a forbidden access.
+    PMU_ERROR_INTERRUPTS: u32 = 0x84_0422;
+    /// In [`BUS_ERRORS`]: an access of ours was refused.
+    BUS_REFUSED: u32 = 4;
+
+    /// The PMU's log, at the end of its data memory: the last 16 bytes say
+    /// where it is. The largest one we take.
+    LOG_ABOUT_BYTES: u32 = 16;
+    LOG_MAGIC: u32 = 0xf007_ba11;
+    LOG_BELOW: u32 = 0x1000;
+    /// For [`PMU_DATA_PLACE`]: go on after each word read.
+    DATA_READ_ON: u32 = 0x200_0000;
+
+    /// A message of the PMU's: bytes before it, its unit, size, flags and
+    /// number. An event says so in its flags. Nobody knows the last unit.
+    MESSAGE_BEFORE: usize = 4;
+    MESSAGE_UNIT_AT: usize = 4;
+    MESSAGE_SIZE_AT: usize = 5;
+    MESSAGE_FLAGS_AT: usize = 6;
+    MESSAGE_NUMBER_AT: usize = 7;
+    MESSAGE_FLAGS_MASK: u8 = 0xf;
+    MESSAGE_EVENT: u8 = 4;
+    MESSAGE_EVENT_TOO: u8 = 8;
+    UNIT_REWIND: u8 = 0;
+    UNIT_REFUSES: u8 = 0x1f;
+    /// The first one, INIT: its two possible units, how much of it there must
+    /// be, and what we look at.
+    UNIT_INIT: u8 = 1;
+    UNIT_INIT_TOO: u8 = 0xf;
+    INIT_LEAST: u8 = 38;
+    INIT_FUNCTION_AT: usize = 9;
+    INIT_STATUS_AT: usize = 20;
+    INIT_QUEUE_AT: usize = 22;
+    INIT_QUEUE: u8 = 1;
+    INIT_HEAP_AT: usize = 36;
+    HEAP_ALIGN: u32 = 32;
+
+    /// A command: bytes before its content, the header with unit, length and
+    /// flags, the kind of command, and where the answer's result is.
+    COMMAND_BEFORE: u32 = 20;
+    COMMAND_HEADER: u32 = 0x3_0c0a;
+    COMMAND_KIND: u32 = 0x80;
+    COMMAND_CONTENT_AT: usize = 20;
+    COMMAND_UNIT: u32 = 0x0a;
+    COMMAND_RESULT_AT: usize = 23;
+    COMMAND_WORDS_AT: usize = 32;
+    /// "Set region": bytes, function, which region.
+    REGION_BYTES: u32 = 20;
+    REGION_FUNCTION: u32 = 0;
+    REGION_NUMBER: u32 = 1;
+    /// "Load": bytes, function, FECS and GPCCS by bit.
+    LOAD_BYTES: u32 = 32;
+    LOAD_FUNCTION: u32 = 3;
+    LOAD_PROGRAMS: u32 = 0xc;
+
+    /// For [`FECS_START`] and [`GPCCS_START`].
+    FALCON_START: u32 = 2;
+    /// What [`FECS_READY`] says at last, and what [`FECS_MAILBOX_1`] gets.
+    FECS_IS_READY: u32 = 1;
+    /// Two methods with their data: the watchdog's time, and the question for
+    /// the bytes of a context image, with the bounds of a plausible answer.
+    METHOD_WATCHDOG: u32 = 0x21;
+    WATCHDOG_LONGEST: u32 = 0x3fff_ffff;
+    WATCHDOG_PAUSE_US: u64 = 100;
+    METHOD_IMAGE_SIZE: u32 = 0x10;
+    IMAGE_SIZE_LEAST: u32 = 0x1_0000;
+    IMAGE_SIZE_MOST: u32 = 0x20_0000;
+    IMAGE_SIZE_UNIT: u32 = 256;
+    /// How many of these registers there are.
+    FECS_MAILBOXES: u32 = 18;
+    FECS_TRACES: u32 = 6;
+    PMU_MAILBOXES: u32 = 12;
+    PMU_DEBUG_WORDS: u32 = 4;
 }
 
 /// First and last address of some registers.
@@ -463,8 +617,11 @@ pub enum Use {
     /// in one of two forms.
     FlushPage,
     DebugPage,
-    /// Read, and written only with one half of the address of what ACR gets,
-    /// after that was checked.
+    /// Read, and written only with the address of the root of page tables that
+    /// were checked.
+    TablesRoot,
+    /// Read, and written only with one half of the address of what a signed
+    /// program gets, after that was checked.
     LoaderLow,
     LoaderHigh,
     /// Read, and written only together with [`Use::LoadPort`]: where in a
@@ -472,7 +629,7 @@ pub enum Use {
     LoadPlace,
     /// Takes a checked file, word by word.
     LoadPort,
-    /// Read, and written once in a boot, to start the signed loader.
+    /// Read, and written once in a boot, to start a signed program.
     Start,
 }
 
@@ -485,6 +642,8 @@ pub struct Register {
     unit: Unit,
     allowed: Use,
     rows: u32,
+    /// Bytes from one row to the next.
+    stride: u32,
 }
 
 impl Register {
@@ -509,14 +668,14 @@ impl Register {
     /// One register of a row.
     pub fn row(&self, index: u32) -> Option<Self> {
         (index < self.rows).then(|| Self {
-            offset: self.offset + 4 * index,
+            offset: self.offset + self.stride * index,
             rows: 1,
             ..*self
         })
     }
     /// Whether `other` is this register or one of this row.
     pub fn covers(&self, other: &Self) -> bool {
-        let index = other.offset.wrapping_sub(self.offset) / 4;
+        let index = other.offset.wrapping_sub(self.offset) / self.stride;
         self == other || self.row(index).as_ref() == Some(other)
     }
 
@@ -528,28 +687,30 @@ impl Register {
             unit: Unit::Fuses,
             allowed,
             rows: 1,
+            stride: 4,
         }
     }
 }
 
-macro_rules! rows {
-    () => {
-        1
+macro_rules! or {
+    ($usual:literal) => {
+        $usual
     };
-    ($rows:expr) => {
-        $rows
+    ($usual:literal, $given:expr) => {
+        $given
     };
 }
 
 macro_rules! registers {
     ($($(#[$doc:meta])* $name:ident: $unit:ident, $allowed:ident, $text:literal
-        = $offset:literal $(, $rows:expr)?;)*) => {
+        = $offset:literal $(, $rows:expr $(, $stride:expr)?)?;)*) => {
         $($(#[$doc])* pub const $name: Register = Register {
             name: $text,
             offset: $offset,
             unit: Unit::$unit,
             allowed: Use::$allowed,
-            rows: rows!($($rows)?),
+            rows: or!(1 $(, $rows)?),
+            stride: or!(4 $($(, $stride)?)?),
         };)*
         /// Name and offset of every register above.
         pub const REGISTERS: &[(&str, u64)] = &[$((stringify!($name), $offset)),*];
@@ -654,6 +815,79 @@ registers! {
     FAULT_STATE: MemoryUnit, Read, "memory fault, state" = 0x100e60;
     CACHE_SETTINGS: Cache, Read, "cache settings" = 0x17e39c;
     TIME_STAMPS: Clocks, Read, "time stamp control" = 0x00cc8c;
+
+    // From step 5 on.
+    CACHE_MANAGEMENT: Cache, Both, "cache management" = 0x17e2b4;
+    MMU_CONTROL: MemoryUnit, Both, "memory unit control" = 0x100c80;
+    /// The register of [`HUB_SLICES`], and its copy in the only hub.
+    HUB_ATOMIC: MemoryUnit, Both, "hub's atomic mode" = 0x100800;
+    HUB_ATOMIC_COPY: MemoryUnit, Both, "copy of the hub's atomic mode" = 0x004c20;
+    HUBS: MemoryUnit, Read, "number of hubs" = 0x004c7c;
+    TABLES_ROOT: MemoryUnit, TablesRoot, "root of the page tables to forget" = 0x100cb8;
+    TABLES_FORGET: MemoryUnit, Write, "forget page tables" = 0x100cbc;
+    PES_TPCS: Gpc0, Read, "TPCs of a PES" = 0x500c30, PES_COUNT;
+    PES_LIVE: Gpc0, Read, "PES that are there" = 0x500c50;
+    PES_MASK: Gpc0, Both, "PES in use" = 0x5001d0;
+    /// The number of the TPC that sits there.
+    TPC_NUMBER: Gpc0, Both, "number of a TPC" = 0x504608, TPC_COUNT, TPC_STRIDE;
+    TPC_NUMBER_IN_GPC: Gpc0, Both, "number of a TPC, in its GPC" = 0x500c10, TPC_COUNT;
+    PMU_MAILBOX_0: Pmu, LoaderLow, "PMU mailbox 0" = 0x10a040;
+    PMU_MAILBOX_1: Pmu, LoaderHigh, "PMU mailbox 1" = 0x10a044;
+    /// The register of [`PMU_CPU`].
+    PMU_START: Pmu, Start, "PMU core, start" = 0x10b388;
+    PMU_INTERRUPTS: Pmu, Read, "PMU interrupts" = 0x10a008;
+    PMU_INTERRUPT_MASK: Pmu, Read, "PMU interrupt mask" = 0x10b528;
+    PMU_INTERRUPT_TARGET: Pmu, Read, "PMU interrupt target" = 0x10b52c;
+    PMU_INTERRUPTS_CLEAR: Pmu, Write, "PMU interrupts, clear" = 0x10a004;
+    PMU_SIZES: Pmu, Read, "sizes of the PMU's memories" = 0x10a108;
+    PMU_DATA_PLACE: Pmu, Both, "place in the PMU's data memory" = 0x10a1c0;
+    PMU_DATA: Pmu, Read, "the PMU's data memory" = 0x10a1c4;
+    /// Positions: in the log, where the PMU writes and up to where we have
+    /// read; the next command, and the next one the PMU takes; its next
+    /// message, and the next one we take.
+    PMU_LOG_WRITTEN: Pmu, Read, "PMU log, written" = 0x10a81c;
+    PMU_LOG_READ: Pmu, Both, "PMU log, read" = 0x10a83c;
+    PMU_COMMAND_HEAD: Pmu, Both, "PMU commands, sent" = 0x10a804;
+    PMU_COMMAND_TAIL: Pmu, Read, "PMU commands, taken" = 0x10a824;
+    PMU_MESSAGE_HEAD: Pmu, Read, "PMU messages, sent" = 0x10a4c8;
+    PMU_MESSAGE_TAIL: Pmu, Both, "PMU messages, taken" = 0x10a4cc;
+    /// The mark that a signed program was loaded, and three more words.
+    FECS_SIGNED: Fecs, Read, "FECS signed mark" = 0x409280, 4;
+    FECS_CPU: Fecs, Read, "FECS core" = 0x409100;
+    FECS_START: Fecs, Write, "FECS start" = 0x409130;
+    GPCCS_CPU: Gpccs, Read, "GPCCS core" = 0x41a100;
+    GPCCS_START: Gpccs, Write, "GPCCS start" = 0x41a130;
+    FECS_READY: Fecs, Both, "FECS ready word" = 0x409800;
+    FECS_MAILBOX_1: Fecs, Write, "FECS mailbox 1" = 0x409804;
+    FECS_ERROR: Fecs, Both, "FECS error word" = 0x409818;
+    FECS_CONTEXT: Fecs, Both, "FECS current context" = 0x409b00;
+    FECS_DATA: Fecs, Write, "FECS method data" = 0x409500;
+    FECS_METHOD: Fecs, Write, "FECS method" = 0x409504;
+    // The rest only tells more.
+    PMU_ECC: Pmu, Read, "memory errors of the PMU" = 0x10a6b0;
+    PMU_OUTSIDE_ADDRESS: Pmu, Read, "PMU access outside, address" = 0x10a168;
+    PMU_OUTSIDE_STATE: Pmu, Read, "PMU access outside, state" = 0x10a16c;
+    PMU_INSTANCE: Pmu, Read, "PMU instance block" = 0x10a480;
+    PMU_BUS_ADDRESS: Pmu, Read, "PMU bus access, address" = 0x10a7a0;
+    PMU_BUS_DATA: Pmu, Read, "PMU bus access, data" = 0x10a7a4;
+    PMU_BUS_LIMIT: Pmu, Read, "PMU bus access, time limit" = 0x10a7a8;
+    PMU_BUS_CONTROL: Pmu, Read, "PMU bus access, control" = 0x10a7ac;
+    PMU_WORDS: Pmu, Read, "PMU mailboxes for errors" = 0x10a450, PMU_MAILBOXES;
+    PMU_DEBUG: Pmu, Read, "PMU debug words" = 0x10a5c0, PMU_DEBUG_WORDS;
+    FECS_WORDS: Fecs, Read, "FECS mailboxes" = 0x409800, FECS_MAILBOXES;
+    FECS_TRACE: Fecs, Read, "FECS trace words" = 0x4098c0, FECS_TRACES;
+    FECS_INTERRUPTS: Fecs, Read, "FECS interrupts for the host" = 0x409c18;
+    FECS_STATUS: Fecs, Read, "FECS status" = 0x409400;
+    FECS_IDLE: Fecs, Read, "FECS idle state" = 0x409420;
+    FECS_OUTSIDE_ADDRESS: Fecs, Read, "FECS access outside, address" = 0x409168;
+    FECS_OUTSIDE_STATE: Fecs, Read, "FECS access outside, state" = 0x40916c;
+    FECS_PLACE: Fecs, Read, "FECS place in its code" = 0x40914c;
+    GPCCS_OUTSIDE_ADDRESS: Gpccs, Read, "GPCCS access outside, address" = 0x41a168;
+    GPCCS_OUTSIDE_STATE: Gpccs, Read, "GPCCS access outside, state" = 0x41a16c;
+    GPCCS_PLACE: Gpccs, Read, "GPCCS place in its code" = 0x41a14c;
+    GPCCS_WORDS: Gpc0, Read, "GPCCS mailboxes" = 0x502800, FECS_MAILBOXES;
+    GPCCS_TRACE: Gpc0, Read, "GPCCS trace words" = 0x5028c0, FECS_TRACES;
+    GR_INTERRUPTS: Graphics, Read, "graphics engine interrupts" = 0x400100;
 }
 
 /// All that step 2 may touch.
@@ -749,6 +983,101 @@ pub const STEP_4: &[Register] = &[
     CACHE_SETTINGS,
     TIME_STAMPS,
     UNITS_ON,
+    RING_COMMAND,
+    RING_ERROR,
+    RING_ERROR_GPCS,
+    BUS_ERRORS,
+    FENCE_SYS,
+    FENCE_GPCS,
+    REFUSED_SYS_ADDRESS,
+    REFUSED_SYS_CODE,
+    REFUSED_GPC0_ADDRESS,
+    REFUSED_GPC0_CODE,
+];
+
+/// All that step 5 may touch. On purpose not here: the GSP, the PMU's reset,
+/// boot configuration, clock gating, interrupt enables and its other queue.
+pub const STEP_5: &[Register] = &[
+    CACHE_MANAGEMENT,
+    MMU_CONTROL,
+    HUB_ATOMIC,
+    HUB_ATOMIC_COPY,
+    HUBS,
+    TABLES_ROOT,
+    TABLES_FORGET,
+    GPC0_UNITS,
+    PES_TPCS,
+    PES_LIVE,
+    PES_MASK,
+    TPC_NUMBER,
+    TPC_NUMBER_IN_GPC,
+    MEMORY_FLUSH,
+    CACHE_FLUSH,
+    PMU_RESET,
+    PMU_STATE,
+    PMU_CPU,
+    PMU_BOOT_RESULT,
+    PMU_MAILBOX_0,
+    PMU_MAILBOX_1,
+    PMU_START,
+    PMU_INTERRUPTS,
+    PMU_INTERRUPT_MASK,
+    PMU_INTERRUPT_TARGET,
+    PMU_INTERRUPTS_CLEAR,
+    PMU_SIZES,
+    PMU_DATA_PLACE,
+    PMU_DATA,
+    PMU_LOG_WRITTEN,
+    PMU_LOG_READ,
+    PMU_COMMAND_HEAD,
+    PMU_COMMAND_TAIL,
+    PMU_MESSAGE_HEAD,
+    PMU_MESSAGE_TAIL,
+    PMU_ECC,
+    PMU_OUTSIDE_ADDRESS,
+    PMU_OUTSIDE_STATE,
+    PMU_INSTANCE,
+    PMU_BUS_ERROR,
+    PMU_BUS_ERROR_FECS,
+    PMU_BUS_ERROR_HOST,
+    PMU_BUS_ADDRESS,
+    PMU_BUS_DATA,
+    PMU_BUS_LIMIT,
+    PMU_BUS_CONTROL,
+    PMU_WORDS,
+    PMU_DEBUG,
+    FECS_SIGNED,
+    FECS_CPU,
+    FECS_START,
+    FECS_READY,
+    FECS_MAILBOX_1,
+    FECS_ERROR,
+    FECS_CONTEXT,
+    FECS_DATA,
+    FECS_METHOD,
+    FECS_WORDS,
+    FECS_TRACE,
+    FECS_INTERRUPTS,
+    FECS_STATUS,
+    FECS_IDLE,
+    FECS_OUTSIDE_ADDRESS,
+    FECS_OUTSIDE_STATE,
+    FECS_PLACE,
+    GPCCS_CPU,
+    GPCCS_START,
+    GPCCS_OUTSIDE_ADDRESS,
+    GPCCS_OUTSIDE_STATE,
+    GPCCS_PLACE,
+    GPCCS_WORDS,
+    GPCCS_TRACE,
+    GR_INTERRUPTS,
+    GR_STATUS,
+    FAULT_ADDRESS_LOW,
+    FAULT_ADDRESS_HIGH,
+    FAULT_SOURCE_LOW,
+    FAULT_SOURCE_HIGH,
+    FAULT_INFO,
+    FAULT_STATE,
     RING_COMMAND,
     RING_ERROR,
     RING_ERROR_GPCS,

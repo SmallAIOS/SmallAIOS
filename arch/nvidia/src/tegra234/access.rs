@@ -18,7 +18,8 @@ use core::fmt;
 use super::acr_files::LoaderPart;
 use super::acr_walk::Walked;
 use super::netlist::RegisterList;
-use super::region::{OneStart, Piece};
+use super::pmu_walk::WalkedPmu;
+use super::region::{OnePmuStart, OneStart, Piece};
 use super::regs::{self, Register, Use};
 use super::steps::{Board, Failure, Going};
 
@@ -65,7 +66,7 @@ pub(super) struct Waited {
     /// The limit had passed, or the wait was ended.
     late: bool,
     /// How many error answers came, the first and the last.
-    errors: u32,
+    pub errors: u32,
     first: u32,
     last: u32,
     /// Why it was ended.
@@ -117,6 +118,10 @@ fn page_value(form: Use, address: u64) -> Option<u32> {
             address >> regs::DEBUG_PAGE_SHIFT << regs::DEBUG_PAGE_FIELD
                 | u64::from(regs::DEBUG_PAGE_IN_MEMORY)
         }
+        Use::TablesRoot => {
+            address >> regs::DEBUG_PAGE_SHIFT << regs::DEBUG_PAGE_FIELD
+                | u64::from(regs::TABLES_ROOT_IN_MEMORY)
+        }
         _ => return None,
     };
     u32::try_from(value).ok()
@@ -156,6 +161,15 @@ impl<R: Registers> Window<R> {
         Self {
             registers: self.registers,
             list: regs::STEP_4,
+            lists: false,
+        }
+    }
+
+    /// The same with what step 5 may touch.
+    pub(super) fn for_step_5(self) -> Self {
+        Self {
+            registers: self.registers,
+            list: regs::STEP_5,
             lists: false,
         }
     }
@@ -352,12 +366,32 @@ impl<R: Registers> Window<R> {
     /// Tell ACR where its descriptor is. Only a checked image has one, so ACR
     /// gets no other address.
     pub(super) fn hand_over(&mut self, image: &Walked) -> Result<(), Failure> {
-        let address = image.descriptor();
+        let mailboxes = [regs::GSP_MAILBOX_0, regs::GSP_MAILBOX_1];
+        self.tell(mailboxes, image.descriptor())
+    }
+
+    /// Tell the PMU's program where its memory is. Only checked memory has
+    /// this address.
+    pub(super) fn tell_pmu(&mut self, memory: &WalkedPmu) -> Result<(), Failure> {
+        let mailboxes = [regs::PMU_MAILBOX_0, regs::PMU_MAILBOX_1];
+        self.tell(mailboxes, memory.told())
+    }
+
+    fn tell(&mut self, [first, second]: [Register; 2], address: u64) -> Result<(), Failure> {
         let [low, high] = [address as u32, (address >> 32) as u32];
-        self.write_as(Use::LoaderLow, regs::GSP_MAILBOX_0, low)?;
-        self.write_as(Use::LoaderHigh, regs::GSP_MAILBOX_1, high)?;
-        self.must_read(regs::GSP_MAILBOX_0, u32::MAX, low)?;
-        self.must_read(regs::GSP_MAILBOX_1, u32::MAX, high)
+        self.write_as(Use::LoaderLow, first, low)?;
+        self.write_as(Use::LoaderHigh, second, high)?;
+        self.must_read(first, u32::MAX, low)?;
+        self.must_read(second, u32::MAX, high)
+    }
+
+    /// Make the GPU forget what it may have kept of these page tables.
+    pub(super) fn forget_tables(&mut self, memory: &WalkedPmu) -> Result<(), Failure> {
+        // The region lies far too low for this to fail.
+        let root = page_value(Use::TablesRoot, memory.root())
+            .ok_or(Failure::NotListed(regs::TABLES_ROOT))?;
+        self.write_as(Use::TablesRoot, regs::TABLES_ROOT, root)?;
+        self.write_quietly(regs::TABLES_FORGET, regs::TABLES_FORGET_ALL)
     }
 
     /// Write a checked file into a memory of the GSP: `place` says where with
@@ -380,6 +414,11 @@ impl<R: Registers> Window<R> {
     /// boot, and this takes it.
     pub(super) fn start(&mut self, _: OneStart, _: &Walked) -> Result<(), Failure> {
         self.write_as(Use::Start, regs::GSP_CPU, regs::CORE_START)
+    }
+
+    /// Start NVIDIA's signed program on the PMU, once in a boot.
+    pub(super) fn start_pmu(&mut self, _: OnePmuStart, _: &WalkedPmu) -> Result<(), Failure> {
+        self.write_as(Use::Start, regs::PMU_START, regs::CORE_START)
     }
 
     /// A register that must have kept what was written to it.
@@ -431,6 +470,8 @@ mod tests {
         ] {
             assert_eq!(page_value(Use::FlushPage, address), Some(flush));
             assert_eq!(page_value(Use::DebugPage, address), Some(debug));
+            // The same, and system memory is 2 there.
+            assert_eq!(page_value(Use::TablesRoot, address), Some(debug - 1));
         }
         assert_eq!(page_value(Use::FlushPage, 1 << 40), None);
         assert_eq!(page_value(Use::DebugPage, 1 << 40), None);

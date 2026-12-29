@@ -3,7 +3,7 @@
 
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
-//! `prepare.rs`, step 4 in `acr.rs`.
+//! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -16,21 +16,25 @@ use smallaios_kernel::tegra234::gpu;
 use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers, Window};
-use super::acr;
+use super::acr::{self, Loaded};
 use super::acr_files;
 use super::acr_walk::{Bounds, Wrong};
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
+use super::pmu_walk;
 use super::prepare::{self, Prepared};
+use super::programs::{self, Running};
 use super::region::{Ours, Region};
 use super::regs::{self, Register};
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 4;
+pub const LAST_STEP: u32 = 5;
 
 /// The first one that runs signed firmware.
 const FIRST_SIGNED_STEP: u32 = 4;
 const COUNTDOWN_SECONDS: u64 = 20;
+/// Between two requests to cut the power.
+const ASK_AGAIN_SECONDS: u64 = 10;
 const STEP_1_MS: u64 = 2000;
 const STEP_2_MS: u64 = 3000;
 /// Between switching on and the first access.
@@ -51,6 +55,8 @@ pub struct Memory {
 /// What the steps need from the machine.
 pub trait Board {
     type Registers: Registers;
+    /// How long the GPU is watched after the last step. A test may say less.
+    const WATCH_SECONDS: u64 = 120;
 
     fn device_tree(&self) -> Option<Fdt<'_>>;
     /// Send one request through the temperature monitor's client.
@@ -179,8 +185,8 @@ pub enum Failure {
     /// A core did not get there: its last value that was one, and the limit in
     /// milliseconds.
     NeverThere(Register, Option<u32>, u64),
-    /// The boot ROM's result.
-    BootRom(u32),
+    /// Whose boot ROM, and its result.
+    BootRom(&'static str, u32),
     /// The signed loader's error code, and what it says about it.
     Acr(u32, u32),
     /// Memory errors of the GSP, now and before the start.
@@ -189,6 +195,37 @@ pub enum Failure {
     PmuBusError(u32, u32),
     /// Address of the first changed byte in memory that nobody was given.
     RestChanged(u64),
+    /// The PMU's program: what is wrong with it.
+    Pmu(&'static str),
+    /// The memory for the PMU's program, looked at before its start or after.
+    PmuMemory(pmu_walk::Wrong),
+    /// Its error interrupts, now and before the start.
+    PmuInterrupt(u32, u32),
+    /// Its log: what of it, and the value.
+    PmuLog(&'static str, u32),
+    /// A place in one of its queues.
+    Queue(Register, u32),
+    /// A message, and four of its bytes.
+    Message(&'static str, [u8; 4]),
+    /// Something did not come in so many milliseconds.
+    Silent(&'static str, u64),
+    /// A command was not done.
+    NoReply {
+        command: &'static str,
+        taken: bool,
+        answered: bool,
+    },
+    /// The result of a command.
+    CommandFailed(&'static str, u8),
+    PmuNotStarted,
+    /// Ring error status, that of the GPCs, and bus errors.
+    Refused([u32; 3]),
+    /// The TPCs of the GPC: which register, and its value.
+    Layout(Register, u32),
+    /// FECS says something else than that it is ready, or nothing: its ready
+    /// word and its error word.
+    Fecs(u32, Option<u32>),
+    ImageSize(u32),
 }
 
 impl fmt::Display for Failure {
@@ -362,9 +399,9 @@ impl fmt::Display for Failure {
                 }
                 f.write_str(". A program that was started may still be running")
             }
-            Self::BootRom(result) => write!(
+            Self::BootRom(whose, result) => write!(
                 f,
-                "the boot ROM did not accept the signed loader, result {result:#x}"
+                "the boot ROM did not accept the {whose}, result {result:#x}"
             ),
             Self::Acr(code, about) => {
                 write!(f, "the signed loader reports error {code:#x}: ")?;
@@ -398,6 +435,77 @@ impl fmt::Display for Failure {
             Self::RestChanged(address) => write!(
                 f,
                 "memory that nobody was given has changed, first at {address:#x}"
+            ),
+            Self::Pmu(why) => write!(f, "the PMU's program: {why}"),
+            Self::PmuMemory(wrong) => {
+                write!(f, "the memory of the PMU's program is not right: {wrong}")
+            }
+            Self::PmuInterrupt(now, before) => write!(
+                f,
+                "the PMU reports an error, interrupts {now:#x}, and {before:#x} before the start"
+            ),
+            Self::PmuLog(what, value) => {
+                write!(f, "the PMU's log cannot be read: {what} is {value:#x}")
+            }
+            Self::Queue(register, value) => write!(
+                f,
+                "{} at {:#08x} reads {value:#x}, and the queue has {} places",
+                register.name(),
+                register.offset(),
+                regs::QUEUE_LENGTH
+            ),
+            Self::Message(what, bytes) => write!(
+                f,
+                "a message of the PMU's: {what} ({:#x} {:#x} {:#x} {:#x})",
+                bytes[0], bytes[1], bytes[2], bytes[3]
+            ),
+            Self::Silent(what, limit) => write!(f, "{what} did not come in {limit} ms"),
+            Self::NoReply {
+                command,
+                taken,
+                answered,
+            } => write!(
+                f,
+                "the PMU did not do \"{command}\" in {} ms: {}",
+                regs::ANSWER_MS,
+                match (taken, answered) {
+                    (false, false) => "it did not take the command",
+                    (true, false) => "it took the command and gave no answer",
+                    _ => "it answered and did not take the command",
+                }
+            ),
+            Self::CommandFailed(command, result) => {
+                write!(f, "the PMU could not do \"{command}\", result {result:#x}")
+            }
+            Self::PmuNotStarted => f.write_str(
+                "the GPU refused an access: see 'ERROR FLAGS' above. The PMU was not started",
+            ),
+            Self::Refused([ring, gpcs, bus]) => write!(
+                f,
+                "the GPU refused an access or had an error (ring {ring:#x} {gpcs:#x}, bus \
+                 {bus:#x})"
+            ),
+            Self::Layout(register, value) => write!(
+                f,
+                "{} at {:#08x} reads {value:#x}, and we know only {} PES with two TPCs each",
+                register.name(),
+                register.offset(),
+                regs::PES_COUNT
+            ),
+            Self::Fecs(ready, error) => {
+                write!(
+                    f,
+                    "FECS is not ready: {} reads {ready:#x}, {} ",
+                    regs::FECS_READY.name(),
+                    regs::FECS_ERROR.name()
+                )?;
+                status(f, error)
+            }
+            Self::ImageSize(value) => write!(
+                f,
+                "FECS gives {value:#x} as the size of a context, wanted {:#x} to {:#x}",
+                regs::IMAGE_SIZE_LEAST,
+                regs::IMAGE_SIZE_MOST
             ),
         }
     }
@@ -440,6 +548,14 @@ impl<'a, B: Board> Going<'a, B> {
         Ok(())
     }
 
+    /// A line that needs no other before it. A line takes long, and there may
+    /// be several, so the temperature monitor gets its turn first. A closed
+    /// gate is noticed by the next [`Going::check`].
+    pub(super) fn tell(&mut self, line: fmt::Arguments<'_>) {
+        let _ = self.board.boundary();
+        self.board.say(line);
+    }
+
     /// Microseconds since a count of the board's.
     pub(super) fn since(&mut self, start: u64) -> u64 {
         let counts = self.board.now().wrapping_sub(start);
@@ -456,7 +572,7 @@ impl<'a, B: Board> Going<'a, B> {
     }
 
     /// A question whose refusal is an answer, too.
-    fn question(&mut self, request: Request) -> Result<Result<[u32; 2], i32>, Failure> {
+    pub(super) fn question(&mut self, request: Request) -> Result<Result<[u32; 2], i32>, Failure> {
         self.check()?;
         match self.board.ask(request) {
             Ok(answer) => Ok(Ok(answer)),
@@ -542,6 +658,9 @@ pub enum End {
     /// Switch the board off, for this reason: something wrote to memory that
     /// is not the GPU's, or nobody knows what state the GPU is in.
     SwitchOff(&'static str),
+    /// Closed programs run on the GPU, and nobody can stop them: somebody must
+    /// cut the power. Until then, call [`ask_for_power_cut`] again and again.
+    CutThePower,
 }
 
 pub(super) const STRAY_WRITE: End = End::SwitchOff("a write outside the GPU's memory");
@@ -561,11 +680,14 @@ pub(super) struct Identified<R> {
     pub wpr1: Bounds,
 }
 
-/// How far the GPU is.
+/// How far the GPU is. There is one, and no heap to put the larger ones on.
+#[allow(clippy::large_enum_variant)]
 enum Gpu<R> {
     Untouched,
     Identified(Identified<R>),
     Prepared(Prepared<R>),
+    Loaded(Loaded<R>),
+    Running(Running<R>),
 }
 
 /// Do the steps up to `limit`, none after one that failed, and look at the
@@ -584,7 +706,17 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
             (_, Gpu::Identified(identified)) => {
                 prepare::prepare(board, identified).map(|prepared| gpu = Gpu::Prepared(prepared))
             }
-            (_, Gpu::Prepared(prepared)) => acr::load(board, prepared),
+            (_, Gpu::Prepared(prepared)) => {
+                acr::load(board, prepared).map(|loaded| gpu = Gpu::Loaded(loaded))
+            }
+            (_, Gpu::Loaded(loaded)) => {
+                programs::start(board, loaded).map(|running| gpu = Gpu::Running(running))
+            }
+            // There is no step after that.
+            (_, Gpu::Running(running)) => {
+                gpu = Gpu::Running(running);
+                Ok(())
+            }
         };
         if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
@@ -598,6 +730,10 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));
             warn_before_off(board, step);
             return STRAY_WRITE;
+        }
+        if step > FIRST_SIGNED_STEP {
+            // Here the lines of a failure are many.
+            let _ = board.boundary();
         }
         match result {
             Ok(()) => board.say(format_args!("GPU step {step} of {limit} done")),
@@ -617,7 +753,37 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
             }
         }
     }
-    End::RunOn
+    let Gpu::Running(running) = gpu else {
+        return End::RunOn;
+    };
+    match programs::watch(board, running) {
+        Ok(()) => End::CutThePower,
+        Err((why, off)) => {
+            board.say(format_args!(
+                "The watch after GPU step {limit} FAILED: {why}. The board switches itself off. \
+                 This is intended"
+            ));
+            warn_before_off(board, limit);
+            off
+        }
+    }
+}
+
+/// Say that the power must be cut, and look after the temperature for ten
+/// seconds.
+pub fn ask_for_power_cut<B: Board>(board: &mut B) {
+    let _ = board.boundary();
+    board.say(format_args!(
+        "DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW. Do not restart without \
+         that. The board stays cooled"
+    ));
+    let start = board.now();
+    let wait = board.frequency() * ASK_AGAIN_SECONDS;
+    while board.now().wrapping_sub(start) < wait {
+        // Too hot, and it switches the board off itself.
+        let _ = board.boundary();
+        board.idle();
+    }
 }
 
 /// From step 4 on closed code may still be running when a step has failed.
@@ -715,7 +881,7 @@ fn look<B: Board>(board: &mut B) -> Result<(), Failure> {
     going.check()
 }
 
-fn hertz([low, high]: [u32; 2]) -> u64 {
+pub(super) fn hertz([low, high]: [u32; 2]) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 

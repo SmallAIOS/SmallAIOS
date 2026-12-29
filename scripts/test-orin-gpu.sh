@@ -4,7 +4,7 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 4, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 5, with stand-ins for NVIDIA's
 # firmware files). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
@@ -267,7 +267,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run five          '5'        good none "$beat"
+run six           '6'        good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -302,6 +302,13 @@ for what in no-core pmu-held scrub-stuck boot-fails boot-stuck false-pass halt-s
 done
 fw=acr run acr-pmu-runs        "$fours" good gpu-acr@pmu-runs "$done4"
 fw=acr run acr-wpr-small       "$fours" good gpu-wpr-small "$forever"
+# Step 5: after a pass the board asks for the power cut, again and again, and
+# goes on cooling. Every failure switches it off.
+fives='5\r\n' cut_now="DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW"
+fw=acr run pmu-good            "$fives" good none "$cut_now" 14
+for what in locked no-init command-stays result halted fecs-98 fecs-stuck hot fast-clock guard panic; do
+    fw=acr run pmu-$what       "$fives" good gpu-pmu@$what "$forever"
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -311,7 +318,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 4: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 5: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -377,7 +384,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect five        'it says 5, and this image knows steps up to 4: step limit 0' "$beat" "$untouched" "$never"
+expect six         'it says 6, and this image knows steps up to 5: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -450,11 +457,11 @@ prepared4=('Step limit 4, from' 'Reading the firmware for steps up to 4' "$four:
 terms="NVIDIA's signed GPU firmware runs next"
 started=("$terms, unmodified, from your own L4T copy and under NVIDIA's licence. Do not pass it on"
     "${next}start ACR: write 0x111388. From here closed code runs on the GPU" 'GSP started, 0 times before')
-expect acr-good    "${prepared4[@]}" 'PMU: reset 0x0, state 0x0' '10 files ok. Image 266496 bytes at 0x' \
+expect acr-good    "${prepared4[@]}" 'PMU: reset 0x0, state 0x1b733' '10 files ok. Image 266496 bytes at 0x' \
     "${next}write 0x070000 twice" "${next}reset the GSP with 0x1103c0" 'GSP: 65536 bytes for code, 65536 for data' \
     "${next}write the GSP's mailboxes" "${next}write ACR's code, 28672 bytes" 'no write was refused' "${started[@]}" \
     'boot ROM result: 0x3 after' 'GSP core: 0x10 after' 'flags left by ACR: ring 0x0 0x0, bus 0x0' \
-    'ACR has stopped: mailboxes 0x0' 'PMU after ACR: core 0x0, boot ROM 0x0' "${next}write 0x070000, 0x070010" \
+    'ACR has stopped: mailboxes 0x0' 'PMU after ACR: core 0x10, boot ROM 0x0, state 0x1a733' "${next}write 0x070000, 0x070010" \
     'our copy of the image is unchanged' 'the 4 MiB behind the image are unchanged' 'guard bands unchanged' "$done4" \
     'heartbeat .*work=accepted' "$never" '!FAILED|has failed|NOTE|GSP started, 1|ERROR FLAGS'
 for what in changed short missing; do
@@ -493,13 +500,57 @@ not_known() { # <name> <reason>
 }
 not_known flush-stuck 'memory flush at 0x070000 did not get there in time'
 not_known cache-stuck "flush of the GPU's cache at 0x070010 did not get there in time"
-expect acr-pmu-runs "${started[@]}" 'PMU after ACR: core 0x0, boot ROM 0x3' 'NOTE: THE PMU IS NOT AS BEFORE' \
+expect acr-pmu-runs "${started[@]}" 'PMU after ACR: core 0x10, boot ROM 0x3' 'NOTE: THE PMU IS NOT AS BEFORE' \
     'guard bands unchanged' "$done4" "$never" '!FAILED'
 expect acr-guard   "${started[@]}" 'changed a byte at 0x' 'our copy of the image is unchanged' \
     'Step 4 has failed: a guard band has changed' "${report[@]}" 'step 4 of 4 FAILED: a guard band has changed' "$cut" \
     "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" '!step 4 of 4 done|The board runs on'
 expect acr-panic   "${started[@]}" 'PANIC' 'Switching off: a fatal error after the GPU was changed' 'PSCI SYSTEM_OFF' \
     '\[host\] switched-off' '!GPU REGISTER WITHOUT|Switch off by hand|STILL ON|The board runs on|ACR has stopped'
+
+# Step 5.
+prepared5=('Step limit 5, from' 'Reading the firmware for steps up to 5' "$terms" 'step 4 of 5 done'
+    "GPU step 5: NVIDIA's signed programs for the PMU, FECS and GPCCS")
+running=("${prepared5[@]}" 'clocks: GPC 0 306000000 Hz' 'PMU: reset 0x0, state 0x1a733, core 0x10, boot ROM 0x0'
+    "${next}read the parts of GPC 0" 'GPC 0: PES 0x3 with TPCs 0x3 and 0xc' "${next}read and write 0x17e2b4"
+    'memory for the PMU: .*All checked in memory' "${next}write 0x070000 twice" "${next}write the PMU's mailboxes 0x10a040"
+    "${next}start the PMU: write 0x10b388" 'PMU started')
+opened=("${running[@]}" "${next}look after the PMU" 'PMU says: stand-in program: line 1')
+initialized=("${opened[@]}" 'PMU says: stand-in program: line 4' "the PMU's program is there: status 0"
+    'TPCs 0 to 3 are at the places 3, 1, 2, 0: read back right' 'give the PMU the command "set region"')
+loaded=("${initialized[@]}" '"set region" came back: 0a' 'give the PMU the command "load"' '"load" came back: 0a'
+    'signed mark 0xaf88' "${next}start GPCCS with 0x41a130")
+expect pmu-good    "${loaded[@]}" 'FECS, ready: there after' "FECS's watchdog" "ask FECS for the size of a context" \
+    'the image of a context has 0x7d500 bytes' 'clocks: GPC 0 306000000 Hz' 'guard bands unchanged' \
+    'GPU step 5 of 5 done' 'Now the GPU is watched for 12 s. Do not cut the power yet' \
+    'watched for 1[0-9] of 12 s: guard bands unchanged' "$cut_now" 'heartbeat .*fan=full' "$cut_now" 'heartbeat' \
+    'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|no further GPU'
+report5=('flags left by step 5: ring' "${next}read the PMU's state" "${next}read the PMU, from 0x10b388, as long as it is open")
+faults=("${next}read memory faults, from 0x100e4c")
+pmu_fails() { # <name> <reason> <pattern before it>...
+    local name=$1 why=$2
+    shift 2
+    expect pmu-$name "$@" "Step 5 has failed .*: $why" "${report5[@]}" "${faults[@]}" \
+        "GPU step 5 of 5 FAILED: $why" "${unknown4[@]}" "!step 5 of 5 done|CUT THE POWER NOW|Now the GPU is watched"
+}
+pmu_fails locked   'PMU state at 0x10a0f4 did not get there in 3000 ms: its last value is 0x1a733' "${running[@]}"
+pmu_fails no-init  "the PMU's first message did not come in 3000 ms" "${opened[@]}"
+pmu_fails command-stays 'the PMU did not do "set region" in 3000 ms: it did not take the command' "${initialized[@]}"
+pmu_fails result   'the PMU could not do "set region", result 0x1' "${initialized[@]}"
+pmu_fails halted   "the PMU's program: it has halted" "${initialized[@]}"
+pmu_fails fecs-98  "FECS is not ready: .* reads 0x0, .* 0x98" "${loaded[@]}"
+pmu_fails fecs-stuck "FECS is not ready: .* reads 0x0, .* 0x0" "${loaded[@]}"
+pmu_fails hot      'told to stop: the chip is too hot' "${running[@]}"
+pmu_fails fast-clock 'the GPC 0 clock runs at 409000000 Hz' "${loaded[@]}"
+expect pmu-fast-clock '!Now the GPU is watched'
+expect pmu-guard   "${running[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
+    "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \
+    '!step 5 of 5 done|The board runs on|CUT THE POWER NOW'
+expect pmu-panic   "${running[@]}" 'PANIC' 'Switching off: a fatal error after the GPU was changed' 'PSCI SYSTEM_OFF' \
+    '\[host\] switched-off' '!GPU REGISTER WITHOUT|Switch off by hand|STILL ON|The board runs on|look after the PMU'
+# A line of the log waits for its turn, so the last may come later.
+expect pmu-good    'PMU says: stand-in program: line 5, the last' 'step 5 of 5 done'
+[ "$(grep -ac "$terms" "$logs/pmu-good.log")" = 1 ] || fail pmu-good "the terms are not told exactly once"
 
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
@@ -587,7 +638,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good; do
+for name in fw-good high everything acr-good pmu-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -612,7 +663,7 @@ for n, size, at in files:
 if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
-assert len(files) == {"everything": 3, "acr-good": 11}.get(sys.argv[1], 1), files
+assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11}.get(sys.argv[1], 1), files
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
 assert not inside, inside
 print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join(used)}")
@@ -623,4 +674,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 4, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 5, $(find "$logs" -name '*.log' | wc -l) boots"

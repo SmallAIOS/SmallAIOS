@@ -73,6 +73,8 @@ pub mod gpu;
 mod gpu_prepare;
 #[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
 mod gpu_test;
+#[cfg(all(feature = "orin-gpu", feature = "cooling-test", target_os = "uefi"))]
+mod gpu_test_pmu;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
 mod gpu_window;
 pub mod interrupts;

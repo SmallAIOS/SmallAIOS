@@ -453,12 +453,24 @@ pub(super) fn no_ring_fault(refused: Option<Refused>) -> Result<bool, Failure> {
 }
 
 /// The three places where an error leaves a flag.
-fn flags<R: Registers>(window: &mut Window<R>) -> Result<[u32; 3], Failure> {
+pub(super) fn flags<R: Registers>(window: &mut Window<R>) -> Result<[u32; 3], Failure> {
     Ok([
         window.read_quietly(regs::RING_ERROR)?,
         window.read_quietly(regs::RING_ERROR_GPCS)?,
         window.read_quietly(regs::BUS_ERRORS)?,
     ])
+}
+
+/// Whether one of them is set, once every access has got there.
+pub(super) fn any_flag<R: Registers>(window: &mut Window<R>) -> Result<bool, Failure> {
+    pass_fences(window)?;
+    Ok(flags(window)? != [0; 3])
+}
+
+/// Writes are posted: a refusal may still be on its way.
+pub(super) fn pass_fences<R: Registers>(window: &mut Window<R>) -> Result<(), Failure> {
+    window.read_unjudged(regs::FENCE_SYS)?;
+    window.read_unjudged(regs::FENCE_GPCS).map(drop)
 }
 
 /// Flags were set, and are cleared.
@@ -482,9 +494,7 @@ pub(super) fn refused<B: Board>(
         regs::FENCE_SYS.offset(),
         regs::FENCE_GPCS.offset()
     ))?;
-    // Writes are posted: a refusal may still be on its way.
-    window.read_unjudged(regs::FENCE_SYS)?;
-    window.read_unjudged(regs::FENCE_GPCS)?;
+    pass_fences(window)?;
     let [ring, gpcs, bus] = flags(window)?;
     if [ring, gpcs, bus] == [0; 3] {
         return Ok(None);
@@ -534,8 +544,7 @@ pub(super) fn show_flags<B: Board>(
         regs::FENCE_SYS.offset(),
         regs::FENCE_GPCS.offset()
     ));
-    window.read_unjudged(regs::FENCE_SYS)?;
-    window.read_unjudged(regs::FENCE_GPCS)?;
+    pass_fences(window)?;
     let ring = window.read_unjudged(regs::RING_ERROR)?;
     let gpcs = window.read_unjudged(regs::RING_ERROR_GPCS)?;
     let bus = window.read_unjudged(regs::BUS_ERRORS)?;

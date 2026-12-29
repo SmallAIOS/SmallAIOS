@@ -35,7 +35,7 @@ const FLAGS: [Event; 5] = [
 
 type Files = Vec<(&'static str, &'static [u8])>;
 
-fn files() -> &'static Files {
+pub(super) fn files() -> &'static Files {
     static FILES: OnceLock<Files> = OnceLock::new();
     FILES.get_or_init(|| StandIns::new().forever())
 }

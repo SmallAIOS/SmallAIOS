@@ -27,11 +27,13 @@
 //! | `gpu-busy` | the graphics engine never becomes idle |
 //! | `gpu-wpr-small` | the protected memory is smaller than the image for ACR |
 //! | `gpu-acr@W` | step 4: `no-core` and `pmu-held` before the start; `scrub-stuck`, `boot-fails`, `boot-stuck`, `false-pass`, `halt-stuck`; `signature`: ACR refuses the PMU's program; `flush-stuck` and `cache-stuck` after the start; `pmu-runs`: ACR has started the PMU's program; `hot`: ACR does not stop, and the chip gets too hot; `guard` and `panic` at the start |
+//! | `gpu-pmu@W` | step 5: `locked`: the PMU's program never opens it; `no-init`: it sends no first message; `command-stays`: it never takes a command; `result`: it says that it failed; `halted` after the first command; `fecs-98` and `fecs-stuck`: FECS is never ready, with and without an error word; `hot`, `fast-clock`, `guard` and `panic` at the PMU's start |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
 //! one of a register list. Their number and a sum over addresses and values
 //! are printed when the kernel waits for the engine to be idle, and the script
-//! compares them with its netlist file. The same is done with what goes into
+//! compares them with its netlist file. Those of step 5 go to
+//! `gpu_test_pmu.rs`. The same is done with what goes into
 //! the memories of the GSP before ACR is started there.
 //!
 //! The firmware files are stand-ins, made by `scripts/test-orin-gpu.sh`, and
@@ -50,8 +52,12 @@ use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 
 use crate::boot_uefi::heap_region;
 use crate::cooling_test::{has, has_parts};
+use crate::gpu_test_pmu::{since_start, Programs};
 use crate::mmio::check_device_page;
 use crate::{cache, gpu_window, uart};
+
+/// The watch after step 5: long enough for one look in between.
+pub const WATCH_SECONDS: u64 = 12;
 
 /// What was switched on, by bit: power, GPUSYS, FUSE, a GPC.
 static ON: AtomicU32 = AtomicU32::new(0);
@@ -107,6 +113,7 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
         (66, _) => 1,
         (22, 6) => u32::from(clock == 31),
         (22, 1) if has("gpu-fast") && ON.load(Relaxed) & GPC != 0 => 918_000_000,
+        (22, 1) if since_start("fast-clock") && matches!(clock, 41 | 236) => 409_000_000,
         (22, 1) if matches!(clock, 41 | 236) => GPC_HZ.load(Relaxed),
         (22, 1) => 204_000_000,
         (22, 2) => {
@@ -239,7 +246,7 @@ pub fn damage_guard(region: Option<&Region>) {
 
 /// # Safety
 /// The byte must be in the memory of the GPU or its guards.
-unsafe fn change_byte(address: u64) {
+pub unsafe fn change_byte(address: u64) {
     // SAFETY: as the caller promises.
     unsafe {
         let byte = address as *mut u8;
@@ -340,7 +347,7 @@ static GSP_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    STARTS.load(Relaxed) > 0 && acr("hot")
+    (STARTS.load(Relaxed) > 0 && acr("hot")) || since_start("hot")
 }
 
 fn gsp_read(offset: u32) -> Option<u32> {
@@ -350,6 +357,8 @@ fn gsp_read(offset: u32) -> Option<u32> {
         0x10_A3C0 => u32::from(acr("pmu-held")),
         0x07_0000 => u32::from(started && acr("flush-stuck")),
         0x07_0010 => 2 * u32::from(acr("cache-stuck")),
+        // As on our board, before ACR and after it.
+        0x10_A0F4 => 0x1_A733 | u32::from(!started) << 12,
         0x10_B65C => 3 * u32::from(started && acr("pmu-runs")),
         0x11_00F4 if GSP_RESET.load(Relaxed) && acr("scrub-stuck") => 0x1000,
         0x11_0108 => 256 << 9 | 256,
@@ -426,7 +435,7 @@ fn gsp_start() {
     }
 }
 
-pub struct Gpu(());
+pub struct Gpu(Programs);
 
 impl Gpu {
     pub fn new() -> Self {
@@ -438,7 +447,7 @@ impl Gpu {
             }
             uart::puts("[test] every page of the window was read\n");
         }
-        Self(())
+        Self(Programs::new(REGION.load(Relaxed)))
     }
 }
 
@@ -449,6 +458,9 @@ impl Registers for Gpu {
         if let Some(value) = kept(offset) {
             let wrong = u32::from(offset == 0x10_0CC8 && has("gpu-page"));
             return value.load(Relaxed) ^ wrong;
+        }
+        if let Some(value) = self.0.read(offset) {
+            return value;
         }
         if let Some(value) = gsp_read(offset) {
             return value;
@@ -486,7 +498,7 @@ impl Registers for Gpu {
             0x02_2810 => 0xC000_000C,
             0x02_2814 => 1,
             0x02_0200 if has("gpu-clock-stopped") => 2,
-            0x12_006C | 0x10_0EC0 | 0x10_0800 => 4,
+            0x12_006C | 0x10_0EC0 => 4,
             0x12_005C => u32::from(REFUSED.load(Relaxed) != 0),
             0x12_4120 => REFUSED.load(Relaxed),
             0x12_412C => 0xBAD0_0F01,
@@ -505,6 +517,8 @@ impl Registers for Gpu {
         must_be_awake(offset);
         if let Some(register) = kept(offset) {
             register.store(value, Relaxed);
+        } else if self.0.write(offset, value) {
+            // One of step 5's.
         } else if (0x40_0000..0x50_0000).contains(&offset) {
             list_write(offset, value);
         } else if (0x11_0000..0x11_2000).contains(&offset) {

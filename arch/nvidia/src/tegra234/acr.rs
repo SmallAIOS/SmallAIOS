@@ -64,13 +64,20 @@ struct Pmu {
 
 const PMU_LOOKS: [Register; 3] = [regs::PMU_CPU, regs::PMU_BOOT_RESULT, regs::PMU_STATE];
 
+/// The GPU after step 4: the programs that ACR checked are in the protected
+/// memory, and it has stopped.
+pub(super) struct Loaded<R> {
+    pub window: Window<R>,
+}
+
 /// Step 4.
 pub(super) fn load<B: Board>(
     board: &mut B,
     gpu: Prepared<B::Registers>,
-) -> Result<(), (Failure, End)> {
+) -> Result<Loaded<B::Registers>, (Failure, End)> {
     let going = &mut Going::new(board, STEP_4_MS);
-    let window = &mut gpu.window.for_step_4();
+    let mut own = gpu.window.for_step_4();
+    let window = &mut own;
     going.board.say(format_args!(
         "GPU step 4: NVIDIA's signed loader (ACR), started once. Any failure switches the board \
          off"
@@ -98,7 +105,7 @@ pub(super) fn load<B: Board>(
         None => look_after(window, going, &ready),
     };
     match (result, after) {
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => Ok(Loaded { window: own }),
         (Ok(()), Err((why, end))) => {
             // There is no second try, so this may explain it or nothing will.
             diagnose(window, going.board, why);
@@ -254,7 +261,7 @@ fn show_core<B: Board>(
 
 /// Error flags that are there before we do something: told and cleared. A
 /// fault of the ring ends the step.
-fn tell_flags<B: Board>(
+pub(super) fn tell_flags<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
 ) -> Result<(), Failure> {
@@ -324,9 +331,9 @@ fn until_it_halts<B: Board>(
     );
     match boot {
         Ok(value) if result(value) == regs::BOOT_PASSED => {}
-        Ok(value) => return Err(Failure::BootRom(value)),
+        Ok(value) => return Err(Failure::BootRom("signed loader", value)),
         Err(Failure::NeverThere(_, Some(value), _)) if result(value) == regs::BOOT_FAILED => {
-            return Err(Failure::BootRom(value));
+            return Err(Failure::BootRom("signed loader", value));
         }
         Err(why) => return Err(why),
     }
@@ -334,7 +341,7 @@ fn until_it_halts<B: Board>(
     wait(window, going, regs::GSP_CPU, halted, regs::GSP_HALT_MS).map(drop)
 }
 
-fn flush<B: Board>(
+pub(super) fn flush<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
     register: Register,
@@ -349,7 +356,7 @@ fn flush<B: Board>(
 
 /// Wait for something that a core in the GPU does, and print how it went.
 /// Returns the value that was waited for.
-fn wait<B: Board>(
+pub(super) fn wait<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
     register: Register,
@@ -559,20 +566,7 @@ fn look_after<B: Board>(
     going: &mut Going<'_, B>,
     ready: &Ready,
 ) -> Result<(), (Failure, End)> {
-    let flushes = [regs::MEMORY_FLUSH, regs::CACHE_FLUSH, regs::MEMORY_FLUSH];
-    going.board.announce(format_args!(
-        "write {:#08x}, {:#08x} and the first again: bring all that the GPU wrote to memory",
-        flushes[0].offset(),
-        flushes[1].offset()
-    ));
-    for register in flushes {
-        if let Err(why) = flush(window, going, register) {
-            going.board.say(format_args!(
-                "guards and image NOT KNOWN: the GPU may still hold what it wrote"
-            ));
-            return Err((why, MEMORY_UNKNOWN));
-        }
-    }
+    bring_out(window, going)?;
     let board = &mut *going.board;
     for memory in ready.image.pieces().each().map(|piece| piece.memory()) {
         board.clean_and_invalidate(memory);
@@ -598,14 +592,45 @@ fn look_after<B: Board>(
         board.say(format_args!("our copy of the image is unchanged"));
     }
 
-    let behind = after.stray.map(Failure::RestChanged);
+    look_for_strays(board, after.stray.map(Failure::RestChanged), "the image")
+}
+
+/// Bring all that the GPU wrote from its own cache to memory.
+pub(super) fn bring_out<B: Board>(
+    window: &mut Window<B::Registers>,
+    going: &mut Going<'_, B>,
+) -> Result<(), (Failure, End)> {
+    let flushes = [regs::MEMORY_FLUSH, regs::CACHE_FLUSH, regs::MEMORY_FLUSH];
+    going.board.announce(format_args!(
+        "write {:#08x}, {:#08x} and the first again: bring all that the GPU wrote to memory",
+        flushes[0].offset(),
+        flushes[1].offset()
+    ));
+    for register in flushes {
+        if let Err(why) = flush(window, going, register) {
+            going.board.say(format_args!(
+                "guards and image NOT KNOWN: the GPU may still hold what it wrote"
+            ));
+            return Err((why, MEMORY_UNKNOWN));
+        }
+    }
+    Ok(())
+}
+
+/// Whether anything was written to memory that nobody was given, behind all
+/// that was handed out and in the guards. `behind` is what the caller knows of.
+pub(super) fn look_for_strays<B: Board>(
+    board: &mut B,
+    behind: Option<Failure>,
+    last: &str,
+) -> Result<(), (Failure, End)> {
     if let Some(rest) = board.region().map(|region| region.rest()) {
         board.clean_and_invalidate(rest);
     }
     let rest = board.region().and_then(|region| region.rest_change());
     if behind.is_none() && rest.is_none() {
         board.say(format_args!(
-            "the {} MiB behind the image are unchanged",
+            "the {} MiB behind {last} are unchanged",
             regs::WATCHED_MIB
         ));
     }
@@ -720,7 +745,7 @@ fn diagnose<B: Board>(window: &mut Window<B::Registers>, board: &mut B, why: Fai
 }
 
 /// A register's value with what we know about its bits.
-struct Seen(Register, u32);
+pub(super) struct Seen(pub Register, pub u32);
 
 impl fmt::Display for Seen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

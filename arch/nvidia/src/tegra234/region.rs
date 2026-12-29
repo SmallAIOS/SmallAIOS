@@ -79,8 +79,9 @@ pub struct Region {
     layout: Layout,
     /// How much of the region was handed out, from its start.
     used: u64,
-    /// Until it was taken.
+    /// Until they were taken.
     start: Option<OneStart>,
+    pmu_start: Option<OnePmuStart>,
 }
 
 /// The right to start NVIDIA's signed loader (ACR), which runs once in a power
@@ -89,6 +90,10 @@ pub struct Region {
 /// the first.
 #[derive(Debug)]
 pub struct OneStart(());
+
+/// The same for the PMU's program.
+#[derive(Debug)]
+pub struct OnePmuStart(());
 
 /// A part of the region that belongs to one use.
 #[derive(Debug)]
@@ -133,6 +138,32 @@ impl Piece {
         // SAFETY: ours alone, since a piece is handed out once and this
         // borrows it. `Region::new` was told that it is mapped and writable.
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.length as usize) }
+    }
+
+    /// Write one little-endian word, also while the GPU knows this memory.
+    /// Then clean it. Nothing is written, and `None`, if it is not a word of
+    /// this piece.
+    pub(super) fn put(&mut self, at: usize, word: u32) -> Option<()> {
+        let end = at.checked_add(4)?;
+        if !at.is_multiple_of(4) || end as u64 > self.length {
+            return None;
+        }
+        // SAFETY: inside this piece, which is mapped, writable and aligned to
+        // a page. Volatile, because the GPU may read it.
+        unsafe { ((self.address as usize + at) as *mut u32).write_volatile(word.to_le()) };
+        Some(())
+    }
+
+    /// A part of it, to clean and invalidate only that. Rounded to pieces of
+    /// 64 bytes, so that no cache line is shared with what is beside it.
+    pub(super) fn part(&self, at: usize, length: usize) -> Option<Ours> {
+        const LINE: u64 = 64;
+        let end = at.checked_add(length)? as u64;
+        let start = at as u64 / LINE * LINE;
+        (end <= self.length).then(|| Ours {
+            start: self.address + start,
+            length: end.next_multiple_of(LINE) - start,
+        })
     }
 
     pub(super) const fn view(&self) -> View<'_> {
@@ -259,12 +290,17 @@ impl Region {
             layout,
             used: 0,
             start: Some(OneStart(())),
+            pmu_start: Some(OnePmuStart(())),
         }
     }
 
     /// The first caller gets it, and nobody after that.
     pub(super) const fn take_start(&mut self) -> Option<OneStart> {
         self.start.take()
+    }
+
+    pub(super) const fn take_pmu_start(&mut self) -> Option<OnePmuStart> {
+        self.pmu_start.take()
     }
 
     /// The memory behind all that was handed out. It is nobody's, so it stays
@@ -356,6 +392,7 @@ const _: () = {
     let () = <Region as Single<_>>::YES;
     let () = <Piece as Single<_>>::YES;
     let () = <OneStart as Single<_>>::YES;
+    let () = <OnePmuStart as Single<_>>::YES;
     assert!(!core::mem::needs_drop::<Region>() && !core::mem::needs_drop::<Piece>());
 };
 
@@ -497,6 +534,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_word_is_written_only_inside_the_piece() {
+        let (mut region, _memory) = here(0);
+        let mut piece = region.take(PAGE, PAGE).unwrap();
+        assert_eq!(piece.put(4092, 0x0403_0201), Some(()));
+        for at in [1, 4093, 4094, 4096, usize::MAX - 3] {
+            assert_eq!(piece.put(at, u32::MAX), None, "{at:#x}");
+        }
+        assert_eq!(piece.bytes()[4088..], [0, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(region.first_change(), None);
+        for (at, length, wanted) in [
+            (0, 1, Some((0, 64))),
+            (63, 2, Some((0, 128))),
+            (128, 64, Some((128, 64))),
+            (4095, 1, Some((4032, 64))),
+            (4095, 2, None),
+            (usize::MAX, 2, None),
+        ] {
+            let part = piece.part(at, length);
+            let part = part.map(|ours| (ours.start() - piece.address(), ours.length()));
+            assert_eq!(part, wanted, "{at} {length}");
+        }
+    }
+
+    #[test]
     fn it_fits_wherever_the_pages_begin() {
         for page in 0..1024 {
             let start = FREE + page * PAGE;
@@ -595,6 +656,7 @@ pub(super) mod tests {
             layout,
             used: 0,
             start: None,
+            pmu_start: None,
         };
         let mut end = region.base();
         for (bytes, align) in [(1, PAGE), (PAGE, PAGE), (5000, 1 << 17), (PAGE, ALIGN)] {

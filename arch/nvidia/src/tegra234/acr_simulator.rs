@@ -16,7 +16,7 @@ use alloc::{vec, vec::Vec};
 use super::simulator::waits;
 
 /// Start and length.
-type Ranges = [(u64, u64)];
+pub type Ranges = [(u64, u64)];
 
 pub struct Gsp {
     /// ACR's text, data and manifest.
@@ -25,6 +25,8 @@ pub struct Gsp {
     pub flush_busy: u32,
     /// The same for each of the three flushes after the start.
     pub flush_busy_after: [u32; 3],
+    /// How long one after those takes, by number.
+    pub flush_busy_later: Option<(usize, u32)>,
     pub silent: u32,
     pub clearing: u32,
     pub boot: u32,
@@ -67,6 +69,7 @@ impl Gsp {
             files,
             flush_busy: 2,
             flush_busy_after: [2; 3],
+            flush_busy_later: None,
             flushes_after: 0,
             stopped: 0x10,
             silent: 2,
@@ -217,10 +220,21 @@ impl Gsp {
         true
     }
 
+    /// A program in the GPU writes to memory, at these places of the region.
+    pub fn written_by_gpu(&mut self, offsets: &[u64]) {
+        let region = self.region;
+        self.in_flight.extend(offsets.iter().map(|at| region + at));
+    }
+
     fn busy_for(&mut self) -> u32 {
         if self.starts > 0 {
             self.flushes_after += 1;
-            self.flush_busy_after[self.flushes_after - 1]
+            // Those of the next step are not the matter here.
+            let of_step_4 = self.flush_busy_after.get(self.flushes_after - 1);
+            let later = self.flush_busy_later;
+            let later = later.filter(|(number, _)| number + 4 == self.flushes_after);
+            let usual = later.map_or(self.flush_busy, |(_, busy)| busy);
+            of_step_4.copied().unwrap_or(usual)
         } else {
             self.flush_busy
         }
@@ -260,8 +274,7 @@ impl Gsp {
         read(own + (1 << 20), 0);
 
         self.starts += 1;
-        let region = self.region;
-        self.in_flight
-            .extend(self.writes.iter().map(|offset| region + offset));
+        let writes = core::mem::take(&mut self.writes);
+        self.written_by_gpu(&writes);
     }
 }

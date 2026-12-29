@@ -100,6 +100,11 @@ impl Checked {
         self.tables.memory().address()
     }
 
+    /// Their memory, to look at it again.
+    pub(super) const fn memory(&self) -> Ours {
+        self.tables.memory().memory()
+    }
+
     /// Read the tables once more, and give out all memory that they lead to,
     /// in the order of the GPU's addresses.
     pub fn list(&self, mut each: impl FnMut(Run)) -> Result<(), Wrong> {

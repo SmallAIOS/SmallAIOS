@@ -21,6 +21,11 @@
 //! | Only firmware that is known | [`firmware`] has names, sizes and checksums, `acr_files` looks at the form as well |
 //! | The signed loader gets only an image that was checked in memory | the window's `hand_over` and `start` take an [`acr_walk::Walked`] |
 //! | The signed loader is started once in a boot | `start` consumes the one [`region::OneStart`], which the region gives out once |
+//! | The PMU gets only memory that was checked where it lies | the window's `tell_pmu`, `forget_tables` and `start_pmu` take a [`pmu_walk::WalkedPmu`] |
+//! | The PMU is started once in a boot | `start_pmu` consumes the one [`region::OnePmuStart`] |
+//! | The PMU gets only the commands "set region" and "load", never one about power, clocks or load sampling | `pmu::Command` has no other |
+//! | No register of the running PMU's before a look whether it is open | its functions want a `pmu::Open`, the simulator looks again |
+//! | After step 5 only a power cut: no second try, no warm restart | [`End`] has nothing else for it |
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
 //! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
@@ -31,15 +36,22 @@ mod acr;
 pub mod acr_files;
 pub mod acr_image;
 pub mod acr_walk;
+mod falcons;
 pub mod firmware;
 pub mod lines;
 pub mod netlist;
 pub mod node;
 pub mod page_tables;
 pub mod page_walk;
+mod pmu;
+mod pmu_log;
+mod pmu_memory;
+pub mod pmu_walk;
 mod prepare;
+mod programs;
 pub mod region;
 pub mod regs;
+mod report;
 pub mod steps;
 pub mod window;
 
@@ -51,6 +63,10 @@ mod acr_simulator;
 mod acr_tests;
 #[cfg(all(test, unix))]
 mod page_tests;
+#[cfg(test)]
+mod pmu_simulator;
+#[cfg(all(test, unix))]
+mod pmu_tests;
 #[cfg(all(test, unix))]
 mod prepare_tests;
 #[cfg(test)]

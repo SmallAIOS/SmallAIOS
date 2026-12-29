@@ -339,22 +339,100 @@ Checked on 2026-12-29 against the cited lines. The format is NVIDIA's "version 2
 | Bit 0 in an entry of a directory | makes it a large page | `manual:38`, `:65`. NVIDIA's driver neither sets nor names it | | None: never set, and the walker refuses it |
 | Larger pages, compression, kinds of memory other than 0, "sparse" entries | exist | `gmmu:153` to `:163`, `:218` to `:225`, `:246` | | None: not used, and the walker refuses them |
 
-## GPU registers, steps 5 to 8
+## GPU registers and structures, step 5
+
+Checked on 2026-12-29 against the cited lines. "both" are the two projects, on Nano boards; nothing of this has run on ours. "Ours" marks a choice of ours. The walker (`pmu_walk.rs`) states the structures again in decimal and takes nothing from here.
+
+**Nothing is written** to the PMU's reset 0x10a3c0, its boot configuration 0x10b668, the binding of an instance block 0x10a480, its clock gating, its other command queue 0x10a800, or any interrupt enable: on this path NVIDIA's driver does not either, or the program does it itself. No message about power gating, load sampling or clocks is ever sent. The two commands are the whole of `Command` in `pmu.rs`.
+
+**PMU, before the start and its start**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Mailboxes 0 and 1 of the PMU: address of the start values | 0x10a040, 0x10a044, low and high half | `hw/hw_falcon_ga10b.h:70`, `:71`; `hw/hw_pwr_ga10b.h:108`; `common/pmu/pmu_rtos_init.c:298` to `:306` | both | `PMU_MAILBOX_0` 0x10a040, `PMU_MAILBOX_1` 0x10a044 |
+| PMU core, to start it | 0x10b388 := 1, not read back. The register of `PMU_CPU` | `hal/falcon/falcon_ga10b_fusa.c:59` to `:73` | both | `PMU_START` 0x10b388 |
+| Limits for its boot ROM and for all other answers, ours but the second | 1000 ms (NVIDIA 100, `ewokos` 2000) and 3000 ms, as NVIDIA. A round every 1000 µs | `common/falcon/falcon.c:187` to `:236`; `common/pmu/pmu_rtos_init.c:342` to `:367`, `:395` to `:492` | both | `PMU_BOOT_MS` 1000, `ANSWER_MS` 3000, `PMU_ROUND_US` 1000 |
+| Cache management, after ACR | 0x17e2b4, set the bits 0xa00000 | `hw/hw_ltc_ga10b.h:124`; `hal/ltc/ltc_ga10b_fusa.c:80` to `:95`; order `common/init/nvgpu_init.c:979` | `slm-os` | `CACHE_MANAGEMENT` 0x17e2b4, `CACHE_MANAGEMENT_ON` 0xa00000 |
+| Memory unit control: atomic mode | 0x100c80: of the bits 0xb000000 only 0x2000000 set | `hw/hw_fb_ga10b.h:68`; `hal/fb/fb_ga10b_fusa.c:40` to `:57` | `slm-os` | `MMU_CONTROL` 0x100c80, `ATOMIC_MASK` 0xb000000, `ATOMIC_MODE` 0x2000000 |
+| The same for the hub, and the copy in each hub | 0x100800, bit 0x2000000 set and the others kept; 0x4c20 + 8192 i gets the same. We have one hub | `hw/hw_fb_ga10b.h:62`, `:385`; `hal/fb/fb_ga10b_fusa.c:59` to `:90` | `slm-os` | `HUB_ATOMIC` 0x100800, `HUB_ATOMIC_COPY` 0x4c20 |
+| Number of hubs | 0x4c7c, from bit 1 on, bits 3. Wanted 1, else a note | `hw/hw_fb_ga10b.h:382`; `hal/fb/fb_ga10b_fusa.c:67` |  | `HUBS` 0x4c7c, `HUBS_SHIFT` 1, `HUBS_MASK` 3 |
+| Forget page tables: wait for room, name the root, start, wait for the end | 0x100c80: bits 0xff0000 not 0, later bit 0x8000 set. 0x100cb8 := address >> 12 << 4, with 2 for system memory. 0x100cbc := 0x80000001, not read back. Limit of each wait, ours, 50 ms; NVIDIA 2 ms | `hal/fb/fb_gm20b_fusa.c:76` to `:154`; `hw/hw_fb_ga10b.h:68` to `:86` | `slm-os` | `MMU_ROOM` 0xff0000, `MMU_DONE` 0x8000, `TABLES_ROOT` 0x100cb8, `TABLES_ROOT_IN_MEMORY` 2, `TABLES_FORGET` 0x100cbc, `TABLES_FORGET_ALL` 0x80000001, `MMU_MS` 50 |
+| Which TPCs a PES has | 0x500c30 + 4 i, bits 0xff. We know only 2 PES and 4 TPCs | `hw/hw_gr_ga10b.h:719` to `:721`; `hal/gr/config/gr_config_gm20b_fusa.c` | `ewokos` | `PES_TPCS` 0x500c30, `PES_TPCS_MASK` 0xff, `PES_COUNT` 2, `TPC_COUNT` 4 |
+| PES that are there, and the PES in use | 0x500c50, bits 0xf; 0x5001d0 gets them | `hw/hw_gr_ga10b.h:747`, `:748`; `hal/gr/config/gr_config_gv11b_fusa.c:47` to `:75` | `slm-os` | `PES_LIVE` 0x500c50, `PES_LIVE_MASK` 0xf, `PES_MASK` 0x5001d0 |
+| Number of the TPC at place t. Both SMs of a TPC share it | 0x504608 + 0x800 t and 0x500c10 + 4 t. Which number: the rule of `hal/gr/config/gr_config_gv100_fusa.c`, and the place as in `hal/gr/init/gr_init_gv11b_fusa.c:339` to `:365` | `hw/hw_gr_ga10b.h:716`, `:722`; `hal/gr/init/gr_init_ga10b_fusa.c:154` to `:196` | both; the order 3, 1, 2, 0 for the masks 3 and 0xc is `slm-os`'s, too | `TPC_NUMBER` 0x504608, `TPC_STRIDE` 0x800, `TPC_NUMBER_IN_GPC` 0x500c10 |
+
+**PMU, while it runs**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Interrupts of the PMU: raised, mask, target; clear | 0x10a008, 0x10b528, 0x10b52c; 0x10a004 gets what is set in all three | `hw/hw_pwr_ga10b.h:65`, `:66`, `:267`, `:268`; `hal/pmu/pmu_ga10b.c:483` to `:517` | `ewokos` read the target 0x14000d0 | `PMU_INTERRUPTS` 0x10a008, `PMU_INTERRUPT_MASK` 0x10b528, `PMU_INTERRUPT_TARGET` 0x10b52c, `PMU_INTERRUPTS_CLEAR` 0x10a004 |
+| Those that mean an error: watchdog, access outside, memory error, memory that does not answer, forbidden access | bits 1, 5, 10, 18, 23, so 0x840422. In no target, so read as they are | `hal/pmu/pmu_ga10b.c:483` to `:517`; `hal/pmu/pmu_gk20a.c:512` to `:521` |  | `PMU_ERROR_INTERRUPTS` 0x840422 |
+| An access of ours was refused | 0x1100, bit 4 (number 2): while the PMU is closed | `hw/hw_bus_ga10b.h:88` | seen on our board | `BUS_REFUSED` 4 |
+| Sizes of the PMU's memories, place and port of its data memory | 0x10a108, the fields of `GSP_SIZES`; 0x10a1c0, with 0x2000000 it goes on after each word read; 0x10a1c4 | `hw/hw_falcon_ga10b.h:95`; `hw/hw_pwr_ga10b.h:133` to `:138`; `hal/falcon/falcon_gk20a_fusa.c:98` to `:183` | `ewokos` | `PMU_SIZES` 0x10a108, `PMU_DATA_PLACE` 0x10a1c0, `DATA_READ_ON` 0x2000000, `PMU_DATA` 0x10a1c4 |
+| Log of the PMU: what tells of it | the last 16 bytes of its data memory: read, written, size, 0xf007ba11. The size is below 0x1000. The ring lies right before | `common/falcon/falcon_debug.c:32`, `:60` to `:420` | `ewokos` saw a size of 0x3f0 | `LOG_ABOUT_BYTES` 16, `LOG_MAGIC` 0xf007ba11, `LOG_BELOW` 0x1000 |
+| Its positions: where the PMU writes, up to where we have read | 0x10a81c, 0x10a83c: queue 7 of 0x10a800 and 0x10a820. A line ends with a zero byte | `hw/hw_pwr_ga10b.h:157` to `:166`; `common/falcon/falcon_debug.c` | `ewokos`: the PMU stops when nobody writes the second | `PMU_LOG_WRITTEN` 0x10a81c, `PMU_LOG_READ` 0x10a83c |
+| Commands: the next one sent, the next one taken | 0x10a804, 0x10a824: queue 1 | `hw/hw_pwr_ga10b.h:157` to `:166` | both | `PMU_COMMAND_HEAD` 0x10a804, `PMU_COMMAND_TAIL` 0x10a824 |
+| Messages: the next one sent, the next one taken | 0x10a4c8, 0x10a4cc | `hw/hw_pwr_ga10b.h:167` to `:172` | both | `PMU_MESSAGE_HEAD` 0x10a4c8, `PMU_MESSAGE_TAIL` 0x10a4cc |
+| Pauses after "set region" and "load" | 2000 and 5000 µs without touching the PMU, which closes itself | `common/pmu/lsfm/lsfm_sw_gv100.c:41` to `:126` |  | `REGION_PAUSE_US` 2000, `LOAD_PAUSE_US` 5000 |
+
+**FECS and GPCCS**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Signed mark of FECS, and three words behind it | 0x409280 + 4 i. Reads 0xaf88 once it was loaded. Printed, never judged | `ewokos` only |  | `FECS_SIGNED` 0x409280 |
+| Cores of FECS and GPCCS | 0x409100, 0x41a100 | `hw/hw_gr_ga10b.h:470`, `:758` |  | `FECS_CPU` 0x409100, `GPCCS_CPU` 0x41a100 |
+| Their start | 0x409130, 0x41a130 := 2, GPCCS first | `hw/hw_gr_ga10b.h:472`; `hal/gr/falcon/gr_falcon_gm20b_fusa.c:83` to `:112` | both | `FECS_START` 0x409130, `GPCCS_START` 0x41a130, `FALCON_START` 2 |
+| FECS ready word, mailbox 0 | 0x409800: 0 before the start, then 1 means ready. Any other value but 0 is a failure: 2 is one | `hw/hw_gr_ga10b.h:571` to `:577`; `hal/gr/falcon/gr_falcon_gm20b_fusa.c:484` to `:535` | both | `FECS_READY` 0x409800, `FECS_IS_READY` 1 |
+| FECS mailbox 1, and its error word, mailbox 6 | 0x409804 := 1; 0x409818 := 0. NVIDIA looks at the second only after an interrupt; 0x21 there is a wrong checksum, 0x32 a full trace. So we print it and do not judge it | `hal/gr/falcon/gr_falcon_gm20b_fusa.c:83`; `common/gr/gr_intr.c:437`, `:459` to `:482` | `ewokos` saw 0x98 without the PMU | `FECS_MAILBOX_1` 0x409804, `FECS_ERROR` 0x409818 |
+| FECS current context | 0x409b00 := 0 | `hw/hw_gr_ga10b.h:510`; `hal/gr/falcon/gr_falcon_gm20b_fusa.c:484` to `:535` | both | `FECS_CONTEXT` 0x409b00 |
+| Methods of FECS: data, then number | 0x409500, 0x409504 | `hw/hw_gr_ga10b.h:518`, `:519` | both | `FECS_DATA` 0x409500, `FECS_METHOD` 0x409504 |
+| Its watchdog | method 0x21 with 0x3fffffff. NVIDIA waits for no answer; we pause 100 µs like `slm-os` | `hal/gr/falcon/gr_falcon_ga100.c:52` to `:61` | `slm-os` | `METHOD_WATCHDOG` 0x21, `WATCHDOG_LONGEST` 0x3fffffff, `WATCHDOG_PAUSE_US` 100 |
+| Size of a context's image | method 0x10 with 0. Ours: the answer is from 0x10000 to 0x200000, and a multiple of 256 or a note | `hal/gr/falcon/gr_falcon_gm20b_fusa.c:682` to `:732` | `slm-os` got 0x7d500 on a Nano | `METHOD_IMAGE_SIZE` 0x10, `IMAGE_SIZE_LEAST` 0x10000, `IMAGE_SIZE_MOST` 0x200000, `IMAGE_SIZE_UNIT` 256 |
+
+**Only for the report**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| PMU: memory errors, access outside, bound instance block | 0x10a6b0; 0x10a168, 0x10a16c; 0x10a480. The first three are printed after a pass, too | `hw/hw_pwr_ga10b.h:234`, `:127`, `:128`, `:139` |  | `PMU_ECC` 0x10a6b0, `PMU_OUTSIDE_ADDRESS` 0x10a168, `PMU_OUTSIDE_STATE` 0x10a16c, `PMU_INSTANCE` 0x10a480 |
+| PMU bus access that failed: address, data, time limit, control | 0x10a7a0, 0x10a7a4, 0x10a7a8, 0x10a7ac | `hw/hw_pwr_ga10b.h:208` to `:211`; `hal/pmu/pmu_gk20a.c:54` to `:68` |  | `PMU_BUS_ADDRESS` 0x10a7a0, `PMU_BUS_DATA` 0x10a7a4, `PMU_BUS_LIMIT` 0x10a7a8, `PMU_BUS_CONTROL` 0x10a7ac |
+| PMU mailboxes and debug words | 0x10a450 + 4 i, 12; 0x10a5c0 + 4 i, 4 | `hw/hw_pwr_ga10b.h:202` to `:207`; `hal/pmu/pmu_gk20a.c:44` to `:52` |  | `PMU_WORDS` 0x10a450, `PMU_MAILBOXES` 12, `PMU_DEBUG` 0x10a5c0, `PMU_DEBUG_WORDS` 4 |
+| Mailboxes of FECS and GPCCS | 0x409800 and 0x502800 + 4 i, 18 | `hw/hw_gr_ga10b.h:571` to `:573`, `:784` | `ewokos` | `FECS_WORDS` 0x409800, `GPCCS_WORDS` 0x502800, `FECS_MAILBOXES` 18 |
+| Their trace words | 0x4098c0 and 0x5028c0 + 4 i, 6 | `hw/hw_gr_ga10b.h:578` to `:580`, `:786` | `ewokos` | `FECS_TRACE` 0x4098c0, `GPCCS_TRACE` 0x5028c0, `FECS_TRACES` 6 |
+| FECS interrupts for the host, status, idle state | 0x409c18, 0x409400, 0x409420 | `hw/hw_gr_ga10b.h:538`, `:583`, `:588` | `ewokos` | `FECS_INTERRUPTS` 0x409c18, `FECS_STATUS` 0x409400, `FECS_IDLE` 0x409420 |
+| Access outside of FECS and GPCCS, and their place in their code | 0x409168, 0x40916c, 0x40914c; 0x41a168, 0x41a16c, 0x41a14c: base + 0x168, + 0x16c, + 0x14c | `hw/hw_falcon_ga10b.h:101` to `:104` | `ewokos` read those of FECS | `FECS_OUTSIDE_ADDRESS` 0x409168, `FECS_OUTSIDE_STATE` 0x40916c, `FECS_PLACE` 0x40914c, `GPCCS_OUTSIDE_ADDRESS` 0x41a168, `GPCCS_OUTSIDE_STATE` 0x41a16c, `GPCCS_PLACE` 0x41a14c |
+| Graphics engine interrupts | 0x400100 | `hw/hw_gr_ga10b.h:66` | `ewokos` | `GR_INTERRUPTS` 0x400100 |
+
+**Memory for the PMU's program**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Start values: 184 bytes, version 1 | 184 bytes from 0; the word 0x4e56524d first; at 4 the size with 0x10000 for the version | `common/pmu/pmu_rtos_init.c:240` to `:306`; `include/nvgpu/pmu/pmuif/init.h:74` | `slm-os` | `TOLD_BYTES` 184, `TOLD_MAGIC` 0x4e56524d, `TOLD_SIZE_AT` 4, `TOLD_VERSION` 0x10000 |
+| In them: the crash dump | at 8 its address in memory, at 0x10 its bytes, 8192 | same | `slm-os` | `TOLD_DUMP_AT` 8, `TOLD_DUMP_BYTES_AT` 0x10, `PMU_DUMP_BYTES` 8192 |
+| In them: a clock's rate, told and not set | at 0x78, 204000000 | same | `slm-os` | `TOLD_CLOCK_AT` 0x78, `TOLD_CLOCK_HZ` 204000000 |
+| In them: trace and surface, each as address and size | at 0x7c the trace, 0x4000 bytes; at 0xa4 the surface, 0x100000 bytes. 0x1000000 with a size means "through page tables" | same | `slm-os` | `TOLD_TRACE_AT` 0x7c, `PMU_TRACE_BYTES` 0x4000, `TOLD_SURFACE_AT` 0xa4, `PMU_SURFACE_BYTES` 0x100000, `TOLD_THROUGH_TABLES` 0x1000000 |
+| In them: the instance block | at 0xb4 its page number with 0x70000000: valid, beside the CPU's caches | same | `slm-os` | `TOLD_INSTANCE_AT` 0xb4, `TOLD_INSTANCE` 0x70000000 |
+| Added to their address in the mailboxes | 0x8060000000000000 | `common/pmu/pmu_rtos_init.c:298` to `:306` | both | `TOLD_PREFIX` 0x8060000000000000 |
+| Where the PMU sees surface and trace, ours | 0x200000 and 0x310000, so that 5 pages of tables are enough | `ewokos` tested that the place does not matter |  | `PMU_SURFACE_PLACE` 0x200000, `PMU_TRACE_PLACE` 0x310000, `PMU_TABLE_PAGES` 5 |
+| Surface: commands, messages, its own address | at 0x8200 the 16 commands of 2048 bytes, at 0x10200 the 16 messages of 64 bytes, at 0x10600 the address | `common/pmu/super_surface/super_surface_priv.h:36` to `:98`; `include/nvgpu/pmu/pmuif/nvgpu_cmdif.h:62` to `:81` | `slm-os` | `COMMANDS_AT` 0x8200, `COMMAND_BYTES` 2048, `MESSAGES_AT` 0x10200, `MESSAGE_BYTES` 64, `QUEUE_LENGTH` 16, `SURFACE_SELF_AT` 0x10600 |
+| Instance block: root of the page tables | at 0x200 its address with 0xc07: not through the CPU's caches 3, volatile 4, format 2 0x400, big pages of 64 KiB 0x800 | `hal/fifo/ramin_ga10b_fusa.c:32` to `:60`; `hw/hw_ram_ga10b.h:62` to `:75` | `slm-os` | `INSTANCE_ROOT_AT` 0x200, `INSTANCE_ROOT_FORM` 0xc07 |
+| Instance block: its mark | at 0x20c, 0xcafeca11 | `hw/hw_ram_ga10b.h:76`; `hal/fifo/ramin_ga10b_fusa.c:54` | `slm-os` | `INSTANCE_MARK_AT` 0x20c, `INSTANCE_MARK` 0xcafeca11 |
+| Instance block: address spaces | at 0x298 a bit for each in use; from 0x2a0 on 64 of 16 bytes: the first is as at 0x200, the others 1, none | `hal/fifo/ramin_gv11b_fusa.c:48` to `:130`; `hw/hw_ram_ga10b.h:93` to `:116` | `slm-os` | `INSTANCE_IN_USE_AT` 0x298, `INSTANCE_SPACES_AT` 0x2a0, `INSTANCE_SPACES` 64, `INSTANCE_SPACE_BYTES` 16, `INSTANCE_NO_SPACE` 1 |
+| A message: unit, size, flags, number | at 4, 5, 6 and 7, behind 4 bytes of the queue's | `include/nvgpu/pmu/msg.h`; `common/pmu/ipc/pmu_msg.c` | both | `MESSAGE_BEFORE` 4, `MESSAGE_UNIT_AT` 4, `MESSAGE_SIZE_AT` 5, `MESSAGE_FLAGS_AT` 6, `MESSAGE_NUMBER_AT` 7 |
+| What it is | of the flags the bits 0xf: 4 or 8 is an event. Unit 0 begins the queue again, unit 0x1f answers a command that is not known (`slm-os`) | `include/nvgpu/pmu/pmuif/nvgpu_cmdif.h:30`, `:39`; `common/pmu/ipc/pmu_msg.c` | `slm-os` | `MESSAGE_FLAGS_MASK` 0xf, `MESSAGE_EVENT` 4, `MESSAGE_EVENT_TOO` 8, `UNIT_REWIND` 0, `UNIT_REFUSES` 0x1f |
+| The first message, INIT | unit 1 or 0xf, at least 38 bytes; at 9 the function, 0; at 20 a status, only printed; at 22 the queue for us, 1; at 36 start and size of the heap | `common/pmu/ipc/pmu_msg.c:305` to `:360`; `include/nvgpu/pmu/pmuif/init.h` | `slm-os` | `UNIT_INIT` 1, `UNIT_INIT_TOO` 0xf, `INIT_LEAST` 38, `INIT_FUNCTION_AT` 9, `INIT_STATUS_AT` 20, `INIT_QUEUE_AT` 22, `INIT_QUEUE` 1, `INIT_HEAP_AT` 36 |
+| Our part of the heap begins at | a multiple of 32, and never at 0 | `common/pmu/allocator.c:40` | both | `HEAP_ALIGN` 32 |
+| A command: what comes before its content | 20 bytes: its place in the queue; bytes on the heap and where; 0x30c0a with our number above it, so unit 0x0a, 12 bytes, flags 3; 0x80 with the content's bytes above it; where the content is on the heap | `common/pmu/ipc/pmu_cmd.c:229` to `:290`; `common/engine_queues/engine_fb_queue.c:335` to `:405` | `ewokos` | `COMMAND_BEFORE` 20, `COMMAND_HEADER` 0x30c0a, `COMMAND_KIND` 0x80 |
+| Its content | at 20 unit 0x0a and function, at 23 the result that comes back, from 32 on what the function needs | `include/nvgpu/pmu/pmuif/acr.h:117` to `:160`; `common/pmu/ipc/pmu_msg.c:37` to `:79` | `ewokos` | `COMMAND_CONTENT_AT` 20, `COMMAND_UNIT` 0xa, `COMMAND_RESULT_AT` 23, `COMMAND_WORDS_AT` 32 |
+| "Set region" | function 0, 20 bytes, region 1 | `include/nvgpu/pmu/pmuif/acr.h:117`; `common/pmu/lsfm/lsfm_sw_gv100.c:41` to `:70` | both | `REGION_FUNCTION` 0, `REGION_BYTES` 20, `REGION_NUMBER` 1 |
+| "Load" | function 3, 32 bytes, programs 0xc: FECS and GPCCS | `include/nvgpu/pmu/pmuif/acr.h:120`; `common/pmu/lsfm/lsfm_sw_gv100.c:72` to `:126` | both | `LOAD_FUNCTION` 3, `LOAD_BYTES` 32, `LOAD_PROGRAMS` 0xc |
+
+## GPU registers, steps 6 to 8
 
 Known now, each to be checked again when the code for its step is written. The rest of a step's registers get their rows then; this is part of each step's tasks.
 
 | Constant | Value | Primary | Step |
 |---|---|---|---|
-| Mailboxes 0 and 1 of the PMU | base + 0x40, + 0x44 | `hw/hw_falcon_ga10b.h:70`, `:71` | 5 |
-| RISC-V control, boot result, boot configuration of the PMU | base + 0x388, + 0x65c, + 0x668 | `hw/hw_priscv_ga10b.h:62`, `:65`, `:69` | 5 |
-| PMU mailbox 1, lockdown state, reset | 0x10a044, 0x10a0f4, 0x10a3c0 | `hw/hw_pwr_ga10b.h:108`, `:115`, `:264` | 5 |
-| PMU log ring read position | 0x10a83c | `hw/hw_pwr_ga10b.h:162`, queue 7; `ewokos` notes | 5 |
-| PMU address prefix | 0x8060000000000000 | both projects | 5 |
-| FECS signed mark | 0x409280 reads 0xaf88 | `ewokos` only | 5 |
-| FECS control, mailbox | 0x409130, 0x409800 | `hw/hw_gr_ga10b.h:472`, `:571` | 5 |
-| Page table invalidate: wait for room (0x100c80, bits 23 to 16 not 0), write the root (address >> 12 << 4, with 2 for system memory), start (0x80000001), wait for the end (0x100c80, bit 15) | 0x100cb8, 0x100cbc | `hal/fb/fb_gm20b_fusa.c:76` to `:154`, `hw/hw_fb_ga10b.h:68` to `:86` | 5 |
 | GPU cache: invalidate. The two flushes are step 4's | 0x70004 | `hw/hw_flush_ga10b.h:62` | 6 |
-| Cache management bits, only after ACR | 0x17e2b4 | `common/init/nvgpu_init.c:979` | 5 |
 | Channel memory: instance block 4 KB, fixed part 512 B | | `hw/hw_ram_ga10b.h:116`, `:117` | 6 |
 | Doorbell | 0xb80000 + 0x30090 | `hw/hw_func_ga10b.h:62`, `:63` | 6 |
 | Runlist submit, preempt, disable | runlist base + 0x80 to 0x88, 0x98, 0x94 | `hw/hw_runlist_ga10b.h:138` to `:155` | 6 |

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
 use smallaios_arch_nvidia::tegra234::region::{Ours, Region};
-use smallaios_arch_nvidia::tegra234::steps::MAX_LIMIT_FILE;
+use smallaios_arch_nvidia::tegra234::steps::{ask_for_power_cut, MAX_LIMIT_FILE};
 use smallaios_arch_nvidia::tegra234::{self, Board, End, Memory};
 use smallaios_kernel::fdt::Fdt;
 use smallaios_kernel::tegra234::bpmp::{Error, Request};
@@ -129,7 +129,9 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
-/// it had changed the GPU: then the board is switched off.
+/// it had changed the GPU: then the board is switched off. After step 5 it
+/// does not return either: closed programs run on the GPU until somebody cuts
+/// the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
     if limit == 0 {
@@ -161,6 +163,9 @@ pub fn run() {
     match tegra234::run(&mut board, limit) {
         End::RunOn => {}
         End::SwitchOff(why) => cooling::power_off(why),
+        End::CutThePower => loop {
+            ask_for_power_cut(&mut board);
+        },
     }
 }
 
@@ -180,6 +185,8 @@ const LIKE: u64 = platform::UART_BASE as u64;
 
 impl Board for Orin {
     type Registers = hardware::Gpu;
+    #[cfg(feature = "cooling-test")]
+    const WATCH_SECONDS: u64 = crate::gpu_test::WATCH_SECONDS;
 
     fn device_tree(&self) -> Option<Fdt<'_>> {
         cooling::device_tree()
