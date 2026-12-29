@@ -107,6 +107,39 @@ The kernel SHALL copy a saved context image, and use the copy, only if every mar
 - **WHEN** a word of the copy differs from the first image, and is not one of those that must
 - **THEN** the channel is not submitted, and serial names the word
 
+### Requirement: The first context changes nothing before everything was asked
+Step 7 SHALL run only after the usual copy of step 6 has passed in the same boot, with that channel taken off. Before its first write it SHALL check the whole netlist file and read every register that it will write and that can be read. If one that must answer gives only error answers for 1 ms, the step SHALL end without a write.
+
+#### Scenario: A register does not answer
+- **WHEN** the power register of the front end gives only error answers before the first write
+- **THEN** the step fails, serial names the register, and nothing of the graphics engine was written
+
+#### Scenario: Another case of step 6
+- **WHEN** the step file permits step 7 and the file for the case says 2 or 3
+- **THEN** the step limit falls to 6, serial says why, and the copy runs
+
+### Requirement: FECS is waited for and never asked twice at once
+The kernel SHALL clear FECS's old answer and see it gone before it asks for a bind or a save, SHALL wait at most 2 seconds for either answer, and SHALL NOT ask anything more while an answer is outstanding. An error answer in a wait SHALL count as "not yet". While lists are written and in every wait, the PMU's program and the temperature SHALL be looked after at least every 100 ms.
+
+#### Scenario: FECS refuses
+- **WHEN** FECS answers the bind with its bad bit
+- **THEN** the step fails with FECS's error word, no list is written, and the board switches off
+
+#### Scenario: The engine hangs in a list
+- **WHEN** the engine does not take an entry of a list, or does not become idle after it, in 500 ms
+- **THEN** the step fails, and serial names the list and the entry but not its address or value
+
+### Requirement: Only new errors take a pass away
+A compute channel SHALL count as ready only if the compute class was selected, both marks came in time and are still there at the end, and all memory is as it must be. An error word of the engine SHALL end the step only for a bit that came after the last look before the submit and that is not an enable. A word that has not answered SHALL be counted on serial and SHALL NOT end the step.
+
+#### Scenario: Error word with its enable set
+- **WHEN** the front end's error word reads 0x80000000 before the submit and after the marks
+- **THEN** the step passes, and serial shows the word once
+
+#### Scenario: The class is refused
+- **WHEN** the first mark came, the second did not, and the engine reports a class error
+- **THEN** the step fails with that error, the channel gets one try to leave, the graphics engine is not put into reset, and the board switches off
+
 ### Requirement: The windows for shared and local memory stay empty
 The kernel SHALL refuse to map memory at the GPU's addresses 0xfe000000 to 0xffffffff, in which a GPU kernel finds its shared and its local memory.
 

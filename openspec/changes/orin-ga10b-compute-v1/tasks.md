@@ -54,8 +54,9 @@ No signed firmware, no GPU memory access.
 ## 6. Compute channel: step 7
 
 - [x] 6.1 Write context buffers and the first context image; verify sizes and layout with host tests. (2026-12-29, on the PC only, and no register is written: (a) rules for the five lists of the netlist file, accepted with the owner's file; (b) the 34 buffer writes and the 60 floorsweeping writes, as data; (c) image, header and the changes in the copy, with a second reader; (e) the channel's memory and its two marks. FECS writes the image itself, so in the tests a stand-in does. Design decision 22)
-- [ ] 6.1a Write the register part of step 7, rows 0 to 55 of its plan: the registers asked first, the lists with their waits, the 34 and the 60 writes, FECS's bind and save, submit on the graphics runlist, limits and report; verify order, limits and each failure in the simulator, and in QEMU
-- [ ] 6.2 On the board, attended: step 7; verify context size and a ready channel
+- [x] 6.1a Write the register part of step 7, rows 0 to 55 of its plan: the registers asked first, the lists with their waits, the 34 and the 60 writes, FECS's bind and save, submit on the graphics runlist, limits and report; verify order, limits and each failure in the simulator, and in QEMU. (2026-12-29, not on the board: the simulator starts with the values that the probe read; each read of the step gives one error answer in turn, and each register none at all, against a table of which may end it; 13 boots in QEMU. These found a stack that was too small, which no host test can see. Decision 22 has what is otherwise than planned)
+- [ ] 6.1b Independent review of 6.1a; verify findings are fixed before the visit
+- [ ] 6.2 On the board, attended, from a real cold start: step 7; verify the context size, FECS's five marks and both marks of the channel; record all times, the value of each register asked first, new error words, and what the chip wrote into the channel's own image
 
 ## 7. First kernel: steps 8 and 8b
 

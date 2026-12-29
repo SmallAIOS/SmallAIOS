@@ -1116,7 +1116,7 @@ thing changes between two runs.
 | Mark B, and the copy is complete only later | The command's end | `launch.txt` = 2 |
 | Mark B, wrong data | Addresses or line lengths | The first bytes of the target |
 | Something beside our memory changed | Ours, or the chip's | **No further run** before the cause is known |
-| Only the stop fails | Its order | Not needed for step 7 |
+| Only the stop fails | Its order | **Step 7 needs it** |
 | The stop fails with `channel 1 … had a fault` | The channel had a fault that nothing else reported | The report's PBDMA and copy engine |
 
 ### When to cut the power
@@ -1135,6 +1135,143 @@ Cutting the power is safe at any line. Nothing permanent is written to the board
 **Do not repeat a failed step 6.** Set `step.txt` to `0` and bring back the whole
 serial log. It holds registers, addresses and a few words of our own pattern, and
 nothing out of NVIDIA's files.
+
+---
+
+## The compute context: the visit sheet for step 7
+
+For step 7 of OpenSpec `orin-ga10b-compute-v1`. Steps 1 to 6 run as before, with
+the usual copy. Then the kernel sets up the graphics engine, lets NVIDIA's FECS
+make the first context, and gives a copy of it to a channel. The channel selects
+the compute class and leaves two marks. **No kernel runs on the GPU in this
+step. It has not run on a board yet.**
+
+**One boot, from a cold start,** about nine minutes. No second one before the owner
+has read the log.
+
+The terms of the sheets for steps 4 and 5 apply in full: NVIDIA's firmware runs,
+your own copy, unmodified, under the licence of your L4T release. It and this
+kernel must not be used beside any more critical system.
+
+**After a pass NVIDIA's programs go on running, as after step 5:** the kernel
+watches for two minutes and then asks for the power to be cut. **Every failure
+switches the board off,** after a report of about 200 lines, which takes up to
+half a minute.
+
+> **If the board does not go off after a failure, or `[power] STILL ON` appears,
+> cut the power at once.** The log is on the PC already.
+
+### Prepare the stick on the PC
+
+The same eleven files as for steps 5 and 6, and a new kernel.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+echo 7 > "$STICK/gpu/step.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt" "$STICK/gpu/probe.txt"
+sync && umount "$STICK"
+```
+
+**The three small files must be gone.** With `copy.txt` = 2 or 3 step 7 does not
+run, and `probe.txt` does nothing.
+
+### Start
+
+**A real cold start: ten seconds without power,** then stick in, log running,
+plug in. Stay at the board, with the plug in reach, until the power is off.
+
+Before `Calling ExitBootServices` there must be: `Step limit 7`, eleven times
+`checksum right`, `Memory for the GPU: 64 MiB …`, and `Step 6 will be: case 1, low
+memory; launch form 1 …`. With `step limit 6 instead of 7` a small file is still
+there: cut the power, put it right, start again.
+
+Up to `GPU step 6 of 7 done` everything is as on the sheets before. There is no
+watch between steps 6 and 7.
+
+### Step 7
+
+It should take about one second, ten at most.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 7: a compute context, and a channel with it on the graphics engine …` | It begins. At first it only reads |
+| about 60 lines `[gpu]  0x… name: value` | How everything was before. Any value is good to know |
+| `[gpu]  taken: graphics engine, runlist at 0xc00000` | The engine that it will use |
+| `[gpu]  NOTE: … does not answer …`, `NOTE: … gave … error answers before a good one`, `NOTE: not as in step 5. It runs` | A finding, not a failure |
+| `… FAILED: … does not answer`, `… it is not 0 any more`, `… is not empty` | It ended before its first change of this step; the board switches off all the same |
+| `>> [gpu]  write 0x400614, … The first change of this step` | **The first change** |
+| `[gpu]  memory for the context: …All checked in memory` | What FECS and the engine will use, checked by a second reader |
+| `>> [gpu]  write 0x404170, 0x409614 and 0x41a614: reset the engine's context state …` | |
+| `>> [gpu]  write 0x409800, … ask FECS to bind the first context` | **From here on FECS has an address of ours** |
+| `[gpu]  FECS was asked to bind the first context: done after … us` | Note the time |
+| `>> [gpu]  write list 5 of the netlist, 561 entries`, and later lists 4, 28, 34 and 7 | **The riskiest part.** The engine gets its first state |
+| `[gpu]  list … is written after … us` | Note the times |
+| `[gpu]  the first image before it is saved: … words of its head are other ones …` | Note the number |
+| `>> [gpu]  … ask FECS to save the first context` | FECS writes half a megabyte to our memory |
+| `[gpu]  FECS has saved the first image: all five marks are there` | **The context is made** |
+| `[gpu]  NOTE: FECS has written behind the size that it gave …` | A finding |
+| `[gpu]  the channel has its copy of the image. All checked in memory` | |
+| `[gpu]  before: 0x… …: 0x80000000` | Error words that were there before. Not an error |
+| `>> [gpu]  submit the runlist: write 0xc00088 …`, `enable the channel …` | The GPU knows the channel |
+| `[gpu]  mark C1 is there after … us …` | **The compute class was selected** |
+| `[gpu]  mark C2 is there after … us …` | The engine was idle afterwards |
+| `[gpu]  the channel is off after … us` | |
+| `[gpu]  the memory of step 6 is as it was`, `the context's memory is as it must be …` | Note how many words of the channel's own image changed |
+| `[gpu]  times: …`, two lines | Note them |
+| `[gpu]  THE COMPUTE CONTEXT WORKS: both marks are there. Error words not seen: …` | **Passed.** Note the number |
+| `[gpu]  guard bands unchanged`, `[gpu]  GPU step 7 of 7 done` | **Leave the power on** |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As after step 5 |
+| `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** It comes again every ten seconds |
+| `[gpu]  Step 7 has failed …: …` | How far it came, and the reason. Then the report |
+| `[gpu]  it was writing list …, entry …` | **Note both** |
+| `[gpu]  GPU step 7 of 7 FAILED: …`, `The board switches itself off. This is intended` | The power goes off within a few seconds |
+| `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
+
+`temp_c` should behave as after step 6, where 38.3 °C was the highest.
+
+### Where it may stop
+
+If nothing new comes, not even a heartbeat, the last `>>` line names the place.
+**Wait ten seconds, note that line, cut the power.** The most likely ones:
+
+| Last line | What it touches |
+|---|---|
+| `>> [gpu]  write 0x400614, …`, `write which units there are …` | First writes to the graphics engine since step 3 |
+| `>> [gpu]  write 0x404170, 0x409614 and 0x41a614: …` | The reset of the engine's context state |
+| `>> [gpu]  … ask FECS to bind` or `to save` | FECS works on our memory |
+| `>> [gpu]  write list …` | The engine takes its first state |
+| `>> [gpu]  ring the doorbell …. Commands C1` or `C2` | FECS loads the channel's copy of the context |
+
+### What a failure points to
+
+For the owner, after the visit. The first line that fits counts, and only one
+thing changes between two runs.
+
+| Seen | Most likely | Next |
+|---|---|---|
+| Ends while it only looked | A register that answered to the probe does not now | Which one; whether the step needs it |
+| Refused write in or after list 5 | A register that the CPU may not write | Which address the report shows; nothing else |
+| FECS refuses the bind | Instance block, header or tables | FECS's error word; the memory fault in the report |
+| Hangs early in list 4 | A buffer of the engine | The 34 settings; then one kind of page less |
+| Hangs late in list 4, or in 28 or 34 | Something of the set-up is missing | The settings that NVIDIA's driver makes and we left out |
+| FECS does not save, or marks are missing | Size or header of the image | The size that FECS told; its error word |
+| No mark C1, `the engine is in reset, or was` | The runlist's other engines | `0x000600` in the log |
+| No mark C1, no event | The channel's copy of the context, or the runlist | The runlist's state; the current context in the report |
+| Mark C1, no C2, class error | The compute class | The method and its value in the report |
+| Mark C1, no C2, a memory fault | The channel's tables | Its kind and address say which |
+| Something beside our memory changed | Ours, or the chip's | **No further run** before the cause is known |
+| Both marks, only the stop fails | Its order | Not needed for the first kernel |
+
+### When to cut the power
+
+The list of the sheet for step 6 applies. Cutting the power is safe at any line.
+Nothing permanent is written to the board.
+
+**Do not repeat a failed step 7.** Set `step.txt` to `0` and bring back the whole
+serial log. It holds registers, addresses, and list and entry numbers, and nothing
+out of NVIDIA's files.
 
 ---
 
