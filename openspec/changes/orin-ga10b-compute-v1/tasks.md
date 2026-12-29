@@ -44,11 +44,11 @@ No signed firmware, no GPU memory access.
 
 ## 5. Copy: step 6
 
-- [x] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found. (2026-12-29, on the PC only: 96 random layouts; each of the 229,376 bits of one set of tables changed once and found; 20 deliberate mistakes in builder and walker each noticed by a test. Not included: the invalidation of the GPU's table cache, which came with 4.1, and a type for memory outside our region, which 5.5 needs)
-- [ ] 5.2 Write channel, runlist (with + 0x300 and + 0x28 of its base) and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
-- [ ] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator
+- [x] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found. (2026-12-29, on the PC only: 96 random layouts; each of the 229,376 bits of one set of tables changed once and found; 20 deliberate mistakes in builder and walker each noticed by a test. Not included: the invalidation of the GPU's table cache, which came with 4.1, and a type for memory outside our region, which 5.2 added)
+- [x] 5.2 Write channel, runlist (with + 0x300 and + 0x28 of its base) and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references. In three parts: (a) device table, choice of the engine, register list with rows in `sources.md`; (b) structures, both forms of the command, their second reader, high memory; (c) submit, two stages, comparison, the three cases chosen by `\gpu\copy.txt` (2026-12-29, not on the board: structures compared byte by byte with references made by hand; the second reader states every number again in decimal; a second launch form, EwokOS's, chosen by `\gpu\launch.txt`. What the plan had otherwise is in decision 20)
+- [x] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator, and in QEMU against a stand-in that walks the kernel's real structures (2026-12-29, not on the board: a failure at each stage, each wait at its limit, no gap between two temperature checks above 100 ms; 120 boots in QEMU, 18 of them for step 6)
 - [ ] 5.4 Independent review of 5.1 to 5.3; verify findings are fixed before the visit
-- [ ] 5.5 On the board, attended, one boot each: copy in low memory; copy without cache cleaning; copy from above 0x280000000; verify data and guards and record the two open answers
+- [ ] 5.5 On the board, attended, one boot each: copy in low memory (`copy.txt` = 1); copy without cache cleaning (2); copy from above 0x280000000 (3), the second and third only after a pass of the first; verify data and guards and record the two open answers
 
 ## 6. Compute channel: step 7
 

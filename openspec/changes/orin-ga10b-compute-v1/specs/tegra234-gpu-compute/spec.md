@@ -23,11 +23,55 @@ Memory handed to signed firmware SHALL NOT be used for anything else until the n
 - **THEN** its memory is neither freed nor written by the kernel afterwards
 
 ### Requirement: Copy before compute
-The first use of a channel SHALL be a copy between two buffers inside the GPU's own memory. It SHALL count as passed only if the target equals the source and the bytes around both are unchanged. A copy from memory above 0x280000000 SHALL pass before anything the GPU uses is placed there.
+The first use of a channel SHALL be a copy between two buffers inside the GPU's own memory. It SHALL count as passed only if the target equals the source and the bytes around both are unchanged. A copy from memory above 0x280000000 SHALL pass before anything the GPU uses is placed there. A mark that the GPU leaves in memory SHALL NOT count as a pass without the comparison.
 
 #### Scenario: High memory does not work
 - **WHEN** the copy from high memory fails and the low one passed
 - **THEN** GPU data stays below that address and serial says so
+
+#### Scenario: Good copy
+- **WHEN** both marks came, the target equals the source right after the second and again after the channel was taken off, and everything around is unchanged
+- **THEN** serial says that the copy works, with its times, and after the watch asks for the power to be cut
+
+#### Scenario: Mark without a copy
+- **WHEN** the second mark comes and the target is not as the source
+- **THEN** the step fails, serial says whether anything was copied, and the board switches off
+
+### Requirement: The copy's channel has no more rights than it needs
+The channel SHALL NOT be privileged, and its commands SHALL name only addresses that go through the checked page tables. Memory above 0x280000000 SHALL be shown to the GPU read-only.
+
+#### Scenario: Command with an address of memory
+- **WHEN** a command asks for a transfer that goes around the page tables
+- **THEN** the second reader refuses it and the channel is not submitted
+
+### Requirement: One copy in a boot, chosen by the person at the board
+There SHALL be at most one copy in a boot and no second try. Which copy it is SHALL be chosen by a file beside the step file, and an unclear choice SHALL keep the step from starting.
+
+#### Scenario: Source not cleaned
+- **WHEN** the source was changed by the CPU and not cleaned before the copy
+- **THEN** serial says whether the GPU got the old content, the new one, or some of each, any of these passes, and the kernel goes on cleaning in every later step
+
+#### Scenario: Unclear choice
+- **WHEN** the file for the case holds anything but 1, 2 or 3, or the file for the launch form anything but 1 or 2
+- **THEN** the step limit falls to 5 and serial says why
+
+### Requirement: Structures named by an address in memory are checked by a second reader
+The runlist, the instance blocks, the channel's own page, the ring and the commands SHALL be read back from memory and compared word by word by code that shares no constant with the code that wrote them. Their addresses SHALL lie in the memory set aside for the GPU. Without that, the GPU SHALL NOT be given their address, and the doorbell SHALL NOT be written.
+
+#### Scenario: One changed bit
+- **WHEN** a single bit of one of these structures is not as the format wants it
+- **THEN** the channel is not submitted, and serial names the structure and the word
+
+### Requirement: A channel is taken off again
+After its work, and after every failure from the submit on, the kernel SHALL disable the channel and take it off its runlist, each wait with a limit. After a failure it SHALL first print the state of engine, channel, PBDMA, runlist and memory faults by reads only, SHALL put the copy engine into reset even if the channel does not leave, and SHALL switch the board off. A diagnostic register that gives an error answer SHALL NOT turn a pass into a failure.
+
+#### Scenario: The channel does not leave
+- **WHEN** the channel is still on its engine 200 ms after it was told to leave
+- **THEN** the step fails, serial says that it did not leave, the engine goes into reset, and the board switches off
+
+#### Scenario: A diagnostic register does not answer
+- **WHEN** a register that only tells more gives an error answer
+- **THEN** serial says so once, it is not asked again, and the step goes on
 
 ### Requirement: Kernel images are checked before they are loaded
 The kernel SHALL accept only GPU kernel images of the one format version it knows, and SHALL refuse an image with a wrong checksum, sizes beyond the file, or unknown entries. A refused image SHALL NOT reach GPU memory.

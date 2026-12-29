@@ -44,7 +44,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **3. Prepare** | Checks the netlist file and the device table; bus errors; three pages for the memory unit; graphics engine reset; four register lists | Device table, page addresses, for each list whether a write was refused, times | Netlist parser with cut and altered files; every address checked against permitted blocks; order; a simulator in which refusals come late and a part in reset must not be touched | Medium. Many writes, all inside the GPU | 100 ms per wait, 1 s for the engine to become idle, 5 s in all | Before the first write: nothing to undo, the board runs on. After it: stop writing, switch the board off, also when only a write was refused (decision 17) |
 | **4. Signed loader (ACR)** | Checks PMU, GSP and files; builds the firmware image in reserved memory and checks it there; flushes the path to memory twice (0x70000); runs ACR on the GSP core, **once in a boot** | Image checksum, boot ROM result, both mailboxes, times; after a failure a report of about 40 registers | Image layout and bounds against the owner's files and a second builder; each error code; each wait that never ends; GPU writes that show only after the flush | **Medium-high.** Closed code gets addresses and writes memory | Boot ROM 1 s, halt 3 s, 10 s in all (NVIDIA's driver: 100 ms each; the projects up to 10 s) | Memory is never reused; every failure switches the board off |
 | **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; memory and page tables for the PMU, checked there; starts the PMU's program, **once in a boot**; reads its log in every wait; has it load the other two, starts them, asks FECS for the size of a context. Then the GPU is watched for two minutes | Log text, the PMU's first message, `signed mark 0xaf88`, FECS ready, the size of a context, clocks | A second model of PMU, FECS and GPCCS: a log that waits for its reader, registers that close, nonsense in every length and place, no answer at every point; every wait under a closing work gate | **Medium-high.** Closed code gets addresses and then runs on | 3 s per answer, 10 s in all, then 120 s of watching | Every failure switches the board off. After a pass a person cuts the power (decision 19) |
-| **6. Copy** | Own page tables; sets up the runlists it uses; one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
+| **6. Copy** | Own page tables, checked; resets the copy engines and sets up the runlist of one of them; one channel, submitted **once in a boot**. Stage A leaves a mark, stage B copies 64 KiB between two of our buffers. Then the channel is taken off. Three questions, one boot each: low memory, source not cleaned, source above 0x280000000 | `THE COPY WORKS`, the answer of the case, times, guards intact; after a failure about 100 registers | Page tables and structures by a second reader and byte by byte; a model of runlist, channel, engine, faults and stop that panics at a wrong order; every wait without an answer; the same in QEMU with a stand-in that walks the kernel's real tables | **High.** A wrong entry lets the GPU overwrite any memory | 1 s for each stage, 10 s in all, then 120 s of watching | One try to stop the channel, the copy engine into reset, and every failure switches the board off. After a pass a person cuts the power (decision 20) |
 | **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
 | **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel on the PC's GPU | Medium. First GPU heat, small | 1 s | As step 6 |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
@@ -149,15 +149,27 @@ ACR gets its own check before it starts. The three addresses we hand over (image
 
 **As built (task 5.1).** `page_tables.rs` writes, `page_walk.rs` reads. Step 5 is the first to use them, for the PMU. Its entries are what NVIDIA's driver writes for the same buffers: readable and writable, not privileged, in memory that the CPU's caches do not answer for. A test compares them with a table made by hand.
 
-- Today the builder takes only a piece of our region, and only as a whole. A type for model files or for memory above 0x280000000 does not exist yet; the third copy of step 6 needs one. One set of tables holds a piece once, so nothing that is read-only at one address can be written at another. The tables are a piece too, which the builder keeps, so the GPU cannot be given its own tables.
+- The builder takes only a piece of our region, and only as a whole. A type for model files does not exist yet. For the third copy of step 6 there is one for 192 KiB of memory above 0x280000000, with guards, from UEFI and outside the region: the builder shows it to the GPU read-only and refuses anything else. One set of tables holds a piece once, so nothing that is read-only at one address can be written at another. The tables are a piece too, which the builder keeps, so the GPU cannot be given its own tables.
 - Only pages of 4 KiB. 712 MB of weights then take about 1.4 MiB of tables. Larger pages can come later, if speed asks for them.
 - The walker compares each page with what the builder was asked for: place, memory, rights. It judges every bit of the tables' memory, also what the GPU would pass over. So a single changed bit is always found, and none has to be argued harmless.
 - One bit deserves its own line: in an entry that leads to a table, bit 0 turns the table itself into a large page, and the GPU could then write its own tables. NVIDIA's driver does not name this bit; its public manual for an earlier chip does.
 - Only tables that passed give out their address, and nothing can be added to them afterwards. If a later step has to add entries, that needs a way back to the builder and a new check.
+- Runlist, instance blocks and the channel's own page are named by their address in memory and go around these tables. They have a second reader of their own (decision 20).
 - The invalidation of the GPU's table cache is not part of this. It came with the first step that uses tables, step 5: the window takes only the root of tables that passed the walker, and waits for room and for the end, with a limit.
 
 ### 10. Explicit cache maintenance first
 The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. Step 3 uses these functions already, for the guards and the first three pages.
+
+**The test (case 2 of step 6).** A first pattern is cleaned to memory. Between the two marks a second one is written over the source and not cleaned, and the doorbell rings at once. The target then holds, line by line, one or the other:
+
+| Target | Answer |
+|---|---|
+| All lines of the first pattern | The GPU reads memory and not the caches |
+| Some of each | The same. Some lines had left the caches in time |
+| All lines of the second | **Not decided:** the GPU sees the caches, or they were written out in time |
+| Anything else | The copy is wrong, and the step fails |
+
+Cleaning stays, whatever the answer is.
 
 ### 11. Polling, no GPU interrupts
 Interrupts stay masked in the GPU and are not enabled in our interrupt controller. The graphics engine's own enable register is set by one of the register lists of step 3; the mask at the top, written in step 2, is what keeps its interrupts off. A fault then appears as a timeout, so every timeout reads and prints the fault registers of the channel, the memory unit and the graphics engine. Both projects work this way.
@@ -242,11 +254,12 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 | Performance monitor, stays in reset | NVIDIA takes it out |
 | 0xcc8c, a time stamp setting | Not needed as far as we know |
 | Clock gating of the GSP: 0x110134, 0x110674, 0x110e28, 0x11083c | NVIDIA writes them right after the reset of the GSP, so inside step 4. SLM-OS passes ACR before it writes them. The same goes for the clock gating of other units |
-| Channel unit (FIFO) and runlists | NVIDIA sets them up before ACR; nothing says that ACR needs them. Step 6 |
-| Runlist + 0x300 and + 0x28 | Belong to step 6 |
+| Channel unit (FIFO) and runlists | NVIDIA sets them up before ACR; nothing says that ACR needs them. Step 6 sets up the one runlist that it uses |
+| Runlist + 0x300 and + 0x28 | Step 6 writes them |
 | Engine clock control set to "run" | We only look at it. If the graphics engine's clock is stopped, step 3 ends before its first write |
 | 0x400160, routing of interrupts | We use none |
-| BAR2 and reset number 1 | Nothing of ours uses them |
+| BAR2 | Step 6 uses it, for the method buffer |
+| Reset number 1 | Nothing of ours uses it |
 
 **The first thing to add if step 5 fails at FECS or GPCCS** (a failure of the PMU has other causes, decision 19): a comparison that reads back the 423 registers that the lists write exactly once, and prints for each list how many differ and which entries. It was planned as the end of step 3 and is not written: some registers will differ on a good chip, so a difference alone decides nothing. There is a reference for it: NVIDIA's MIT file `os/posix/mock-registers.c` holds a GA10B's graphics registers after set-up (how it was taken is not said). There 390 of the 429 registers hold the last value that the lists write, and 39 differ. The comparison should print which differ on our board beside those 39. The reference stays outside the repository; only positions are compared.
 
@@ -308,7 +321,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **The first run on the board,** 2026-12-29, image `9f687abf…`: the PMU's boot ROM passed after 1.7 ms, INIT came with status 0, both commands were answered, FECS was ready after 1.0 ms and said 0x7d500 bytes. Then the step failed, by a mistake of ours: the last look at the PMU also read its "access outside" registers, 0x10a168 and 0x10a16c. They never answer on this board, and an error answer counted as "closed", so the 3 seconds ran out. The report shows an open PMU that had not halted (state 0x18733, core 0x80), FECS and GPCCS both with core 0x60, no graphics interrupts, no strays, 33 °C. Now nothing reads these registers, nor those of FECS and GPCCS, and a wait that runs out names the last register that gave an error answer.
 
-**The second run passed,** 2026-12-29, image `eda28562…`, commit b341941, from a cold start. PMU boot ROM 0x3 after 1713 us, state 0x18733; first message after 127 us, status 0; "set region" answered after 2386 us and "load" after 1017 us; FECS ready after 1024 us, context size 0x7d500 after 5078 us; PMU memory errors 0x0. GPC 0 has PES 0x3 with TPCs 0x5 and 0xa; the TPCs are at the places 3, 1, 2, 0. FECS's signed mark was 0xaf88 0xaf88 0x8000ab8f 0x8000abcf before its start (both runs) and the same in the first run's report after it. In the 120 s of the watch: FECS and GPCCS cores 0x60 at start and end, no change told, no graphics interrupts, clocks 306, 918 and 204 MHz, guards and the 4 MiB behind unchanged in all twelve looks. At most 37.2 °C. Then the owner cut the power.
+**The second run passed,** 2026-12-29, image `eda28562…`, commit b341941, from a cold start. PMU boot ROM 0x3 after 1713 us, state 0x18733; first message after 127 us, status 0; "set region" answered after 2386 us and "load" after 1017 us; FECS ready after 1024 us, context size 0x7d500 after 5078 us; PMU memory errors 0x0. GPC 0 has PES 0x3 with TPCs 0x5 and 0xa; the TPCs are at the places 3, 1, 2, 0. FECS's signed mark was 0xaf88 0xaf88 0x8000ab8f 0x8000abcf before its start (both runs) and the same in the first run's report after it. In the 120 s of the watch: FECS and GPCCS cores 0x60 at start and end, no change told, no graphics interrupts, clocks 306, 918 and 204 MHz, guards and the 4 MiB behind unchanged in all twelve looks. At most 37.2 °C in the watch. The kernel then asked for the power cut nine times over about 80 seconds, with heartbeats as always and at most 38.0 °C, until the owner cut the power at 224 s of uptime.
 
 **A failure** gives the reason, how far the step came, and a report by reads only, one group after the other: flags and refused address, the PMU as long as it is open, the rest of its log, FECS and GPCCS once the commands had begun, memory faults, and what the program wrote into its dump. Then the board switches itself off. Every try costs a cold start, so the report is long.
 
@@ -325,6 +338,54 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 | FECS says nothing | order, TPC numbers, the register lists of step 3 (decision 17) |
 
 *What no kernel can fence:* the programs run with the rights that their signature gives them, as under Linux. This is the first step after which that goes on until the power is off.
+
+### 20. Step 6 makes one copy, with nothing but our own addresses
+**The engine.** A copy engine from instance 2 on, with a runlist of its own, chosen from the device table. The two others share the graphics engine's runlist and would need FECS. All copy engines go through reset together, as NVIDIA does; the graphics engine's bit stays, and the code cannot write a value without it.
+
+**The channel** is not privileged, and its commands hold only virtual addresses, so the page tables of decision 9 are the fence. Five things are named to the chip by their address in memory all the same: the runlist, the instance block, the channel's own page, BAR2's instance block, and the page tables themselves. A second reader (`channel_walk.rs`) looks at every word of them where it lies in memory, decodes the commands, and states the format in decimal without the builder's constants. Only what it returns can be given to the chip. The source can only be read by the GPU.
+
+**Two stages.** Stage A only leaves a mark in memory, stage B copies and leaves another. So "the channel does not work" and "the copy does not work" are two results. A mark alone is no pass. The target is compared at once after mark B, and again after the channel was taken off and the GPU's cache was written to memory: every byte of target and bands, and every structure that the chip should not write.
+
+**Once.** The region gives the right to submit a channel one time in a boot. No failure leads to a second doorbell. After a failure: report first, by reads only; then one try to stop the channel (runlist off, channel disabled, preempt of the whole runlist, events cleared, the engine held); and always the copy engine back into reset, whether or not the channel let go; then the board goes off.
+
+**What decides, and what only tells more.** The first run of step 5 failed on registers that never answer. So the step has two ways to read. A register that it needs must answer. Any other one that gives an error answer is told once, its error flag is cleared, and it is not asked again: number and parts of the copy engines, their options, events, errors and binding, the second PBDMA, gating, limits, and the state of memory faults.
+
+**What the person chooses.** `\gpu\copy.txt` says 1, 2 or 3 for the case (decisions 9 and 10), `\gpu\launch.txt` says 1 or 2 for the form of the command. Without the files both are 1. Anything else in one of them, or no high memory for case 3, lowers the step limit to 5, and serial says why: a case other than the one that was meant would cost a visit.
+
+**Not seen on any board.** Each value has a source, and no source has them all together. NVIDIA's driver uses 0x3185 on a privileged channel with addresses of memory. SLM-OS has the channel and never copied. EwokOS's copy ran on an Orin Nano and differs from ours in this, in the order in which we would take the differences back, one in a run:
+
+| # | EwokOS's copy | Ours | To take it back |
+|---|---|---|---|
+| 1 | Launch 0x18e: not pipelined, the engine's own semaphore says "done" | 0x185, and the host's semaphore after "engine idle", as NVIDIA does for all other work | **`launch.txt` = 2.** Built, checked by the second reader, tested. No new code |
+| 2 | Runlist gating written: + 0x54 := 0, + 0x50 := 0x4042 | only printed | two writes on the list of step 6 |
+| 3 | Interrupts of the copy engine enabled and sent to the CPU; options set for all copy engines | none enabled; options for ours only | a decision: today no step enables an interrupt |
+| 4 | Runlists of graphics and of all copy engines set up | only the one we use | a few writes |
+| 5 | No table of subcontexts; channel and group 0 | table as NVIDIA writes it; channel and group 1 | builder and second reader |
+| 6 | Copy in one go | a mark first, then the copy, so two doorbells | the step's order |
+| 7 | Ring, commands and source may be written by the GPU | read-only | not without a new decision |
+| 8 | **Privileged channel:** instance block words 57 with 0x20 and 61 with 0x1100 | 0 and 0x1000 | **last, and a decision of its own.** Such a channel can use addresses of memory and go around the page tables |
+
+Around it: EwokOS's PMU and FECS did not work then, and ours do; its rates differ; and its board is another module.
+
+What a failure points to first is in the visit sheet. A failure of stage A does not come from row 1: it uses no copy command.
+
+**Method buffer.** An engine that has a fault keeps its commands there. BAR2 exists for nothing else. The second reader wants it zero before the submit. Afterwards the chip may have written there, also in a good run: that is a note. A first word other than 0 (it counts saved commands), or a change in the page before or behind it, is a failure.
+
+**Memory faults** count in all three forms: a recorded one, a dropped one (bits 0 to 7 of 0x100e60), and errors of the fault buffers. We have set up no such buffer, so a dropped one may be all there is. What stood there before the step is cleared and told; what cannot be cleared counts as old.
+
+**Where the code differs from the plan that was reviewed**
+
+| Plan | Code |
+|---|---|
+| Method buffer of four pages | and one page before and behind it that must not change |
+| 0x104028 must answer | an error answer is told, and the buffer stays as large as it is. 0, or more than 9 parts, ends the step |
+| An unanswered event register ends the step | is told; the marks and the comparison decide |
+| Waits for the memory unit 10 ms, and late is a failure | the 50 ms of step 5, and `LATE` is printed |
+| The number of entries read must be 2 | another number is a note: the manual says that it may lag behind |
+| A changed word in the channel's page is a failure | in its first 512 bytes a note, behind them a failure |
+| Launch form: a change of the image | chosen by a file |
+
+*Alternative:* the graphics engine's runlist, which step 7 needs anyway. It would mix the first channel with FECS and a context image.
 
 ## Risks / Trade-offs
 

@@ -851,8 +851,8 @@ For step 5 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
 minutes. Steps 1 to 4 run as before. Then the kernel starts the three programs
 that the loader has put into the protected memory: first the one for the PMU,
 which loads the other two, then those for GPCCS and FECS, the two processors that
-manage the graphics engine. FECS must then answer a question. **It has not run on
-a board yet.**
+manage the graphics engine. FECS must then answer a question. **It passed on our
+board on 2026-12-29.**
 
 The terms of the first sheet apply in full: **this step runs NVIDIA's firmware,**
 your own copy, unmodified, under the licence of your L4T release, and not to be
@@ -950,6 +950,154 @@ and a few bytes of its messages; nothing out of NVIDIA's files.
 
 ---
 
+## The first copy: the visit sheet for step 6
+
+For step 6 of OpenSpec `orin-ga10b-compute-v1`. Steps 1 to 5 run as before. Then
+one of the GPU's own copy engines copies 64 KiB from one place in our memory to
+another. It is the first time that the GPU itself follows our commands. **It has
+not run on a board yet,** and nobody has reported a copy with exactly these
+settings.
+
+There are three questions, and **each needs a boot of its own from a cold start,**
+about eight minutes each:
+
+| Boot | `copy.txt` | Question | Go on if |
+|---|---|---|---|
+| 1 | no file, or `1` | Does it copy at all? | it **passed** |
+| 2 | `2` | Does the GPU see what is only in the CPU's caches? | it passed, with any of the answers |
+| 3 | `3` | Can it read memory above `0x280000000`? | |
+
+**If boot 1 fails, there is no boot 2 or 3.** The owner looks at the log first.
+
+The terms of the sheets for steps 4 and 5 apply in full: NVIDIA's firmware runs,
+your own copy, unmodified, under the licence of your L4T release. It and this
+kernel must not be used beside any more critical system.
+
+**After a pass NVIDIA's programs go on running, as after step 5:** the kernel
+watches for two minutes and then asks for the power to be cut. **Every failure
+switches the board off,** after a report of about 100 lines. There is one copy in
+a boot and never a second.
+
+> **If the board does not go off after a failure, or `[power] STILL ON` appears,
+> cut the power at once.** The log is on the PC already.
+
+### Prepare the stick on the PC
+
+The same eleven files as for step 5, and a new kernel.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+echo 6 > "$STICK/gpu/step.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt"
+sync && umount "$STICK"
+```
+
+For boot 2: `echo 2 > "$STICK/gpu/copy.txt"`; for boot 3: `echo 3 > …`.
+`launch.txt` stays away, unless the owner asks for the second form of the command
+after a failure in stage B: then `echo 2 > "$STICK/gpu/launch.txt"`.
+
+### Start
+
+**A real cold start: ten seconds without power,** then stick in, log running,
+plug in. Stay at the board, with the plug in reach, until the power is off.
+
+Before `Calling ExitBootServices` there must be: `Step limit 6`, eleven times
+`checksum right`, `Memory for the GPU: 64 MiB …`, and
+
+- `Step 6 will be: case …; launch form …`. **Compare it with what you want.** If it
+  is not that, cut the power before `GPU power-up in 1 s`.
+- in boot 3 also `High memory for the GPU: 0x… to 0x…`.
+
+With `step limit 5 instead of 6` step 6 does not start: one of the two files says
+something else than it may, or there is no high memory. The line says which. The
+board then does steps 1 to 5 as on their sheets; put it right and start again.
+
+### Step 6
+
+It should take about one second, ten at most.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 6: the first copy, 64 KiB, once: case …` | It begins. At first it only reads |
+| `[gpu]  device table: … rows`, then `[gpu]  device type …` | The GPU's engines. Type 19 is a copy engine. **Seen for the first time on this board** |
+| `[gpu]  taken: copy engine …, reset number …, runlist at 0x…` | The one it will use |
+| `>> [gpu]  read the runlist of this engine, from 0x…` | **None of these registers has been read on our board before.** If the board stops here, this line names the place |
+| `[gpu]  copy engine …, doorbell number …, PBDMA …, channel 1 at 0x…` | Note it |
+| about 15 lines `[gpu]  0x… name: value` | How everything was before. Any value is good to know |
+| `[gpu]  NOTE: … does not answer, it reads 0xbad… Not asked again` | A finding, not a failure |
+| `… FAILED: … is not empty`, `… in use already`, `no copy engine that this step can use …` | It ended before its first change; the board switches off all the same |
+| `>> [gpu]  write 0x000600: all copy engines into reset and out of it …` | **The first change of this step** |
+| `[gpu]  0x104028 parts of the copy engines: …` | Note it |
+| `[gpu]  cleared: …` | Events that were there before. `the engine is in reset, or was` is expected here |
+| `[gpu]  NOTE: an old memory fault, cleared: …` | A finding |
+| `[gpu]  memory for the channel: …`, 12 lines; `… All checked in memory` | What the GPU will read, checked by a second reader |
+| `>> [gpu]  write 0x070000: memory flush. Then twice …` | It forgets old page tables |
+| `>> [gpu]  submit the runlist: write 0x… From here the GPU knows the channel` | **From here on the GPU acts on our memory** |
+| `[gpu]  the GPU has taken the list after … us` | |
+| `>> [gpu]  ring the doorbell 0xbb0090. Stage A: only leave a mark` | |
+| `[gpu]  mark A is there after … us …` | **The channel works.** Note the time |
+| `>> [gpu]  ring the doorbell 0xbb0090. Stage B: copy, then leave a mark` | **The riskiest moment:** the first copy |
+| `[gpu]  mark B is there after … us. The target then: all 65536 bytes are right` | The copy is there. Note the time |
+| `>> [gpu]  disable the channel …, and take it off …`, `the channel is off after … us` | |
+| `[gpu]  NOTE: the chip has written to the method buffer …` | A finding |
+| `[gpu]  the 4 MiB behind the channel's memory are unchanged` | It wrote nothing where it should not have |
+| `[gpu]  times: …` | Note them |
+| `[gpu]  THE COPY WORKS. Case 1: 65536 bytes are right` | **Passed** |
+| `[gpu]  THE COPY WORKS. Case 2: …` | Passed, with one of three answers: `Cleaning is needed, and stays`, the same with a number of lines, or `NOT DECIDED`. **Note which** |
+| `[gpu]  THE COPY WORKS. Case 3: high memory works …` | Passed |
+| `[gpu]  guard bands unchanged`, `[gpu]  GPU step 6 of 6 done` | **Leave the power on** |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | As after step 5, with the same lines |
+| `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** It comes again every ten seconds |
+| `[gpu]  Step 6 has failed …: …` | How far it came, and the reason. Then the report |
+| `[gpu]  the target: …` | After a failure: whether anything was copied |
+| `>> [gpu]  one try to stop the channel …`, `[gpu]  stopped after … us: …` | The end of the report |
+| `[gpu]  GPU step 6 of 6 FAILED: …`, `The board switches itself off. This is intended` | The power goes off within a few seconds |
+| `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
+
+`temp_c` should behave as after step 5: 33 to 38 °C there.
+
+### What a failure points to
+
+For the owner, after the visit. The first line that fits counts, and only one
+thing changes between two runs.
+
+| Seen | Most likely | Next |
+|---|---|---|
+| Ends while it only looked | This module differs from what other boards showed | Compare the printed value, then widen the rule |
+| `0x000600` not as written | Something else holds the engine | No write; find out what |
+| No mark A, `the engine is in reset, or was` | Reset number | Compare it with the device table above |
+| No mark A, `read 0 entries`, no event | Doorbell, or the runlist was not accepted | The permits at + 0x300 and the runlist's state; then row 2 of the table in design decision 20 |
+| No mark A, `a wrong group` or `no valid signature` | Runlist or instance block | Bytes against `sources.md` |
+| No mark A, a memory fault | Page tables | Its kind and address say which |
+| Mark A, then `without a valid context` | Subchannel, or the method buffer | Bit 10 of the runlist's configuration, in the report |
+| Mark A, then a launch error, or no mark B and no event | The command | **`launch.txt` = 2** |
+| Mark A, then `a method that is privileged` | The channel's rights | A new decision, not a quick change |
+| Mark B, and the copy is complete only later | The command's end | `launch.txt` = 2 |
+| Mark B, wrong data | Addresses or line lengths | The first bytes of the target |
+| Something beside our memory changed | Ours, or the chip's | **No further run** before the cause is known |
+| Only the stop fails | Its order | Not needed for step 7 |
+
+### When to cut the power
+
+The list of the first sheet applies, and:
+
+- **When `CUT THE POWER NOW` appears.** Leave it off for ten seconds, also between
+  two boots.
+- **At once** if the board stays on after a failure, or `[power] STILL ON` appears.
+- If nothing new appears for ten seconds, neither a `[gpu]` line nor a heartbeat.
+  Note the last line.
+- If `temp_c` climbs steadily during the watch.
+
+Cutting the power is safe at any line. Nothing permanent is written to the board.
+
+**Do not repeat a failed step 6.** Set `step.txt` to `0` and bring back the whole
+serial log. It holds registers, addresses and a few words of our own pattern, and
+nothing out of NVIDIA's files.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -967,7 +1115,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No computing on the GPU (only the four visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No computing on the GPU (only the visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

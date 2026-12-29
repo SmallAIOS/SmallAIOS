@@ -284,14 +284,14 @@ After the start the kernel SHALL look whether the PMU is open before it accesses
 - **THEN** the step fails
 
 ### Requirement: The PMU's errors and the GPU's clock are watched
-While the PMU's program runs and until step 5 and its watch end, the kernel SHALL look at the PMU's error interrupts and bus errors in every round in which the PMU is open, and SHALL fail on a new one. It SHALL compare the GPC clock before, after and at least every 10 seconds during the watch. Above 408 MHz the board SHALL switch off.
+While the PMU's program runs and until the last step and the watch after it end, the kernel SHALL look at the PMU's error interrupts and bus errors in every round in which the PMU is open, and SHALL fail on a new one. It SHALL compare the GPC clock before, after and at least every 10 seconds during the watch. Above 408 MHz the board SHALL switch off.
 
 #### Scenario: Clock too high
 - **WHEN** the power controller tells a GPC clock above 408 MHz after the PMU's start
 - **THEN** serial shows the rate, the step fails, and the board switches off
 
 ### Requirement: Step 5 ends with a power cut
-After a passed step 5 the kernel SHALL watch the GPU for 120 seconds and look at the memory once more. It SHALL then ask on serial for the power to be cut, again at least every 10 seconds, SHALL keep the board cooled, and SHALL start no other work. Between two turns of the temperature check there SHALL be at most 100 ms during step 5 and its watch.
+After the last permitted step, if it is step 5 or a later one and has passed, the kernel SHALL watch the GPU for 120 seconds and look at the memory once more. It SHALL then ask on serial for the power to be cut, again at least every 10 seconds, SHALL keep the board cooled, and SHALL start no other work. Between two turns of the temperature check there SHALL be at most 100 ms during step 5, every later step and the watch.
 
 #### Scenario: Passed
 - **WHEN** step 5 and the watch have passed
@@ -302,7 +302,7 @@ After a passed step 5 the kernel SHALL watch the GPU for 120 seconds and look at
 - **THEN** the board switches off at once, and the reason names the temperature and NVIDIA's programs
 
 ### Requirement: The watch sees what the programs do
-The watch after step 5 SHALL fail when the PMU cannot be looked at for 3 seconds. At least every 10 seconds it SHALL bring what the GPU wrote out of its cache and then look at the guard bands and the memory behind. It SHALL print the state of FECS and GPCCS at its start and its end, and tell a change in between.
+The watch SHALL fail when the PMU cannot be looked at for 3 seconds. At least every 10 seconds it SHALL bring what the GPU wrote out of its cache and then look at the guard bands and the memory behind. It SHALL print the state of FECS and GPCCS at its start and its end, and tell a change in between.
 
 #### Scenario: The PMU stops during the watch
 - **WHEN** the PMU's core halts after `done`, or the PMU stays closed or gives only error answers for 3 seconds
