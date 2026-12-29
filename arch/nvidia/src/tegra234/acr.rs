@@ -23,7 +23,7 @@ use core::fmt;
 
 use smallaios_kernel::model_files::Sha256;
 
-use super::access::{answered, Window};
+use super::access::{answered, MemoryUnit, Window};
 use super::acr_files::Files;
 use super::acr_image::{build, Pieces};
 use super::acr_walk::{Bounds, Walked};
@@ -68,6 +68,7 @@ const PMU_LOOKS: [Register; 3] = [regs::PMU_CPU, regs::PMU_BOOT_RESULT, regs::PM
 /// memory, and it has stopped.
 pub(super) struct Loaded<R> {
     pub window: Window<R>,
+    pub memory_unit: MemoryUnit,
 }
 
 /// Step 4.
@@ -106,7 +107,10 @@ pub(super) fn load<B: Board>(
         None => look_after(window, going, &ready),
     };
     match (result, after) {
-        (Ok(()), Ok(())) => Ok(Loaded { window: own }),
+        (Ok(()), Ok(())) => Ok(Loaded {
+            window: own,
+            memory_unit: gpu.memory_unit,
+        }),
         (Ok(()), Err((why, end))) => {
             // There is no second try, so this may explain it or nothing will.
             diagnose(window, going.board, why);

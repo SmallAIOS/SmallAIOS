@@ -67,27 +67,42 @@ pub(super) struct Mirrored {
     mask: u32,
 }
 
-/// All of them, in the order of NVIDIA's driver.
-pub(super) const MIRRORED: [Mirrored; 5] = {
-    const fn all(from: Register, to: Register) -> Mirrored {
-        Mirrored {
-            from,
-            to,
-            mask: u32::MAX,
-        }
+/// The two that are read right before. The GPCs' other three are from step 3:
+/// see [`MemoryUnit`].
+pub(super) const MIRRORED: [Mirrored; 2] = [
+    Mirrored {
+        from: regs::MMU_STATE,
+        to: regs::GPCS_MMU,
+        mask: regs::GPCS_MMU_MASK,
+    },
+    Mirrored {
+        from: regs::MMU_DEBUG,
+        to: regs::GPCS_MMU_DEBUG,
+        mask: u32::MAX,
+    },
+];
+
+/// What a register was given for a page of our region. Only
+/// [`Window::give_page`] makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GivenPage(u32);
+
+impl GivenPage {
+    pub const fn value(self) -> u32 {
+        self.0
     }
-    [
-        Mirrored {
-            from: regs::MMU_STATE,
-            to: regs::GPCS_MMU,
-            mask: regs::GPCS_MMU_MASK,
-        },
-        all(regs::MMU_DEBUG, regs::GPCS_MMU_DEBUG),
-        all(regs::DEBUG_WRITE_SEEN, regs::GPCS_DEBUG_WRITE),
-        all(regs::DEBUG_READ_SEEN, regs::GPCS_DEBUG_READ),
-        all(regs::MMU_SLICES, regs::GPCS_SLICES),
-    ]
-};
+}
+
+/// What step 3 knows of the hub's memory unit, for the GPCs' copies in step 7.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MemoryUnit {
+    /// The debug pages, for writes and for reads. They are addresses in memory
+    /// that no page table guards, so the GPCs get these and never what the
+    /// hub's registers happen to say later.
+    pub debug_pages: [GivenPage; 2],
+    /// The whole word with the count of cache slices, if it answered.
+    pub slices: Option<u32>,
+}
 
 /// A method of FECS that gets a context, and the bits of its answer.
 #[derive(Debug)]
@@ -512,7 +527,11 @@ impl<R: Registers> Window<R> {
     /// Give the GPU a page of its memory, and see that it took the right
     /// address. Returns what was written. There is no other way to write an
     /// address, so the GPU gets none that is not in its region.
-    pub(super) fn give_page(&mut self, register: Register, page: &Piece) -> Result<u32, Failure> {
+    pub(super) fn give_page(
+        &mut self,
+        register: Register,
+        page: &Piece,
+    ) -> Result<GivenPage, Failure> {
         // The region lies far too low for this to fail.
         let value = page_value(register.allowed(), page.address())
             .filter(|_| !page.is_read_only())
@@ -520,7 +539,7 @@ impl<R: Registers> Window<R> {
         self.look_up(register, true, true)?;
         self.registers.write(register.offset(), value);
         self.must_read(register, u32::MAX, value)?;
-        Ok(value)
+        Ok(GivenPage(value))
     }
 
     /// A write in a form of its own, for the methods below.
@@ -707,6 +726,16 @@ impl<R: Registers> Window<R> {
         let value = self.read_quietly(which.from)? & which.mask;
         self.write_as(Use::Mirror, which.to, value)?;
         Ok((which.to, value))
+    }
+
+    /// Give the GPCs the hub's debug pages, for writes and for reads.
+    pub(super) fn mirror_page(&mut self, to: Register, page: GivenPage) -> Result<(), Failure> {
+        self.write_as(Use::Mirror, to, page.value())
+    }
+
+    /// And its count of cache slices.
+    pub(super) fn mirror_slices(&mut self, slices: u32) -> Result<(), Failure> {
+        self.write_as(Use::Mirror, regs::GPCS_SLICES, slices)
     }
 
     /// Ask FECS to bind the first context, or to save it: only one that was

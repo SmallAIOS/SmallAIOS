@@ -34,7 +34,7 @@ impl<B: Board, K: Kind> Step<'_, '_, B, K> {
     }
 
     /// This register gave an error answer, and is not asked again.
-    fn silence(&mut self, register: Register, value: u32) -> Result<(), Failure> {
+    pub fn silence(&mut self, register: Register, value: u32) -> Result<(), Failure> {
         self.remember_silent(register);
         self.going.tell(format_args!(
             "NOTE: {} at {:#08x} does not answer, it reads {value:#010x}. Not asked again",
@@ -101,6 +101,20 @@ impl<B: Board, K: Kind> Step<'_, '_, B, K> {
         Ok(seen)
     }
 
+    /// Read a register that the step can do without, for 1 ms if it must be. None
+    /// if it gave only error answers: that is told, and it is not asked again.
+    pub fn ask_patiently(&mut self, register: Register) -> Result<Option<u32>, Failure> {
+        if self.is_silent(register) {
+            return Ok(None);
+        }
+        let seen = self.look_for(register, |_| true)?;
+        match seen.good {
+            Some(_) => self.forgive(register, seen.errors)?,
+            None => self.silence(register, seen.last)?,
+        }
+        Ok(seen.good)
+    }
+
     /// Read a register that must answer, but may need another try.
     pub fn read(&mut self, register: Register) -> Result<u32, Failure> {
         let seen = self.look_for(register, |_| true)?;
@@ -136,6 +150,29 @@ impl<B: Board, K: Kind> Step<'_, '_, B, K> {
             Err(Failure::NoAnswer(_, value)) => self.silence(register, value),
             other => other,
         }
+    }
+
+    /// Whether these bits have become so, only to be told: that a setting reads
+    /// back proves nothing about what the engine does with it, and nobody has
+    /// shown for these that they do.
+    pub fn notice(&mut self, register: Register, mask: u32, wanted: u32) -> Result<(), Failure> {
+        if self.is_silent(register) {
+            return Ok(());
+        }
+        let seen = self.look_for(register, |value| value & mask == wanted)?;
+        let Some(read) = seen.good else {
+            return self.silence(register, seen.last);
+        };
+        self.forgive(register, seen.errors)?;
+        if read & mask != wanted {
+            self.going.tell(format_args!(
+                "NOTE: {} at {:#08x} reads {read:#x}, wanted {wanted:#x} in the bits {mask:#x}. \
+                 Going on",
+                register.name(),
+                register.offset()
+            ));
+        }
+        Ok(())
     }
 
     /// Write, and see that the write was not refused. Where the register does

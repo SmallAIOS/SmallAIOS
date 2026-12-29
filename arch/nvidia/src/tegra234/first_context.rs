@@ -19,7 +19,7 @@
 //! flags are looked at with each wait. So a refused write, or an engine that
 //! hangs, is told with the list and the entry.
 
-use super::access::{answered, FecsMethod, Window, BIND, MIRRORED, SAVE};
+use super::access::{answered, FecsMethod, GivenPage, Window, BIND, MIRRORED, SAVE};
 use super::channel::Contents;
 use super::channel_run::{NO_MEMORY, ROUND_US, SERVE_US};
 use super::compute::{inside, Step};
@@ -89,6 +89,10 @@ impl ErrorWords {
     }
 }
 
+/// FECS's events that are errors. Of the other bits NVIDIA's header names none,
+/// and its driver does no more than report them.
+const FECS_EVENT_ERRORS: u32 = regs::FECS_EVENTS & !regs::FECS_CORRECTED;
+
 /// Error words that are only printed: those of the SMs.
 const SM_WORDS: [Register; 4] = [
     regs::WARP_ERROR_0,
@@ -134,7 +138,7 @@ impl<B: Board> Step<'_, '_, B> {
             (regs::GR_INTERRUPTS, 0),
             (regs::FECS_ERROR_SEEN, 0),
             (regs::FECS_NO_CONTEXT, 0),
-            (regs::FECS_INTERRUPTS, regs::FECS_CORRECTED),
+            (regs::FECS_INTERRUPTS, !FECS_EVENT_ERRORS),
         ];
         for (register, harmless) in zero {
             let value = self.need(register)?;
@@ -178,9 +182,6 @@ impl<B: Board> Step<'_, '_, B> {
         for register in [
             regs::MMU_STATE,
             regs::MMU_DEBUG,
-            regs::DEBUG_WRITE_SEEN,
-            regs::DEBUG_READ_SEEN,
-            regs::MMU_SLICES,
             regs::FE_POWER,
             regs::GR_DEBUG_2_SET,
             regs::GR_DEBUG_0_SET,
@@ -195,6 +196,7 @@ impl<B: Board> Step<'_, '_, B> {
         ] {
             self.need(register)?;
         }
+        self.look_at_memory_unit()?;
         // Whatever these answer ends nothing.
         self.tell(&[regs::FECS_CONTEXT_HOLD, regs::GPCCS_CONTEXT_HOLD])?;
         self.tell(&ONLY_TOLD)?;
@@ -203,7 +205,7 @@ impl<B: Board> Step<'_, '_, B> {
         }
         self.tell_sm_words()?;
 
-        self.look_at_host()?;
+        self.look_at_host(engines)?;
         self.own.old_faults = self.ask(regs::FAULT_STATE)?;
         self.tell(&[regs::FAULT_STATE, regs::FAULT_INFO])?;
         // The host looks for the method buffer there.
@@ -213,10 +215,48 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(parts)
     }
 
-    /// The graphics engine in the device table, and its runlist, which nobody
-    /// may use yet.
+    /// What the GPCs get from step 3. The hub must still have it, if it says
+    /// anything.
     #[inline(never)]
-    fn look_at_host(&mut self) -> Result<(), Failure> {
+    fn look_at_memory_unit(&mut self) -> Result<(), Failure> {
+        let unit = self.own.memory_unit;
+        let seen = [regs::DEBUG_WRITE_SEEN, regs::DEBUG_READ_SEEN];
+        for (register, page) in seen.into_iter().zip(unit.debug_pages) {
+            self.see(register, u32::MAX, page.value())?;
+        }
+        let [write, read] = unit.debug_pages.map(GivenPage::value);
+        self.going.tell(format_args!(
+            "the debug pages of step 3 for the GPCs: {write:#x} {read:#x}"
+        ));
+        let register = regs::MMU_SLICES;
+        let slices = match (self.ask_patiently(register)?, unit.slices) {
+            (Some(now), before) => {
+                let same = before.is_none_or(|before| before == now);
+                self.going.tell(format_args!(
+                    "{}{}",
+                    Explained(register, now),
+                    if same { "" } else { ". NOTE: not as in step 3" }
+                ));
+                now
+            }
+            (None, Some(before)) => {
+                self.going.tell(format_args!(
+                    "NOTE: taken from step 3: {}",
+                    Explained(register, before)
+                ));
+                before
+            }
+            // It has never answered in this boot.
+            (None, None) => self.need(register)?,
+        };
+        self.own.memory_unit.slices = Some(slices);
+        Ok(())
+    }
+
+    /// The graphics engine in the device table, and its runlist, which nobody
+    /// may use yet. All engines on it must be out of reset.
+    #[inline(never)]
+    fn look_at_host(&mut self, engines: u32) -> Result<(), Failure> {
         let mut tries = 0;
         let devices = loop {
             match Devices::read(self.window, self.going) {
@@ -230,6 +270,10 @@ impl<B: Board> Step<'_, '_, B> {
         };
         let engine = devices.graphics_engine()?;
         self.going.tell(format_args!("taken: {engine}"));
+        let wanted = devices.resets_on_runlist_of(&engine)?;
+        if engines & wanted != wanted {
+            return Err(Failure::NeighboursOff(engines, wanted));
+        }
         self.window.may_use_runlist(&engine);
         let (values, second) = self.look_at_runlist(&engine)?;
         let host = Host::new(engine, values, second, None)?;
@@ -299,7 +343,9 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(result)
     }
 
-    /// Change some bits of a register, and see that it is so.
+    /// Change some bits of a register. What it reads then is only told: a refused
+    /// write leaves an error flag, and an engine in a wrong state shows in the
+    /// waits, the image and the marks.
     fn change(&mut self, register: Register, clear: u32, set: u32) -> Result<(), Failure> {
         let (old, new) = self.again(|window| window.change(register, clear, set))?;
         self.going.tell(format_args!(
@@ -307,13 +353,15 @@ impl<B: Board> Step<'_, '_, B> {
             register.name(),
             register.offset()
         ));
-        self.see(register, clear | set, set)
+        self.notice(register, clear | set, set)
     }
 
     /// Look after the PMU if it is time. For the lists, whose entries are
     /// faster than a look.
     fn serve_if_due(&mut self) -> Result<(), Failure> {
         if self.going.since(self.own.served_at) >= SERVE_US {
+            // What is there now is of the list, and not of a PMU that is closed.
+            self.pmu.settle(self.window, self.going)?;
             self.serve()?;
             self.going.check()?;
             self.own.served_at = self.going.board.now();
@@ -351,6 +399,14 @@ impl<B: Board> Step<'_, '_, B> {
         self.pmu.settle(self.window, self.going)
     }
 
+    fn tell_mirrored(&mut self, register: Register, value: u32) {
+        self.going.tell(format_args!(
+            "{} at {:#08x}: now {value:#010x}",
+            register.name(),
+            register.offset()
+        ));
+    }
+
     /// The first writes: what the engine must know once after its reset.
     #[inline(never)]
     pub(super) fn prepare_engine(&mut self, parts: &Parts) -> Result<(), Failure> {
@@ -370,12 +426,24 @@ impl<B: Board> Step<'_, '_, B> {
                 }
             }
             let (register, value) = self.again(|window| window.mirror(setting))?;
-            self.going.tell(format_args!(
-                "{} at {:#08x}: now {value:#010x}",
-                register.name(),
-                register.offset()
-            ));
+            self.tell_mirrored(register, value);
         }
+        let unit = self.own.memory_unit;
+        let [write, read] = unit.debug_pages;
+        for (register, page) in [
+            (regs::GPCS_DEBUG_WRITE, write),
+            (regs::GPCS_DEBUG_READ, read),
+        ] {
+            self.window.mirror_page(register, page)?;
+            self.was_put(register, page.value())?;
+            self.tell_mirrored(register, page.value());
+        }
+        let register = regs::GPCS_SLICES;
+        // The look has filled it in, or ended the step.
+        let slices = unit.slices.ok_or(Failure::NotListed(register))?;
+        self.window.mirror_slices(slices)?;
+        self.was_put(register, slices)?;
+        self.tell_mirrored(register, slices);
         self.put(regs::FECS_EVENTS_ON, regs::FECS_EVENTS)?;
         self.write_parts(parts)?;
         self.until_idle(regs::GR_BUSY)?;
@@ -530,7 +598,7 @@ impl<B: Board> Step<'_, '_, B> {
         };
         let value = self.read(register)?;
         self.own.open = None;
-        let error = self.read(regs::FECS_ERROR_SEEN)?;
+        let error = self.ask_patiently(regs::FECS_ERROR_SEEN)?;
         if value & method.refused != 0 || value & method.done == 0 {
             return Err(Failure::FecsRefused(method.name, value, error));
         }
@@ -544,6 +612,16 @@ impl<B: Board> Step<'_, '_, B> {
         ));
         self.engine_is_well()?;
         Ok(took)
+    }
+
+    /// The one bit of an instance block that may change once FECS has it.
+    pub(super) fn tell_kind(&mut self, blocks: &[(&str, bool)]) {
+        for (name, _) in blocks.iter().filter(|(_, is_set)| *is_set) {
+            self.going.tell(format_args!(
+                "NOTE: in the instance block of {name} the bit for the kind of its saved state is \
+                 set. The chip did that"
+            ));
+        }
     }
 
     /// The last answer of FECS after a failure, for the log.
@@ -571,10 +649,16 @@ impl<B: Board> Step<'_, '_, B> {
     pub(super) fn engine_is_well(&mut self) -> Result<(), Failure> {
         // A flag from before says that a write was refused.
         self.pmu.settle(self.window, self.going)?;
+        // NVIDIA's driver looks at this word only when an event or a refused
+        // method asks for it. By itself it is no error.
+        let register = regs::FECS_ERROR_SEEN;
+        if let Some(value) = self.ask_patiently(register)?.filter(|value| *value != 0) {
+            self.going
+                .tell(format_args!("NOTE: {}", Explained(register, value)));
+        }
         for (register, errors) in [
             (regs::GR_INTERRUPTS, regs::GRAPHICS_ERRORS),
-            (regs::FECS_INTERRUPTS, !regs::FECS_CORRECTED),
-            (regs::FECS_ERROR_SEEN, u32::MAX),
+            (regs::FECS_INTERRUPTS, FECS_EVENT_ERRORS),
         ] {
             let value = self.read(register)?;
             if value & errors != 0 {
@@ -839,7 +923,7 @@ impl<B: Board> Step<'_, '_, B> {
         }
         self.serve()?;
         self.put(regs::FECS_NO_CONTEXT, 0)?;
-        self.becomes(regs::FECS_NO_CONTEXT, u32::MAX, 0)?;
+        self.notice(regs::FECS_NO_CONTEXT, u32::MAX, 0)?;
 
         let before = self.roots_before();
         let inside = inside(self.going.board)?;
@@ -852,8 +936,10 @@ impl<B: Board> Step<'_, '_, B> {
         let memory = saved
             .copy(outside, |piece| board.clean_and_invalidate(piece))
             .map_err(Failure::ContextMemory)?;
+        let [first, _] = memory.kinds_set();
         self.memory = Some(memory);
         self.serve()?;
+        self.tell_kind(&[("the first context", first)]);
         self.going.tell(format_args!(
             "the channel has its copy of the image. All checked in memory"
         ));

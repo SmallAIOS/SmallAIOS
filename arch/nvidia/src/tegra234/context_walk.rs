@@ -377,21 +377,36 @@ impl All {
         Ok(())
     }
 
+    /// Bit 3 of word 132 of both instance blocks, where the chip may have set it
+    /// by now. It says how the engine's state was saved, so it is not ours once
+    /// FECS has the block. Before that it must be 0.
+    fn kinds(&self, when: When) -> [u32; 2] {
+        let kind = |piece: &Piece, is_theirs| match piece.view().word(528) {
+            Some(word) if is_theirs => word / 8 % 2 * 8,
+            _ => 0,
+        };
+        [
+            kind(&self.pieces.block, when != When::Fresh),
+            kind(&self.pieces.instance, matches!(when, When::Ended(_))),
+        ]
+    }
+
     /// Both instance blocks, the channel's own page and the runlist: what is
     /// found by its address in memory.
     fn look_at_blocks(&self, when: When) -> Result<(), Wrong> {
         let pieces = &self.pieces;
         let [first, channel] = self.roots();
-        // The header at 128 MiB. Bit 2: the GPU's own address.
-        let context = [(528, 134_217_728 + 4)];
-        let block = |root| {
+        let block = |root, kind| {
+            // The header at 128 MiB. Bit 2: the GPU's own address.
+            let context = [(528, 134_217_728 + 4 + kind)];
             let spaces = space_words(root);
             let (head, rest) = (spaces.into_iter().take(3), spaces.into_iter().skip(3));
             (head.chain(context), rest)
         };
+        let [kind_of_first, kind_of_channel] = self.kinds(when);
         // Before word 128 FECS and the host keep their own.
         let after = |fresh: bool| if fresh { 0 } else { 512 };
-        let (head, rest) = block(first);
+        let (head, rest) = block(first, kind_of_first);
         let start = after(when == When::Fresh);
         words(&pieces.block, NAMES[0], start, head.chain(rest))?;
 
@@ -415,7 +430,7 @@ impl All {
         ];
         // The method buffer of step 6, 2 MiB into BAR2.
         let method_buffer = [(544, 2_097_152)];
-        let (head, rest) = block(channel);
+        let (head, rest) = block(channel, kind_of_channel);
         let all = host
             .into_iter()
             .chain(head)
@@ -452,7 +467,8 @@ impl All {
     fn look_at_headers(&self, when: When, sets: &[Shown; 2]) -> Result<(), Wrong> {
         let pieces = &self.pieces;
         let blocks = [&pieces.block, &pieces.instance];
-        for (set, (shown, block)) in sets.iter().zip(blocks).enumerate() {
+        let blocks = blocks.into_iter().zip(self.kinds(when));
+        for (set, (shown, (block, kind))) in sets.iter().zip(blocks).enumerate() {
             // The high half of the image's address is before its low half.
             let long = |view: View<'_>, low: usize, high: usize| {
                 let word = |at| view.word(at).map(u64::from);
@@ -463,7 +479,8 @@ impl All {
                 other => Err(Wrong::Lead(what, other.unwrap_or(0))),
             };
             let header = &pieces.headers[set];
-            let place = long(block.view(), 528, 532).and_then(|p| p.checked_sub(4));
+            let place =
+                long(block.view(), 528, 532).and_then(|p| p.checked_sub(4 + u64::from(kind)));
             must_lead("instance block", place, header)?;
             // FECS uses it once it knows the instance block, and may keep
             // something in there.
@@ -960,6 +977,11 @@ impl CheckedChannel {
     /// The root of the channel's tables.
     pub(super) const fn root(&self) -> u64 {
         self.all.channel.address()
+    }
+
+    /// Whether the chip has set the bit of [`All::kinds`], in both blocks.
+    pub(super) fn kinds_set(&self) -> [bool; 2] {
+        self.all.kinds(When::Ended(0)).map(|kind| kind != 0)
     }
 
     /// In how many words the channel's image is another one than the first by

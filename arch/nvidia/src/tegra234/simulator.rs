@@ -171,6 +171,8 @@ pub struct Chip {
     pub at_step_7: Option<Box<dyn FnOnce(&mut Chip)>>,
     /// Another treatment of a message, from step 6 on.
     pub treat_in_step_6: Option<(u32, u32, Treatment)>,
+    /// Microseconds for an access to a register.
+    pub access_takes: u64,
     /// Microseconds for a line on serial. Only counted with step 5, whose
     /// lines come while a program waits. The steps before print up to four
     /// between two looks at the temperature.
@@ -458,6 +460,7 @@ impl Chip {
                 self.gsp.as_mut().unwrap().written_by_gpu(&strays);
             }
         }
+        self.time += self.access_takes - 1;
         self.times.push(self.time);
         if let Some((at, address)) = self.stray {
             if at == self.reads_and_writes {
@@ -796,6 +799,7 @@ impl Orin {
             is_step_7: false,
             at_step_7: None,
             treat_in_step_6: None,
+            access_takes: 1,
             line_takes: 0,
             gpc_rate_later: None,
             span: (0, 0),

@@ -770,15 +770,15 @@ context_save=("${context_lists[@]}" 'list 28 is written after' "${next}write lis
     "test. writes of the first context's lists: $context_writes\$")
 context_c2=("${context_save[@]}" 'FECS has saved the first image: all five marks are there'
     'the channel has its copy of the image. All checked in memory'
-    'the GPU has the list of the graphics engine, found the image at 0x' "${next}ring the doorbell 0xbb0090. Commands C1"
-    'mark C1 is there after' "${next}ring the doorbell 0xbb0090. Commands C2")
+    'the GPU has the list of the graphics engine, found the image at 0x' "${next}ring the doorbell 0xbb0090. Commands C1: the host leaves a mark"
+    'mark C1 is there after' "${next}ring the doorbell 0xbb0090. Commands C2: select the compute class")
 context_stop=("${context_c2[@]}" 'mark C2 is there after')
 expect context-good "${context_stop[@]}" 'the memory of step 6 is as it was' "the context's memory is as it must be" \
     'it has read 2 entries of its ring' 'the 4 MiB behind the memory of the context are unchanged' \
     'THE COMPUTE CONTEXT WORKS: both marks are there' 'guard bands unchanged' \
     'GPU step 7 of 7 done' 'Now the GPU is watched for 12 s' \
     'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
-    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|probe|ERROR FLAGS'
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" '!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|probe|ERROR FLAGS|Going on|still busy|does not answer'
 expect context-case-2 'Step 6 will be: case 2' 'NOTE: step 7 follows only case 1 of step 6: step limit 6 instead of 7' \
     'GPU step 6 of 6 done' "${cut_after[@]}" '!GPU step 7'
 expect context-probe 'Step 6 will be: case 1' 'NOTE: the probe comes only when step 6 is the last one. It will be left out' 'GPU step 7 of 7 done' "${cut_after[@]}" \
@@ -804,6 +804,9 @@ context_fails ready 'mark C2 did not come in 1000 ms' "${context_c2[@]}"
 context_fails class 'the GPU reports .*0x400100.*' "${context_c2[@]}"
 # From the first change on. The temperature is read once a second.
 context_fails hot  'told to stop: the chip is too hot' "${context_look[@]}" "${next}write 0x400614"
+# What the marks mean is told only if one of them is the reason.
+expect context-ready 'so the channel runs. The compute context was not loaded'
+expect context-hot '!so the channel|so commands'
 context_fails stuck 'the channel did not leave in' "${context_stop[@]}"
 expect context-guard "${context_c2[@]}" 'changed a byte at 0x' 'a guard band has changed' "$cut" \
     "Switching off: a write outside the GPU's memory" 'PSCI SYSTEM_OFF' '\[host\] switched-off' "$never" \

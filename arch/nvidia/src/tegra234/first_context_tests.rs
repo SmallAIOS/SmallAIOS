@@ -219,8 +219,11 @@ fn to_ports(ports: [u32; 3], all: impl Iterator<Item = (u32, [u32; 2], bool)>) -
 
 #[test]
 fn a_good_run_writes_exactly_this() {
-    let result = go(|_| {});
+    let mut region_at = 0;
+    let result = go(|board| region_at = board.region.as_ref().unwrap().base());
     passed_with(&result, "Error words not seen: 0. No kernel ran");
+    has_not(&result.0, "Going on");
+    has_not(&result.0, "still busy");
     let board = result.0;
     let writes = writes(&step_7(&board));
 
@@ -304,8 +307,10 @@ fn a_good_run_writes_exactly_this() {
             (0x41_8894, 0),
             (0x41_88b0, 0),
         ],
-        // Where the debug pages of step 3 are.
-        writes[5..7].to_vec(),
+        // The second and third page of the region, which step 3 gave the hub.
+        [(0x41_88b4, 1), (0x41_88b8, 2)]
+            .map(|(register, page)| (register, ((region_at >> 12) as u32 + page) << 4 | 3))
+            .to_vec(),
         vec![(0x41_88ac, 4), (0x40_9c24, 0x7f_0003)],
         units([0x33f, 0x003d_07eb, 0x0030_03d2, 0x6f0]),
         forget(roots[0]).to_vec(),
@@ -463,7 +468,7 @@ fn a_limit_of_6_makes_no_context() {
 #[test]
 fn a_chip_that_is_not_ours_is_left_alone() {
     type Change = fn(&mut Chip);
-    let cases: [(Change, &str); 22] = [
+    let cases: [(Change, &str); 28] = [
         (
             |chip| chip.engine.as_mut().unwrap().set(0x2_2430, 1),
             "the chip has 1 GPCs with 4 TPCs each, wanted 8 TPCs in all",
@@ -511,6 +516,33 @@ fn a_chip_that_is_not_ours_is_left_alone() {
         (
             |chip| values(chip, 0x600, 0x5020_01c2),
             "the graphics engine",
+        ),
+        // Each engine beside it on its runlist: 12, 6 and 7 are the resets.
+        (
+            |chip| values(chip, 0x600, 0x5020_1000),
+            "an engine on the graphics engine's runlist is in reset: 0x000600 reads 0x50201000, \
+             wanted 0x10c0 of it",
+        ),
+        (
+            |chip| values(chip, 0x600, 0x5020_1142),
+            "wanted 0x10c0 of it",
+        ),
+        (
+            |chip| values(chip, 0x600, 0x5020_1182),
+            "wanted 0x10c0 of it",
+        ),
+        // Memory that is not ours.
+        (
+            |chip| values(chip, 0x10_0cc8, 0x1234_5673),
+            "debug page for writes at 0x100cc8 reads 0x12345673 after a write, wanted 0x",
+        ),
+        (
+            |chip| values(chip, 0x10_0ccc, 0),
+            "debug page for reads at 0x100ccc reads 0x0 after a write, wanted 0x",
+        ),
+        (
+            |chip| values(chip, 0x10_0ccc, 0x0800_0003),
+            "debug page for reads at 0x100ccc reads 0x8000003 after a write, wanted 0x",
         ),
         (
             |chip| values(chip, L0 + 0x8c, 0x8000),
@@ -564,6 +596,11 @@ fn what_our_board_said_is_no_error() {
     passed_with(
         &engine(|engine| engine.set(0x40_9100, 0x40)),
         "FECS core at 0x409100: 0x40. NOTE: not as in step 5. It runs",
+    );
+    // A bit that has no name.
+    passed_with(
+        &engine(|engine| engine.set(0x40_9c18, 1 << 2)),
+        "NOTE: 0x409c18 FECS interrupts for the host: 0x00000004",
     );
     // All that may have been there before.
     passed_with(
@@ -653,9 +690,9 @@ fn fecs_and_the_bind() {
         "says at last: 0x409800 FECS ready word: 0x0007d510",
     );
 
-    // Done, and an error all the same.
+    // Done, and a word that only counts with an event or a refusal.
     let result = engine(|engine| engine.error = 9);
-    failed(&result, &format!("{BIND}the GPU reports a fault: 0x409818"));
+    passed_with(&result, "NOTE: 0x409818 FECS error word: 0x00000009");
     passed(&engine(|engine| engine.bind.after = 1_900_000));
 }
 
@@ -842,20 +879,31 @@ fn a_refused_write_ends_it() {
     });
 }
 
-/// What was changed must read back so.
+/// Settings whose bits nobody has seen stick: told, and no more.
+#[test]
+fn a_setting_that_reads_back_otherwise_ends_nothing() {
+    let cases = [
+        (0x41_9bd8, 0x100, 0x700),
+        (0x41_9ba4, 0x1000, 0x1800),
+        (0x40_0080, 0x800, 0x800),
+        (0x41_9c04, 0x2000, 0x2000),
+        (0x41_980c, 0x10, 0x10),
+        (0x41_be08, 4, 4),
+        (0x40_64c0, 0x8000_0000, 0x8000_0000),
+        (0x40_9b00, 1, 0xffff_ffff_u32),
+    ];
+    each_of(&cases, |(register, bits, mask)| {
+        let result = host(move |host| host.stays = vec![(register, bits)]);
+        passed_with(&result, &format!("at {register:#08x} reads 0x"));
+        has(&result.0, &format!("in the bits {mask:#x}. Going on"));
+    });
+}
+
+/// What the waits or the channel need must read back so.
 #[test]
 fn what_is_not_kept_ends_it() {
     let cases = [
-        (0x41_9bd8, 0x100, ENGINE),
-        (0x41_9ba4, 0x1000, ENGINE),
-        (0x40_0080, 0x800, ENGINE),
-        (0x41_9c04, 0x2000, ENGINE),
         (0x40_9800, 0x10, BIND),
-        (0x40_0088, 0x800_0000, STATE),
-        (0x41_980c, 0x10, STATE),
-        (0x41_be08, 4, STATE),
-        (0x40_64c0, 0x8000_0000, STATE),
-        (0x40_9b00, 1, SAVE),
         (L0 + 0x300, 0x8000_0000, CHANNEL),
         (L0 + 0x28, 1, CHANNEL),
     ];
@@ -866,8 +914,8 @@ fn what_is_not_kept_ends_it() {
     });
 }
 
-const C1: &str = "with the first commands, the compute class: ";
-const C2: &str = "with the second commands, a mark when the engine is idle: ";
+const C1: &str = "with the first commands, the host's own mark: ";
+const C2: &str = "with the second commands, the compute class and a mark: ";
 const CHECKS: &str = "with the looks after both marks: ";
 const LAST: &str = "with the last looks: ";
 
@@ -877,7 +925,7 @@ fn the_two_marks() {
     failed(&result, &format!("{C1}mark C1 did not come in 1000 ms"));
     has(
         &result.0,
-        "so commands were fetched. The context was not loaded, or the class is refused",
+        "so commands were fetched, but the host left no mark. The compute class is not asked for",
     );
     has(&result.0, "stopped after ");
     has(
@@ -888,7 +936,8 @@ fn the_two_marks() {
     failed(&result, &format!("{C2}mark C2 did not come in 1000 ms"));
     has(
         &result.0,
-        "so the channel runs. The compute context was not loaded, or the engine hangs",
+        "so the channel runs. The compute context was not loaded, the class is refused, or the \
+         engine hangs",
     );
     for (which, why) in [(0, C1), (1, C2)] {
         let result = host(move |host| host.marks[which].1 = 1 << 9);
@@ -982,6 +1031,68 @@ fn new_error_words_take_the_pass_away() {
     failed(
         &result,
         &format!("{CHECKS}the GPU reports a fault: 0x409c18"),
+    );
+}
+
+/// Whatever the hub says about the slices now, the GPCs get a real count.
+#[test]
+fn the_cache_slices() {
+    let slices = |board: &Orin| {
+        let writes = writes(&step_7(board));
+        writes.iter().find(|(o, _)| *o == 0x41_88ac).unwrap().1
+    };
+    let result = host(|host| host.values = vec![(0x10_0ec0, NO)]);
+    passed_with(&result, "NOTE: taken from step 3: 0x100ec0 ");
+    assert_eq!(slices(&result.0), 4);
+    let result = host(|host| host.values = vec![(0x10_0ec0, 0x4100_1402)]);
+    passed_with(&result, "0x41001402. NOTE: not as in step 3");
+    assert_eq!(slices(&result.0), 0x4100_1402);
+    // Neither then nor now.
+    let result = go(|board| board.chip.borrow_mut().values.push((0x10_0ec0, NO)));
+    failed(
+        &result,
+        &format!("{LOOK}memory unit's count of cache slices at 0x100ec0 does not answer"),
+    );
+    wrote_nothing(&result.0);
+}
+
+/// FECS may say in either instance block how it saved the state.
+#[test]
+fn the_kind_of_the_saved_state_is_no_stray() {
+    let note = |name| format!("NOTE: in the instance block of {name} the bit for the kind");
+    let result = engine(|engine| engine.sets_kind = true);
+    passed_with(&result, &note("the first context"));
+    has_not(&result.0, &note("the channel"));
+    let stray = |bits| host(move |host| host.strays = vec![(1, 650, Place::Instance, 0x210, bits)]);
+    let result = stray(8);
+    passed_with(&result, &note("the channel"));
+    has_not(&result.0, &note("the first context"));
+    failed(
+        &stray(0x10),
+        &format!("{LAST}the memory of the context is not right: "),
+    );
+}
+
+/// Mark C2 has said that it was idle. The bit may say otherwise without a
+/// context.
+#[test]
+fn busy_after_the_second_mark_is_only_told() {
+    let result = host(|host| host.events = vec![(1, 650, 0x40_0700, 1)]);
+    passed_with(
+        &result,
+        "after mark C2: 0x400700 graphics engine status: 0x",
+    );
+    has(&result.0, "NOTE: still busy 5");
+    has(&result.0, "0x40060c graphics engine status word: ");
+    let result = host(|host| host.after_submit = vec![(0x40_0700, NO)]);
+    passed_with(&result, "at 0x400700 does not answer");
+    // An event in this wait still counts.
+    let result = host(|host| {
+        host.events = vec![(1, 650, 0x40_0700, 1), (1, 200_000, 0x40_0100, 1 << 21)];
+    });
+    failed(
+        &result,
+        &format!("{CHECKS}the GPU reports a fault: 0x400100"),
     );
 }
 
@@ -1081,11 +1192,10 @@ fn read_in_step_7(board: &Orin) -> Vec<u32> {
 
 /// Those that step 7 reads before its first write, and that it cannot do
 /// without: without an answer nothing is changed.
-const FIRST: [u32; 28] = [
+const FIRST: [u32; 25] = [
     0x40_0700, 0x40_9800, 0x40_0100, 0x40_9818, 0x40_9b00, 0x40_9c18, 0x40_9100, 0x41_a100, 0x600,
-    0x2_2430, 0x2_2434, 0x50_0c30, 0x50_0c34, 0x10_0c80, 0x10_0cc4, 0x10_0cc8, 0x10_0ccc,
-    0x10_0ec0, 0x40_4170, 0x40_0088, 0x40_0080, 0x40_64c0, 0x41_980c, 0x41_be08, 0x41_9bd8,
-    0x41_9ba4, 0x41_9c04, 0x50_4728,
+    0x2_2430, 0x2_2434, 0x50_0c30, 0x50_0c34, 0x10_0c80, 0x10_0cc4, 0x40_4170, 0x40_0088,
+    0x40_0080, 0x40_64c0, 0x41_980c, 0x41_be08, 0x41_9bd8, 0x41_9ba4, 0x41_9c04, 0x50_4728,
 ];
 const FIRST_MORE: [u32; 9] = [
     0x50_472c,
@@ -1116,7 +1226,7 @@ fn only_these_registers_must_answer() {
         assert!(all.contains(needed), "{needed:#x}");
     }
     let may_be_silent = all.iter().filter(|o| !is_needed(o)).count();
-    assert_eq!(may_be_silent, 46, "{all:x?}");
+    assert_eq!(may_be_silent, 49, "{all:x?}");
     let both: Vec<_> = all.iter().flat_map(|o| [(*o, false), (*o, true)]).collect();
     each_of(&both, |(offset, refuses)| {
         let result = host(move |host| {
@@ -1162,6 +1272,7 @@ fn a_register_that_falls_silent() {
     let may_be_silent = [
         0x40_9614,
         0x41_a614,
+        0x40_9b00,
         0x41_980c,
         0x41_be08,
         0x40_64c0,
@@ -1257,6 +1368,22 @@ fn one_error_answer_ends_nothing_without_a_name() {
     assert_eq!(ended, [], "{ended:x?}");
 }
 
+/// When this line came, the last time: step 6 says some of it, too.
+fn begins(board: &Orin, wanted: &str) -> u64 {
+    let chip = board.chip.borrow();
+    let (mut accesses, mut found) = (0, None);
+    for event in &chip.events {
+        match event {
+            Read(_) | Wrote(..) => accesses += 1,
+            Said(line) | Announced(line) if line.starts_with(wanted) => {
+                found = Some(chip.times[accesses]);
+            }
+            _ => {}
+        }
+    }
+    found.unwrap_or_else(|| panic!("no '{wanted}'"))
+}
+
 #[test]
 fn it_stops_when_told() {
     let slow = |chip: &mut Chip| {
@@ -1268,21 +1395,7 @@ fn it_stops_when_told() {
         engine.save.after = 300_000;
     };
     let (good, _) = with(slow);
-    let begins = |wanted: &str| {
-        let chip = good.chip.borrow();
-        let (mut accesses, mut found) = (0, None);
-        for event in &chip.events {
-            match event {
-                Read(_) | Wrote(..) => accesses += 1,
-                Said(line) | Announced(line) if line.starts_with(wanted) => {
-                    // Step 6 says some of it, too.
-                    found = Some(chip.times[accesses]);
-                }
-                _ => {}
-            }
-        }
-        found.unwrap_or_else(|| panic!("no '{wanted}'"))
-    };
+    let begins = |wanted: &str| begins(&good, wanted);
     let cases = [
         ("GPU step 7: ", LOOK),
         ("write 0x400614", ENGINE),
@@ -1301,6 +1414,12 @@ fn it_stops_when_told() {
             board.stop_at = Some((time, Reason::TooHot));
         });
         failed(&result, &format!("{part}told to stop: the chip is too hot"));
+        // The marks did not get their time, so they say nothing.
+        has_not(&result.0, "so the channel");
+        has_not(&result.0, "so commands");
+        if [C1, C2].contains(&part) {
+            has(&result.0, "mark C2: 0x");
+        }
     });
     // The limit of the whole step.
     let from = begins("GPU step 7: ");
@@ -1314,15 +1433,56 @@ fn it_stops_when_told() {
 
 /// How old the PMU's program is when step 7 begins.
 fn age() -> u64 {
-    let (board, _) = go(|_| {});
+    age_in(&go(|_| {}).0)
+}
+
+fn age_in(board: &Orin) -> u64 {
     let events = board.events();
     let access = |e: &&Event| matches!(e, Read(_) | Wrote(..));
     let all = events.iter().filter(access).count();
-    let in_7 = step_7(&board).iter().filter(access).count();
+    let in_7 = step_7(board).iter().filter(access).count();
     let mut accesses = events.iter().filter(access);
     let start = accesses.position(|e| *e == Wrote(0x10_b388, 1));
     let chip = board.chip.borrow();
     chip.times[all - in_7] - chip.times[start.unwrap()]
+}
+
+/// A write of a list that is refused leaves the same flag as a PMU that does not
+/// answer. It must not be cleared under that name.
+#[test]
+fn a_refused_write_is_not_taken_for_the_pmu() {
+    let first = {
+        let lists = ContextLists::parse(our_files()[0].1).unwrap();
+        lists.registers.get(0).unwrap().address()
+    };
+    // The PMU is silent when it is looked after right before the list, whose line
+    // takes 27 ms, and in the middle of a slow list, after the refused write.
+    for (takes, list, after, refused, part) in [
+        (1, "write list 7 ", -27_020, 0x40_4488, METHODS),
+        (30, "write list 5 ", 3000, first, STATE),
+    ] {
+        let slow = move |chip: &mut Chip| chip.access_takes = takes;
+        let (good, _) = with(slow);
+        let base = begins(&good, "GPU step 7: ");
+        let from = age_in(&good) + begins(&good, list) - base;
+        let silent = move |chip: &mut Chip| {
+            slow(chip);
+            chip.pmu.as_mut().unwrap().silent_from = from.saturating_add_signed(after);
+        };
+        // The PMU alone is no failure of the list.
+        let alone = with(silent);
+        has(&alone.0, "list 7 is written after ");
+        has(&alone.0, "NOTE: the PMU was closed when we asked it");
+        let result = with(move |chip| {
+            silent(chip);
+            chip.copy.as_mut().unwrap().refuse = vec![refused];
+        });
+        failed(
+            &result,
+            &format!("{part}the GPU refused an access or had an error"),
+        );
+        has(&result.0, "it was writing list ");
+    }
 }
 
 #[test]

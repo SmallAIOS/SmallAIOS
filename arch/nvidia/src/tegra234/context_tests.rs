@@ -649,6 +649,12 @@ fn every_changed_word_is_found_before_the_first_use() {
     with_context(|context, at, outside| {
         let look = || context.look(outside, no_clean);
         assert_eq!(look(), Ok(()));
+        for block in [at[BLOCK], at[INSTANCE]] {
+            // The one bit that may change later.
+            poke(block + 0x210, 0x0800_000c);
+            assert!(look().is_err());
+            poke(block + 0x210, 0x0800_0004);
+        }
         let mut words = Vec::new();
         for piece in [BLOCK, INSTANCE, RUNLIST, RING, HEADERS, HEADERS + 1] {
             words.extend(
@@ -982,6 +988,21 @@ fn strays_after_the_copy_are_found() {
         }
         let look = |launches| channel.look_again(launches, outside, no_clean);
         assert_eq!(look(0), Ok(()));
+        // The kind of the saved state is the chip's to say, in both blocks.
+        assert_eq!(channel.kinds_set(), [false; 2]);
+        for (number, piece) in [BLOCK, INSTANCE].into_iter().enumerate() {
+            poke(at[piece] + 0x210, 0x0800_000c);
+            assert_eq!(channel.kinds_set()[number], true);
+            assert_eq!(look(0), Ok(()));
+            // Before the submit nobody but FECS has had a block.
+            let before = channel.look_before_submit(outside, no_clean);
+            assert!(before.is_err());
+            for bit in (0..32).filter(|bit| *bit != 3) {
+                poke(at[piece] + 0x210, 0x0800_000c ^ 1 << bit);
+                assert!(look(0).is_err(), "bit {bit}");
+            }
+            poke(at[piece] + 0x210, 0x0800_0004);
+        }
         for fixed in [
             at[BLOCK] + 0x200,
             at[INSTANCE] + 0x210,

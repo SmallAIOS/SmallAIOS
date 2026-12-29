@@ -13,7 +13,7 @@
 
 use alloc::boxed::Box;
 
-use super::access::{answered, Window};
+use super::access::{answered, MemoryUnit, Window};
 use super::acr::{self, bring_out, look_for_strays, rest_change, tell_flags, Loaded};
 use super::channel_walk::CheckedChannel;
 use super::falcons;
@@ -53,6 +53,8 @@ pub(super) struct Known {
     /// The memory of step 6, whose channel is off. BAR2 still shows the method
     /// buffer.
     pub copied: Option<Box<CheckedChannel>>,
+    /// From step 3.
+    pub memory_unit: MemoryUnit,
 }
 
 #[inline(never)]
@@ -88,6 +90,7 @@ pub(super) fn start<B: Board>(
                 layout,
                 image_bytes,
                 copied: None,
+                memory_unit: gpu.memory_unit,
             },
         }),
         (Ok(_), Err((why, end))) => {

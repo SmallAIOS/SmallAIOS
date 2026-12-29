@@ -34,7 +34,8 @@ pub(super) trait Kind {
     type Memory: ChannelMemory;
     /// Whatever else the step remembers.
     type Own;
-    /// Whether a register that must answer is asked more than once.
+    /// Whether a register that must answer is asked more than once, and whether
+    /// a flag of the PMU's is cleared before the step goes on.
     const PATIENT: bool;
 }
 
@@ -158,9 +159,17 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
 
     /// Look after the PMU. At least every 100 ms.
     pub fn serve(&mut self) -> Result<(), Failure> {
-        if let Some(open) = self.pmu.attend(self.window, self.going)? {
+        let open = self.pmu.attend(self.window, self.going)?;
+        if let Some(open) = &open {
             self.closed_at = None;
-            return self.pmu.messages_if_any(self.window, self.going, &open);
+            self.pmu.messages_if_any(self.window, self.going, open)?;
+        }
+        if K::PATIENT && self.pmu.may_have_left_a_flag() {
+            // Now it is the PMU's. After the next write it could be that one's.
+            self.pmu.settle(self.window, self.going)?;
+        }
+        if open.is_some() {
+            return Ok(());
         }
         let now = self.going.board.now();
         let since = *self.closed_at.get_or_insert(now);

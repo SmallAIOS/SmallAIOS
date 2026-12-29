@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 
+use super::access::{answered, MemoryUnit};
 use super::acr::{bring_out, look_for_strays};
 use super::channel::What;
 use super::channel_run::{self, ChannelMemory, Kind, NO_MEMORY};
@@ -56,6 +57,8 @@ pub(super) struct Own {
     pub image_bytes: u32,
     /// The memory of step 6. BAR2 still shows its method buffer.
     pub copied: Box<channel_walk::CheckedChannel>,
+    /// What the GPCs get of the hub's memory unit.
+    pub memory_unit: MemoryUnit,
     /// Until FECS has saved the first image.
     pub context: Option<CheckedContext>,
     /// A method of FECS that got no answer.
@@ -90,6 +93,7 @@ pub(super) fn compute<B: Board>(
         layout,
         image_bytes,
         copied,
+        memory_unit,
     } = known;
     let mut window = window.for_step_7();
     going.tell(format_args!(
@@ -106,6 +110,7 @@ pub(super) fn compute<B: Board>(
         layout,
         image_bytes,
         copied,
+        memory_unit,
         context: None,
         open: None,
         unfinished: Unfinished::None,
@@ -142,6 +147,7 @@ pub(super) fn compute<B: Board>(
                 layout,
                 image_bytes,
                 copied: Some(copied),
+                memory_unit,
             },
         }),
         (Ok(()), Err((why, end))) => Err((why, end)),
@@ -189,13 +195,13 @@ impl<B: Board> Step<'_, '_, B> {
                 0,
                 Reached::MarkC1,
                 "C1",
-                "select the compute class, then leave a mark",
+                "the host leaves a mark: the channel is scheduled and its commands are read",
             ),
             (
                 1,
                 Reached::MarkC2,
                 "C2",
-                "wait until the engine is idle, then leave a mark",
+                "select the compute class, wait until the engine is idle, then leave a mark",
             ),
         ] {
             self.reached = reached;
@@ -215,7 +221,7 @@ impl<B: Board> Step<'_, '_, B> {
             self.tell(&[regs::FECS_NO_CONTEXT])?;
         }
         self.reached = Reached::Checks;
-        self.until_idle(regs::GR_BUSY)?;
+        self.tell_whether_idle()?;
         self.engine_is_well()?;
         self.new_error_words()?;
         self.tell(&[regs::GR_CLASS_ERROR, regs::FE_ERROR_INFO])?;
@@ -223,6 +229,39 @@ impl<B: Board> Step<'_, '_, B> {
         self.stop()?;
         self.reached = Reached::After;
         Ok(())
+    }
+
+    /// Mark C2 comes only once the engine was idle, so this proves nothing more.
+    /// And by NVIDIA's driver the bit can say "busy" for no reason when no
+    /// context is loaded, which may be so by now. So it is waited for, and what
+    /// it says is only told.
+    #[inline(never)]
+    fn tell_whether_idle(&mut self) -> Result<(), Failure> {
+        // From here on a flag is this register's.
+        self.pmu.settle(self.window, self.going)?;
+        let register = regs::GR_STATUS;
+        let (mut last, mut answer, mut errors) = (0, None, 0);
+        let ended = self.wait(regs::LIST_MS, |step| {
+            last = step.window.read_unjudged(register)?;
+            let value = answered(register, last).ok();
+            errors += u32::from(value.is_none());
+            answer = value.or(answer);
+            Ok(value.filter(|value| value & regs::GR_BUSY == 0).map(drop))
+        })?;
+        let Some(value) = answer else {
+            return self.silence(register, last);
+        };
+        self.forgive(register, errors)?;
+        if ended.found.is_some() {
+            return Ok(());
+        }
+        self.going.tell(format_args!(
+            "NOTE: still busy {} us after mark C2: {}. The mark says that it was idle",
+            ended.took,
+            Explained(register, value)
+        ));
+        let status = self.host()?.runlist(regs::ENGINE_STATUS);
+        self.tell(&[regs::GR_ENGINE_STATUS, status])
     }
 
     /// What ends the engine's work after a failure, as far as anything can.
@@ -367,6 +406,7 @@ impl<B: Board> Step<'_, '_, B> {
                     let _ = board.boundary();
                 })
                 .map_err(Failure::ContextMemory)?;
+            let [first, channel] = memory.kinds_set();
             let words = memory.words_written();
             let get = memory.read_up_to().unwrap_or(0);
             board.say(format_args!(
@@ -382,6 +422,7 @@ impl<B: Board> Step<'_, '_, B> {
                     ""
                 }
             ));
+            self.tell_kind(&[("the first context", first), ("the channel", channel)]);
         }
         Ok(())
     }

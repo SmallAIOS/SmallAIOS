@@ -159,6 +159,11 @@ impl Pmu {
         self.dirty |= count > 0;
     }
 
+    /// Whether one of them may have left a flag that nobody has looked at.
+    pub const fn may_have_left_a_flag(&self) -> bool {
+        self.dirty
+    }
+
     /// An error answer means "not now". The flags are looked at later.
     fn not_yet<T>(&mut self, result: Result<Option<T>, Failure>) -> Result<Option<T>, Failure> {
         match result {

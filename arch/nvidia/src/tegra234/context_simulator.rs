@@ -104,6 +104,8 @@ pub struct Engine {
     pub leaves_out: Vec<usize>,
     pub is_empty: bool,
     pub goes_beyond: bool,
+    /// It says in the first instance block what kind of state it has saved.
+    pub sets_kind: bool,
     /// Marks that are there before it saves.
     pub early_marks: usize,
     /// Changes of the first context's memory once it has answered the save, by
@@ -128,6 +130,7 @@ pub struct Engine {
 /// What FECS finds from the instance block.
 #[derive(Debug, Clone, Copy)]
 struct First {
+    block: u64,
     root: u64,
     image: u64,
 }
@@ -157,6 +160,7 @@ impl Engine {
             leaves_out: Vec::new(),
             is_empty: false,
             goes_beyond: false,
+            sets_kind: false,
             early_marks: 0,
             strays: Vec::new(),
             registers: Vec::new(),
@@ -214,6 +218,10 @@ impl Engine {
         }
         if self.goes_beyond {
             copy.write_word(first.image + 0x7_d500, 5);
+        }
+        if self.sets_kind {
+            let word = copy.word(first.block + 0x210);
+            copy.write_word(first.block + 0x210, word | 8);
         }
         for (place, bits) in &self.strays {
             let (memory, _) = copy.walk(first.root, *place).unwrap();
@@ -403,5 +411,5 @@ fn find(block: u64, copy: &mut Copy) -> First {
         copy.guarded.push((image + 128, 4096 - 128));
         copy.guarded.extend([(block, 4096), (root, 4096)]);
     }
-    First { root, image }
+    First { block, root, image }
 }

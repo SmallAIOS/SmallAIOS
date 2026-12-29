@@ -245,6 +245,9 @@ pub enum Failure {
     ImageSize(u32),
     /// The graphics engine is in reset: the engines as they are.
     GraphicsOff(u32),
+    /// Others on the graphics engine's runlist are in reset: the engines as they
+    /// are, and the bits that must be set.
+    NeighboursOff(u32, u32),
     /// Why step 6 finds no copy engine in the device table.
     NoCopyEngine(&'static str),
     /// Something of the runlist or its engine is not as it must be.
@@ -283,7 +286,7 @@ pub enum Failure {
     /// it: region, entry, last status.
     ListHung(u32, usize, Option<u32>),
     /// What FECS was asked for, its answer, and its error word.
-    FecsRefused(&'static str, u32, u32),
+    FecsRefused(&'static str, u32, Option<u32>),
     /// The same without an answer.
     FecsSilent(&'static str, Option<u32>, Option<u32>),
 }
@@ -578,6 +581,12 @@ impl fmt::Display for Failure {
                  {value:#x}. Nothing was written there",
                 regs::ENGINES_SWITCH.offset()
             ),
+            Self::NeighboursOff(value, wanted) => write!(
+                f,
+                "an engine on the graphics engine's runlist is in reset: {:#08x} reads {value:#x}, \
+                 wanted {wanted:#x} of it. The host would stop before the first command",
+                regs::ENGINES_SEEN.offset()
+            ),
             Self::NoCopyEngine(why) => write!(
                 f,
                 "no copy engine that this step can use: {why}. See the device table above"
@@ -653,10 +662,13 @@ impl fmt::Display for Failure {
                 )?;
                 status(f, last)
             }
-            Self::FecsRefused(what, answer, error) => write!(
-                f,
-                "FECS refused to {what}: its answer is {answer:#x}, its error word {error:#x}"
-            ),
+            Self::FecsRefused(what, answer, error) => {
+                write!(
+                    f,
+                    "FECS refused to {what}: its answer is {answer:#x}, its error word "
+                )?;
+                status(f, error)
+            }
             Self::FecsSilent(what, last, error) => {
                 write!(
                     f,

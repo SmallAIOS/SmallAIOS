@@ -54,8 +54,8 @@ impl Reached {
             Self::Save => "with FECS's save of the first context, or its copy",
             Self::Channel => "with the setup of channel and runlist",
             Self::Submit | Self::Submitted => "with the submit of the channel",
-            Self::MarkC1 => "with the first commands, the compute class",
-            Self::MarkC2 => "with the second commands, a mark when the engine is idle",
+            Self::MarkC1 => "with the first commands, the host's own mark",
+            Self::MarkC2 => "with the second commands, the compute class and a mark",
             Self::Checks => "with the looks after both marks",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
@@ -184,7 +184,7 @@ impl<B: Board> Step<'_, '_, B> {
         }
         self.host = host;
         self.group("memory faults", Some, FAULT);
-        self.marks();
+        self.marks(why);
         show_pmu(self.window, self.going.board, Some(self.pmu));
         show_memory(self.going.board, self.pmu);
     }
@@ -261,8 +261,9 @@ impl<B: Board> Step<'_, '_, B> {
         ));
     }
 
-    /// The marks, as far as they are there now, and what that means.
-    fn marks(&mut self) {
+    /// The marks, as far as they are there now. And what that means, if the step
+    /// has ended because of them or of an event.
+    fn marks(&mut self, why: Failure) {
         let Some(memory) = &self.memory else {
             return;
         };
@@ -286,6 +287,16 @@ impl<B: Board> Step<'_, '_, B> {
             ));
             let _ = board.boundary();
         }
+        if !matches!(
+            why,
+            Failure::NoMark(..)
+                | Failure::LateMark(..)
+                | Failure::WrongMark(..)
+                | Failure::Event(..)
+        ) {
+            // Told to stop, or something else: the marks did not get their time.
+            return;
+        }
         let get = memory.read_up_to().unwrap_or(0);
         let text = match (self.reached, there) {
             (Reached::MarkC1, [true, _]) | (Reached::MarkC2, [_, true]) => {
@@ -293,10 +304,12 @@ impl<B: Board> Step<'_, '_, B> {
             }
             (Reached::MarkC1, _) if get == 0 => "so the channel never ran",
             (Reached::MarkC1, _) => {
-                "so commands were fetched. The context was not loaded, or the class is refused"
+                "so commands were fetched, but the host left no mark. The compute class is not \
+                 asked for there yet"
             }
             (Reached::MarkC2, _) => {
-                "so the channel runs. The compute context was not loaded, or the engine hangs"
+                "so the channel runs. The compute context was not loaded, the class is refused, or \
+                 the engine hangs"
             }
             _ => return,
         };

@@ -859,7 +859,10 @@ fn nothing_quiet_gets_past_the_list() {
             }
             if write {
                 assert_eq!(window.write_quietly(register, 0), no.map(drop));
-                assert_eq!(window.give_page(register, &page), no);
+                assert_eq!(
+                    window.give_page(register, &page).map(|page| page.value()),
+                    no
+                );
             }
         };
         for register in [regs::GR_STATUS, regs::RING_COMMAND, regs::FLUSH_PAGE] {

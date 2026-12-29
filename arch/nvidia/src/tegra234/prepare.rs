@@ -15,7 +15,7 @@
 //! and no line is printed: a line takes longer than anybody has kept the GPC
 //! in reset.
 
-use super::access::{answered, Registers, Window};
+use super::access::{answered, GivenPage, MemoryUnit, Registers, Window};
 use super::acr_walk::Bounds;
 use super::devices::read_table;
 use super::firmware;
@@ -35,6 +35,8 @@ struct Ready<R> {
     /// For flushes, debug writes and debug reads. The GPU's until the power
     /// goes off.
     pages: [Piece; 3],
+    /// What the memory unit said about the cache slices, if it did.
+    slices: Option<u32>,
 }
 
 /// The GPU after step 3. Its three pages are not in here: it keeps them, and
@@ -46,6 +48,7 @@ pub(super) struct Prepared<R> {
     /// Faults of the ring that were there up to the reset, and were cleared.
     /// Not 0: not a clean pass, and somebody has to look at it first.
     pub ring_fault: u32,
+    pub memory_unit: MemoryUnit,
 }
 
 #[inline(never)]
@@ -60,14 +63,19 @@ pub(super) fn prepare<B: Board>(
         mut window,
         netlist,
         pages,
+        slices,
     } = check(going, gpu).map_err(|why| (why, End::RunOn))?;
-    let ring_fault =
+    let (ring_fault, debug_pages) =
         change(going, &mut window, &netlist, &pages).map_err(|why| (why, STATE_UNKNOWN))?;
     Ok(Prepared {
         window,
         netlist,
         wpr1,
         ring_fault,
+        memory_unit: MemoryUnit {
+            debug_pages,
+            slices,
+        },
     })
 }
 
@@ -103,7 +111,7 @@ fn check<B: Board>(
 
     let mut window = gpu.window.for_step_3();
     find_graphics_engine(&mut window, going)?;
-    look(&mut window, going)?;
+    let slices = look(&mut window, going)?;
     // The last time that being told to stop leaves the board running.
     going.next(format_args!(
         "write {:#08x}: record bus errors. FIRST CHANGE: a failure from here on switches the \
@@ -114,6 +122,7 @@ fn check<B: Board>(
         window,
         netlist,
         pages,
+        slices,
     })
 }
 
@@ -144,10 +153,11 @@ fn find_graphics_engine<B: Board>(
 
 /// What the GPU looks like before we change it. Only a register that we need
 /// later and that does not answer ends the step, and a clock that is stopped.
+/// Returns what the memory unit says about the cache slices, if it does.
 fn look<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,
-) -> Result<(), Failure> {
+) -> Result<Option<u32>, Failure> {
     going.next(format_args!(
         "read error flags, engine enables, old memory pages, cache slices"
     ))?;
@@ -205,17 +215,18 @@ fn look<B: Board>(
     if clock & regs::ENGINE_CLOCK_MASK == regs::ENGINE_CLOCK_STOPPED {
         return Err(Failure::EngineClock(clock));
     }
-    Ok(())
+    Ok(answered(regs::MMU_SLICES, slices[1]).ok())
 }
 
 /// Everything from the first write on. The line about that is out already.
-/// Returns the faults that the ring had up to the reset.
+/// Returns the faults that the ring had up to the reset, and what the memory
+/// unit was given for the two debug pages.
 fn change<B: Board>(
     going: &mut Going<'_, B>,
     window: &mut Window<B::Registers>,
     netlist: &Netlist<'_>,
     pages: &[Piece; 3],
-) -> Result<u32, Failure> {
+) -> Result<(u32, [GivenPage; 2]), Failure> {
     going.board.changes_now();
     window.write_quietly(regs::BUS_ERRORS_ON, regs::BUS_ERROR_KINDS)?;
     let kinds = window.read_quietly(regs::BUS_ERRORS_ON)?;
@@ -237,7 +248,9 @@ fn change<B: Board>(
     ];
     going.board.say(format_args!(
         "flush page {:#x}, debug pages {:#x} {:#x}: read back right",
-        values[0], values[1], values[2]
+        values[0].value(),
+        values[1].value(),
+        values[2].value()
     ));
 
     reset(window, going)?;
@@ -334,7 +347,7 @@ fn change<B: Board>(
              cleared and did not come back"
         ));
     }
-    Ok(fault)
+    Ok((fault, [values[1], values[2]]))
 }
 
 /// Reset the graphics engine and its GPC. From the first write to the last

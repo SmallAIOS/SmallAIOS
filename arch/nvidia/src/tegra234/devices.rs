@@ -197,6 +197,26 @@ impl Devices {
         }
     }
 
+    /// The reset bits of all engines on the runlist of `engine`. One that is in
+    /// reset stops the PBDMA before the first command, also when the channel is
+    /// not for it.
+    pub fn resets_on_runlist_of(&self, engine: &Engine) -> Result<u32, Failure> {
+        let runlist = engine.runlist(regs::RUNLIST_CONFIG).offset();
+        let mut bits = 0;
+        for device in self.each().filter(|device| device.is_engine()) {
+            if device.runlist() != runlist {
+                continue;
+            }
+            if device.reset() >= regs::ENGINES_BITS {
+                return Err(Failure::DeviceRows(
+                    "an engine beside the graphics engine has a reset number that cannot be right",
+                ));
+            }
+            bits |= 1 << device.reset();
+        }
+        Ok(bits)
+    }
+
     /// The copy engine to use: the first one with a runlist of its own.
     pub fn choose(&self) -> Result<CopyEngine, Failure> {
         let fits = |device: &&Device| {
