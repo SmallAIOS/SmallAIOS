@@ -169,7 +169,7 @@ A fault of the register ring itself SHALL end the step if it is found after a re
 - **THEN** all lists are written, and before `done` serial says that it was not a clean pass
 
 ### Requirement: Signed firmware starts in order and is believed only on proof
-The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass, its core has halted, its result is zero, and neither a memory error of its core nor a new bus error of the PMU is reported. An error answer of a register SHALL never count as a pass, a halt or a result. The kernel SHALL then start the PMU program, and go on only when the context switch processors report that they are ready.
+The kernel SHALL run the signed loader first, and go on only if its boot ROM reports a pass, its core has halted, its result is zero, and neither a memory error of its core nor a new bus error of the PMU is reported. An error answer of a register SHALL never count as a pass, a halt or a result. The kernel SHALL then start the PMU's program.
 
 #### Scenario: Loader refuses a signature
 - **WHEN** the loader reports an error code
@@ -180,8 +180,8 @@ The kernel SHALL run the signed loader first, and go on only if its boot ROM rep
 - **THEN** the step fails and serial says that there were only error answers
 
 #### Scenario: PMU writes to its log
-- **WHEN** the PMU program fills its log
-- **THEN** the kernel reads and acknowledges it, so that the program does not stall
+- **WHEN** the PMU's program has written to its log and waits, also with most of the ring free
+- **THEN** the kernel reads and acknowledges it in every wait in which the PMU is open, so that the program goes on, and prints it on serial line by line
 
 ### Requirement: The signed loader is started once in a boot
 The kernel SHALL start the signed loader at most once in a boot, whether it succeeds, fails or does not end. It SHALL NOT start it if the PMU is in reset or does not answer, if the PMU's core was started before, if a write was refused while the loader was handed over, or if step 3 of the same boot was not a clean pass.
@@ -243,8 +243,69 @@ After any failure in step 4 the kernel SHALL print the state of GSP, PMU, regist
 - **WHEN** the work gate closes while the kernel waits for the loader
 - **THEN** the report is still printed, the memory is still looked at, and the board switches off
 
+### Requirement: Step 5 passes only when FECS answers
+Step 5 SHALL pass only if the PMU's boot ROM reports a pass, the PMU sends a first message of the right form, it takes and answers both commands with the result zero, FECS reports that it is ready, and FECS then gives a size of a context that makes sense.
+
+#### Scenario: Ready, and then silent
+- **WHEN** FECS has reported that it is ready and gives no size of a context in time
+- **THEN** the step fails and the board switches off
+
+### Requirement: The PMU's program is started once and gets two commands
+The kernel SHALL start the PMU's program at most once in a boot. It SHALL send it only the commands "set region" and "load", and never one about power, clocks or load sampling.
+
+#### Scenario: The steps are run again
+- **WHEN** the steps are run a second time in the same boot
+- **THEN** the PMU's program is not started again
+
+#### Scenario: Command fails
+- **WHEN** the PMU answers a command and the result in it is not zero
+- **THEN** serial shows the command and the result, FECS and GPCCS are not started, and the board switches off
+
+### Requirement: The PMU's memory is checked before its start
+A check that shares no value with the builder SHALL read start values, instance block and page tables from memory. Every byte SHALL be as documented or zero, and the tables SHALL lead only to the pieces meant for the PMU. Without this check the PMU SHALL NOT get an address.
+
+#### Scenario: One changed bit
+- **WHEN** a single bit of that memory is not as it should be
+- **THEN** the check fails, the PMU is not started, and the board switches off
+
+### Requirement: A closed PMU is left alone
+After the start the kernel SHALL look whether the PMU is open before it accesses another of its registers. If an own access was refused because the PMU closed in between, the kernel SHALL tell it and clear that flag; any other error flag SHALL end the step.
+
+#### Scenario: The PMU closes between two reads
+- **WHEN** an access of ours gets an error answer, and the only flag set is the one for a refused access
+- **THEN** serial tells it, the flag is cleared, and the step goes on
+
+#### Scenario: A flag that is not ours
+- **WHEN** an error flag is set and no access of ours got an error answer
+- **THEN** the step fails
+
+### Requirement: The PMU's errors and the GPU's clock are watched
+While the PMU's program runs and until step 5 and its watch end, the kernel SHALL look at the PMU's error interrupts and bus errors in every round in which the PMU is open, and SHALL fail on a new one. It SHALL compare the GPC clock before, after and at least every 10 seconds during the watch. Above 408 MHz the board SHALL switch off.
+
+#### Scenario: Clock too high
+- **WHEN** the power controller tells a GPC clock above 408 MHz after the PMU's start
+- **THEN** serial shows the rate, the step fails, and the board switches off
+
+### Requirement: Step 5 ends with a power cut
+After a passed step 5 the kernel SHALL watch the GPU for 120 seconds and look at the memory once more. It SHALL then ask on serial for the power to be cut, again at least every 10 seconds, SHALL keep the board cooled, and SHALL start no other work. Between two turns of the temperature check there SHALL be at most 100 ms during step 5 and its watch.
+
+#### Scenario: Passed
+- **WHEN** step 5 and the watch have passed
+- **THEN** serial says that NVIDIA's programs still run and that the power must be cut, and the heartbeats go on
+
+#### Scenario: The PMU stops during the watch
+- **WHEN** the PMU's core halts after `done`
+- **THEN** the report is printed and the board switches off
+
+### Requirement: A failure in step 5 leaves a full report
+After any failure in step 5 or its watch the kernel SHALL print, by reads only and group by group, the error flags with the refused address, the PMU as long as it is open, the rest of its log, memory faults, what the program wrote into its memory, and, once the first command was due, FECS and GPCCS.
+
+#### Scenario: FECS never ready
+- **WHEN** FECS does not report that it is ready in time
+- **THEN** serial shows its ready word and its error word, then the report, and the board switches off
+
 ### Requirement: Memory of signed firmware is never reused
-Memory whose address was given to signed firmware SHALL NOT be written by the CPU or given to another use in that boot, whether the firmware succeeded or not.
+Memory whose address was given to signed firmware SHALL NOT be written by the CPU or given to another use in that boot, whether the firmware succeeded or not. The only exception are the places for the two commands in the PMU's queue.
 
 #### Scenario: Loader never ends
 - **WHEN** the loader does not halt in time

@@ -551,7 +551,7 @@ sync && umount "$STICK"
 
 `step.txt` is the switch. Without it, or with anything but a permitted number in
 it, the GPU stays untouched. `0`: untouched. `1`: ask the power controller, read
-no GPU register. `2`: all of this sheet. `3` and `4`: also the next ones.
+no GPU register. `2`: all of this sheet. `3`, `4` and `5`: also the next ones.
 
 ### Step 0, in L4T
 
@@ -845,6 +845,105 @@ NVIDIA's files.
 
 ---
 
+## NVIDIA's programs for the PMU, FECS and GPCCS: the visit sheet for step 5
+
+For step 5 of OpenSpec `orin-ga10b-compute-v1`: one attended visit of about ten
+minutes. Steps 1 to 4 run as before. Then the kernel starts the three programs
+that the loader has put into the protected memory: first the one for the PMU,
+which loads the other two, then those for GPCCS and FECS, the two processors that
+manage the graphics engine. FECS must then answer a question. **It has not run on
+a board yet.**
+
+The terms of the first sheet apply in full: **this step runs NVIDIA's firmware,**
+your own copy, unmodified, under the licence of your L4T release, and not to be
+passed on. It and this kernel must not be used beside any more critical system.
+
+**What is new: after a pass the programs go on running.** Nothing can stop them
+but the power. So the kernel watches them for two minutes and then asks you to
+cut the power. Do not restart the board without that.
+
+**Every failure switches the board off. That is intended.** The PMU is started
+once in a boot and never again.
+
+> **If the board does not go off after a failure, or `[power] STILL ON` appears,
+> cut the power at once.** Do not wait and do not read on: closed programs are
+> running and know addresses in memory. The log is on the PC already.
+
+### Prepare the stick on the PC
+
+The same eleven files as for step 4, and a new kernel.
+
+```bash
+just build-kernel-uefi-gpu
+cp build/smallaios-gpu.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+echo 5 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
+```
+
+### Start
+
+**A real cold start: ten seconds without power,** then stick in, log running,
+plug in. Stay at the board, with the plug in reach, until the power is off.
+
+Before `Calling ExitBootServices`: `Step limit 5`, then eleven times
+`checksum right`. With `step limit 2 instead of 5` a file is missing or another
+one; put it right and start again. Then steps 1 to 4 as on their sheets.
+
+### Step 5
+
+It should take a few seconds, ten at most.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  GPU step 5: NVIDIA's signed programs …` | It begins. At first it only reads |
+| `[gpu]  clocks: GPC 0 … Hz, GPUSYS … Hz, memory … Hz` | As before: 306000000 for GPC 0. Comes again at the end and in the watch |
+| `[gpu]  PMU: reset 0x0, state …, core 0x10, boot ROM 0x0, …` | The PMU as the loader left it. `NOTE: the PMU is open before its start …` is a finding, not a failure |
+| `[gpu]  GPC 0: PES 0x3 with TPCs … and …, units …` | How the four TPCs are wired. **Note both numbers:** nobody has seen them on this board. Another layout than two and two ends the step |
+| `>> [gpu]  read and write 0x17e2b4 …` and the like | The first changes of this step: settings of cache and memory unit. `NOTE: not as wanted. Going on` is a finding |
+| `[gpu]  memory for the PMU: … All checked in memory` | What the program will get |
+| `>> [gpu]  write the PMU's mailboxes …` | It is told where |
+| `>> [gpu]  start the PMU: write 0x10b388. From here its closed program runs until the power goes off` | **The riskiest moment** |
+| `[gpu]  PMU boot ROM result: 0x3 after … us` | The chip accepts NVIDIA's signature |
+| `[gpu]  PMU state: … after … us` | The program has opened the PMU. `… error answers …` in these two lines is no failure |
+| `>> [gpu]  look after the PMU: its interrupts …, its log …, its messages …` | From here on the kernel serves the PMU in every wait. **If the board stops and the last line is this one or `PMU says`, one of the registers in this line is the suspect** |
+| `[gpu]  PMU says: …` | What the program writes into its log, about five lines on other boards. Any text is good; it may come late and between other lines |
+| `[gpu]  the PMU's program is there: …` | Its first message. **The PMU runs** |
+| `[gpu]  TPCs 0 to 3 are at the places …: read back right` | Note the four numbers |
+| `>> [gpu]  … give the PMU the command "set region"`, then `"load"` | The only two that it ever gets |
+| `[gpu]  "set region" came back: …`, the same for `"load"` | The commands with their results |
+| `[gpu]  FECS: core …, signed mark 0xaf88 …` | Other boards show `0xaf88`. Another number is a finding |
+| `>> [gpu]  start GPCCS with 0x41a130, …, start FECS with 0x409130: two more closed programs` | |
+| `[gpu]  FECS, ready: there after … us` | Both run |
+| `[gpu]  FECS says: the image of a context has 0x… bytes` | FECS answers. Other boards say about `0x7d500`; note yours. This is the proof we want |
+| `[gpu]  NOTE: the PMU was closed when we asked it …` | Harmless, and may come up to three times |
+| `[gpu]  guard bands unchanged`, `[gpu]  GPU step 5 of 5 done` | **Passed.** Leave the power on |
+| `[gpu]  Now the GPU is watched for 120 s. Do not cut the power yet` | A line every ten seconds, and heartbeats as always |
+| `[gpu]  DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW …` | **Do it.** The line comes again every ten seconds; the board stays cooled until then |
+| `[gpu]  Step 5 has failed …: …` | How far it came, and the reason. Then a long report, up to about 100 lines |
+| `[gpu]  GPU step 5 of 5 FAILED: …`, or `The watch after GPU step 5 FAILED: …` | The board switches itself off within a few seconds |
+| `[gpu]  If the board does not go off now, or STILL ON appears: CUT THE POWER AT ONCE` | The last line of a failure. Do what it says |
+
+`temp_c` should behave as after step 4, some degrees above it at most.
+
+### When to cut the power
+
+The list of the first sheet applies, and:
+
+- **When `CUT THE POWER NOW` appears.** Leave it off for ten seconds.
+- **At once** if the board stays on after a failure, or `[power] STILL ON` appears.
+- If nothing new appears for ten seconds, neither a `[gpu]` line nor a heartbeat,
+  also after `start the PMU`. Note the last line.
+- If `temp_c` climbs steadily during the watch.
+
+Cutting the power is safe at any line. Nothing permanent is written to the board.
+
+**Do not repeat a failed step 5.** Set `step.txt` to `0` and bring back the whole
+serial log. It holds registers, addresses, what the program wrote into its log,
+and a few bytes of its messages; nothing out of NVIDIA's files.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
@@ -862,7 +961,7 @@ above is the acceptance evidence.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No computing on the GPU (only the three visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
+- No computing on the GPU (only the four visits above, in a build of its own), no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

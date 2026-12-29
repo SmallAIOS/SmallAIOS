@@ -38,13 +38,13 @@ No signed firmware, no GPU memory access.
 
 ## 4. PMU, FECS and GPCCS: step 5 (G3)
 
-- [ ] 4.1 Set the cache management bits (0x17e2b4) and the atomic mode, allowed only after the loader; write PMU start, messages and log ring; verify with a simulator: full ring, wrong length, wrong order, no answer, and a lockdown that never ends
-- [ ] 4.2 Write the start of FECS and GPCCS; verify order and failure codes in the simulator
-- [ ] 4.3 On the board, attended: step 5; verify the ready signals and record log text and times
+- [x] 4.1 Set the cache management bits (0x17e2b4) and the atomic mode, allowed only after the loader; build and check the PMU's memory and page tables; write PMU start, messages and log ring; verify with a simulator: a log that waits for its reader, wrong length, wrong order, no answer, and a PMU that never opens. (2026-12-29, not on the board: memory by a builder and a walker that share no value, tables from 5.1; registers that close in the middle of a round; no gap between two temperature checks above 100 ms, with 27 ms counted for each line on serial)
+- [x] 4.2 Write the start of FECS and GPCCS, the question for the size of a context, the report, and the watch until the power is cut; verify order and failure codes in the simulator, and the whole on the real page tables in QEMU. (2026-12-29, not on the board)
+- [ ] 4.3 On the board, attended, from a real cold start: step 5; verify the ready signals, the size of a context and two quiet minutes; record log text, times, the PES masks, FECS's signed mark before and after, clocks and temperature
 
 ## 5. Copy: step 6
 
-- [x] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found. (2026-12-29, on the PC only: 96 random layouts; each of the 229,376 bits of one set of tables changed once and found; 20 deliberate mistakes in builder and walker each noticed by a test. Not included: the invalidation of the GPU's table cache, which comes with 4.1, and a type for memory outside our region, which 5.5 needs)
+- [x] 5.1 Write the GPU page table builder and the independent walker; verify with random layouts that both agree, that unregistered memory is refused, and that a single flipped bit is found. (2026-12-29, on the PC only: 96 random layouts; each of the 229,376 bits of one set of tables changed once and found; 20 deliberate mistakes in builder and walker each noticed by a test. Not included: the invalidation of the GPU's table cache, which came with 4.1, and a type for memory outside our region, which 5.5 needs)
 - [ ] 5.2 Write channel, runlist (with + 0x300 and + 0x28 of its base) and copy commands, reading the units from the device table; verify every structure byte by byte against hand-made references
 - [ ] 5.3 Write stopping a channel and the fault report; verify order and limits in the simulator
 - [ ] 5.4 Independent review of 5.1 to 5.3; verify findings are fixed before the visit

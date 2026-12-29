@@ -43,7 +43,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **2. Power and identify** | Power on; clocks; maps the window; identity, fuses; starts the register ring; reads the layout and WPR1 | `chip 17b`, `secure 1`, `gpcs`, `tpcs`, `wpr1 start+size` | Full simulator: refusal at each request, wrong chip, 0xffffffff, 0xbadfxxxx, ring that never ends or fails | **Medium.** The first register read stops the board if power or clock is missing after all | 100 ms per request, 30 ms for the ring, 3 s in all | No further access. GPU stays powered and idle. Fan and monitor go on |
 | **3. Prepare** | Checks the netlist file and the device table; bus errors; three pages for the memory unit; graphics engine reset; four register lists | Device table, page addresses, for each list whether a write was refused, times | Netlist parser with cut and altered files; every address checked against permitted blocks; order; a simulator in which refusals come late and a part in reset must not be touched | Medium. Many writes, all inside the GPU | 100 ms per wait, 1 s for the engine to become idle, 5 s in all | Before the first write: nothing to undo, the board runs on. After it: stop writing, switch the board off, also when only a write was refused (decision 17) |
 | **4. Signed loader (ACR)** | Checks PMU, GSP and files; builds the firmware image in reserved memory and checks it there; flushes the path to memory twice (0x70000); runs ACR on the GSP core, **once in a boot** | Image checksum, boot ROM result, both mailboxes, times; after a failure a report of about 40 registers | Image layout and bounds against the owner's files and a second builder; each error code; each wait that never ends; GPU writes that show only after the flush | **Medium-high.** Closed code gets addresses and writes memory | Boot ROM 1 s, halt 3 s, 10 s in all (NVIDIA's driver: 100 ms each; the projects up to 10 s) | Memory is never reused; every failure switches the board off |
-| **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; starts the PMU program, answers its log, lets it start the other two | Log text, `pmu ready`, `fecs af88` | Message and log ring simulator, with a full ring and nonsense lengths | Medium-high, as step 4 | 1 s per answer, 5 s in all | As step 4 |
+| **5. PMU, FECS, GPCCS** | Cache management bits and atomic mode first, which are allowed only after ACR; memory and page tables for the PMU, checked there; starts the PMU's program, **once in a boot**; reads its log in every wait; has it load the other two, starts them, asks FECS for the size of a context. Then the GPU is watched for two minutes | Log text, the PMU's first message, `signed mark 0xaf88`, FECS ready, the size of a context, clocks | A second model of PMU, FECS and GPCCS: a log that waits for its reader, registers that close, nonsense in every length and place, no answer at every point; every wait under a closing work gate | **Medium-high.** Closed code gets addresses and then runs on | 3 s per answer, 10 s in all, then 120 s of watching | Every failure switches the board off. After a pass a person cuts the power (decision 19) |
 | **6. Copy** | Own page tables; sets up the runlists it uses; one channel; copy engine copies 64 KiB between two of our buffers. Then one with a source above 0x280000000 | `copy ok`, guards intact, or fault registers | Page table builder checked by an independent walker; channel and command words byte by byte | **High.** A wrong entry lets the GPU overwrite any memory | 1 s per copy | Disable channel, take it off the runlist, switch the board off |
 | **7. Compute channel** | Context buffers, first context image, channel for compute | Context size, `channel ready` | Sizes and layout; order | Medium | 2 s per wait, 5 s in all | As step 6 |
 | **8. First kernel** | `vectorAdd` over 1024 numbers | `1024/1024`, time; shader fault registers | Image parser with damaged files; launch descriptor by field; same kernel on the PC's GPU | Medium. First GPU heat, small | 1 s | As step 6 |
@@ -131,8 +131,8 @@ Before leaving UEFI, and only if the limit is 3 or more, the kernel reserves one
 | Program | Gets from us | Writes, as far as the sources show |
 |---|---|---|
 | ACR on the GSP | The address of the image with PMU, FECS and GPCCS programs, their signatures and descriptors | WPR1, the protected memory boot firmware set aside. We only read its bounds. UEFI does not list it as free memory (inferred; step 2 checks it) |
-| PMU | Boot arguments, a queue, its own GPU address space | Its queue and log in our region; WPR1 |
-| FECS, GPCCS | Context buffers | Those buffers, through our page tables |
+| PMU | Start values, room for a crash dump and a trace, one MiB with its queues, an instance block and page tables: five pieces of our region, and the tables. The tables bound only what it does with virtual addresses; what it reaches with physical ones only its own signature vouches for | The queues, dump and trace; its log stays in its own memory; WPR1 |
+| FECS, GPCCS | Nothing in step 5. Context buffers from step 7 on | Those buffers, through our page tables |
 
 The programs are closed, so the right column is what NVIDIA's driver implies, not a guarantee. This is a reason for the exclusion in the proposal.
 
@@ -147,14 +147,14 @@ ACR gets its own check before it starts. The three addresses we hand over (image
 - Entries are only added while the GPU is idle, then the GPU's own table cache is invalidated with a time limit.
 - The first copy uses two buffers with pattern bands around them.
 
-**As built (task 5.1).** `page_tables.rs` writes, `page_walk.rs` reads.
+**As built (task 5.1).** `page_tables.rs` writes, `page_walk.rs` reads. Step 5 is the first to use them, for the PMU. Its entries are what NVIDIA's driver writes for the same buffers: readable and writable, not privileged, in memory that the CPU's caches do not answer for. A test compares them with a table made by hand.
 
 - Today the builder takes only a piece of our region, and only as a whole. A type for model files or for memory above 0x280000000 does not exist yet; the third copy of step 6 needs one. One set of tables holds a piece once, so nothing that is read-only at one address can be written at another. The tables are a piece too, which the builder keeps, so the GPU cannot be given its own tables.
 - Only pages of 4 KiB. 712 MB of weights then take about 1.4 MiB of tables. Larger pages can come later, if speed asks for them.
 - The walker compares each page with what the builder was asked for: place, memory, rights. It judges every bit of the tables' memory, also what the GPU would pass over. So a single changed bit is always found, and none has to be argued harmless.
 - One bit deserves its own line: in an entry that leads to a table, bit 0 turns the table itself into a large page, and the GPU could then write its own tables. NVIDIA's driver does not name this bit; its public manual for an earlier chip does.
 - Only tables that passed give out their address, and nothing can be added to them afterwards. If a later step has to add entries, that needs a way back to the builder and a new check.
-- The invalidation of the GPU's table cache is not part of this. It comes with the first step that uses tables, which is step 5: the PMU needs its own.
+- The invalidation of the GPU's table cache is not part of this. It came with the first step that uses tables, step 5: the window takes only the root of tables that passed the walker, and waits for room and for the end, with a limit.
 
 ### 10. Explicit cache maintenance first
 The CPU cleans what the GPU will read and invalidates what it will have written, by cache line, with the barrier NVIDIA's driver needs before the doorbell. This is right whether or not the GPU sees the CPU's caches. Step 6 then tests, on purpose, one copy without cleaning, and records the answer. Step 3 uses these functions already, for the guards and the first three pages.
@@ -248,7 +248,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 | 0x400160, routing of interrupts | We use none |
 | BAR2 and reset number 1 | Nothing of ours uses them |
 
-**The first thing to add if step 5 fails:** a comparison that reads back the 423 registers that the lists write exactly once, and prints for each list how many differ and which entries. It was planned as the end of step 3 and is not written: some registers will differ on a good chip, so a difference alone decides nothing. There is a reference for it: NVIDIA's MIT file `os/posix/mock-registers.c` holds a GA10B's graphics registers after set-up (how it was taken is not said). There 390 of the 429 registers hold the last value that the lists write, and 39 differ. The comparison should print which differ on our board beside those 39. The reference stays outside the repository; only positions are compared.
+**The first thing to add if step 5 fails at FECS or GPCCS** (a failure of the PMU has other causes, decision 19): a comparison that reads back the 423 registers that the lists write exactly once, and prints for each list how many differ and which entries. It was planned as the end of step 3 and is not written: some registers will differ on a good chip, so a difference alone decides nothing. There is a reference for it: NVIDIA's MIT file `os/posix/mock-registers.c` holds a GA10B's graphics registers after set-up (how it was taken is not said). There 390 of the 429 registers hold the last value that the lists write, and 39 differ. The comparison should print which differ on our board beside those 39. The reference stays outside the repository; only positions are compared.
 
 *Alternative for failures:* let the board run on when writes were refused but the engine is idle. It would spare a boot. But the state would be known only as far as our own reading goes.
 
@@ -259,7 +259,7 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 
 **Is the PMU's program running after a pass?** The sources disagree (`sources.md`, "The PMU after ACR"). So after ACR has halted the kernel reads the PMU's core, boot ROM result and state again and prints them. If core or boot ROM result differs from before the start (the state does on every run: ACR has its memories cleared), serial says `THE PMU IS NOT AS BEFORE`. That is no failure, but then closed code may be running that nobody has given its arguments, and guards and image are not looked at again. *Until the owner decides otherwise,* the person at the board cuts the power right after `done` in that case, and does not let it run on.
 
-**Seen on the board, 2026-12-29:** ACR does not start it. The core stayed halted and the boot ROM without a result; only the state's bit 12, "memories being cleared", went away. Bit 12 alone is therefore no sign of a running program, and the note is to look at the core and the boot ROM's result only.
+**Seen on the board, 2026-12-29:** ACR does not start it. The core stayed halted and the boot ROM without a result; only the state's bit 12, "memories being cleared", went away. Bit 12 alone is therefore no sign of a running program, and the note looks at the core and the boot ROM's result only. So after a passed step 4 with the limit at 4 the board runs on as before.
 
 **Not after an unclean step 3.** Step 3 passes over a ring fault that the reset may have left, and says `NOT A CLEAN PASS`. Somebody has to look at that before closed code runs, and within one boot nobody can. So step 4 changes nothing, prints its report, and the board switches off.
 
@@ -276,6 +276,45 @@ Each kernel gets the same vectors as the CPU one. The GPU adds in another order,
 **The end.** Every failure switches the board off. If it stays on, closed code may still be running with addresses of ours: the power must be cut at once, and the last line on serial says so. The next visit needs a real cold start, also after a passed step 4.
 
 *What a pass does not prove:* that PMU, FECS and GPCCS run. The PMU's own boot ROM in step 5 is the first proof of that. The CPU never reads WPR1.
+
+### 19. Step 5 starts three closed programs, and only a power cut ends them
+**Which.** NVIDIA's signed programs for the PMU, FECS and GPCCS, from the owner's own L4T copy and unmodified, as NVIDIA's open driver runs them. ACR put them into the protected memory in step 4 and checked their signatures. We start the PMU, the PMU loads the other two when told to, and we start those.
+
+**Why the PMU at all.** It is there to manage power, which we do not want. But in this firmware it is also the only way to load FECS and GPCCS: both projects that tried without it saw FECS stop with 0x98.
+
+**Two commands, and no more.** "Set region" and "load". They are the two values of a type, and nothing else can be sent. The PMU is never told anything about power gating, clocks or load sampling, and the program does such things only on request. That it does not is checked, not assumed: the kernel compares the GPC clock before, after and during the watch, and above 408 MHz the step fails. The power controller tells the rate it has set; a change behind its back would not show there.
+
+**Once.** Like ACR, the PMU's start consumes a value that the region hands out once in a boot. Nobody knows a clean way to stop the program, so there is no second try and no warm restart after it.
+
+**Its log comes first.** The program writes text into a ring in its own memory and *stops until somebody has read it*, long before the ring is full. A kernel that only waits for the first message waits for ever, and that looks like a dead PMU. So every wait of this step serves the log. Text is copied and acknowledged at once and printed later, one line per round, because a line takes 27 ms on serial. A line ends with a zero byte; if the ring gets nearly full without one, it is acknowledged all the same.
+
+**A closed PMU is not asked.** While it starts and while it works on a command, the PMU closes its registers: an access is refused, reads 0xbadfxxxx and leaves a bus error flag. So each round looks at the one register that says so, and touches others only if it is open. The PMU can still close between the look and the access. Then, and only if our own access got an error answer, exactly that one flag is told and cleared. Any other flag ends the step. The refused address is not judged: NVIDIA's driver says that it may be wrong for this kind of error.
+
+**Its error interrupts are looked at in every round** in which it is open, although we use no interrupt: a new one fails the step at once, and so does any new bit in its bus error register.
+
+**The TPCs' numbers come between the first message and the first command,** as in both references. FECS reads them when it starts. The order follows from the two PES of the GPC; a GPC with another layout than two PES with two TPCs each ends the step before anything is written.
+
+**Memory.** One builder, and a walker that shares no value with it and reads the finished memory: every byte of start values, instance block and tables is what the documents say, or zero, and the tables lead to exactly the three pieces they should. The mailboxes and the start take only what the walker passed. Afterwards the parts that the program has no business in are looked at again, with the guards and the 4 MiB behind.
+
+**A pass** is: the boot ROM accepts the program; the PMU opens; its first message has the right form; both commands are taken, answered, and their result, which the program writes into the command itself, is zero; FECS says that it is ready; FECS then answers a question, the size of a context, with a number that makes sense; no error flag, no new error of the PMU's, clocks as before, guards and our memory unchanged. FECS's "ready" alone would not do: it says that a program started, not that it answers.
+
+**The watch.** The programs go on after the step. So the kernel looks after them for 120 more seconds: the log, clocks, cores, error bits and guards, and all the memory once more at the end. Then a line on serial says that the power has to be cut, once every ten seconds, and the board stays cooled until somebody does it. The kernel does nothing else any more.
+
+**A failure** gives the reason, how far the step came, and a report by reads only, one group after the other: flags and refused address, the PMU as long as it is open, the rest of its log, FECS and GPCCS once the commands had begun, memory faults, and what the program wrote into its dump. Then the board switches itself off. Every try costs a cold start, so the report is long.
+
+**If it fails,** one change per run, by what was seen:
+
+| Seen | First suspect |
+|---|---|
+| Boot ROM fails or never ends | what ACR left. NVIDIA writes the PMU's clock gating before its start, and we do not |
+| Boot ROM passed, stays closed, or a memory fault | start values and tables; then the kind of memory of the instance block |
+| Open, its log read, no first message | the same |
+| First message, command not taken | our reading of the log |
+| Command taken, result not zero | the command's content or the protected memory's bounds |
+| FECS says 0x98 | the PMU has not loaded all of it |
+| FECS says nothing | order, TPC numbers, the register lists of step 3 (decision 17) |
+
+*What no kernel can fence:* the programs run with the rights that their signature gives them, as under Linux. This is the first step after which that goes on until the power is off.
 
 ## Risks / Trade-offs
 
