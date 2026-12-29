@@ -35,6 +35,9 @@
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
 //! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
 //! | The probe after step 6 writes nothing to the graphics engine or its runlist | the window's `may_only_read`, and its list has them only to read |
+//! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
+//! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
+//! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
 //! | An error answer is never a result | the window's `wait_patiently` looks at no bit of one |
 //! | Every constant has a public source | [`regs`], compared with `sources.md` by a test |
 
@@ -52,8 +55,13 @@ mod copy_report;
 mod copy_stop;
 mod devices;
 mod falcons;
+mod finish;
 pub mod firmware;
+pub mod image;
 mod instance;
+pub mod launch;
+mod launch_commands;
+pub mod launch_walk;
 pub mod lines;
 pub mod netlist;
 pub mod node;
@@ -82,6 +90,12 @@ mod acr_tests;
 mod copy_simulator;
 #[cfg(all(test, unix))]
 mod copy_tests;
+#[cfg(test)]
+mod image_tests;
+#[cfg(test)]
+mod launch_reference;
+#[cfg(all(test, unix))]
+mod launch_tests;
 #[cfg(all(test, unix))]
 mod page_tests;
 #[cfg(test)]

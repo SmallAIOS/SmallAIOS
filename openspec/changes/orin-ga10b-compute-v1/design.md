@@ -219,6 +219,8 @@ Our image parser accepts exactly the container version `ptxas` 12.6 writes; Rust
 ### 14. "Finished" means the kernel ended and its results are in memory
 In SLM-OS a report written by a separate method did not wait for running kernels, and results could be old. After each launch: wait for idle, write back the shader's data caches, then report, then the CPU invalidates its own caches. A test kernel that runs long and writes last checks this order in step 8.
 
+**As built**, on the PC only: the launch's list of commands is descriptor and start (0x2b4, 0x2c0 = 3), wait for idle (0x110), write back and drop the shader's data caches (0x21c = 0x14), report (0x158 to 0x168). Then the CPU waits for the mark, flushes memory, cache and memory again, and drops its copies of the results. A second reader refuses every other order of the commands, and the memory for the next launch comes back only after the last of these.
+
 ### 15. Heat, current and the work gate
 Every launch holds a `Work` and asks at its boundary. No launch is planned to take over 1 second, and none is started while another runs. If one passes its limit, the channel is stopped; if that does not work within 10 seconds of the order to stop, the board is switched off by the existing rule. Until step 8b shows that a hung kernel can be stopped, runs stay short.
 

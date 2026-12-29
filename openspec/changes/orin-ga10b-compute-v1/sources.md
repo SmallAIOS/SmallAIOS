@@ -667,6 +667,96 @@ Known now, each to be checked again when the code for its step is written. The r
 | Launch: descriptor address, start | 0x02b4, 0x02c0 | `clc7c0.h:441`, `:456` | 8 |
 | Wait for idle, invalidate caches, report | 0x0110, 0x021c, 0x0168 | `clc7c0.h:52`, `:299`, `:121` | 8 |
 
+## Launch of a kernel, step 8
+
+Written and checked on 2026-12-29, not yet used on a board. In memory, made by `launch.rs` and `launch_commands.rs`, and read by `image.rs`. `qmd` is `clc7c0qmd.h`, `cl` is `clc7c0.h`, both of `open-gpu-doc`. "Our build" is the image that `scripts/build_gpu_kernels.py` makes with `ptxas` 12.6.85, read by us and compared with what NVIDIA's `cuobjdump -elf` 12.6 prints about it.
+
+**The file with our compiled kernels.** NVIDIA documents its parts nowhere. The numbers with a name in the ELF standard mean what the standard says; the rest is what our build has, and anything else is refused. The names of the attributes are those that `cuobjdump` prints, without `EIATTR_`.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| First 16 bytes: ELF, 64 bit, little endian, version 1, system 0x33, its version 7 | 0x33010102464c457f, 7 | ELF; our build | `ewokos` tells version 7 from 8, which has other flags | `KERNELS_MAGIC` 0x33010102464c457f, `KERNELS_ABI` 7 |
+| Kind of file, machine, version of the tools | 2, 190, 0x7e for 12.6 | ELF; our build; `cuobjdump`: "toolkit=126" | | `KERNELS_KIND` 2, `KERNELS_MACHINE` 190, `KERNELS_VERSION` 0x7e |
+| Flags for `sm_87` | 0x570557 | our build; `cuobjdump`: "sm=87" | the image for `sm_86` has 0x560556 | `KERNELS_FLAGS` 0x570557 |
+| Bytes of header, segment, section, symbol, relocation | 64, 56, 64, 24, 16 | ELF | | `ELF_HEADER_BYTES` 64, `ELF_SEGMENT_BYTES` 56, `ELF_SECTION_BYTES` 64, `ELF_SYMBOL_BYTES` 24, `ELF_RELOCATION_BYTES` 16 |
+| Kinds of sections: program, symbols, strings, no bytes, relocations | 1, 2, 3, 8, 9 | ELF | | `SECTION_PROGRAM` 1, `SECTION_SYMBOLS` 2, `SECTION_STRINGS` 3, `SECTION_NO_BYTES` 8, `SECTION_RELOCATIONS` 9 |
+| NVIDIA's kinds: CUDA_INFO, CUDA_CALLGRAPH, CUDA_RELOCINFO | 0x70000000, 0x70000001, 0x7000000b | our build; `cuobjdump` | `ewokos` has the first | `SECTION_ATTRIBUTES` 0x70000000, `SECTION_CALLS` 0x70000001, `SECTION_ACTIONS` 0x7000000b |
+| Flags: 1 write, 2 in memory, 4 code, 0x40 "info" is a section | 0x40, 0x42, 0x43, 6 | ELF; our build | | `FLAGS_OF_SECTION` 0x40, `FLAGS_BANK` 0x42, `FLAGS_SHARED` 0x43, `FLAGS_CODE` 6 |
+| Of a code section: barriers in the flags, registers in "info", on 128 bytes | from bit 20; from bit 24 | our build; `cuobjdump`: "bar", "reg"; `nvdisasm`: SHF_BARRIERS, SHI_REGISTERS | the registers also stand in REGCOUNT, and the barriers in our manifest | `CODE_BARRIERS_SHIFT` 20, `CODE_REGISTERS_SHIFT` 24, `CODE_ALIGN` 128 |
+| Symbols: kind, and visibility 8 bits higher: a section, a kernel (0x10 is STO_CUDA_ENTRY), a function inside of one | 3, 0x1012, 0x22 | ELF; our build; `nvdisasm` | | `SYMBOL_SECTION` 3, `SYMBOL_KERNEL` 0x1012, `SYMBOL_INNER` 0x22 |
+| Segments: to load, the table itself; read and run, read and write | 1, 6; 5, 6 | ELF; our build | | `SEGMENT_LOAD` 1, `SEGMENT_TABLE` 6, `SEGMENT_READ` 5, `SEGMENT_WRITE` 6 |
+| Content of `.nv.rel.action`, 16 bytes. It describes one kind of relocation. Ours use none | 0x73, 0x3605002511000000 | our build; `cuobjdump`: R_CUDA_CONST_FIELD22_37 | | `ACTIONS_FIRST` 0x73, `ACTIONS_SECOND` 0x3605002511000000 |
+| How an attribute is stored: NVAL no value, HVAL in the header, SVAL behind it | 1, 3, 4 | our build; `cuobjdump`: EIFMT | `ewokos` | `STORED_NOWHERE` 1, `STORED_IN_HEADER` 3, `STORED_BEHIND` 4 |
+| PARAM_CBANK, FRAME_SIZE, MIN_STACK_SIZE | 0x0a, 0x11, 0x12 | our build; `cuobjdump` | `ewokos` | `ATTRIBUTE_BANK` 0x0a, `ATTRIBUTE_FRAME` 0x11, `ATTRIBUTE_STACK` 0x12 |
+| KPARAM_INFO, CBANK_PARAM_SIZE, MAXREG_COUNT | 0x17, 0x19, 0x1b | our build; `cuobjdump` | `ewokos` has the first two | `ATTRIBUTE_PARAMETER` 0x17, `ATTRIBUTE_PARAMETERS_BYTES` 0x19, `ATTRIBUTE_MOST_REGISTERS` 0x1b |
+| EXIT_INSTR_OFFSETS, CRS_STACK_SIZE, REGCOUNT | 0x1c, 0x1e, 0x2f | our build; `cuobjdump` | `ewokos` | `ATTRIBUTE_ENDS` 0x1c, `ATTRIBUTE_CALL_STACK` 0x1e, `ATTRIBUTE_REGISTERS` 0x2f |
+| SW2861232_WAR, SW_WAR, CUDA_API_VERSION | 0x35, 0x36, 0x37 | our build; `cuobjdump` | | `ATTRIBUTE_SPARSE_FIX` 0x35, `ATTRIBUTE_FIXES` 0x36, `ATTRIBUTE_VERSION` 0x37 |
+| Their only values: MAXREG_COUNT, SW_WAR. An instruction has 16 bytes | 0xff, 2, 16 | our build; `nvdisasm` | | `MOST_REGISTERS` 0xff, `KNOWN_FIXES` 2, `INSTRUCTION_BYTES` 16 |
+| Last word of KPARAM_INFO: an address of 8 bytes, a number of 4. The size is in the bits from 18 on, "space" 5 or 0 in those from 8 on. That 5 means an address is inferred from our five kernels | 0x21f500, 0x11f000 | our build; `cuobjdump`: Size, Space | | `PARAMETER_ADDRESS` 0x21f500, `PARAMETER_NUMBER` 0x11f000 |
+
+**Bank 0.** Blocks and grid are what our kernels' code reads. What is marked "inferred" no document says.
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Threads of a block, then blocks, three words each | at 0; at 0xc | our code uses the word at 0 as the number of threads in x (`nvdisasm`). **The other five are inferred** from `ewokos`; no kernel of step 8 reads them | `ewokos`: `ga10b_compute.c:28`, `:29`. `slm-os` leaves all 0 | `BANK_THREADS_AT` 0, `BANK_BLOCKS_AT` 0xc |
+| **Inferred:** first value of the stack pointer | at 0x28, we write 0 | our code copies it to R1, and uses R1 for nothing | `ewokos`: `ga10b_compute.c:10`, the size of the stack. `slm-os` leaves it 0 | `BANK_STACK_AT` 0x28 |
+| **Inferred:** 64-bit number that is added to every address | at 0x118, we write 0 | our code loads it before its accesses to memory | `ewokos`: `ga10b_compute.c:11`, 0 as well | `BANK_BASE_AT` 0x118 |
+| Parameters | from 0x160 on | PARAM_CBANK in our build | both | `BANK_PARAMETERS_AT` 0x160 |
+
+**Commands.**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Subchannel of the compute class | 1 | | both projects. On 0 `ewokos` saw the class refused | `COMPUTE_SUBCHANNEL` 1 |
+| Address of the descriptor without 8 bits (SEND_PCAS_A) | method 0x2b4, 8 | `cl:441`, `:442` | both | `METHOD_DESCRIPTOR` 0x2b4, `DESCRIPTOR_SHIFT` 8 |
+| Start it (SEND_SIGNALING_PCAS2_B): drop, copy, schedule | method 0x2c0, 3 | `cl:456` to `:461` | `ewokos` 3; `slm-os` 0xa | `METHOD_START` 0x2c0, `START_FRESH` 3 |
+| Wait for idle | method 0x110 | `cl:52` | `slm-os` | `METHOD_WAIT` 0x110 |
+| Shader caches (INVALIDATE_SHADER_CACHES): bit 4 data, bit 2 write back | method 0x21c, 0x14 | `cl:299` to `:314` | `slm-os` | `METHOD_SHADER_CACHES` 0x21c, `WRITE_BACK_AND_DROP` 0x14 |
+| Report: number, address, each low half first, then release, four words, with a flush. That words 2 and 3 are a time in nanoseconds is not in the header | methods 0x158 to 0x168, 0 | `cl:109` to `:159` | `slm-os`, with the time | `METHOD_REPORT` 0x158, `REPORT_FOUR_WORDS` 0 |
+
+**Places, ours.**
+
+| Constant | Value | Primary | Also | In code |
+|---|---|---|---|---|
+| Code: 16 pages, each kernel at a multiple of 0x400 | 0x10000000 | needed: 128 | | `CODE_PLACE` 0x10000000, `CODE_PAGES` 16, `PROGRAM_ALIGN` 0x400 |
+| Constant banks: 32 pages, 512 bytes each | 0x10010000 | needed: 256 | | `BANKS_PLACE` 0x10010000, `BANK_PAGES` 32, `BANK_BYTES` 512 |
+| Descriptors: 18 pages, the first and last of them bands, 256 bytes each | 0x10030000, the first descriptor at 0x1000 in there | needed: 256, from the shift of 8 | | `DESCRIPTORS_PLACE` 0x10030000, `DESCRIPTOR_PAGES` 18, `DESCRIPTORS_AT` 0x1000, `DESCRIPTOR_BYTES` 256 |
+| A launch's commands | at 0x400 of the commands, 128 bytes each | | | `LAUNCH_COMMANDS_AT` 0x400, `LAUNCH_COMMANDS_BYTES` 128 |
+| Its mark, and its entry in the ring | at 0x80 of the marks, 64 bytes each; entry 2 | | | `LAUNCH_MARK_AT` 0x80, `LAUNCH_MARK_BYTES` 64, `LAUNCH_ENTRY` 2 |
+| The most launches in a boot, as 8 pages of commands have room for. The most threads in a block | 248; 1024 | our choice | CUDA's limit for a block is 1024 as well | `MOST_LAUNCHES` 248, `MOST_THREADS` 1024 |
+
+### Fields of the launch descriptor
+
+256 bytes, version 3.0 (`QMDV03_00`). Every field that a launch of ours sets, with NVIDIA's name; all other bits are 0. The test `launch_tests` compares this table with the code, and what is written with all 144 fields of the header. "Seen on boards only": that REGISTER_COUNT_V takes the compiler's number as it is.
+
+| Field | First bit | Last bit | Value | `qmd` | Constant |
+|---|---|---|---|---|---|
+| SM_GLOBAL_CACHING_ENABLE | 134 | 134 | 1 | :493 | `FIELD_SM_CACHING` |
+| INVALIDATE_TEXTURE_HEADER_CACHE | 186 | 186 | 1 | :515 | `FIELD_DROP_TEXTURE_HEADERS` |
+| INVALIDATE_TEXTURE_SAMPLER_CACHE | 187 | 187 | 1 | :518 | `FIELD_DROP_SAMPLERS` |
+| INVALIDATE_TEXTURE_DATA_CACHE | 188 | 188 | 1 | :521 | `FIELD_DROP_TEXTURES` |
+| INVALIDATE_SHADER_DATA_CACHE | 189 | 189 | 1 | :524 | `FIELD_DROP_DATA` |
+| INVALIDATE_INSTRUCTION_CACHE | 190 | 190 | 1 | :527 | `FIELD_DROP_CODE` |
+| INVALIDATE_SHADER_CONSTANT_CACHE | 191 | 191 | 1 | :530 | `FIELD_DROP_CONSTANTS` |
+| CWD_MEMBAR_TYPE | 368 | 369 | 1, system memory | :546 | `FIELD_BARRIER_BEFORE` |
+| API_VISIBLE_CALL_LIMIT | 378 | 378 | 1, no check | :557 | `FIELD_CALL_LIMIT` |
+| CTA_RASTER_WIDTH | 384 | 415 | blocks in x | :567 | `FIELD_BLOCKS_X` |
+| CTA_RASTER_HEIGHT | 416 | 431 | blocks in y | :568 | `FIELD_BLOCKS_Y` |
+| CTA_RASTER_DEPTH | 448 | 463 | blocks in z | :569 | `FIELD_BLOCKS_Z` |
+| QMD_MAJOR_VERSION | 580 | 583 | 3 | :603 | `FIELD_VERSION` |
+| CTA_THREAD_DIMENSION0 | 592 | 607 | threads in x | :605 | `FIELD_THREADS_X` |
+| CTA_THREAD_DIMENSION1 | 608 | 623 | threads in y | :606 | `FIELD_THREADS_Y` |
+| CTA_THREAD_DIMENSION2 | 624 | 639 | threads in z | :607 | `FIELD_THREADS_Z` |
+| CONSTANT_BUFFER_VALID(i) | 640 | 640 | 1 | :608 | `FIELD_BANK_VALID` |
+| REGISTER_COUNT_V | 648 | 656 | registers of the kernel | :611 | `FIELD_REGISTERS` |
+| BARRIER_COUNT | 763 | 767 | barriers of the kernel | :620 | `FIELD_BARRIERS` |
+| CONSTANT_BUFFER_ADDR_LOWER(i) | 1024 | 1055 | address of bank 0 | :697 | `FIELD_BANK_LOW` |
+| CONSTANT_BUFFER_ADDR_UPPER(i) | 1056 | 1072 | address of bank 0 | :698 | `FIELD_BANK_HIGH` |
+| CONSTANT_BUFFER_INVALIDATE(i) | 1074 | 1074 | 1 | :702 | `FIELD_BANK_DROP` |
+| CONSTANT_BUFFER_SIZE_SHIFTED4(i) | 1075 | 1087 | bytes of bank 0 / 16 | :705 | `FIELD_BANK_SIZE` |
+| PROGRAM_ADDRESS_LOWER | 1536 | 1567 | address of the code | :706 | `FIELD_CODE_LOW` |
+| PROGRAM_ADDRESS_UPPER | 1568 | 1584 | address of the code | :707 | `FIELD_CODE_HIGH` |
+
 ## Firmware files
 
 From `nvidia-l4t-firmware` 36.4.7-20250918154033, SHA-256 of the package `38dc5a85b4519a6ba1ff2792ae1e00baabbf12e1b7438b9aefdce424da154acb`, directory `/lib/firmware/nvidia/ga10b/`. Computed on 2026-12-28 from that package. The files themselves are not in this repository.

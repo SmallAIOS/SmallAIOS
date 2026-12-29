@@ -20,7 +20,7 @@ use smallaios_kernel::tegra234::gpu;
 const CHANGE: &str = "orin-ga10b-compute-v1";
 
 /// `sources.md`, also after the change was archived.
-fn document() -> String {
+pub(super) fn document() -> String {
     let changes = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../openspec/changes");
     let archived = fs::read_dir(changes.join("archive"))
         .into_iter()
@@ -251,6 +251,9 @@ fn numbers_are_only_where_they_are_compared() {
         "acr_tests.rs",
         "copy_simulator.rs",
         "copy_tests.rs",
+        "image_tests.rs",
+        "launch_reference.rs",
+        "launch_tests.rs",
         "page_tests.rs",
         "pmu_simulator.rs",
         "pmu_tests.rs",
@@ -280,10 +283,11 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 33,
+        looked_at, 38,
         "access, acr, acr_files, acr_image, acr_walk, channel, channel_walk, commands, copy, \
-         copy_ask, copy_report, copy_stop, devices, falcons, firmware, instance, lines, mod, \
-         netlist, node, page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, probe, \
+         copy_ask, copy_report, copy_stop, devices, falcons, finish, firmware, image, instance, launch, \
+         launch_commands, launch_walk, lines, mod, netlist, node, \
+         page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, probe, \
          programs, region, report, steps, window"
     );
     // In the two files with the numbers, no constant beside the lists.

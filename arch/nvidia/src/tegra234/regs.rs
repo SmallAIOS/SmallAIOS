@@ -646,6 +646,165 @@ smallaios_kernel::sourced! {
 
     /// Memory above the region: guards on both sides of the source.
     HIGH_GUARD_KIB: u64 = 64;
+
+    /// The file with our own compiled kernels, as `image.rs` reads it: an ELF
+    /// file of NVIDIA's own kind. Its first 16 bytes, and other numbers in its
+    /// first 64.
+    KERNELS_MAGIC: u64 = 0x3301_0102_464c_457f;
+    KERNELS_ABI: u64 = 7;
+    KERNELS_KIND: u32 = 2;
+    KERNELS_MACHINE: u32 = 190;
+    KERNELS_VERSION: u32 = 0x7e;
+    KERNELS_FLAGS: u32 = 0x57_0557;
+    ELF_HEADER_BYTES: u64 = 64;
+    ELF_SEGMENT_BYTES: u64 = 56;
+    ELF_SECTION_BYTES: u64 = 64;
+    ELF_SYMBOL_BYTES: u64 = 24;
+    ELF_RELOCATION_BYTES: u64 = 16;
+    /// The kinds of its sections.
+    SECTION_PROGRAM: u32 = 1;
+    SECTION_SYMBOLS: u32 = 2;
+    SECTION_STRINGS: u32 = 3;
+    SECTION_NO_BYTES: u32 = 8;
+    SECTION_RELOCATIONS: u32 = 9;
+    SECTION_ATTRIBUTES: u32 = 0x7000_0000;
+    SECTION_CALLS: u32 = 0x7000_0001;
+    SECTION_ACTIONS: u32 = 0x7000_000b;
+    /// Their flags: with "info" naming a section, a constant bank, shared
+    /// memory, code. A code section also has its barriers in there, and in its
+    /// "info" the registers.
+    FLAGS_OF_SECTION: u64 = 0x40;
+    FLAGS_BANK: u64 = 0x42;
+    FLAGS_SHARED: u64 = 0x43;
+    FLAGS_CODE: u64 = 6;
+    CODE_BARRIERS_SHIFT: u32 = 20;
+    CODE_REGISTERS_SHIFT: u32 = 24;
+    CODE_ALIGN: u64 = 128;
+    /// Its symbols: a section, one of our kernels, a function inside of one.
+    SYMBOL_SECTION: u32 = 3;
+    SYMBOL_KERNEL: u32 = 0x1012;
+    SYMBOL_INNER: u32 = 0x22;
+    /// Its parts for the loader: kinds and rights.
+    SEGMENT_LOAD: u32 = 1;
+    SEGMENT_TABLE: u32 = 6;
+    SEGMENT_READ: u32 = 5;
+    SEGMENT_WRITE: u32 = 6;
+    /// The only content of the relocation actions that we accept.
+    ACTIONS_FIRST: u64 = 0x73;
+    ACTIONS_SECOND: u64 = 0x3605_0025_1100_0000;
+    /// The attributes: how a value is stored, and what it is.
+    STORED_NOWHERE: u32 = 1;
+    STORED_IN_HEADER: u32 = 3;
+    STORED_BEHIND: u32 = 4;
+    ATTRIBUTE_BANK: u32 = 0x0a;
+    ATTRIBUTE_FRAME: u32 = 0x11;
+    ATTRIBUTE_STACK: u32 = 0x12;
+    ATTRIBUTE_PARAMETER: u32 = 0x17;
+    ATTRIBUTE_PARAMETERS_BYTES: u32 = 0x19;
+    ATTRIBUTE_MOST_REGISTERS: u32 = 0x1b;
+    ATTRIBUTE_ENDS: u32 = 0x1c;
+    ATTRIBUTE_CALL_STACK: u32 = 0x1e;
+    ATTRIBUTE_REGISTERS: u32 = 0x2f;
+    ATTRIBUTE_SPARSE_FIX: u32 = 0x35;
+    ATTRIBUTE_FIXES: u32 = 0x36;
+    ATTRIBUTE_VERSION: u32 = 0x37;
+    MOST_REGISTERS: u32 = 0xff;
+    KNOWN_FIXES: u32 = 2;
+    INSTRUCTION_BYTES: u32 = 16;
+    /// The last word about a parameter: an address of 8 bytes, a number of 4.
+    PARAMETER_ADDRESS: u32 = 0x21_f500;
+    PARAMETER_NUMBER: u32 = 0x11_f000;
+
+    /// Bank 0, the constants of a launch. That threads in x are at 0 and where
+    /// the parameters begin is known from our own kernels. **The other places,
+    /// 0x28 and 0x118 among them, are inferred** from their code and from one
+    /// other project.
+    BANK_THREADS_AT: usize = 0;
+    BANK_BLOCKS_AT: usize = 0xc;
+    BANK_STACK_AT: usize = 0x28;
+    BANK_BASE_AT: usize = 0x118;
+    BANK_PARAMETERS_AT: u32 = 0x160;
+
+    /// The commands of a launch.
+    COMPUTE_SUBCHANNEL: u32 = 1;
+    METHOD_WAIT: u32 = 0x110;
+    METHOD_REPORT: u32 = 0x158;
+    REPORT_FOUR_WORDS: u32 = 0;
+    METHOD_SHADER_CACHES: u32 = 0x21c;
+    WRITE_BACK_AND_DROP: u32 = 0x14;
+    METHOD_DESCRIPTOR: u32 = 0x2b4;
+    DESCRIPTOR_SHIFT: u32 = 8;
+    METHOD_START: u32 = 0x2c0;
+    START_FRESH: u32 = 3;
+
+    /// The memory of the launches, ours. Where the GPU sees code, banks and
+    /// descriptors. The first and the last page of these are bands, which no
+    /// launch uses.
+    CODE_PLACE: u64 = 0x1000_0000;
+    CODE_PAGES: u64 = 16;
+    PROGRAM_ALIGN: usize = 0x400;
+    BANKS_PLACE: u64 = 0x1001_0000;
+    BANK_PAGES: u64 = 32;
+    BANK_BYTES: usize = 512;
+    DESCRIPTORS_PLACE: u64 = 0x1003_0000;
+    DESCRIPTOR_PAGES: u64 = 18;
+    DESCRIPTORS_AT: usize = 0x1000;
+    DESCRIPTOR_BYTES: usize = 256;
+    /// Where the first launch has its commands, its mark and its entry in the
+    /// ring, behind those of the channel's own two lists, and how far the next.
+    LAUNCH_COMMANDS_AT: usize = 0x400;
+    LAUNCH_COMMANDS_BYTES: usize = 128;
+    LAUNCH_MARK_AT: usize = 0x80;
+    LAUNCH_MARK_BYTES: usize = 64;
+    LAUNCH_ENTRY: usize = 2;
+    MOST_LAUNCHES: usize = 248;
+    /// Threads of a block: the most that we ask for.
+    MOST_THREADS: u32 = 1024;
+}
+
+/// A field of the launch descriptor: its first and its last bit.
+pub type Field = (u32, u32);
+
+/// Constants for fields, and a list of all to compare with `sources.md`.
+macro_rules! fields {
+    ($($(#[$doc:meta])* $name:ident = $first:literal, $last:literal;)*) => {
+        $($(#[$doc])* pub const $name: Field = ($first, $last);)*
+        pub const LAUNCH_FIELDS: &[(&str, Field)] = &[$((stringify!($name), $name)),*];
+    };
+}
+
+fields! {
+    /// Every bit of the descriptor that a launch sets, and no other. What our
+    /// launches leave at 0 is not named here.
+    FIELD_SM_CACHING = 134, 134;
+    FIELD_DROP_TEXTURE_HEADERS = 186, 186;
+    FIELD_DROP_SAMPLERS = 187, 187;
+    FIELD_DROP_TEXTURES = 188, 188;
+    FIELD_DROP_DATA = 189, 189;
+    FIELD_DROP_CODE = 190, 190;
+    FIELD_DROP_CONSTANTS = 191, 191;
+    /// 1: a barrier for system memory before the launch.
+    FIELD_BARRIER_BEFORE = 368, 369;
+    /// 1: no check of the depth of calls.
+    FIELD_CALL_LIMIT = 378, 378;
+    FIELD_BLOCKS_X = 384, 415;
+    FIELD_BLOCKS_Y = 416, 431;
+    FIELD_BLOCKS_Z = 448, 463;
+    /// 3 for version 3.0. The minor number, bits 576 to 579, is 0.
+    FIELD_VERSION = 580, 583;
+    FIELD_THREADS_X = 592, 607;
+    FIELD_THREADS_Y = 608, 623;
+    FIELD_THREADS_Z = 624, 639;
+    FIELD_BANK_VALID = 640, 640;
+    FIELD_REGISTERS = 648, 656;
+    FIELD_BARRIERS = 763, 767;
+    FIELD_BANK_LOW = 1024, 1055;
+    FIELD_BANK_HIGH = 1056, 1072;
+    FIELD_BANK_DROP = 1074, 1074;
+    /// In units of 16 bytes.
+    FIELD_BANK_SIZE = 1075, 1087;
+    FIELD_CODE_LOW = 1536, 1567;
+    FIELD_CODE_HIGH = 1568, 1584;
 }
 
 /// First and last address of some registers.
