@@ -865,8 +865,6 @@ registers! {
     FECS_METHOD: Fecs, Write, "FECS method" = 0x409504;
     // The rest only tells more.
     PMU_ECC: Pmu, Read, "memory errors of the PMU" = 0x10a6b0;
-    PMU_OUTSIDE_ADDRESS: Pmu, Read, "PMU access outside, address" = 0x10a168;
-    PMU_OUTSIDE_STATE: Pmu, Read, "PMU access outside, state" = 0x10a16c;
     PMU_INSTANCE: Pmu, Read, "PMU instance block" = 0x10a480;
     PMU_BUS_ADDRESS: Pmu, Read, "PMU bus access, address" = 0x10a7a0;
     PMU_BUS_DATA: Pmu, Read, "PMU bus access, data" = 0x10a7a4;
@@ -879,11 +877,7 @@ registers! {
     FECS_INTERRUPTS: Fecs, Read, "FECS interrupts for the host" = 0x409c18;
     FECS_STATUS: Fecs, Read, "FECS status" = 0x409400;
     FECS_IDLE: Fecs, Read, "FECS idle state" = 0x409420;
-    FECS_OUTSIDE_ADDRESS: Fecs, Read, "FECS access outside, address" = 0x409168;
-    FECS_OUTSIDE_STATE: Fecs, Read, "FECS access outside, state" = 0x40916c;
     FECS_PLACE: Fecs, Read, "FECS place in its code" = 0x40914c;
-    GPCCS_OUTSIDE_ADDRESS: Gpccs, Read, "GPCCS access outside, address" = 0x41a168;
-    GPCCS_OUTSIDE_STATE: Gpccs, Read, "GPCCS access outside, state" = 0x41a16c;
     GPCCS_PLACE: Gpccs, Read, "GPCCS place in its code" = 0x41a14c;
     GPCCS_WORDS: Gpc0, Read, "GPCCS mailboxes" = 0x502800, FECS_MAILBOXES;
     GPCCS_TRACE: Gpc0, Read, "GPCCS trace words" = 0x5028c0, FECS_TRACES;
@@ -1034,8 +1028,6 @@ pub const STEP_5: &[Register] = &[
     PMU_MESSAGE_HEAD,
     PMU_MESSAGE_TAIL,
     PMU_ECC,
-    PMU_OUTSIDE_ADDRESS,
-    PMU_OUTSIDE_STATE,
     PMU_INSTANCE,
     PMU_BUS_ERROR,
     PMU_BUS_ERROR_FECS,
@@ -1060,13 +1052,9 @@ pub const STEP_5: &[Register] = &[
     FECS_INTERRUPTS,
     FECS_STATUS,
     FECS_IDLE,
-    FECS_OUTSIDE_ADDRESS,
-    FECS_OUTSIDE_STATE,
     FECS_PLACE,
     GPCCS_CPU,
     GPCCS_START,
-    GPCCS_OUTSIDE_ADDRESS,
-    GPCCS_OUTSIDE_STATE,
     GPCCS_PLACE,
     GPCCS_WORDS,
     GPCCS_TRACE,

@@ -330,27 +330,15 @@ fn run<B: Board>(
     pmu.finish_log(going)?;
     // Once more, so that nothing of the end is missed.
     going.next(format_args!(
-        "read the PMU's errors, {:#08x}, {:#08x} and {:#08x}",
-        regs::PMU_ECC.offset(),
-        regs::PMU_OUTSIDE_ADDRESS.offset(),
-        regs::PMU_OUTSIDE_STATE.offset()
+        "read the PMU's memory errors, {:#08x}",
+        regs::PMU_ECC.offset()
     ))?;
     let what = ("the PMU, open at the end", regs::ANSWER_MS);
     pmu.wait(window, going, what, |pmu, window, going, open| {
         let Some(open) = open else { return Ok(None) };
         pmu.messages(window, going, &open, None)?;
-        let mut errors = [0; 3];
-        for (error, register) in errors.iter_mut().zip([
-            regs::PMU_ECC,
-            regs::PMU_OUTSIDE_ADDRESS,
-            regs::PMU_OUTSIDE_STATE,
-        ]) {
-            *error = window.read_quietly(register)?;
-        }
-        let [memory, address, state] = errors;
-        going.tell(format_args!(
-            "PMU: memory errors {memory:#x}, access outside {address:#x} {state:#x}"
-        ));
+        let errors = window.read_quietly(regs::PMU_ECC)?;
+        going.tell(format_args!("PMU: memory errors {errors:#x}"));
         Ok(Some(()))
     })?;
     pmu.settle(window, going)?;
@@ -525,17 +513,13 @@ fn look_beside<B: Board>(
 }
 
 /// What tells how the cores are, read once a second in the watch.
-const WATCHED: [Register; 10] = [
+const WATCHED: [Register; 6] = [
     regs::PMU_BOOT_RESULT,
     regs::FECS_READY,
     regs::FECS_ERROR,
     regs::FECS_CPU,
     regs::GPCCS_CPU,
     regs::GR_INTERRUPTS,
-    regs::FECS_OUTSIDE_ADDRESS,
-    regs::FECS_OUTSIDE_STATE,
-    regs::GPCCS_OUTSIDE_ADDRESS,
-    regs::GPCCS_OUTSIDE_STATE,
 ];
 
 /// The values of [`WATCHED`]. Nobody has seen on this board what they are
@@ -559,15 +543,10 @@ impl Cores {
         pmu: &mut Pmu,
     ) -> Result<Self, Failure> {
         going.next(format_args!(
-            "read FECS and GPCCS, {:#08x}, {:#08x}, {:#08x}, {:#08x}, {:#08x}, {:#08x} and \
-             {:#08x}, now and once a second",
+            "read FECS and GPCCS, {:#08x}, {:#08x} and {:#08x}, now and once a second",
             regs::FECS_CPU.offset(),
             regs::GPCCS_CPU.offset(),
-            regs::GR_INTERRUPTS.offset(),
-            regs::FECS_OUTSIDE_ADDRESS.offset(),
-            regs::FECS_OUTSIDE_STATE.offset(),
-            regs::GPCCS_OUTSIDE_ADDRESS.offset(),
-            regs::GPCCS_OUTSIDE_STATE.offset()
+            regs::GR_INTERRUPTS.offset()
         ))?;
         let mut cores = Self {
             values: [0; WATCHED.len()],
@@ -654,13 +633,13 @@ impl Cores {
     }
 
     fn tell<B: Board>(&self, going: &mut Going<'_, B>, when: &str) {
-        let [boot, ready, error, fecs, gpccs, graphics, a, b, c, d] = self.values;
+        let [boot, ready, error, fecs, gpccs, graphics] = self.values;
         going.tell(format_args!(
             "{when}: PMU boot ROM {boot:#x}, FECS ready word {ready:#x}, error word {error:#x}"
         ));
         going.tell(format_args!(
             "{when}: FECS core {fecs:#x}, GPCCS core {gpccs:#x}, graphics interrupts \
-             {graphics:#x}, access outside: FECS {a:#x} {b:#x}, GPCCS {c:#x} {d:#x}"
+             {graphics:#x}"
         ));
         if self.told > 0 {
             going.tell(format_args!(

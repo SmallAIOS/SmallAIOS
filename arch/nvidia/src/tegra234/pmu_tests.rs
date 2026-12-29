@@ -351,15 +351,13 @@ fn what_a_good_run_says() {
          0x409130: two more closed programs",
         "FECS, ready: there after ",
         "FECS says: the image of a context has 0x7d500 bytes",
-        "PMU: memory errors 0x0, access outside 0x0 0x0",
+        "PMU: memory errors 0x0",
         "the 4 MiB behind the PMU's memory are unchanged",
         "GPU step 5 of 5 done",
         "Now the GPU is watched for 120 s. Do not cut the power yet",
-        ">> read FECS and GPCCS, 0x409100, 0x41a100, 0x400100, 0x409168, 0x40916c, 0x41a168 and \
-         0x41a16c, now and once a second",
+        ">> read FECS and GPCCS, 0x409100, 0x41a100 and 0x400100, now and once a second",
         "at the start of the watch: PMU boot ROM 0x3, FECS ready word 0x7d500, error word 0x0",
-        "at the start of the watch: FECS core 0x0, GPCCS core 0x0, graphics interrupts 0x0, \
-         access outside: FECS 0x0 0x0, GPCCS 0x0 0x0",
+        "at the start of the watch: FECS core 0x0, GPCCS core 0x0, graphics interrupts 0x0",
         ">> write 0x070000, 0x070010 and the first again",
         "watched for 10 of 120 s: guard bands and the 4 MiB behind unchanged",
         "watched for 120 of 120 s: guard bands and the 4 MiB behind unchanged",
@@ -1480,10 +1478,6 @@ fn a_change_of_the_cores_is_told_loudly() {
     let cores = [
         (0x40_9100, 0x10, "FECS core"),
         (0x41_a100, 0x10, "GPCCS core"),
-        (0x40_9168, 0x1234, "FECS access outside, address"),
-        (0x40_916c, 0x8000_0000, "FECS access outside, state"),
-        (0x41_a168, 0x1234, "GPCCS access outside, address"),
-        (0x41_a16c, 0x8000_0000, "GPCCS access outside, state"),
         (0x40_0100, 0x8000_0000, "graphics engine interrupts"),
         (0x40_9818, 0x21, "FECS error word"),
     ];
@@ -1539,21 +1533,48 @@ fn the_cores_are_read_once_a_second() {
     let result = go(|_| {});
     passed(&result);
     let events = step_5(&result.0);
-    for offset in [0x40_9168, 0x41_a168, 0x40_0100] {
+    for offset in [0x40_9100, 0x41_a100, 0x40_0100] {
         let reads = events.iter().filter(|e| **e == Read(offset)).count();
         assert!((100..=125).contains(&reads), "{offset:#x}: {reads}");
     }
+}
+
+/// On the board 0x10a168, 0x10a16c, 0x409168, 0x40916c, 0x41a168 and 0x41a16c
+/// never answer, also while the PMU is open. A pass must not depend on them,
+/// so nothing reads them. And if another one never answers, the log names it.
+#[test]
+fn registers_that_never_answer() {
+    const NEVER: [u32; 6] = [
+        0x10_a168, 0x10_a16c, 0x40_9168, 0x40_916c, 0x41_a168, 0x41_a16c,
+    ];
+    for result in [go(|_| {}), pmu(|pmu| pmu.fecs = vec![(500, 2)])] {
+        for event in step_5(&result.0) {
+            assert!(!matches!(event, Read(offset) if NEVER.contains(&offset)));
+        }
+    }
+    let result = with(|chip| chip.values.push((0x10_a6b0, 0xbadf_5720)));
+    failed(
+        &result,
+        "with FECS and GPCCS: the PMU, open at the end did not come in 3000 ms",
+        UNKNOWN,
+        1,
+    );
+    has(
+        &result.0,
+        "NOTE: the last error answer meanwhile was 0xbadf5720, from memory errors of the PMU at \
+         0x10a6b0",
+    );
 }
 
 /// Some of these registers were never read on this board.
 #[test]
 fn a_core_register_that_does_not_answer_is_not_asked_again() {
     for (offset, flags) in [
-        (0x41_a168, [0, 1, 0]),
-        (0x40_9168, [0x100, 0, 0]),
+        (0x41_a100, [0, 1, 0]),
+        (0x41_a100, [0x100, 0, 0]),
         (0x40_0100, [0, 0, 4]),
-        (0x41_a16c, [0x100, 1, 4]),
-        (0x40_916c, [0; 3]),
+        (0x40_0100, [0x100, 1, 4]),
+        (0x41_a100, [0; 3]),
     ] {
         let result = with(|chip| {
             chip.values.push((offset, 0xbadf_1201));
@@ -1576,7 +1597,7 @@ fn a_core_register_that_does_not_answer_is_not_asked_again() {
     has(&result.0, "CHANGED IN THE WATCH: GPCCS core");
     // A flag without an error answer is not ours.
     let not_ours = "the GPU refused an access or had an error";
-    let result = with(|chip| chip.flags_at = Some((0x41_a168, [0, 1, 0])));
+    let result = with(|chip| chip.flags_at = Some((0x41_a100, [0, 1, 0])));
     in_watch(&result, not_ours, UNKNOWN);
     // Nor is one that was there before our read got such an answer.
     let result = pmu(|pmu| {
@@ -1662,7 +1683,7 @@ fn the_report_has_all_of_it() {
         0x12_21fc, 0x12_41fc, 0x12_0058, 0x12_005c, 0x1100, 0x10_b65c, 0x10_b388, 0x10_a7b0,
         0x10_a988, 0x10_a990, 0x10_a7a0, 0x10_a7a4, 0x10_a7a8, 0x10_a7ac, 0x10_a3c0, 0x10_a008,
         0x10_b528, 0x10_b52c, 0x10_a804, 0x10_a824, 0x10_a4c8, 0x10_a4cc, 0x10_a81c, 0x10_a83c,
-        0x10_a480, 0x10_a6b0, 0x10_a168, 0x10_a16c,
+        0x10_a480, 0x10_a6b0,
     ];
     let mut rows = |first: u32, count: u32| wanted.extend((0..count).map(|i| first + 4 * i));
     rows(0x10_a450, 12);
@@ -1677,9 +1698,8 @@ fn the_report_has_all_of_it() {
     rows(0x50_2800, 18);
     rows(0x50_28c0, 6);
     wanted.extend([
-        0x40_9c18, 0x40_9400, 0x40_9420, 0x40_9168, 0x40_916c, 0x40_914c, 0x41_a168, 0x41_a16c,
-        0x41_a14c, 0x40_0100, 0x40_0700, 0x10_0e4c, 0x10_0e50, 0x10_0e54, 0x10_0e58, 0x10_0e5c,
-        0x10_0e60,
+        0x40_9c18, 0x40_9400, 0x40_9420, 0x40_914c, 0x41_a14c, 0x40_0100, 0x40_0700, 0x10_0e4c,
+        0x10_0e50, 0x10_0e54, 0x10_0e58, 0x10_0e5c, 0x10_0e60,
     ]);
     assert_eq!(read, wanted);
     // Each group was announced.

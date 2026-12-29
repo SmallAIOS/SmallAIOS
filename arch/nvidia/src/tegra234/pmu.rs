@@ -305,14 +305,27 @@ impl Pmu {
         ) -> Result<Option<T>, Failure>,
     ) -> Result<T, Failure> {
         let start = going.board.now();
+        let mut silent = None;
         loop {
             let late = going.since(start) >= limit_ms * 1000;
             let open = self.attend(window, going)?;
             let found = look(self, window, going, open);
+            if let Err(Failure::NoAnswer(register, value)) = found {
+                silent = Some((register, value));
+            }
             if let Some(found) = self.not_yet(found)? {
                 return Ok(found);
             }
             if late {
+                // It may be this register that never answers, and not the PMU.
+                if let Some((register, value)) = silent {
+                    going.tell(format_args!(
+                        "NOTE: the last error answer meanwhile was {value:#010x}, from {} at \
+                         {:#08x}",
+                        register.name(),
+                        register.offset()
+                    ));
+                }
                 return Err(Failure::Silent(what, limit_ms));
             }
             going.pause(regs::PMU_ROUND_US);
