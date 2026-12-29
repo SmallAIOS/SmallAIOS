@@ -43,7 +43,7 @@ try() {
     git rm -r -q --cached . ; git clean -fdqx -e README -e 'a b'
 }
 
-try "nothing" pass 'PASS: no GPU firmware among 2 files, 0 of them'
+try "nothing" pass 'PASS: no GPU firmware or compiled GPU kernel among 2 files, 0 of them'
 # As long as a firmware file, and not one.
 head -c "$size" /dev/zero > zeros
 try "same length" pass 'among 3 files, 1 of them'
@@ -63,6 +63,14 @@ while read -r _ _ name _; do
     cp "$work/firmware/$name" renamed
     try "each file renamed" fail "is the firmware file $name"
 done < "$work/scripts/orin-gpu-firmware.list"
+# Compiled GPU kernels: by name, and by the first bytes of what ptxas writes.
+echo text > 'a b/x.CUBIN'
+try "the name of a compiled kernel" fail "x.CUBIN is a compiled GPU kernel"
+rm 'a b/x.CUBIN'
+printf '\177ELF\2\1\1\063\7\0\0\0\0\0\0\0\2\0\276\0more' > kernels.o
+try "a compiled kernel under another name" fail "kernels.o is a compiled GPU kernel"
+printf '\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\2\0\267\0more' > program
+try "a program for the CPU" pass "among 3 files"
 # Ignored, but added all the same; and staged, then deleted on disk.
 echo '*.dat' > .gitignore; cp "$work/firmware/$one" x.dat
 try "an ignored file" fail "x.dat is the firmware file"

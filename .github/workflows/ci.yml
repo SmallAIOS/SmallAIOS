@@ -147,6 +147,7 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path gpu-kernels/Cargo.toml -- --check
       # orin-ga10b-compute-v1. Here, because this job blocks a merge.
       - name: NVIDIA's GPU firmware is not in the repository
         run: |
@@ -169,6 +170,13 @@ jobs:
       # Crate/feature list is single-sourced in ci/test-matrix.toml so lint
       # coverage tracks test coverage (spec: ci-test-matrix).
       - run: cargo clippy $(python3 scripts/test_matrix.py --emit clippy-args) -- -D warnings
+      # orin-ga10b-compute-v1. Rust to PTX and the rules for barriers and calls.
+      # No ptxas and no GPU here: the image and its results are tested on a PC.
+      - name: GPU kernels compile and keep the rules
+        run: |
+          (cd gpu-kernels && cargo clippy --locked --release --target nvptx64-nvidia-cuda \
+            -Zbuild-std=core -- -D warnings)
+          python3 scripts/test_build_gpu_kernels.py
 
   build-x86_64:
     name: Build x86-64 Kernel

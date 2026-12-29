@@ -4,14 +4,16 @@
 #
 # check-no-gpu-firmware.sh — fail if one of NVIDIA's GPU firmware files is in
 # the repository, under its own or another name (OpenSpec orin-ga10b-compute-v1).
-# They may not be passed on with SmallAIOS.
+# They may not be passed on with SmallAIOS. Nor may the images NVIDIA's
+# assembler makes of our GPU kernels, as long as its licence does not say so.
 #
 # Usage: check-no-gpu-firmware.sh [repository]
 #
 # Looks at everything in git's index, so also at files that are staged but not
 # committed. Compares names, upper and lower case alike, and the SHA-256 of
-# every file as long as one on orin-gpu-firmware.list beside this script. It
-# does not look into archives, and not at older commits.
+# every file as long as one on orin-gpu-firmware.list beside this script. Knows
+# an image by its name or its first 20 bytes. It does not look into archives,
+# and not at older commits.
 
 set -euo pipefail
 export LC_ALL=C
@@ -59,5 +61,15 @@ while IFS= read -r -d '' entry && IFS=' ' read -r kind size _ <&3; do
 done < "$work/index" 3< "$work/sizes"
 [ "$files" = "$(tr -cd '\0' < "$work/index" | wc -c)" ] || die "not every file was looked at"
 
-[ $found = 0 ] || { echo "NVIDIA's firmware may not be passed on. Remove it from the branch's history, too"; exit 1; }
-echo "PASS: no GPU firmware among $files files, $hashed of them compared by checksum"
+# An image is an ELF file for machine 190. `git grep` ends with 1 for "none".
+{ git -C "$repository" ls-files -z -- ':(top,icase)*.cubin' ':(top,icase)*.fatbin' && {
+    git -C "$repository" grep --cached -z -l -a -P '^\x7fELF[\x00-\xff]{14}\xbe\x00' -- ':/' ||
+        [ $? = 1 ]
+}; } > "$work/images" || die "cannot look for images of GPU kernels"
+while IFS= read -r -d '' path; do
+    printf 'FAIL: %q is a compiled GPU kernel\n' "$path"
+    found=1
+done < "$work/images"
+
+[ $found = 0 ] || { echo "None of this may be passed on. Remove it from the branch's history, too"; exit 1; }
+echo "PASS: no GPU firmware or compiled GPU kernel among $files files, $hashed of them compared by checksum"
