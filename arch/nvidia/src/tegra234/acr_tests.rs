@@ -320,7 +320,7 @@ fn what_a_good_run_says() {
         "GSP core: 0x10 after ",
         "flags left by ACR: ring 0x0 0x0, bus 0x0",
         "ACR has stopped: mailboxes 0x0 0x",
-        "PMU after ACR: core 0x0, boot ROM 0x0, state 0x0",
+        "PMU after ACR: core 0x10, boot ROM 0x0, state 0x1a733",
         "0x110600 GSP memory access: 0x00000005, system memory through the CPU's caches, physical",
         ">> write 0x070000, 0x070010 and the first again",
         "our copy of the image is unchanged",
@@ -634,13 +634,12 @@ fn bus_error_read(which: usize) -> usize {
 #[test]
 fn a_change_of_the_pmu_is_told_after_a_success() {
     let note = "NOTE: THE PMU IS NOT AS BEFORE. NVIDIA's program may be running on it";
-    has_not(&go(|_| {}).0, note);
-    for (register, value) in [
-        (0x10_b388, 0x80),
-        (0x10_b65c, 3),
-        (0x10_a0f4, 0x2000),
-        (0x10_b65c, 0xbadf_0003),
-    ] {
+    // Its state changes in every good run.
+    let good = go(|_| {}).0;
+    has(&good, "PMU: reset 0x0, state 0x1b733");
+    has_not(&good, note);
+    has_not(&gsp(|gsp| gsp.after.push((0x10_a0f4, 0x2000))).0, note);
+    for (register, value) in [(0x10_b388, 0x80), (0x10_b65c, 3), (0x10_b65c, 0xbadf_0003)] {
         let result = gsp(|gsp| gsp.after.push((register, value)));
         passed_with(&result, note);
         has(&result.0, "PMU after ACR: core ");

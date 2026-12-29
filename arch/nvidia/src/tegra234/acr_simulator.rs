@@ -149,7 +149,11 @@ impl Gsp {
             0x11_0180 | 0x11_01c0 => self.places[usize::from(offset == 0x11_01c0)] | 0x100_0000,
             0x82_0afc | 0x82_0b1c => 1,
             0x11_0600..0x11_0614 => 5,
-            0x10_a3c0 | 0x10_a0f4 | 0x10_b388 | 0x10_b65c | 0x10_a7b0 | 0x10_a988 | 0x10_a990 => 0,
+            // As our board showed the PMU: halted, and one bit changes.
+            0x10_a0f4 if started => 0x1_a733,
+            0x10_a0f4 => 0x1_b733,
+            0x10_b388 => 0x10,
+            0x10_a3c0 | 0x10_b65c | 0x10_a7b0 | 0x10_a988 | 0x10_a990 => 0,
             0x11_0878 | 0x11_0008 | 0x11_1528 | 0x11_152c | 0x11_0168 | 0x11_016c => 0,
             0x11_1668 => 0x11,
             0x10_0e4c..0x10_0e64 | 0x17_e39c | 0xcc8c => 0,

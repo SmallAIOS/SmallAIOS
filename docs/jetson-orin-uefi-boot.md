@@ -813,7 +813,7 @@ It should take about two seconds.
 | `[gpu]  GSP core: 0x… after … us` | The loader has ended |
 | `[gpu]  flags left by ACR: ring 0x0 0x0, bus 0x0` | Another number is a finding: a register the loader could not reach. The line after it names the register |
 | `[gpu]  ACR has stopped: mailboxes 0x0 0x2 …` | The first number is the result: 0 is good. Note both |
-| `[gpu]  PMU after ACR: core …, boot ROM …, state …` | Note all three |
+| `[gpu]  PMU after ACR: core …, boot ROM …, state …` | Note all three. Good, and seen on our board: core `0x10`, boot ROM `0x0`. The state goes from `0x1b733` to `0x1a733`, and that means nothing |
 | `[gpu]  NOTE: THE PMU IS NOT AS BEFORE. …` | A finding, not a failure: NVIDIA's program for the PMU may be running. **Cut the power as soon as `done` is there** |
 | `[gpu]  0x110600 GSP memory access: …`, five lines | How the loader reached memory. Any value is good; note them down |
 | `[gpu]  our copy of the image is unchanged` | `NOTE: the states in our copy …` and `NOTE: our copy has changed …` are findings, not failures |

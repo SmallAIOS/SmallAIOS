@@ -199,8 +199,12 @@ The kernel SHALL start the signed loader at most once in a boot, whether it succ
 - **THEN** step 4 changes nothing, the loader is not started, and the board switches off
 
 #### Scenario: PMU after a pass
-- **WHEN** the loader has passed and the PMU's core, boot ROM result or state is not as before the start
-- **THEN** serial shows all three and says that a program may be running on the PMU
+- **WHEN** the loader has passed and the PMU's core or boot ROM result is not as before the start
+- **THEN** serial shows both and the PMU's state, and says that a program may be running on the PMU
+
+#### Scenario: Only the PMU's state after a pass
+- **WHEN** the loader has passed and only the PMU's state register is not as before the start
+- **THEN** serial shows it, and nothing says that a program may be running
 
 ### Requirement: The loader's image is checked in memory before it is used
 A check that shares no value with the builder SHALL read the finished image and both descriptors from memory. Every byte SHALL be what the firmware files and the documented layout say, or zero. Without this check the loader SHALL NOT be started.

@@ -513,7 +513,8 @@ fn judge<B: Board>(
     going.board.say(format_args!(
         "PMU after ACR: core {core:#x}, boot ROM {boot:#x}, state {state:#x}"
     ));
-    if looks != ready.pmu.looks {
+    // Not the state: on our board ACR clears a bit of it and starts nothing.
+    if looks[..2] != ready.pmu.looks[..2] {
         // The sources disagree on whether ACR starts it.
         going.board.say(format_args!(
             "NOTE: THE PMU IS NOT AS BEFORE. NVIDIA's program may be running on it: do not let \
@@ -697,7 +698,8 @@ fn diagnose<B: Board>(window: &mut Window<B::Registers>, board: &mut B, why: Fai
             registers[0].offset()
         ));
         for register in registers {
-            // NVIDIA's driver reads this one only from an open core.
+            // NVIDIA's driver reads this one only from an open core. On our
+            // board the bit is set at rest, too, though registers answer.
             if locked && *register == regs::GSP_BOOT_CONFIG {
                 board.say(format_args!("{}: not read, locked", register.name()));
                 continue;
