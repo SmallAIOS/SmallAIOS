@@ -934,6 +934,18 @@ Written and checked on 2026-12-29, not yet used on a board. In memory, made by `
 | PROGRAM_ADDRESS_LOWER | 1536 | 1567 | address of the code | :706 | `FIELD_CODE_LOW` |
 | PROGRAM_ADDRESS_UPPER | 1568 | 1584 | address of the code | :707 | `FIELD_CODE_HIGH` |
 
+## Our own numbers for Granite, step 10
+
+None of these is a fact about the chip. Checked with the model's file on 2026-12-30.
+
+| Number | Value | From | Our name |
+|---|---|---|---|
+| Rows of a panel | 32 | layout of our kernel `mv_panel` | `PANEL` in `onnx-rt/src/model_loader/panels.rs` |
+| Threads of a block, a row for each | 128 | our choice, as in step 9 | `BLOCK` |
+| Most rows of one launch | 6272 | our choice, 100352 / 16, the largest of step 9 | `MOST_ROWS` |
+| Bytes of all weights in panels | 704,643,072 | shapes in the model's file, 169 matrices | in the test only |
+| Step of a rounding, `f32` and `f64` | 2^-24, 2^-53 | IEEE 754, to nearest; `fma.rn.f32` in NVIDIA's PTX manual rounds once | `limit` in `products.rs` |
+
 ## Firmware files
 
 From `nvidia-l4t-firmware` 36.4.7-20250918154033, SHA-256 of the package `38dc5a85b4519a6ba1ff2792ae1e00baabbf12e1b7438b9aefdce424da154acb`, directory `/lib/firmware/nvidia/ga10b/`. Computed on 2026-12-28 from that package. The files themselves are not in this repository.

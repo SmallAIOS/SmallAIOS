@@ -49,9 +49,9 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **8. First kernel** | On the channel of step 7, before it is taken off: `vector_add` over 1024 numbers once, then 100 times, then `write_last` 100 times. One launch at a time, all results compared | `OUR KERNELS RUN ON THE GPU: 201 of 201`, times; after a failure the launch, its mark and first results, and the report of step 7 | Image parser with damaged files; launch descriptor by field; same kernels on the PC's GPU; a model of the shader units that decodes the descriptor itself; wrong results at each place; the same in QEMU | Medium. First GPU heat, small | 1 s for each launch, 30 s in all, then 120 s of watching | One try to stop the channel. A kernel that hangs cannot be stopped in the default mode. Every failure switches the board off (decision 23) |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
 | **9. Matrix product** | On the channel of step 7, after step 8: BF16 matrix times vector, 41 launches in five of Granite's shapes, made-up numbers. **Not yet built:** 60 seconds with memory of launches used again (case 2), and weights in 675 MiB of high memory (case 3) | `THE MATRIX PRODUCT IS RIGHT: 41 of 41`, in how many every bit is the CPU's, GB/s for each shape, the memory's rate | Same kernel and data on the PC's GPU; a model that computes from the GPU's view of memory; wrong, late and missing results; the same in QEMU with fewer rows | Medium: heat and power | 1 s for each launch, 20 s in all, then 120 s of watching | One try to stop the channel. Every failure switches the board off (decision 24) |
-| **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same on the PC's GPU | Medium | 1 s per launch | As step 9 |
-| **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session on the PC's GPU | Medium: longest load | 1 s per launch; gate between | As step 9 |
-| **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and power; the supply may cut out | As step 11 | Take the rate request back, then as step 9 |
+| **10. Granite 350M, hybrid** | The CPU answers the reference prompt. Then all 169 products of the prompt's first token, each compared; then the same answer with every product with a weight matrix on the GPU, the rest on the CPU. **Not yet built for the board** | Both answers, `tokens match`, times side by side | The whole session with the kernel's stand-in on the CPU and with the kernel on the PC's GPU | Medium: longest load, about 7,700 launches | 1 s for each launch, 60 s for the GPU's part, gate before each | As step 9 (decision 25) |
+| **11.** | Left out: it was Granite after one layer alone. Step 10 compares every product of a token, which is more | | | | | |
+| **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and power; the supply may cut out | As step 10 | Take the rate request back, then as step 9 |
 
 "Switch the board off" is the kernel's existing power-off. If the kernel no longer runs, the attendant cuts the power.
 
@@ -542,6 +542,67 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 **Power, by calculation from another board's figures, and not measured on ours.** At the supply: 24 W for step 9 and for Granite at 306 and 204 MHz; 33 W if the power controller raises the memory's rate to 3199 MHz; 33 to 38 W with the GPU at up to 918 MHz as well. The limit stays 35 W. Before the memory's or the GPU's rate is raised, a wattmeter is needed; above 32 W measured, no further stage. If the board goes dark, take the supply as the first suspect and do not repeat the stage.
 
 *Alternative:* real weights at once. 705 MB must then be read, checked and rearranged in the same image, and a failure has more possible causes.
+
+### 25. Step 10 gives the GPU all products with weights, and nothing else
+
+**What exists,** on the PC: the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison. **What does not:** the step on the board. It needs cases 2 and 3 of step 9: memory of launches used again, and the window for the weights.
+
+**A hybrid.** The GPU does the 169 products of a token with weight matrices, 352 million multiplications. Embedding, norms, rotary, attention, activation, cache and the choice of the token stay on the CPU, in the code that has given the reference answer on this board. Call it "Granite with all its matrix products on the GPU", never "Granite on the GPU" alone.
+
+**How it is put together**
+
+- **One boundary,** `MatrixProduct` in `onnx-rt`. The session hands it every product with a weight matrix. The session's own code is the default; `through()` lends the same session, with the same sequence, to another one. So one loaded model gives the CPU's answer and then the GPU's.
+- **An error ends the answer.** The CPU never does a product that the GPU failed at: the answer would not be the GPU's. An error from the work gate keeps its reason.
+- **One copy of the weights in panels,** `PanelLayout`: each matrix at the next free place, 704,643,072 bytes for Granite 350M, 172,032 pages without a rest. The file stays where it is, for the embedding and for comparing. A matrix whose rows are no multiple of 128 is filled up with rows of zeros. Granite 350M needs none; the tiny model for QEMU does, and so the rules for launches hold for it unchanged.
+- **The check is a second statement of the layout.** It goes through the model by row and column and computes in decimal where the kernel will look. It runs after the whole copy is written, so matrices over each other show, too. A test changes each byte of a small copy in turn and gets its row and column.
+- **Launches of at most 6272 rows,** the largest of step 9. So the head is 16 launches, everything else one each.
+- **All of it can be interrupted.** Filling, checking and comparing call their caller every 32 rows, that is every 64 or 128 KiB. The PMU has to be looked after every 100 ms.
+
+**Numbers for Granite 350M**
+
+| Product | Rows x columns | Each token | Launches | Bytes for each |
+|---|---|---|---|---|
+| k, v | 256 x 1024 | 56 | 56 | 524,288 |
+| q, o | 1024 x 1024 | 56 | 56 | 2,097,152 |
+| into the MLP | 4096 x 1024 | 28 | 28 | 8,388,608 |
+| out of the MLP | 1024 x 2048 | 28 | 28 | 4,194,304 |
+| head | 100352 x 1024 | 1 | 16 of 6272 rows | 205,520,896 |
+| **in all** | | **169** | **184** | **704,643,072** |
+
+A token of the prompt other than the last needs no head: 168 launches. The reference prompt of 37 tokens takes 6,232, the 7 steps after it 1,288, the comparison before it 184: **7,704 launches and 24.3 GB read.** Memory for 248 launches therefore has to be used again about 30 times.
+
+**On the PC** (2026-12-30, `granite_checkpoint.rs`, ignored by default): with the stand-in and with `mv_panel` on the RTX A2000, on the real weights, the 8 tokens are the reference's. All 169 products of the first token have the CPU's bits in the kernel's order. The strongest logits after the prompt are within 0.00022 of the reference and all logits within 0.00007 of the session's own.
+
+**What is judged, and the value it passes with**
+
+| Condition | Limit | Known value |
+|---|---|---|
+| The CPU's answer, before the GPU is touched | the 8 reference tokens, else the limit falls to 9 | the board's first answer, 2026-12-28: `791, 6864, 315, 9822, 374, 12366, 13`, then `the model ended it` |
+| The copy, before the first launch and after the last | every weight at its place | Our own memory, read-only for the GPU. In step 9 weights and guards were as they must be |
+| Each result of the 169 products of the first token | the bound below | Arithmetic. Step 9 on the board: 41 of 41. On the PC at most 0.083 of the bound with these weights |
+| Each mark | 1000 ms | step 9: 2408 us at most |
+| The GPU's answer | the 8 reference tokens | the CPU's on the board, and the GPU's on the PC. The best token leads by 6.98 at least, and the two back ends differ by 0.00007 |
+| Guard bands, error words, engine, temperature, PMU | as in step 9 | step 9 passed with them |
+| Time for the GPU's part | 60 s | from the times of step 9: 5 s in kernels, about 4 beside them, about 1 for the CPU's operators, and the comparison of one token on the CPU, not measured there |
+
+**The bound** is that of decision 24 with two additions for real numbers: g S + 2^-53 n S + k 2^-149, with n columns and k = n / 4 + 2. The exact sum no longer fits an `f64`, whose own roundings are the second part. The third is for results too small to be normal. **It must not be made tighter by what was measured.** Made-up numbers came to 1.1e-7 S; Granite's own reach 0.083 of the bound, about 1.3e-6 S, in the products into the MLP, where one input is thousands of times the median and stays in the sum while hundreds of small ones are rounded onto it. A limit guessed from step 9 would have failed a right product.
+
+**Told and not judged,** as no log of the board has a value: the distance of the logits from the reference (the fixture's tolerance is 0.05) and from the CPU's in the same boot; in how many products of the first token every bit is the CPU's, which step 9 showed for made-up numbers only; all times and rates; the memory's rate; the longest time between two looks after the PMU.
+
+**Bits without a library.** The CPU needs the kernel's fused operation for real numbers. A BF16 times an `f32` is exact in `f64`. If the sum there is not, its last bit is made odd, and then rounding to `f32` gives what one rounding would. No NEON and no `unsafe`; 4 million random triples, 6,000 near halfway and all special values equal the C library's.
+
+**Speed: slower than the CPU, and that is no failure.** With the times of step 9 the products of a token take 147 ms, 109 without the head. Beside each kernel step 9 needed 365 to 530 us, mostly for comparing, which the answer does not do; the goal is 100.
+
+| | CPU, measured | Hybrid at 204 MHz, calculated |
+|---|---|---|
+| A step | 167 ms, 5.99 tokens/s | 147 ms in kernels, about 20 on the CPU, 18 to 98 beside the kernels: 3.8 to 5.4 tokens/s |
+| Prompt, 37 tokens | about 3.2 s | 4.1 s in kernels, about 0.4 on the CPU, 0.6 to 3.3 beside them: 5 to 8 s |
+
+`mv_panel` takes one vector and reads the weights again for each token of a prompt; the CPU reads them once for 16. A kernel for several vectors is what makes the prompt faster, and the memory's rate what makes the steps faster. Both belong to step 12.
+
+**Order on the board.** (1) CPU's answer. (2) Copy filled, checked, cleaned to memory, all before GPU step 1. (3) Steps 1 to 8. (4) The first token's products, compared. (5) The reference answer, not compared, token by token on serial. (6) The copy checked again during the watch. New on the board is only that the GPU's results feed the next launch; a boot with case 2 and one with case 3 must have passed before.
+
+*Alternatives:* norms, attention and activation on the GPU as well: seven more kernels, and at this context they are about a tenth of the time. The weights in the file's order: needs a cached input and `shfl`, both new on the board.
 
 ## Risks / Trade-offs
 

@@ -298,6 +298,35 @@ GPU work SHALL be planned for at most 35 W at the board's 19 V, 2.34 A supply. G
 - **WHEN** no measurement is recorded for a clock stage
 - **THEN** the image does not offer that stage
 
+### Requirement: Weights for the GPU are checked by row and column
+Before the first launch that reads a model's weights, every weight of the model SHALL be compared with the copy that the GPU reads, at the place where the kernel looks for its row and column, by code that shares no arithmetic of the layout with the code that made the copy. Rows that fill up a block SHALL be zero.
+
+#### Scenario: Weight at a wrong place
+- **WHEN** one weight of the copy is not that of the model
+- **THEN** no launch reads the copy, and serial names the matrix, the row, the column and both values
+
+#### Scenario: Other work is due
+- **WHEN** the copy is being made or checked
+- **THEN** the kernel looks after temperature and the PMU at least every 100 ms, and can end the work there
+
+### Requirement: The GPU's answer is only the GPU's
+While Granite answers on the GPU, every product with a weight matrix SHALL be the GPU's. If one fails, the answer SHALL end, and the CPU SHALL NOT work out that product or go on with the answer. Serial SHALL say which part of the work the GPU did.
+
+#### Scenario: Launch fails in the middle of a token
+- **WHEN** the mark of a launch does not come
+- **THEN** no further token appears, serial names the product and the launch, and the board switches off
+
+#### Scenario: Work gate closes during the output head
+- **WHEN** the gate closes between two launches of one product
+- **THEN** no further launch starts, and serial shows the gate's reason
+
+### Requirement: Products of real weights are judged before an answer
+Before the first answer, all products of one token SHALL be compared with the exact sums of the model's own weights, and each result SHALL be within the bound that the kernel's roundings allow. The distance of the logits from the reference SHALL be told.
+
+#### Scenario: Large activations
+- **WHEN** a result is farther from the exact sum than any in step 9, and within its bound
+- **THEN** the step goes on
+
 ### Requirement: Same answer as the reference
 Each GPU kernel SHALL match the CPU's result within a stated tolerance on shared test vectors before it is used for a model. Granite 4.0 350M on the GPU SHALL give the recorded reference tokens for the reference prompt with greedy sampling. If a GPU kernel is missing or fails its vectors, the model SHALL NOT silently use it.
 

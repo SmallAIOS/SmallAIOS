@@ -79,15 +79,21 @@ No signed firmware, no GPU memory access.
 - [ ] 8.3 On the board, attended: case 1 with step limit 9, by the visit sheet; verify all 41 products and record GB/s for each shape, the memory's rate and the temperature. (Was: 60 seconds at 306, then 408 MHz. The 60 seconds are case 2, and 408 MHz has moved to step 12: design decision 24)
 - [ ] 8.4 On the board, attended: 60 seconds with the gate between launches at 306 MHz; verify the error limit and record speed and temperature. Needs 8.2c
 
-## 9. Granite: steps 10 and 11
+## 9. Granite: step 10
 
-- [ ] 9.1 Write the remaining kernels in Rust, with vectors shared with the CPU; verify each on the build PC's GPU, then alone on the board; name any that needs `nvcc` and why
-- [ ] 9.2 Write the direct Granite session on the GPU, behind the boundary of `llm-operator-contract-v1` if it exists by then; verify one layer against the CPU within the tolerance
+- [x] 9.1 Put one boundary in the CPU decoder session for all products with weight matrices, the CPU's code as default; verify equal bits and speed with the code before it, and that a failed product ends the answer. (2026-12-30. Was: all remaining kernels. The hybrid of design decision 25 needs none)
+- [x] 9.1a Arrange the weights in the panels of `mv_panel`, with a check that states the layout a second time; verify that each changed byte of a small copy is found at its row and column
+- [x] 9.1b Write the kernel's stand-in on the CPU, and the comparison against the proven bound; verify its fused operation against the C library's
+- [x] 9.1c Let Granite 350M answer the reference prompt through the panels, with the stand-in and with `mv_panel` on the build PC's GPU; verify the 8 tokens, and all products of a token against the bound. (2026-12-30: tokens and bits equal. Ignored by default, as both need the model)
+- [ ] 9.2 Write step 10 for the board as design decision 25 has it: the launcher over the channel of step 9, the weights in the window, looks after the PMU between launches and between the CPU's operators, a report for a failure in the middle of a token. Needs 8.2c. Verify in QEMU with the tiny Granite: its reference tokens; a wrong, late and missing result, a closed gate and a hang in the middle of a token; no answer by the CPU after any of them
+- [ ] 9.2a Independent reviews of step 10, one of the memory and one of what is judged and by which logged value; verify findings are fixed before the visit
+- [ ] 9.2b Build the image with `orin-gpu` and `llm` together, as a recipe and in CI; verify its size, and stack and heap in QEMU
 - [ ] 9.3 On the board, attended: Granite 350M answers the reference prompt; verify the tokens equal the reference and record speed, rates and temperature in `docs/benchmarks`
 
 ## 10. Speed: step 12
 
 - [ ] 10.1 Extend the power controller client for the memory rate message; verify its encoding and that only listed rates are sent
+- [ ] 10.1a Write a kernel that multiplies several vectors in one pass over the panels; verify it as `mv_panel`, and that a prompt reads the weights once for each piece
 - [ ] 10.2 On the board, attended, one change per run: memory rate, GPU rate up to 918 MHz, batched prompt, tensor cores; verify beforehand that the measured power of the stage is at or below 35 W, then that tokens still match and temperature stays below 85 °C
 
 ## 11. Finish
