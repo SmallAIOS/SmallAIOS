@@ -73,10 +73,21 @@ pub(super) const SHAPES: [Shape; 5] = [
     shape(1024, 2048),
     shape(6272, 1024),
 ];
-/// The most rows of [`SHAPES`].
-pub(super) const MOST_ROWS: u32 = 6272;
 /// Case 3 takes the window apart like this: 45 of them fill it.
 pub(super) const TILE: Shape = shape(7680, 1024);
+/// The most rows of a matrix on a real board, which makes none smaller. Tests
+/// of the real sizes use this and no number of their own: on 2026-12-30 it was
+/// 6272, those tests said 7680, and only the board found out.
+pub(super) const MOST_ROWS: u32 = TILE.rows;
+const _: () = {
+    let mut number = 0;
+    while number < SHAPES.len() {
+        assert!(SHAPES[number].rows <= MOST_ROWS);
+        number += 1;
+    }
+    assert!(super::region::WINDOW.is_multiple_of(TILE.weight_bytes() as u64));
+    assert!(super::region::WINDOW / TILE.weight_bytes() as u64 == 45);
+};
 
 /// Launches of case 1 for each shape in its third part, and in its fourth part.
 pub(super) const EACH: usize = 5;

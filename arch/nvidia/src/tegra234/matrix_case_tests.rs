@@ -10,7 +10,7 @@ use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use super::copy_simulator::{Copy, EVER};
 use super::copy_tests::each_of;
 use super::first_context_tests::our_files;
-use super::matrix::{Case, SHAPES};
+use super::matrix::{Case, MOST_ROWS, SHAPES};
 use super::matrix_run::{shape_in_round, task_of_minute, ROUND};
 use super::matrix_tests::{
     bells, failed, go, has, no_long_gap, prepare, step_9, text, Result9, BEFORE, DOORBELL, FIRST,
@@ -406,7 +406,7 @@ fn every_byte_of_the_window_is_read_once() {
 #[ignore = "needs 700 MB and some minutes"]
 fn the_whole_window() {
     let result = high(45 * 60, |board| {
-        board.most_rows = 7680;
+        board.most_rows = MOST_ROWS;
     });
     passed(&result, 46, 46);
     has(&result.0, "1 launch and then 45 of 7680x1024, ");
