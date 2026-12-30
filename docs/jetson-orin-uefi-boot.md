@@ -1440,14 +1440,18 @@ serial log.
 For step 9 of OpenSpec `orin-ga10b-compute-v1`. After the 201 launches of step 8,
 on the same channel, the kernel multiplies matrices of Granite's sizes with
 vectors, 41 times, and compares every result with its own. The numbers are made
-up; no model is needed. **It has not run on a board yet.**
+up; no model is needed. **It has not run on a board yet.** In QEMU it ran with at
+most 512 rows. The full sizes, up to 6272 rows in 49 blocks, have run in the
+simulator of the tests and on the PC's GPU, which is another chip. So this visit
+is their first run on the Orin's.
 
 **One visit, one boot, from a cold start,** and it needs a go. The terms of the
 sheets for steps 4, 5 and 8 apply in full: a person stays at the board all the
 time with the plug in reach, and a kernel that hangs cannot be stopped.
 
 **The supply** gives 19 V and 2.34 A. About 24 W are expected, by calculation, and
-33 W if the power controller raises the memory's rate by itself. If you have a
+33 W if the power controller raises the memory's rate by itself. **Both figures come
+from measurements of another board; ours was never measured.** If you have a
 wattmeter for the wall, note idle and highest. If the board goes dark or starts
 again under load, suspect the supply, cut the power and do not repeat it.
 
@@ -1487,7 +1491,7 @@ Up to the end of step 8 everything is as on its sheet. Then:
 |---|---|
 | `[gpu]  OUR KERNELS RUN ON THE GPU: 201 of 201 …`, `GPU step 8 of 9 done. Its channel stays for step 9 …` | |
 | `[gpu]  GPU step 9: matrix products, 41 launches …` | It begins |
-| `[gpu]  made-up weights and 4 vectors: written in … us, and the CPU's answers in … us …` | Up to a few seconds. Note them |
+| `[gpu]  made-up weights and 4 vectors: written in … us, and the CPU's answers in … us …` | Up to a few seconds. Note them, and **the longest time between two looks after the PMU if it is above 100000 us**. It is no failure |
 | `[gpu]  clocks: GPC 0 306000000 Hz, … memory 204000000 Hz` | Comes after every part. **Note a memory rate other than 204000000.** It is no failure |
 | `>> [gpu]  ring the doorbell for product 1 of 41 …` | The first matrix product on this GPU |
 | `[gpu]  the first product: 1 of 1 right …` | **It has computed** |
@@ -1499,6 +1503,8 @@ Up to the end of step 8 everything is as on its sheet. Then:
 | `[gpu]  DONE. … CUT THE POWER NOW …` | **Do it** |
 | `[gpu]  Step 9 has failed …: …` | Which part, which launch, and the reason. Then the report |
 | `[gpu]  … rows are wrong, in … blocks`, `row …: …, wanted …`, `all of them are the right ones for vector …` | **Note them** |
+| `[gpu]  these results are not right. Looking whether they still come` | The step has failed. It looks for about a third of a second |
+| `[gpu]  THEY CAME LATE: after … ms more all of them are right`, or `after … ms more still not right: …` | **Note which of the two.** They are different faults |
 | `[gpu]  GPU step 9 of 9 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
 
 Step 9 should take two to five seconds, 20 at most. `temp_c` should rise by a few
@@ -1511,6 +1517,8 @@ degrees at most.
 
 | Seen | Most likely | Next |
 |---|---|---|
+| `THEY CAME LATE`, `the kernel ended after its report` | The computation is right. The mark came before the kernel's end, or the results left a cache after it | The order of the report and the flushes. How many ms, and how many rows |
+| `its mark is there, and no result`, also after the later looks | The kernel's constant bank, or it was never started | The offsets of its parameters, as on the sheet for step 8 |
 | Few rows wrong, in one block | One group of threads, or its place | The first row and both values |
 | All rows wrong, and they fit another vector | Old memory seen by the GPU | The caches at the start of a launch |
 | All rows wrong, and nothing fits | The layout, or the parameters | The same shape on the PC's GPU |

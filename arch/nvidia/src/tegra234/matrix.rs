@@ -146,11 +146,12 @@ pub(super) struct Answer {
 }
 
 /// One row with all vectors.
-fn answers(numbers: Numbers, shape: Shape, row: usize, inputs: &Inputs) -> [Answer; VECTORS] {
+fn answers(numbers: Numbers, shape: Shape, row: usize, inputs: &[f32]) -> [Answer; VECTORS] {
     let mut sums = [[0f32; 4]; VECTORS];
     let mut both = [[0f64; 2]; VECTORS];
     for col in (0..shape.cols as usize).step_by(4) {
         let weights = numbers.four(shape, row, col);
+        let inputs = inputs.chunks_exact(LONGEST);
         for ((sums, both), input) in sums.iter_mut().zip(&mut both).zip(inputs) {
             let input = input[col..].iter();
             for ((sum, weight), x) in sums.iter_mut().zip(weights).zip(input) {
@@ -253,10 +254,9 @@ const RESULT_AT: usize = PAGE as usize;
 
 /// Bytes that are written or compared at once: few enough for one turn.
 pub(super) const PART: usize = 1 << 20;
-/// Rows that the CPU works out at once.
-const ROWS_AT_ONCE: usize = 256;
-
-type Inputs = [[f32; LONGEST]; VECTORS];
+/// Rows that the CPU works out at once. The PMU wants a look every 100 ms, and
+/// QEMU, slow as it is with these numbers, needs some 10 ms for the longest 32.
+pub(super) const ROWS_AT_ONCE: usize = 32;
 
 /// The memory of step 9, in the channel's tables from the start.
 pub(super) struct Matrix {
@@ -269,8 +269,8 @@ pub(super) struct Matrix {
     most_rows: u32,
     /// For each shape, row after row.
     answers: [Vec<[Answer; VECTORS]>; SHAPES.len()],
-    /// The numbers of [`Self::inputs`].
-    own: Box<Inputs>,
+    /// The numbers of [`Self::inputs`], one vector after the other.
+    own: Vec<f32>,
     /// What was asked for last at each place.
     places: [Option<Task>; PLACES],
     begun: usize,
@@ -310,11 +310,12 @@ impl Matrix {
         }
         // Not one that this memory has for something else.
         let numbers = Numbers::new(contents.long(What::Second, 1 << 30));
-        let mut own = Box::new([[0f32; LONGEST]; VECTORS]);
-        for (vector, own) in own.iter_mut().enumerate() {
-            for (at, own) in own.iter_mut().enumerate() {
-                *own = f32::from_bits(numbers.input(vector, at));
-            }
+        // Never as an array: its 32 KiB would lie on UEFI's stack first.
+        let mut own = Vec::new();
+        own.try_reserve_exact(VECTORS * LONGEST).map_err(|_| NONE)?;
+        for vector in 0..VECTORS {
+            let numbers = (0..LONGEST).map(|at| f32::from_bits(numbers.input(vector, at)));
+            own.extend(numbers);
         }
         Ok(Box::new(Self {
             weights,
@@ -388,7 +389,7 @@ impl Matrix {
                 bytes.copy_from_slice(&long(self.contents, number * 8));
             }
         }
-        let numbers = self.own.iter().flatten();
+        let numbers = &self.own;
         let bytes = self.inputs.bytes().chunks_exact_mut(4);
         for (bytes, number) in bytes.zip(numbers) {
             bytes.copy_from_slice(&number.to_le_bytes());
@@ -519,6 +520,13 @@ impl Matrix {
         }
     }
 
+    /// The same after the chip had more time.
+    pub fn compare_again(&self, place: usize, mut clean: impl FnMut(Ours)) -> Result<(), Wrong> {
+        let part = self.results.part(place * PLACE_BYTES, PLACE_BYTES);
+        clean(part.ok_or(NO_PLACE)?);
+        self.compare(place).map(|_| ())
+    }
+
     /// What can be said about wrong results.
     pub fn detail(&self, place: usize) -> Option<Detail> {
         let (task, shape) = self.task(place).ok()?;
@@ -593,7 +601,7 @@ impl Matrix {
     pub fn look_at_rest(&self, mut clean: impl FnMut(Ours)) -> Result<(), Wrong> {
         clean(self.inputs.memory());
         let view = self.inputs.view();
-        let numbers = (0..).step_by(4).zip(self.own.iter().flatten());
+        let numbers = (0..).step_by(4).zip(&self.own);
         let end = VECTORS * LONGEST * 4;
         for (at, number) in numbers {
             if view.word(at) != Some(number.to_bits()) {

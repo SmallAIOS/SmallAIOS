@@ -963,8 +963,14 @@ fn the_image_of_this_pc_is_read() {
         (1024, [8, 0, 0, 0x16c], vec![Address, Number])
     );
     assert_eq!(shape("block_dot"), (1664, [16, 1, 4096, 0x17c], adds));
-    // Step 8 takes it.
+    let of_panel = vec![Address, Address, Address, Number, Number];
+    assert_eq!(shape("mv_panel"), (3072, [37, 0, 0, 0x180], of_panel));
+    // Steps 8 and 9 take it, and the pretend board computes with it.
     assert_eq!(super::vector::check_kernels(&image), Ok(()));
+    assert_eq!(super::matrix::check_kernel(&image), Ok(()));
+    let (file, text) = (file.clone().leak(), text.clone().leak());
+    let kept = Image::check(file, text.as_bytes(), |_| real).unwrap();
+    super::matrix_tests::an_image_gets_through(kept);
     // A second reader of the same file: the vendor's.
     let tool = std::env::var("CUOBJDUMP");
     let tool = tool.unwrap_or("/usr/local/cuda-12.6/bin/cuobjdump".to_string());

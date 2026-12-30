@@ -15,7 +15,9 @@ use super::copy_tests::each_of;
 use super::first_context_tests::our_files;
 use super::image::{Image, Kind};
 use super::image_tests::{code_of, fake, invented, usual, Fake};
-use super::matrix::{check_kernel, limit, parse_matrix, Answer, Numbers, MAX_MATRIX_FILE, SHAPES};
+use super::matrix::{
+    check_kernel, limit, parse_matrix, Answer, Numbers, MAX_MATRIX_FILE, ROWS_AT_ONCE, SHAPES,
+};
 use super::matrix_run::PRODUCTS;
 use super::region::tests::lend;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
@@ -34,7 +36,8 @@ type Result9 = (Orin, Result<bool, End>);
 fn product() -> Fake {
     use Kind::{Address, Number};
     let parameters = [Address, Address, Address, Number, Number];
-    fake("mv_panel", 7936, 40, &parameters)
+    // The numbers of our own build.
+    fake("mv_panel", 3072, 37, &parameters)
 }
 
 fn all_kernels() -> Vec<Fake> {
@@ -49,9 +52,13 @@ fn our_kernels() -> Image<'static> {
 }
 
 fn prepare(board: &mut Orin) {
-    board.kernels = Some(our_kernels());
     let all = all_kernels();
     let of = |name: &str| code_of(all.iter().find(|fake| fake.name == name).unwrap());
+    prepare_with(board, our_kernels(), of);
+}
+
+fn prepare_with(board: &mut Orin, image: Image<'static>, of: impl Fn(&str) -> Vec<u8>) {
+    board.kernels = Some(image);
     let programs = vec![
         (of("vector_add"), Program::Add),
         (of("write_last"), Program::Last),
@@ -70,6 +77,18 @@ fn go(change: impl FnOnce(&mut Orin)) -> Result9 {
         board.region = None;
         (board, end)
     })
+}
+
+/// All products in their real sizes with an image that was not invented. For
+/// the test that takes one from this PC.
+pub fn an_image_gets_through(image: Image<'static>) {
+    let result = go(|board| {
+        board.most_rows = 6272;
+        prepare_with(board, image, |name| {
+            image.kernel(name).unwrap().code().to_vec()
+        });
+    });
+    passed(&result, 41);
 }
 
 fn host(change: impl FnOnce(&mut Copy) + 'static) -> Result9 {
@@ -218,12 +237,24 @@ fn a_good_run_makes_exactly_these_products() {
         "6272x1024: 10 times, ",
         // What 204 MHz allow, less what the looks for the mark add.
         " at most. 6.",
-        "clocks: GPC 0 306000000 Hz, GPUSYS ",
+        // As our board said after each part of step 8.
+        "clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz\n",
         "it has read 244 entries of its ring\ncode, constants",
     ] {
         has(&board, line);
     }
     assert!(!text(&board).contains("NOTE"), "{}", text(&board));
+    drop(chip);
+    // While the CPU works out its answers, somebody looks at the temperature
+    // and the PMU after every few rows.
+    let events = step_9(&board);
+    let is_line = |e: &Event| matches!(e, Said(line) if line.starts_with("made-up weights"));
+    let before = events.iter().position(is_line).unwrap();
+    let looks = events[..before].iter().filter(|e| matches!(e, Read(_)));
+    let rows: u32 = SHAPES.iter().map(|shape| shape.rows).sum();
+    let (looks, wanted) = (looks.count(), rows as usize / ROWS_AT_ONCE);
+    assert_eq!((rows, ROWS_AT_ONCE), (12_672, 32));
+    assert!(looks >= wanted, "{looks} looks, not {wanted}");
     // Nothing else of the GPU is touched than in step 8.
     let writes: Vec<_> = step_9(&board)
         .into_iter()
@@ -456,12 +487,65 @@ fn results_that_are_too_far_off_end_the_step() {
             &format!("the last launch is number {all} of 242. Its mark: 0x5a08"),
         );
         assert_eq!(bells(&result.0), *launch);
+        // It has looked for 50 times 5 ms whether they still come.
+        has(&result.0, "Looking whether they still come\nafter ");
+        has(&result.0, " ms more still not right: ");
         has(
             &result.0,
             "what the kernels read, and all memory between their results, is as it was",
         );
         has(&result.0, "stopped after ");
     });
+}
+
+/// Right results after the mark are a failure, too, but another one than wrong
+/// results, and the log of the one visit says which.
+#[test]
+fn late_results_are_told_from_wrong_ones() {
+    let cases = [
+        // All of them, and one of them: soon, and long after it.
+        (1, FIRST, Fault::Late(3000), 0, "1 of 2 blocks", false),
+        (3, MANY, Fault::Late(100_000), 0, "", false),
+        (
+            3,
+            MANY,
+            Fault::LateNumber(77, 3000),
+            77,
+            "1 rows are wrong, in 1 of 4 blocks",
+            true,
+        ),
+        (
+            41,
+            MANY,
+            Fault::LateNumber(511, 200_000),
+            511,
+            "1 rows are wrong, in 1 of 4",
+            true,
+        ),
+    ];
+    each_of(&cases, |(launch, part, wrong, row, detail, is_one)| {
+        let result = fault(launch, wrong);
+        failed(
+            &result,
+            &format!(
+                "{part}launch {}: the kernel ended after its report: at the first look number \
+                 {row} was not there, a moment later all are right",
+                BEFORE + launch
+            ),
+        );
+        has(&result.0, "THEY CAME LATE: after ");
+        if is_one {
+            has(&result.0, detail);
+        }
+        assert!(!text(&result.0).contains("still not right"));
+        assert_eq!(bells(&result.0), launch);
+    });
+    // Later than anybody looks.
+    let result = fault(3, Fault::LateNumber(77, 900_000));
+    failed(
+        &result,
+        &format!("{MANY}launch 204: 1 of 512 results are too far off, first row 77: "),
+    );
 }
 
 /// Near enough, but not the CPU's bits: no failure, and always told.
@@ -535,14 +619,17 @@ fn a_mark_that_does_not_come_or_is_wrong() {
         let ends = !matches!(wrong, Fault::NeverEnds | Fault::Error(..));
         assert_eq!(text(&result.0).contains("NOT stopped after"), !ends);
     });
-    // A mark that is early is one without results: a kernel that takes 2.7 ms.
+    // A mark that is early comes before the results: a kernel that takes 2.7 ms.
     let result = kernels(|kernels| {
         kernels.bytes_each = 100;
         kernels.faults = vec![(BEFORE, Fault::Early)];
     });
     failed(
         &result,
-        &format!("{FIRST}launch 202: its mark is there, and no result. "),
+        &format!(
+            "{FIRST}launch 202: the kernel ended after its report: at the first look number 0 \
+                was not there"
+        ),
     );
     // Found by the one look after the end of the wait.
     let result = go(|board| {

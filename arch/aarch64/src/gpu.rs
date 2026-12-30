@@ -178,7 +178,10 @@ pub fn run() {
     };
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::show_memory(board.region.as_ref(), board.high.as_ref(), limit);
-    match tegra234::run(&mut board, limit) {
+    let end = tegra234::run(&mut board, limit);
+    #[cfg(feature = "cooling-test")]
+    crate::gpu_test::stack_ends();
+    match end {
         End::RunOn => {}
         End::SwitchOff(why) => cooling::power_off(why),
         End::CutThePower => loop {

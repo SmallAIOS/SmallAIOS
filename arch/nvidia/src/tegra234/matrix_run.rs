@@ -26,7 +26,7 @@ use super::programs::check_clocks;
 use super::region;
 use super::steps::{check_guards, Board, Failure};
 use super::vector::Wrong;
-use super::vector_run::{OnTheWindow, Times};
+use super::vector_run::{first_and_second, OnTheWindow, Times};
 
 const STEP_9_MS: u64 = 20_000;
 /// A launch takes from 80 us to some milliseconds, and its time shall say how
@@ -277,8 +277,12 @@ impl<B: Board> Step<'_, '_, B> {
                 bits.first
             )),
             Err(why) => {
+                // Before the next look, which may find other ones.
                 self.tell_detail(ready.place);
-                return Err(wrong(why));
+                let later = self.look_later_at_products(ready.place, why);
+                return first_and_second(Err(why), later)
+                    .map_err(wrong)
+                    .and(Ok(took));
             }
         }
         let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
@@ -290,6 +294,29 @@ impl<B: Board> Step<'_, '_, B> {
         self.trouble()?;
         self.own.products.right += 1;
         Ok(took)
+    }
+
+    /// Whether wrong results still become right. The launch has failed either
+    /// way, but a kernel that computes wrong is another fault than one whose
+    /// results come late.
+    #[inline(never)]
+    fn look_later_at_products(&mut self, place: usize, first: Wrong) -> Result<(), Wrong> {
+        let start = self.going.board.now();
+        let last = self.look_later(Err(first), |step| {
+            let matrix = step.own.matrix.as_ref().ok_or(NO_MEMORY)?;
+            let board = &mut *step.going.board;
+            Ok(matrix.compare_again(place, |piece| board.clean_and_invalidate(piece)))
+        });
+        let after = self.going.since(start) / 1000;
+        match last {
+            Ok(()) => self.going.tell(format_args!(
+                "THEY CAME LATE: after {after} ms more all of them are right"
+            )),
+            Err(why) => self
+                .going
+                .tell(format_args!("after {after} ms more still not right: {why}")),
+        }
+        last
     }
 
     /// What the wrong results of a launch have in common.

@@ -224,6 +224,10 @@ In step 9 each result SHALL be compared with the exact sum of the same numbers, 
 - **WHEN** one result of any launch is farther from the exact sum than its bound
 - **THEN** the step fails, no further launch starts, and serial names the shape, the vector, the row, both values and the bound
 
+#### Scenario: Right results that come late
+- **WHEN** the mark of a product is there, a result is not, and all of them are right a moment later
+- **THEN** the step fails all the same, and serial says that the kernel ended after its report, and after how many milliseconds the results were right
+
 #### Scenario: Near enough with other bits
 - **WHEN** all results are within their bounds and one differs from the CPU's in its lowest bit
 - **THEN** the step goes on, and serial names the launch and the row and counts the product as not equal

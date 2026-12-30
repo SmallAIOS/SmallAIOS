@@ -128,6 +128,8 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
         (22, 1) if since_start("fast-clock") && matches!(clock, 41 | 236) => 409_000_000,
         (22, 1) if matches!(clock, 41 | 236) => GPC_HZ.load(Relaxed),
         (22, 1) if clock == 31 && has("gpu-memory-fast") => 3_199_000_000,
+        // Our board's, in the logs of steps 7 and 8.
+        (22, 1) if clock == 304 => 918_000_000,
         (22, 1) => 204_000_000,
         (22, 2) => {
             GPC_HZ.store(third, Relaxed);
@@ -165,29 +167,40 @@ pub fn region_below() -> u64 {
 /// The GPU's memory, for `gpu-wpr-region`.
 static REGION: AtomicU64 = AtomicU64::new(0);
 
-/// How far the stack has grown, seen from here. UEFI's is all there is, with
-/// 128 KiB, and before `gpu::run` about 7 KiB of them are in use.
+/// UEFI's stack is all there is, with 128 KiB, and before `gpu::run` about 7 KiB
+/// of them are in use. So many bytes below that get a pattern.
+const PAINTED: u64 = 96 * 1024;
+const PATTERN: u64 = 0x5AFE_57AC_5AFE_57AC;
 static STACK_TOP: AtomicU64 = AtomicU64::new(0);
-static STACK_USED: AtomicU64 = AtomicU64::new(0);
 
+/// Fill the free stack with a pattern, so that [`stack_ends`] sees every frame,
+/// also of a function that touches no register and calls nothing.
+#[inline(never)]
 pub fn stack_begins() {
-    let local = 0u8;
-    STACK_TOP.store(&raw const local as u64, Relaxed);
+    let local = 0u64;
+    let top = &raw const local as u64;
+    STACK_TOP.store(top, Relaxed);
+    // Not the frame of this function, nor what a call from it may use.
+    for place in (top - PAINTED..top - 1024).step_by(8) {
+        // SAFETY: within UEFI's stack, below everything that is in use. An
+        // interrupt uses it, too, but has ended when this goes on.
+        unsafe { core::ptr::write_volatile(place as *mut u64, PATTERN) };
+    }
 }
 
-/// Called with each access to a register, and when memory was cleaned: both
-/// are at the end of long ways. Tells each further 4 KiB once.
-fn look_at_stack() {
-    let local = 0u8;
-    let used = STACK_TOP
-        .load(Relaxed)
-        .saturating_sub(&raw const local as u64)
-        / 4096;
-    if used > STACK_USED.fetch_max(used, Relaxed) {
-        uart::puts("[test] stack for the GPU steps, KiB: ");
-        uart::put_dec(used * 4 + 4);
-        uart::puts("\n");
-    }
+/// Tell how deep the stack was at most since [`stack_begins`], interrupts
+/// included.
+#[inline(never)]
+pub fn stack_ends() {
+    let top = STACK_TOP.load(Relaxed);
+    let mut places = (top - PAINTED..top).step_by(8);
+    // SAFETY: as above, and only read.
+    let is_used =
+        |place: &u64| unsafe { core::ptr::read_volatile(*place as *const u64) } != PATTERN;
+    let deepest = places.find(is_used).unwrap_or(top);
+    uart::puts("[test] stack for the GPU steps, KiB: ");
+    uart::put_dec((top - deepest).div_ceil(1024));
+    uart::puts("\n");
 }
 
 /// Print what the script compares with the GPU's memory: where this kernel's
@@ -260,7 +273,6 @@ fn try_cache() {
 
 /// Called after memory was cleaned and invalidated.
 pub fn show_cleaned(start: u64, length: u64) {
-    look_at_stack();
     if length == 64 || gpu_test_launch::is_quiet() {
         // Step 6 looks at one line again and again, step 8 at everything.
         return;
@@ -554,7 +566,6 @@ impl Gpu {
 impl Registers for Gpu {
     fn read(&mut self, offset: u32) -> u32 {
         must_be_awake(offset);
-        look_at_stack();
         let ring = has("gpu-ring-stuck");
         if let Some(value) = probe_read(offset) {
             return value;
@@ -621,7 +632,6 @@ impl Registers for Gpu {
 
     fn write(&mut self, offset: u32, value: u32) {
         must_be_awake(offset);
-        look_at_stack();
         if let Some(register) = kept(offset) {
             register.store(value, Relaxed);
             if offset == ENGINES {

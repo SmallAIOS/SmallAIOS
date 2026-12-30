@@ -473,7 +473,7 @@ What follows from it: both now have the board's own table, all 20 rows, with its
 
 One finding: all five of FECS's marks were in the image after "bind" already, with 13 words of its head changed. They therefore prove that FECS had the image, not that it saved the state. That the state is good is shown by mark C2, and by the kernels of step 8.
 
-**The stack.** UEFI's is all there is, and its specification asks for no more than 128 KiB. The first boot in QEMU overflowed it: each step handed its state to the next by value, and steps 5 and 6 alone had come to about 100 KiB. Now the large parts are on the heap and each step has a frame of its own: 40 KiB for all of steps 1 to 8, and as much for steps 1 to 7. `test-orin-gpu.sh` measures it in each boot and fails above 56 KiB.
+**The stack.** UEFI's is all there is, and its specification asks for no more than 128 KiB. The first boot in QEMU overflowed it: each step handed its state to the next by value, and steps 5 and 6 alone had come to about 100 KiB. Now the large parts are on the heap and each step has a frame of its own: 47 KiB for all of steps 1 to 8, and as much for steps 1 to 7. (Until the review of step 9 this said 40, by a way of measuring that missed frames: decision 24.) `test-orin-gpu.sh` measures it in each boot and fails above 56 KiB.
 
 *Alternative:* let FECS save into the channel's own image. Fewer pages, but a failed save would leave a half-made image where the channel uses it.
 
@@ -518,11 +518,11 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 - **What decides is |y - r| <= g S,** with r the exact sum, S the sum of the absolute products, g = k u / (1 - k u), u = 2^-24, k = columns / 4 + 2: 1.54e-5 for 1024 columns. A product passes at most columns / 4 fused steps and two additions, each rounded once. This is arithmetic and no guess about the chip, so no logged value is needed for it. On the PC's GPU the largest error was 1.1e-7 S.
 - **Whether every bit is the CPU's is always looked at and only told.** The bound sees only a small part of errors in the lowest bit of a weight, 8 % on the PC. A log with less than `bits equal in 41 of 41` is a pass that somebody has to explain before the next boot.
 - **The layout is stated twice.** Memory is filled word by word, by a formula that knows no rows. The CPU's answer finds a weight by row and column in a way of its own.
-- **The CPU's answers are ready before the first launch,** so it never competes with the GPU for memory while a time is taken. It works in pieces, with a look after the PMU between.
+- **The CPU's answers are ready before the first launch,** so it never competes with the GPU for memory while a time is taken. It works in pieces of 32 rows, with a look after the PMU between, which has to come every 100 ms. In QEMU the longest time without one is about 12 ms; the board tells its own.
 - **The second reader compares numbers with sizes.** For this kernel it states in decimal: weights rows x columns x 2 bytes at a multiple of 256, vector columns x 4 at a multiple of 16, result rows x 4, rows a multiple of 128 and equal to the threads. Until now nobody compared an argument that is a number with the memory beside it.
 - **The page tables are read in full once,** when the memory of launches is first checked, and compared again after each part. Before, they were read before each launch.
 - **Looks for the mark come every 20 us** instead of 100, as the time shall say how fast the memory is. That holds for these launches only.
-- **After wrong results** the report says how many rows, in how many blocks, the first one with its bound, and which other vector they would fit. There is no look whether the right ones still come, unlike in step 8: `write_last` has shown on the board that the mark comes at the kernel's end.
+- **After wrong results** the report says how many rows, in how many blocks, the first one with its bound, and which other vector they would fit. Then it looks up to 50 times, 5 ms and three flushes apart, whether the right ones still come, as in step 8, and says how long that took. The step fails either way, but a late result is reported as `the kernel ended after its report` and not as a wrong number, since a failed run is not repeated. `write_last` has shown on the board that the mark comes at the kernel's end, but only for 4 KiB of results; the largest product writes 24.5 KiB.
 - **Without the kernel, or if `\gpu\matrix.txt` says anything but 1, the limit falls to 8.** No file means case 1.
 - **Told and never judged:** GB/s, times, bits, and the memory's rate, which the power controller may raise by itself.
 
@@ -535,7 +535,11 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 | 60 seconds of launches | Case 2, not built yet | It needs places of launches used again and a ring that wraps. Both are changes in the code that decides where the GPU writes, and case 1 says first whether the speed is worth it |
 | Weights where Granite's will be | Case 3, not built yet | The second reader permits work only below 0x20000000. A window needs a second range and 340 pages of tables |
 
-**Power, by calculation and not measured.** At the supply: 24 W for step 9 and for Granite at 306 and 204 MHz; 33 W if the power controller raises the memory's rate to 3199 MHz; 33 to 38 W with the GPU at up to 918 MHz as well. The limit stays 35 W. Before the memory's or the GPU's rate is raised, a wattmeter is needed; above 32 W measured, no further stage. If the board goes dark, take the supply as the first suspect and do not repeat the stage.
+**Full sizes.** QEMU takes at most 512 rows, as it is too slow for more within the step's 20 seconds. 6272 rows in 49 blocks have run in the simulator of the tests, there also with the real image, and on the PC's sm_86. On sm_87 the board is the first.
+
+**Stack.** The steps run on UEFI's 128 KiB. The vectors, 32 KiB, were first made as an array, which the compiler built on the stack: 74 KiB in all, and the check in QEMU still said 40, because it looked only where registers were read or memory was cleaned. Now they are made on the heap, and the test build fills the free stack with a pattern and tells the deepest change, interrupts included: 47 KiB with a limit of 8 or 9, against a limit of 56.
+
+**Power, by calculation from another board's figures, and not measured on ours.** At the supply: 24 W for step 9 and for Granite at 306 and 204 MHz; 33 W if the power controller raises the memory's rate to 3199 MHz; 33 to 38 W with the GPU at up to 918 MHz as well. The limit stays 35 W. Before the memory's or the GPU's rate is raised, a wattmeter is needed; above 32 W measured, no further stage. If the board goes dark, take the supply as the first suspect and do not repeat the stage.
 
 *Alternative:* real weights at once. 705 MB must then be read, checked and rearranged in the same image, and a failure has more possible causes.
 

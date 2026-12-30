@@ -318,7 +318,7 @@ impl<B: Board> Step<'_, '_, B> {
         // At once, before anything else can take time.
         let first = vector.compare(result);
         if first.is_err() {
-            let later = self.look_later(result, first);
+            let later = self.look_later(first, |step| step.compare_again(result));
             first_and_second(first, later).map_err(wrong)?;
         } else if matches!(task, Task::Last { .. }) {
             self.going.check()?;
@@ -348,17 +348,17 @@ impl<B: Board> Step<'_, '_, B> {
     /// become right says why. Another failure meanwhile ends only the looks,
     /// since the wrong results came first.
     #[inline(never)]
-    fn look_later(
+    pub(super) fn look_later(
         &mut self,
-        result: (usize, Right),
         first: Result<(), Wrong>,
+        again: impl Fn(&mut Self) -> Result<Result<(), Wrong>, Failure>,
     ) -> Result<(), Wrong> {
         self.going.tell(format_args!(
             "these results are not right. Looking whether they still come"
         ));
         let mut last = first;
         for _ in 0..LATER_LOOKS {
-            match self.one_later_look(result) {
+            match self.wait_and_flush().and_then(|()| again(self)) {
                 Ok(now) => last = now,
                 Err(why) => {
                     self.going
@@ -373,13 +373,13 @@ impl<B: Board> Step<'_, '_, B> {
         last
     }
 
-    fn one_later_look(&mut self, result: (usize, Right)) -> Result<Result<(), Wrong>, Failure> {
+    fn wait_and_flush(&mut self) -> Result<(), Failure> {
         self.serve()?;
         self.going.pause(SECOND_LOOK_US);
         for register in [regs::MEMORY_FLUSH, regs::CACHE_FLUSH, regs::MEMORY_FLUSH] {
             self.flush(register)?;
         }
-        self.compare_again(result)
+        Ok(())
     }
 
     /// The doorbell, only for a launch that was looked at.
@@ -684,10 +684,15 @@ impl<B: Board> Step<'_, '_, B> {
 }
 
 /// What two looks at the same results mean together.
-fn first_and_second(first: Result<(), Wrong>, second: Result<(), Wrong>) -> Result<(), Wrong> {
+pub(super) fn first_and_second(
+    first: Result<(), Wrong>,
+    second: Result<(), Wrong>,
+) -> Result<(), Wrong> {
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(Wrong::Results(_, at, ..)), Ok(())) => Err(Wrong::TooEarly(at)),
+        (Err(Wrong::Results(_, at, ..) | Wrong::Rows([.., at], ..)), Ok(())) => {
+            Err(Wrong::TooEarly(at))
+        }
         (Err(_), Ok(())) => Err(Wrong::TooEarly(0)),
         (Ok(()), Err(Wrong::Results(_, at, ..))) => Err(Wrong::ChangedLater(at)),
         (Ok(()), Err(_)) => Err(Wrong::ChangedLater(0)),

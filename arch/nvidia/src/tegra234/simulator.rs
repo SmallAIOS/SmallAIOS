@@ -572,8 +572,9 @@ impl Chip {
         let clock = first & 0xff_ffff;
         let rate_of = |chip: &Self| {
             let found = chip.rates.iter().rev().find(|(c, _)| *c == clock);
-            // What our board showed for a GPC clock nobody had set.
-            let preset = if matches!(clock, 41 | 236) {
+            // What our board showed for GPUSYS, and for a GPC clock nobody
+            // had set.
+            let preset = if matches!(clock, 41 | 236 | 304) {
                 918_000_000
             } else {
                 204_000_000

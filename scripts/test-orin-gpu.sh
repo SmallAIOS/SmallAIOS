@@ -184,7 +184,7 @@ import hashlib, pathlib, struct, sys
 ADDRESS, NUMBER = (8, 0x21F500), (4, 0x11F000)
 KERNELS = [("write_last", 1024, 8, 0x1A570001, [ADDRESS, NUMBER]),
            ("vector_add", 768, 12, 0x5ADD0001, [ADDRESS] * 3 + [NUMBER]),
-           ("mv_panel", 7936, 40, 0x3A780001, [ADDRESS] * 3 + [NUMBER] * 2),
+           ("mv_panel", 3072, 37, 0x3A780001, [ADDRESS] * 3 + [NUMBER] * 2),
            ("pass_on", 256, 11, 0x9A550001, [ADDRESS, NUMBER])]
 # The last one has a barrier and shared memory, as an image without any is
 # refused: nobody has seen one.
@@ -1001,7 +1001,8 @@ matrix_start=('Step limit 9, from' 'Step 6 will be: case 1' "${next}Reading our 
     'the first product: 1 of 1 right' "${next}ring the doorbell for each shape once")
 matrix_done=("${next}ring the doorbell for each shape 5 times" 'each shape 5 times: 25 of 25 right'
     "${next}ring the doorbell for the largest shape 10 times" 'the largest shape: 10 of 10 right'
-    '512x1024: 10 times, .* GB/s of weights in the mean' 'the channel is off after'
+    '512x1024: 10 times, .* GB/s of weights in the mean'
+    'clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory [0-9]+ Hz$' 'the channel is off after'
     'it has read 244 entries of its ring' 'code, constants, inputs and results are as they must be')
 matrix_well='!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|instead of|Going on|still busy|does not answer'
 expect matrix-good "${matrix_start[@]}" "${matrix_done[@]}" \
@@ -1039,7 +1040,11 @@ matrix_fails wrong-row 'launch 204: 1 of 512 results are too far off, first row 
 expect matrix-wrong-row '512x1024 with vector 2: 1 rows are wrong, in 1 of 4 blocks' 'has failed'
 matrix_fails old-input 'launch 204: 512 of 512 results are too far off, first row 0: ' ' stopped after'
 expect matrix-old-input 'all of them are the right ones for vector 1' 'has failed'
-matrix_fails late-result 'launch 204: 1 of 512 results are too far off, first row 0: ' ' stopped after'
+expect matrix-wrong-row 'Looking whether they still come' 'after [0-9]+ ms more still not right: 1 of 512 results'
+matrix_fails late-result 'launch 204: the kernel ended after its report: at the first look number 0 was not there' \
+    ' stopped after'
+expect matrix-late-result '512x1024 with vector 2: 1 rows are wrong' 'the late result is there' \
+    'THEY CAME LATE: after [0-9]+ ms more all of them are right' 'has failed'
 matrix_fails no-results 'launch 204: its mark is there, and no result' ' stopped after'
 matrix_fails beside 'launch 204: the memory beside the products changed, first at byte 0x1800' ' stopped after'
 matrix_fails hang 'launch 204: its mark did not come in 1000 ms' 'NOT stopped after'
@@ -1123,8 +1128,9 @@ assert any(word & ~0x1F == 0xD50B7E20 for word in words), "no dc civac"
 print("PASS fw-good: guards and pages are cleaned and invalidated")
 PY
 
-# The steps run on UEFI's stack, which is 128 KiB. Half of it must be enough: an
-# interrupt and a panic need some, too, and the real driver's is a little smaller.
+# The steps run on UEFI's stack, which is 128 KiB. Half of it must be enough: a
+# panic needs some, too, and the real driver's is a little smaller. The test build
+# fills the free stack with a pattern and says how far down it has changed.
 # shellcheck disable=SC2013
 for log in $(grep -al 'stack for the GPU steps' "$logs"/*.log); do
     kib=$(sed -nE 's/^.*stack for the GPU steps, KiB: ([0-9]+)$/\1/p' "$log" | tail -1)
