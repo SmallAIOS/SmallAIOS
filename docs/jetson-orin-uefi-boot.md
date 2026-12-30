@@ -1602,8 +1602,8 @@ norms, attention and the choice of each word stay on the CPU, and serial says so
 the GPU fails at one product, the CPU does not step in: the answer ends there, a
 report comes, and the board goes off.
 
-**It needs a go,** and before it a boot with case 2 **and** one with case 3 of step 9
-that passed with all bits equal. The terms of the sheets for steps 4, 5, 8 and 9
+**It needs a go.** What had to pass before, cases 2 and 3 of step 9 with all bits
+equal, did so on 2026-12-30. The terms of the sheets for steps 4, 5, 8 and 9
 apply in full: a person stays at the board all the time with the plug in reach, and a
 kernel that hangs cannot be stopped.
 
@@ -1668,17 +1668,19 @@ Then, with the times to expect:
 | Steps 1 to 9 as on their sheets | About 28 s with the countdown |
 | `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. **Note it if it is above 100000 us** |
 | `[gpu]  GPU step 9 of 10 done. Its channel stays for step 10 …`, `GPU step 10: the model answers …` | It begins |
-| `>> [gpu]  ring the doorbell for all products of one token …` | A few seconds: the CPU works out each product again |
-| `[gpu]  the first token's products: 169 of 169 compared, all of them right. BITS EQUAL TO THE CPU'S IN … OF 169 …` | **Note both numbers.** 169 are expected |
+| `>> [gpu]  ring the doorbell for all products of one token …` | 5 to 12 seconds: the CPU works out each product again |
+| `[gpu]  the first token's products: 169 of 169 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 169 …` | **Note both numbers.** 169 are expected |
 | `[gpu]  NOTE: … RESULTS HAVE OTHER BITS …` | No failure. **No further boot** until somebody has explained it |
 | `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2 |
 | `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
 | `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
 | `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure |
-| `[llm]  After the prompt no logit is further than … from the CPU's` | **Note it.** On the PC 0.000071 |
+| `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** About 0.00005 to 0.00007 each on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
-| `[gpu]  at most … us between two looks after the PMU` | **Note it if there is a NOTE behind it** |
+| `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be below 87000. A NOTE behind the first one is no failure |
 | `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, and 169 in 184 for the token compared before …` | **Passed** |
+| `[gpu]  NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, 169 of 169 have the CPU's bits. No logit of the answer is further than 0.0000… from the CPU's` | **As good as it gets.** Both numbers belong to the result |
+| `[gpu]  NOTE: PRODUCTS WITH OTHER BITS …`, `[gpu]  NOTE: A LOGIT FURTHER THAN 0.001000 …` | Passed, but **no further boot** until somebody has explained it |
 | `[gpu]  ON THE CPU: embedding, norms, …` | What the GPU did not do |
 | `[gpu]  GPU step 10 of 10 done`, `Now the GPU is watched for 120 s` | **Leave the power on** |
 | `[gpu]  DONE. … CUT THE POWER NOW …` | **Do it** |
@@ -1686,7 +1688,7 @@ Then, with the times to expect:
 | `[gpu]  Step 10 has failed …: …`, then `for the model: … launches … have ended well …` | The reason, and which launch. Then the report |
 | `[gpu]  GPU step 10 of 10 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
 
-Step 10 should take 5 to 20 seconds, 60 at most. In the minute of case 2 `temp_c`
+Step 10 should take 10 to 25 seconds, 60 at most, and the watch after it 120. In the minute of case 2 `temp_c`
 rose by less than 5 degrees.
 
 ### What a failure points to
@@ -1697,8 +1699,10 @@ rose by less than 5 degrees.
 | The same, with a matrix of which case 1 has had the shape, and all rows | The place of its weights in the window | The byte in the copy, in `for the model: …` |
 | `… of … rows have no result` | Blocks that did not run, or results still in a cache | The first row, and whether they came late |
 | `is infinite or no number` | Weights or a vector read from a wrong place | The matrix and the launch |
-| `its answer is not the CPU's`, and all products before were right | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
+| `its answer is not the CPU's`, and all products before were within the bound | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
 | `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9 | As there |
+| `something has failed on the CPU` | Not the GPU | The line `the model has ended early …` says what |
+| `it counts other products than so many tokens need` | Our program | The numbers in the line `the model has ended early …` |
 | `it took longer than 60000 ms` | The CPU's work between the products | The times and the heartbeats |
 
 **Do not repeat a failed step 10.** Set `step.txt` to `0` and bring back the whole

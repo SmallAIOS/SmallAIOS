@@ -372,6 +372,20 @@ Before each launch of an answer, every row of its result SHALL hold a value that
 - **WHEN** the mark of a launch is there and one row still holds what the CPU wrote before
 - **THEN** the step fails, and serial shows how many rows have no result and the first of them
 
+### Requirement: An answer says how well its products are known
+The largest distance of a logit from the CPU's in the same boot SHALL be told, after the prompt and after each step of the answer. The end of the step SHALL say that nobody has compared these products one by one, in how many products of the compared token every bit was the CPU's, and that somebody has to explain a distance above 0.001. That distance SHALL NOT fail the step.
+
+#### Scenario: Wrong numbers that leave the words alone
+- **WHEN** one launch in a step of the answer gets an old vector, and the tokens are still the recorded ones
+- **THEN** serial shows the distance of the logits after that step, and a note stands behind the line that says that the model has answered
+
+### Requirement: Nothing holds up the channel's stop
+From the start of the model's first launch until the channel is off, the kernel SHALL NOT free the model. Serial SHALL show the longest time between two looks after the PMU, and the longest one while no launch was under way, with the launch before it.
+
+#### Scenario: Failure in the answer
+- **WHEN** a launch of the answer fails
+- **THEN** the next thing the kernel does with the GPU is its report and the channel's stop, with the model still in memory
+
 ### Requirement: Step 10 needs a model that has given the recorded answer
 Step 10 SHALL come only if the model has given the recorded answer on the CPU in the same boot, case 1 of step 9 is chosen, and there is high memory for all weights. Otherwise step 9 SHALL be the last one, and serial SHALL say why.
 
@@ -380,7 +394,7 @@ Step 10 SHALL come only if the model has given the recorded answer on the CPU in
 - **THEN** the CPU answers it, step 9 is the last step, and serial says that the answer is not the recorded one
 
 ### Requirement: Products of real weights are judged before an answer
-Before the first answer, all products of one token SHALL be compared with the exact sums of the model's own weights, and each result SHALL be within the bound that the kernel's roundings allow. The distance of the logits from the reference SHALL be told.
+Before the first answer, all products of one token SHALL be compared with the exact sums of the model's own weights, and each result SHALL be within the bound that the kernel's roundings allow.
 
 #### Scenario: Large activations
 - **WHEN** a result is farther from the exact sum than any in step 9, and within its bound

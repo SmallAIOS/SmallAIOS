@@ -605,7 +605,7 @@ So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 M
 
 ### 26. Step 10 gives the GPU all products with weights, and nothing else
 
-**What exists:** the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison, and the step for the board (2026-12-30). It has run in the simulator and in QEMU, **not yet on a board.** It uses what cases 2 and 3 of step 9 try: memory of launches used again, and the window for the weights.
+**What exists:** the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison, and the step for the board (2026-12-30). It has run in the simulator and in QEMU, **not yet on a board.** It uses what cases 2 and 3 of step 9 have shown there the same day: memory of launches used again, and the window for the weights.
 
 **Who knows what.** The steps in `arch/nvidia` know no model, and `onnx-rt` knows no GPU. `answer.rs` has the two traits between them: `Model` fills and checks the copy and answers, `Gpu` multiplies and gives the PMU its turn. `arch/aarch64/src/gpu_answer.rs` joins them. The step, `answer_run.rs`, keeps the first failure, rings no doorbell after it, and does not believe a model that says all went well.
 
@@ -619,6 +619,8 @@ So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 M
 - **The check is a second statement of the layout.** It goes through the model by row and column and computes in decimal where the kernel will look. It runs after the whole copy is written, so matrices over each other show, too. A test changes each byte of a small copy in turn and gets its row and column.
 - **Launches of at most 6272 rows,** the largest of step 9. So the head is 16 launches, everything else one each.
 - **All of it can be interrupted.** Filling, checking and comparing call their caller every 32 rows, that is every 64 or 128 KiB. The PMU has to be looked after every 100 ms. While the CPU works between two products the session calls `between()` before each of its operators.
+- **The model is never freed.** The steps borrow it for ever (`&'static mut`). Its tokenizer has a hundred thousand words, each a piece of memory of its own. The first version freed them at the end of the answer, with the channel still on and nobody looking after the PMU, and after a failure before the channel was stopped. No log would have shown it. The board ends in a power cut anyway.
+- **Each kind of failure has a reason of its own:** a product outside its bound, another answer than the CPU's, counts that do not add up, or something that failed on the CPU. The first version called all of them "outside its bound, or the answer is not right".
 - **A result that nobody wrote must not pass for one.** Nobody compares the products of the answer. So before each launch every row holds a signalling NaN with 21 bits of its own place, 0x7fa00000 and more, which no sum can give. A row that still has it was not written. A result that is infinite or no number is a failure, too.
 - **Without a model that has given the recorded answer on the CPU there is no step 10,** and step 9 is the last one: another prompt, no model, no window, or a `matrix.txt` that does not say 1.
 
@@ -653,7 +655,7 @@ A token of the prompt other than the last needs no head: 168 launches. The refer
 | The model's count of products and launches | 169 and 184, then 7,400 and 7,520; and the launches are the doorbells whose launch ended well | the same count on the PC with the real model |
 | The GPU's answer | the 8 reference tokens | the CPU's on the board, and the GPU's on the PC. The best token leads by 6.98 at least, and the two back ends differ by 0.00007 |
 | Guard bands, error words, engine, temperature, PMU | as in step 9 | step 9 passed with them |
-| Time for the GPU's part | 60 s | from the times of step 9, case 1: 6 s in kernels, about 4 beside them, about 1 for the CPU's operators, and the comparison of one token on the CPU, not measured there: about 15 s |
+| Time for the GPU's part | 60 s | from the times of step 9: 6 s in kernels at 204 MHz, 2 to 4 beside them, about 1 for the CPU's operators, and the comparison of one token on the CPU. In case 3 the CPU's own answers for as many weights took 5 s; this comparison also has the exact sum, so 5 to 12 s. In all 15 to 25 s |
 
 **The bound** is that of decision 24 with two additions for real numbers: g S + 2^-53 n S + k 2^-149, with n columns and k = n / 4 + 2. The exact sum no longer fits an `f64`, whose own roundings are the second part. The third is for results too small to be normal. **It must not be made tighter by what was measured.** Made-up numbers came to 1.1e-7 S; Granite's own reach 0.083 of the bound, about 1.3e-6 S, in the products into the MLP, where one input is thousands of times the median and stays in the sum while hundreds of small ones are rounded onto it. A limit guessed from step 9 would have failed a right product.
 
@@ -669,7 +671,19 @@ A token of the prompt other than the last needs no head: 168 launches. The refer
 
 In that worst matrix any one of 61 % of the columns could be missing without a single row leaving its bound. The answer would hardly show it either, as the best token leads by 6.98. So **a log with fewer than 169 of 169 products with equal bits is a pass that somebody has to explain before the next boot,** as in decision 24. For that, `Checked` keeps the number of results with other bits and the first of them, and serial shows both: the matrix, the row, the bits of the GPU and of the CPU, and the part of the bound. It is not judged: step 9 had 41 of 41 on the board, but for made-up numbers.
 
-**Told and not judged,** as no log of the board has a value: the distance of the logits from the reference (the fixture's tolerance is 0.05) and from the CPU's in the same boot; in how many products of the first token every bit is the CPU's, how many results differ and the first of them (see above); all times and rates; the memory's rate; the longest time between two looks after the PMU.
+**Told and not judged,** as no log of the board has a value: the distance of the logits from the CPU's in the same boot, after the prompt and after each step (see below); in how many products of the first token every bit is the CPU's, how many results differ and the first of them (see above); all times and rates; the memory's rate; the longest time between two looks after the PMU, and the longest one outside of a launch, with the launch before it.
+
+**The logits are the only sign of a wrong product in the answer.** Nobody compares those 7,400 products, and one wrong number hardly ever changes the words. So the kernel keeps the CPU's logits of all 8 positions, 3.2 MB, and tells the largest distance for each. On the PC, with the real model and one wrong launch in each of 36 runs (2026-12-30, `one_wrong_product_of_the_answer_shows_in_the_logits`): a result of zeros, a quarter of the columns missing, or an old vector.
+
+| | Words the same | Largest distance of a logit |
+|---|---|---|
+| No fault, all 8 positions | yes | 0.000048 to 0.000071 |
+| Fault in the prompt, 18 runs | 18 | 0.020 at least, and seen in all positions |
+| Fault in a step, 18 runs | 16 | 0.80 at least, **and nothing before that step** |
+
+A review found 0.0028 for one of its faults in the prompt. From 0.001 on serial has a NOTE, also behind the line of success, and that line is followed by one that says that nobody has compared the answer's products. It fails nothing: no board has given a value yet. **A NOTE there is a pass that somebody has to explain before the next boot,** as with other bits. The first version looked only after the prompt, and would have shown a perfect distance beside a wrong product in a step.
+
+**The longest time without a look after the PMU** that is known from the board for the CPU's operators is 87 ms, in the answer of 2026-12-28 with this runtime (`2026-12-28-hello-world.log`; its first image, without speed as the goal, had 162). That includes the CPU's matrix products, which step 10 leaves to the GPU, so less is to be expected. Which operator took how long is not known, and 87 is near to 100. For the tables with the window the board needed 10752 us (case 3). QEMU's 1573524 us with the real model prove nothing: nearly all of that is one launch, which the stand-in computes inside the doorbell.
 
 **Bits without a library.** The CPU needs the kernel's fused operation for real numbers. A BF16 times an `f32` is exact in `f64`. If the sum there is not, its last bit is made odd, and then rounding to `f32` gives what one rounding would. No NEON and no `unsafe`; 4 million random triples, 6,000 near halfway and all special values equal the C library's.
 
@@ -684,7 +698,7 @@ In that worst matrix any one of 61 % of the columns could be missing without a s
 
 `mv_panel` takes one vector and reads the weights again for each token of a prompt; the CPU reads them once for 16. A kernel for several vectors is what makes the prompt faster, and the memory's rate what makes the steps faster. Both belong to step 12.
 
-**Order on the board.** (1) CPU's answer. (2) Copy filled, checked, cleaned to memory, all before GPU step 1. (3) Steps 1 to 8, and case 1 of step 9. (4) The first token's products, compared. (5) The reference answer, not compared, word by word on serial. (6) The channel off, then all memory, and the checksums of the whole window. (7) The watch. New on the board is that the GPU's results feed the next launch, the image with the model in it, and a channel that waits for the CPU for up to some seconds between launches, while the head's products are compared. In step 9 it waited 0.57 s; a boot with case 2 and one with case 3 must have passed before.
+**Order on the board.** (1) CPU's answer. (2) Copy filled, checked, cleaned to memory, all before GPU step 1. (3) Steps 1 to 8, and case 1 of step 9. (4) The first token's products, compared. (5) The reference answer, not compared, word by word on serial. (6) The channel off, then all memory, and the checksums of the whole window. (7) The watch. New on the board is that the GPU's results feed the next launch, the image with the model in it, and a channel that waits for the CPU for up to some seconds between launches, while the head's products are compared. In step 9 it waited 0.57 s; boots with case 2 and with case 3 had to pass before, and have: decision 25.
 
 **Case 1 of step 9 stays in front,** though it was not planned: 41 launches and about 1.5 seconds. If something is wrong with this image or this boot, then it shows with made-up numbers in the region, where we know every value, and not first with a model in the window. 201 + 41 launches come before the model's, and 7,704 are its own.
 
@@ -694,13 +708,13 @@ In that worst matrix any one of 61 % of the columns could be missing without a s
 |---|---|---|
 | Kernel's heap | 0x100000000 or behind 0x280000000, the largest free piece | 1024 MiB, about 70 used |
 | Region of the GPU | 0x27be00000, guards 0x27bc01000 to 0x280000000 | 64 MiB, 46.8 MiB of it free in step 9 |
-| Window for the panels | directly below the model's file, about 0x409580000 to 0x4338c0000 | 675 MiB and 128 KiB, the model's part 672 MiB |
-| The model's file | about 0x4338c0000 to 0x45d900000 | 672 MiB |
+| Window for the panels | directly below the model's file, about 0x4095c0000 to 0x4338e0000 | 675 MiB and 128 KiB, the model's part 672 MiB |
+| The model's file | about 0x4338e7000 to 0x45d900000, as on 2026-12-28 | 672 MiB |
 | Tokenizer, configuration, firmware, our kernels | above the file | 8 MiB |
 | Stack of the GPU steps | UEFI's, 128 KiB | up to 50 KiB used in QEMU, and the test's limit is 56 |
 | Stack of the model | in the heap | 1 MiB, 35 KiB used in QEMU with the real model |
 
-UEFI gives the window the highest free place, so its address is a guess. The kernel refuses a window below 0x280000000, and one that leaves the heap too little, and then step 9 is the last one.
+UEFI gives the window the highest free place, so its address is a guess. In case 3, without a model, the window lay where the model's file will be, 0x433c46000 to 0x45df66000; the GPU has read all of that, and nothing below it yet. The kernel refuses a window below 0x280000000, and one that leaves the heap too little, and then step 9 is the last one.
 
 **After a failure in the middle of a token** serial has the matrix at work, the launch, its shape, the place of its weights in the copy and of its vector, its first results, and then everything of step 9's report. The board goes off.
 
