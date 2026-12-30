@@ -361,6 +361,24 @@ While Granite answers on the GPU, every product with a weight matrix SHALL be th
 - **WHEN** the gate closes between two launches of one product
 - **THEN** no further launch starts, and serial shows the gate's reason
 
+#### Scenario: Launches that do not add up
+- **WHEN** the model counts other products or launches than its tokens need, or than the doorbells whose launch ended well
+- **THEN** the step fails, and serial does not say that the model has answered on the GPU
+
+### Requirement: Products that nobody compares have a sign of their own
+Before each launch of an answer, every row of its result SHALL hold a value that no product can give. After the mark, each row SHALL have another value, which SHALL be a finite number, and the memory beside the results SHALL be as before.
+
+#### Scenario: A row without a result
+- **WHEN** the mark of a launch is there and one row still holds what the CPU wrote before
+- **THEN** the step fails, and serial shows how many rows have no result and the first of them
+
+### Requirement: Step 10 needs a model that has given the recorded answer
+Step 10 SHALL come only if the model has given the recorded answer on the CPU in the same boot, case 1 of step 9 is chosen, and there is high memory for all weights. Otherwise step 9 SHALL be the last one, and serial SHALL say why.
+
+#### Scenario: Another question
+- **WHEN** a `prompt.txt` asks something else
+- **THEN** the CPU answers it, step 9 is the last step, and serial says that the answer is not the recorded one
+
 ### Requirement: Products of real weights are judged before an answer
 Before the first answer, all products of one token SHALL be compared with the exact sums of the model's own weights, and each result SHALL be within the bound that the kernel's roundings allow. The distance of the logits from the reference SHALL be told.
 

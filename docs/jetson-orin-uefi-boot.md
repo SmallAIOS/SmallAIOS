@@ -1586,6 +1586,123 @@ serial log.
 
 ---
 
+## Granite with the GPU: the visit sheet for step 10
+
+For step 10 of OpenSpec `orin-ga10b-compute-v1`. IBM Granite 4.0 350M answers "What
+is the capital of France?" twice in one boot: first on the CPU, as on 2026-12-28, and
+then with every product with a weight matrix worked out by the GPU. **It has not run
+on a board yet.** Neither has this image, which has the GPU steps and the language
+model in one.
+
+**It is a hybrid.** The GPU does the 169 matrix products of each token. Embedding,
+norms, attention and the choice of each word stay on the CPU, and serial says so. If
+the GPU fails at one product, the CPU does not step in: the answer ends there, a
+report comes, and the board goes off.
+
+**It needs a go,** and before it a boot with case 2 **and** one with case 3 of step 9
+that passed with all bits equal. The terms of the sheets for steps 4, 5, 8 and 9
+apply in full: a person stays at the board all the time with the plug in reach, and a
+kernel that hangs cannot be stopped.
+
+### Prepare the stick on the PC
+
+A stick of 1 GB or more. Everything that must be on it, and nothing else:
+
+| File | From |
+|---|---|
+| `EFI/BOOT/BOOTAA64.EFI` | `build/smallaios-gpu-llm.efi`, **a new kernel**, 3.0 MB |
+| `gpu/step.txt` | `10` |
+| `gpu/kernels-sm_87.cubin`, `gpu/kernels-sm_87.manifest` | as for step 9 |
+| `gpu/firmware/`, 11 files | as before |
+| `model/config.json`, `model/tokenizer.json`, `model/model.safetensors`, `model/SHA256SUMS` | `scripts/make-model-dir.py 350m build/model`, 712 MB |
+
+**No** `gpu/matrix.txt`, `gpu/copy.txt`, `gpu/launch.txt`, `gpu/probe.txt`, and **no**
+`model/prompt.txt`: with another question there is no step 10.
+
+```bash
+just build-kernel-uefi-gpu-llm
+cp build/smallaios-gpu-llm.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+cp build/gpu-kernels/kernels-sm_87.cubin \
+   build/gpu-kernels/kernels-sm_87.manifest "$STICK/gpu/"
+ls "$STICK/gpu/firmware" | wc -l     # 11
+cp -r build/model/. "$STICK/model/"
+(cd "$STICK/model" && sha256sum -c SHA256SUMS)
+echo 10 > "$STICK/gpu/step.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt" "$STICK/gpu/probe.txt" \
+   "$STICK/gpu/matrix.txt" "$STICK/model/prompt.txt"
+sync && umount "$STICK"
+```
+
+### The boot
+
+**Ten seconds without power,** then stick in, log running, plug in. Reading the model
+takes about 8 seconds. Before `Calling ExitBootServices` there must be all of these:
+
+- `Model in memory: 3 files`
+- `Step limit 10`
+- `Our kernels: … 6 in it, checksum and shape right`
+- `Step 9 will be: case 1, matrix products of made-up numbers`
+- `Weights in high memory: 0x… to 0x…, guards included`. The first number must be at
+  least 0x280000000
+
+| Line | What is wrong |
+|---|---|
+| `… step 10 is left out: step limit 9 instead of 10` | The line before says what: no high memory, a `matrix.txt`, or the kernel without a language model |
+| `… step limit 8 instead of 10`, 7 or less | As on the sheets for steps 8 and 9 |
+
+Cut the power, put it right and start again. That is safe at any line.
+
+Then, with the times to expect:
+
+| Line | Meaning |
+|---|---|
+| `[llm] \| The capital of France is Paris.` | The CPU's own answer, about 6 s after leaving UEFI. **Without it, cut the power** |
+| `[gpu]  The CPU's answer is the recorded one. For the GPU: 169 weight matrices, 704643072 bytes …` | Must be there |
+| `NOTE: the CPU's answer is not the recorded one …`, `NOTE: the model has given no answer …` | The boot goes on, and step 9 is the last one. **Cut the power before the countdown ends; there is nothing to gain** |
+| `[gpu]  704643072 bytes of the model's weights in high memory … each found at its place, in … ms` | One to several seconds without another line. **Note the time** |
+| `No GPU step is done: …` | The copy is not right. The GPU was left alone and the board runs on. Cut the power and bring back the log |
+| `GPU power-up in 20 s …` | The last moment to stop without a consequence |
+| Steps 1 to 9 as on their sheets | About 28 s with the countdown |
+| `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. **Note it if it is above 100000 us** |
+| `[gpu]  GPU step 9 of 10 done. Its channel stays for step 10 …`, `GPU step 10: the model answers …` | It begins |
+| `>> [gpu]  ring the doorbell for all products of one token …` | A few seconds: the CPU works out each product again |
+| `[gpu]  the first token's products: 169 of 169 compared, all of them right. BITS EQUAL TO THE CPU'S IN … OF 169 …` | **Note both numbers.** 169 are expected |
+| `[gpu]  NOTE: … RESULTS HAVE OTHER BITS …` | No failure. **No further boot** until somebody has explained it |
+| `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2 |
+| `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
+| `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
+| `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure |
+| `[llm]  After the prompt no logit is further than … from the CPU's` | **Note it.** On the PC 0.000071 |
+| `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
+| `[gpu]  at most … us between two looks after the PMU` | **Note it if there is a NOTE behind it** |
+| `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, and 169 in 184 for the token compared before …` | **Passed** |
+| `[gpu]  ON THE CPU: embedding, norms, …` | What the GPU did not do |
+| `[gpu]  GPU step 10 of 10 done`, `Now the GPU is watched for 120 s` | **Leave the power on** |
+| `[gpu]  DONE. … CUT THE POWER NOW …` | **Do it** |
+| `[gpu]  the model has ended early, at or after the matrix …: …` | A failure, with the matrix at work. For a wrong product also the row and both values. **Note them** |
+| `[gpu]  Step 10 has failed …: …`, then `for the model: … launches … have ended well …` | The reason, and which launch. Then the report |
+| `[gpu]  GPU step 10 of 10 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
+
+Step 10 should take 5 to 20 seconds, 60 at most. In the minute of case 2 `temp_c`
+rose by less than 5 degrees.
+
+### What a failure points to
+
+| Seen | Most likely | Next |
+|---|---|---|
+| `a product is outside its bound`, with one row | One wrong result, as in step 9 | The matrix, the row, both values |
+| The same, with a matrix of which case 1 has had the shape, and all rows | The place of its weights in the window | The byte in the copy, in `for the model: …` |
+| `… of … rows have no result` | Blocks that did not run, or results still in a cache | The first row, and whether they came late |
+| `is infinite or no number` | Weights or a vector read from a wrong place | The matrix and the launch |
+| `its answer is not the CPU's`, and all products before were right | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
+| `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9 | As there |
+| `it took longer than 60000 ms` | The CPU's work between the products | The times and the heartbeats |
+
+**Do not repeat a failed step 10.** Set `step.txt` to `0` and bring back the whole
+serial log.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —
