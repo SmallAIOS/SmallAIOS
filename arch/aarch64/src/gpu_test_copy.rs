@@ -47,18 +47,30 @@ pub fn since_begin(what: &str) -> bool {
     BEGUN.load(Relaxed) && wrong(what)
 }
 
-/// The graphics engine, a copy engine on the same runlist, and one with a
-/// runlist of its own.
-const DEVICES: [u32; 9] = [
-    0x8000_0020,
-    0xc000_000c,
+/// The device table of our board, as it was printed on 2026-12-29: two graphics
+/// engines, the second with a runlist of its own, four copy engines, and a
+/// device without an engine.
+const DEVICES: [u32; 20] = [
+    0x8000_0040,
+    0xc040_000c,
     0x00c0_0000,
-    0x9300_0021,
-    0xc000_0006,
+    0x8001_0040,
+    0xc040_0001,
+    0x00c0_0c00,
+    0x9300_000f,
+    0xc010_4002,
     0x00c0_0001,
-    0x9302_0023,
-    0xc000_0015,
+    0x9301_0010,
+    0xc010_4003,
+    0x00c0_0002,
+    0x9302_0011,
+    0xc010_4004,
+    0x00c0_0400,
+    0x9303_0012,
+    0xc010_4005,
     0x00c0_0800,
+    0x9400_0002,
+    0x0011_0000,
 ];
 /// Its size and rows.
 pub fn device_row(offset: u32) -> Option<u32> {
@@ -67,19 +79,51 @@ pub fn device_row(offset: u32) -> Option<u32> {
 }
 pub const DEVICE_ROWS: u32 = (DEVICES.len() as u32) << 20 | 2;
 
-/// The bits of both in 0x600, and of ours.
-const RESETS: u32 = 1 << 6 | 1 << 21;
-const OURS: u32 = 1 << 21;
+/// The bits of the copy engines in 0x600, of ours, and of graphics engine 1.
+const RESETS: u32 = 0x3c;
+const OURS: u32 = 1 << 4;
+const SECOND_GRAPHICS: u32 = 1 << 1;
 
 /// Registers of our runlist, PBDMA and channel, and of the copy engine.
-const L: u32 = 0xc0_0800;
-const P: u32 = 0x4_2000;
-const C: u32 = 0xc2_6004;
+const L: u32 = 0xc0_0400;
+const P: u32 = 0x4_1000;
+const C: u32 = 0xc2_2004;
 const CE: u32 = 0x10_4500;
 /// The same of the graphics engine.
 const L0: u32 = 0xc0_0000;
 const P0: u32 = 0x4_0000;
 const C0: u32 = 0xc2_0004;
+
+/// What our board said about both runlists and PBDMAs, where it is not 0, by the
+/// names of the copy engine's.
+const COPY: [(u32, u32); 10] = [
+    (L, 0x410),
+    (L + 0x04, 0xc2_200b),
+    (L + 0x08, 0x1_0000),
+    (L + 0x10, 0x8004_1002),
+    (L + 0x54, 0xef8a),
+    (L + 0x108, 0x300),
+    (L + 0x200, 0x0579_04b6),
+    (L + 0x220, 0x803f_ffff),
+    (L + 0x300, 0x7ff),
+    (P + 0x15c, 0x05b5_01bc),
+];
+const GRAPHICS: [(u32, u32); 14] = [
+    (L, 0x410),
+    (L + 0x04, 0xc2_000b),
+    (L + 0x10, 0x8004_0000),
+    (L + 0x14, 0x8004_0801),
+    (L + 0x28, 0x64),
+    (L + 0x54, 0xef8a),
+    (L + 0x108, 0x300),
+    (L + 0x200, 0x02f1_06d0),
+    (L + 0x220, 0x803f_ffff),
+    (L + 0x300, 0x7ff),
+    (P + 0x15c, 0x02d5_06ed),
+    (P + 0xc0, 0x5_2aec),
+    (P + 0xc8, 0x43_0380),
+    (P + 0xd0, 0x47_3fdc),
+];
 
 /// The compute class was refused.
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -87,7 +131,7 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 /// Registers that keep what is written, and what is in them before.
 const KEPT: [(u32, u32); 13] = [
     (L + 0x28, 0),
-    (L + 0x300, 0),
+    (L + 0x300, 0x7ff),
     (L + 0x94, 0),
     (L + 0x80, 0),
     (L + 0x84, 0),
@@ -100,7 +144,8 @@ const KEPT: [(u32, u32); 13] = [
     (P + 0xd0, 0),
     (P + 0xd8, 0),
 ];
-/// Events, which go when they are written back. A cold start leaves two.
+/// Events, which go when they are written back. Two are there at the start, as
+/// a cold start may leave them. Our board had none.
 const EVENTS: [(u32, u32); 4] = [
     (P + 0x108, 1 << 24),
     (P + 0x148, 0),
@@ -151,6 +196,10 @@ impl Host {
     /// names of this file. The host serves the graphics engine from the first
     /// look at the number for its doorbell on.
     fn own(&mut self, offset: u32) -> u32 {
+        assert!(
+            !matches!(offset, 0xc0_0c00..0xc0_1000),
+            "the runlist of graphics engine 1"
+        );
         if !self.graphics && offset == L0 + 8 && gpu_test_context::is_wanted() {
             assert!(!self.loaded && !self.enabled);
             let bar2 = self.kept(0x1714);
@@ -162,6 +211,10 @@ impl Host {
             for (_, bits) in &mut self.events {
                 *bits = 0;
             }
+            for (register, value) in &mut self.kept {
+                let of_board = GRAPHICS.iter().find(|(known, _)| known == register);
+                *value = of_board.map_or(0, |(_, value)| *value);
+            }
             self.write(0x1714, bar2);
         }
         match offset {
@@ -169,13 +222,14 @@ impl Host {
             L0..0xc0_0400 => offset - L0 + L,
             P0..0x4_1000 => offset - P0 + P,
             C0 => C,
-            0xc0_0800..0xc0_0c00 | 0x4_2000..0x4_3000 | C => panic!("the copy engine's"),
+            0xc0_0400..0xc0_0800 | 0x4_1000..0x4_2000 | C => panic!("the copy engine's"),
             _ => offset,
         }
     }
 
     /// A new value of 0x600.
     pub fn engines(&mut self, value: u32) {
+        assert_eq!(value & SECOND_GRAPHICS, 0, "graphics engine 1");
         if value & RESETS != 0 {
             BEGUN.store(true, Relaxed);
         }
@@ -250,39 +304,26 @@ impl Host {
         if self.kept.iter().any(|(known, _)| *known == offset) {
             return Some(self.kept(offset));
         }
-        let group = 0x1_2001 * u32::from(self.loaded);
+        let of_board: &[_] = if self.graphics { &GRAPHICS } else { &COPY };
+        let of_board = of_board.iter().find(|(known, _)| *known == offset);
+        let of_board = of_board.map_or(0, |(_, value)| *value);
+        let group = if self.loaded { 0x1_2001 } else { of_board };
         Some(match offset {
             0x2_24fc => DEVICE_ROWS,
-            0x2_2444 => 2,
+            0x2_2444 => 4,
             0x1710 => 3,
             0x10_4000..0x10_5000 => {
                 assert_ne!(self.engines & OURS, 0, "the copy engine is in reset");
                 match offset {
-                    0x10_4028 => 0x30,
+                    0x10_4028 => 3,
                     0x10_4100..=0x10_4114 => 0xf,
                     _ if (CE..CE + 0x80).contains(&offset) => 0,
                     _ => panic!("not our copy engine"),
                 }
             }
             C => u32::from(self.enabled) << 1 | 0xc0 * u32::from(self.loaded),
-            _ if self.graphics && (L..L + 0x400).contains(&offset) => match offset - L {
-                0x00 => 0x410,
-                0x04 => 0xc2_000b,
-                0x10 => 0x8004_0000,
-                0x14 => 0x8004_0801,
-                0x200 => group,
-                _ => 0,
-            },
-            _ if (L..L + 0x400).contains(&offset) => match offset - L {
-                0x00 => 0x400,
-                0x04 => 0xc2_600b,
-                0x08 => 0x12_0000,
-                0x10 => 0x8004_2004,
-                0x14 => 0x8004_2805,
-                0x200 => group,
-                _ => 0,
-            },
-            _ if offset == P + 0x15c => group,
+            _ if offset == P + 0x15c || offset == L + 0x200 => group,
+            _ if (L..L + 0x400).contains(&offset) => of_board,
             // The graphics engine's runlist, only for the probe.
             0xc0_0004 => 0xc2_000b,
             0xc0_0010 => 0x8004_0000,
@@ -358,7 +399,7 @@ impl Host {
     }
 
     fn ring(&mut self, token: u32) {
-        assert_eq!(token, if self.graphics { 1 } else { 0x12_0001 });
+        assert_eq!(token, if self.graphics { 1 } else { 0x1_0001 });
         assert!(self.enabled);
         self.loaded = true;
         uart::puts("[test] doorbell ");

@@ -59,7 +59,7 @@ const ANSWERS: u64 = 8;
 /// Registers that keep what is written, and what is in them before.
 const KEPT: [(u32, u32); 13] = [
     (0x17_e2b4, 0x10_0000),
-    (0x10_0800, 4),
+    (0x10_0800, 2),
     (0x00_4c20, 4),
     (0x50_01d0, 0),
     (0x50_0c10, 0),
@@ -70,7 +70,7 @@ const KEPT: [(u32, u32); 13] = [
     (0x50_4e08, 0),
     (0x50_5608, 0),
     (0x50_5e08, 0),
-    (0x10_0c80, 0x0800_0000),
+    (0x10_0c80, 0),
 ];
 
 pub struct Programs {
@@ -217,7 +217,7 @@ impl Programs {
     pub fn read(&mut self, offset: u32) -> Option<u32> {
         if let Some((_, value)) = self.kept.iter().find(|(known, _)| *known == offset) {
             // The memory unit has room, and has done all.
-            return Some(value | if offset == 0x10_0c80 { 0x10_8000 } else { 0 });
+            return Some(value | if offset == 0x10_0c80 { 0x1_8001 } else { 0 });
         }
         self.go_on();
         let started = self.started.is_some();

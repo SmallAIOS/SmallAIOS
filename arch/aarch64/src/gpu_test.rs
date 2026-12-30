@@ -321,7 +321,7 @@ pub fn try_partial_window(like: u64) {
 
 /// The registers that keep what is written, and what UEFI left in them.
 static KEPT: [(u32, AtomicU32); 7] = [
-    (ENGINES, AtomicU32::new(0x4000_1002)),
+    (ENGINES, AtomicU32::new(0x1000)),
     (GPCS_RESET, AtomicU32::new(1)),
     (0x1140, AtomicU32::new(0)),
     (0x10_0C10, AtomicU32::new(0)),
@@ -595,7 +595,8 @@ impl Registers for Gpu {
                 (start as u32 + if offset == 0x1F_A820 { size } else { 0 }) << 4
             }
             0x02_0200 if has("gpu-clock-stopped") => 2,
-            0x12_006C | 0x10_0EC0 => 4,
+            0x12_006C => 2,
+            0x10_0EC0 => 0x4100_1402,
             0x12_005C => u32::from(REFUSED.load(Relaxed) != 0),
             0x12_4120 => REFUSED.load(Relaxed),
             0x12_412C => 0xBAD0_0F01,

@@ -473,8 +473,8 @@ start3=("${prepared[@]}" 'cache maintenance: content the same' 'guard bands unch
     'apart from all memory' 'guard bands unchanged' 'step 2 of 3 done' 'GPU step 3: prepare'
     'netlist ok: 49 regions, lists 133 . 370 . 75 . 4 = 582 writes' "${next}read the device table")
 first="${next}write 0x001140: record bus errors. FIRST CHANGE"
-expect fw-good     "${start3[@]}" 'device table: 9 rows, graphics engine 0 has reset number 12' \
-    'before: ring 0x0 0x0, bus 0x0, engines 0x40001002' 'before: pages 0x0 0x0 0x0, cache slices 0x4 0x4 0x4$' \
+expect fw-good     "${start3[@]}" 'device table: 20 rows, graphics engine 0 has reset number 12' \
+    'before: ring 0x0 0x0, bus 0x0, engines 0x1000' 'before: pages 0x0 0x0 0x0, cache slices 0x2 0x41001402 0x2$' \
     'engine clocks: 0x0 0x0 0x0 0x0 0x0 0x0' "$first" "${next}give the memory unit its three pages" \
     'flush page 0x.*: read back right' "${next}reset the graphics engine and GPC 0" 'reset done in' \
     "${next}read 0x40910c until FECS answers" "${next}read 0x41a10c until GPCCS answers" \
@@ -654,17 +654,17 @@ expect pmu-good    'PMU says: stand-in program: line 5, the last' 'step 5 of 5 d
 prepared6=('Step limit 6, from' 'Reading the firmware for steps up to 6')
 chosen() { # <what the choice says> ; sets prepared6
     prepared6=('Step limit 6, from' 'Reading the firmware for steps up to 6' "Step 6 will be: $1" "$terms"
-        'step 5 of 6 done' "GPU step 6: the first copy, 64 KiB, once: $1" 'device table: 9 rows'
-        "${next}read the runlist of this engine, from 0xc00800"
-        "${next}write 0x000600: all copy engines into reset and out of it, bits 0x200040"
-        "${next}write 0xc00b00, 0xc00828, and clear old events" 'cleared: 0x042108 PBDMA events 0'
+        'step 5 of 6 done' "GPU step 6: the first copy, 64 KiB, once: $1" 'device table: 20 rows'
+        "${next}read the runlist of this engine, from 0xc00400"
+        "${next}write 0x000600: all copy engines into reset and out of it, bits 0x3c"
+        "${next}write 0xc00700, 0xc00428, and clear old events" 'cleared: 0x041108 PBDMA events 0'
         'page tables 0x.*All checked in memory' "${next}write 0x070000: memory flush"
-        "${next}write 0x001714: where BAR2's instance block is" "${next}submit the runlist: write 0xc00888"
-        'the GPU has the list, found the channel and its source at 0x' "${next}enable the channel: write 0xc26004"
+        "${next}write 0x001714: where BAR2's instance block is" "${next}submit the runlist: write 0xc00488"
+        'the GPU has the list, found the channel and its source at 0x' "${next}enable the channel: write 0xc22004"
         "${next}ring the doorbell 0xbb0090. Stage A" 'doorbell 0')
 }
 stage_b=('mark A is there after' "${next}ring the doorbell 0xbb0090. Stage B" 'doorbell 1')
-copied=("${stage_b[@]}" 'all 65536 bytes are right' "${next}disable the channel, 0xc26004, and take it off, 0xc00898"
+copied=("${stage_b[@]}" 'all 65536 bytes are right' "${next}disable the channel, 0xc22004, and take it off, 0xc00498"
     'the channel is off after' "${next}submit an empty runlist" 'it has read 2 entries of its ring'
     "the 4 MiB behind the channel's memory are unchanged")
 passed=('guard bands unchanged' 'GPU step 6 of 6 done' 'Now the GPU is watched for 12 s'
@@ -699,7 +699,7 @@ not_chosen 1x     'copy.txt or .gpu.launch.txt: the file for the case must say 1
 not_chosen form-3 'copy.txt or .gpu.launch.txt: the file for the launch form must say 1 or 2'
 not_chosen not-high 'memory for the GPU: the high memory is not high'
 chosen "$usual"
-stopping=("${next}read the runlist, at 0xc00800" "${next}one try to stop the channel: write 0xc00894, 0xc26004 and 0xc00898"
+stopping=("${next}read the runlist, at 0xc00400" "${next}one try to stop the channel: write 0xc00494, 0xc22004 and 0xc00498"
     "${next}write 0x000600: the copy engine into reset, for good")
 off_all='stopped after [0-9]* us: the channel is off its PBDMA and off its engine, and the copy engine is in reset'
 copy_fails() { # <name> <reason> <how the stop went> <pattern before it>...
@@ -708,7 +708,7 @@ copy_fails() { # <name> <reason> <how the stop went> <pattern before it>...
     expect copy-$name "${prepared6[@]}" "$@" "Step 6 has failed .*: $why" "${stopping[@]}" "$stop" \
         "GPU step 6 of 6 FAILED: $why" "${unknown4[@]}" "!step 6 of 6 done|CUT THE POWER NOW|THE COPY WORKS|doorbell 2"
 }
-copy_fails reset   'the GPU reports a fault: 0x042108 PBDMA events 0: 0x01000000, the engine is in reset, or was' "$off_all"
+copy_fails reset   'the GPU reports a fault: 0x041108 PBDMA events 0: 0x01000000, the engine is in reset, or was' "$off_all"
 expect copy-reset  '!doorbell 1'
 copy_fails no-mark 'mark A did not come in 1000 ms' "$off_all"
 expect copy-no-mark '!doorbell 1'
@@ -757,7 +757,7 @@ context_look=('Step limit 7, from' 'Reading the firmware for steps up to 7' 'Ste
     'GPU step 7: a compute context, and a channel with it on the graphics engine. No kernel runs'
     "${next}read the graphics engine and FECS, 0x400700" "${next}read how many units there are, 0x022430"
     "${next}read all registers whose value matters or changes later, from 0x")
-context_bind=("${context_look[@]}" 'taken: ' "${next}write 0x400614, .* The first change of this step"
+context_bind=("${context_look[@]}" 'taken: graphics engine 0, runlist at 0xc00000' "${next}write 0x400614, .* The first change of this step"
     "${next}write which units there are: 0x419bd8" 'memory for the context: .*All checked in memory'
     "${next}write 0x404170, 0x409614 and 0x41a614: reset the engine's context state"
     "${next}write 0x409800, 0x409500 and 0x409504: ask FECS to ")
