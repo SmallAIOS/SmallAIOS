@@ -10,7 +10,6 @@
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
 
-use alloc::boxed::Box;
 use core::fmt;
 
 use smallaios_kernel::fdt::Fdt;
@@ -131,7 +130,7 @@ pub trait Board {
         None
     }
     /// A model that has answered on the CPU, for step 10. It is given once.
-    fn model(&mut self) -> Option<Box<dyn Model>> {
+    fn model(&mut self) -> Option<&'static mut dyn Model> {
         None
     }
     /// How long case 2 of step 9 goes on. A test may say less.
@@ -1066,7 +1065,7 @@ pub(super) fn go_through<B: Board>(
     if limit >= ANSWER_STEP {
         model = board.model();
         let copied = match &model {
-            Some(model) => matrix::copy_model(board, model.as_ref()),
+            Some(model) => matrix::copy_model(board, &**model),
             None => Ok(None),
         };
         weights = match copied {

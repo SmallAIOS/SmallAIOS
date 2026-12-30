@@ -61,6 +61,9 @@ const WRONG_COMPARED: u32 = FIRST_PRODUCTS + 4;
 const WRONG_ANSWER: u32 = FIRST_PRODUCTS + COMPARED + 30;
 /// The first of the second word: the prompt had 45 tokens without the head.
 const SECOND_WORD: u32 = FIRST_PRODUCTS + COMPARED + 46 * 14 + 1 + 1;
+/// In the last of the 7 steps, a matrix whose vector is not that of the launch
+/// before it. Its words stay right with the old one, and only the logits change.
+const WRONG_STEP: u32 = SECOND_WORD + 6 * COMPARED + 13;
 
 /// Of case 2, instead of 60.
 pub const MATRIX_SECONDS: u64 = 12;
@@ -115,6 +118,18 @@ pub fn flushed() {
         Host::put(LATE_PLACE.load(Relaxed), LATE_VALUE.load(Relaxed));
         uart::puts("[test] the late result is there\n");
     }
+}
+
+/// The CPU's own part of the answer fails, in the middle of a token.
+#[cfg(feature = "llm")]
+pub fn cpu_fails() -> Result<(), smallaios_onnx_rt::llm::DecoderError> {
+    let is_there = STARTED.load(Relaxed) + 1 == BEFORE + WRONG_ANSWER;
+    if is_there && wrong_answer("cpu-fails") {
+        return Err(smallaios_onnx_rt::llm::DecoderError::Backend(
+            "made to fail".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The value of some bits, first and last, of a descriptor.
@@ -244,7 +259,10 @@ fn product(
         return;
     }
     let before = LAST_INPUT.swap(input, Relaxed);
-    let is_old = wrong("old-input") || in_minute("minute-input") || in_compared("old-input");
+    let is_old = wrong("old-input")
+        || in_minute("minute-input")
+        || in_compared("old-input")
+        || number == WRONG_STEP && wrong_answer("step-input");
     let input = if is_old { before } else { input };
     let (start_of_high, end_of_high) = weights_memory();
     // The first one reads from the region, then come 45 tiles.

@@ -107,7 +107,7 @@ pub(super) struct Own {
     pub weights: Option<Filled>,
     pub products: Products,
     /// For step 10: the model, until it has answered, and what the GPU did for it.
-    pub model: Option<Box<dyn Model>>,
+    pub model: Option<&'static mut dyn Model>,
     pub answered: Answered,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
@@ -121,7 +121,7 @@ pub(super) fn compute<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
     kernels: Option<Image<'static>>,
-    (weights, model): (Option<Filled>, Option<Box<dyn Model>>),
+    (weights, model): (Option<Filled>, Option<&'static mut dyn Model>),
     limit: u32,
     number: &mut u32,
 ) -> Result<Running<B::Registers>, (Failure, End)> {

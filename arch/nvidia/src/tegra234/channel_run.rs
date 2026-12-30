@@ -99,9 +99,8 @@ pub(super) struct Step<'a, 'b, B: Board, K: Kind> {
     pub silent: [u32; MOST_SILENT],
     /// Since when every look has found the PMU closed.
     closed_at: Option<u64>,
-    /// Step 10: when somebody looked after the PMU last, and the longest time
-    /// between two looks in microseconds. Nobody measures it before.
-    pub gap: Option<(u64, u64)>,
+    /// Step 10 measures the time between two looks after the PMU.
+    pub gap: Option<Gap>,
     /// Errors of the fault buffers that were there before.
     old_faults: u32,
     /// Events of the runlist's second PBDMA that were there before, or were
@@ -110,6 +109,47 @@ pub(super) struct Step<'a, 'b, B: Board, K: Kind> {
     /// How long the submit and the two marks took, and the stop.
     pub took: [u64; 4],
     pub own: K::Own,
+}
+
+/// How long nobody looked after the PMU, in microseconds, and where that was.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Gap {
+    last: u64,
+    /// Of all.
+    pub longest: u64,
+    /// Whether a launch is under way: from its vector's copy to its results.
+    pub in_launch: bool,
+    /// The number of the last launch, and looks since its end.
+    pub launch: usize,
+    looks: u32,
+    /// The longest one outside of a launch, the launch before it, and which look
+    /// after that launch ended it.
+    pub outside: (u64, usize, u32),
+}
+
+impl Gap {
+    pub fn from(now: u64) -> Self {
+        Self {
+            last: now,
+            ..Self::default()
+        }
+    }
+
+    pub fn launch_begins(&mut self, number: usize) {
+        (self.in_launch, self.launch, self.looks) = (true, number, 0);
+    }
+
+    pub fn looked(&mut self, took: u64, now: u64) {
+        self.last = now;
+        self.longest = self.longest.max(took);
+        if self.in_launch {
+            return;
+        }
+        self.looks += 1;
+        if took > self.outside.0 {
+            self.outside = (took, self.launch, self.looks);
+        }
+    }
 }
 
 /// How a wait ended.
@@ -163,9 +203,9 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
 
     /// Look after the PMU. At least every 100 ms.
     pub fn serve(&mut self) -> Result<(), Failure> {
-        if let Some((last, longest)) = self.gap {
-            let took = self.going.since(last);
-            self.gap = Some((self.going.board.now(), longest.max(took)));
+        if let Some(gap) = &mut self.gap {
+            let took = self.going.since(gap.last);
+            gap.looked(took, self.going.board.now());
         }
         let open = self.pmu.attend(self.window, self.going)?;
         if let Some(open) = &open {

@@ -24,13 +24,14 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt::{self, Write};
 
-use smallaios_arch_nvidia::tegra234::answer::{Count, Ended, Gpu, Model, Part, Product};
+use smallaios_arch_nvidia::tegra234::answer::{Count, Ended, Gpu, Model, Part, Product, Said};
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::screen::talk::Voice;
-use smallaios_onnx_rt::llm::report::{Rate, Speed};
+use smallaios_onnx_rt::llm::report::{farthest, Rate, Speed, USUAL_DISTANCE};
 use smallaios_onnx_rt::llm::{DecoderError, DecoderStep, FinishReason, GenerationLoop};
 use smallaios_onnx_rt::model_loader::panels::{Launch, Launcher, PanelLayout, PanelProducts};
 use smallaios_onnx_rt::model_loader::products::{Checked, MatrixProduct};
@@ -56,7 +57,9 @@ fn reference() -> (&'static [u32], FinishReason) {
     REFERENCE
 }
 
-/// The model in memory, and where each of its matrices is in the copy.
+/// The model in memory, and where each of its matrices is in the copy. Never
+/// freed: its tokenizer has a hundred thousand words, each a piece of memory of its
+/// own, and the PMU cannot wait for that.
 pub struct Answering {
     kept: Kept,
     layout: PanelLayout,
@@ -65,7 +68,7 @@ pub struct Answering {
 /// The model, if it stays for step 10 and has said on the CPU what it must. Else
 /// a line says why not.
 /// `is_wanted`: whether step 10 is permitted at all.
-pub fn take(is_wanted: bool) -> Option<Box<Answering>> {
+pub fn take(is_wanted: bool) -> Option<&'static mut Answering> {
     let Some(kept) = llm::take_kept() else {
         if is_wanted {
             say(format_args!(
@@ -89,7 +92,7 @@ pub fn take(is_wanted: bool) -> Option<Box<Answering>> {
                 layout.matrices(),
                 layout.bytes()
             ));
-            Some(Box::new(Answering { kept, layout }))
+            Some(Box::leak(Box::new(Answering { kept, layout })))
         }
         Err(why) => {
             say(format_args!("NOTE: no weights for the GPU: {why}"));
@@ -113,7 +116,7 @@ impl Model for Answering {
         checked.map_err(|why| why.to_string())
     }
 
-    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<[Count; 2], Ended> {
+    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
         // The stack of the steps is UEFI's, and too small for the runtime.
         let mut result = Err(Ended::Wrong("there is no memory for its stack"));
         let used = llm::on_own_stack(&mut || result = self.both_parts(gpu));
@@ -175,6 +178,8 @@ impl<P: MatrixProduct> MatrixProduct for Named<'_, P> {
     ) -> Result<(), DecoderError> {
         self.name.clear();
         self.name.push_str(name);
+        #[cfg(feature = "cooling-test")]
+        crate::gpu_test_launch::cpu_fails()?;
         self.products.multiply(name, weight, input, output)
     }
 
@@ -183,10 +188,21 @@ impl<P: MatrixProduct> MatrixProduct for Named<'_, P> {
     }
 }
 
-/// The largest difference of two rows of logits.
-fn distance(a: &[f32], b: &[f32]) -> f32 {
-    let differences = a.iter().zip(b).map(|(a, b)| (a - b).abs());
-    differences.fold(0.0, f32::max)
+/// The details, for a line of their own, and the reason that the step tells. If it
+/// was the GPU or the work gate, the step has its own.
+struct Failed(DecoderError, &'static str);
+
+const OTHER_COUNT: &str = "it counts other products than so many tokens need";
+/// Everything that is neither the GPU's nor a wrong result.
+const ON_THE_CPU: &str = "something has failed on the CPU: the line 'the model has ended early' \
+                          says what";
+
+fn on_the_cpu(why: DecoderError) -> Failed {
+    Failed(why, ON_THE_CPU)
+}
+
+fn wrong(details: String, reason: &'static str) -> Failed {
+    Failed(DecoderError::Backend(details), reason)
 }
 
 /// Text that ends a line of its own on serial, whatever was there.
@@ -199,13 +215,21 @@ impl fmt::Display for Line<'_> {
 }
 
 impl Answering {
-    fn both_parts(&mut self, gpu: &mut dyn Gpu) -> Result<[Count; 2], Ended> {
+    fn both_parts(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
         let gpu = RefCell::new(gpu);
         let mut name = String::new();
-        let result = self
-            .compare_one_token(&gpu, &mut name)
-            .and_then(|compared| Ok([compared, self.answer_again(&gpu, &mut name)?]));
-        result.map_err(|why| {
+        let compared = self.compare_one_token(&gpu, &mut name);
+        let result = compared.and_then(|(compared, equal)| {
+            let (answer, farthest) = self.answer_again(&gpu, &mut name)?;
+            Ok(Said {
+                compared,
+                answer,
+                equal,
+                farthest,
+                usual: USUAL_DISTANCE,
+            })
+        });
+        result.map_err(|Failed(why, reason)| {
             let mut gpu = gpu.borrow_mut();
             gpu.tell(format_args!(
                 "the model has ended early, at or after the matrix {name}: {}",
@@ -214,21 +238,21 @@ impl Answering {
             match why {
                 DecoderError::Stopped(why) => Ended::Stopped(why),
                 DecoderError::Refused(why) => Ended::Refused(why),
-                // If it was the GPU, the step says so.
-                _ => Ended::Wrong("a product is outside its bound, or the answer is not right"),
+                _ => Ended::Wrong(reason),
             }
         })
     }
 
     /// All products of the prompt's first token, each result against the weights
-    /// in the file.
+    /// in the file. Returns also how many have the CPU's bits.
     #[inline(never)]
     fn compare_one_token(
         &mut self,
         gpu: &RefCell<&mut dyn Gpu>,
         name: &mut String,
-    ) -> Result<Count, DecoderError> {
-        gpu.borrow_mut().begin(Part::Compared).map_err(to_decoder)?;
+    ) -> Result<(Count, usize), Failed> {
+        let begun = gpu.borrow_mut().begin(Part::Compared);
+        begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
         let mut products = PanelProducts::new(&self.layout, OnTheGpu(gpu));
         let named = Named {
             products: &mut products,
@@ -236,8 +260,13 @@ impl Answering {
         };
         let mut checked = Checked::new(named, || gpu.borrow_mut().between().map_err(to_decoder));
         let token = &self.kept.prompt[..1];
-        self.kept.session.through(&mut checked).prefill(token)?;
-
+        let result = self.kept.session.through(&mut checked).prefill(token);
+        if let Err(why) = result {
+            return Err(match checked.outside {
+                true => Failed(why, "a product is outside its bound"),
+                false => on_the_cpu(why),
+            });
+        }
         let Checked {
             count,
             equal,
@@ -248,8 +277,8 @@ impl Answering {
         } = checked;
         let mut gpu = gpu.borrow_mut();
         gpu.tell(format_args!(
-            "the first token's products: {count} of {} compared, all of them right. BITS EQUAL TO \
-             THE CPU'S IN {equal} OF {count}. The largest error is {worst:.4} of what is permitted",
+            "the first token's products: {count} of {} compared, all within the bound. BITS EQUAL \
+             TO THE CPU'S IN {equal} OF {count}. The largest error is {worst:.4} of what is permitted",
             self.layout.matrices()
         ));
         if let Some(first) = first_unequal {
@@ -263,13 +292,14 @@ impl Answering {
             launches: products.launches,
         };
         if count.products != self.layout.matrices() {
-            return Err(DecoderError::Backend(format!(
+            let details = format!(
                 "{} products for {} weight matrices",
                 count.products,
                 self.layout.matrices()
-            )));
+            );
+            return Err(wrong(details, OTHER_COUNT));
         }
-        Ok(count)
+        Ok((count, equal))
     }
 
     /// What so many tokens need: all matrices for each, but the last one, the
@@ -285,13 +315,15 @@ impl Answering {
         }
     }
 
+    /// The answer once more, and how far its logits are from the CPU's.
     #[inline(never)]
     fn answer_again(
         &mut self,
         gpu: &RefCell<&mut dyn Gpu>,
         name: &mut String,
-    ) -> Result<Count, DecoderError> {
-        gpu.borrow_mut().begin(Part::Answer).map_err(to_decoder)?;
+    ) -> Result<(Count, f32), Failed> {
+        let begun = gpu.borrow_mut().begin(Part::Answer);
+        begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
         llm::show(
             Voice::Kernel,
             "\nOnce more, all matrix products on the GPU, the rest on the CPU\n",
@@ -309,9 +341,9 @@ impl Answering {
                 ticks_per_second: read_cntfrq(),
                 ..Speed::default()
             },
-            first: Some(Default::default()),
+            logits: Some(Default::default()),
         };
-        let output = GenerationLoop::new(&mut measured, &self.kept.tokenizer).generate(
+        let result = GenerationLoop::new(&mut measured, &self.kept.tokenizer).generate(
             &self.kept.prompt,
             &self.kept.config,
             &mut |piece| {
@@ -320,8 +352,9 @@ impl Answering {
                 // The serial port is slow.
                 gpu.borrow_mut().between().is_ok()
             },
-        )?;
-        let (speed, first) = (measured.speed, measured.first.unwrap_or_default());
+        );
+        let output = result.map_err(on_the_cpu)?;
+        let (speed, logits) = (measured.speed, measured.logits.unwrap_or_default());
         let count = Count {
             products: products.products,
             launches: products.launches,
@@ -346,10 +379,7 @@ impl Answering {
             Rate(self.kept.speed.prompt_rate()),
             Rate(self.kept.speed.step_rate())
         );
-        say_llm!(
-            "After the prompt no logit is further than {:.6} from the CPU's",
-            distance(&first, &self.kept.first)
-        );
+        let far = self.tell_distances(&logits, gpu);
         llm::show(
             Voice::Kernel,
             &format!(
@@ -359,17 +389,34 @@ impl Answering {
             ),
         );
         if output.tokens != self.kept.tokens || output.finish_reason != self.kept.finish {
-            return Err(DecoderError::Backend(format!(
-                "its answer is not the CPU's, {:?}",
-                self.kept.tokens
-            )));
+            let details = format!("its answer is not the CPU's, {:?}", self.kept.tokens);
+            return Err(wrong(details, "its answer is not the CPU's"));
         }
         let needed = self.needed(self.kept.prompt.len(), speed.steps as usize);
         if count != needed {
-            return Err(DecoderError::Backend(format!(
-                "the GPU did {count:?}, and so many tokens need {needed:?}"
-            )));
+            let details = format!("the GPU did {count:?}, and so many tokens need {needed:?}");
+            return Err(wrong(details, OTHER_COUNT));
         }
-        Ok(count)
+        Ok((count, far))
+    }
+
+    /// Nobody compares the products of the answer, and a wrong one may leave its
+    /// words alone. The logits after the prompt and after each step change.
+    #[inline(never)]
+    fn tell_distances(&self, logits: &[Vec<f32>], gpu: &RefCell<&mut dyn Gpu>) -> f32 {
+        let mut line = String::new();
+        let mut most = match logits.len() == self.kept.logits.len() {
+            true => 0.0,
+            false => f32::INFINITY,
+        };
+        for (ours, cpu) in logits.iter().zip(&self.kept.logits) {
+            let far = farthest(ours, cpu);
+            most = f32::max(most, far);
+            let _ = write!(line, " {far:.6}");
+            // An error stays, and ends the step.
+            let _ = gpu.borrow_mut().between();
+        }
+        say_llm!("Largest distance of a logit from the CPU's, after the prompt and after each step:{line}");
+        most
     }
 }

@@ -129,8 +129,23 @@ pub(crate) fn longest_absence() -> u64 {
 pub(crate) struct Measured<'a, D> {
     pub decoder: &'a mut D,
     pub speed: Speed,
-    /// The logits after the prompt, if somebody wants them.
-    pub first: Option<Vec<f32>>,
+    /// The logits after the prompt and after each step, if somebody wants them:
+    /// the first [`MOST_LOGITS`].
+    pub logits: Option<Vec<Vec<f32>>>,
+}
+
+/// As many as the recorded answers have, of Granite and of the tiny model: each
+/// takes 0.4 MB with Granite.
+const MOST_LOGITS: usize = 8;
+
+impl<D> Measured<'_, D> {
+    fn keep(&mut self, result: &Result<Vec<f32>, DecoderError>) {
+        if let (Some(all), Ok(logits)) = (&mut self.logits, result) {
+            if all.len() < MOST_LOGITS {
+                all.push(logits.clone());
+            }
+        }
+    }
 }
 
 impl<D: DecoderStep> DecoderStep for Measured<'_, D> {
@@ -139,9 +154,7 @@ impl<D: DecoderStep> DecoderStep for Measured<'_, D> {
         let result = self.decoder.prefill(tokens);
         self.speed.prompt_ticks += vcounter().wrapping_sub(start);
         self.speed.prompt_tokens += tokens.len() as u64;
-        if let (Some(first), Ok(logits)) = (&mut self.first, &result) {
-            first.clone_from(logits);
-        }
+        self.keep(&result);
         result
     }
 
@@ -150,6 +163,7 @@ impl<D: DecoderStep> DecoderStep for Measured<'_, D> {
         let result = self.decoder.step(token);
         self.speed.step_ticks += vcounter().wrapping_sub(start);
         self.speed.steps += 1;
+        self.keep(&result);
         result
     }
 
@@ -165,10 +179,10 @@ pub(crate) struct Kept {
     pub session: CpuDecoderSession,
     pub prompt: Vec<u32>,
     pub config: GenerationConfig,
-    /// What it has said on the CPU, and the logits after the prompt.
+    /// What it has said on the CPU, and the logits from which it took each token.
     pub tokens: Vec<u32>,
     pub finish: FinishReason,
-    pub first: Vec<f32>,
+    pub logits: Vec<Vec<f32>>,
     pub speed: Speed,
 }
 
@@ -374,7 +388,7 @@ fn answer() -> Result<(), Failure> {
     let mut measured = Measured {
         decoder: &mut session,
         speed,
-        first: wants_answer().then(Vec::new),
+        logits: wants_answer().then(Vec::new),
     };
     let output = GenerationLoop::new(&mut measured, &tokenizer).generate(
         &prompt,
@@ -387,7 +401,7 @@ fn answer() -> Result<(), Failure> {
     )?;
     let speed = measured.speed;
     #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
-    let first = measured.first.take();
+    let logits = measured.logits.take();
     say!(
         "End of answer: {}",
         match output.finish_reason {
@@ -428,7 +442,7 @@ fn answer() -> Result<(), Failure> {
         ),
     );
     #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
-    if let Some(first) = first {
+    if let Some(logits) = logits {
         let kept = Kept {
             tokenizer,
             session,
@@ -436,11 +450,11 @@ fn answer() -> Result<(), Failure> {
             config,
             tokens: output.tokens,
             finish: output.finish_reason,
-            first,
+            logits,
             speed,
         };
         // SAFETY: one core, and nothing has a reference to it.
-        unsafe { *&raw mut KEPT = Some(kept) };
+        unsafe { KEPT = Some(kept) };
     }
     Ok(())
 }

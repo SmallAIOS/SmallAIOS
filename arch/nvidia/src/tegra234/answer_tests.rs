@@ -13,14 +13,15 @@ use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use core::fmt;
 
-use super::answer::{Count, Ended, Gpu, Model, Part, Product};
+use super::answer::{Count, Ended, Gpu, Model, Part, Product, Said};
+use super::channel_run::Gap;
 use super::copy_simulator::EVER;
 use super::copy_tests::each_of;
 use super::first_context_tests::our_files;
 use super::matrix::Case;
 use super::matrix_tests::{prepare, Result9, BEFORE, DOORBELL, UNKNOWN};
 use super::region::tests::{lend, unmap, window};
-use super::simulator::Event::{self, Read, Said, Wrote};
+use super::simulator::Event::{self, Read, Said as Told, Wrote};
 use super::simulator::{Chip, Orin, SECOND};
 use super::steps::{go_through, run, End};
 use super::vector_simulator::{Fault, Part as Stale, Program, Slip};
@@ -37,7 +38,7 @@ const COMPARED: &str = "with the products of one token of the model, compared: "
 const ANSWER: &str = "with the answer of the model: ";
 
 /// What the made-up model does wrong itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Mistake {
     /// A weight at a wrong place, which its own check finds.
     Misplaced,
@@ -51,8 +52,12 @@ enum Mistake {
     Counts,
     /// It says that nothing was multiplied.
     CountsNothing,
-    /// It works for 150 ms without a look after the PMU.
+    /// It works for 150 ms without a look after the PMU, before launch 5 of the
+    /// answer.
     Slow,
+    /// It says that a product had other bits, or how far a logit is.
+    OtherBits,
+    Far(f32),
 }
 
 struct MadeUp {
@@ -121,11 +126,12 @@ impl MadeUp {
             }
         }
         gpu.begin(Part::Answer)?;
-        if self.does(Mistake::Slow) {
-            self.chip.borrow_mut().time += 150_000;
-        }
         let mut last = first;
         for number in 0..LAUNCHES {
+            if number == 5 && self.does(Mistake::Slow) {
+                gpu.between()?;
+                self.chip.borrow_mut().time += 150_000;
+            }
             let matrix = number % MATRICES.len();
             let (_, cols) = MATRICES[matrix];
             // As large as before, whatever the sums were.
@@ -174,7 +180,7 @@ impl Model for MadeUp {
         }
     }
 
-    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<[Count; 2], Ended> {
+    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
         let mut counts = [MATRICES.len(), LAUNCHES].map(|launches| Count {
             products: launches,
             launches,
@@ -194,8 +200,28 @@ impl Model for MadeUp {
         if !self.does(Mistake::Swallows) {
             self.all(gpu)?;
         }
-        Ok(counts)
+        let [compared, answer] = counts;
+        Ok(Said {
+            compared,
+            answer,
+            equal: compared.products - usize::from(self.does(Mistake::OtherBits)),
+            farthest: match self.mistake {
+                Some(Mistake::Far(far)) => far,
+                _ => 0.000_046,
+            },
+            usual: 0.001,
+        })
     }
+}
+
+/// The steps borrow a model for ever, and only here it is freed after them.
+fn with_model<T>(model: MadeUp, work: impl FnOnce(&'static mut dyn Model) -> T) -> T {
+    let model = Box::into_raw(Box::new(model));
+    // SAFETY: `work` leaves no reference behind: each board gives its model back.
+    let result = work(unsafe { &mut *model });
+    // SAFETY: from `into_raw`, and nobody has it any more.
+    drop(unsafe { Box::from_raw(model) });
+    result
 }
 
 /// Steps 1 to 10, and what the last launch gave.
@@ -209,11 +235,14 @@ fn go(mistake: Option<Mistake>, change: impl FnOnce(&mut Orin)) -> (Result9, Vec
         board.window = Some(window(0x30_3000));
         let chip = board.chip.clone();
         let end = end.clone();
-        board.model = Some(Box::new(MadeUp { chip, mistake, end }));
-        change(&mut board);
-        let end = go_through(&mut board, 10).map(|running| running.is_some());
-        give_back(&mut board);
-        (board, end)
+        with_model(MadeUp { chip, mistake, end }, |model| {
+            board.model = Some(model);
+            change(&mut board);
+            let end = go_through(&mut board, 10).map(|running| running.is_some());
+            give_back(&mut board);
+            board.model = None;
+            (board, end)
+        })
     });
     let end = end.take();
     (result, end)
@@ -257,7 +286,7 @@ fn has(board: &Orin, wanted: impl fmt::Display) {
 
 fn step_10(board: &Orin) -> Vec<Event> {
     let mut events = board.events();
-    let first = |e: &Event| matches!(e, Said(line) if line.starts_with("GPU step 10: "));
+    let first = |e: &Event| matches!(e, Told(line) if line.starts_with("GPU step 10: "));
     let start = events.iter().position(first).expect("no step 10");
     events.split_off(start)
 }
@@ -289,6 +318,10 @@ fn passed((board, end): &Result9) {
         "{all}"
     );
     has(board, "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 300 products in 300 launches for the answer, and 3 in 3 for the token compared before. Error words not seen: 0");
+    has(
+        board,
+        "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, ",
+    );
     has(board, "ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token. ");
     has(board, "GPU step 10 of 10 done");
     let chip = board.chip.borrow();
@@ -319,7 +352,7 @@ fn failed((board, end): &Result9, why: &str) {
     let last = all.lines().last().unwrap();
     assert!(last.ends_with("STILL ON appears: CUT THE POWER AT ONCE"));
     let events = step_10(board);
-    let is_failure = |e: &Event| matches!(e, Said(line) if line.starts_with("Step 10 has failed"));
+    let is_failure = |e: &Event| matches!(e, Told(line) if line.starts_with("Step 10 has failed"));
     let at = events.iter().position(is_failure).unwrap();
     assert!(
         !events[at..].contains(&DOORBELL),
@@ -386,6 +419,8 @@ fn a_model_answers_with_the_gpu() {
         " ms of them in 3 launches, ",
         " ms of them in 300 launches, ",
         " us between two looks after the PMU\n",
+        " us of them while the CPU worked for itself: between looks ",
+        "before, 3 of 3 have the CPU's bits. No logit of the answer is further than 0.000046 from",
         &format!("it has read {get} entries of its ring\nthe weights in high memory are as"),
     ] {
         has(board, line);
@@ -393,7 +428,7 @@ fn a_model_answers_with_the_gpu() {
     assert!(!text(board).contains("NOTE"), "{all}");
     // The copy is there and checked before anything of the GPU was touched.
     let events = board.events();
-    let is_line = |e: &Event| matches!(e, Said(line) if line.contains("of the model's weights"));
+    let is_line = |e: &Event| matches!(e, Told(line) if line.contains("of the model's weights"));
     let at = events.iter().position(is_line).unwrap();
     let touched = |e: &Event| matches!(e, Read(_) | Wrote(..) | Event::Mapped);
     assert!(!events[..at].iter().any(touched));
@@ -415,8 +450,11 @@ fn the_steps_before_do_the_same_with_a_limit_of_10() {
             board.window = Some(window(0x30_0000));
             let (chip, end) = (board.chip.clone(), Rc::default());
             let mistake = None;
-            board.model = Some(Box::new(MadeUp { chip, mistake, end }));
-            assert!(go_through(&mut board, limit).is_ok());
+            with_model(MadeUp { chip, mistake, end }, |model| {
+                board.model = Some(model);
+                assert!(go_through(&mut board, limit).is_ok());
+                board.model = None;
+            });
             give_back(&mut board);
             let events = board.events();
             let bells = events.iter().enumerate().filter(|(_, e)| **e == DOORBELL);
@@ -619,6 +657,55 @@ fn a_long_time_without_the_pmu_is_told() {
         &result.0,
         "looks after the PMU. NOTE: it wants one every 100 ms",
     );
+    // After the fifth launch of the answer: the look at its end is none after it,
+    // then come two of the model.
+    let all = text(&result.0);
+    let line = all.lines().find(|line| line.contains("for itself: "));
+    let line = line.unwrap();
+    assert!(line.contains("at most 15"), "{line}");
+    let after = format!(
+        "between looks 2 and 3 after launch {}, in the answer",
+        EARLIER + 3 + 5
+    );
+    assert!(line.ends_with(&after), "{line}");
+}
+
+/// Only what lies outside of a launch says something about the CPU's work.
+#[test]
+fn a_gap_in_a_launch_is_not_the_cpus() {
+    let mut gap = Gap::from(100);
+    gap.looked(30, 130);
+    assert_eq!((gap.longest, gap.outside), (30, (30, 0, 1)));
+    gap.launch_begins(7);
+    gap.looked(500, 630);
+    assert_eq!((gap.longest, gap.outside), (500, (30, 0, 1)));
+    gap.in_launch = false;
+    gap.looked(20, 650);
+    gap.looked(40, 690);
+    gap.looked(40, 730);
+    assert_eq!((gap.longest, gap.outside), (500, (40, 7, 2)));
+}
+
+/// What may be a wrong product in the answer fails nothing, as no board has given
+/// a value for it. But the end does not hide it.
+#[test]
+fn what_wants_an_explanation_stands_at_the_end() {
+    let bits = "NOTE: PRODUCTS WITH OTHER BITS. Somebody has to explain it before the next boot";
+    let far = "NOTE: A LOGIT FURTHER THAN 0.001000. A PRODUCT OF THE ANSWER MAY BE WRONG";
+    for (mistake, line, notes) in [
+        (Mistake::OtherBits, "2 of 3 have", [true, false]),
+        (Mistake::Far(0.001), "than 0.001000 from", [false, false]),
+        (Mistake::Far(0.0028), "than 0.002800 from", [false, true]),
+        (Mistake::Far(f32::INFINITY), "than inf from", [false, true]),
+        (Mistake::Far(f32::NAN), "than NaN from", [false, true]),
+    ] {
+        let (result, _) = go(Some(mistake), |_| {});
+        passed(&result);
+        has(&result.0, line);
+        let all = text(&result.0);
+        let end = &all[all.find("THE MODEL HAS ANSWERED").unwrap()..];
+        assert_eq!([bits, far].map(|note| end.contains(note)), notes, "{end}");
+    }
 }
 
 /// The work gate is asked before every doorbell, and the time has an end.
@@ -668,9 +755,13 @@ fn without_a_model_step_9_is_the_last() {
             board.window = Some(window(0x30_0000));
             let (chip, end) = (board.chip.clone(), Rc::default());
             let mistake = None;
-            board.model = Some(Box::new(MadeUp { chip, mistake, end }));
-            change(&mut board);
-            let end = run(&mut board, 10);
+            let end = with_model(MadeUp { chip, mistake, end }, |model| {
+                board.model = Some(model);
+                change(&mut board);
+                let end = run(&mut board, 10);
+                board.model = None;
+                end
+            });
             give_back(&mut board);
             let all = board.text();
             assert_eq!(end, End::CutThePower, "{all}");

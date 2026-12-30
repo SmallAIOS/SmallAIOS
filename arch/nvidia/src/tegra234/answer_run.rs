@@ -18,14 +18,13 @@
 //! [`OnTheChannel`], which starts nothing any more, and ends the step.
 //!
 //! **While the CPU works** between two products, [`Gpu::between`] looks after the
-//! PMU. The longest time without a chance for that is told.
+//! PMU. The longest time without a chance for that is told, and where it was.
 
-use alloc::boxed::Box;
 use core::fmt;
 
 use super::access::Submitted;
-use super::answer::{Count, Ended, Gpu, Model, Part, Product};
-use super::channel_run::NO_MEMORY;
+use super::answer::{Ended, Gpu, Model, Part, Product, Said};
+use super::channel_run::{Gap, NO_MEMORY};
 use super::compute::Step;
 use super::context_report::Reached;
 use super::launch::{entry_of, place_of};
@@ -65,19 +64,15 @@ impl OfPart {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Answered {
     parts: [OfPart; 2],
-    counts: [Count; 2],
-    /// The longest time between two looks after the PMU.
-    longest: u64,
+    said: Option<Said>,
+    gap: Option<Gap>,
 }
 
 impl Answered {
     pub const NONE: Self = Self {
         parts: [OfPart::NONE; 2],
-        counts: [Count {
-            products: 0,
-            launches: 0,
-        }; 2],
-        longest: 0,
+        said: None,
+        gap: None,
     };
 }
 
@@ -191,6 +186,10 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         if self.step.going.since(self.looked) >= LOOK_EVERY_US {
             self.look()?;
         }
+        let number = self.step.launches() + 1;
+        if let Some(gap) = &mut self.step.gap {
+            gap.launch_begins(number);
+        }
         let start = self.step.going.board.now();
         let kernel = self
             .step
@@ -200,11 +199,20 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         of_part.kernels.add(kernel);
         of_part.beside.add(all.saturating_sub(kernel));
         of_part.bytes += product.rows as u64 * product.cols as u64 * 2;
-        self.serve()
+        self.serve()?;
+        if let Some(gap) = &mut self.step.gap {
+            gap.in_launch = false;
+        }
+        Ok(())
     }
 }
 
 impl<B: Board> Step<'_, '_, B> {
+    /// Launches of this boot.
+    fn launches(&self) -> usize {
+        self.own.vector.as_ref().map_or(0, |all| all.begun())
+    }
+
     /// Step 9 has passed as far as it can while its channel stays.
     #[inline(never)]
     pub(super) fn begin_step_10(&mut self) -> Result<(), Failure> {
@@ -229,10 +237,10 @@ impl<B: Board> Step<'_, '_, B> {
     pub(super) fn run_answer(
         &mut self,
         submitted: &Submitted,
-        mut model: Box<dyn Model>,
+        model: &mut dyn Model,
     ) -> Result<(), Failure> {
         let now = self.going.board.now();
-        self.gap = Some((now, 0));
+        self.gap = Some(Gap::from(now));
         let mut gpu = OnTheChannel {
             step: self,
             submitted,
@@ -241,22 +249,25 @@ impl<B: Board> Step<'_, '_, B> {
             began: now,
             looked: now,
         };
-        let mut said = model.answer(&mut gpu);
+        let mut result = model.answer(&mut gpu);
         // Whatever it says, it has not ended well if the GPU has not.
-        if said.is_ok() && gpu.failure.is_none() {
+        if result.is_ok() && gpu.failure.is_none() {
             gpu.failure = gpu.end_part().err();
         }
         if gpu.failure.is_some() {
-            said = Err(Ended::Gpu);
+            result = Err(Ended::Gpu);
         }
         let failure = gpu.failure;
-        let counts = said.map_err(|why| match why {
+        let said = result.map_err(|why| match why {
             Ended::Gpu => failure.unwrap_or(Failure::Answer("it ended for no reason")),
             Ended::Stopped(why) => Failure::Stopped(why),
             Ended::Refused(why) => Failure::NotAccepted(why),
             Ended::Wrong(why) => Failure::Answer(why),
         })?;
-        for (count, part) in counts.iter().zip(&self.own.answered.parts) {
+        for (count, part) in [said.compared, said.answer]
+            .iter()
+            .zip(&self.own.answered.parts)
+        {
             // Our own count of doorbells whose launch ended well.
             if count.products == 0 || count.launches as u64 != part.kernels.count {
                 return Err(Failure::Answer(
@@ -264,10 +275,10 @@ impl<B: Board> Step<'_, '_, B> {
                 ));
             }
         }
-        self.own.answered.counts = counts;
+        self.own.answered.said = Some(said);
         self.serve()?;
         // The closing looks are those of every step.
-        self.own.answered.longest = self.gap.take().map_or(0, |(_, longest)| longest);
+        self.own.answered.gap = self.gap.take();
         Ok(())
     }
 
@@ -338,11 +349,11 @@ impl<B: Board> Step<'_, '_, B> {
     /// The end of a good step 10.
     #[inline(never)]
     pub(super) fn model_has_answered(&mut self) {
-        let Answered {
-            parts,
-            counts,
-            longest,
-        } = self.own.answered;
+        let Answered { parts, said, gap } = self.own.answered;
+        // Both are there after a good end.
+        let (Some(said), Some(gap)) = (said, gap) else {
+            return;
+        };
         for (name, part) in ["one token, compared", "the answer"]
             .into_iter()
             .zip(&parts)
@@ -362,21 +373,57 @@ impl<B: Board> Step<'_, '_, B> {
             ));
         }
         self.going.tell(format_args!(
-            "at most {longest} us between two looks after the PMU{}",
-            if longest >= PMU_US {
+            "at most {} us between two looks after the PMU{}",
+            gap.longest,
+            if gap.longest >= PMU_US {
                 ". NOTE: it wants one every 100 ms"
             } else {
                 ""
             }
         ));
+        let (took, launch, look) = gap.outside;
+        self.going.tell(format_args!(
+            "at most {took} us of them while the CPU worked for itself: between looks {} and {look} \
+             after launch {launch}{}",
+            look.saturating_sub(1),
+            if launch as u64 > self.launches() as u64 - parts[1].kernels.count {
+                ", in the answer"
+            } else {
+                ", before the answer"
+            }
+        ));
         let not_seen = self.not_seen();
-        let [compared, answer] = counts;
+        let Said {
+            compared,
+            answer,
+            equal,
+            farthest,
+            usual,
+        } = said;
         self.going.tell(format_args!(
             "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: {} products in {} \
              launches for the answer, and {} in {} for the token compared before. Error words not \
              seen: {not_seen}",
             answer.products, answer.launches, compared.products, compared.launches
         ));
+        self.going.tell(format_args!(
+            "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, \
+             {equal} of {} have the CPU's bits. No logit of the answer is further than \
+             {farthest:.6} from the CPU's",
+            compared.products
+        ));
+        if equal != compared.products {
+            self.going.tell(format_args!(
+                "NOTE: PRODUCTS WITH OTHER BITS. Somebody has to explain it before the next boot"
+            ));
+        }
+        // Not near enough is also what cannot be compared.
+        if !farthest.le(&usual) {
+            self.going.tell(format_args!(
+                "NOTE: A LOGIT FURTHER THAN {usual:.6}. A PRODUCT OF THE ANSWER MAY BE WRONG, though \
+                 its words are right. Somebody has to explain it before the next boot"
+            ));
+        }
         self.going.tell(format_args!(
             "ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the \
              choice of each token. So not all of the model ran on the GPU"

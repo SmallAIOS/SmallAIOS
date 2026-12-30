@@ -44,6 +44,20 @@ pub struct Count {
     pub launches: usize,
 }
 
+/// What a model says after both parts. The step judges only the counts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Said {
+    pub compared: Count,
+    pub answer: Count,
+    /// Products of the compared token in which every bit is the CPU's.
+    pub equal: usize,
+    /// The largest distance of a logit of the answer from the CPU's in this
+    /// boot. A wrong product that leaves the words alone shows only here.
+    pub farthest: f32,
+    /// A larger distance than this wants an explanation.
+    pub usual: f32,
+}
+
 /// Why a model has ended early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -75,7 +89,9 @@ pub trait Gpu {
     fn tell(&mut self, line: fmt::Arguments<'_>);
 }
 
-/// A model in the CPU's memory, whose answer is known already.
+/// A model in the CPU's memory, whose answer is known already. The steps only
+/// borrow it, for ever: to free its many pieces of memory may take longer than
+/// the PMU can wait, and after a failure the channel must be stopped first.
 pub trait Model {
     /// Bytes of the copy of its weights for the GPU.
     fn bytes(&self) -> usize;
@@ -85,7 +101,6 @@ pub trait Model {
     /// Whether each weight is where the kernel will look for it, by another
     /// statement of the order than that of [`Self::fill`].
     fn check(&self, copy: &[u8], go_on: &mut dyn FnMut() -> bool) -> Result<(), String>;
-    /// Compare the products of one token, then give the answer, and say how
-    /// many products each of the two parts had.
-    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<[Count; 2], Ended>;
+    /// Compare the products of one token, then give the answer.
+    fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended>;
 }

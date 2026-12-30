@@ -735,7 +735,7 @@ pub struct Orin {
     pub region: Option<Region>,
     pub high: Option<High>,
     pub window: Option<WeightWindow>,
-    pub model: Option<Box<dyn Model>>,
+    pub model: Option<&'static mut dyn Model>,
     /// Which case of step 9, and how long case 2 goes on.
     pub case: Case,
     pub matrix_seconds: u64,
@@ -1077,7 +1077,7 @@ impl Board for Orin {
         self.model.as_ref().map(|model| model.bytes())
     }
 
-    fn model(&mut self) -> Option<Box<dyn Model>> {
+    fn model(&mut self) -> Option<&'static mut dyn Model> {
         self.model.take()
     }
 

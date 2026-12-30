@@ -14,11 +14,6 @@
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
-#[cfg(feature = "llm")]
-extern crate alloc;
-
-#[cfg(feature = "llm")]
-use alloc::boxed::Box;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
@@ -229,7 +224,7 @@ struct Orin {
     high: Option<High>,
     window: Option<Window>,
     #[cfg(feature = "llm")]
-    model: Option<Box<gpu_answer::Answering>>,
+    model: Option<&'static mut gpu_answer::Answering>,
 }
 
 /// A device page in use, to map the window like it.
@@ -354,7 +349,7 @@ impl Board for Orin {
     }
 
     #[cfg(feature = "llm")]
-    fn model(&mut self) -> Option<Box<dyn Model>> {
+    fn model(&mut self) -> Option<&'static mut dyn Model> {
         Some(self.model.take()?)
     }
 
