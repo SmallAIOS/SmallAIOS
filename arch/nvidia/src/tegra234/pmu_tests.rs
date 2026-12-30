@@ -228,8 +228,8 @@ fn a_good_run_writes_exactly_this() {
     let wanted = [
         (0x17_e2b4, 0x00b0_0000),
         (0x10_0c80, 0x0210_8000),
-        (0x10_0800, 0x0200_0004),
-        (0x4c20, 0x0200_0004),
+        (0x10_0800, 0x0200_0002),
+        (0x4c20, 0x0200_0002),
         flush(0x7_0000),
         flush(0x7_0000),
         (0x10_0cb8, (tables >> 12 << 4) as u32 + 2),
@@ -595,7 +595,7 @@ fn the_settings_before_the_start() {
     for (offset, wrong) in [
         (0x17_e2b4, 0x10_0000),
         (0x10_0c80, 0x0810_8000),
-        (0x10_0800, 4),
+        (0x10_0800, 2),
         (0x4c20, 4),
         (0x4c7c, 4),
     ] {
@@ -620,7 +620,7 @@ fn the_settings_before_the_start() {
     let set = [
         (0x17_e2b4, 0x00b0_0000),
         (0x10_0c80, 0x0a00_0000),
-        (0x10_0800, 0x0200_0004),
+        (0x10_0800, 0x0200_0002),
     ];
     let result = pmu(|pmu| pmu.kept.extend(set));
     passed(&result);
@@ -628,8 +628,8 @@ fn the_settings_before_the_start() {
     for (offset, value) in [
         (0x17_e2b4, 0x00b0_0000),
         (0x10_0c80, 0x0210_8000),
-        (0x10_0800, 0x0200_0004),
-        (0x4c20, 0x0200_0004),
+        (0x10_0800, 0x0200_0002),
+        (0x4c20, 0x0200_0002),
     ] {
         assert!(step_5(&result.0).contains(&Wrote(offset, value)));
     }

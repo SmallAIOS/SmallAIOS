@@ -25,7 +25,7 @@ use super::steps::{go_through, run, End};
 const STRAY: End = End::SwitchOff("a write outside the GPU's memory");
 const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
 const NOT_WRITTEN: End = End::SwitchOff("a GPU step failed, and what the GPU wrote is not known");
-const DOORBELL: Event = Wrote(0xbb_0090, 0x12_0001);
+const DOORBELL: Event = Wrote(0xbb_0090, 0x1_0001);
 
 /// An error answer.
 const NO: u32 = 0xbadf_5040;
@@ -209,8 +209,8 @@ fn a_good_run_writes_exactly_this() {
     let root = roots[0].1 >> 4;
     let runlist = u64::from(root + 13) << 12;
     let wanted = [
-        (0x600, 0x5000_1002),
-        (0x600, 0x5020_11c2),
+        (0x600, 0x1000),
+        (0x600, 0x103c),
         (CE + 0x14, 8),
         (L + 0x300, 0x8000_07ff),
         (L + 0x28, 0x64),
@@ -227,8 +227,8 @@ fn a_good_run_writes_exactly_this() {
         (L + 0x84, (runlist >> 32) as u32),
         (L + 0x88, 2),
         (C, 2),
-        (0xbb_0090, 0x12_0001),
-        (0xbb_0090, 0x12_0001),
+        (0xbb_0090, 0x1_0001),
+        (0xbb_0090, 0x1_0001),
         (C, 3),
         (L + 0x98, 0x0100_0001),
         (C, 0xffff_ffff),
@@ -401,7 +401,7 @@ fn what_does_not_fit_ends_it_before_the_first_write() {
         ),
         (
             L + 0x04,
-            0xc2_600a,
+            0xc2_200a,
             "that is not what we have registers for",
         ),
         // The graphics engine's table, and one that is none.
@@ -412,7 +412,7 @@ fn what_does_not_fit_ends_it_before_the_first_write() {
         ),
         (
             L + 0x04,
-            0xc2_610b,
+            0xc2_210b,
             "that is not what we have registers for",
         ),
         (
@@ -420,7 +420,7 @@ fn what_does_not_fit_ends_it_before_the_first_write() {
             0xca_000b,
             "that is not what we have registers for",
         ),
-        (L + 0x04, 0xbadf_5040, "runlist's channel table at 0xc00804"),
+        (L + 0x04, 0xbadf_5040, "runlist's channel table at 0xc00404"),
         (
             L + 0x08,
             0x80_0000,
@@ -429,12 +429,12 @@ fn what_does_not_fit_ends_it_before_the_first_write() {
         (L + 0x08, 0xffff_ffff, "does not answer"),
         (
             L + 0x10,
-            0x0004_2004,
+            0x0004_1002,
             "that is not what we have registers for",
         ),
         (
             L + 0x10,
-            0x8004_2005,
+            0x8004_1003,
             "that is not what we have registers for",
         ),
         (
@@ -467,63 +467,75 @@ fn the_choice_of_the_engine() {
     let devices = |change: &dyn Fn(&mut Vec<u32>)| {
         with(|chip| {
             change(&mut chip.devices);
-            chip.copy.as_mut().unwrap().values = vec![(0xc0_0c04, NO)];
+            chip.copy.as_mut().unwrap().values = vec![(0xc0_0804, NO)];
         })
     };
-    // Row 9: engine 2. Its three rows, and those of engine 3.
-    let result = devices(&|rows| rows[11] = 0x00c0_0801);
+    // Row 12: engine 2. Its three rows, and those of engine 3.
+    let result = devices(&|rows| rows[14] = 0x00c0_0401);
     // Engine 2 is not the first of its runlist, so it is engine 3, for which
     // this board has no answers.
     has(
         &result.0,
-        "taken: copy engine 3, reset number 8, runlist at 0xc00c00",
+        "taken: copy engine 3, reset number 5, runlist at 0xc00800",
     );
     type Change<'a> = &'a dyn Fn(&mut Vec<u32>);
     let none = "no copy engine that this step can use: ";
-    let cases: [(Change, String); 7] = [
+    let cases: [(Change, String); 9] = [
         (
             &|rows| {
-                rows[9] = 0x9300_0011;
-                rows[12] = 0x9301_0011;
+                rows[12] = 0x9300_0011;
+                rows[15] = 0x9301_0011;
             },
             format!("{none}none has a runlist"),
         ),
         // Both on the graphics engine's runlist.
         (
             &|rows| {
-                rows[11] = 0x00c0_0000;
                 rows[14] = 0x00c0_0000;
+                rows[17] = 0x00c0_0000;
+            },
+            format!("{none}none has a runlist"),
+        ),
+        // One of them on that of graphics engine 1.
+        (
+            &|rows| {
+                rows[14] = 0x00c0_0c00;
+                rows[17] = 0x00c0_0000;
             },
             format!("{none}none has a runlist"),
         ),
         // Both on the same one.
         (
-            &|rows| rows[14] = 0x00c0_0800,
+            &|rows| rows[17] = 0x00c0_0400,
             format!("{none}none has a runlist"),
         ),
         // One we have no registers for.
         (
             &|rows| {
-                rows[11] = 0x00c0_1000;
-                rows[14] = 0x00c0_1400;
+                rows[14] = 0x00c0_1000;
+                rows[17] = 0x00c0_1400;
             },
             format!("{none}none has a runlist"),
         ),
         // Rows that are no engine's.
         (
             &|rows| {
-                rows[10] = 0x8000_0015;
-                rows[13] = 0x8000_0008;
+                rows[13] = 0x8010_4004;
+                rows[16] = 0x8010_4005;
             },
             format!("{none}none has a runlist"),
         ),
-        // The reset of the graphics engine.
+        // The reset of the graphics engine, and that of graphics engine 1.
         (
-            &|rows| rows[10] = 0xc000_000c,
+            &|rows| rows[13] = 0xc010_400c,
             format!("{none}one of them has a reset number that cannot be right"),
         ),
         (
-            &|rows| rows[13] = 0xc000_0020,
+            &|rows| rows[13] = 0xc010_4001,
+            format!("{none}one of them has a reset number that cannot be right"),
+        ),
+        (
+            &|rows| rows[16] = 0xc010_4020,
             format!("{none}one of them has a reset number that cannot be right"),
         ),
     ];
@@ -549,7 +561,7 @@ fn the_engines_after_their_reset() {
         &format!("{RESET}engine enables at 0x000600 did not get there in time"),
         0,
     );
-    let result = copy(|copy| copy.engines_stuck = 1 << 7);
+    let result = copy(|copy| copy.engines_stuck = 1 << 3);
     failed(&result, &format!("{RESET}engine enables at 0x000600"), 0);
     let engine = |offset, value| copy(|copy| copy.values = vec![(offset, value)]);
     for value in [0, 0x3ff] {
@@ -791,13 +803,18 @@ fn one_error_answer_ends_nothing_without_a_name() {
 /// cannot clear it.
 #[test]
 fn events_of_the_second_pbdma_are_only_told() {
-    let note = "NOTE: events of the second PBDMA, which gets nothing of ours: 0xc00900 runlist \
+    let note = "NOTE: events of the second PBDMA, which gets nothing of ours: 0xc00500 runlist \
                 events: 0x00020000, events of the second PBDMA";
-    let result = copy(|copy| copy.raise(P2 + 0x108, 1 << 24));
+    // Our board's copy engine has only one, so this is another board.
+    let second = (L + 0x14, 0x8004_1803);
+    let result = copy(|copy| {
+        copy.values = vec![second];
+        copy.raise(P2 + 0x108, 1 << 24);
+    });
     passed_with(&result, note);
     has(
         &result.0,
-        "0x042908 PBDMA events 0: 0x01000000, the engine is in",
+        "0x041908 PBDMA events 0: 0x01000000, the engine is in",
     );
     assert_eq!(
         text(&result.0)
@@ -807,12 +824,15 @@ fn events_of_the_second_pbdma_are_only_told() {
     );
     // Nor does one that comes meanwhile.
     for stage in [0, 1] {
-        let result = copy(|copy| copy.events = vec![(stage, 50, P2 + 0x148, 1 << 3)]);
+        let result = copy(|copy| {
+            copy.values = vec![second];
+            copy.events = vec![(stage, 50, P2 + 0x148, 1 << 3)];
+        });
         passed_with(&result, note);
     }
     // Our own shows there, too.
     let result = copy(|copy| copy.events = vec![(0, 50, L + 0x100, 1 << 18)]);
-    failed(&result, &format!("{A}the GPU reports a fault: 0xc00900"), 1);
+    failed(&result, &format!("{A}the GPU reports a fault: 0xc00500"), 1);
 }
 
 /// Bits that the chip works out itself may lag behind, for a while.
@@ -829,13 +849,13 @@ fn a_status_may_need_a_moment() {
     let result = copy(|copy| copy.lag = 100_000);
     failed(
         &result,
-        &format!("{SETUP}runlist events at 0xc00900 reads 0x1"),
+        &format!("{SETUP}runlist events at 0xc00500 reads 0x1"),
         0,
     );
     let result = copy(|copy| copy.lag = 5000);
     failed(
         &result,
-        &format!("{STOP}channel 1 at 0xc26004 reads 0xc8"),
+        &format!("{STOP}channel 1 at 0xc22004 reads 0xc8"),
         2,
     );
 }
@@ -852,10 +872,10 @@ fn the_channel_table_may_be_elsewhere() {
         assert!(!writes(&result.0).iter().any(|(o, _)| *o == C));
     }
     // It is never the graphics engine's, wherever that is.
-    let result = copy(|copy| copy.values = vec![(0xc0_0004, 0xc2_600b)]);
+    let result = copy(|copy| copy.values = vec![(0xc0_0004, 0xc2_200b)]);
     failed(
         &result,
-        &format!("{LOOK}0xc00804 runlist's channel table: 0x00c2600b: that is not what"),
+        &format!("{LOOK}0xc00404 runlist's channel table: 0x00c2200b: that is not what"),
         0,
     );
     let result = copy(|copy| {
@@ -877,7 +897,7 @@ fn errors_that_nobody_reports_are_found() {
             let result = copy(|copy| copy.events = vec![(stage, 50, C, bits)]);
             failed(
                 &result,
-                &format!("{STOP}the GPU reports a fault: 0xc26004"),
+                &format!("{STOP}the GPU reports a fault: 0xc22004"),
                 2,
             );
             has(&result.0, text);
@@ -1056,10 +1076,10 @@ fn each_wait_for_the_memory_ends() {
 fn the_submit() {
     passed(&copy(|copy| copy.submitted = 499_000));
     let result = copy(|copy| copy.submitted = EVER);
-    let why = "runlist submit, state at 0xc0088c did not get there in 500 ms";
+    let why = "runlist submit, state at 0xc0048c did not get there in 500 ms";
     failed(
         &result,
-        &format!("{SUBMIT}{why}: its last value is 0x8002"),
+        &format!("{SUBMIT}{why}: its last value is 0x8000"),
         0,
     );
     // Its address does not get there: no submit, so there is nothing to stop.
@@ -1083,14 +1103,14 @@ fn the_submit() {
     let result = copy(|copy| copy.after_submit = vec![(L + 0x100, 1 << 12)]);
     failed(
         &result,
-        &format!("{SUBMIT}the GPU reports a fault: 0xc00900 runlist events: 0x00001000, a wrong"),
+        &format!("{SUBMIT}the GPU reports a fault: 0xc00500 runlist events: 0x00001000, a wrong"),
         0,
     );
     // The channel does not get enabled.
     let result = copy(|copy| copy.after_submit = vec![(C, 0)]);
     failed(
         &result,
-        &format!("{SUBMIT}channel 1 at 0xc26004 reads 0x0"),
+        &format!("{SUBMIT}channel 1 at 0xc22004 reads 0x0"),
         0,
     );
 }
@@ -1317,7 +1337,7 @@ fn the_stop() {
             copy.state = state;
             copy.leaves = [40, EVER];
         });
-        let why = format!("{STOP}the channel did not leave in 200 ms: PBDMA 0x0, engine 0x");
+        let why = format!("{STOP}the channel did not leave in 200 ms: PBDMA 0x5b501bc, engine 0x");
         failed(&result, &why, 2);
         has(&result.0, "the copy engine stands still");
         has(
@@ -1346,7 +1366,7 @@ fn the_stop() {
     // The engine cannot be put into reset either.
     let result = copy(|copy| {
         copy.leaves = [EVER; 2];
-        copy.after_submit = vec![(0x600, 0x5020_11c2)];
+        copy.after_submit = vec![(0x600, 0x103c)];
     });
     has(&result.0, "NOT stopped after ");
     has(&result.0, "the copy engine is NOT in reset");
@@ -1363,7 +1383,7 @@ fn an_event_in_the_stop_is_cleared_and_fails() {
     });
     failed(
         &result,
-        &format!("{STOP}the GPU reports a fault: 0x042108 PBDMA events 0: 0x02000000, a wrong"),
+        &format!("{STOP}the GPU reports a fault: 0x041108 PBDMA events 0: 0x02000000, a wrong"),
         2,
     );
     assert!(writes(&result.0).contains(&(P + 0x108, 1 << 25)));
@@ -1387,7 +1407,7 @@ fn no_valid_context_is_cleared_in_both_ways() {
         copy.context = Some(Context::NeedsTarget);
         copy.marks[1].0 = EVER;
     });
-    failed(&result, &format!("{B}the GPU reports a fault: 0x042148"), 2);
+    failed(&result, &format!("{B}the GPU reports a fault: 0x041148"), 2);
     has(&result.0, "a method for an engine without a valid context");
     has(&result.0, "the channel is off its PBDMA and off its engine");
     assert_eq!(stopping(&result.0), [(L + 0x94, 1), (P + 0xac, 0x3_0000)]);
@@ -1397,7 +1417,7 @@ fn no_valid_context_is_cleared_in_both_ways() {
         copy.marks[1].0 = EVER;
         copy.values = vec![(L, 0)];
     });
-    failed(&result, &format!("{B}the GPU reports a fault: 0x042148"), 2);
+    failed(&result, &format!("{B}the GPU reports a fault: 0x041148"), 2);
     has(&result.0, "the channel is off its PBDMA and off its engine");
     let written = stopping(&result.0);
     let places: Vec<_> = written.iter().map(|(o, _)| *o).collect();
@@ -1435,27 +1455,29 @@ fn the_report_explains_itself() {
     let result = copy(|copy| {
         copy.marks[0].0 = EVER;
         copy.raise(CE + 0x18, 2);
+        // A second PBDMA, which our board's copy engine does not have.
+        copy.values = vec![(L + 0x14, 0x8004_1803)];
         copy.after_submit = vec![(P + 0x14, 0), (P + 0x84, 0x1234)];
     });
     failed(&result, &format!("{A}mark A did not come"), 1);
     let all = text(&result.0);
     for wanted in [
         ">> read the engines, at 0x000600",
-        ">> read the channel, at 0xc26004",
-        "0xc26004 channel 1: 0x000000c2, enabled, on a PBDMA, on an engine",
-        ">> read the PBDMA, at 0x042108",
-        "0x042084 PBDMA command header: 0x00001234",
+        ">> read the channel, at 0xc22004",
+        "0xc22004 channel 1: 0x000000c2, enabled, on a PBDMA, on an engine",
+        ">> read the PBDMA, at 0x041108",
+        "0x041084 PBDMA command header: 0x00001234",
         "PBDMA schedule state: 0x00012001, has group 1",
-        ">> read the runlist, at 0xc00800",
+        ">> read the runlist, at 0xc00400",
         ">> read the copy engine, at 0x104510",
         "0x104518 copy engine launch error: 0x00000002, alignment",
-        ">> read the second PBDMA, at 0x042908",
+        ">> read the second PBDMA, at 0x041908",
         ">> read BAR2, at 0x001714",
         "the channel's page, words 16 to 19, 22 to 24, 34 to 36: [0, 0, 0, 0, 0, 0, 0, 1, 1, 0]",
         "mark A: 0x00000000, wanted 0x",
         "the method buffer begins with 0x0 0x0",
         "the target begins with ",
-        "one try to stop the channel: write 0xc00894, 0xc26004 and 0xc00898",
+        "one try to stop the channel: write 0xc00494, 0xc22004 and 0xc00498",
     ] {
         assert!(all.contains(wanted), "no '{wanted}' in:\n{all}");
     }

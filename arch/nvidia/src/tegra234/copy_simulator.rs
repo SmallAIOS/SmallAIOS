@@ -28,12 +28,12 @@ type After = u64;
 pub const EVER: u64 = u64::MAX;
 
 /// Registers of our runlist, PBDMA and channel, and of the copy engine.
-pub const L: u32 = 0xc0_0800;
-pub const P: u32 = 0x4_2000;
-pub const P2: u32 = 0x4_2800;
-pub const C: u32 = 0xc2_6004;
+pub const L: u32 = 0xc0_0400;
+pub const P: u32 = 0x4_1000;
+pub const P2: u32 = 0x4_1800;
+pub const C: u32 = 0xc2_2004;
 pub const CE: u32 = 0x10_4500;
-const TOKEN: u32 = 0x12_0001;
+const TOKEN: u32 = 0x1_0001;
 /// The same of the graphics engine.
 pub const L0: u32 = 0xc0_0000;
 pub const P0: u32 = 0x4_0000;
@@ -56,33 +56,49 @@ const GRAPHICS: [(u32, u32); 15] = [
     (P + 0xd0, 0x47_3fdc),
     (P + 0xac, 0),
 ];
-/// The bits of the four copy engines in 0x600, and of ours.
-pub const RESETS: u32 = 1 << 6 | 1 << 7 | 1 << 8 | 1 << 21;
-pub const OURS: u32 = 1 << 21;
+/// The same of the copy engine's runlist and PBDMA.
+const COPY: [(u32, u32); 9] = [
+    (L, 0x410),
+    (L + 0x08, 0x1_0000),
+    (L + 0x10, 0x8004_1002),
+    (L + 0x54, 0xef8a),
+    (L + 0x108, 0x300),
+    (L + 0x200, 0x0579_04b6),
+    (L + 0x220, 0x803f_ffff),
+    (L + 0x300, 0x7ff),
+    (P + 0x15c, 0x05b5_01bc),
+];
+/// The bits of the four copy engines in 0x600, and of ours. Bit 1 is graphics
+/// engine 1, which is in reset on our board and must stay there.
+pub const RESETS: u32 = 0x3c;
+pub const OURS: u32 = 1 << 4;
+/// What 0x600 reads before step 6.
+pub const ENGINES: u32 = 0x1000;
 
-/// Twenty rows: the graphics engine, four copy engines, two of which have
-/// runlists of their own, an empty one, and two without an engine.
+/// The device table of our board, as it was printed on 2026-12-29: two graphics
+/// engines, the second with a runlist of its own; four copy engines, two of
+/// which have runlists of their own; one device without an engine.
 pub const DEVICES: [u32; 20] = [
-    0x8000_0020,
-    0xc000_000c,
+    0x8000_0040,
+    0xc040_000c,
     0x00c0_0000,
-    0x9300_0021,
-    0xc000_0006,
-    0x00c0_0001,
-    0x9301_0022,
-    0xc000_0007,
-    0x00c0_0002,
-    0x9302_0023,
-    0xc000_0015,
-    0x00c0_0800,
-    0x9303_0024,
-    0xc000_0008,
+    0x8001_0040,
+    0xc040_0001,
     0x00c0_0c00,
-    0x9500_0012,
+    0x9300_000f,
+    0xc010_4002,
+    0x00c0_0001,
+    0x9301_0010,
+    0xc010_4003,
+    0x00c0_0002,
+    0x9302_0011,
+    0xc010_4004,
+    0x00c0_0400,
+    0x9303_0012,
+    0xc010_4005,
+    0x00c0_0800,
+    0x9400_0002,
     0x0011_0000,
-    0,
-    0x9600_0013,
-    0x0012_0000,
 ];
 
 /// Places in the memory of the channel, for changes that nobody asked for.
@@ -250,14 +266,14 @@ impl Copy {
             stays: Vec::new(),
             refuse: Vec::new(),
             mute: Vec::new(),
-            table: 0xc2_6000,
+            table: 0xc2_2000,
             lag: 200,
             cleared: None,
             quiet: BTreeMap::new(),
             written: Vec::new(),
             engines_late: 2,
             engines_stuck: 0,
-            mmu: [0x0210_8000; 3],
+            mmu: [0x0201_8001; 3],
             at_preempt: None,
             bar2_busy: 1,
             submitted: 150,
@@ -284,7 +300,7 @@ impl Copy {
             get: 0,
             work: Vec::new(),
             kept: BTreeMap::new(),
-            // What the resets of a cold start leave.
+            // What the resets of a cold start may leave. Our board had nothing.
             raised: [(P + 0x108, 1 << 24), (L + 0x100, 0x330)].into(),
             preempted: None,
             left: [false; 2],
@@ -337,10 +353,11 @@ impl Copy {
             return offset;
         }
         match offset {
-            0xc0_0800..0xc0_0c00 | 0x4_2000..0x4_3000 | 0xc2_6000..0xc2_8000 => {
+            0xc0_0400..0xc0_0800 | 0x4_1000..0x4_2000 | 0xc2_2000..0xc2_4000 => {
                 panic!("{offset:#x} of the copy engine in step 7")
             }
             0x10_4000..0x10_5000 | 0x2_2444 => panic!("{offset:#x} in step 7"),
+            0xc0_0c00..0xc0_1000 => panic!("{offset:#x} of graphics engine 1"),
             L0..0xc0_0400 => offset - L0 + L,
             P0..0x4_1000 => offset - P0 + P,
             C0 => C,
@@ -862,16 +879,9 @@ impl Copy {
         if !known {
             return None;
         }
-        let of_board = GRAPHICS.iter().filter(|_| self.graphics);
-        let of_board = of_board
-            .clone()
-            .find(|(o, _)| *o == offset)
-            .map(|(_, v)| *v);
-        let rest = |of_ours: u32| match of_board {
-            Some(value) => value,
-            None if self.graphics => 0,
-            None => of_ours,
-        };
+        let of_board: &[_] = if self.graphics { &GRAPHICS } else { &COPY };
+        let of_board = of_board.iter().find(|(o, _)| *o == offset);
+        let rest = |other: u32| of_board.map_or(other, |(_, value)| *value);
         let kept = |default: u32| self.kept.get(&offset).copied().unwrap_or(rest(default));
         let raised = self.raised.get(&offset).copied().unwrap_or(0);
         let gone = |i: usize| self.submits.is_empty() || self.left[i] || !self.enabled_once();
@@ -897,7 +907,7 @@ impl Copy {
             0x10_4000..0x10_5000 => {
                 assert_eq!(self.reset, Reset::Out, "CHIP STOPS: {offset:#x} in reset");
                 match offset {
-                    0x10_4028 => 0x30,
+                    0x10_4028 => 3,
                     // Four parts for nobody, then two for engines 2 and 3.
                     0x10_4100..0x10_4110 => 0xf,
                     0x10_4110 | 0x10_4114 => (offset - 0x10_4110) / 4 + 2,
@@ -916,17 +926,13 @@ impl Copy {
                 u32::from(self.enabled) << 1 | on | raised | 0xc8 * u32::from(still)
             }
             _ if (L..L + 0x400).contains(&offset) => match offset - L {
-                0x00 => rest(0x400),
                 0x04 => rest(self.table | 0xb),
-                0x08 => rest(0x12_0000),
-                0x10 => rest(0x8004_2004),
-                0x14 => rest(0x8004_2805),
                 0x80 => self.list[0],
                 0x84 => self.list[1],
                 0x8c => {
                     let since = self.now - self.submitted_at;
                     let pending = !self.submits.is_empty() && since < self.submitted;
-                    u32::from(pending) << 15 | rest(2)
+                    u32::from(pending) << 15 | rest(0)
                 }
                 0x100 => {
                     let [first, second] = [P, P2].map(|of| u32::from(self.waits(of)));
@@ -934,8 +940,6 @@ impl Copy {
                 }
                 0x200 => of_group(1) | raised,
                 0x28 | 0x94 | 0x98 | 0x300 => kept(0),
-                0x50 => rest(0x4042),
-                0x220 => rest(0x8000_1000),
                 _ => rest(0) | raised,
             },
             _ if (P..P + 0x800).contains(&offset) => match offset - P {

@@ -208,7 +208,9 @@ impl<B: Board> Step<'_, '_, B> {
         self.look_at_host(engines)?;
         self.own.old_faults = self.ask(regs::FAULT_STATE)?;
         self.tell(&[regs::FAULT_STATE, regs::FAULT_INFO])?;
-        // The host looks for the method buffer there.
+        // The host looks for the method buffer there. Told first: nobody has
+        // seen yet what it reads once a channel has used it.
+        self.tell(&[regs::BAR2_SEEN])?;
         let block = (self.own.copied.bar2_block() >> regs::PAGE_SHIFT) as u32;
         self.see(regs::BAR2_SEEN, u32::MAX, block | regs::BAR2_FORM)?;
         self.pmu.settle(self.window, self.going)?;

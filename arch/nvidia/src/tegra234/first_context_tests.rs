@@ -302,7 +302,7 @@ fn a_good_run_writes_exactly_this() {
     let wanted: Vec<(u32, u32)> = [
         vec![
             (0x40_0614, 0xf),
-            (0x41_8880, 0x0210_8000 & 0x0b00_087d),
+            (0x41_8880, 0x0200_0001),
             (0x41_8890, 0),
             (0x41_8894, 0),
             (0x41_88b0, 0),
@@ -311,7 +311,7 @@ fn a_good_run_writes_exactly_this() {
         [(0x41_88b4, 1), (0x41_88b8, 2)]
             .map(|(register, page)| (register, ((region_at >> 12) as u32 + page) << 4 | 3))
             .to_vec(),
-        vec![(0x41_88ac, 4), (0x40_9c24, 0x7f_0003)],
+        vec![(0x41_88ac, 0x4100_1402), (0x40_9c24, 0x7f_0003)],
         units([0x33f, 0x003d_07eb, 0x0030_03d2, 0x6f0]),
         forget(roots[0]).to_vec(),
         vec![
@@ -468,7 +468,7 @@ fn a_limit_of_6_makes_no_context() {
 #[test]
 fn a_chip_that_is_not_ours_is_left_alone() {
     type Change = fn(&mut Chip);
-    let cases: [(Change, &str); 28] = [
+    let cases: [(Change, &str); 27] = [
         (
             |chip| chip.engine.as_mut().unwrap().set(0x2_2430, 1),
             "the chip has 1 GPCs with 4 TPCs each, wanted 8 TPCs in all",
@@ -517,20 +517,14 @@ fn a_chip_that_is_not_ours_is_left_alone() {
             |chip| values(chip, 0x600, 0x5020_01c2),
             "the graphics engine",
         ),
-        // Each engine beside it on its runlist: 12, 6 and 7 are the resets.
+        // Each engine beside it on its runlist: 12, 2 and 3 are the resets.
         (
-            |chip| values(chip, 0x600, 0x5020_1000),
-            "an engine on the graphics engine's runlist is in reset: 0x000600 reads 0x50201000, \
-             wanted 0x10c0 of it",
+            |chip| values(chip, 0x600, 0x1030),
+            "an engine on the graphics engine's runlist is in reset: 0x000600 reads 0x1030, \
+             wanted 0x100c of it",
         ),
-        (
-            |chip| values(chip, 0x600, 0x5020_1142),
-            "wanted 0x10c0 of it",
-        ),
-        (
-            |chip| values(chip, 0x600, 0x5020_1182),
-            "wanted 0x10c0 of it",
-        ),
+        (|chip| values(chip, 0x600, 0x1034), "wanted 0x100c of it"),
+        (|chip| values(chip, 0x600, 0x1038), "wanted 0x100c of it"),
         // Memory that is not ours.
         (
             |chip| values(chip, 0x10_0cc8, 0x1234_5673),
@@ -563,7 +557,6 @@ fn a_chip_that_is_not_ours_is_left_alone() {
         ),
         (|chip| values(chip, L0 + 0x10, 0x4_0000), "PBDMA"),
         (|chip| values(chip, L0 + 0x04, 0xc2_0007), "channel"),
-        (|chip| chip.devices[0] = 0x8001_0020, "graphics engine"),
         (|chip| chip.devices[2] = 0x00c0_1000, "runlist"),
         (
             |chip| {
@@ -575,6 +568,89 @@ fn a_chip_that_is_not_ours_is_left_alone() {
     ];
     each_of(&cases, |(change, why)| {
         let result = with(change);
+        failed(&result, LOOK);
+        has(&result.0, why);
+        wrote_nothing(&result.0);
+    });
+}
+
+/// The table that our board printed on 2026-12-29, when step 7 ended because it
+/// had expected one graphics engine. Nothing of the second one is touched, in
+/// no step: neither its runlist nor its reset.
+#[test]
+fn the_board_has_two_graphics_engines() {
+    let devices = [
+        [0x8000_0040, 0xc040_000c, 0x00c0_0000],
+        [0x8001_0040, 0xc040_0001, 0x00c0_0c00],
+        [0x9300_000f, 0xc010_4002, 0x00c0_0001],
+        [0x9301_0010, 0xc010_4003, 0x00c0_0002],
+        [0x9302_0011, 0xc010_4004, 0x00c0_0400],
+        [0x9303_0012, 0xc010_4005, 0x00c0_0800],
+    ];
+    let result = go(|board| {
+        // The rest of its 20 rows is a device without an engine.
+        let mut chip = board.chip.borrow_mut();
+        assert_eq!(chip.devices[18..], [0x9400_0002, 0x0011_0000]);
+        chip.devices.splice(..18, devices.into_iter().flatten());
+    });
+    passed(&result);
+    // Step 6 prints them all, step 7 only the one that it takes.
+    let printed = "device type 0, number 1: 0x80010040 0xc0400001 0x00c00c00, engine, reset 1, \
+                   runlist 0xc00c00, its engine 0";
+    assert!(result.0.text().contains(printed));
+    has(&result.0, "taken: graphics engine 0, runlist at 0xc00000");
+    let mut switched = 0;
+    for event in result.0.events() {
+        match event {
+            Wrote(0x600, value) => {
+                assert_eq!(value & !0x103c, 0, "another engine: {value:#x}");
+                switched += 1;
+            }
+            Read(offset) | Wrote(offset, _) => {
+                assert!(!matches!(offset, 0xc0_0c00..0xc0_1000), "{offset:#x}");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(switched, 4);
+}
+
+/// Which table step 7 takes. What step 3 would refuse already comes later here.
+#[test]
+fn only_graphics_engine_0_is_taken() {
+    type Change = fn(&mut Vec<u32>);
+    // The second one may come first.
+    let result = with(|chip| chip.devices[..6].rotate_left(3));
+    passed_with(&result, "taken: graphics engine 0, runlist at 0xc00000");
+    // Or not be there.
+    let result = with(|chip| drop(chip.devices.drain(3..6)));
+    passed_with(&result, "taken: graphics engine 0, runlist at 0xc00000");
+
+    let not_one = "the device table: it does not have one graphics engine 0";
+    let other = "the device table: its graphics engine 0 has other numbers than we know";
+    let shared = "the device table: another graphics engine has the runlist or the reset of";
+    let cases: [(Change, &str); 9] = [
+        // Two of them, none, and only the second.
+        (|rows| rows[3] = 0x8000_0040, not_one),
+        (|rows| drop(rows.drain(..6)), not_one),
+        (|rows| drop(rows.drain(..3)), not_one),
+        // No engine, another reset, another place, two rows.
+        (|rows| rows[1] = 0x8040_000c, other),
+        (|rows| rows[1] = 0xc040_0001, other),
+        (|rows| rows[2] = 0x00c0_0001, other),
+        (
+            |rows| {
+                rows[1] = 0x4040_000c;
+                rows.remove(2);
+            },
+            other,
+        ),
+        // The second one on the runlist of the first, or with its reset.
+        (|rows| rows[5] = 0x00c0_0001, shared),
+        (|rows| rows[4] = 0xc040_000c, shared),
+    ];
+    each_of(&cases, |(change, why)| {
+        let result = with(move |chip| change(&mut chip.devices));
         failed(&result, LOOK);
         has(&result.0, why);
         wrote_nothing(&result.0);
@@ -777,7 +853,7 @@ fn a_bundle_that_hangs_is_named() {
         failed(
             &result,
             &format!(
-                "{STATE}the engine hung in list {list} at entry {entry}, its last status is 0x15"
+                "{STATE}the engine hung in list {list} at entry {entry}, its last status is 0x5"
             ),
         );
         has(
@@ -1043,10 +1119,10 @@ fn the_cache_slices() {
     };
     let result = host(|host| host.values = vec![(0x10_0ec0, NO)]);
     passed_with(&result, "NOTE: taken from step 3: 0x100ec0 ");
-    assert_eq!(slices(&result.0), 4);
-    let result = host(|host| host.values = vec![(0x10_0ec0, 0x4100_1402)]);
-    passed_with(&result, "0x41001402. NOTE: not as in step 3");
     assert_eq!(slices(&result.0), 0x4100_1402);
+    let result = host(|host| host.values = vec![(0x10_0ec0, 4)]);
+    passed_with(&result, "0x00000004. NOTE: not as in step 3");
+    assert_eq!(slices(&result.0), 0x4);
     // Neither then nor now.
     let result = go(|board| board.chip.borrow_mut().values.push((0x10_0ec0, NO)));
     failed(

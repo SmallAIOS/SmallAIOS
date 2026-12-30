@@ -206,7 +206,7 @@ fn a_good_run_does_exactly_this() {
         "netlist ok: 49 regions, lists 133 + 370 + 75 + 4 = 582 writes",
         "device table: 13 rows, graphics engine 0 has reset number 12",
         "before: ring 0x0 0x0, bus 0x0, engines 0x50001002, units 0x50000020",
-        "before: pages 0x0 0x0 0x0, cache slices 0x4 0x4 0x2000004\n",
+        "before: pages 0x0 0x0 0x0, cache slices 0x2 0x41001402 0x2\n",
         "engine clocks: 0xa2601 0xa2610 0xa2610 0xa2610 0xa2610 0xa2610",
         "read back right",
         "engines 0x50001002, 0x50000002, 0x50001002\n",

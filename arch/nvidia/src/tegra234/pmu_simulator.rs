@@ -347,7 +347,8 @@ impl Pmu {
             0x17_e2b4 => return Some(kept.map_or(0x10_0000, |(_, v)| *v)),
             // Room for requests, and all done.
             0x10_0c80 => return Some(kept.map_or(0x0800_0000, |(_, v)| *v) | 0x10_8000),
-            0x10_0800 | 0x4c20 => return Some(kept.map_or(4, |(_, v)| *v)),
+            0x10_0800 => return Some(kept.map_or(2, |(_, v)| *v)),
+            0x4c20 => return Some(kept.map_or(4, |(_, v)| *v)),
             0x4c7c => return Some(2),
             0x50_0c30 => return Some(self.masks[0]),
             0x50_0c34 => return Some(self.masks[1]),

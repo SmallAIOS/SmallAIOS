@@ -37,7 +37,7 @@ use super::access::{Powered, Registers};
 use super::acr_simulator::Gsp;
 use super::context_simulator::Engine;
 use super::copy::Choice;
-use super::copy_simulator::{Copy, DEVICES};
+use super::copy_simulator::{Copy, DEVICES, ENGINES};
 use super::pmu_simulator::Pmu;
 use super::region::{High, Ours, Region};
 use super::steps::{Board, Memory};
@@ -214,9 +214,9 @@ impl Chip {
             0x200 => 0x5000_0020,
             0x02_0200 => 0x000a_2601,
             0x02_0204..0x02_0218 => 0x000a_2610,
-            0x12_006c | 0x10_0ec0 => 4,
-            // Another field above the last 5 bits.
-            0x10_0800 => 0x0200_0004,
+            0x12_006c | 0x10_0800 => 2,
+            // As on our board: other fields above the last 5 bits.
+            0x10_0ec0 => 0x4100_1402,
             // As UEFI may have left them.
             0x10_0c10 | 0x10_0cc8 | 0x10_0ccc | 0x1140 => 0,
             0x40_0500 => self.channel_access,
@@ -872,6 +872,7 @@ impl Orin {
         Self::with_programs(region, files).with(|chip| {
             chip.copy = Some(Copy::new());
             chip.devices = DEVICES.to_vec();
+            chip.engines = ENGINES;
         })
     }
 

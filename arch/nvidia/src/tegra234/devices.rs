@@ -151,12 +151,16 @@ impl Devices {
             .filter(|device| device.kind() == regs::DEVICE_COPY)
     }
 
-    /// The bits of all copy engines in [`regs::ENGINES_SWITCH`].
+    /// The bits of all copy engines in [`regs::ENGINES_SWITCH`]. None may be
+    /// the bit of another engine, such as graphics engine 1.
     pub fn copy_resets(&self) -> Result<u32, Failure> {
         let mut bits = 0;
         for device in self.copy_engines().filter(|device| device.is_engine()) {
             let reset = device.reset();
-            if reset >= regs::ENGINES_BITS || reset == regs::GRAPHICS_RESET {
+            let is_anothers = self.each().any(|other| {
+                other.kind() != regs::DEVICE_COPY && other.is_engine() && other.reset() == reset
+            });
+            if reset >= regs::ENGINES_BITS || reset == regs::GRAPHICS_RESET || is_anothers {
                 return Err(Failure::NoCopyEngine(
                     "one of them has a reset number that cannot be right",
                 ));
@@ -166,34 +170,46 @@ impl Devices {
         Ok(bits)
     }
 
-    fn graphics(&self) -> impl Iterator<Item = &Device> {
-        self.each().filter(|device| {
-            device.kind() == regs::DEVICE_GRAPHICS
-                && device.is_engine()
-                && device.count == regs::DEVICE_ROWS_MOST
-        })
-    }
-
     /// Which of the runlists that we have registers for is the graphics
     /// engine's. Steps 6 and the probe after it look at it, and do not use it.
     pub fn graphics_runlist(&self) -> Option<u32> {
-        runlist_number(self.graphics().next()?.runlist())
+        self.find_graphics().ok()
     }
 
-    /// The graphics engine for step 7: the only one, the first on its runlist,
-    /// with the reset number that no step ever writes.
+    /// The graphics engine for step 7.
     pub fn graphics_engine(&self) -> Result<Engine, Failure> {
+        let runlist = self.find_graphics()?;
+        Ok(Engine::Graphics(GraphicsEngine { runlist }))
+    }
+
+    /// The runlist of graphics engine 0: the first on it, with the reset number
+    /// that no step after the third ever writes. Our board has a graphics
+    /// engine 1, too, which is in reset and has a runlist of its own. Nobody
+    /// uses that one, so it must not share anything with ours.
+    fn find_graphics(&self) -> Result<u32, Failure> {
         let wrong = |why| Err(Failure::DeviceRows(why));
-        let mut all = self.graphics();
-        let (Some(device), None) = (all.next(), all.next()) else {
-            return wrong("it does not have one graphics engine");
+        let graphics = |device: &&Device| device.kind() == regs::DEVICE_GRAPHICS;
+        let is_ours = |device: &&Device| device.number() == 0;
+        let mut ours = self.each().filter(graphics).filter(is_ours);
+        let (Some(device), None) = (ours.next(), ours.next()) else {
+            return wrong("it does not have one graphics engine 0");
         };
-        if (device.number(), device.place(), device.reset()) != (0, 0, regs::GRAPHICS_RESET) {
-            return wrong("its graphics engine has other numbers than we know");
+        if !device.is_engine()
+            || device.count != regs::DEVICE_ROWS_MOST
+            || (device.place(), device.reset()) != (0, regs::GRAPHICS_RESET)
+        {
+            return wrong("its graphics engine 0 has other numbers than we know");
+        }
+        let mut others = self.each().filter(graphics).filter(|d| !is_ours(d));
+        if others.any(|other| {
+            other.runlist() == device.runlist()
+                || other.is_engine() && other.reset() == device.reset()
+        }) {
+            return wrong("another graphics engine has the runlist or the reset of number 0");
         }
         match runlist_number(device.runlist()) {
-            Some(runlist) => Ok(Engine::Graphics(GraphicsEngine { runlist })),
-            None => wrong("its graphics engine has a runlist that we have no registers for"),
+            Some(runlist) => Ok(runlist),
+            None => wrong("its graphics engine 0 has a runlist that we have no registers for"),
         }
     }
 
@@ -348,7 +364,7 @@ impl fmt::Display for Engine {
             Self::Copy(engine) => engine.fmt(f),
             Self::Graphics(_) => write!(
                 f,
-                "graphics engine, runlist at {:#x}",
+                "graphics engine 0, runlist at {:#x}",
                 self.runlist(regs::RUNLIST_CONFIG).offset()
             ),
         }
