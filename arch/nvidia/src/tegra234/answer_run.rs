@@ -7,12 +7,18 @@
 //! and results, and the model's weights in the window of high memory.
 //!
 //! 1. All products of one token. The CPU compares each result.
-//! 2. The answer. The CPU works out no product a second time.
+//! 2. The answer, whose time is taken. The CPU works out no product a second time.
+//! 3. The same prompt and the tokens of that answer once more. The CPU compares
+//!    each result, and the logits with those of the answer.
 //!
 //! **What decides about a launch of the answer:** its mark in time, every row
 //! written, every result a number, the memory beside them, error words. About
-//! the products of the first part also the bound of `onnx-rt`, and about the
-//! answer its words: those that the CPU gave before.
+//! the products of the two other parts also the bound of `onnx-rt`, and about the
+//! answer its words, those that the CPU gave before, and then its logits: the same
+//! computation a second time must give the same bits.
+//!
+//! What is known of the answer is told before the third part begins, so that a
+//! failure there does not hide it.
 //!
 //! **After a failure the CPU does not step in.** The first one is kept in
 //! [`OnTheChannel`], which starts nothing any more, and ends the step.
@@ -34,8 +40,17 @@ use super::programs::check_clocks;
 use super::steps::{check_guards, Board, Failure};
 use super::vector_run::{first_and_second, Times};
 
-/// By the times of step 9 on the board, all of it takes about 15 s.
+/// For the compared token and the answer. By the times of step 9 on the board, both
+/// take about 15 s.
 const STEP_10_MS: u64 = 60_000;
+/// For the second pass: 7,520 launches of Granite, and 11.8 thousand million
+/// multiplications on the CPU, each in three sums. 20 to 45 s are expected, most of
+/// them for the CPU. Were it as slow as in case 3 of step 9 on the board, 5192 ms for
+/// 354 million, it would take 173 s, and that is no fault of the GPU's.
+const CHECKED_MS: u64 = 240_000;
+/// Between two operators, or 32 rows of a comparison, nobody looks after the PMU
+/// again before so many microseconds have passed. It wants a look every 100 ms.
+const SOON_US: u64 = 1000;
 /// The PMU wants somebody to look at it so often.
 const PMU_US: u64 = 100_000;
 
@@ -63,14 +78,14 @@ impl OfPart {
 /// What is told of step 10 at the end.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Answered {
-    parts: [OfPart; 2],
+    parts: [OfPart; 3],
     said: Option<Said>,
     gap: Option<Gap>,
 }
 
 impl Answered {
     pub const NONE: Self = Self {
-        parts: [OfPart::NONE; 2],
+        parts: [OfPart::NONE; 3],
         said: None,
         gap: None,
     };
@@ -106,7 +121,13 @@ impl<B: Board> Gpu for OnTheChannel<'_, '_, '_, B> {
     }
 
     fn between(&mut self) -> Result<(), Ended> {
-        self.unless_failed(Self::serve)
+        self.unless_failed(|me| {
+            let last = me.step.gap.map_or(0, |gap| gap.last);
+            match me.step.going.since(last) {
+                ..SOON_US => Ok(()),
+                _ => me.serve(),
+            }
+        })
     }
 
     fn tell(&mut self, line: fmt::Arguments<'_>) {
@@ -145,6 +166,14 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
                     "ring the doorbell for the answer: every product with a weight matrix"
                 ))?;
             }
+            Part::Checked => {
+                step.reached = Reached::Checked;
+                step.going.renew(CHECKED_MS);
+                step.going.next(format_args!(
+                    "ring the doorbell for a second pass over the prompt and the answer. The CPU \
+                     compares each result"
+                ))?;
+            }
         }
         self.part = Some(part);
         self.began = self.step.going.board.now();
@@ -158,6 +187,7 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         };
         let all = self.step.going.since(self.began);
         self.step.own.answered.parts[part as usize].all = all;
+        self.step.tell_part(part);
         self.look()
     }
 
@@ -180,7 +210,7 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), Failure> {
-        const NONE: Failure = Failure::Answer("it asks for a product outside of both parts");
+        const NONE: Failure = Failure::Answer("it asks for a product outside of all parts");
         let part = self.part.ok_or(NONE)?;
         self.serve()?;
         if self.step.going.since(self.looked) >= LOOK_EVERY_US {
@@ -264,7 +294,7 @@ impl<B: Board> Step<'_, '_, B> {
             Ended::Refused(why) => Failure::NotAccepted(why),
             Ended::Wrong(why) => Failure::Answer(why),
         })?;
-        for (count, part) in [said.compared, said.answer]
+        for (count, part) in [said.compared, said.answer, said.checked]
             .iter()
             .zip(&self.own.answered.parts)
         {
@@ -334,16 +364,42 @@ impl<B: Board> Step<'_, '_, B> {
         };
         let done = self.own.answered.parts.map(|part| part.kernels.count);
         self.going.tell(format_args!(
-            "for the model: {} launches of one token, compared, and {} of the answer have ended \
-             well. The last one: {shape}, weights from byte {at:#x} of the copy on, its vector at \
-             place {} of {COPIES}. Its memory is place {}, and its entry of the ring {}",
+            "for the model: {} launches of one token, compared, {} of the answer and {} of the \
+             second pass have ended well. The last one: {shape}, weights from byte {at:#x} of the \
+             copy on, its vector at place {} of {COPIES}. Its memory is place {}, and its entry of \
+             the ring {}",
             done[0],
             done[1],
+            done[2],
             copy + 1,
             place_of(launch),
             entry_of(launch)
         ));
         true
+    }
+
+    /// The times of a part, right after it: what comes later may fail.
+    #[inline(never)]
+    fn tell_part(&mut self, part: Part) {
+        let name = match part {
+            Part::Compared => "one token, compared",
+            Part::Answer => "the answer",
+            Part::Checked => "the second pass, compared",
+        };
+        let part = self.own.answered.parts[part as usize];
+        let rate = speed(part.bytes, part.kernels.sum);
+        self.going.tell(format_args!(
+            "{name}: {} ms in all, {} ms of them in {} launches, {} us each in the mean and {} at \
+             most, and {} us beside each. The kernels read {}.{:02} GB/s of weights",
+            part.all / 1000,
+            part.kernels.sum / 1000,
+            part.kernels.count,
+            part.kernels.mean(),
+            part.kernels.most,
+            part.beside.mean(),
+            rate / 100,
+            rate % 100
+        ));
     }
 
     /// The end of a good step 10.
@@ -354,24 +410,6 @@ impl<B: Board> Step<'_, '_, B> {
         let (Some(said), Some(gap)) = (said, gap) else {
             return;
         };
-        for (name, part) in ["one token, compared", "the answer"]
-            .into_iter()
-            .zip(&parts)
-        {
-            let rate = speed(part.bytes, part.kernels.sum);
-            self.going.tell(format_args!(
-                "{name}: {} ms in all, {} ms of them in {} launches, {} us each in the mean and {} \
-                 at most, and {} us beside each. The kernels read {}.{:02} GB/s of weights",
-                part.all / 1000,
-                part.kernels.sum / 1000,
-                part.kernels.count,
-                part.kernels.mean(),
-                part.kernels.most,
-                part.beside.mean(),
-                rate / 100,
-                rate % 100
-            ));
-        }
         self.going.tell(format_args!(
             "at most {} us between two looks after the PMU{}",
             gap.longest,
@@ -382,37 +420,56 @@ impl<B: Board> Step<'_, '_, B> {
             }
         ));
         let (took, launch, look) = gap.outside;
+        // Launches up to the end of the part before.
+        let [_, of_answer, of_checked] = parts.map(|part| part.kernels.count);
+        let before_checked = self.launches() as u64 - of_checked;
+        let before_answer = before_checked - of_answer;
         self.going.tell(format_args!(
             "at most {took} us of them while the CPU worked for itself: between looks {} and {look} \
-             after launch {launch}{}",
+             after launch {launch}, {}",
             look.saturating_sub(1),
-            if launch as u64 > self.launches() as u64 - parts[1].kernels.count {
-                ", in the answer"
-            } else {
-                ", before the answer"
+            match launch as u64 {
+                launch if launch > before_checked => "in the second pass",
+                launch if launch > before_answer => "in the answer",
+                _ => "before the answer",
             }
         ));
         let not_seen = self.not_seen();
         let Said {
             compared,
             answer,
-            equal,
+            checked,
+            equal: [equal, equal_checked],
+            worst,
+            positions,
+            unseen,
             farthest,
             usual,
         } = said;
         self.going.tell(format_args!(
             "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: {} products in {} \
-             launches for the answer, and {} in {} for the token compared before. Error words not \
-             seen: {not_seen}",
-            answer.products, answer.launches, compared.products, compared.launches
+             launches for the answer, {} in {} for the token compared before, and {} in {} for the \
+             second pass. Error words not seen: {not_seen}",
+            answer.products,
+            answer.launches,
+            compared.products,
+            compared.launches,
+            checked.products,
+            checked.launches
         ));
         self.going.tell(format_args!(
-            "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, \
-             {equal} of {} have the CPU's bits. No logit of the answer is further than \
-             {farthest:.6} from the CPU's",
-            compared.products
+            "THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: {} of {}, all within the \
+             bound, {equal_checked} with the CPU's bits. The largest error is {worst:.4} of what is \
+             permitted. Of the token compared before, {equal} of {} have the CPU's bits",
+            checked.products, answer.products, compared.products
         ));
-        if equal != compared.products {
+        self.going.tell(format_args!(
+            "The answer's own products were not compared. Its logits have the same bits as the \
+             second pass's at all {positions} positions, and that is what vouches for them, but \
+             for {unseen} whose results reach no logit. No logit is further than {farthest:.6} from \
+             the CPU's"
+        ));
+        if [equal, equal_checked] != [compared.products, checked.products] {
             self.going.tell(format_args!(
                 "NOTE: PRODUCTS WITH OTHER BITS. Somebody has to explain it before the next boot"
             ));
@@ -420,8 +477,8 @@ impl<B: Board> Step<'_, '_, B> {
         // Not near enough is also what cannot be compared.
         if !farthest.le(&usual) {
             self.going.tell(format_args!(
-                "NOTE: A LOGIT FURTHER THAN {usual:.6}. A PRODUCT OF THE ANSWER MAY BE WRONG, though \
-                 its words are right. Somebody has to explain it before the next boot"
+                "NOTE: A LOGIT FURTHER THAN {usual:.6}. PRODUCTS MAY BE WRONG IN BOTH PASSES, though \
+                 the words are right. Somebody has to explain it before the next boot"
             ));
         }
         self.going.tell(format_args!(

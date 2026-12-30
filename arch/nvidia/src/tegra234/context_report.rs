@@ -51,6 +51,7 @@ pub(super) enum Reached {
     /// Step 10.
     Compared,
     Answer,
+    Checked,
     Stop,
     After,
 }
@@ -80,6 +81,7 @@ impl Reached {
             Self::Window => "with the matrix products from high memory",
             Self::Compared => "with the products of one token of the model, compared",
             Self::Answer => "with the answer of the model",
+            Self::Checked => "with the second pass over the answer, compared",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
         }

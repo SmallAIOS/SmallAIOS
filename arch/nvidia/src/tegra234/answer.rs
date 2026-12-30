@@ -27,13 +27,15 @@ pub struct Product {
     pub cols: usize,
 }
 
-/// The two parts of step 10.
+/// The three parts of step 10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     /// All products of one token, each result compared by the CPU.
     Compared,
-    /// The answer. Nothing of it is worked out twice.
+    /// The answer, whose time is taken. Nothing of it is worked out twice.
     Answer,
+    /// The same tokens once more, each result compared by the CPU.
+    Checked,
 }
 
 /// What a model says about one part: products with a weight matrix, one for
@@ -44,13 +46,24 @@ pub struct Count {
     pub launches: usize,
 }
 
-/// What a model says after both parts. The step judges only the counts.
+/// What a model says after all parts. The step judges only the counts: what the
+/// CPU has found wrong is an [`Ended`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Said {
     pub compared: Count,
     pub answer: Count,
-    /// Products of the compared token in which every bit is the CPU's.
-    pub equal: usize,
+    pub checked: Count,
+    /// Products in which every bit is the CPU's: of the compared token, and of the
+    /// second pass.
+    pub equal: [usize; 2],
+    /// The largest error in the second pass, as a part of what is permitted.
+    pub worst: f64,
+    /// Positions at which the logits of the answer have the bits of the second
+    /// pass's.
+    pub positions: usize,
+    /// Products of the answer whose results reach none of these logits, so that no
+    /// one vouches for them.
+    pub unseen: usize,
     /// The largest distance of a logit of the answer from the CPU's in this
     /// boot. A wrong product that leaves the words alone shows only here.
     pub farthest: f32,
@@ -101,6 +114,7 @@ pub trait Model {
     /// Whether each weight is where the kernel will look for it, by another
     /// statement of the order than that of [`Self::fill`].
     fn check(&self, copy: &[u8], go_on: &mut dyn FnMut() -> bool) -> Result<(), String>;
-    /// Compare the products of one token, then give the answer.
+    /// Compare the products of one token, give the answer, and compare all products
+    /// of a second pass over it.
     fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended>;
 }

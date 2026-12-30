@@ -59,10 +59,14 @@ const COMPARED: u32 = 15;
 /// of the prompt's 46 tokens.
 const WRONG_COMPARED: u32 = FIRST_PRODUCTS + 4;
 const WRONG_ANSWER: u32 = FIRST_PRODUCTS + COMPARED + 30;
+/// The same product in the second pass over the answer, whose 53 tokens take 15 each.
+/// The first 45 do so without the head.
+const WRONG_CHECKED: u32 = WRONG_ANSWER + 53 * COMPARED - 45;
 /// The first of the second word: the prompt had 45 tokens without the head.
 const SECOND_WORD: u32 = FIRST_PRODUCTS + COMPARED + 46 * 14 + 1 + 1;
 /// In the last of the 7 steps, a matrix whose vector is not that of the launch
-/// before it. Its words stay right with the old one, and only the logits change.
+/// before it. Its words stay right with the old one, and only the logits change: the
+/// second pass must notice.
 const WRONG_STEP: u32 = SECOND_WORD + 6 * COMPARED + 13;
 
 /// Of case 2, instead of 60.
@@ -99,7 +103,11 @@ pub fn hangs() -> bool {
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    hangs() && (wrong("hot") || wrong_product("hot") || wrong_answer("hot"))
+    hangs()
+        && (wrong("hot")
+            || wrong_product("hot")
+            || wrong_answer("hot")
+            || wrong_answer("checked-hot"))
 }
 
 /// After the first launches the log would only repeat itself.
@@ -250,11 +258,14 @@ fn product(
     let in_minute = |what| number == FIRST_PRODUCTS + 310 && wrong_product(what);
     let in_compared = |what| number == WRONG_COMPARED && wrong_answer(what);
     let in_answer = |what| number == WRONG_ANSWER && wrong_answer(what);
+    let in_checked = |what| number == WRONG_CHECKED && wrong_answer(what);
     if wrong("hang")
         || wrong("hot")
         || in_minute("minute-hang")
         || in_answer("hang")
         || in_answer("hot")
+        || in_checked("checked-hang")
+        || in_checked("checked-hot")
     {
         HANGS.store(true, Relaxed);
         return;
@@ -313,6 +324,9 @@ fn product(
                 // The matrices have 16 rows at least, and the rest is zeros.
                 3 if in_compared("wrong-row") => value ^= 1 << 31,
                 3 if in_compared("bits-only") => value ^= 1,
+                3 if in_checked("checked-row") => value ^= 1 << 31,
+                3 if in_checked("checked-bits") => value ^= 1,
+                3 if in_answer("both-bits") || in_checked("both-bits") => value ^= 1,
                 // From the second word on every sign is wrong: numbers, and no fault
                 // but in what they say.
                 _ if number >= SECOND_WORD && wrong_answer("wrong-word") => value ^= 1 << 31,

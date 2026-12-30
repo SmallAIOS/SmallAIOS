@@ -9,9 +9,12 @@
 //! those that our board has logged there: a launch may pass here with nothing
 //! that the board has not shown.
 
+extern crate std;
+
 use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
 use core::cell::RefCell;
 use core::fmt;
+use std::sync::OnceLock;
 
 use super::answer::{Count, Ended, Gpu, Model, Part, Product, Said};
 use super::channel_run::Gap;
@@ -33,9 +36,15 @@ const EARLIER: usize = BEFORE + 41;
 const MATRICES: [(usize, usize); 3] = [(128, 1024), (256, 1024), (128, 2048)];
 /// So many tokens has the answer, each with all matrices.
 const TOKENS: usize = 100;
+/// Of the answer, and as many of the second pass.
 const LAUNCHES: usize = TOKENS * MATRICES.len();
+/// Of the whole step.
+const ALL: usize = MATRICES.len() + 2 * LAUNCHES;
 const COMPARED: &str = "with the products of one token of the model, compared: ";
 const ANSWER: &str = "with the answer of the model: ";
+const CHECKED: &str = "with the second pass over the answer, compared: ";
+const OUTSIDE: &str = "a product is outside its bound";
+const OTHER_LOGITS: &str = "the second pass has other logits than the answer";
 
 /// What the made-up model does wrong itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,16 +57,20 @@ enum Mistake {
     Outside,
     /// It goes on after an error, and says that all was well.
     Swallows,
-    /// It says that the GPU did one launch more.
-    Counts,
+    /// It says that the GPU did one launch more in this part.
+    Counts(usize),
     /// It says that nothing was multiplied.
     CountsNothing,
     /// It works for 150 ms without a look after the PMU, before launch 5 of the
     /// answer.
     Slow,
-    /// It says that a product had other bits, or how far a logit is.
-    OtherBits,
+    /// It says that a product had other bits, of the first part or of the second
+    /// pass, or how far a logit is.
+    OtherBits(usize),
     Far(f32),
+    /// After each launch of the second pass the CPU works for so many times 10 ms,
+    /// and asks after each.
+    Compares(usize),
 }
 
 struct MadeUp {
@@ -96,6 +109,49 @@ fn result(matrix: usize, row: usize, input: &[f32]) -> f32 {
     (sums[0] + sums[1]) + (sums[2] + sums[3])
 }
 
+/// The first vector.
+fn first() -> Vec<f32> {
+    (0..2048).map(|i| 1.0 + (i % 7) as f32 / 8.0).collect()
+}
+
+/// The vector of a launch, made of the last results: as large as before, whatever
+/// the sums were.
+fn next_input(number: usize, last: &[f32]) -> Vec<f32> {
+    let (_, cols) = MATRICES[number % MATRICES.len()];
+    let bits = |at: usize| last[at % last.len()].to_bits() & 0x807f_ffff | 0x3f80_0000;
+    (0..cols).map(|at| f32::from_bits(bits(at))).collect()
+}
+
+/// What each launch of the answer must give, worked out without a GPU.
+fn chain() -> &'static [Vec<f32>] {
+    static CHAIN: OnceLock<Vec<Vec<f32>>> = OnceLock::new();
+    CHAIN.get_or_init(|| {
+        let mut last = first();
+        let results = (0..LAUNCHES).map(|number| {
+            let (matrix, input) = (number % MATRICES.len(), next_input(number, &last));
+            let rows = 0..MATRICES[matrix].0;
+            last = rows.map(|row| result(matrix, row, &input)).collect();
+            last.clone()
+        });
+        results.collect()
+    })
+}
+
+fn bits(numbers: &[f32]) -> Vec<u32> {
+    numbers.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The CPU's comparison. No made-up number is near enough but the right one.
+fn compare(gpu: &mut dyn Gpu, matrix: usize, found: &[f32], wanted: &[f32]) -> Result<(), Ended> {
+    for (row, (found, wanted)) in found.iter().zip(wanted).enumerate() {
+        if found.to_bits() != wanted.to_bits() {
+            gpu.tell(format_args!("matrix {matrix}, row {row}: {found:e}"));
+            return Err(Ended::Wrong(OUTSIDE));
+        }
+    }
+    Ok(())
+}
+
 impl MadeUp {
     fn does(&self, mistake: Mistake) -> bool {
         self.mistake == Some(mistake)
@@ -111,37 +167,45 @@ impl MadeUp {
     }
 
     fn all(&self, gpu: &mut dyn Gpu) -> Result<(), Ended> {
-        let first: Vec<f32> = (0..2048).map(|i| 1.0 + (i % 7) as f32 / 8.0).collect();
+        let first = first();
         if self.does(Mistake::TooSoon) {
             self.multiply(gpu, 0, &first[..1024])?;
         }
         gpu.begin(Part::Compared)?;
         for (matrix, (_, cols)) in MATRICES.into_iter().enumerate() {
             let results = self.multiply(gpu, matrix, &first[..cols])?;
-            for (row, found) in results.into_iter().enumerate() {
-                if found.to_bits() != result(matrix, row, &first[..cols]).to_bits() {
-                    gpu.tell(format_args!("matrix {matrix}, row {row}: {found:e}"));
-                    return Err(Ended::Wrong("a product is outside its bound"));
-                }
-            }
+            let wanted: Vec<f32> = (0..results.len())
+                .map(|row| result(matrix, row, &first[..cols]))
+                .collect();
+            compare(gpu, matrix, &results, &wanted)?;
         }
         gpu.begin(Part::Answer)?;
-        let mut last = first;
+        let mut last = first.clone();
         for number in 0..LAUNCHES {
             if number == 5 && self.does(Mistake::Slow) {
                 gpu.between()?;
                 self.chip.borrow_mut().time += 150_000;
             }
             let matrix = number % MATRICES.len();
-            let (_, cols) = MATRICES[matrix];
-            // As large as before, whatever the sums were.
-            let next = |at: usize| last[at % last.len()];
-            let input: Vec<f32> = (0..cols)
-                .map(|at| f32::from_bits(next(at).to_bits() & 0x807f_ffff | 0x3f80_0000))
-                .collect();
-            last = self.multiply(gpu, matrix, &input)?;
+            last = self.multiply(gpu, matrix, &next_input(number, &last))?;
         }
-        *self.end.borrow_mut() = last.iter().map(|x| x.to_bits()).collect();
+        *self.end.borrow_mut() = bits(&last);
+        gpu.begin(Part::Checked)?;
+        last = first;
+        for (number, wanted) in chain().iter().enumerate() {
+            let matrix = number % MATRICES.len();
+            last = self.multiply(gpu, matrix, &next_input(number, &last))?;
+            if let Some(Mistake::Compares(times)) = self.mistake {
+                for _ in 0..times {
+                    self.chip.borrow_mut().time += 10_000;
+                    gpu.between()?;
+                }
+            }
+            compare(gpu, matrix, &last, wanted)?;
+        }
+        if bits(&last) != *self.end.borrow() {
+            return Err(Ended::Wrong(OTHER_LOGITS));
+        }
         if self.does(Mistake::Outside) {
             let (at, rows, cols) = (place_of(3), 1 << 13, 1024);
             gpu.multiply(Product { at, rows, cols }, &[1.0; 1024], &mut [])?;
@@ -181,7 +245,7 @@ impl Model for MadeUp {
     }
 
     fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
-        let mut counts = [MATRICES.len(), LAUNCHES].map(|launches| Count {
+        let mut counts = [MATRICES.len(), LAUNCHES, LAUNCHES].map(|launches| Count {
             products: launches,
             launches,
         });
@@ -193,18 +257,24 @@ impl Model for MadeUp {
                 assert_eq!(gpu.begin(Part::Answer), Err(Ended::Gpu));
                 assert_eq!(self.multiply(gpu, 0, &[1.0; 1024]), Err(Ended::Gpu));
             }
-            Some(Mistake::Counts) => counts[1].launches += 1,
-            Some(Mistake::CountsNothing) => counts = [Count::default(); 2],
+            Some(Mistake::Counts(part)) => counts[part].launches += 1,
+            Some(Mistake::CountsNothing) => counts = [Count::default(); 3],
             _ => {}
         }
         if !self.does(Mistake::Swallows) {
             self.all(gpu)?;
         }
-        let [compared, answer] = counts;
+        let [compared, answer, checked] = counts;
+        let equal =
+            |part, count: Count| count.products - usize::from(self.does(Mistake::OtherBits(part)));
         Ok(Said {
             compared,
             answer,
-            equal: compared.products - usize::from(self.does(Mistake::OtherBits)),
+            checked,
+            equal: [equal(0, compared), equal(1, checked)],
+            worst: 0.083,
+            positions: 8,
+            unseen: 171,
             farthest: match self.mistake {
                 Some(Mistake::Far(far)) => far,
                 _ => 0.000_046,
@@ -317,17 +387,18 @@ fn passed((board, end): &Result9) {
         !all.contains("FAILED") && !all.contains("has failed"),
         "{all}"
     );
-    has(board, "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 300 products in 300 launches for the answer, and 3 in 3 for the token compared before. Error words not seen: 0");
+    has(board, "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 300 products in 300 launches for the answer, 3 in 3 for the token compared before, and 300 in 300 for the second pass. Error words not seen: 0");
     has(
         board,
-        "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, ",
+        "THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: 300 of 300, all within the bound, ",
     );
+    has(board, "The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions, and that is what vouches for them, but for 171 whose results reach no logit. ");
     has(board, "ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token. ");
     has(board, "GPU step 10 of 10 done");
     let chip = board.chip.borrow();
     assert_eq!(chip.flags, [0; 3]);
     let host = chip.copy.as_ref().unwrap();
-    assert_eq!(host.doorbells, 2 + EARLIER + 3 + LAUNCHES);
+    assert_eq!(host.doorbells, 2 + EARLIER + ALL);
     assert_eq!(host.submits[..], [2, 0]);
 }
 
@@ -369,23 +440,13 @@ fn a_model_answers_with_the_gpu() {
     let board = &result.0;
 
     // The same chain without a GPU.
-    let mut last: Vec<f32> = (0..2048).map(|i| 1.0 + (i % 7) as f32 / 8.0).collect();
-    for number in 0..LAUNCHES {
-        let matrix = number % MATRICES.len();
-        let (rows, cols) = MATRICES[matrix];
-        let bits = |at: usize| last[at % last.len()].to_bits() & 0x807f_ffff | 0x3f80_0000;
-        let input: Vec<f32> = (0..cols).map(|at| f32::from_bits(bits(at))).collect();
-        last = (0..rows)
-            .map(|row| result_of(matrix, row, &input))
-            .collect();
-    }
-    assert!(end.iter().copied().eq(last.iter().map(|x| x.to_bits())));
+    assert_eq!(end, bits(chain().last().unwrap()));
 
     // Every launch reads its matrix from the window and nothing else, and each
     // vector and result has the place after the last one's.
     let chip = board.chip.borrow();
     let launches = &chip.copy.as_ref().unwrap().kernels.launches[EARLIER..];
-    assert_eq!(launches.len(), 3 + LAUNCHES);
+    assert_eq!(launches.len(), ALL);
     for (number, (program, places, rows)) in launches.iter().enumerate() {
         let matrix = number % 3;
         assert_eq!(
@@ -411,7 +472,7 @@ fn a_model_answers_with_the_gpu() {
     ] {
         assert!(all.contains(line), "no '{line}' in:\n{all}");
     }
-    let get = (2 + EARLIER + 3 + LAUNCHES) % 512;
+    let get = (2 + EARLIER + ALL) % 512;
     for line in [
         "ring the doorbell for all products of one token of the model. The CPU compares each",
         "ring the doorbell for the answer: every product with a weight matrix",
@@ -420,22 +481,26 @@ fn a_model_answers_with_the_gpu() {
         " ms of them in 300 launches, ",
         " us between two looks after the PMU\n",
         " us of them while the CPU worked for itself: between looks ",
-        "before, 3 of 3 have the CPU's bits. No logit of the answer is further than 0.000046 from",
+        "ring the doorbell for a second pass over the prompt and the answer. The CPU compares each",
+        "300 of 300, all within the bound, 300 with the CPU's bits. The largest error is 0.0830 of",
+        "before, 3 of 3 have the CPU's bits\n",
+        "reach no logit. No logit is further than 0.000046 from the CPU's",
         &format!("it has read {get} entries of its ring\nthe weights in high memory are as"),
     ] {
         has(board, line);
     }
     assert!(!text(board).contains("NOTE"), "{all}");
+    // What is known of the answer is on serial before the second pass begins.
+    let all = text(board);
+    let place = |line| all.find(line).unwrap();
+    assert!(place("\nthe answer: ") < place("ring the doorbell for a second pass"));
+    assert!(place("ring the doorbell for a second pass") < place("the second pass, compared: "));
     // The copy is there and checked before anything of the GPU was touched.
     let events = board.events();
     let is_line = |e: &Event| matches!(e, Told(line) if line.contains("of the model's weights"));
     let at = events.iter().position(is_line).unwrap();
     let touched = |e: &Event| matches!(e, Read(_) | Wrote(..) | Event::Mapped);
     assert!(!events[..at].iter().any(touched));
-}
-
-fn result_of(matrix: usize, row: usize, input: &[f32]) -> f32 {
-    result(matrix, row, input)
 }
 
 /// Up to the first doorbell of step 10 nothing of the chip notices the limit. The
@@ -529,9 +594,10 @@ fn a_launch_that_fails_ends_the_answer() {
         // By hand: 519 launches before this one, 2 * 248 of them gone; 2 + 519 - 512.
         has(
             &result.0,
-            "for the model: 3 launches of one token, compared, and 274 of the answer have ended \
-             well. The last one: 256x1024, weights from byte 0x40000 of the copy on, its vector \
-             at place 2 of 4. Its memory is place 23, and its entry of the ring 9",
+            "for the model: 3 launches of one token, compared, 274 of the answer and 0 of the \
+             second pass have ended well. The last one: 256x1024, weights from byte 0x40000 of \
+             the copy on, its vector at place 2 of 4. Its memory is place 23, and its entry of \
+             the ring 9",
         );
         has(
             &result.0,
@@ -559,25 +625,98 @@ fn a_wrong_product_of_the_compared_token() {
     }
 }
 
-/// In the answer nobody compares. But a wrong bit goes on to the end, where the
-/// model's own words are compared with what it said before.
+/// In the answer nobody compares. But a wrong bit goes on to the end, and there the
+/// second pass has another one.
 #[test]
-fn a_wrong_number_in_the_answer_changes_its_end() {
-    let (good, end) = go(None, |_| {});
-    passed(&good);
-    let (result, other) = go(None, |board| {
-        change_kernels(board, |kernels| {
-            kernels.faults = vec![(EARLIER + 200, Fault::Number(5, 1 << 20))];
-        });
-    });
+fn a_wrong_number_in_the_answer_alone_is_found_by_the_second_pass() {
+    // The first launch has no old vector yet at its place, only numbers that are none.
+    for (number, wrong) in [0, 200, LAUNCHES - 1]
+        .map(|number| (number, Fault::Number(5, 1)))
+        .into_iter()
+        .chain([200, LAUNCHES - 1].map(|number| (number, Fault::Stale(Stale::Input))))
+    {
+        let result = fault(3 + number, wrong);
+        failed(&result, &format!("{CHECKED}the model: {OTHER_LOGITS}"));
+        // All its products were compared, and all were right.
+        assert_eq!(bells(&result.0), ALL);
+        // What is known of the answer stays on serial.
+        has(&result.0, "\nthe answer: ");
+        has(
+            &result.0,
+            "for the model: 3 launches of one token, compared, 300 of the answer and 300 of \
+             the second pass have ended well",
+        );
+    }
+}
+
+/// One wrong product of the second pass ends it right there, after a good answer.
+#[test]
+fn a_wrong_product_of_the_second_pass_alone() {
+    for number in [0, 200, LAUNCHES - 1] {
+        for wrong in [Fault::Number(5, 1), Fault::Stale(Stale::Input)] {
+            let result = fault(3 + LAUNCHES + number, wrong);
+            failed(&result, &format!("{CHECKED}the model: {OUTSIDE}"));
+            has(&result.0, format!("matrix {}, row ", number % 3));
+            has(&result.0, "\nthe answer: ");
+            assert_eq!(bells(&result.0), 3 + LAUNCHES + number + 1);
+        }
+    }
+}
+
+/// And so does everything that ends the answer.
+#[test]
+fn a_launch_that_fails_ends_the_second_pass() {
+    let number = 3 + LAUNCHES + 200;
+    let launch = EARLIER + number + 1;
+    for (wrong, why) in [
+        (Fault::NeverEnds, "its mark did not come in 1000 ms. "),
+        (Fault::Nothing, "its mark is there, and no result. "),
+        (
+            Fault::Late(3000),
+            "the kernel ended after its report: at the first look number 0 was not there",
+        ),
+        (
+            Fault::Error(0x50_4fb0, 0x17, false),
+            "its mark did not come",
+        ),
+    ] {
+        let result = fault(number, wrong);
+        let all = text(&result.0);
+        let start = format!("Step 10 has failed {CHECKED}launch {launch}: ");
+        let line = all.lines().find(|line| line.starts_with(&start));
+        let line = line.unwrap_or_else(|| panic!("no '{start}' in:\n{all}"));
+        assert!(line.contains(why), "{line}");
+        failed(&result, &line["Step 10 has failed ".len()..]);
+        assert_eq!(bells(&result.0), number + 1);
+        has(&result.0, "\nthe answer: ");
+    }
+}
+
+/// The limit of the second pass leaves room for a CPU as slow as in case 3 of step 9
+/// on the board: 5192 ms for 354 million multiplications, so 173 s for the 11.8
+/// thousand million of an answer. Here that is 580 ms after each launch. The PMU gets
+/// its turn meanwhile.
+#[test]
+fn the_second_pass_has_time_for_a_slow_cpu() {
+    let (result, _) = go(Some(Mistake::Compares(58)), |_| {});
     passed(&result);
-    assert_ne!(end, other);
+    no_long_gap(&result.0);
+    let all = text(&result.0);
+    let line = all
+        .lines()
+        .find(|line| line.starts_with("the second pass, "));
+    let line = line.unwrap();
+    let took = line.split(' ').nth(4).unwrap().parse::<u64>().unwrap();
+    assert!((174_000..200_000).contains(&took), "{line}");
+    // The answer's own limit is another one, and this one ends as well.
+    let (result, _) = go(Some(Mistake::Compares(85)), |_| {});
+    failed(&result, &format!("{CHECKED}it took longer than 240000 ms"));
 }
 
 /// Memory that no launch writes is looked at after the last one.
 #[test]
 fn a_change_of_memory_is_found_at_the_end() {
-    let last = 3 + LAUNCHES - 1;
+    let last = ALL - 1;
     for (place, why) in [
         (0x100e_0004, "the vectors changed, first at byte 0x4"),
         // Of the last launch but one.
@@ -587,7 +726,7 @@ fn a_change_of_memory_is_found_at_the_end() {
         let result = fault(last, Fault::Stray(place, 1));
         failed(
             &result,
-            &format!("{ANSWER}launch {}: {why}", EARLIER + last + 1),
+            &format!("{CHECKED}launch {}: {why}", EARLIER + last + 1),
         );
     }
     // Weights of the model, the zeros behind them, and the guards of the window.
@@ -627,19 +766,21 @@ fn a_model_cannot_hide_a_failure() {
     assert_eq!(bells(&result.0), 11);
     let count = "the model: it counts other launches than the GPU has done";
     for (mistake, part, why, launches) in [
-        (Mistake::Counts, ANSWER, count, 303),
-        (Mistake::CountsNothing, ANSWER, count, 303),
+        (Mistake::Counts(0), CHECKED, count, ALL),
+        (Mistake::Counts(1), CHECKED, count, ALL),
+        (Mistake::Counts(2), CHECKED, count, ALL),
+        (Mistake::CountsNothing, CHECKED, count, ALL),
         (
             Mistake::TooSoon,
             COMPARED,
-            "the model: it asks for a product outside of both parts",
+            "the model: it asks for a product outside of all parts",
             0,
         ),
         (
             Mistake::Outside,
-            ANSWER,
-            "launch 546: it cannot be made: no such part of the model's weights",
-            303,
+            CHECKED,
+            "launch 846: it cannot be made: no such part of the model's weights",
+            ALL,
         ),
     ] {
         let (result, _) = go(Some(mistake), |_| {});
@@ -657,14 +798,14 @@ fn a_long_time_without_the_pmu_is_told() {
         &result.0,
         "looks after the PMU. NOTE: it wants one every 100 ms",
     );
-    // After the fifth launch of the answer: the look at its end is none after it,
-    // then come two of the model.
+    // After the fifth launch of the answer: the look at its end is none after it, and
+    // the model asks too soon after that for another one.
     let all = text(&result.0);
     let line = all.lines().find(|line| line.contains("for itself: "));
     let line = line.unwrap();
     assert!(line.contains("at most 15"), "{line}");
     let after = format!(
-        "between looks 2 and 3 after launch {}, in the answer",
+        "between looks 0 and 1 after launch {}, in the answer",
         EARLIER + 3 + 5
     );
     assert!(line.ends_with(&after), "{line}");
@@ -691,9 +832,14 @@ fn a_gap_in_a_launch_is_not_the_cpus() {
 #[test]
 fn what_wants_an_explanation_stands_at_the_end() {
     let bits = "NOTE: PRODUCTS WITH OTHER BITS. Somebody has to explain it before the next boot";
-    let far = "NOTE: A LOGIT FURTHER THAN 0.001000. A PRODUCT OF THE ANSWER MAY BE WRONG";
+    let far = "NOTE: A LOGIT FURTHER THAN 0.001000. PRODUCTS MAY BE WRONG IN BOTH PASSES";
     for (mistake, line, notes) in [
-        (Mistake::OtherBits, "2 of 3 have", [true, false]),
+        (Mistake::OtherBits(0), "2 of 3 have", [true, false]),
+        (
+            Mistake::OtherBits(1),
+            " 299 with the CPU's bits",
+            [true, false],
+        ),
         (Mistake::Far(0.001), "than 0.001000 from", [false, false]),
         (Mistake::Far(0.0028), "than 0.002800 from", [false, true]),
         (Mistake::Far(f32::INFINITY), "than inf from", [false, true]),
@@ -712,36 +858,41 @@ fn what_wants_an_explanation_stands_at_the_end() {
 #[test]
 fn the_answer_ends_when_the_board_says_so() {
     let (good, _) = go(None, |_| {});
-    let time = {
-        let chip = good.0.chip.borrow();
-        let is_access = |event: &&Event| matches!(event, Read(_) | Wrote(..));
-        let accesses = chip.events.iter().filter(is_access);
-        let bells = accesses.zip(&chip.times).filter(|(e, _)| **e == DOORBELL);
-        let times: Vec<u64> = bells.map(|(_, time)| *time).collect();
-        times[times.len() - 100]
-    };
-    let begun = 3 + LAUNCHES - 99;
-    let (result, _) = go(None, |board| board.refuse_at = Some((time, Reason::TooHot)));
-    failed(
-        &result,
-        &format!("{ANSWER}no new work is accepted: the chip is too hot"),
-    );
-    assert_eq!(bells(&result.0), begun);
-    has(&result.0, "its doorbell was not rung, ");
-    let (result, _) = go(None, |board| {
-        board.stop_at = Some((time, Reason::FanStopped))
-    });
-    failed(&result, &format!("{ANSWER}told to stop: the fan"));
-    let (result, _) = go(None, |board| {
-        board.boundary_takes = 400_000;
-        board.boundary_slow_from = time;
-    });
-    // Here the board itself is slow, so nobody looks after the PMU in time.
-    assert_eq!(result.1, Err(UNKNOWN));
-    has(
-        &result.0,
-        format!("Step 10 has failed {ANSWER}it took longer than 60000 ms"),
-    );
+    // In the answer, and in the second pass.
+    for (begun, part, limit) in [
+        (3 + LAUNCHES - 99, ANSWER, 60_000),
+        (ALL - 99, CHECKED, 240_000),
+    ] {
+        let time = {
+            let chip = good.0.chip.borrow();
+            let is_access = |event: &&Event| matches!(event, Read(_) | Wrote(..));
+            let accesses = chip.events.iter().filter(is_access);
+            let bells = accesses.zip(&chip.times).filter(|(e, _)| **e == DOORBELL);
+            let times: Vec<u64> = bells.map(|(_, time)| *time).collect();
+            times[times.len() - ALL + begun - 1]
+        };
+        let (result, _) = go(None, |board| board.refuse_at = Some((time, Reason::TooHot)));
+        failed(
+            &result,
+            &format!("{part}no new work is accepted: the chip is too hot"),
+        );
+        assert_eq!(bells(&result.0), begun);
+        has(&result.0, "its doorbell was not rung, ");
+        let (result, _) = go(None, |board| {
+            board.stop_at = Some((time, Reason::FanStopped))
+        });
+        failed(&result, &format!("{part}told to stop: the fan"));
+        let (result, _) = go(None, |board| {
+            board.boundary_takes = 400_000;
+            board.boundary_slow_from = time;
+        });
+        // Here the board itself is slow, so nobody looks after the PMU in time.
+        assert_eq!(result.1, Err(UNKNOWN));
+        has(
+            &result.0,
+            format!("Step 10 has failed {part}it took longer than {limit} ms"),
+        );
+    }
 }
 
 /// Without all that it needs, step 9 is the last one, as with a limit of 9.

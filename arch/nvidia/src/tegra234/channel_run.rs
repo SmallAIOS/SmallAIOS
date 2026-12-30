@@ -114,7 +114,8 @@ pub(super) struct Step<'a, 'b, B: Board, K: Kind> {
 /// How long nobody looked after the PMU, in microseconds, and where that was.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Gap {
-    last: u64,
+    /// When somebody did so last.
+    pub last: u64,
     /// Of all.
     pub longest: u64,
     /// Whether a launch is under way: from its vector's copy to its results.

@@ -14,6 +14,13 @@
 //! must be what so many tokens need. The CPU's own answer from before is only
 //! compared with.
 //!
+//! **Every product is compared, but not while the time is taken.** The answer
+//! comes first and alone. Then the same tokens go through the model a second time,
+//! and the CPU works out each product, too. That says of the answer's own products
+//! only as much as its logits do: they must have the bits of the second pass's. Some
+//! products reach no logit, most of them the last layer's for the prompt's earlier
+//! tokens. The end says how many.
+//!
 //! **Only an answer that is known** may be compared with, so the CPU must have
 //! given the recorded one. With another prompt or model there is no step 10.
 
@@ -31,13 +38,14 @@ use core::fmt::{self, Write};
 use smallaios_arch_nvidia::tegra234::answer::{Count, Ended, Gpu, Model, Part, Product, Said};
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::screen::talk::Voice;
-use smallaios_onnx_rt::llm::report::{farthest, Rate, Speed, USUAL_DISTANCE};
+use smallaios_onnx_rt::llm::report::{farthest, unlike, Rate, Speed, USUAL_DISTANCE};
 use smallaios_onnx_rt::llm::{DecoderError, DecoderStep, FinishReason, GenerationLoop};
 use smallaios_onnx_rt::model_loader::panels::{Launch, Launcher, PanelLayout, PanelProducts};
 use smallaios_onnx_rt::model_loader::products::{Checked, MatrixProduct};
 use smallaios_onnx_rt::model_loader::TensorView;
 
 use crate::gpu::say;
+use crate::interrupts::vcounter;
 use crate::llm::{self, say_llm, Kept, Measured};
 use crate::uart;
 
@@ -119,7 +127,7 @@ impl Model for Answering {
     fn answer(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
         // The stack of the steps is UEFI's, and too small for the runtime.
         let mut result = Err(Ended::Wrong("there is no memory for its stack"));
-        let used = llm::on_own_stack(&mut || result = self.both_parts(gpu));
+        let used = llm::on_own_stack(&mut || result = self.all_parts(gpu));
         if let Some(used) = used {
             gpu.tell(format_args!(
                 "the model used {} KiB of its stack",
@@ -192,6 +200,8 @@ impl<P: MatrixProduct> MatrixProduct for Named<'_, P> {
 /// was the GPU or the work gate, the step has its own.
 struct Failed(DecoderError, &'static str);
 
+const OTHER_LOGITS: &str = "the second pass has other logits than the answer, so one of the \
+                            two got other numbers";
 const OTHER_COUNT: &str = "it counts other products than so many tokens need";
 /// Everything that is neither the GPU's nor a wrong result.
 const ON_THE_CPU: &str = "something has failed on the CPU: the line 'the model has ended early' \
@@ -214,22 +224,50 @@ impl fmt::Display for Line<'_> {
     }
 }
 
+/// Products that the CPU has worked out, too.
+struct Compared {
+    count: Count,
+    /// In so many every bit is the CPU's.
+    equal: usize,
+    /// The largest error, as a part of its bound.
+    worst: f64,
+}
+
+/// The GPU's answer.
+struct Answer {
+    count: Count,
+    /// Tokens that went through the model one by one after the prompt.
+    steps: usize,
+    /// After the prompt and after each step.
+    logits: Vec<Vec<f32>>,
+    /// The largest distance from the CPU's.
+    farthest: f32,
+}
+
 impl Answering {
-    fn both_parts(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
+    fn all_parts(&mut self, gpu: &mut dyn Gpu) -> Result<Said, Ended> {
         let gpu = RefCell::new(gpu);
         let mut name = String::new();
-        let compared = self.compare_one_token(&gpu, &mut name);
-        let result = compared.and_then(|(compared, equal)| {
-            let (answer, farthest) = self.answer_again(&gpu, &mut name)?;
+        let mut parts = || {
+            let one = self.compare_one_token(&gpu, &mut name)?;
+            let answer = self.answer_again(&gpu, &mut name)?;
+            let (all, positions) = self.compare_the_answer(&gpu, &mut name, &answer)?;
             Ok(Said {
-                compared,
-                answer,
-                equal,
-                farthest,
+                compared: one.count,
+                answer: answer.count,
+                checked: all.count,
+                equal: [one.equal, all.equal],
+                worst: all.worst,
+                positions,
+                unseen: self
+                    .kept
+                    .session
+                    .products_without_a_logit(self.kept.prompt.len()),
+                farthest: answer.farthest,
                 usual: USUAL_DISTANCE,
             })
-        });
-        result.map_err(|Failed(why, reason)| {
+        };
+        parts().map_err(|Failed(why, reason)| {
             let mut gpu = gpu.borrow_mut();
             gpu.tell(format_args!(
                 "the model has ended early, at or after the matrix {name}: {}",
@@ -243,43 +281,50 @@ impl Answering {
         })
     }
 
-    /// All products of the prompt's first token, each result against the weights
-    /// in the file. Returns also how many have the CPU's bits.
+    /// Run `work` with every product on the GPU, and compare each result with the
+    /// weights in the file. `needed`: what this takes.
     #[inline(never)]
-    fn compare_one_token(
+    fn compare(
         &mut self,
         gpu: &RefCell<&mut dyn Gpu>,
         name: &mut String,
-    ) -> Result<(Count, usize), Failed> {
-        let begun = gpu.borrow_mut().begin(Part::Compared);
-        begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
+        what: &str,
+        needed: Count,
+        work: impl FnOnce(&mut dyn DecoderStep) -> Result<(), Failed>,
+    ) -> Result<Compared, Failed> {
+        let start = vcounter();
         let mut products = PanelProducts::new(&self.layout, OnTheGpu(gpu));
         let named = Named {
             products: &mut products,
             name,
         };
         let mut checked = Checked::new(named, || gpu.borrow_mut().between().map_err(to_decoder));
-        let token = &self.kept.prompt[..1];
-        let result = self.kept.session.through(&mut checked).prefill(token);
-        if let Err(why) = result {
-            return Err(match checked.outside {
-                true => Failed(why, "a product is outside its bound"),
-                false => on_the_cpu(why),
-            });
-        }
+        let result = work(&mut self.kept.session.through(&mut checked));
         let Checked {
             count,
             equal,
             unequal_rows,
             first_unequal,
             worst,
+            outside,
             ..
         } = checked;
+        let clock = Speed {
+            ticks_per_second: read_cntfrq(),
+            ..Speed::default()
+        };
+        // Also after a failure: what was found before it may say why.
         let mut gpu = gpu.borrow_mut();
         gpu.tell(format_args!(
-            "the first token's products: {count} of {} compared, all within the bound. BITS EQUAL \
-             TO THE CPU'S IN {equal} OF {count}. The largest error is {worst:.4} of what is permitted",
-            self.layout.matrices()
+            "{what}: {count} of {} compared{}. BITS EQUAL TO THE CPU'S IN {equal} OF {count}. The \
+             largest error is {worst:.4} of what is permitted. {} ms",
+            needed.products,
+            if result.is_ok() {
+                ", all within the bound"
+            } else {
+                " and within the bound, then it ended early"
+            },
+            clock.milliseconds(vcounter().wrapping_sub(start))
         ));
         if let Some(first) = first_unequal {
             gpu.tell(format_args!(
@@ -287,19 +332,91 @@ impl Answering {
                  to explain it before the next boot. The first one: {first}"
             ));
         }
-        let count = Count {
+        result.map_err(|Failed(why, reason)| match outside {
+            true => Failed(why, "a product is outside its bound"),
+            false => Failed(why, reason),
+        })?;
+        let done = Count {
             products: products.products,
             launches: products.launches,
         };
-        if count.products != self.layout.matrices() {
-            let details = format!(
-                "{} products for {} weight matrices",
-                count.products,
-                self.layout.matrices()
-            );
+        if done != needed || count != done.products {
+            let details =
+                format!("the GPU did {done:?}, {count} were compared, and it takes {needed:?}");
             return Err(wrong(details, OTHER_COUNT));
         }
-        Ok((count, equal))
+        Ok(Compared {
+            count: done,
+            equal,
+            worst,
+        })
+    }
+
+    /// All products of the prompt's first token.
+    fn compare_one_token(
+        &mut self,
+        gpu: &RefCell<&mut dyn Gpu>,
+        name: &mut String,
+    ) -> Result<Compared, Failed> {
+        let begun = gpu.borrow_mut().begin(Part::Compared);
+        begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
+        let token = self.kept.prompt[0];
+        let needed = self.needed(1, 0);
+        self.compare(gpu, name, "the first token's products", needed, |decoder| {
+            decoder.prefill(&[token]).map(drop).map_err(on_the_cpu)
+        })
+    }
+
+    /// The prompt and the tokens of the answer once more. Returns also at how many
+    /// positions the logits have the same bits as those of the answer.
+    ///
+    /// Other bits are a failure. The kernel gave the CPU's bits in all 120,128
+    /// products of step 9 on the board, thousands of times for the same numbers, so
+    /// it gives the same ones again; and the CPU's part is one core that does the
+    /// same operations in the same order.
+    #[inline(never)]
+    fn compare_the_answer(
+        &mut self,
+        gpu: &RefCell<&mut dyn Gpu>,
+        name: &mut String,
+        answer: &Answer,
+    ) -> Result<(Compared, usize), Failed> {
+        let begun = gpu.borrow_mut().begin(Part::Checked);
+        begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
+        llm::show(
+            Voice::Kernel,
+            "\nNow a second pass, in which the CPU compares every product\n",
+        );
+        let prompt = self.kept.prompt.clone();
+        // The answer's own: they are the same, or it would have failed.
+        let tokens = self.kept.tokens.clone();
+        let mut positions = 0;
+        let what = "the second pass's products";
+        let compared = self.compare(gpu, name, what, answer.count, |decoder| {
+            for position in 0..=answer.steps {
+                let logits = match position {
+                    0 => decoder.prefill(&prompt),
+                    step => decoder.step(tokens[step - 1]),
+                };
+                let logits = logits.map_err(on_the_cpu)?;
+                let Some(before) = answer.logits.get(position) else {
+                    continue;
+                };
+                if let Some(unlike) = unlike(before, &logits) {
+                    let details = format!(
+                        "position {position} of {}, 0 is after the prompt: of {} logits of the \
+                         answer {unlike} in the second pass. The largest distance is {:e}",
+                        answer.steps,
+                        logits.len(),
+                        farthest(before, &logits)
+                    );
+                    return Err(wrong(details, OTHER_LOGITS));
+                }
+                positions += 1;
+            }
+            Ok(())
+        })?;
+        Ok((compared, positions))
     }
 
     /// What so many tokens need: all matrices for each, but the last one, the
@@ -321,7 +438,7 @@ impl Answering {
         &mut self,
         gpu: &RefCell<&mut dyn Gpu>,
         name: &mut String,
-    ) -> Result<(Count, f32), Failed> {
+    ) -> Result<Answer, Failed> {
         let begun = gpu.borrow_mut().begin(Part::Answer);
         begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
         llm::show(
@@ -397,11 +514,21 @@ impl Answering {
             let details = format!("the GPU did {count:?}, and so many tokens need {needed:?}");
             return Err(wrong(details, OTHER_COUNT));
         }
-        Ok((count, far))
+        gpu.borrow_mut().tell(format_args!(
+            "the answer is there: {} products in {} launches, and its words are the CPU's. Nobody \
+             has compared these products yet",
+            count.products, count.launches
+        ));
+        Ok(Answer {
+            count,
+            steps: speed.steps as usize,
+            logits,
+            farthest: far,
+        })
     }
 
-    /// Nobody compares the products of the answer, and a wrong one may leave its
-    /// words alone. The logits after the prompt and after each step change.
+    /// A wrong product may leave the words of the answer alone. The logits after the
+    /// prompt and after each step change.
     #[inline(never)]
     fn tell_distances(&self, logits: &[Vec<f32>], gpu: &RefCell<&mut dyn Gpu>) -> f32 {
         let mut line = String::new();
