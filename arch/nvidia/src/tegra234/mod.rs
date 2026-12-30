@@ -39,8 +39,9 @@
 //! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
 //! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
 //! | A matrix product stays in its memory | the kernel's own loops end by rows and columns, and [`launch_walk`] compares these with the memory that each address leads to |
+//! | The CPU does no product that the GPU has failed at | `answer_run.rs` keeps the first failure, rings no doorbell after it, and the step fails with it, whatever the model says |
 //! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
-//! | Kernels write only to memory of their own | the channel's tables show everything else that a kernel can reach as read-only, but its marks and descriptors; `vector.rs` and `matrix.rs` look at all of it after each part of steps 8 and 9 |
+//! | Kernels write only to memory of their own | the channel's tables show everything else that a kernel can reach as read-only, but its marks and descriptors; `vector.rs` and `matrix.rs` look at all of it after each part of steps 8 to 10 |
 //! | FECS and the graphics engine get only a context that was checked where it lies | the window's `ask_fecs` and `write_buffers` take a [`context_walk::CheckedContext`], and only the second reader makes one |
 //! | The channel gets only an image that FECS has saved | [`context_walk::SavedImage`] needs FECS's own five marks |
 //! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them, and the window takes nothing but their entries |
@@ -54,6 +55,8 @@ mod acr;
 pub mod acr_files;
 pub mod acr_image;
 pub mod acr_walk;
+pub mod answer;
+mod answer_run;
 mod buffers;
 mod channel;
 mod channel_run;
@@ -108,6 +111,8 @@ mod acr_reference;
 mod acr_simulator;
 #[cfg(all(test, unix))]
 mod acr_tests;
+#[cfg(all(test, unix))]
+mod answer_tests;
 #[cfg(test)]
 mod context_lists_tests;
 #[cfg(test)]
@@ -155,5 +160,6 @@ pub use commands::Form;
 pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};
 pub use probe::{parse_probe, MAX_PROBE_FILE};
 pub use steps::{
-    highest_step, parse_limit, run, Board, End, Memory, COPY_STEP, KERNEL_STEP, LAST_STEP,
+    highest_step, parse_limit, run, Board, End, Memory, ANSWER_STEP, COPY_STEP, KERNEL_STEP,
+    LAST_STEP,
 };

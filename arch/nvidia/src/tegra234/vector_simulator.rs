@@ -45,6 +45,8 @@ pub enum Fault {
     Stray(u64, u8),
     /// The same in memory that the CPU knows by its address.
     StrayInMemory(u64, u8),
+    /// It gives these bits for one result.
+    Bits(usize, u32),
     /// It leaves these bits in a register, and ends or not.
     Error(u32, u32, bool),
     /// These bits of a word of its own descriptor.
@@ -475,6 +477,7 @@ impl Copy {
             let held = match fault {
                 Some(Fault::Nothing | Fault::NeverEnds | Fault::Error(..)) => continue,
                 Some(Fault::Number(wrong, bits)) if wrong == at => *result ^ bits,
+                Some(Fault::Bits(wrong, bits)) if wrong == at => bits,
                 Some(Fault::Old) => match self.kernels.before.get(at) {
                     Some(old) => *old,
                     None => continue,

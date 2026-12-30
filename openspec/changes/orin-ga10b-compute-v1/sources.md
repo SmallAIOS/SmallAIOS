@@ -881,6 +881,7 @@ Written and checked on 2026-12-29, not yet used on a board. In memory, made by `
 | Step 9, case 3: pages that the channel's tables need more: 338 tables for 2 MiB each and 2 directories, 340 in all | 340 | our count | | `WINDOW_TABLE_PAGES` 340 |
 | Step 9: made-up weights, four BF16 (sign, 8 bits of exponent, 7 of fraction) in a word: random bits that stay, and what is added: exponents 118 to 125 | 0x83ff83ff83ff83ff, 0x3b003b003b003b00 | our choice, so that the CPU's sums are exact | | `WEIGHT_BITS` 0x83ff83ff83ff83ff, `WEIGHT_BASE` 0x3b003b003b003b00 |
 | Step 9: made-up vectors, the same for an `f32`: exponents 126 and 127 | 0x80ffffff, 0x3f000000 | our choice, as above | | `FACTOR_BITS` 0x80ffffff, `FACTOR_BASE` 0x3f000000 |
+| Step 10: what is where a result comes before the launch, a number that is none and that no arithmetic gives (IEEE 754: exponent all ones, bit 22 clear, another bit set): random bits that stay, and what is added | 0x1fffff, 0x7fa00000 | our choice, so that a row without a result shows | | `UNWRITTEN_BITS` 0x1fffff, `UNWRITTEN_BASE` 0x7fa00000 |
 | Marks of step 8: the number of the launch from 1 on, added to this | 0x5a080000 | | | `LAUNCH_MARKS` 0x5a080000 |
 | `write_last`: in each round x becomes x times this, plus 1 | 0x9e3779b1 | our kernel, `gpu-kernels/src` | | `LAST_FACTOR` 0x9e3779b1 |
 

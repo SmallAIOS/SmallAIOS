@@ -324,7 +324,7 @@ fn a_limit_of_7_is_as_it_was() {
 fn the_step_file_may_say_8() {
     assert_eq!(parse_limit(b"8\r\n"), Ok(8));
     assert_eq!(parse_limit(b"9"), Ok(9));
-    assert_eq!(parse_limit(b"10"), Err(LimitError::TooHigh(10)));
+    assert_eq!(parse_limit(b"11"), Err(LimitError::TooHigh(11)));
     assert_eq!(highest_step(8, Choice::USUAL), 8);
     let mut choice = Choice::USUAL;
     choice.case = Case::NotCleaned;

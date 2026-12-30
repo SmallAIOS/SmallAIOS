@@ -446,7 +446,7 @@ fn step_7_follows_only_case_1() {
     let usual = Choice::USUAL;
     assert_eq!(
         [5, 6, 7, 99].map(|limit| highest_step(limit, usual)),
-        [5, 6, 7, 9]
+        [5, 6, 7, 10]
     );
 }
 

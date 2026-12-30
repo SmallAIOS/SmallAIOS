@@ -10,6 +10,12 @@
 //! place used before, and case 3 reads its weights from the window in high
 //! memory, in tiles of [`TILE`].
 //!
+//! **Step 10** uses the same places for vectors and results, with a model's
+//! weights in the window and vectors that the model gives: [`Matrix::prepare_given`].
+//! Nobody knows its results before. So where they come is no number until the
+//! kernel writes one, and [`Matrix::given`] looks for that. Everything else is
+//! looked at as in step 9.
+//!
 //! **The numbers are made up,** by a formula, so that the CPU's answer is exact.
 //! A weight is a BF16 with an exponent of 118 to 125, an input an `f32` with
 //! 126 or 127. So every product is a multiple of 2^-40 below 1, and a sum of
@@ -28,6 +34,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
 
+use super::answer::Model;
 use super::channel::{mix, Contents, What};
 use super::context_walk::{CheckedChannel, Work};
 use super::image::{Image, Kind};
@@ -237,6 +244,8 @@ pub(super) enum Source {
     Region(usize),
     /// This tile of the window.
     Tile(usize),
+    /// Step 10: weights of the model, from this byte of its copy on.
+    Model(usize, Shape),
 }
 
 /// One launch: which matrix, with which vector.
@@ -253,11 +262,21 @@ pub(super) struct Task {
 pub(super) const COPIES: usize = 4;
 const VECTOR_BYTES: usize = LONGEST * 4;
 
-/// The weights of case 3, and the formula they were made with.
+/// The weights of case 3, and the formula they were made with. Those of a model
+/// in step 10 have none.
 #[derive(Debug)]
 pub(super) struct Filled {
     weights: Weights,
-    numbers: Numbers,
+    numbers: Option<Numbers>,
+}
+
+/// The vector that the CPU wrote last to a place for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    /// This one of [`VECTORS`].
+    Own(usize),
+    /// One of the model's: see [`Matrix::given`].
+    Given,
 }
 
 /// Fill the window with made-up weights, before step 1. `None` if there is no
@@ -276,6 +295,33 @@ pub(super) fn fill_window<B: Board>(board: &mut B) -> Result<Option<Filled>, Fai
         "{bytes} bytes of made-up weights in high memory, from {address:#x} on: written and read \
          again in {took} ms"
     ));
+    let numbers = Some(numbers);
+    Ok(Some(Filled { weights, numbers }))
+}
+
+/// Put the weights of a model into the window, before step 1, and have the
+/// model look at them there. `None` if there is no window.
+#[inline(never)]
+pub(super) fn copy_model<B: Board>(
+    board: &mut B,
+    model: &dyn Model,
+) -> Result<Option<Filled>, Failure> {
+    let start = board.now();
+    let mut why = None;
+    let weights = Weights::copy_in(board, model, &mut why);
+    if let Some(why) = why {
+        board.say(format_args!("the weights in high memory: {why}"));
+    }
+    let Some(weights) = weights? else {
+        return Ok(None);
+    };
+    let took = board.now().wrapping_sub(start) * 1000 / board.frequency();
+    let (address, bytes) = (weights.piece().address(), model.bytes());
+    board.say(format_args!(
+        "{bytes} bytes of the model's weights in high memory, from {address:#x} on: written in \
+         the kernel's order, and each found at its place, in {took} ms"
+    ));
+    let numbers = None;
     Ok(Some(Filled { weights, numbers }))
 }
 
@@ -356,7 +402,11 @@ pub(super) struct Matrix {
     /// The numbers of [`Self::inputs`], one vector after the other.
     own: Vec<f32>,
     /// Which vector is at each place for one, none before the first.
-    copies: [Option<usize>; COPIES],
+    copies: [Option<Copied>; COPIES],
+    /// Step 10: the bits of the last vector of a model at each of these places,
+    /// one after the other, and how many there were.
+    vectors: Vec<u32>,
+    given: usize,
     /// What was asked for last at each place.
     places: [Option<Task>; PLACES],
     begun: usize,
@@ -418,6 +468,8 @@ impl Matrix {
             tile: None,
             own,
             copies: [None; COPIES],
+            vectors: Vec::new(),
+            given: 0,
             places: [None; PLACES],
             begun: 0,
         }))
@@ -433,10 +485,8 @@ impl Matrix {
         between: impl FnMut(),
     ) -> Result<(), &'static str> {
         let piece = filled.weights.piece();
-        if !piece
-            .length()
-            .is_multiple_of(self.tile().weight_bytes() as u64)
-        {
+        let tile = self.tile().weight_bytes() as u64;
+        if filled.numbers.is_some() && !piece.length().is_multiple_of(tile) {
             return Err("a window that is not a whole number of tiles");
         }
         tables.map_long(piece, regs::WINDOW_PLACE, Rights::READ, between)?;
@@ -466,11 +516,11 @@ impl Matrix {
         self.window.as_ref().map(|filled| &filled.weights)
     }
 
-    /// Launches of this case. In case 2 the minute says how many there are.
+    /// Launches of this case. In case 2 the minute says how many there are, and in
+    /// step 10 the model.
     pub fn planned(&self) -> usize {
         match self.case {
-            Case::Products => PRODUCTS,
-            Case::Minute => self.begun.max(PRODUCTS),
+            Case::Products | Case::Minute => self.begun.max(PRODUCTS),
             Case::Window => 1 + self.tiles(),
         }
     }
@@ -504,6 +554,7 @@ impl Matrix {
         match from {
             Source::Region(number) => self.shape(number),
             Source::Tile(_) => self.tile(),
+            Source::Model(_, shape) => shape,
         }
     }
 
@@ -512,7 +563,7 @@ impl Matrix {
         match from {
             Source::Region(number) => self.answers.get(number)?.get(row)?.get(vector),
             Source::Tile(tile) if self.tile == Some((tile, vector)) => self.of_tile.get(row),
-            Source::Tile(_) => None,
+            Source::Tile(_) | Source::Model(..) => None,
         }
     }
 
@@ -597,6 +648,7 @@ impl Matrix {
         }
         let numbers = window
             .numbers
+            .ok_or("these weights are no formula's")?
             .weights_from(tile * (shape.weight_bytes() / 8));
         let input = self.own.get(vector * LONGEST..).unwrap_or_default();
         for row in there..rows.min(there + ROWS_AT_ONCE) {
@@ -609,7 +661,7 @@ impl Matrix {
     /// Write a vector to a place for one, whatever was there. The GPU does
     /// nothing meanwhile, or nobody could prepare a launch.
     fn copy(&mut self, copy: usize, vector: usize, clean: &mut impl FnMut(Ours)) -> Option<()> {
-        *self.copies.get_mut(copy)? = Some(vector);
+        *self.copies.get_mut(copy)? = Some(Copied::Own(vector));
         let start = (VECTORS + copy) * VECTOR_BYTES;
         let numbers = self.own.get(vector * LONGEST..)?.iter().take(LONGEST);
         for (at, number) in (start..).step_by(4).zip(numbers) {
@@ -639,6 +691,19 @@ impl Matrix {
             self.copy(copy, task.vector, &mut clean)
                 .ok_or(Wrong::Asked("no place for its vector"))?;
         }
+        self.cover(place)?;
+        for (row, at) in (start..).step_by(4).take(rows).enumerate() {
+            let answer = self.answer(task.from, task.vector, row).ok_or(NO_PLACE)?;
+            let wanted = answer.result.to_bits();
+            self.results.put(at, !wanted).ok_or(NO_PLACE)?;
+        }
+        let input = task.copy.map_or(task.vector, |copy| VECTORS + copy);
+        self.launch(task, place, input, vector, channel, clean)
+    }
+
+    /// The memory around the results of the next launch, and of what an earlier
+    /// one has left there.
+    fn cover(&mut self, place: usize) -> Result<(), Wrong> {
         let bytes = place * PLACE_BYTES..(place + 1) * PLACE_BYTES;
         // Also what a larger result has left behind the end of this one.
         for at in (bytes.start..bytes.end).step_by(8) {
@@ -648,23 +713,146 @@ impl Matrix {
                 .try_for_each(|(at, word)| self.results.put(at, word));
             put.ok_or(NO_PLACE)?;
         }
-        for (row, at) in (start..).step_by(4).take(rows).enumerate() {
-            let answer = self.answer(task.from, task.vector, row).ok_or(NO_PLACE)?;
-            let wanted = answer.result.to_bits();
-            self.results.put(at, !wanted).ok_or(NO_PLACE)?;
+        Ok(())
+    }
+
+    /// The same for weights of the model and a vector that it gives. The vectors
+    /// of four launches in a row have places of their own.
+    pub fn prepare_given(
+        &mut self,
+        (from, shape): (usize, Shape),
+        input: &[f32],
+        vector: &mut Vector,
+        channel: &mut CheckedChannel,
+        mut clean: impl FnMut(Ours),
+    ) -> Result<Ready, Wrong> {
+        let end = from as u64 + shape.weight_bytes() as u64;
+        let window = self.window().map_or(0, |weights| weights.piece().length());
+        if shape.rows == 0
+            || shape.rows > MOST_ROWS
+            || shape.cols as usize > LONGEST
+            || input.len() != shape.cols as usize
+            || end > window
+        {
+            return Err(Wrong::Asked("no such part of the model's weights"));
         }
-        clean(
-            self.results
-                .part(bytes.start, PLACE_BYTES)
-                .ok_or(NO_PLACE)?,
-        );
+        let copy = self.given % COPIES;
+        if self.vectors.is_empty() {
+            let all = COPIES * LONGEST;
+            let reserved = self.vectors.try_reserve_exact(all);
+            reserved.map_err(|_| Wrong::Asked(NONE))?;
+            self.vectors.resize(all, 0);
+        }
+        // All of the place, with zeros behind the vector: then a look at all
+        // memory knows what must be there.
+        let start = (VECTORS + copy) * VECTOR_BYTES;
+        let known = self.vectors[copy * LONGEST..][..LONGEST].iter_mut();
+        let bits = input.iter().map(|x| x.to_bits());
+        let bits = bits.chain(core::iter::repeat(0));
+        for ((at, known), bits) in (start..).step_by(4).zip(known).zip(bits) {
+            *known = bits;
+            self.inputs.put(at, bits).ok_or(NO_PLACE)?;
+        }
+        clean(self.inputs.part(start, VECTOR_BYTES).ok_or(NO_PLACE)?);
+        self.copies[copy] = Some(Copied::Given);
+        self.given += 1;
+
+        let place = self.begun % PLACES;
+        self.cover(place)?;
+        for row in 0..shape.rows as usize {
+            let bits = self.unwritten(place, row);
+            let put = self.results.put(result_of(place) + row * 4, bits);
+            put.ok_or(NO_PLACE)?;
+        }
+        let task = Task {
+            from: Source::Model(from, shape),
+            vector: 0,
+            copy: Some(copy),
+        };
+        self.launch(task, place, VECTORS + copy, vector, channel, clean)
+    }
+
+    /// What is where a result of a model's product comes, before the launch.
+    fn unwritten(&self, place: usize, row: usize) -> u32 {
+        let long = self
+            .contents
+            .long(What::Bands, result_of(place) + row / 2 * 8);
+        let word = (long >> (row % 2 * 32)) as u32;
+        word & regs::UNWRITTEN_BITS | regs::UNWRITTEN_BASE
+    }
+
+    /// The first results at a place, for the model. All rows must have one, and
+    /// each must be a number. Clean and invalidate before.
+    pub fn given(&self, place: usize, output: &mut [f32]) -> Result<(), Wrong> {
+        let (_, shape) = self.task(place)?;
+        let rows = shape.rows as usize;
+        if output.len() > rows {
+            return Err(Wrong::Asked("more results than rows"));
+        }
+        let (mut missing, mut first, mut no_number) = (0, 0, None);
+        for row in 0..rows {
+            let found = self.found(place, row);
+            if found == self.unwritten(place, row) {
+                first = if missing == 0 { row } else { first };
+                missing += 1;
+            } else if !f32::from_bits(found).is_finite() {
+                no_number = no_number.or(Some((row, found)));
+            }
+            if let Some(result) = output.get_mut(row) {
+                *result = f32::from_bits(found);
+            }
+        }
+        match no_number {
+            _ if missing == rows => Err(Wrong::Nothing),
+            _ if missing > 0 => Err(Wrong::Unwritten([missing, rows, first])),
+            Some((row, found)) => Err(Wrong::NoNumber(row, found)),
+            None => Ok(()),
+        }
+    }
+
+    /// The same once more, after the chip had more time.
+    pub fn given_again(&self, place: usize, mut clean: impl FnMut(Ours)) -> Result<(), Wrong> {
+        let part = self.results.part(place * PLACE_BYTES, PLACE_BYTES);
+        clean(part.ok_or(NO_PLACE)?);
+        self.given(place, &mut [])
+    }
+
+    /// For the report: the last launch, if it was one for a model. The first byte
+    /// of its weights in the copy, its shape, and the place of its vector.
+    pub fn last_given(&self) -> Option<(usize, Shape, usize)> {
+        let place = self.begun.checked_sub(1)? % PLACES;
+        match self.places[place]? {
+            Task {
+                from: Source::Model(at, shape),
+                copy: Some(copy),
+                ..
+            } => Some((at, shape, copy)),
+            _ => None,
+        }
+    }
+
+    /// Everything of a launch but its numbers, which are there.
+    fn launch(
+        &mut self,
+        task: Task,
+        place: usize,
+        input: usize,
+        vector: &mut Vector,
+        channel: &mut CheckedChannel,
+        mut clean: impl FnMut(Ours),
+    ) -> Result<Ready, Wrong> {
+        let shape = self.shape_of(task.from);
+        let start = result_of(place);
+        let part = self.results.part(place * PLACE_BYTES, PLACE_BYTES);
+        clean(part.ok_or(NO_PLACE)?);
         self.places[place] = Some(task);
         self.begun += 1;
 
-        let input = VECTOR_BYTES * task.copy.map_or(task.vector, |copy| VECTORS + copy);
+        let input = VECTOR_BYTES * input;
         let weights = match task.from {
             Source::Region(_) => regs::WEIGHTS_PLACE,
             Source::Tile(tile) => regs::WINDOW_PLACE + (tile * shape.weight_bytes()) as u64,
+            Source::Model(at, _) => regs::WINDOW_PLACE + at as u64,
         };
         let arguments = [
             Argument::Input {
@@ -826,7 +1014,13 @@ impl Matrix {
             let part = start..start + VECTOR_BYTES;
             let change = match vector {
                 None => self.contents.difference(&view, What::Bands, part),
-                Some(vector) => {
+                Some(Copied::Given) => {
+                    let known = self.vectors.get(copy * LONGEST..).unwrap_or_default();
+                    let mut both = part.step_by(4).zip(known);
+                    both.find(|(at, bits)| view.word(*at) != Some(**bits))
+                        .map(|(at, _)| at)
+                }
+                Some(Copied::Own(vector)) => {
                     let numbers = self.own.get(vector * LONGEST..).unwrap_or_default();
                     let mut both = part.step_by(4).zip(numbers);
                     both.find(|(at, number)| view.word(*at) != Some(number.to_bits()))

@@ -4,12 +4,13 @@
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
 //! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`, step 6 in
-//! `copy.rs`, step 7 in `compute.rs`, and steps 8 and 9, on the same channel, in
-//! `vector_run.rs` and `matrix_run.rs`.
+//! `copy.rs`, step 7 in `compute.rs`, and steps 8 to 10, on the same channel, in
+//! `vector_run.rs`, `matrix_run.rs` and `answer_run.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
 
+use alloc::boxed::Box;
 use core::fmt;
 
 use smallaios_kernel::fdt::Fdt;
@@ -21,6 +22,7 @@ use super::access::{Powered, Registers, Window};
 use super::acr::{self, Loaded};
 use super::acr_files;
 use super::acr_walk::{Bounds, Wrong};
+use super::answer::Model;
 use super::channel_walk;
 use super::compute;
 use super::context_lists;
@@ -40,13 +42,16 @@ use super::regs::{self, Register};
 use super::vector;
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 9;
+pub const LAST_STEP: u32 = 10;
 /// The one that copies. It needs a [`Choice`].
 pub const COPY_STEP: u32 = 6;
 /// The one that makes the first context. All after it need our kernels.
 pub const CONTEXT_STEP: u32 = 7;
 /// The first one with kernels. The one after it needs one more kernel.
 pub const KERNEL_STEP: u32 = 8;
+/// The one in which a model answers. It needs the kernel of the one before, and
+/// memory for weights.
+pub const ANSWER_STEP: u32 = 10;
 
 /// The first one that runs signed firmware.
 const FIRST_SIGNED_STEP: u32 = 4;
@@ -113,12 +118,20 @@ pub trait Board {
     /// limit of 8 or more.
     fn kernels(&self) -> Option<Image<'static>>;
     /// Which case of step 9 the person at the board wants. Asked only with a
-    /// limit of 9.
+    /// limit of 9 or more.
     fn matrix_case(&self) -> matrix::Case {
         matrix::Case::Products
     }
-    /// The window with weights, if the case needs it and it is there.
+    /// The window with weights, if the case or step 10 needs it and it is there.
     fn window(&mut self) -> Option<&mut region::Window> {
+        None
+    }
+    /// Bytes of the weights of the model that [`Board::model`] would give.
+    fn model_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// A model that has answered on the CPU, for step 10. It is given once.
+    fn model(&mut self) -> Option<Box<dyn Model>> {
         None
     }
     /// How long case 2 of step 9 goes on. A test may say less.
@@ -321,8 +334,11 @@ pub enum Failure {
     /// The window with weights, before step 1: from which address on memory does
     /// not hold what was written.
     Weights(u64),
-    /// Steps 8 and 9: which launch, counted from 1, and what is wrong with it.
+    /// Steps 8 to 10: which launch, counted from 1, and what is wrong with it.
     Launch(u32, vector::Wrong),
+    /// Step 10: what is wrong with the model's weights, a product that the CPU
+    /// has compared, or the answer.
+    Answer(&'static str),
 }
 
 impl fmt::Display for Failure {
@@ -719,6 +735,7 @@ impl fmt::Display for Failure {
                  {address:#x} on"
             ),
             Self::Launch(number, why) => write!(f, "launch {number}: {why}"),
+            Self::Answer(why) => write!(f, "the model: {why}"),
         }
     }
 }
@@ -961,6 +978,14 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
         } else if board.matrix_case() == matrix::Case::Window && board.window().is_none() {
             board.say(format_args!("{NO_WINDOW}"));
             limit = KERNEL_STEP;
+        } else if limit >= ANSWER_STEP {
+            if let Err(why) = may_answer(board) {
+                board.say(format_args!(
+                    "NOTE: step 10 {why}. Nothing beyond step {} is done",
+                    ANSWER_STEP - 1
+                ));
+                limit = ANSWER_STEP - 1;
+            }
         }
     }
     let running = match go_through(board, limit) {
@@ -988,6 +1013,23 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
 
 const NO_WINDOW: &str = "NOTE: case 3 of step 9 needs memory for the weights, and there is none. \
                          Nothing beyond step 8 is done";
+
+/// Why there can be no step 10.
+fn may_answer<B: Board>(board: &mut B) -> Result<(), &'static str> {
+    if board.matrix_case() != matrix::Case::Products {
+        return Err("goes only with case 1 of step 9");
+    }
+    let bytes = board.model_bytes();
+    let bytes = bytes.ok_or("needs a model that has answered on the CPU, and there is none")?;
+    let window = board.window().map(|window| window.weights_length());
+    match window {
+        None => Err("needs high memory for the weights, and there is none"),
+        Some(length) if length < bytes as u64 => {
+            Err("needs more high memory for the weights than there is")
+        }
+        Some(_) => Ok(()),
+    }
+}
 
 /// The steps alone: none after one that failed, and a look at the guard bands
 /// after each. Returns the GPU if programs run on it now.
@@ -1020,9 +1062,31 @@ pub(super) fn go_through<B: Board>(
             limit = KERNEL_STEP;
         }
     }
+    let mut model = None;
+    if limit >= ANSWER_STEP {
+        model = board.model();
+        let copied = match &model {
+            Some(model) => matrix::copy_model(board, model.as_ref()),
+            None => Ok(None),
+        };
+        weights = match copied {
+            Ok(weights) => weights,
+            Err(why) => {
+                board.say(format_args!(
+                    "No GPU step is done: {why}. The board runs on"
+                ));
+                return Err(End::RunOn);
+            }
+        };
+        if weights.is_none() {
+            // `run` has asked for both.
+            model = None;
+            limit = ANSWER_STEP - 1;
+        }
+    }
     let mut done = 0;
     while done < limit {
-        // Step 7 goes on to steps 8 and 9, whose kernels run on its channel.
+        // Step 7 goes on to steps 8 to 10, whose kernels run on its channel.
         let mut step = done + 1;
         let run_on = |why| (why, End::RunOn);
         let result = match (step, core::mem::replace(&mut gpu, Gpu::Untouched)) {
@@ -1044,7 +1108,8 @@ pub(super) fn go_through<B: Board>(
                 copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
             }
             (_, Gpu::Running(running)) => {
-                compute::compute(board, running, kernels, weights.take(), limit, &mut step)
+                let given = (weights.take(), model.take());
+                compute::compute(board, running, kernels, given, limit, &mut step)
                     .map(|running| gpu = Gpu::Running(running))
             }
         };

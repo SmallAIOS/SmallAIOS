@@ -434,15 +434,9 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(())
     }
 
-    /// After a part: the error words, all memory, and how long it took. `first`
-    /// is its first launch.
+    /// The error words, and all memory of the channel and the launches.
     #[inline(never)]
-    pub(super) fn after_part(
-        &mut self,
-        name: &str,
-        times: &Times,
-        first: usize,
-    ) -> Result<(), Failure> {
+    pub(super) fn look_after_part(&mut self) -> Result<(), Failure> {
         self.serve()?;
         self.tell_whether_idle("the last mark")?;
         self.judge_sm_words()?;
@@ -452,6 +446,19 @@ impl<B: Board> Step<'_, '_, B> {
         let notes = self.look_at_channel_and_launches()?;
         self.serve()?;
         self.tell_notes(notes);
+        Ok(())
+    }
+
+    /// After a part: the error words, all memory, and how long it took. `first`
+    /// is its first launch.
+    #[inline(never)]
+    pub(super) fn after_part(
+        &mut self,
+        name: &str,
+        times: &Times,
+        first: usize,
+    ) -> Result<(), Failure> {
+        self.look_after_part()?;
         let Times {
             least, most, count, ..
         } = *times;
@@ -650,6 +657,7 @@ impl<B: Board> Step<'_, '_, B> {
         if self.reached == Reached::Minute {
             self.tell_place(launch);
         }
+        let is_given = self.tell_given(launch);
         if !is_rung {
             self.going.tell(format_args!(
                 "its doorbell was not rung, so there can be neither mark nor results"
@@ -671,6 +679,12 @@ impl<B: Board> Step<'_, '_, B> {
                     "wanted {e:#010x} {f:#010x} {g:#010x} {h:#010x}, and before the launch it was \
                      {:#010x} {:#010x} {:#010x} {:#010x}",
                     !e, !f, !g, !h
+                )),
+                None if is_given => self.going.tell(format_args!(
+                    "nobody has worked them out on the CPU here. Before the launch each was no \
+                     number, {:#010x} to {:#010x}",
+                    regs::UNWRITTEN_BASE,
+                    regs::UNWRITTEN_BASE | regs::UNWRITTEN_BITS
                 )),
                 None => self.going.tell(format_args!(
                     "the CPU's answers for it are no longer kept: it was compared and right"
@@ -703,9 +717,10 @@ pub(super) fn first_and_second(
 ) -> Result<(), Wrong> {
     match (first, second) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(Wrong::Results(_, at, ..) | Wrong::Rows([.., at], ..)), Ok(())) => {
-            Err(Wrong::TooEarly(at))
-        }
+        (
+            Err(Wrong::Results(_, at, ..) | Wrong::Rows([.., at], ..) | Wrong::Unwritten([.., at])),
+            Ok(()),
+        ) => Err(Wrong::TooEarly(at)),
         (Err(_), Ok(())) => Err(Wrong::TooEarly(0)),
         (Ok(()), Err(Wrong::Results(_, at, ..))) => Err(Wrong::ChangedLater(at)),
         (Ok(()), Err(_)) => Err(Wrong::ChangedLater(0)),

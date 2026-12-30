@@ -35,6 +35,7 @@ use smallaios_kernel::work_gate::Reason;
 
 use super::access::{Powered, Registers};
 use super::acr_simulator::Gsp;
+use super::answer::Model;
 use super::context_simulator::Engine;
 use super::copy::Choice;
 use super::copy_simulator::{Copy, DEVICES, ENGINES};
@@ -734,6 +735,7 @@ pub struct Orin {
     pub region: Option<Region>,
     pub high: Option<High>,
     pub window: Option<WeightWindow>,
+    pub model: Option<Box<dyn Model>>,
     /// Which case of step 9, and how long case 2 goes on.
     pub case: Case,
     pub matrix_seconds: u64,
@@ -859,6 +861,7 @@ impl Orin {
             .to_vec(),
             region: None,
             window: None,
+            model: None,
             case: Case::Products,
             matrix_seconds: 60,
             high: None,
@@ -1068,6 +1071,14 @@ impl Board for Orin {
 
     fn window(&mut self) -> Option<&mut WeightWindow> {
         self.window.as_mut()
+    }
+
+    fn model_bytes(&self) -> Option<usize> {
+        self.model.as_ref().map(|model| model.bytes())
+    }
+
+    fn model(&mut self) -> Option<Box<dyn Model>> {
+        self.model.take()
     }
 
     fn choice(&self) -> Choice {

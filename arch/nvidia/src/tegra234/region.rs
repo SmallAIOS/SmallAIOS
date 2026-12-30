@@ -559,6 +559,11 @@ impl Window {
         self.guards().iter().find_map(changed)
     }
 
+    /// Bytes for weights.
+    pub(super) const fn weights_length(&self) -> u64 {
+        self.length - 2 * HIGH_GUARD
+    }
+
     /// The memory for the weights, for the first caller.
     pub(super) const fn take_weights(&mut self) -> Option<Piece> {
         self.weights.take()

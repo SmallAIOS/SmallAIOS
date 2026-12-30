@@ -21,12 +21,14 @@
 //! from the start, and between the second mark and the stop come the launches
 //! of step 8, see `vector_run.rs`. Without them nothing here is different. A
 //! limit of 9 does the same for step 9, whose launches follow those, see
-//! `matrix_run.rs`.
+//! `matrix_run.rs`, and one of 10 for the answer of a model: `answer_run.rs`.
 
 use alloc::boxed::Box;
 
 use super::access::{answered, MemoryUnit};
 use super::acr::{bring_out, look_for_strays};
+use super::answer::Model;
+use super::answer_run::Answered;
 use super::channel::What;
 use super::channel_run::{self, ChannelMemory, Kind, NO_MEMORY};
 use super::channel_walk;
@@ -85,7 +87,7 @@ pub(super) struct Own {
     /// Memory faults that were there at the first look. None: no answer.
     pub old_faults: Option<u32>,
     pub errors: ErrorWords,
-    /// Which step this is by now, 7 to 9, and which is the last one.
+    /// Which step this is by now, 7 to 10, and which is the last one.
     pub number: u32,
     pub limit: u32,
     /// For step 8: our kernels, until they are in the GPU's memory, that memory,
@@ -104,19 +106,22 @@ pub(super) struct Own {
     pub case: Case,
     pub weights: Option<Filled>,
     pub products: Products,
+    /// For step 10: the model, until it has answered, and what the GPU did for it.
+    pub model: Option<Box<dyn Model>>,
+    pub answered: Answered,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
 }
 
-/// Step 7, and with `kernels` step 8 behind it, and step 9 if `limit` says so.
-/// `number` is the step that has
-/// come to its end, or has failed.
+/// Step 7, and with `kernels` step 8 behind it, step 9 if `limit` says so, and
+/// step 10 if there is a `model`, whose weights are in the window. `number` is the
+/// step that has come to its end, or has failed.
 #[inline(never)]
 pub(super) fn compute<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
     kernels: Option<Image<'static>>,
-    weights: Option<Filled>,
+    (weights, model): (Option<Filled>, Option<Box<dyn Model>>),
     limit: u32,
     number: &mut u32,
 ) -> Result<Running<B::Registers>, (Failure, End)> {
@@ -172,6 +177,8 @@ pub(super) fn compute<B: Board>(
         },
         weights,
         products: Products::NONE,
+        model,
+        answered: Answered::NONE,
         times: [0; 7],
     };
     let mut step = Step::<B>::new(&mut window, &mut pmu, going, Reached::Look, own);
@@ -285,6 +292,10 @@ impl<B: Board> Step<'_, '_, B> {
             if self.own.matrix.is_some() {
                 self.begin_step_9()?;
                 self.run_products(&submitted)?;
+                if let Some(model) = self.own.model.take() {
+                    self.begin_step_10()?;
+                    self.run_answer(&submitted, model)?;
+                }
             }
         }
         self.reached = Reached::Stop;
@@ -533,7 +544,9 @@ impl<B: Board> Step<'_, '_, B> {
         ));
         if self.own.number > 7 {
             self.marks_are_there()?;
-            if self.own.number > 8 {
+            if self.own.number > 9 {
+                self.model_has_answered();
+            } else if self.own.number > 8 {
                 self.products_were_right();
             } else {
                 self.kernels_have_run();

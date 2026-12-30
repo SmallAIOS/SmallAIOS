@@ -83,6 +83,11 @@ pub enum Wrong {
     /// Step 9: how many results are too far off, how many there are, and which
     /// is the first; what is there, and what the CPU has.
     Rows([usize; 3], u32, u32),
+    /// Step 10: how many rows still have what the CPU had put there, how many
+    /// there are, and the first of them.
+    Unwritten([usize; 3]),
+    /// The first row whose result is infinite or no number, and its bits.
+    NoNumber(usize, u32),
     /// Only a second look has found all of them right: the first one that was
     /// not there before.
     TooEarly(usize),
@@ -124,6 +129,14 @@ impl fmt::Display for Wrong {
                 f,
                 "{count} of {all} results are too far off, first row {first}: {found:#010x}, the \
                  CPU has {wanted:#010x}"
+            ),
+            Self::Unwritten([count, all, first]) => write!(
+                f,
+                "its mark is there, but {count} of {all} rows have no result, first row {first}"
+            ),
+            Self::NoNumber(row, found) => write!(
+                f,
+                "the result of row {row} is infinite or no number: {found:#010x}"
             ),
             Self::TooEarly(first) => write!(
                 f,

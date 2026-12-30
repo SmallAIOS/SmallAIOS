@@ -786,6 +786,11 @@ smallaios_kernel::sourced! {
     WEIGHT_BASE: u64 = 0x3b00_3b00_3b00_3b00;
     FACTOR_BITS: u32 = 0x80ff_ffff;
     FACTOR_BASE: u32 = 0x3f00_0000;
+    /// Step 10: what is where a result comes, before the launch. Of the random
+    /// bits these stay, and the base makes them no number, of a kind that no
+    /// arithmetic gives.
+    UNWRITTEN_BITS: u32 = 0x001f_ffff;
+    UNWRITTEN_BASE: u32 = 0x7fa0_0000;
     /// The mark of launch 1 is this and 1. `write_last` multiplies by the other
     /// in each round.
     LAUNCH_MARKS: u32 = 0x5a08_0000;

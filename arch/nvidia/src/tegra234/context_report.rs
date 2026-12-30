@@ -48,6 +48,9 @@ pub(super) enum Reached {
     Products,
     Minute,
     Window,
+    /// Step 10.
+    Compared,
+    Answer,
     Stop,
     After,
 }
@@ -75,6 +78,8 @@ impl Reached {
             Self::Products => "with the matrix products",
             Self::Minute => "with the minute of matrix products",
             Self::Window => "with the matrix products from high memory",
+            Self::Compared => "with the products of one token of the model, compared",
+            Self::Answer => "with the answer of the model",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
         }
@@ -176,7 +181,8 @@ impl<B: Board> Step<'_, '_, B> {
             match number {
                 7 => "step 7",
                 8 => "step 8",
-                _ => "step 9",
+                9 => "step 9",
+                _ => "step 10",
             },
         );
         if let Some((region, entry)) = self.own.entry {

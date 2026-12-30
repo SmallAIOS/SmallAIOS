@@ -99,6 +99,9 @@ pub(super) struct Step<'a, 'b, B: Board, K: Kind> {
     pub silent: [u32; MOST_SILENT],
     /// Since when every look has found the PMU closed.
     closed_at: Option<u64>,
+    /// Step 10: when somebody looked after the PMU last, and the longest time
+    /// between two looks in microseconds. Nobody measures it before.
+    pub gap: Option<(u64, u64)>,
     /// Errors of the fault buffers that were there before.
     old_faults: u32,
     /// Events of the runlist's second PBDMA that were there before, or were
@@ -139,6 +142,7 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
             memory: None,
             silent: [NOBODY; MOST_SILENT],
             closed_at: None,
+            gap: None,
             old_faults: 0,
             old_second: 0,
             took: [0; 4],
@@ -159,6 +163,10 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
 
     /// Look after the PMU. At least every 100 ms.
     pub fn serve(&mut self) -> Result<(), Failure> {
+        if let Some((last, longest)) = self.gap {
+            let took = self.going.since(last);
+            self.gap = Some((self.going.board.now(), longest.max(took)));
+        }
         let open = self.pmu.attend(self.window, self.going)?;
         if let Some(open) = &open {
             self.closed_at = None;

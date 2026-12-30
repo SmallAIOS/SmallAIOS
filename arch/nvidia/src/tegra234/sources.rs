@@ -249,6 +249,7 @@ fn numbers_are_only_where_they_are_compared() {
         "acr_reference.rs",
         "acr_simulator.rs",
         "acr_tests.rs",
+        "answer_tests.rs",
         "context_lists_tests.rs",
         "context_simulator.rs",
         "context_tests.rs",
@@ -291,8 +292,8 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 52,
-        "access, acr, acr_files, acr_image, acr_walk, buffers, channel, channel_run, channel_walk, commands, \
+        looked_at, 54,
+        "access, acr, acr_files, acr_image, acr_walk, answer, answer_run, buffers, channel, channel_run, channel_walk, commands, \
          compute, context, context_lists, context_report, context_walk, copy, copy_ask, copy_report, copy_stop, devices, falcons, \
          finish, firmware, first_context, floorsweep, image, instance, launch, \
          launch_commands, launch_walk, lines, matrix, matrix_run, mod, netlist, node, \

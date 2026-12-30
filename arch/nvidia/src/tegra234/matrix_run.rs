@@ -29,6 +29,7 @@ use super::compute::Step;
 use super::context_report::Reached;
 use super::finish::finish;
 use super::launch::{entry_of, place_of};
+use super::launch_walk::CheckedLaunch;
 use super::matrix::{Case, Detail, Shape, Source, Task, COPIES};
 use super::matrix::{EACH, LARGEST, PRODUCTS, SHAPES, VECTORS};
 use super::programs::check_clocks;
@@ -57,7 +58,7 @@ pub(super) const ROUND: usize = LAYERS * OF_LAYER.len() + HEAD_PARTS;
 /// number are far from used up, and 120,000 say all that there is to say.
 const MOST_OF_MINUTE: usize = 120_000;
 /// Between two looks at all memory in the minute.
-const LOOK_EVERY_US: u64 = 5_000_000;
+pub(super) const LOOK_EVERY_US: u64 = 5_000_000;
 
 /// Which shape launch `number` of a round has.
 pub(super) const fn shape_in_round(number: usize) -> usize {
@@ -99,7 +100,7 @@ impl Products {
 }
 
 /// Hundredths of 1 GB/s. Bytes in a microsecond are millions in a second.
-const fn speed(bytes: u64, microseconds: u64) -> u64 {
+pub(super) const fn speed(bytes: u64, microseconds: u64) -> u64 {
     let time = if microseconds == 0 { 1 } else { microseconds };
     bytes / 10 / time
 }
@@ -546,23 +547,7 @@ impl<B: Board> Step<'_, '_, B> {
         let board = &mut *self.going.board;
         let clean = |piece| board.clean_and_invalidate(piece);
         let ready = matrix.prepare(task, vector, memory, clean).map_err(wrong)?;
-        self.going.check()?;
-        self.going.board.may_begin().map_err(Failure::NotAccepted)?;
-        // Before the doorbell, so that no kernel looks faster than it is.
-        let rung = self.going.board.now();
-        self.start(submitted, &ready.launch)?;
-
-        let mut hands = OnTheWindow {
-            step: self,
-            launch,
-            rung,
-            round: ROUND_US,
-            took: 0,
-        };
-        let finished = finish(&mut hands, ready.launch)?;
-        let took = hands.took;
-        let vector = self.own.vector.as_mut().ok_or(NO_MEMORY)?;
-        vector.ended(finished.into_idle());
+        let took = self.ring_and_finish(submitted, launch, ready.launch)?;
 
         let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
         let result = matrix.compare(ready.place);
@@ -594,6 +579,35 @@ impl<B: Board> Step<'_, '_, B> {
         // A fault that left the results alone.
         self.trouble()?;
         self.own.products.right += 1;
+        Ok(took)
+    }
+
+    /// Start a launch, the one with this number counted from 0, and wait until
+    /// its results are in memory. Returns the microseconds until its mark was
+    /// seen.
+    pub(super) fn ring_and_finish(
+        &mut self,
+        submitted: &Submitted,
+        launch: usize,
+        checked: CheckedLaunch<'static>,
+    ) -> Result<u64, Failure> {
+        self.going.check()?;
+        self.going.board.may_begin().map_err(Failure::NotAccepted)?;
+        // Before the doorbell, so that no kernel looks faster than it is.
+        let rung = self.going.board.now();
+        self.start(submitted, &checked)?;
+
+        let mut hands = OnTheWindow {
+            step: self,
+            launch,
+            rung,
+            round: ROUND_US,
+            took: 0,
+        };
+        let finished = finish(&mut hands, checked)?;
+        let took = hands.took;
+        let vector = self.own.vector.as_mut().ok_or(NO_MEMORY)?;
+        vector.ended(finished.into_idle());
         Ok(took)
     }
 
