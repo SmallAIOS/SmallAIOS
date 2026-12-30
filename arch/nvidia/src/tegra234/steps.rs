@@ -118,13 +118,9 @@ pub trait Board {
     fn kernels(&self) -> Option<Image<'static>>;
     /// Which case of step 9 the person at the board wants. Asked only with a
     /// limit of 9 or more.
-    fn matrix_case(&self) -> matrix::Case {
-        matrix::Case::Products
-    }
+    fn matrix_case(&self) -> matrix::Case;
     /// The window with weights, if the case or step 10 needs it and it is there.
-    fn window(&mut self) -> Option<&mut region::Window> {
-        None
-    }
+    fn window(&mut self) -> Option<&mut region::Window>;
     /// Bytes of the weights of the model that [`Board::model`] would give.
     fn model_bytes(&self) -> Option<usize> {
         None
@@ -133,15 +129,12 @@ pub trait Board {
     fn model(&mut self) -> Option<&'static mut dyn Model> {
         None
     }
-    /// How long case 2 of step 9 goes on. A test may say less.
-    fn matrix_seconds(&self) -> u64 {
-        60
-    }
-    /// The most rows of a matrix in step 9. A test may take fewer: a multiple
-    /// of 128.
-    fn most_rows(&self) -> u32 {
-        matrix::MOST_ROWS
-    }
+    /// How long case 2 of step 9 goes on: [`matrix::MINUTE_SECONDS`]. A test may
+    /// say less.
+    fn matrix_seconds(&self) -> u64;
+    /// The most rows of a matrix in step 9: [`matrix::MOST_ROWS`]. A test may take
+    /// fewer: a multiple of 128.
+    fn most_rows(&self) -> u32;
     /// A counter that always runs, and its counts per second.
     fn now(&mut self) -> u64;
     fn frequency(&self) -> u64;

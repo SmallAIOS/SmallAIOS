@@ -234,9 +234,19 @@ impl Board for Orin {
     type Registers = hardware::Gpu;
     #[cfg(feature = "cooling-test")]
     const WATCH_SECONDS: u64 = crate::gpu_test::WATCH_SECONDS;
+
+    #[cfg(not(feature = "cooling-test"))]
+    fn most_rows(&self) -> u32 {
+        matrix::MOST_ROWS
+    }
     #[cfg(feature = "cooling-test")]
     fn most_rows(&self) -> u32 {
         crate::gpu_test_launch::most_rows(self.matrix_case())
+    }
+
+    #[cfg(not(feature = "cooling-test"))]
+    fn matrix_seconds(&self) -> u64 {
+        matrix::MINUTE_SECONDS
     }
     #[cfg(feature = "cooling-test")]
     fn matrix_seconds(&self) -> u64 {

@@ -78,7 +78,9 @@ pub(super) const TILE: Shape = shape(7680, 1024);
 /// The most rows of a matrix on a real board, which makes none smaller. Tests
 /// of the real sizes use this and no number of their own: on 2026-12-30 it was
 /// 6272, those tests said 7680, and only the board found out.
-pub(super) const MOST_ROWS: u32 = TILE.rows;
+pub const MOST_ROWS: u32 = TILE.rows;
+/// How long case 2 goes on.
+pub const MINUTE_SECONDS: u64 = 60;
 const _: () = {
     let mut number = 0;
     while number < SHAPES.len() {
