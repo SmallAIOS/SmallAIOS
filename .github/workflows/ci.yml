@@ -801,6 +801,11 @@ jobs:
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features cooling-test,orin-gpu,boot-screen,model-files $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,orin-gpu,boot-screen,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu-llm.efi
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -879,7 +884,7 @@ jobs:
       # orin-ga10b-compute-v1
       - name: First look at the GPU, and getting ready for its firmware, with one failure per boot
         if: success() || failure()
-        run: scripts/test-orin-gpu.sh build/gpu.efi gpu-logs
+        run: scripts/test-orin-gpu.sh build/gpu.efi gpu-logs build/gpu-llm.efi
       - name: Show the logs of a failed GPU test
         if: failure()
         run: tail -n 40 gpu-logs/*.log
@@ -954,6 +959,10 @@ jobs:
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi \
             --no-default-features --features tegra234,boot-screen,orin-gpu $BUILD_STD
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-gpu,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
 

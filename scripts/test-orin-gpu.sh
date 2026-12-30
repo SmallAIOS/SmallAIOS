@@ -4,15 +4,17 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 9, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 10, with stand-ins for NVIDIA's
 # firmware files and for our compiled kernels). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
 #
-# Usage: test-orin-gpu.sh <smallaios-uefi-virt-test.efi> [log directory]
+# Usage: test-orin-gpu.sh <smallaios-uefi-virt-test.efi> [log directory] [the same with a language model]
 #
 # The image must be built with `--features
-# cooling-test,orin-gpu,boot-screen,model-files`. What goes
+# cooling-test,orin-gpu,boot-screen,model-files`, and the other one with `llm`
+# instead of the last of these. Without the second there are no boots of step
+# 10, in which the tiny Granite model of onnx-rt/tests/fixtures answers. What goes
 # wrong is chosen by flags in the device tree, see arch/aarch64/src/gpu_test.rs.
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
 # JOBS boots at a time (default: half the processors). Each takes up to a minute.
@@ -22,8 +24,12 @@ set -uo pipefail
 [ $# -ge 1 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
 efi=$1
 logs=${2:-gpu-logs}
+with_model=${3:-}
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
-[ -f "$efi" ] || { echo "FAIL: no $efi"; exit 1; }
+tiny=$(dirname "$0")/../onnx-rt/tests/fixtures/granite-tiny
+for file in "$efi" ${with_model:+"$with_model" "$tiny/model.safetensors"}; do
+    [ -f "$file" ] || { echo "FAIL: no $file"; exit 1; }
+done
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -278,13 +284,25 @@ old = KERNELS[:2] + KERNELS[3:]
 write("old", image(old), old)
 PY
 
+# The image and the files of the tiny language model.
+if [ -n "$with_model" ]; then
+    cp "$img" "$work/answers.img"
+    mcopy -o -i "$work/answers.img" "$with_model" ::/EFI/BOOT/BOOTAA64.EFI
+    mkdir "$work/tiny"
+    cp "$tiny"/{config.json,tokenizer.json,model.safetensors} "$work/tiny/"
+    (cd "$work/tiny" && sha256sum * > "$work/sums"; mv "$work/sums" SHA256SUMS)
+    mcopy -s -i "$work/answers.img" "$work/tiny" ::/model
+fi
+
 good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0 0x1000000 0x0 0x18000000 0x0 0x1000000>; };'
 
 # boot <name> <content of the step file, "none" or "directory">
 #      <GPU node, "good" or "none"> <flags[:temperatures]>
 #      <pattern that ends the run> [seconds to go on after it, default 3]
 # With variables: fw=<which firmware directory>, kernels=<which of our
-# compiled kernels>, memory=<size>, model=yes,
+# compiled kernels>, memory=<size>, model=yes, answers=yes for the image and the
+# files of the tiny language model, answers=nothing for the image only,
+# prompt=<content of prompt.txt beside that model>,
 # screen=yes, copy=, launch=, probe= and matrix=<content of copy.txt, launch.txt,
 # probe.txt and matrix.txt>.
 boot() {
@@ -301,7 +319,16 @@ boot() {
         "$node" "${flags//,/\", \"}" "${temperatures//,/\", \"}" >> "$d/test.dts"
     dtc -q -I dts -O dtb "$d/test.dts" > "$d/test.dtb" || fail "$name" "bad device tree"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
-    cp "$img" "$d/img"
+    case ${answers:-} in
+        '')  cp "$img" "$d/img" ;;
+        yes) cp "$work/answers.img" "$d/img"
+             if [ -n "${prompt:-}" ]; then
+                 printf '%s' "$prompt" > "$d/prompt.txt"
+                 mcopy -i "$d/img" "$d/prompt.txt" ::/model/prompt.txt
+             fi ;;
+        *)   cp "$img" "$d/img"
+             mcopy -o -i "$d/img" "$with_model" ::/EFI/BOOT/BOOTAA64.EFI ;;
+    esac
     case $step in
         none) ;;
         directory) mmd -i "$d/img" ::/gpu ::/gpu/step.txt ;;
@@ -414,7 +441,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run ten           '10'       good none "$beat"
+run eleven        '11'       good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -529,6 +556,25 @@ done
 for what in wrong-row old-input late-result no-results beside hang hot; do
     fw=acr kernels=good run matrix-$what "$nines" good gpu-matrix@$what "$forever"
 done
+# Step 10: the tiny language model answers on the CPU, and then with the GPU. An
+# image without one, or without what else the step needs, ends with step 9.
+tens='10\r\n'
+fw=acr kernels=good memory=10G run answer-no-llm "$tens" good none "$cut_now"
+answers() { # <name> <step file> <flags> <pattern that ends the run> [seconds]
+    fw=acr kernels=good answers=${answers:-yes} memory=${memory:-10G} run "answer-$1" "$2" good "$3" "$4" ${5:-}
+}
+if [ -n "$with_model" ]; then
+    answers good           "$tens" llm-tiny "$cut_now" 14
+    answers bits-only      "$tens" llm-tiny,gpu-answer@bits-only "$cut_now"
+    answers not-asked      "$nines" llm-tiny "$cut_now"
+    prompt=other answers other-prompt "$tens" llm-tiny "$cut_now"
+    answers=nothing answers no-model "$tens" llm-tiny "$cut_now"
+    memory=3G answers no-window "$tens" llm-tiny "$cut_now"
+    matrix=2 answers case-2 "$tens" llm-tiny "$cut_now"
+    for what in wrong-row old-input hang hot no-results late-result beside no-row no-number weights wrong-word; do
+        answers $what      "$tens" llm-tiny,gpu-answer@$what "$forever"
+    done
+fi
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -538,7 +584,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 9: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 10: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -604,7 +650,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect ten         'it says 10, and this image knows steps up to 9: step limit 0' "$beat" "$untouched" "$never"
+expect eleven      'it says 11, and this image knows steps up to 10: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -1126,6 +1172,87 @@ expect matrix-window-weights "${window_start[@]}" 'bits equal to the CPU.s in 45
 expect matrix-window-weights-guard "${window_start[@]}" 'changed a byte at 0x2' 'guard' \
     '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT'
 
+# Step 10.
+no_answer() { # <name> <the last step in the limit> <reason>...
+    local name=$1 of=$2
+    shift 2
+    expect answer-$name 'Step limit 10, from' "$@" 'GPU step 8 of '$of' done. Its channel stays for step 9' \
+        'THE MATRIX PRODUCT IS RIGHT: ' "GPU step 9 of $of done" "${cut_after[@]}" '!GPU step 10|THE MODEL HAS'
+}
+left_out='NOTE: step 10 is left out: step limit 9 instead of 10'
+no_answer no-llm 9 'this kernel has no language model' "$left_out" 'Calling ExitBootServices'
+if [ -n "$with_model" ]; then
+    tokens='[5, 58, 28, 27, 27, 27, 27, 27]'
+    tokens=${tokens//[/\\[}
+    answer_start=('Model in memory: 3 files' 'Step limit 10, from' 'Step 9 will be: case 1, matrix products of made-up numbers'
+        'Weights in high memory: 0x2[89ab][0-9a-f]* to 0x.*, guards included' 'Calling ExitBootServices'
+        "^.llm.  Answer tokens: $tokens" 'answer is the recorded one. For the GPU: 15 weight matrices, 139264 bytes'
+        "139264 bytes of the model's weights in high memory, from 0x2[89ab][0-9a-f]* on: written in the kernel's order, and each found at its place"
+        'GPU step 1 of 10' 'the tables also show the window with weights in high memory, read-only'
+        'THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 41 of 41'
+        'GPU step 9 of 10 done. Its channel stays for step 10 and is taken off after it'
+        'GPU step 10: the model answers' "${next}ring the doorbell for all products of one token of the model")
+    answer_bits=("${answer_start[@]}" "first token's products: 15 of 15 compared, all of them right. BITS EQUAL TO THE CPU'S IN 15 OF 15"
+        "${next}ring the doorbell for the answer")
+    answer_done=("^.llm.  End of the GPU's answer: MaxTokens" "^.llm.  GPU answer tokens: $tokens"
+        'GPU for all matrix products, CPU for the rest: prompt 46 tokens in [0-9]+ ms, .* answer 7 steps in' 'the model used [0-9]+ KiB of its stack'
+        'the channel is off after' 'it has read 497 entries of its ring' 'the weights in high memory are as they were written'
+        'code, constants, inputs and results are as they must be' 'one token, compared: .* in 15 launches' 'the answer: .* in 750 launches'
+        'us between two looks after the PMU'
+        'THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 750 products in 750 launches for the answer, and 15 in 15 for the token compared before. Error words not seen: 0'
+        'ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token'
+        'guard bands unchanged' 'GPU step 10 of 10 done')
+    expect answer-good "${answer_bits[@]}" "${answer_done[@]}" 'Now the GPU is watched for 12 s' \
+        'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
+        "$cut_now" 'heartbeat' 'stopped-by-test' "$never" "$matrix_well|BITS DIFFER|OTHER BITS"
+    expect answer-bits-only "${answer_start[@]}" \
+        "15 of 15 compared, all of them right. BITS EQUAL TO THE CPU'S IN 14 OF 15" \
+        'NOTE: 1 RESULTS HAVE OTHER BITS.* The first one: ' "${answer_done[@]}" "${cut_after[@]}" "$matrix_well"
+    # The same image with the limit of step 9 does what the other one does.
+    expect answer-not-asked "^.llm.  Answer tokens: $tokens" "${matrix_done[@]}" 'GPU step 9 of 9 done' \
+        "${cut_after[@]}" "!GPU step 10|THE MODEL HAS|of the model's weights|For the GPU: "
+    no_answer other-prompt 9 "NOTE: the CPU's answer is not the recorded one" 'NOTE: step 10 needs a model that has answered'
+    no_answer no-model 9 'NOTE: the model has given no answer on the CPU' 'NOTE: step 10 needs a model that has answered'
+    no_answer no-window 9 "high memory for the weights: the window's memory is not high" "$left_out"
+    no_answer case-2 9 'step 10 goes only with case 1 of step 9' "$left_out"
+    answer_fails() { # <name> <reason> <pattern after it>...
+        local name=$1 why=$2
+        shift 2
+        expect answer-$name "Step 10 has failed $why" "$@" "GPU step 10 of 10 FAILED: " "${unknown4[@]}" \
+            '!step 10 of 10 done|CUT THE POWER NOW|THE MODEL HAS ANSWERED'
+    }
+    compared='with the products of one token of the model, compared: '
+    answer='with the answer of the model: '
+    for what in wrong-row old-input; do
+        expect answer-$what "${answer_start[@]}" 'the model has ended early, at or after the matrix model.layers.0.'
+        answer_fails $what "${compared}the model: a product is outside its bound" 'the last launch is number 246 of 246' \
+            ' stopped after' "!$answer|for the answer"
+    done
+    in_answer() { # <name> <reason> <pattern after it>...
+        local name=$1 why=$2
+        shift 2
+        expect answer-$name "${answer_bits[@]}"
+        answer_fails $name "$answer$why" 'the last launch is number 287 of 287' \
+            'for the model: 15 launches of one token, compared, and 29 of the answer have ended well' "$@" \
+            "!GPU answer tokens"
+    }
+    in_answer hang 'launch 287: its mark did not come in 1000 ms' 'NOT stopped after'
+    in_answer hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
+        'NOT stopped after'
+    in_answer no-results 'launch 287: its mark is there, and no result' ' stopped after'
+    in_answer no-row 'launch 287: its mark is there, but 1 of [0-9]+ rows have no result, first row 3' ' stopped after'
+    in_answer late-result 'launch 287: the kernel ended after its report: at the first look number 3 was not there' ' stopped after'
+    in_answer no-number 'launch 287: the result of row 3 is infinite or no number: 0x7fc00000' ' stopped after'
+    in_answer beside 'launch 287: the memory beside the products changed, first at byte 0x' ' stopped after'
+    # Nobody reads those weights, and the looks at them come at the end. The answer
+    # was right, and still the step has failed.
+    expect answer-weights "${answer_bits[@]}" "GPU answer tokens: $tokens" 'a MiB of the weights in high memory changed, first at byte 0x' \
+        "${unknown4[@]}" '!step 10 of 10 done|CUT THE POWER NOW|THE MODEL HAS ANSWERED'
+    # Every product is a number, and only the words say that they are wrong.
+    expect answer-wrong-word "${answer_bits[@]}" "GPU answer tokens: \\[5, " "its answer is not the CPU's, $tokens"
+    answer_fails wrong-word "${answer}the model: " ' stopped after'
+fi
+
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
 # the descriptor that it gave to ACR.
@@ -1214,6 +1341,7 @@ done
 expect context-good 'stack for the GPU steps, KiB: [0-9]+$'
 expect vector-good 'stack for the GPU steps, KiB: [0-9]+$'
 expect matrix-good 'stack for the GPU steps, KiB: [0-9]+$'
+[ -z "$with_model" ] || expect answer-good 'stack for the GPU steps, KiB: [0-9]+$'
 
 # Files and memory that are not used after all are free again.
 usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }
@@ -1224,7 +1352,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good pmu-good copy-good context-good vector-good matrix-good; do
+for name in fw-good high everything acr-good pmu-good copy-good context-good vector-good matrix-good ${with_model:+answer-good}; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -1243,6 +1371,10 @@ for n in ("stack", "tables", "tree"):
     used[n] = (known[n], known[n] + 1)
 mib, at = re.search(r"Initialized: (\d+) MiB at 0x(\w+)", log).groups()
 used["heap"] = (int(at, 16), int(at, 16) + int(mib) * MIB)
+for low, high in re.findall(r"Weights in high memory: 0x(\w+) to 0x(\w+), guards included", log):
+    used["weights"] = (int(low, 16), int(high, 16))
+    others = {n: r for n, r in used.items() if n != "weights" and r[0] < int(high, 16) and int(low, 16) < r[1]}
+    assert not others, others
 files = re.findall(r"^\[\w+\] +(\S+): (\d+) bytes$\n(?:.* of .* MiB\n)*.*checksum right.* at 0x(\w+)$", log, re.M)
 for n, size, at in files:
     used[n] = (int(at, 16), int(at, 16) + int(size))
@@ -1250,7 +1382,7 @@ if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
 assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11, "context-good": 11,
-                      "vector-good": 11, "matrix-good": 11}.get(sys.argv[1], 1), files
+                      "vector-good": 11, "matrix-good": 11, "answer-good": 14}.get(sys.argv[1], 1), files
 for size, at in re.findall(r"Our kernels: (\d+) bytes at 0x(\w+)", log):
     used["kernels"] = (int(at, 16), int(at, 16) + int(size))
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
@@ -1263,4 +1395,5 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 9, $(find "$logs" -name '*.log' | wc -l) boots"
+last=9; [ -z "$with_model" ] || last=10
+echo "PASS: GPU steps 1 to $last, $(find "$logs" -name '*.log' | wc -l) boots"
