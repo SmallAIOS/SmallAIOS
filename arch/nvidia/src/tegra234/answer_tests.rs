@@ -263,6 +263,7 @@ impl Model for MadeUp {
         }
         if !self.does(Mistake::Swallows) {
             self.all(gpu)?;
+            gpu.tell(format_args!("a line of the model at the end of a part"));
         }
         let [compared, answer, checked] = counts;
         let equal =
@@ -392,7 +393,7 @@ fn passed((board, end): &Result9) {
         board,
         "THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: 300 of 300, all within the bound, ",
     );
-    has(board, "The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions, and that is what vouches for them, but for 171 whose results reach no logit. ");
+    has(board, "The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions. That speaks against any fault that changes a logit. A very small one can be rounded away before, and 171 products reach no logit at all. ");
     has(board, "ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token. ");
     has(board, "GPU step 10 of 10 done");
     let chip = board.chip.borrow();
@@ -484,12 +485,18 @@ fn a_model_answers_with_the_gpu() {
         "ring the doorbell for a second pass over the prompt and the answer. The CPU compares each",
         "300 of 300, all within the bound, 300 with the CPU's bits. The largest error is 0.0830 of",
         "before, 3 of 3 have the CPU's bits\n",
-        "reach no logit. No logit is further than 0.000046 from the CPU's",
+        "reach no logit at all. No logit is further than 0.000046 from the CPU's",
         &format!("it has read {get} entries of its ring\nthe weights in high memory are as"),
     ] {
         has(board, line);
     }
     assert!(!text(board).contains("NOTE"), "{all}");
+    // A line takes 27 ms here. Nobody may write two without a look between them.
+    let all = text(board);
+    let line = all.lines().find(|line| line.contains("for itself: "));
+    let line = line.unwrap();
+    let longest = line.split(' ').nth(2).unwrap().parse::<u64>().unwrap();
+    assert!((27_000..54_000).contains(&longest), "{line}");
     // What is known of the answer is on serial before the second pass begins.
     let all = text(board);
     let place = |line| all.find(line).unwrap();

@@ -61,8 +61,8 @@ pub struct Said {
     /// Positions at which the logits of the answer have the bits of the second
     /// pass's.
     pub positions: usize,
-    /// Products of the answer whose results reach none of these logits, so that no
-    /// one vouches for them.
+    /// Products of the answer whose results reach none of these logits, however
+    /// wrong they are.
     pub unseen: usize,
     /// The largest distance of a logit of the answer from the CPU's in this
     /// boot. A wrong product that leaves the words alone shows only here.

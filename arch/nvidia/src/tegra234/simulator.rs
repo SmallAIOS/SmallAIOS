@@ -43,7 +43,7 @@ use super::image::Image;
 use super::matrix::Case;
 use super::pmu_simulator::Pmu;
 use super::region::{High, Ours, Region, Window as WeightWindow};
-use super::steps::{Board, Memory};
+use super::steps::{Board, Memory, WATCH_SECONDS};
 use super::vector_simulator::Program;
 use super::window;
 
@@ -982,6 +982,7 @@ impl Orin {
 
 impl Board for Orin {
     type Registers = Gpu;
+    const WATCH_SECONDS: u64 = WATCH_SECONDS;
 
     fn device_tree(&self) -> Option<Fdt<'_>> {
         Fdt::new(&self.tree)

@@ -141,6 +141,12 @@ pub fn cpu_fails() -> Result<(), smallaios_onnx_rt::llm::DecoderError> {
     Ok(())
 }
 
+/// Whether the logits of the answer's last position get lost.
+#[cfg(feature = "llm")]
+pub fn few_logits() -> bool {
+    wrong_answer("few-logits")
+}
+
 /// The value of some bits, first and last, of a descriptor.
 fn bits(descriptor: u64, first: u64, last: u64) -> u64 {
     (first..=last).rev().fold(0, |value, bit| {

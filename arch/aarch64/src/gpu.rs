@@ -18,7 +18,6 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
-#[cfg(feature = "llm")]
 use smallaios_arch_nvidia::tegra234::answer::Model;
 use smallaios_arch_nvidia::tegra234::image::Image;
 use smallaios_arch_nvidia::tegra234::matrix;
@@ -234,6 +233,8 @@ impl Board for Orin {
     type Registers = hardware::Gpu;
     #[cfg(feature = "cooling-test")]
     const WATCH_SECONDS: u64 = crate::gpu_test::WATCH_SECONDS;
+    #[cfg(not(feature = "cooling-test"))]
+    const WATCH_SECONDS: u64 = smallaios_arch_nvidia::tegra234::steps::WATCH_SECONDS;
 
     #[cfg(not(feature = "cooling-test"))]
     fn most_rows(&self) -> u32 {
@@ -361,6 +362,17 @@ impl Board for Orin {
     #[cfg(feature = "llm")]
     fn model(&mut self) -> Option<&'static mut dyn Model> {
         Some(self.model.take()?)
+    }
+
+    /// This kernel has no language model.
+    #[cfg(not(feature = "llm"))]
+    fn model_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    #[cfg(not(feature = "llm"))]
+    fn model(&mut self) -> Option<&'static mut dyn Model> {
+        None
     }
 
     fn clean_and_invalidate(&mut self, memory: Ours) {

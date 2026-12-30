@@ -74,11 +74,15 @@ pub struct Memory {
     pub end: u64,
 }
 
+/// Seconds for which a board watches the GPU after the last step.
+pub const WATCH_SECONDS: u64 = 120;
+
 /// What the steps need from the machine.
 pub trait Board {
     type Registers: Registers;
-    /// How long the GPU is watched after the last step. A test may say less.
-    const WATCH_SECONDS: u64 = 120;
+    /// How long the GPU is watched after the last step: [`WATCH_SECONDS`]. A test may
+    /// say less.
+    const WATCH_SECONDS: u64;
 
     fn device_tree(&self) -> Option<Fdt<'_>>;
     /// Send one request through the temperature monitor's client.
@@ -122,13 +126,9 @@ pub trait Board {
     /// The window with weights, if the case or step 10 needs it and it is there.
     fn window(&mut self) -> Option<&mut region::Window>;
     /// Bytes of the weights of the model that [`Board::model`] would give.
-    fn model_bytes(&self) -> Option<usize> {
-        None
-    }
+    fn model_bytes(&self) -> Option<usize>;
     /// A model that has answered on the CPU, for step 10. It is given once.
-    fn model(&mut self) -> Option<&'static mut dyn Model> {
-        None
-    }
+    fn model(&mut self) -> Option<&'static mut dyn Model>;
     /// How long case 2 of step 9 goes on: [`matrix::MINUTE_SECONDS`]. A test may
     /// say less.
     fn matrix_seconds(&self) -> u64;

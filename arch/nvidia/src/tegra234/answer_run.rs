@@ -187,7 +187,10 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         };
         let all = self.step.going.since(self.began);
         self.step.own.answered.parts[part as usize].all = all;
+        // Lines came before this one, each some 10 ms long. It comes in any case.
+        let served = self.serve();
         self.step.tell_part(part);
+        served?;
         self.look()
     }
 
@@ -465,9 +468,9 @@ impl<B: Board> Step<'_, '_, B> {
         ));
         self.going.tell(format_args!(
             "The answer's own products were not compared. Its logits have the same bits as the \
-             second pass's at all {positions} positions, and that is what vouches for them, but \
-             for {unseen} whose results reach no logit. No logit is further than {farthest:.6} from \
-             the CPU's"
+             second pass's at all {positions} positions. That speaks against any fault that \
+             changes a logit. A very small one can be rounded away before, and {unseen} products \
+             reach no logit at all. No logit is further than {farthest:.6} from the CPU's"
         ));
         if [equal, equal_checked] != [compared.products, checked.products] {
             self.going.tell(format_args!(

@@ -573,7 +573,7 @@ if [ -n "$with_model" ]; then
     memory=3G answers no-window "$tens" llm-tiny "$cut_now"
     matrix=2 answers case-2 "$tens" llm-tiny "$cut_now"
     for what in wrong-row old-input hang hot no-results late-result beside no-row no-number weights wrong-word cpu-fails \
-                step-input checked-row checked-bits checked-hang checked-hot; do
+                step-input checked-row checked-bits checked-hang checked-hot few-logits; do
         answers $what      "$tens" llm-tiny,gpu-answer@$what "$forever"
     done
 fi
@@ -1215,7 +1215,7 @@ if [ -n "$with_model" ]; then
         'us between two looks after the PMU' 'us of them while the CPU worked for itself: between looks [0-9]+ and [0-9]+ after launch '
         'THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 750 products in 750 launches for the answer, 15 in 15 for the token compared before, and 750 in 750 for the second pass. Error words not seen: 0'
         "THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: 750 of 750, all within the bound, $checked_equal with the CPU's bits. .* $bits_equal of 15 have the CPU's bits"
-        "The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions, and that is what vouches for them, but for 226 whose results reach no logit. No logit is further than 0.0000" "$@"
+        "The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions. That speaks against any fault that changes a logit. A very small one can be rounded away before, and 226 products reach no logit at all. No logit is further than 0.0000" "$@"
         'ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token'
         'guard bands unchanged' 'GPU step 10 of 10 done')
     }
@@ -1232,7 +1232,7 @@ if [ -n "$with_model" ]; then
     # comparison shows it.
     answer_is_done 15 749 'NOTE: PRODUCTS WITH OTHER BITS'
     expect answer-both-bits "${answer_bits[@]}" "${answer_there[@]}" "BITS EQUAL TO THE CPU'S IN 749 OF 750" \
-        'NOTE: 1 RESULTS HAVE OTHER BITS.* The first one: .*, row 3: '
+        'NOTE: 1 RESULTS HAVE OTHER BITS. That is no failure, .* The first one: .*, row 3: '
     expect answer-both-bits "${answer_done[@]}" "${cut_after[@]}" "$matrix_well|A LOGIT FURTHER"
     # The same image with the limit of step 9 does what the other one does.
     expect answer-not-asked "^.llm.  Answer tokens: $tokens" "${matrix_done[@]}" 'GPU step 9 of 9 done' \
@@ -1290,8 +1290,14 @@ if [ -n "$with_model" ]; then
     # One bit, which the bound permits. But the answer had another one.
     other_logits='the model: the second pass has other logits than the answer'
     in_checked checked-bits "$other_logits" '1[67][0-9][0-9]' '[67][0-9][0-9]' ' stopped after'
-    expect answer-checked-bits "BITS EQUAL TO THE CPU'S IN [0-9]+ OF" 'NOTE: 1 RESULTS HAVE OTHER BITS' \
+    expect answer-checked-bits "BITS EQUAL TO THE CPU'S IN [0-9]+ OF" 'NOTE: 1 RESULTS HAVE OTHER BITS. Somebody' '!That is no failure' \
         'the model has ended early, .*: position [0-7] of 7, 0 is after the prompt: of [0-9]+ logits of the answer [0-9]+ have other bits'
+    # What cannot be compared is no pass, and does not take the time of one.
+    # One distance is missing, too.
+    expect answer-few-logits "${answer_bits[@]}" "${answer_there[@]/'{8}'/'{7}'}"
+    answer_fails few-logits "${checked}the model: the answer's logits were not kept at every position" \
+        'the last launch is number 1007 of 1007' \
+        'for the model: 15 launches of one token, compared, 750 of the answer and 0 of the second pass have ended well' ' stopped after'
     # An old vector in one product of the answer, in its last step. Its words stay
     # right, and all products of the second pass are.
     in_checked step-input "$other_logits" 1757 750 ' stopped after'

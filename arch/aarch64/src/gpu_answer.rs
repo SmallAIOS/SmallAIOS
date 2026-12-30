@@ -17,9 +17,13 @@
 //! **Every product is compared, but not while the time is taken.** The answer
 //! comes first and alone. Then the same tokens go through the model a second time,
 //! and the CPU works out each product, too. That says of the answer's own products
-//! only as much as its logits do: they must have the bits of the second pass's. Some
-//! products reach no logit, most of them the last layer's for the prompt's earlier
-//! tokens. The end says how many.
+//! only as much as its logits do: they must have the bits of the second pass's. A very
+//! small fault can be rounded away before it changes one, and some products reach no
+//! logit at all, most of them the last layer's for the prompt's earlier tokens. The end
+//! says so, and how many.
+//!
+//! **A line takes the serial port up to 20 ms,** so somebody looks after the PMU
+//! between any two. But not after a failure: the first one must stay the reason.
 //!
 //! **Only an answer that is known** may be compared with, so the CPU must have
 //! given the recorded one. With another prompt or model there is no step 10.
@@ -129,6 +133,9 @@ impl Model for Answering {
         let mut result = Err(Ended::Wrong("there is no memory for its stack"));
         let used = llm::on_own_stack(&mut || result = self.all_parts(gpu));
         if let Some(used) = used {
+            if result.is_ok() {
+                look(gpu);
+            }
             gpu.tell(format_args!(
                 "the model used {} KiB of its stack",
                 used.div_ceil(1024)
@@ -137,6 +144,11 @@ impl Model for Answering {
         }
         result
     }
+}
+
+/// Between two lines. An error stays, and ends the step at its next piece of work.
+fn look(gpu: &mut dyn Gpu) {
+    let _ = gpu.between();
 }
 
 /// The step's GPU as the runtime sees it.
@@ -202,6 +214,8 @@ struct Failed(DecoderError, &'static str);
 
 const OTHER_LOGITS: &str = "the second pass has other logits than the answer, so one of the \
                             two got other numbers";
+const NO_LOGITS: &str = "the answer's logits were not kept at every position, so nobody can \
+                         compare them";
 const OTHER_COUNT: &str = "it counts other products than so many tokens need";
 /// Everything that is neither the GPU's nor a wrong result.
 const ON_THE_CPU: &str = "something has failed on the CPU: the line 'the model has ended early' \
@@ -314,23 +328,36 @@ impl Answering {
             ..Speed::default()
         };
         // Also after a failure: what was found before it may say why.
+        let good = result.is_ok();
         let mut gpu = gpu.borrow_mut();
         gpu.tell(format_args!(
             "{what}: {count} of {} compared{}. BITS EQUAL TO THE CPU'S IN {equal} OF {count}. The \
              largest error is {worst:.4} of what is permitted. {} ms",
             needed.products,
-            if result.is_ok() {
+            if good {
                 ", all within the bound"
             } else {
                 " and within the bound, then it ended early"
             },
             clock.milliseconds(vcounter().wrapping_sub(start))
         ));
+        if good {
+            look(&mut **gpu);
+        }
         if let Some(first) = first_unequal {
             gpu.tell(format_args!(
-                "NOTE: {unequal_rows} RESULTS HAVE OTHER BITS. That is no failure, but somebody has \
-                 to explain it before the next boot. The first one: {first}"
+                "NOTE: {unequal_rows} RESULTS HAVE OTHER BITS. {}omebody has to explain it before \
+                 the next boot. The first one: {first}",
+                // Which failure it was comes later.
+                if good {
+                    "That is no failure, but s"
+                } else {
+                    "S"
+                }
             ));
+        }
+        if good {
+            look(&mut **gpu);
         }
         result.map_err(|Failed(why, reason)| match outside {
             true => Failed(why, "a product is outside its bound"),
@@ -383,6 +410,15 @@ impl Answering {
     ) -> Result<(Compared, usize), Failed> {
         let begun = gpu.borrow_mut().begin(Part::Checked);
         begun.map_err(|why| on_the_cpu(to_decoder(why)))?;
+        // Before minutes of work, of which a part would then count for nothing.
+        if answer.logits.len() != answer.steps + 1 {
+            let details = format!(
+                "logits at {} positions, and {} steps after the prompt",
+                answer.logits.len(),
+                answer.steps
+            );
+            return Err(wrong(details, NO_LOGITS));
+        }
         llm::show(
             Voice::Kernel,
             "\nNow a second pass, in which the CPU compares every product\n",
@@ -390,18 +426,14 @@ impl Answering {
         let prompt = self.kept.prompt.clone();
         // The answer's own: they are the same, or it would have failed.
         let tokens = self.kept.tokens.clone();
-        let mut positions = 0;
         let what = "the second pass's products";
         let compared = self.compare(gpu, name, what, answer.count, |decoder| {
-            for position in 0..=answer.steps {
+            for (position, before) in answer.logits.iter().enumerate() {
                 let logits = match position {
                     0 => decoder.prefill(&prompt),
                     step => decoder.step(tokens[step - 1]),
                 };
                 let logits = logits.map_err(on_the_cpu)?;
-                let Some(before) = answer.logits.get(position) else {
-                    continue;
-                };
                 if let Some(unlike) = unlike(before, &logits) {
                     let details = format!(
                         "position {position} of {}, 0 is after the prompt: of {} logits of the \
@@ -412,11 +444,10 @@ impl Answering {
                     );
                     return Err(wrong(details, OTHER_LOGITS));
                 }
-                positions += 1;
             }
             Ok(())
         })?;
-        Ok((compared, positions))
+        Ok((compared, answer.logits.len()))
     }
 
     /// What so many tokens need: all matrices for each, but the last one, the
@@ -471,6 +502,10 @@ impl Answering {
             },
         );
         let output = result.map_err(on_the_cpu)?;
+        #[cfg(feature = "cooling-test")]
+        if crate::gpu_test_launch::few_logits() {
+            measured.logits.as_mut().and_then(Vec::pop);
+        }
         let (speed, logits) = (measured.speed, measured.logits.unwrap_or_default());
         let count = Count {
             products: products.products,
@@ -481,6 +516,7 @@ impl Answering {
         uart::answer_begins();
         uart::answer(&output.text);
         say_llm!("GPU answer tokens: {:?}", output.tokens);
+        look(&mut **gpu.borrow_mut());
         say_llm!(
             "GPU for all matrix products, CPU for the rest: prompt {} tokens in {} ms, {} tokens/s; \
              answer {} steps in {} ms, {} tokens/s",
@@ -497,6 +533,7 @@ impl Answering {
             Rate(self.kept.speed.step_rate())
         );
         let far = self.tell_distances(&logits, gpu);
+        look(&mut **gpu.borrow_mut());
         llm::show(
             Voice::Kernel,
             &format!(
@@ -540,8 +577,7 @@ impl Answering {
             let far = farthest(ours, cpu);
             most = f32::max(most, far);
             let _ = write!(line, " {far:.6}");
-            // An error stays, and ends the step.
-            let _ = gpu.borrow_mut().between();
+            look(&mut **gpu.borrow_mut());
         }
         say_llm!("Largest distance of a logit from the CPU's, after the prompt and after each step:{line}");
         most
