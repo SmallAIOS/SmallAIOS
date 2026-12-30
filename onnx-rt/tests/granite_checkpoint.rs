@@ -357,6 +357,12 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
         .prefill(&prompt[..1])
         .expect("within the bounds");
     let (count, equal, worst) = (checked.count, checked.equal, checked.worst);
+    if let Some(first) = &checked.first_unequal {
+        panic!(
+            "{equal} of {count} products with equal bits, {} results differ, the first: {first}",
+            checked.unequal_rows
+        );
+    }
     assert_eq!((count, equal), (169, 169));
     assert_eq!((products.launches, products.read), (184, 704_643_072));
 

@@ -812,10 +812,14 @@ mod tests {
             let kernel = Wrong(HostKernel::new(&copy, 1), change);
             let mut checked = Checked::new(PanelProducts::new(&layout, kernel), || Ok(()));
             let result = checked.multiply("w", &view, &input, &mut [0.0; 128]);
-            result.map(|()| checked.equal)
+            let first = checked.first_unequal.map(|first| first.row);
+            result.map(|()| (checked.equal, checked.unequal_rows, first))
         };
-        assert_eq!(run(|y| y), Ok(1));
-        assert_eq!(run(|y| f32::from_bits(y.to_bits() ^ 1)), Ok(0));
+        assert_eq!(run(|y| y), Ok((1, 0, None)));
+        assert_eq!(
+            run(|y| f32::from_bits(y.to_bits() ^ 1)),
+            Ok((0, 1, Some(7)))
+        );
         for change in [
             |_| 0.0,
             |_| f32::NAN,
