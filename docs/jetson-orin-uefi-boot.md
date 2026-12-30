@@ -1537,7 +1537,7 @@ far:** watch `temp_c` and listen to the fan.
 | `>> [gpu]  ring the doorbell for 60 s …` | The minute begins |
 | `[gpu]  the minute: … of … right …`, `… launches of the minute, whole tokens: …`, `clocks: …` | Every 5 s. **Note a memory rate that changes** |
 | `[gpu]  the minute: … launches in … ms …` | **Note the GB/s,** and what a launch takes beside its kernel |
-| `[gpu]  the 184 matrix products of a token, … times: the kernels … us in the mean …` | **The number this boot is for.** At 6.5 GB/s it would be 108000 us |
+| `[gpu]  the 184 matrix products of a token, … times: the kernels … us in the mean …` | **The number this boot is for.** By the times of case 1 on 2026-12-30: about 147000 us for the kernels, and about 210000 to 245000 us with everything between them. 108000 us would be the best possible, at 6.5 GB/s. Another number is no failure: **note it** |
 | `[gpu]  THE MATRIX PRODUCT IS RIGHT: N of N, bits equal in N of N …` | **Passed,** if all the numbers are the same |
 | `[gpu]  in the minute: token …, launch … of its 184, vector … at place … …` | Only after a failure. **Note it** |
 
@@ -1560,6 +1560,7 @@ Only after case 2 has passed with all bits equal. On the PC as above, with
 | `[gpu]  7680x1024: 45 times, … GB/s of weights …` | **Note it** next to that of 6272x1024 |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop |
 | `[gpu]  THE MATRIX PRODUCT IS RIGHT: 46 of 46, bits equal in 46 of 46 …` | **Passed** |
+| `[gpu]  the CPU's answers for it are no longer kept: it was compared and right` | Only after a failure. The step ended while the CPU worked for the next matrix, so the results of the last launch are not the reason |
 
 `No GPU step is done: …` before step 1 leaves the GPU alone, and the board runs on.
 Cut the power and bring back the log.
