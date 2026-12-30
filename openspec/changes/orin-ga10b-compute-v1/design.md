@@ -48,7 +48,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **7. Compute channel** | Sets up the graphics engine; five lists of the netlist file bring it into its first state; FECS saves that as the first context image; a channel with a copy of it, submitted **once in a boot** on the graphics engine's runlist. No kernel runs | `THE COMPUTE CONTEXT WORKS`: the compute class was selected and both marks are there; times; after a failure about 200 registers, with the list and the entry | Second reader for all memory; a model of engine, FECS and host that panics at a wrong order; every read with one error answer, and with none at all; the same in QEMU with a stand-in for FECS that writes the image through the kernel's real tables | **High.** 34 registers get addresses, and FECS writes 0x7d500 bytes to one of them | 2 s for each of FECS's two answers, 500 ms for an idle engine, 1 s for each mark, 10 s in all, then 120 s of watching | One try to stop the channel. The graphics engine is not put into reset, because FECS runs in it. Every failure switches the board off (decision 22) |
 | **8. First kernel** | On the channel of step 7, before it is taken off: `vector_add` over 1024 numbers once, then 100 times, then `write_last` 100 times. One launch at a time, all results compared | `OUR KERNELS RUN ON THE GPU: 201 of 201`, times; after a failure the launch, its mark and first results, and the report of step 7 | Image parser with damaged files; launch descriptor by field; same kernels on the PC's GPU; a model of the shader units that decodes the descriptor itself; wrong results at each place; the same in QEMU | Medium. First GPU heat, small | 1 s for each launch, 30 s in all, then 120 s of watching | One try to stop the channel. A kernel that hangs cannot be stopped in the default mode. Every failure switches the board off (decision 23) |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
-| **9. Matrix product** | On the channel of step 7, after step 8: BF16 matrix times vector, 41 launches in five of Granite's shapes, made-up numbers. **Not yet built:** 60 seconds with memory of launches used again (case 2), and weights in 675 MiB of high memory (case 3) | `THE MATRIX PRODUCT IS RIGHT: 41 of 41`, in how many every bit is the CPU's, GB/s for each shape, the memory's rate | Same kernel and data on the PC's GPU; a model that computes from the GPU's view of memory; wrong, late and missing results; the same in QEMU with fewer rows | Medium: heat and power | 1 s for each launch, 20 s in all, then 120 s of watching | One try to stop the channel. Every failure switches the board off (decision 24) |
+| **9. Matrix product** | On the channel of step 7, after step 8: BF16 matrix times vector, made-up numbers. `\gpu\matrix.txt` chooses, one case in a boot: 41 launches in five of Granite's shapes (case 1), the same and then 60 seconds with memory of launches used again (case 2), or weights in 675 MiB of high memory (case 3) | `THE MATRIX PRODUCT IS RIGHT: N of N`, in how many every bit is the CPU's, GB/s for each shape, the memory's rate | Same kernel and data on the PC's GPU; a model that computes from the GPU's view of memory; wrong, late and missing results; the same in QEMU with fewer rows | Medium: heat and power | 1 s for each launch; 20, 90 and 30 s in all for cases 1, 2 and 3; then 120 s of watching | One try to stop the channel. Every failure switches the board off (decisions 24 and 25) |
 | **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same on the PC's GPU | Medium | 1 s per launch | As step 9 |
 | **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session on the PC's GPU | Medium: longest load | 1 s per launch; gate between | As step 9 |
 | **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and power; the supply may cut out | As step 11 | Take the rate request back, then as step 9 |
@@ -523,7 +523,7 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 - **The page tables are read in full once,** when the memory of launches is first checked, and compared again after each part. Before, they were read before each launch.
 - **Looks for the mark come every 20 us** instead of 100, as the time shall say how fast the memory is. That holds for these launches only.
 - **After wrong results** the report says how many rows, in how many blocks, the first one with its bound, and which other vector they would fit. Then it looks up to 50 times, 5 ms and three flushes apart, whether the right ones still come, as in step 8, and says how long that took. The step fails either way, but a late result is reported as `the kernel ended after its report` and not as a wrong number, since a failed run is not repeated. `write_last` has shown on the board that the mark comes at the kernel's end, but only for 4 KiB of results; the largest product writes 24.5 KiB.
-- **Without the kernel, or if `\gpu\matrix.txt` says anything but 1, the limit falls to 8.** No file means case 1.
+- **Without the kernel, or if `\gpu\matrix.txt` says anything but 1, 2 or 3, the limit falls to 8.** No file means case 1. Cases 2 and 3 are decision 25.
 - **Told and never judged:** GB/s, times, bits, and the memory's rate, which the power controller may raise by itself.
 
 **Narrowed, openly.** Tasks 8.2 and 8.3 of the first plan asked for block sizes 1, 64 and 256, and for 60 seconds at 306, then 408 MHz.
@@ -532,8 +532,8 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 |---|---|---|
 | Shared memory in the kernel, its sizes in the descriptor before step 9 | Not used. Still refused | Nothing we may use has a source for those fields, and the product does without |
 | 408 MHz in step 9 | Moved to step 12, speed | At 204 MHz the memory gives 6.5 GB/s at most, by calculation. A faster GPU would show nothing |
-| 60 seconds of launches | Case 2, not built yet | It needs places of launches used again and a ring that wraps. Both are changes in the code that decides where the GPU writes, and case 1 says first whether the speed is worth it |
-| Weights where Granite's will be | Case 3, not built yet | The second reader permits work only below 0x20000000. A window needs a second range and 340 pages of tables |
+| 60 seconds of launches | Case 2, a boot of its own | It needs places of launches used again and a ring that wraps. Both are changes in the code that decides where the GPU writes, so case 1 runs first |
+| Weights where Granite's will be | Case 3, a boot of its own | It needs a second range in the second reader and 340 pages of tables |
 
 **Full sizes.** QEMU takes at most 512 rows, as it is too slow for more within the step's 20 seconds. 6272 rows in 49 blocks have run in the simulator of the tests, there also with the real image, and on the PC's sm_86. On sm_87 the board is the first.
 
@@ -542,6 +542,37 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 **Power, by calculation from another board's figures, and not measured on ours.** At the supply: 24 W for step 9 and for Granite at 306 and 204 MHz; 33 W if the power controller raises the memory's rate to 3199 MHz; 33 to 38 W with the GPU at up to 918 MHz as well. The limit stays 35 W. Before the memory's or the GPU's rate is raised, a wattmeter is needed; above 32 W measured, no further stage. If the board goes dark, take the supply as the first suspect and do not repeat the stage.
 
 *Alternative:* real weights at once. 705 MB must then be read, checked and rearranged in the same image, and a failure has more possible causes.
+
+### 25. Launches use memory again, and weights get a window of their own
+
+**As built,** on the PC and in QEMU; not on a board yet. Step 10 is to use both as they are. Both are chosen by `\gpu\matrix.txt`. Without it case 1 of step 9 does the same as before they were built: all events of a run in the full sizes, addresses and lines included, were compared once with those of the commit before.
+
+**Case 2, launches without end.** After case 1 come, for 60 s, the 184 matrix products of one Granite token, over and over: 28 times queries, keys, values, the way out of the attention, into and out of the MLP, then the head in 16 parts. They read 704,643,072 bytes, as Granite does, so the time of a round is what the matrix products of a token take.
+
+- **248 places, 512 entries.** Launch n has descriptor, constants, commands and mark at place n mod 248, and entry (n + 2) mod 512 of the ring, whose first two were those of step 7. NVIDIA's driver wraps its ring the same way. Marks count on, so an old one is never taken for a new one.
+- **The type permits it, not a rule.** Only `Idle` writes the memory of launches. It exists only while no launch runs, and preparing the next one consumes it.
+- **The CPU clears the old mark, writes the place in full and cleans it.** A used place is first compared with what its last launch had. Only then it is written over.
+- **The second reader** has both formulas in decimal. For a place that is used again it reads this place and the whole ring: each entry must be 0 or that of the last launch it had, and between the old and the new put pointer there is one entry, ours. Everything else is read after each part, and in the minute every 5 s.
+- **Vectors move, too.** Before each launch the CPU writes a vector to one of four places, always another one than was there. A GPU that sees old memory gives the results of another vector, and the report names it. An old bank or descriptor gives another shape's results, and an old list of commands an old mark. The model of the GPU does each of the four, and each ends the step.
+- **The minute ends** at the end of a launch after 60 s, or after 120,000 launches, which is only told. The gate is asked before each doorbell.
+- **Told:** the time of a round for the kernels alone and with everything between them, what a launch takes beside its kernel, GB/s, bits, the memory's rate every 5 s.
+
+**Case 3, the window.** 45 matrices of 7680 x 1024 fill 707,788,800 bytes. One product comes from the region as in case 1, then each of the 45 once.
+
+- **Where.** UEFI gives the memory; it must lie at or above 0x280000000 and below 2^37, with 64 KiB of guards on each side. The GPU sees it from 0x40000000 to 0x6a300000, a second range that the second reader permits, below the 4 GiB that we have used so far.
+- **Read-only by its type.** `region::Window` hands its memory out once, as a piece that no table can show writable. The second reader looks at the right again, for each of the 172,800 pages.
+- **Filled before step 1,** when the GPU has no power, in parts of 1 MiB with a look at the temperature between. Each part is cleaned and read back, and its checksum kept. If that fails, no GPU step is done and the board runs on.
+- **Looked at again at the end,** after a pass and after a failure. A difference names its MiB.
+- **`weights.rs` knows no content.** It takes the weights word by word. Step 10 gives it other words.
+- **The CPU works out one vector for each matrix right before its launch.** It never works while the GPU does, as both share one memory.
+- **The PMU waits while the tables are made and checked.** On the PC, without optimization, checking them takes 15 ms; in QEMU all of it takes 58 ms with the full size. It has to be looked after every 100 ms, so only the temperature is looked at meanwhile, and the board prints the longest time.
+- **Without the memory,** or if too little is left for the heap, the limit falls to 8 with a line.
+
+**What is judged, and with which logged value it passes.** Nothing new of the chip is judged. Marks, results, bands, guards, error words and the state of the PMU, FECS and GPCCS are judged as in decision 24. The entry of the ring must be the one we wrote, as it was after both marks of step 7 on the board. That the channel has read as many entries as doorbells were rung (203 in the log, now modulo 512) is only told, and so are changed descriptors (none in the log).
+
+**In QEMU** the minute has 12 s and 128 rows at most, which is enough for the ring to go round, and the window 45 MiB with 512 rows for each matrix. The full window was filled, mapped and checked there once, by hand. All 45 products in their full size have run in the simulator of the tests, by hand as well, since they need 700 MB.
+
+*Alternative for the ring:* a new channel after 510 launches. It would need FECS again and a second image of the context, both of which happen once in a boot by design.
 
 ## Risks / Trade-offs
 

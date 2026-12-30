@@ -1445,7 +1445,10 @@ most 512 rows. The full sizes, up to 6272 rows in 49 blocks, have run in the
 simulator of the tests and on the PC's GPU, which is another chip. So this visit
 is their first run on the Orin's.
 
-**One visit, one boot, from a cold start,** and it needs a go. The terms of the
+**There are three cases,** one in a boot, each from a cold start. This sheet is
+about case 1. Cases 2 and 3 are at its end, and may come only after it has passed.
+
+**It needs a go.** The terms of the
 sheets for steps 4, 5 and 8 apply in full: a person stays at the board all the
 time with the plug in reach, and a kernel that hangs cannot be stopped.
 
@@ -1480,7 +1483,7 @@ Run the parser of the kernel over the image first, as there.
 
 | Line | What is wrong on the stick |
 |---|---|
-| `… step limit 8 instead of 9` | The files of our kernels are those of step 8, or there is a `matrix.txt` that does not say 1. The line before says what |
+| `… step limit 8 instead of 9` | The files of our kernels are those of step 8, or there is a `matrix.txt` that does not say 1, 2 or 3. The line before says what |
 | `… step limit 7 instead of 9`, or 6, 5, 2 | As on the sheet for step 8 |
 
 Cut the power, put it right and start again. That is safe at any line.
@@ -1510,8 +1513,56 @@ Up to the end of step 8 everything is as on its sheet. Then:
 Step 9 should take two to five seconds, 20 at most. `temp_c` should rise by a few
 degrees at most.
 
-**This is the end of the visit.** If the bits differ, or 6272x1024 has less than
-1 GB/s, the next step waits until the log was read.
+**This is the end of case 1.** If the bits differ, or 6272x1024 has less than
+1 GB/s, everything else waits until the log was read.
+
+### Case 2: a minute of launches
+
+Only after `THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 41 of 41`, and only
+if somebody has said that this visit goes on. Cut the power as told, then on the PC:
+
+```bash
+echo 2 > "$STICK/gpu/matrix.txt"
+sync && umount "$STICK"
+```
+
+**Ten seconds without power,** then as before. New is that memory of launches is
+used again and that the GPU works for most of a minute. **It is the longest load so
+far:** watch `temp_c` and listen to the fan.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  Step 9 will be: case 2, the same and then a minute of Granite's launches` | Must be there before `Calling ExitBootServices` |
+| Everything of case 1 | As there |
+| `>> [gpu]  ring the doorbell for 60 s …` | The minute begins |
+| `[gpu]  the minute: … of … right …`, `… launches of the minute, whole tokens: …`, `clocks: …` | Every 5 s. **Note a memory rate that changes** |
+| `[gpu]  the minute: … launches in … ms …` | **Note the GB/s,** and what a launch takes beside its kernel |
+| `[gpu]  the 184 matrix products of a token, … times: the kernels … us in the mean …` | **The number this boot is for.** At 6.5 GB/s it would be 108000 us |
+| `[gpu]  THE MATRIX PRODUCT IS RIGHT: N of N, bits equal in N of N …` | **Passed,** if all the numbers are the same |
+| `[gpu]  in the minute: token …, launch … of its 184, vector … at place … …` | Only after a failure. **Note it** |
+
+`no new work is accepted: the chip is too hot` ends the step as a failure and
+switches the board off. That is intended, and says that this load is too much.
+
+### Case 3: weights in high memory
+
+Only after case 2 has passed with all bits equal. On the PC as above, with
+`echo 3`. New are 675 MiB of high memory and their page tables.
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  Step 9 will be: case 3, matrix products with weights in high memory` | Must be there before `Calling ExitBootServices` |
+| `[gpu]  Weights in high memory: 0x… to 0x…, guards included` | The first number must be at least 0x280000000 |
+| `high memory for the weights: …`, `step 9 is left out: step limit 8 instead of 9` | UEFI has no such memory. **Cut the power; there is nothing to gain.** Bring back the log |
+| `[gpu]  707788800 bytes of made-up weights in high memory … written and read again in … ms` | Before step 1. One to a few seconds without another line |
+| `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. **Note it if it is above 100000 us** |
+| `>> [gpu]  ring the doorbell for 45 matrices of 7680x1024 in high memory …` | It goes on for some seconds without a line, but with heartbeats |
+| `[gpu]  7680x1024: 45 times, … GB/s of weights …` | **Note it** next to that of 6272x1024 |
+| `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop |
+| `[gpu]  THE MATRIX PRODUCT IS RIGHT: 46 of 46, bits equal in 46 of 46 …` | **Passed** |
+
+`No GPU step is done: …` before step 1 leaves the GPU alone, and the board runs on.
+Cut the power and bring back the log.
 
 ### What a failure points to
 
@@ -1524,7 +1575,10 @@ degrees at most.
 | All rows wrong, and nothing fits | The layout, or the parameters | The same shape on the PC's GPU |
 | `its mark did not come` | As on the sheet for step 8 | The shape and the number of blocks |
 | `the memory beside the products changed` | A wrong address | **No further run** before the cause is known |
-| `it took longer than 20000 ms` | The CPU's own work, or a very slow memory | The times in the log |
+| Case 2 only, and `right ones for vector …` or `its mark is 0x5a08…, wanted …` | Old memory of a place that was used before | The place, the entry, and how many launches were right before |
+| Case 3 only, `a MiB of the weights in high memory changed` | Somebody has written there. The GPU may not | **No further run** before the cause is known |
+| Case 3 only, wrong results or a fault | The page tables of the window | The first matrix that is wrong, and the fault's address |
+| `it took longer than … ms` | The CPU's own work, or a very slow memory | The times in the log |
 
 **Do not repeat a failed step 9.** Set `step.txt` to `0` and bring back the whole
 serial log.

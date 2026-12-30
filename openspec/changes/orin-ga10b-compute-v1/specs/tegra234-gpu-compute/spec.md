@@ -218,7 +218,7 @@ A launch SHALL count as finished only when the GPU kernel has ended and its writ
 - **THEN** the step fails, no further launch starts, and serial names the launch, the number, and both values
 
 ### Requirement: A matrix product is judged by a proven bound
-In step 9 each result SHALL be compared with the exact sum of the same numbers, and SHALL differ by no more than the kernel's roundings can make at most. How many products have every bit in common with the CPU's SHALL be told and SHALL NOT decide. Speed and the memory's rate SHALL only be told. Step 9 SHALL take at most 20 seconds in all.
+In step 9 each result SHALL be compared with the exact sum of the same numbers, and SHALL differ by no more than the kernel's roundings can make at most. How many products have every bit in common with the CPU's SHALL be told and SHALL NOT decide. Speed and the memory's rate SHALL only be told. Step 9 SHALL take at most 20 seconds in case 1, 90 in case 2 and 30 in case 3.
 
 #### Scenario: One row outside the bound
 - **WHEN** one result of any launch is farther from the exact sum than its bound
@@ -248,14 +248,51 @@ Before the doorbell of a matrix product, a second reader SHALL compare its rows,
 - **THEN** the step fails
 
 ### Requirement: Step 9 runs only what was asked for
-If the image of our kernels has no matrix product, or `\gpu\matrix.txt` holds anything but the number of a case that the kernel can do, the step limit SHALL fall to 8. Without the file, case 1 SHALL run.
+If the image of our kernels has no matrix product, or `\gpu\matrix.txt` holds anything but 1, 2 or 3, the step limit SHALL fall to 8. Without the file, case 1 SHALL run. One boot SHALL run one case, and serial SHALL name it before the exit from UEFI.
 
 #### Scenario: Case that this image does not have
-- **WHEN** the file says 2
+- **WHEN** the file says 4
 - **THEN** serial says so before the exit from UEFI, and step 8 is the last one
 
+#### Scenario: No memory for the weights
+- **WHEN** the file says 3, and UEFI has no 675 MiB of high memory or too little would be left for the heap
+- **THEN** serial says so before the exit from UEFI, and step 8 is the last one
+
+### Requirement: Memory of a launch is used again only when it has ended
+The kernel SHALL write the descriptor, constants, commands or mark of a launch only while no launch runs. When a place is used again, the kernel SHALL first compare it with what its last launch had, SHALL clear its old mark, and a second reader SHALL compare the new content and all entries of the ring before the doorbell. The number in a mark SHALL be another one for each launch of a boot.
+
+#### Scenario: The ring goes round
+- **WHEN** launch 511 of a boot is prepared
+- **THEN** its entry is the first one of the ring, exactly one entry is new, and all others are as they were or refused
+
+#### Scenario: The GPU sees old memory
+- **WHEN** a launch at a used place gets the descriptor, the constants, the commands or the vector that was there before
+- **THEN** its results or its mark are wrong, the step fails, and serial names the launch, its place and its entry, and for a vector which one it was
+
+### Requirement: The minute ends in time
+In case 2 the kernel SHALL launch the matrix products of Granite's tokens for 60 seconds, SHALL compare every result, SHALL ask the work gate before each doorbell, and SHALL look at all memory after each 5 seconds of launches and at the end.
+
+#### Scenario: Too warm in the minute
+- **WHEN** the gate closes between two launches
+- **THEN** no further doorbell is rung, and the step ends with the reason
+
+### Requirement: Weights in high memory are read-only and checked
+Weights in high memory SHALL lie between guard bands, SHALL be shown to the GPU only read-only and only from 0x40000000 to 0x6a300000, and a second reader SHALL check each of their pages. They SHALL be written, cleaned and read back before step 1. Their checksums SHALL be compared again at the end of the step, whether it has passed or failed.
+
+#### Scenario: A byte of the weights has changed
+- **WHEN** all products were right and a byte of the weights is another one at the end
+- **THEN** the step fails, and serial names the MiB
+
+#### Scenario: Weights that do not get to memory
+- **WHEN** a part reads back otherwise than it was written, or work is told to stop meanwhile
+- **THEN** no GPU step is done, and the board runs on
+
+#### Scenario: Another right or another place
+- **WHEN** a page of the window is shown writable, at another place, or to memory that is not high
+- **THEN** the context is refused before the GPU gets its tables
+
 ### Requirement: Kernels change nothing but their results
-After each part of steps 8 and 9 and at their end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure, except in the descriptor of a launch that has ended: the hardware may keep its state there, so a change SHALL only be told, with the word, a launch, and the old and the new value. A descriptor SHALL NOT be used twice, and SHALL be compared in full before its doorbell.
+After each part of steps 8 and 9 and at their end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure, except in the descriptor of a launch that has ended: the hardware may keep its state there, so a change SHALL only be told, with the word, a launch, and the old and the new value. Each descriptor SHALL be compared in full before its doorbell.
 
 #### Scenario: Write beside the results
 - **WHEN** a byte between two results has changed
