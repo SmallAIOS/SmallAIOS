@@ -69,6 +69,13 @@ pub mod gicv3;
 /// The Orin's GPU, one permitted step at a time.
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
 pub mod gpu;
+#[cfg(all(
+    feature = "orin-gpu",
+    feature = "llm",
+    not(feature = "contained"),
+    target_os = "uefi"
+))]
+mod gpu_answer;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
 mod gpu_kernels;
 #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! TEST BUILDS ON QEMU ONLY. Stands in for the shader units of the Orin's GPU:
-//! part of `gpu_test.rs`, for steps 8 and 9. The channel that starts them is in
+//! part of `gpu_test.rs`, for steps 8 to 10. The channel that starts them is in
 //! `gpu_test_copy.rs`.
 //!
 //! A launch is found through the kernel's page tables: the descriptor, then the
@@ -44,6 +44,24 @@ pub fn most_rows(case: Case) -> u32 {
         Case::Products | Case::Window => 512,
     }
 }
+/// What the tiny model of `onnx-rt/tests/fixtures/granite-tiny` answers, and how it
+/// ends.
+#[cfg(feature = "llm")]
+pub const TINY_ANSWER: (&[u32], smallaios_onnx_rt::llm::FinishReason) = (
+    &[5, 58, 28, 27, 27, 27, 27, 27],
+    smallaios_onnx_rt::llm::FinishReason::MaxTokens,
+);
+
+/// Step 10 with that model: products of the compared token, and of the answer. Its
+/// 15 matrices take a launch each, and the last one is the head.
+const COMPARED: u32 = 15;
+/// The product that goes wrong in the first part, and in the answer: in the middle
+/// of the prompt's 46 tokens.
+const WRONG_COMPARED: u32 = FIRST_PRODUCTS + 4;
+const WRONG_ANSWER: u32 = FIRST_PRODUCTS + COMPARED + 30;
+/// The first of the second word: the prompt had 45 tokens without the head.
+const SECOND_WORD: u32 = FIRST_PRODUCTS + COMPARED + 46 * 14 + 1 + 1;
+
 /// Of case 2, instead of 60.
 pub const MATRIX_SECONDS: u64 = 12;
 
@@ -66,6 +84,11 @@ fn wrong_product(what: &str) -> bool {
     has_parts("gpu-matrix@", what)
 }
 
+/// And for one of step 10.
+fn wrong_answer(what: &str) -> bool {
+    has_parts("gpu-answer@", what)
+}
+
 /// A kernel runs, and will not end.
 pub fn hangs() -> bool {
     HANGS.load(Relaxed)
@@ -73,7 +96,7 @@ pub fn hangs() -> bool {
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    hangs() && (wrong("hot") || wrong_product("hot"))
+    hangs() && (wrong("hot") || wrong_product("hot") || wrong_answer("hot"))
 }
 
 /// After the first launches the log would only repeat itself.
@@ -209,12 +232,19 @@ fn product(
     let wrong = |what| number == 3 && wrong_product(what);
     // Launch 201 + 41 + 310 of the boot: its place is used for the third time.
     let in_minute = |what| number == FIRST_PRODUCTS + 310 && wrong_product(what);
-    if wrong("hang") || wrong("hot") || in_minute("minute-hang") {
+    let in_compared = |what| number == WRONG_COMPARED && wrong_answer(what);
+    let in_answer = |what| number == WRONG_ANSWER && wrong_answer(what);
+    if wrong("hang")
+        || wrong("hot")
+        || in_minute("minute-hang")
+        || in_answer("hang")
+        || in_answer("hot")
+    {
         HANGS.store(true, Relaxed);
         return;
     }
     let before = LAST_INPUT.swap(input, Relaxed);
-    let is_old = wrong("old-input") || in_minute("minute-input");
+    let is_old = wrong("old-input") || in_minute("minute-input") || in_compared("old-input");
     let input = if is_old { before } else { input };
     let (start_of_high, end_of_high) = weights_memory();
     // The first one reads from the region, then come 45 tiles.
@@ -229,6 +259,11 @@ fn product(
                 change_byte(end_of_high - 0x1_0000);
             }
         }
+    }
+    if in_answer("weights") {
+        // SAFETY: the GPU's memory: zeros behind the model's weights, which no
+        // launch reads.
+        unsafe { change_byte(end_of_high - 0x1_0000 - 77) };
     }
     let mut at = weights;
     for first in (0..u64::from(rows)).step_by(32) {
@@ -256,18 +291,30 @@ fn product(
             match row {
                 100 if wrong("wrong-row") => value ^= 1 << 31,
                 100 if wrong("bits-only") => value ^= 1,
+                // The matrices have 16 rows at least, and the rest is zeros.
+                3 if in_compared("wrong-row") => value ^= 1 << 31,
+                3 if in_compared("bits-only") => value ^= 1,
+                // From the second word on every sign is wrong: numbers, and no fault
+                // but in what they say.
+                _ if number >= SECOND_WORD && wrong_answer("wrong-word") => value ^= 1 << 31,
+                3 if in_answer("no-number") => value = 0x7fc0_0000,
+                3 if in_answer("no-row") => continue,
+                3 if in_answer("late-result") => {
+                    comes_late(place, value, 4);
+                    continue;
+                }
                 0 if wrong("late-result") => {
                     // After the three flushes of a launch.
                     comes_late(place, value, 4);
                     continue;
                 }
-                _ if wrong("no-results") => continue,
+                _ if wrong("no-results") || in_answer("no-results") => continue,
                 _ => {}
             }
             Host::put(place, value);
         }
     }
-    if wrong("beside") {
+    if wrong("beside") || in_answer("beside") {
         Host::put(see(output + 4 * u64::from(rows), true), 0);
     }
     if number <= 6 {

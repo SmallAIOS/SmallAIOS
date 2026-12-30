@@ -6,17 +6,25 @@
 //!
 //! From step 3 on it also needs firmware files and memory of its own, which
 //! `gpu_prepare.rs` gets while UEFI still runs, and from step 8 on our own
-//! kernels: `gpu_kernels.rs`.
+//! kernels: `gpu_kernels.rs`. In step 10 a language model answers with it:
+//! `gpu_answer.rs`.
 //!
 //! Nothing here touches the GPU unless the file `\gpu\step.txt` beside the
 //! kernel holds a number above 0.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
+#[cfg(feature = "llm")]
+extern crate alloc;
+
+#[cfg(feature = "llm")]
+use alloc::boxed::Box;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
+#[cfg(feature = "llm")]
+use smallaios_arch_nvidia::tegra234::answer::Model;
 use smallaios_arch_nvidia::tegra234::image::Image;
 use smallaios_arch_nvidia::tegra234::matrix;
 use smallaios_arch_nvidia::tegra234::region::{High, Ours, Region, Window};
@@ -27,6 +35,8 @@ use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::work_gate::{self, Reason, Work};
 
 use crate::cooling::{self, counter, frequency};
+#[cfg(feature = "llm")]
+use crate::gpu_answer;
 use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{CallError, Opened};
 use crate::{boot_uefi, cache, gpu_kernels, gpu_prepare, gpu_window, heat, platform, tick, uart};
@@ -45,6 +55,12 @@ static LIMIT: AtomicU32 = AtomicU32::new(0);
 /// Whether a step has changed what only a power cycle can undo. Stays set:
 /// after a crash nobody can say whether the GPU was left alone.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the step in which a model answers is permitted.
+#[cfg(feature = "llm")]
+pub(crate) fn wants_answer() -> bool {
+    LIMIT.load(Relaxed) >= tegra234::ANSWER_STEP
+}
 
 /// Whether a fatal error must switch the board off, for [`cooling::end_fatal`].
 pub fn is_changed() -> bool {
@@ -146,7 +162,7 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
 /// it had changed the GPU: then the board is switched off. After steps
-/// 5 to 8 it does not return either: closed programs run on the GPU until
+/// 5 to 10 it does not return either: closed programs run on the GPU until
 /// somebody cuts the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
@@ -177,6 +193,8 @@ pub fn run() {
         region: gpu_prepare::take_region(),
         high: gpu_prepare::take_high(),
         window: gpu_kernels::take_window(),
+        #[cfg(feature = "llm")]
+        model: gpu_answer::take(limit >= tegra234::ANSWER_STEP),
     };
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::show_memory(
@@ -210,6 +228,8 @@ struct Orin {
     region: Option<Region>,
     high: Option<High>,
     window: Option<Window>,
+    #[cfg(feature = "llm")]
+    model: Option<Box<gpu_answer::Answering>>,
 }
 
 /// A device page in use, to map the window like it.
@@ -326,6 +346,16 @@ impl Board for Orin {
 
     fn window(&mut self) -> Option<&mut Window> {
         self.window.as_mut()
+    }
+
+    #[cfg(feature = "llm")]
+    fn model_bytes(&self) -> Option<usize> {
+        self.model.as_ref().map(|model| model.bytes())
+    }
+
+    #[cfg(feature = "llm")]
+    fn model(&mut self) -> Option<Box<dyn Model>> {
+        Some(self.model.take()?)
     }
 
     fn clean_and_invalidate(&mut self, memory: Ours) {

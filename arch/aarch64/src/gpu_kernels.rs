@@ -9,7 +9,9 @@
 //! the step limit falls to 7. Step 9 needs one kernel more, and `\gpu\matrix.txt`
 //! must not say anything but a case that we know: otherwise the limit falls to 8.
 //! Case 3 also needs 675 MiB of high memory for its weights, and without them it
-//! falls to 8, too. Nobody has seen the GPU by then.
+//! falls to 8, too. Step 10 goes with case 1, and needs the same memory for the
+//! weights of a model, and an image that has a language model: otherwise the limit
+//! falls to 9. Nobody has seen the GPU by then.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
@@ -18,7 +20,7 @@ use core::fmt;
 use smallaios_arch_nvidia::tegra234::image::{Image, MOST_BYTES, MOST_MANIFEST};
 use smallaios_arch_nvidia::tegra234::matrix::{check_kernel, parse_matrix, Case, MAX_MATRIX_FILE};
 use smallaios_arch_nvidia::tegra234::region::Window;
-use smallaios_arch_nvidia::tegra234::steps::{CONTEXT_STEP, KERNEL_STEP};
+use smallaios_arch_nvidia::tegra234::steps::{ANSWER_STEP, CONTEXT_STEP, KERNEL_STEP};
 use smallaios_arch_nvidia::tegra234::vector::check_kernels;
 use smallaios_kernel::model_files::Sha256;
 
@@ -44,7 +46,8 @@ pub fn matrix_case() -> Case {
     unsafe { CASE }
 }
 
-/// The memory for the weights of case 3, once. None in every other case.
+/// The memory for the weights of case 3 or of step 10, once. None in every other
+/// case.
 pub fn take_window() -> Option<Window> {
     let window = &raw mut WINDOW;
     // SAFETY: one core, and only `before_exit` writes it, long before.
@@ -74,14 +77,21 @@ pub unsafe fn before_exit(image: Handle, system_table: *const SystemTable, limit
     // SAFETY: as the caller promises.
     if unsafe { load(image, system_table) } {
         // SAFETY: as above.
-        return if limit <= KERNEL_STEP || unsafe { is_step_9_ready(image, system_table) } {
-            limit
-        } else {
+        if limit > KERNEL_STEP && !unsafe { is_step_9_ready(image, system_table) } {
             say(format_args!(
                 "NOTE: step 9 is left out: step limit {KERNEL_STEP} instead of {limit}"
             ));
-            KERNEL_STEP
-        };
+            return KERNEL_STEP;
+        }
+        // SAFETY: as above.
+        if limit >= ANSWER_STEP && !unsafe { is_step_10_ready(system_table) } {
+            let most = ANSWER_STEP - 1;
+            say(format_args!(
+                "NOTE: step 10 is left out: step limit {most} instead of {limit}"
+            ));
+            return most;
+        }
+        return limit;
     }
     say(format_args!(
         "NOTE: without our kernels nothing beyond step {CONTEXT_STEP} is done: step limit \
@@ -140,7 +150,28 @@ unsafe fn is_step_9_ready(image: Handle, system_table: *const SystemTable) -> bo
     case != Case::Window || unsafe { get_window(system_table) }
 }
 
-/// Memory for the weights of case 3. UEFI gives the highest that is free, on our
+/// Whether step 10 can have its memory. The model answers on the CPU later, and
+/// if it does not, the steps end with 9. False after a line that says why.
+///
+/// # Safety
+/// As for [`before_exit`].
+#[inline(never)]
+unsafe fn is_step_10_ready(system_table: *const SystemTable) -> bool {
+    if !cfg!(feature = "llm") {
+        say(format_args!("this kernel has no language model"));
+        return false;
+    }
+    if matrix_case() != Case::Products {
+        say(format_args!(
+            "\\gpu\\matrix.txt: step 10 goes only with case 1 of step 9"
+        ));
+        return false;
+    }
+    // SAFETY: as the caller promises.
+    unsafe { get_window(system_table) }
+}
+
+/// Memory for the weights of case 3 or of a model. UEFI gives the highest that is free, on our
 /// board above 0x280000000. False after a line that says what is wrong. Then
 /// nothing is kept.
 ///

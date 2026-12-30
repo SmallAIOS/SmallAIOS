@@ -32,6 +32,7 @@
 //! | `gpu-context@W` | step 7: `no-answer`: the front end's power register does not answer; `bind`: FECS refuses the bind; `save`: it does not answer the save; `no-marks`: it says that it saved, and did not; `bundle`: the engine hangs at bundle 1000, in list 28; `ready`: the second mark does not come; `class`: nor does it, and the engine reports a class error; `stuck`: the channel never leaves; `guard`: a guard band changes; `hot`: too hot from the first change on |
 //! | `gpu-vector@W` | step 8, at launch 57 of 201: `wrong-number`: one bit of a result is wrong; `late-result`: one result comes after the mark; `hang`: the kernel never ends; `hot`: nor does it, and the chip gets too hot |
 //! | `gpu-matrix@W` | step 9, at product 3 of 41: `wrong-row`: one result has the other sign; `bits-only`: the lowest bit of one is wrong, which is only told; `old-input`: the vector is that of the product before; `beside`: something is written behind the results; `late-result`: one comes after the mark; `no-results`: none comes; `hang` and `hot` as in step 8. In the minute of case 2, at a place used for the third time: `minute-input`: the vector is that of the launch before; `minute-hang`. `weights`: with the last product of case 3 a byte of its weights changes; `weights-guard`: a guard band behind them |
+//! | `gpu-answer@W` | step 10, with `llm-tiny`, in the fourth product of the token that is compared: `wrong-row`, `old-input`, and `bits-only`, which is only told. In the middle of the prompt: `hang`, `hot`, `no-results`, `late-result`, `beside` as in step 9; `no-row`: one row has no result; `no-number`: one is no number; `weights`: a byte behind the model's weights changes. `wrong-word`: from the second word of the answer on every sign is wrong |
 //! | `gpu-memory-fast` | the memory clock reads 3199 MHz, which is only told |
 //! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
@@ -40,7 +41,7 @@
 //! printed when the kernel waits for the engine to be idle, and the script
 //! compares them with its netlist file. Those of step 5 go to
 //! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`, and those of step
-//! 7 to `gpu_test_context.rs`, and the launches of steps 8 and 9 to
+//! 7 to `gpu_test_context.rs`, and the launches of steps 8 to 10 to
 //! `gpu_test_launch.rs`. The same is done with what goes into the memories of
 //! the GSP before ACR is started there.
 //!
@@ -154,7 +155,7 @@ pub fn window() -> u64 {
 
 pub const FIRMWARE_LIST: &str = include_str!("gpu_test_firmware.list");
 
-/// Memory for the weights of case 3 of step 9: 45 matrices of 512 rows instead of
+/// Memory for the weights of case 3 of step 9, and of step 10: 45 matrices of 512 rows instead of
 /// 7680, for the time that they take here, and both guard bands.
 pub const WINDOW_ASK: u64 = (45 << 20) + (128 << 10);
 
