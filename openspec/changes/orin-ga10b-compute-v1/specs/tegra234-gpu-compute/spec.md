@@ -309,8 +309,12 @@ Before the first launch that reads a model's weights, every weight of the model 
 - **WHEN** the copy is being made or checked
 - **THEN** the kernel looks after temperature and the PMU at least every 100 ms, and can end the work there
 
-### Requirement: The GPU's answer is only the GPU's
-While Granite answers on the GPU, every product with a weight matrix SHALL be the GPU's. If one fails, the answer SHALL end, and the CPU SHALL NOT work out that product or go on with the answer. Serial SHALL say which part of the work the GPU did.
+### Requirement: Every product with a weight matrix is the GPU's
+While Granite answers on the GPU, every product with a weight matrix SHALL be the GPU's. If one fails, the answer SHALL end, and the CPU SHALL NOT work out that product or go on with the answer. Serial SHALL say that the GPU did the products with weight matrices, and that everything else ran on the CPU: embedding, norms, rotary, attention, activation, cache and the choice of the token.
+
+#### Scenario: Answer is complete
+- **WHEN** the answer of the hybrid is on serial
+- **THEN** serial names the GPU's part and the CPU's part, attention included, and nowhere says that Granite ran on the GPU without that
 
 #### Scenario: Launch fails in the middle of a token
 - **WHEN** the mark of a launch does not come
@@ -326,6 +330,13 @@ Before the first answer, all products of one token SHALL be compared with the ex
 #### Scenario: Large activations
 - **WHEN** a result is farther from the exact sum than any in step 9, and within its bound
 - **THEN** the step goes on
+
+### Requirement: Results with other bits are told
+Serial SHALL show in how many of the compared products every bit is the CPU's in the kernel's order. If that is not all of them, serial SHALL also show how many results differ, and of the first one its matrix, its row, both bit patterns and its part of the bound. Other bits within the bound SHALL NOT fail the step.
+
+#### Scenario: Other bits within the bound
+- **WHEN** a result is within its bound and its bits are not the CPU's
+- **THEN** the step goes on, serial shows the first such result, and the next boot waits until somebody has explained it
 
 ### Requirement: Same answer as the reference
 Each GPU kernel SHALL match the CPU's result within a stated tolerance on shared test vectors before it is used for a model. Granite 4.0 350M on the GPU SHALL give the recorded reference tokens for the reference prompt with greedy sampling. If a GPU kernel is missing or fails its vectors, the model SHALL NOT silently use it.

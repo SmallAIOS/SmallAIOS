@@ -547,7 +547,7 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 
 **What exists,** on the PC: the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison. **What does not:** the step on the board. It needs cases 2 and 3 of step 9: memory of launches used again, and the window for the weights.
 
-**A hybrid.** The GPU does the 169 products of a token with weight matrices, 352 million multiplications. Embedding, norms, rotary, attention, activation, cache and the choice of the token stay on the CPU, in the code that has given the reference answer on this board. Call it "Granite with all its matrix products on the GPU", never "Granite on the GPU" alone.
+**A hybrid.** The GPU does the 169 products of a token with weight matrices, 352 million multiplications. Embedding, norms, rotary, attention, activation, cache and the choice of the token stay on the CPU, in the code that has given the reference answer on this board. Serial says so beside the answer. Call it "Granite with all its matrix products on the GPU", never "Granite on the GPU" alone.
 
 **How it is put together**
 
@@ -587,7 +587,19 @@ A token of the prompt other than the last needs no head: 168 launches. The refer
 
 **The bound** is that of decision 24 with two additions for real numbers: g S + 2^-53 n S + k 2^-149, with n columns and k = n / 4 + 2. The exact sum no longer fits an `f64`, whose own roundings are the second part. The third is for results too small to be normal. **It must not be made tighter by what was measured.** Made-up numbers came to 1.1e-7 S; Granite's own reach 0.083 of the bound, about 1.3e-6 S, in the products into the MLP, where one input is thousands of times the median and stays in the sum while hundreds of small ones are rounded onto it. A limit guessed from step 9 would have failed a right product.
 
-**Told and not judged,** as no log of the board has a value: the distance of the logits from the reference (the fixture's tolerance is 0.05) and from the CPU's in the same boot; in how many products of the first token every bit is the CPU's, which step 9 showed for made-up numbers only; all times and rates; the memory's rate; the longest time between two looks after the PMU.
+**The bound is weak, and the bits are the sharp sign.** With Granite's activations S is mostly the work of a few large inputs, and small terms are lost in the room it gives. We took the first token's 169 products and asked for each single weight, in up to 4,096 rows of a matrix, whether the bound would notice that its term is missing:
+
+| Matrices | Noticed, on average | In the worst matrix |
+|---|---|---|
+| all 169 | 88 % | 21 % |
+| k, q, o, v | 89 to 94 % | 85 % |
+| into the MLP | 84 % | 69 % |
+| out of the MLP | 78 % | 21 %, `model.layers.27.shared_mlp.output_linear.weight` |
+| head | 96 % | |
+
+In that worst matrix any one of 61 % of the columns could be missing without a single row leaving its bound. The answer would hardly show it either, as the best token leads by 6.98. So **a log with fewer than 169 of 169 products with equal bits is a pass that somebody has to explain before the next boot,** as in decision 24. For that, `Checked` keeps the number of results with other bits and the first of them, and serial shows both: the matrix, the row, the bits of the GPU and of the CPU, and the part of the bound. It is not judged: step 9 had 41 of 41 on the board, but for made-up numbers.
+
+**Told and not judged,** as no log of the board has a value: the distance of the logits from the reference (the fixture's tolerance is 0.05) and from the CPU's in the same boot; in how many products of the first token every bit is the CPU's, how many results differ and the first of them (see above); all times and rates; the memory's rate; the longest time between two looks after the PMU.
 
 **Bits without a library.** The CPU needs the kernel's fused operation for real numbers. A BF16 times an `f32` is exact in `f64`. If the sum there is not, its last bit is made odd, and then rounding to `f32` gives what one rounding would. No NEON and no `unsafe`; 4 million random triples, 6,000 near halfway and all special values equal the C library's.
 
