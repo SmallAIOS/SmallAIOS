@@ -595,6 +595,14 @@ So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 M
 
 **On the board, case 3, first run,** the same day and image: failed in step 7 with `a window that is not a whole number of tiles`. 675 MiB lay at 0x433c56000 and were written and read again in 1879 ms, as they should be. But a real board allowed at most 6272 rows, which cut the tiles of 7680 rows down to 6272. The channel's tables were not made, so the GPU had no address of the window. The board switched itself off. The only test of the full size had set 7680 rows by itself, and so tested a board that does not exist. Now the limit is the tile's own number, the build fails if the window is no whole number of tiles, and the tests of the full sizes take the real board's number.
 
+**On the board, case 3, second run,** the same day, image `e937d738…`, commit 979d1a0, from a cold start, passed: 46 of 46 products right, every bit the CPU's in all of them. So the graphics engine, too, reads addresses above 0x400000000, through 4 KiB pages.
+
+- The 675 MiB lay at 0x433c56000, were written and read again in 1888 ms before step 1, and compared again in 312 ms at the end: unchanged.
+- Making and checking the tables with the window took 10752 us without a look after the PMU.
+- 7680x1024 took 2933 us in the mean, 2963 us at most: 5.36 GB/s at 204 MHz, the same as from the region. All 45, with the CPU's answers between them, took 5192 ms.
+- The memory's rate was 204 MHz during the launches and 665.6 MHz at a look after the last checks, again without a request of ours. So it has at least three values.
+- 249 entries of the ring read, 38.0 °C at most in 120 s of quiet watch.
+
 ## Risks / Trade-offs
 
 - **A register access stops the board** → power and clocks first, any refusal ends the step, two locks on registers, a `>>` line before each new part, a person with a hand on the power.
