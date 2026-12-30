@@ -34,12 +34,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use smallaios_onnx_rt::llm::json::Json;
+use smallaios_onnx_rt::llm::report::{farthest, USUAL_DISTANCE};
 use smallaios_onnx_rt::llm::{
     ChatMessage, ChatRole, DecoderError, DecoderStep, FinishReason, GenerationConfig,
     GenerationLoop, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
 };
 use smallaios_onnx_rt::model_loader::cpu_decoder::Through;
-use smallaios_onnx_rt::model_loader::panels::{HostKernel, Launcher, PanelProducts};
+use smallaios_onnx_rt::model_loader::panels::{HostKernel, Launch, Launcher, PanelProducts};
 use smallaios_onnx_rt::model_loader::products::Checked;
 use smallaios_onnx_rt::model_loader::CpuDecoderSession;
 
@@ -300,8 +301,7 @@ impl Beside<'_> {
         let logits = run(&mut self.through)?;
         self.seconds += started.elapsed().as_secs_f64();
         let cpu = run(self.cpu)?;
-        let differences = logits.iter().zip(&cpu).map(|(a, b)| (a - b).abs());
-        self.difference = differences.fold(self.difference, f32::max);
+        self.difference = self.difference.max(farthest(&logits, &cpu));
         assert_eq!(best(&logits).0, best(&cpu).0);
         self.lead = self.lead.min(best(&logits).1);
         if self.first.is_empty() {
@@ -400,6 +400,8 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     }
     let tolerance = reference.get("logit_tolerance").unwrap().as_f64().unwrap() as f32;
     assert!(off <= tolerance, "{off}");
+    // Far below what step 10 wants explained.
+    assert!(beside.difference < USUAL_DISTANCE / 4.0);
     let (difference, lead, seconds) = (beside.difference, beside.lead, beside.seconds);
     // 37 tokens, the head for the last; then 7 whole ones.
     let steps = expected.len() - 1;
@@ -429,6 +431,130 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
 fn answers_from_panels_on_the_cpu() {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     answers_from_panels("the stand-in", |copy| HostKernel::new(copy, threads));
+}
+
+/// What may be wrong with one launch and still give numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    Zeros,
+    /// The last quarter of the columns.
+    FewerColumns,
+    /// The vector of the launch four before it, whose memory it has again.
+    OldVector,
+}
+
+struct Faulty<'a> {
+    kernel: HostKernel<'a>,
+    fault: Option<(usize, Fault)>,
+    launches: usize,
+    vectors: std::collections::VecDeque<Vec<f32>>,
+    /// Whether the launch got anything else than it should.
+    is_wrong: &'a mut bool,
+}
+
+impl Launcher for Faulty<'_> {
+    fn launch(
+        &mut self,
+        launch: Launch,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), DecoderError> {
+        let mut vector = input.to_vec();
+        self.launches += 1;
+        let fault = self.fault.filter(|(number, _)| *number == self.launches);
+        match fault {
+            Some((_, Fault::OldVector)) => {
+                let old = &self.vectors[0];
+                let length = old.len().min(vector.len());
+                vector[..length].copy_from_slice(&old[..length]);
+            }
+            Some((_, Fault::FewerColumns)) => vector[input.len() / 4 * 3..].fill(0.0),
+            _ => {}
+        }
+        *self.is_wrong |= vector != input;
+        self.kernel.launch(launch, &vector, output)?;
+        if let Some((_, Fault::Zeros)) = fault {
+            output.fill(0.0);
+            *self.is_wrong = true;
+        }
+        self.vectors.push_back(input.to_vec());
+        if self.vectors.len() > 4 {
+            self.vectors.pop_front();
+        }
+        Ok(())
+    }
+}
+
+/// One wrong product hardly ever changes the words of the answer. The logits, of
+/// all 8 positions, must show it: that is what step 10 tells about products that
+/// nobody compares.
+#[test]
+#[ignore = "needs the Granite checkpoint (SMALLAIOS_GRANITE_DIR), and takes minutes"]
+fn one_wrong_product_of_the_answer_shows_in_the_logits() {
+    let mut session = CpuDecoderSession::open(model_dir()).expect("open checkpoint");
+    let layout = session.panel_layout().unwrap();
+    let mut copy = vec![0u8; layout.bytes()];
+    layout
+        .fill(session.weights(), &mut copy, &mut || true)
+        .expect("fill");
+    let reference = Json::parse(REFERENCE).unwrap();
+    let prompt = ids(reference.get("prompt_ids").unwrap());
+    let expected = ids(reference.get("generated_ids").unwrap());
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let steps = &expected[..expected.len() - 1];
+    // Always the reference's words, so that later positions stay comparable.
+    fn rows(decoder: &mut dyn DecoderStep, prompt: &[u32], steps: &[u32]) -> Vec<Vec<f32>> {
+        decoder.reset();
+        let mut rows = vec![decoder.prefill(prompt).unwrap()];
+        rows.extend(steps.iter().map(|token| decoder.step(*token).unwrap()));
+        rows
+    }
+    let cpu = rows(&mut session, &prompt, steps);
+    let mut distances = |fault| {
+        let mut is_wrong = false;
+        let launcher = Faulty {
+            kernel: HostKernel::new(&copy, threads),
+            fault,
+            launches: 0,
+            vectors: Default::default(),
+            is_wrong: &mut is_wrong,
+        };
+        let mut products = PanelProducts::new(&layout, launcher);
+        let ours = rows(&mut session.through(&mut products), &prompt, steps);
+        assert_eq!(products.launches, 7520);
+        let words = ours.iter().map(|row| best(row).0 as u32);
+        let same = words.eq(expected.iter().copied());
+        let far: Vec<f32> = ours.iter().zip(&cpu).map(|(a, b)| farthest(a, b)).collect();
+        (is_wrong, same, far)
+    };
+    let largest = |far: &[f32]| far.iter().copied().fold(0.0, f32::max);
+    let (_, same, far) = distances(None);
+    assert!(same && largest(&far) < USUAL_DISTANCE / 4.0, "{far:?}");
+    println!("no fault: {far:?}");
+
+    let (mut nearest, mut same_words, mut runs) = (f32::INFINITY, 0, 0);
+    let mut random = 0x9e37_79b9u32;
+    for part in [1..6233, 6233..7521usize] {
+        for fault in [Fault::Zeros, Fault::FewerColumns, Fault::OldVector] {
+            let mut left = 6;
+            while left > 0 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let number = part.start + 4 + (random >> 8) as usize % (part.len() - 4);
+                let (is_wrong, same, far) = distances(Some((number, fault)));
+                // Several matrices in a row have the same vector.
+                if !is_wrong {
+                    continue;
+                }
+                left -= 1;
+                runs += 1;
+                same_words += usize::from(same);
+                nearest = nearest.min(largest(&far));
+                println!("{fault:?} in launch {number}: words the same {same}, {far:?}");
+                assert!(largest(&far) > USUAL_DISTANCE);
+            }
+        }
+    }
+    println!("{same_words} of {runs} with the same words, the nearest logits {nearest}");
 }
 
 /// The kernel itself. Not under a small `ulimit -v`: the driver reserves tens

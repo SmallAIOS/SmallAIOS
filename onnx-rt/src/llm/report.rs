@@ -1,7 +1,8 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How fast an answer was, from measured times.
+//! How fast an answer was, from measured times, and how near another one's
+//! logits are.
 
 use core::fmt;
 
@@ -54,6 +55,27 @@ impl Speed {
             (u128::from(tokens) * u128::from(self.ticks_per_second)).saturating_mul(100);
         u64::try_from((hundredths + ticks / 2) / ticks).ok()
     }
+}
+
+/// Two back ends with the same weights should not differ by more in any logit of
+/// Granite 4.0 350M. Its usual answer came to 0.00007 on the PC, and one product
+/// of zeros in the prompt to 0.0028 at least.
+pub const USUAL_DISTANCE: f32 = 0.001;
+
+/// The largest distance of two numbers at the same place. Infinite if they cannot
+/// be compared: different lengths, or one that is no number.
+pub fn farthest(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    a.iter().zip(b).fold(0.0, |most, (a, b)| {
+        let off = (a - b).abs();
+        if off.is_nan() {
+            f32::INFINITY
+        } else {
+            most.max(off)
+        }
+    })
 }
 
 /// Text of unknown origin in one short line: at most [`Self::MOST`]
@@ -109,6 +131,21 @@ mod tests {
         let most = "x".repeat(Foreign::MOST);
         assert_eq!(show(&most), most);
         assert_eq!(show(&(most.clone() + "y")), most + "...");
+    }
+
+    #[test]
+    fn what_cannot_be_compared_is_far_away() {
+        assert_eq!(farthest(&[1.0, -2.0, 3.0], &[1.0, 2.0, 3.5]), 4.0);
+        assert_eq!(farthest(&[], &[]), 0.0);
+        for (a, b) in [
+            (&[1.0, f32::NAN, 1.0][..], &[1.0, 1.0, 1.0][..]),
+            (&[f32::INFINITY, 1.0], &[f32::INFINITY, 1.0]),
+            (&[1.0, 2.0], &[1.0]),
+            (&[], &[1.0]),
+        ] {
+            assert_eq!(farthest(a, b), f32::INFINITY, "{a:?} {b:?}");
+            assert_eq!(farthest(b, a), f32::INFINITY, "{a:?} {b:?}");
+        }
     }
 
     #[test]

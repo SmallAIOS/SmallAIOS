@@ -129,6 +129,8 @@ pub struct Checked<P, B> {
     pub first_unequal: Option<Unequal>,
     /// The largest error, as a part of what its bound allows.
     pub worst: f64,
+    /// Whether it has ended because a result was outside its bound.
+    pub outside: bool,
 }
 
 impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> Checked<P, B> {
@@ -141,6 +143,7 @@ impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> Checked<P, B> {
             unequal_rows: 0,
             first_unequal: None,
             worst: 0.0,
+            outside: false,
         }
     }
 }
@@ -178,6 +181,7 @@ impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> MatrixProduct for
                 // What is not a number is not near enough, nor is anything
                 // to a sum that is not finite.
                 if off.is_nan() || off > most || !most.is_finite() {
+                    self.outside = true;
                     return Err(DecoderError::Backend(format!(
                         "{name}, row {row}: {result:e} instead of {exact:e}, \
                          may be off by {most:e}"
