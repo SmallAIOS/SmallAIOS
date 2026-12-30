@@ -22,7 +22,7 @@ use super::steps::{Board, Failure, Going};
 pub(super) const SERVE_US: u64 = 10_000;
 /// Between two looks for a mark, and how many of them come between two looks at
 /// what may have gone wrong.
-const MARK_ROUND_US: u64 = 100;
+pub(super) const MARK_ROUND_US: u64 = 100;
 const LOOKS_PER_TROUBLE: u32 = 10;
 pub(super) const ROUND_US: u64 = 100;
 
@@ -184,6 +184,16 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
     pub fn wait<T>(
         &mut self,
         limit_ms: u64,
+        look: impl FnMut(&mut Self) -> Result<Option<T>, Failure>,
+    ) -> Result<Ended<T>, Failure> {
+        self.wait_by(limit_ms, MARK_ROUND_US, look)
+    }
+
+    /// The same with so many microseconds between two looks.
+    pub fn wait_by<T>(
+        &mut self,
+        limit_ms: u64,
+        round: u64,
         mut look: impl FnMut(&mut Self) -> Result<Option<T>, Failure>,
     ) -> Result<Ended<T>, Failure> {
         let start = self.going.board.now();
@@ -199,7 +209,7 @@ impl<'a, 'b, B: Board, K: Kind> Step<'a, 'b, B, K> {
                 if self.going.since(part) >= SERVE_US || took >= limit_ms * 1000 {
                     break;
                 }
-                self.going.pause(MARK_ROUND_US);
+                self.going.pause(round);
             }
             self.serve()?;
         }

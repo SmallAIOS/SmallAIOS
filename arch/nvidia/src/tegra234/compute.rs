@@ -19,7 +19,9 @@
 //!
 //! **With a limit of 8** the memory of our kernels is in the channel's tables
 //! from the start, and between the second mark and the stop come the launches
-//! of step 8, see `vector_run.rs`. Without them nothing here is different.
+//! of step 8, see `vector_run.rs`. Without them nothing here is different. A
+//! limit of 9 does the same for step 9, whose launches follow those, see
+//! `matrix_run.rs`.
 
 use alloc::boxed::Box;
 
@@ -35,6 +37,8 @@ use super::copy_stop::said;
 use super::falcons::Layout;
 use super::first_context::{ErrorWords, FecsMethodOpen, Unfinished};
 use super::image::Image;
+use super::matrix::Matrix;
+use super::matrix_run::Products;
 use super::programs::{check_clocks, Known, Running};
 use super::region;
 use super::regs;
@@ -81,8 +85,9 @@ pub(super) struct Own {
     /// Memory faults that were there at the first look. None: no answer.
     pub old_faults: Option<u32>,
     pub errors: ErrorWords,
-    /// Which step this is by now: 7, or 8.
+    /// Which step this is by now, 7 to 9, and which is the last one.
     pub number: u32,
+    pub limit: u32,
     /// For step 8: our kernels, until they are in the GPU's memory, that memory,
     /// and the error words of the SMs.
     pub kernels: Option<Box<Image<'static>>>,
@@ -92,17 +97,22 @@ pub(super) struct Own {
     /// Launches whose doorbell was rung.
     pub rung: usize,
     pub sm_words: SmWords,
+    /// For step 9: its memory, and what its results were like.
+    pub matrix: Option<Box<Matrix>>,
+    pub products: Products,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
 }
 
-/// Step 7, and with `kernels` step 8 behind it. `number` is the step that has
+/// Step 7, and with `kernels` step 8 behind it, and step 9 if `limit` says so.
+/// `number` is the step that has
 /// come to its end, or has failed.
 #[inline(never)]
 pub(super) fn compute<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
     kernels: Option<Image<'static>>,
+    limit: u32,
     number: &mut u32,
 ) -> Result<Running<B::Registers>, (Failure, End)> {
     let going = &mut Going::new(board, STEP_7_MS);
@@ -143,11 +153,14 @@ pub(super) fn compute<B: Board>(
         old_faults: None,
         errors: ErrorWords::NONE,
         number: *number,
+        limit,
         kernels: kernels.map(Box::new),
         vector: None,
         words_told: 0,
         rung: 0,
         sm_words: SmWords::NONE,
+        matrix: None,
+        products: Products::NONE,
         times: [0; 7],
     };
     let mut step = Step::<B>::new(&mut window, &mut pmu, going, Reached::Look, own);
@@ -258,6 +271,10 @@ impl<B: Board> Step<'_, '_, B> {
         if has_kernels {
             self.begin_step_8()?;
             self.run_kernels(&submitted)?;
+            if self.own.matrix.is_some() {
+                self.begin_step_9()?;
+                self.run_products(&submitted)?;
+            }
         }
         self.reached = Reached::Stop;
         self.stop()?;
@@ -502,7 +519,13 @@ impl<B: Board> Step<'_, '_, B> {
              wait for the engine {longest} us"
         ));
         if self.own.number > 7 {
-            return self.kernels_have_run();
+            self.marks_are_there()?;
+            if self.own.number > 8 {
+                self.products_were_right();
+            } else {
+                self.kernels_have_run();
+            }
+            return Ok(());
         }
         let not_seen = self.own.errors.not_seen();
         self.going.tell(format_args!(

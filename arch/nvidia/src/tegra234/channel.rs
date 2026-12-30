@@ -112,7 +112,7 @@ pub(super) struct Contents {
 }
 
 /// Every step can be undone, so no two inputs have the same result.
-const fn mix(value: u64) -> u64 {
+pub(super) const fn mix(value: u64) -> u64 {
     // Odd numbers without a pattern.
     let value = value.wrapping_mul(11_400_714_819_323_198_485);
     let value = (value ^ value >> 32).wrapping_mul(13_787_848_793_156_543_929);

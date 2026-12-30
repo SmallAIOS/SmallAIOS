@@ -765,6 +765,22 @@ smallaios_kernel::sourced! {
     INPUT_PAGES: u64 = 32;
     RESULTS_PLACE: u64 = 0x1009_0000;
     RESULT_PAGES: u64 = 64;
+    /// Step 9: the weights of the matrices, the vectors, and where the products
+    /// come. The channel's tables get so many pages more for them.
+    WEIGHTS_PLACE: u64 = 0x1020_0000;
+    WEIGHT_PAGES: u64 = 3136;
+    FACTORS_PLACE: u64 = 0x100e_0000;
+    FACTOR_PAGES: u64 = 16;
+    PRODUCTS_PLACE: u64 = 0x1010_0000;
+    PRODUCT_PAGES: u64 = 20;
+    MATRIX_TABLE_PAGES: u64 = 7;
+    /// The numbers of step 9, made of random bits. Of four BF16 in a word: which
+    /// bits stay, and what is added, so that the exponents are 118 to 125. Of an
+    /// input the same for exponents of 126 and 127.
+    WEIGHT_BITS: u64 = 0x83ff_83ff_83ff_83ff;
+    WEIGHT_BASE: u64 = 0x3b00_3b00_3b00_3b00;
+    FACTOR_BITS: u32 = 0x80ff_ffff;
+    FACTOR_BASE: u32 = 0x3f00_0000;
     /// The mark of launch 1 is this and 1. `write_last` multiplies by the other
     /// in each round.
     LAUNCH_MARKS: u32 = 0x5a08_0000;

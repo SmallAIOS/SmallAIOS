@@ -20,7 +20,7 @@ use super::channel::{Contents, What};
 use super::context_walk::{CheckedChannel, Work};
 use super::image::{Image, Kind};
 use super::launch::{self, Argument, Asked, Loaded};
-use super::launch_walk::{self, Change, CheckedLaunch, Idle, Notes};
+use super::launch_walk::{self, Around, Change, CheckedLaunch, Idle, Notes};
 use super::page_tables::{Rights, Tables};
 use super::region::{Ours, Piece, Region, View, PAGE};
 use super::regs;
@@ -49,7 +49,7 @@ const RESULT_AT: usize = PAGE as usize;
 
 const ADD: &str = "vector_add";
 const LAST: &str = "write_last";
-const PROGRAMS: [&str; 2] = [ADD, LAST];
+pub(super) const PROGRAMS: [&str; 2] = [ADD, LAST];
 /// The marks: this and the number of the launch, from 1 on.
 const MARK: u32 = regs::LAUNCH_MARKS;
 
@@ -80,6 +80,9 @@ pub enum Wrong {
     /// How many results are wrong; the first of them, what is there, and what
     /// must be.
     Results(usize, usize, u32, u32),
+    /// Step 9: how many results are too far off, how many there are, and which
+    /// is the first; what is there, and what the CPU has.
+    Rows([usize; 3], u32, u32),
     /// Only a second look has found all of them right: the first one that was
     /// not there before.
     TooEarly(usize),
@@ -116,6 +119,11 @@ impl fmt::Display for Wrong {
                 f,
                 "{count} of {NUMBERS} results are wrong, first number {first}: {found:#010x}, \
                  wanted {wanted:#010x}"
+            ),
+            Self::Rows([count, all, first], found, wanted) => write!(
+                f,
+                "{count} of {all} results are too far off, first row {first}: {found:#010x}, the \
+                 CPU has {wanted:#010x}"
             ),
             Self::TooEarly(first) => write!(
                 f,
@@ -281,10 +289,21 @@ pub(super) struct Vector {
     inputs: Piece,
     results: Piece,
     contents: Contents,
-    shown: [Work; 5],
+    /// The first ones are its own, then those of step 9.
+    shown: [Work; 8],
+    works: usize,
     /// What was asked for last at each place.
     places: [Option<Right>; PLACES],
     begun: usize,
+    /// Launches of step 9, in the same memory for launches.
+    others: usize,
+}
+
+/// Blocks of threads, and threads of a block.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Grid {
+    pub blocks: [u32; 3],
+    pub threads: [u32; 3],
 }
 
 /// The launch that a doorbell may start.
@@ -308,13 +327,14 @@ fn pattern(piece: &mut Piece, contents: Contents) {
 
 impl Vector {
     /// Take the memory, fill it, and show it to the channel, whose tables
-    /// nobody has checked yet.
+    /// nobody has checked yet. `names`: the kernels that are put there.
     #[inline(never)]
     pub fn make(
         region: &mut Region,
         tables: &mut Tables,
         contents: Contents,
         image: &Image<'static>,
+        names: &[&str],
     ) -> Result<Box<Self>, &'static str> {
         const NONE: &str = "there is no memory left";
         let pieces = launch::Pieces::take(region).ok_or(NONE)?;
@@ -335,6 +355,9 @@ impl Vector {
             descriptors,
             work((inputs.memory(), regs::INPUTS_PLACE, false)),
             work((results.memory(), regs::RESULTS_PLACE, true)),
+            code,
+            code,
+            code,
         ];
         pattern(&mut inputs, contents);
         pattern(&mut results, contents);
@@ -348,25 +371,33 @@ impl Vector {
             }
         }
         Ok(Box::new(Self {
-            loaded: Some(pieces.load(image, &PROGRAMS, contents)?),
+            loaded: Some(pieces.load(image, names, contents)?),
             idle: None,
             inputs,
             results,
             contents,
             shown,
+            works: 5,
             places: [None; PLACES],
             begun: 0,
+            others: 0,
         }))
     }
 
     /// For the check of the channel's tables.
-    pub const fn shown(&self) -> &[Work] {
-        &self.shown
+    pub fn shown(&self) -> &[Work] {
+        &self.shown[..self.works]
     }
 
-    /// Launches for which something was written.
+    /// The channel's tables show this, too: the memory of step 9.
+    pub fn show_too(&mut self, more: [Work; 3]) {
+        self.shown[5..].copy_from_slice(&more);
+        self.works = self.shown.len();
+    }
+
+    /// Launches for which something was written, those of step 9 included.
     pub const fn begun(&self) -> usize {
-        self.begun
+        self.begun + self.others
     }
 
     /// Look at it where it lies, before the GPU knows the channel.
@@ -428,7 +459,7 @@ impl Vector {
             blocks: BLOCKS,
             threads: THREADS,
             arguments,
-            number: MARK + self.begun as u32,
+            number: number(self.begun() - 1),
         };
         let data = [&self.inputs, &self.results];
         let around = channel.around(&data);
@@ -438,6 +469,29 @@ impl Vector {
             right,
             place,
         })
+    }
+
+    /// The same for a launch of step 9, whose data is not here.
+    pub fn prepare_other(
+        &mut self,
+        name: &str,
+        grid: Grid,
+        arguments: &[Argument],
+        around: Around<'_>,
+        clean: impl FnMut(Ours),
+    ) -> Result<CheckedLaunch<'static>, Wrong> {
+        const RUNS: Wrong = Wrong::Asked("the last one has not ended");
+        let idle = self.idle.take().ok_or(RUNS)?;
+        let program = idle.program(name).ok_or(Wrong::Asked("no such kernel"))?;
+        self.others += 1;
+        let asked = Asked {
+            program,
+            blocks: grid.blocks,
+            threads: grid.threads,
+            arguments,
+            number: number(self.begun() - 1),
+        };
+        Ok(idle.prepare(&asked, around, clean)?)
     }
 
     /// The launch has ended, and its memory is for the next one.

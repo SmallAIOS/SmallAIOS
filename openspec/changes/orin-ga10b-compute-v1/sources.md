@@ -872,6 +872,12 @@ Written and checked on 2026-12-29, not yet used on a board. In memory, made by `
 | Its mark, and its entry in the ring | at 0x80 of the marks, 64 bytes each; entry 2 | | | `LAUNCH_MARK_AT` 0x80, `LAUNCH_MARK_BYTES` 64, `LAUNCH_ENTRY` 2 |
 | The most launches in a boot, as 8 pages of commands have room for. The most threads in a block | 248; 1024 | our choice | CUDA's limit for a block is 1024 as well | `MOST_LAUNCHES` 248, `MOST_THREADS` 1024 |
 | What the kernels of step 8 read: 32 pages, and where they write: 64 pages, both with bands | 0x10060000, 0x10090000 | needed: 4, as the kernels load single numbers | | `INPUTS_PLACE` 0x10060000, `INPUT_PAGES` 32, `RESULTS_PLACE` 0x10090000, `RESULT_PAGES` 64 |
+| Step 9: the weights, 3136 pages for 6272 rows and 1024 columns of 2 bytes | 0x10200000 | needed: 8 as the kernel loads words of 64 bits, wanted: 256 | | `WEIGHTS_PLACE` 0x10200000, `WEIGHT_PAGES` 3136 |
+| Step 9: the vectors: 16 pages, 4 vectors of 2048 numbers in the first 8 | 0x100e0000 | needed: 16, PTX manual, `ld` of a vector of four | | `FACTORS_PLACE` 0x100e0000, `FACTOR_PAGES` 16 |
+| Step 9: the products: 20 pages, 2 places of 8 pages, each with a band page before and behind | 0x10100000 | needed: 4 | | `PRODUCTS_PLACE` 0x10100000, `PRODUCT_PAGES` 20 |
+| Step 9: pages that the channel's tables need more, one for each 2 MiB of the weights that is touched | 7 | our count | | `MATRIX_TABLE_PAGES` 7 |
+| Step 9: made-up weights, four BF16 (sign, 8 bits of exponent, 7 of fraction) in a word: random bits that stay, and what is added: exponents 118 to 125 | 0x83ff83ff83ff83ff, 0x3b003b003b003b00 | our choice, so that the CPU's sums are exact | | `WEIGHT_BITS` 0x83ff83ff83ff83ff, `WEIGHT_BASE` 0x3b003b003b003b00 |
+| Step 9: made-up vectors, the same for an `f32`: exponents 126 and 127 | 0x80ffffff, 0x3f000000 | our choice, as above | | `FACTOR_BITS` 0x80ffffff, `FACTOR_BASE` 0x3f000000 |
 | Marks of step 8: the number of the launch from 1 on, added to this | 0x5a080000 | | | `LAUNCH_MARKS` 0x5a080000 |
 | `write_last`: in each round x becomes x times this, plus 1 | 0x9e3779b1 | our kernel, `gpu-kernels/src` | | `LAST_FACTOR` 0x9e3779b1 |
 

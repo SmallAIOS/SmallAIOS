@@ -33,10 +33,11 @@ use super::copy_report::Explained;
 use super::devices::{Devices, Host};
 use super::firmware::NETLIST;
 use super::floorsweep::{changes, writes, Parts};
+use super::matrix::{Matrix, PRODUCT};
 use super::programs::check_clocks;
 use super::regs::{self, Register};
-use super::steps::{Board, Failure};
-use super::vector::Vector;
+use super::steps::{Board, Failure, KERNEL_STEP};
+use super::vector::{Vector, PROGRAMS};
 
 pub(super) type FecsMethodOpen = Option<&'static FecsMethod>;
 
@@ -512,13 +513,32 @@ impl<B: Board> Step<'_, '_, B> {
             image_bytes: self.own.image_bytes,
             parts,
             contents,
-            launches: self.own.kernels.is_some(),
+            more_pages: match (&self.own.kernels, self.own.limit > KERNEL_STEP) {
+                (None, _) => 0,
+                (Some(_), false) => 1,
+                (Some(_), true) => 1 + regs::MATRIX_TABLE_PAGES,
+            },
         };
+        let most_rows = self.going.board.most_rows();
         let region = self.going.board.region().ok_or(Failure::NoMemory)?;
         let mut built = build(region, wanted).map_err(Failure::Channel)?;
         if let Some(kernels) = self.own.kernels.take() {
-            let vector = Vector::make(region, &mut built.channel, contents, &kernels);
-            self.own.vector = Some(vector.map_err(Failure::Channel)?);
+            let with_matrix = self.own.limit > KERNEL_STEP;
+            let names: &[&str] = if with_matrix {
+                &[PROGRAMS[0], PROGRAMS[1], PRODUCT]
+            } else {
+                &PROGRAMS
+            };
+            let tables = &mut built.channel;
+            let vector = Vector::make(region, tables, contents, &kernels, names);
+            let mut vector = vector.map_err(Failure::Channel)?;
+            if with_matrix {
+                let matrix = Matrix::make(region, tables, contents, most_rows);
+                let matrix = matrix.map_err(Failure::Channel)?;
+                vector.show_too(matrix.shown());
+                self.own.matrix = Some(matrix);
+            }
+            self.own.vector = Some(vector);
         }
         let rest = region.rest();
         self.serve()?;

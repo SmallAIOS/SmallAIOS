@@ -42,7 +42,7 @@ fn wanted(parts: &Parts) -> Wanted<'_> {
         image_bytes: IMAGE_BYTES,
         parts,
         contents: SEED,
-        launches: false,
+        more_pages: 0,
     }
 }
 
@@ -797,7 +797,7 @@ fn pieces_and_tables_that_are_exchanged_are_refused() {
         let outside = outside(inside(&region));
         let parts = ours();
         let wanted = Wanted {
-            launches: true,
+            more_pages: 1,
             ..wanted(&parts)
         };
         let mut built = build(&mut region, wanted).unwrap();
@@ -1062,7 +1062,7 @@ fn a_launch_fits_into_the_channel() {
         let inside = inside(&region);
         let parts = ours();
         let wanted = Wanted {
-            launches: true,
+            more_pages: 1,
             ..wanted(&parts)
         };
         let start = region.rest().start();

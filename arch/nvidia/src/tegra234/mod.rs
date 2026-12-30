@@ -37,8 +37,9 @@
 //! | The probe after step 6 writes nothing to the graphics engine or its runlist | the window's `may_only_read`, and its list has them only to read |
 //! | Only an image that our own build could have made is used | [`image::Image`] has kernels only after it was read in full, and refuses what it does not know |
 //! | The GPU starts only a launch that was checked where it lies | [`launch_walk::CheckedLaunch`] is what a doorbell needs, and only the second reader makes one |
+//! | A matrix product stays in its memory | the kernel's own loops end by rows and columns, and [`launch_walk`] compares these with the memory that each address leads to |
 //! | One launch at a time | [`launch_walk::Idle`] goes into the launch, and comes back only after the finish sequence |
-//! | Kernels write only to memory of their own | the channel's tables show everything else that a kernel can reach as read-only, but its marks and descriptors; `vector.rs` looks at all of it after each part of step 8 |
+//! | Kernels write only to memory of their own | the channel's tables show everything else that a kernel can reach as read-only, but its marks and descriptors; `vector.rs` and `matrix.rs` look at all of it after each part of steps 8 and 9 |
 //! | FECS and the graphics engine get only a context that was checked where it lies | the window's `ask_fecs` and `write_buffers` take a [`context_walk::CheckedContext`], and only the second reader makes one |
 //! | The channel gets only an image that FECS has saved | [`context_walk::SavedImage`] needs FECS's own five marks |
 //! | Lists for the first context are checked in full before the first write | [`context_lists`] alone makes them, and the window takes nothing but their entries |
@@ -78,6 +79,8 @@ pub mod launch;
 mod launch_commands;
 pub mod launch_walk;
 pub mod lines;
+pub mod matrix;
+mod matrix_run;
 pub mod netlist;
 pub mod node;
 pub mod page_tables;
@@ -122,6 +125,8 @@ mod launch_reference;
 #[cfg(all(test, unix))]
 mod launch_tests;
 #[cfg(all(test, unix))]
+mod matrix_tests;
+#[cfg(all(test, unix))]
 mod page_tests;
 #[cfg(test)]
 mod pmu_simulator;
@@ -145,4 +150,6 @@ mod vector_tests;
 pub use commands::Form;
 pub use copy::{parse_choice, Case, Choice, MAX_CHOICE_FILE};
 pub use probe::{parse_probe, MAX_PROBE_FILE};
-pub use steps::{highest_step, parse_limit, run, Board, End, Memory, COPY_STEP, LAST_STEP};
+pub use steps::{
+    highest_step, parse_limit, run, Board, End, Memory, COPY_STEP, KERNEL_STEP, LAST_STEP,
+};

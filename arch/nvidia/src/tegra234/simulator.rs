@@ -161,6 +161,7 @@ pub struct Chip {
     /// in step 8.
     pub bad_turns: Vec<(u32, usize)>,
     pub is_step_8: bool,
+    pub is_step_9: bool,
     pub reads: usize,
     /// With the files of step 4.
     pub gsp: Option<Gsp>,
@@ -741,6 +742,8 @@ pub struct Orin {
     pub stop_at: Option<(u64, Reason)>,
     /// New work is refused from this time on.
     pub refuse_at: Option<(u64, Reason)>,
+    /// The most rows of a matrix in step 9.
+    pub most_rows: u32,
     /// Time each boundary takes, for the total limits.
     pub boundary_takes: u64,
     /// From this time on.
@@ -812,6 +815,7 @@ impl Orin {
             bad_read_is_noted: false,
             bad_turns: Vec::new(),
             is_step_8: false,
+            is_step_9: false,
             reads: 0,
             gsp: None,
             pmu: None,
@@ -856,6 +860,7 @@ impl Orin {
             stray_write: None,
             stop_at: None,
             refuse_at: None,
+            most_rows: 512,
             boundary_takes: 0,
             boundary_slow_from: 0,
             boundaries: Vec::new(),
@@ -1040,6 +1045,10 @@ impl Board for Orin {
         self.kernels
     }
 
+    fn most_rows(&self) -> u32 {
+        self.most_rows
+    }
+
     fn choice(&self) -> Choice {
         self.choice
     }
@@ -1111,6 +1120,7 @@ impl Board for Orin {
         chip.is_step_5 |= line.starts_with("GPU step 5: ");
         chip.is_step_6 |= line.starts_with("GPU step 6: ");
         chip.is_step_8 |= line.starts_with("GPU step 8: ");
+        chip.is_step_9 |= line.starts_with("GPU step 9: ");
         if line.starts_with("GPU step 7: ") && !chip.is_step_7 {
             chip.is_step_7 = true;
             chip.copy.as_mut().unwrap().begin_graphics();

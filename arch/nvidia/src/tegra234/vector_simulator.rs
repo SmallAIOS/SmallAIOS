@@ -1,7 +1,7 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The launches of step 8 on the pretend Orin: part of `copy_simulator.rs`,
+//! The launches of steps 8 and 9 on the pretend Orin: part of `copy_simulator.rs`,
 //! which has the channel, and like that one written from the documents and not
 //! with the driver's constants.
 //!
@@ -28,6 +28,8 @@ pub enum Fault {
     Number(usize, u32),
     /// The results of the launch before, by its bank.
     Old,
+    /// Of a matrix product: made of another matrix or vector than it should.
+    Other(Slip),
     /// The results come so many microseconds after the mark.
     Late(u64),
     /// The mark comes at once, and the results when the kernel ends.
@@ -51,11 +53,32 @@ pub enum Fault {
     NoClock,
 }
 
+/// What a matrix product can get wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slip {
+    /// One row, from this column on by four, has the weights of the next four.
+    Row(usize),
+    /// Neighbours among the weights of a word changed places.
+    Swapped,
+    /// One weight of a row has the other sign, or its lowest bit changed.
+    Sign(usize, usize),
+    Lowest(usize, usize),
+    /// Row after row in memory, not in panels.
+    ByRows,
+    /// This block of 128 rows wrote nothing.
+    Block(usize),
+    /// The vector that begins so many bytes later.
+    Input(u64),
+    /// The sums are added in another order.
+    Order,
+}
+
 /// Which kernel this code is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Program {
     Add,
     Last,
+    Product,
 }
 
 pub struct Kernels {
@@ -64,6 +87,8 @@ pub struct Kernels {
     /// How long `vector_add` takes, and 1000 rounds of `write_last`.
     pub add_takes: u64,
     pub rounds_take: u64,
+    /// Bytes of weights that a matrix product reads in a microsecond.
+    pub bytes_each: u64,
     /// By the launch, counted from 0.
     pub faults: Vec<(usize, Fault)>,
     /// Registers that give only error answers from the first launch on.
@@ -93,6 +118,8 @@ impl Kernels {
             programs: Vec::new(),
             add_takes: 30,
             rounds_take: 200,
+            // 204 MHz with 32 bytes each: what our board can do at most.
+            bytes_each: 6528,
             faults: Vec::new(),
             silent: Vec::new(),
             writes_descriptors: false,
@@ -150,6 +177,7 @@ impl Copy {
             (0x1001_0000, 0x1003_0000),
             (0x1003_1000, 0x1004_1000),
             (0x1009_0000, 0x100d_0000),
+            (0x1010_0000, 0x1011_4000),
         ];
         for place in ranges.into_iter().flat_map(|(a, b)| (a..b).step_by(4096)) {
             if let Some((memory, _)) = self.walk(root, place) {
@@ -251,6 +279,69 @@ impl Copy {
         }
     }
 
+    fn weights(&self, place: u64, bytes: u64) -> Vec<u8> {
+        let mut all = Vec::with_capacity(bytes as usize);
+        for page in (place..place + bytes).step_by(4096) {
+            let memory = self.shown(page, false);
+            for line in (memory..memory + 4096).step_by(64) {
+                all.extend(self.memory_line(line));
+            }
+        }
+        all
+    }
+
+    /// `y = W * x`, by the comment of the kernel and by the PTX manual: panels
+    /// of 32 rows, in each a word of four BF16 for each row, then the next four
+    /// columns. Four sums with fused steps, then `(a + b) + (c + d)`.
+    fn product(&self, places: [u64; 2], rows: usize, cols: usize, slip: Option<Slip>) -> Vec<u32> {
+        assert_eq!([rows % 128, cols % 4], [0; 2]);
+        let [weights, input] = places;
+        assert_eq!([weights % 256, input % 16], [0; 2]);
+        let weights = self.weights(weights, (rows * cols * 2) as u64);
+        let input = match slip {
+            Some(Slip::Input(later)) => input + later,
+            _ => input,
+        };
+        let input = self.words_at(input, cols, false);
+        let input: Vec<f32> = input.iter().map(|(_, w)| f32::from_bits(*w)).collect();
+        let row_of = |row: usize| {
+            let mut sums = [0f32; 4];
+            for (four, inputs) in input.chunks_exact(4).enumerate() {
+                let panel = row / 32 * 32 * cols * 2;
+                let mut at = panel + (four * 32 + row % 32) * 8;
+                match slip {
+                    Some(Slip::Row(wrong)) if wrong == row => {
+                        at = panel + ((four + 1) % (cols / 4) * 32 + row % 32) * 8;
+                    }
+                    Some(Slip::ByRows) => at = (row * cols + four * 4) * 2,
+                    _ => {}
+                }
+                for (i, x) in inputs.iter().enumerate() {
+                    let place = at
+                        + 2 * if slip == Some(Slip::Swapped) {
+                            i ^ 1
+                        } else {
+                            i
+                        };
+                    let mut half = u16::from_le_bytes([weights[place], weights[place + 1]]);
+                    half ^= match slip {
+                        Some(Slip::Sign(r, c)) if (r, c) == (row, four * 4 + i) => 0x8000,
+                        Some(Slip::Lowest(r, c)) if (r, c) == (row, four * 4 + i) => 1,
+                        _ => 0,
+                    };
+                    sums[i] = f32::from_bits(u32::from(half) << 16).mul_add(*x, sums[i]);
+                }
+            }
+            let [a, b, c, d] = sums;
+            match slip {
+                Some(Slip::Order) => ((a + b) + c) + d,
+                _ => (a + b) + (c + d),
+            }
+            .to_bits()
+        };
+        (0..rows).map(row_of).collect()
+    }
+
     /// Decode the descriptor, and do what the kernel does.
     fn start(&mut self, launch: usize, fault: Option<Fault>) {
         let place = self.kernels.descriptor;
@@ -265,7 +356,6 @@ impl Copy {
         assert_eq!([bits(576, 579), bits(580, 583)], [0, 3], "its version");
         let blocks = [bits(384, 415), bits(416, 431), bits(448, 463)];
         let threads = [bits(592, 607), bits(608, 623), bits(624, 639)];
-        assert_eq!((blocks, threads), ([4, 1, 1], [256, 1, 1]));
         assert_eq!(bits(640, 647), 1, "its banks");
         let (code, bank) = (bits(1536, 1584), bits(1024, 1072));
         let bank_bytes = bits(1075, 1087) * 16;
@@ -279,7 +369,12 @@ impl Copy {
             let words = self.words_at(bank, 128, false);
             words.into_iter().map(|(_, word)| word).collect()
         };
-        assert_eq!([bank[0], bank[3]], [256, 4], "the bank's own words");
+        let grid = [threads[0], blocks[0]];
+        assert_eq!([bank[0], bank[3]].map(u64::from), grid, "the bank's words");
+        assert_eq!([blocks[1], blocks[2], threads[1], threads[2]], [1; 4]);
+        if program != Program::Product {
+            assert_eq!(grid, [256, 4]);
+        }
         let word = |at: usize| {
             assert!((at as u64) < bank_bytes);
             bank[at / 4]
@@ -305,9 +400,22 @@ impl Copy {
                 let takes = u64::from(rounds) * self.kernels.rounds_take / 1000;
                 (out, all.collect(), takes, [out].to_vec(), rounds)
             }
+            Program::Product => {
+                let [w, x, y] = [0x160, 0x168, 0x170].map(address);
+                let (rows, cols) = (word(0x178), word(0x17c));
+                assert_eq!(grid, [128, u64::from(rows / 128)]);
+                let slip = match fault {
+                    Some(Fault::Other(slip)) => Some(slip),
+                    _ => None,
+                };
+                let all = self.product([w, x], rows as usize, cols as usize, slip);
+                let bytes = u64::from(rows) * u64::from(cols) * 2;
+                let takes = 50 + bytes / self.kernels.bytes_each;
+                (y, all, takes, [w, x, y].to_vec(), rows)
+            }
         };
         self.kernels.launches.push((program, addresses, number));
-        let places = self.words_at(output, THREADS, true);
+        let places = self.words_at(output, results.len(), true);
         let ends = match fault {
             Some(Fault::NeverEnds | Fault::Error(_, _, false)) => EVER,
             _ => self.now + takes,
@@ -320,7 +428,11 @@ impl Copy {
             let held = match fault {
                 Some(Fault::Nothing | Fault::NeverEnds | Fault::Error(..)) => continue,
                 Some(Fault::Number(wrong, bits)) if wrong == at => *result ^ bits,
-                Some(Fault::Old) => self.kernels.before[at],
+                Some(Fault::Old) => match self.kernels.before.get(at) {
+                    Some(old) => *old,
+                    None => continue,
+                },
+                Some(Fault::Other(Slip::Block(block))) if block == at / 128 => continue,
                 Some(Fault::Late(late)) => {
                     self.later(after + 5 + late, Work::Word(*place, *result));
                     continue;

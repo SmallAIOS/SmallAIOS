@@ -18,17 +18,18 @@
 //! away, and only those that have answered.
 
 use super::access::{answered, Submitted};
-use super::channel_run::{ChannelMemory, Ended, NO_MEMORY};
+use super::channel_run::{ChannelMemory, Ended, MARK_ROUND_US, NO_MEMORY};
 use super::compute::{inside, Step};
 use super::context_report::Reached;
 use super::context_walk::Outside;
 use super::copy_report::Explained;
 use super::finish::{finish, Hands};
-use super::launch_walk::{time_of, Notes};
+use super::launch_walk::{time_of, CheckedLaunch, Notes};
+use super::matrix_run::PRODUCTS;
 use super::region::Ours;
 use super::regs::{self, Register};
 use super::steps::{check_guards, Board, Failure};
-use super::vector::{number, warp_error, Bits, Pace, Ready, Right, Task, Wrong};
+use super::vector::{number, warp_error, Bits, Pace, Right, Task, Wrong};
 use super::vector::{FIRST_ROUNDS, LAUNCHES, MANY};
 
 /// For one launch, and for all of step 8.
@@ -81,42 +82,44 @@ impl SmWords {
 /// How long the launches of a part took, in microseconds from right before the
 /// doorbell to the first look that has found the mark.
 #[derive(Debug, Clone, Copy)]
-struct Times {
-    least: u64,
-    most: u64,
-    sum: u64,
-    count: u64,
+pub(super) struct Times {
+    pub least: u64,
+    pub most: u64,
+    pub sum: u64,
+    pub count: u64,
 }
 
 impl Times {
-    const NONE: Self = Self {
+    pub const NONE: Self = Self {
         least: u64::MAX,
         most: 0,
         sum: 0,
         count: 0,
     };
 
-    fn add(&mut self, took: u64) {
+    pub fn add(&mut self, took: u64) {
         self.least = self.least.min(took);
         self.most = self.most.max(took);
         self.sum += took;
         self.count += 1;
     }
 
-    fn mean(&self) -> u64 {
+    pub fn mean(&self) -> u64 {
         self.sum / self.count.max(1)
     }
 }
 
 /// The finish sequence on the window. After every error the launch counts as
 /// still running.
-struct OnTheWindow<'x, 'a, 'b, B: Board> {
-    step: &'x mut Step<'a, 'b, B>,
+pub(super) struct OnTheWindow<'x, 'a, 'b, B: Board> {
+    pub step: &'x mut Step<'a, 'b, B>,
     /// Which launch, counted from 0.
-    launch: usize,
+    pub launch: usize,
     /// The board's count right before the doorbell.
-    rung: u64,
-    took: u64,
+    pub rung: u64,
+    /// Microseconds between two looks for the mark.
+    pub round: u64,
+    pub took: u64,
 }
 
 impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
@@ -133,7 +136,9 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
             line.ok_or(wrong(Wrong::Asked("its mark is not where it should be")))?
         };
         let mut looks = 0;
-        let ended = self.step.wait(LAUNCH_MS, |step| {
+        // As often for every round: what is looked at takes the CPU's time.
+        let looks_per_trouble = LOOKS_PER_TROUBLE * (MARK_ROUND_US / self.round) as u32;
+        let ended = self.step.wait_by(LAUNCH_MS, self.round, |step| {
             step.going.board.clean_and_invalidate(line);
             let memory = step.memory.as_ref().ok_or(NO_MEMORY)?;
             match memory.mark(which) {
@@ -145,7 +150,7 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
                 }
             }
             looks += 1;
-            if looks % LOOKS_PER_TROUBLE == 0 {
+            if looks % looks_per_trouble == 0 {
                 step.trouble()?;
             }
             Ok(None)
@@ -183,7 +188,7 @@ impl<B: Board> Step<'_, '_, B> {
         Ok(memory.read_up_to().unwrap_or(0))
     }
 
-    fn wrong(&self, why: Wrong) -> Failure {
+    pub(super) fn wrong(&self, why: Wrong) -> Failure {
         let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
         Failure::Launch(begun as u32, why)
     }
@@ -194,7 +199,8 @@ impl<B: Board> Step<'_, '_, B> {
     pub(super) fn begin_step_8(&mut self) -> Result<(), Failure> {
         check_guards(self.going.board)?;
         self.going.tell(format_args!(
-            "GPU step 7 of 8 done. Its channel stays for step 8 and is taken off after it"
+            "GPU step 7 of {} done. Its channel stays for step 8 and is taken off after it",
+            self.own.limit
         ));
         self.own.number = 8;
         self.reached = Reached::FirstLaunch;
@@ -294,13 +300,14 @@ impl<B: Board> Step<'_, '_, B> {
         self.going.board.may_begin().map_err(Failure::NotAccepted)?;
         // Before the doorbell, so that no kernel looks faster than it is.
         let rung = self.going.board.now();
-        self.start(submitted, &ready)?;
+        self.start(submitted, &ready.launch)?;
 
         let result = ready.result();
         let mut hands = OnTheWindow {
             step: self,
             launch,
             rung,
+            round: MARK_ROUND_US,
             took: 0,
         };
         let finished = finish(&mut hands, ready.launch)?;
@@ -376,12 +383,16 @@ impl<B: Board> Step<'_, '_, B> {
     }
 
     /// The doorbell, only for a launch that was looked at.
-    fn start(&mut self, submitted: &Submitted, ready: &Ready) -> Result<(), Failure> {
+    pub(super) fn start(
+        &mut self,
+        submitted: &Submitted,
+        launch: &CheckedLaunch<'_>,
+    ) -> Result<(), Failure> {
         let memory = self.memory.as_mut().ok_or(NO_MEMORY)?;
         let line = memory.shared_line().ok_or(NO_MEMORY)?;
         // The chip writes to this line, too.
         self.going.board.clean_and_invalidate(line);
-        let entries = ready.launch.entries();
+        let entries = launch.entries();
         memory.fill_ring_up_to(entries).ok_or(NO_MEMORY)?;
         self.going.board.clean_and_invalidate(line);
         self.window.ring(submitted)?;
@@ -426,7 +437,12 @@ impl<B: Board> Step<'_, '_, B> {
     /// After a part: the error words, all memory, and how long it took. `first`
     /// is its first launch.
     #[inline(never)]
-    fn after_part(&mut self, name: &str, times: &Times, first: usize) -> Result<(), Failure> {
+    pub(super) fn after_part(
+        &mut self,
+        name: &str,
+        times: &Times,
+        first: usize,
+    ) -> Result<(), Failure> {
         self.serve()?;
         self.tell_whether_idle("the last mark")?;
         self.judge_sm_words()?;
@@ -541,7 +557,16 @@ impl<B: Board> Step<'_, '_, B> {
         let wrong = |why| Failure::Launch(begun, why);
         if !passed {
             // Of a launch that has failed nobody knows its own memory.
-            vector.look_at_data(false, clean).map_err(wrong)?;
+            let is_last = self.own.number == 8;
+            let is_filled = self.reached > Reached::Numbers;
+            vector.look_at_data(!is_last, &mut clean).map_err(wrong)?;
+            if let Some(matrix) = self.own.matrix.as_ref().filter(|_| is_filled) {
+                let mut parts = matrix.parts();
+                parts
+                    .try_for_each(|part| matrix.look_at_weights(part, &mut clean))
+                    .and_then(|()| matrix.look_at_rest(&mut clean))
+                    .map_err(wrong)?;
+            }
             self.going.tell(format_args!(
                 "what the kernels read, and all memory between their results, is as it was"
             ));
@@ -550,29 +575,39 @@ impl<B: Board> Step<'_, '_, B> {
         let memory = self.memory.as_mut().ok_or(NO_MEMORY)?;
         let notes = vector.look(memory, &mut clean).map_err(wrong)?;
         self.tell_notes(notes);
+        self.look_at_matrix()?;
         self.going.tell(format_args!(
             "code, constants, inputs and results are as they must be"
         ));
         Ok(())
     }
 
-    /// The end of a good step 8: all marks are still there.
+    /// All marks are still there.
     #[inline(never)]
-    pub(super) fn kernels_have_run(&mut self) -> Result<(), Failure> {
+    pub(super) fn marks_are_there(&mut self) -> Result<(), Failure> {
         let memory = self.memory.as_ref().ok_or(NO_MEMORY)?;
-        for launch in 0..LAUNCHES {
+        let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
+        for launch in 0..begun {
             let (now, wanted) = (memory.mark(regs::LAUNCH_ENTRY + launch), number(launch));
             if now != Some(wanted) {
                 let why = Wrong::WrongMark(now.unwrap_or(0), wanted);
                 return Err(Failure::Launch(launch as u32 + 1, why));
             }
         }
-        let not_seen = self.own.errors.not_seen() + self.own.sm_words.not_seen();
+        Ok(())
+    }
+
+    /// The end of a good step 8.
+    pub(super) fn kernels_have_run(&mut self) {
+        let not_seen = self.not_seen();
         self.going.tell(format_args!(
             "OUR KERNELS RUN ON THE GPU: {LAUNCHES} of {LAUNCHES} launches right, all results \
              compared. Error words not seen: {not_seen}"
         ));
-        Ok(())
+    }
+
+    pub(super) fn not_seen(&self) -> usize {
+        self.own.errors.not_seen() + self.own.sm_words.not_seen()
     }
 
     /// For the report: the last launch, as far as its memory says something, and
@@ -593,10 +628,16 @@ impl<B: Board> Step<'_, '_, B> {
             }
             memory.mark(which).unwrap_or(0)
         });
-        let last = self.own.vector.as_ref();
-        let last = last.and_then(|vector| vector.last(|piece| board.clean_and_invalidate(piece)));
+        let clean = |piece| board.clean_and_invalidate(piece);
+        let matrix = self.own.matrix.as_ref().filter(|matrix| matrix.begun() > 0);
+        let last = match (matrix, &self.own.vector) {
+            (Some(matrix), _) => matrix.last(clean),
+            (None, Some(vector)) => vector.last(clean),
+            (None, None) => None,
+        };
+        let all = LAUNCHES + if matrix.is_some() { PRODUCTS } else { 0 };
         self.going.tell(format_args!(
-            "the last launch is number {begun} of {LAUNCHES}. Its mark: {:#010x}, wanted \
+            "the last launch is number {begun} of {all}. Its mark: {:#010x}, wanted \
              {:#010x}",
             mark.unwrap_or(0),
             number(launch)

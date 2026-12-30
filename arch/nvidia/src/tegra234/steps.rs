@@ -4,8 +4,8 @@
 //! The steps, in order, and what ends them. See the "ladder" in the design of
 //! OpenSpec `orin-ga10b-compute-v1`. This file has steps 1 and 2; step 3 is in
 //! `prepare.rs`, step 4 in `acr.rs`, step 5 in `programs.rs`, step 6 in
-//! `copy.rs`, step 7 in `compute.rs`, and step 8, on the same channel, in
-//! `vector_run.rs`.
+//! `copy.rs`, step 7 in `compute.rs`, and steps 8 and 9, on the same channel, in
+//! `vector_run.rs` and `matrix_run.rs`.
 //!
 //! A failure in step 1 or 2 leaves the GPU as it is and the board running.
 //! From the first write of step 3 on, every failure switches the board off.
@@ -28,6 +28,7 @@ use super::context_walk;
 use super::copy::{self, Case, Choice};
 use super::copy_report::Explained;
 use super::image::Image;
+use super::matrix;
 use super::netlist::Refusal;
 use super::node::{self, NodeError};
 use super::pmu_walk;
@@ -39,11 +40,13 @@ use super::regs::{self, Register};
 use super::vector;
 
 /// The highest step this image knows.
-pub const LAST_STEP: u32 = 8;
+pub const LAST_STEP: u32 = 9;
 /// The one that copies. It needs a [`Choice`].
 pub const COPY_STEP: u32 = 6;
 /// The one that makes the first context. All after it need our kernels.
 pub const CONTEXT_STEP: u32 = 7;
+/// The first one with kernels. The one after it needs one more kernel.
+pub const KERNEL_STEP: u32 = 8;
 
 /// The first one that runs signed firmware.
 const FIRST_SIGNED_STEP: u32 = 4;
@@ -109,6 +112,11 @@ pub trait Board {
     /// Our compiled kernels, checked against their manifest. Asked only with a
     /// limit of 8 or more.
     fn kernels(&self) -> Option<Image<'static>>;
+    /// The most rows of a matrix in step 9. A test may take fewer: a multiple
+    /// of 128.
+    fn most_rows(&self) -> u32 {
+        matrix::MOST_ROWS
+    }
     /// A counter that always runs, and its counts per second.
     fn now(&mut self) -> u64;
     fn frequency(&self) -> u64;
@@ -297,7 +305,7 @@ pub enum Failure {
     FecsRefused(&'static str, u32, Option<u32>),
     /// The same without an answer.
     FecsSilent(&'static str, Option<u32>, Option<u32>),
-    /// Step 8: which launch, counted from 1, and what is wrong with it.
+    /// Steps 8 and 9: which launch, counted from 1, and what is wrong with it.
     Launch(u32, vector::Wrong),
 }
 
@@ -921,6 +929,16 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
             limit = CONTEXT_STEP;
         }
     }
+    if limit > KERNEL_STEP {
+        let usable = board.kernels().ok_or("it is not there");
+        if let Err(why) = usable.and_then(|image| matrix::check_kernel(&image)) {
+            board.say(format_args!(
+                "NOTE: step 9 needs the kernel for matrix products: {why}. Nothing beyond step \
+                 {KERNEL_STEP} is done"
+            ));
+            limit = KERNEL_STEP;
+        }
+    }
     let running = match go_through(board, limit) {
         Ok(Some(running)) => running,
         Ok(None) => return End::RunOn,
@@ -960,7 +978,7 @@ pub(super) fn go_through<B: Board>(
     };
     let mut done = 0;
     while done < limit {
-        // Step 7 goes on to step 8, whose kernels run on its channel.
+        // Step 7 goes on to steps 8 and 9, whose kernels run on its channel.
         let mut step = done + 1;
         let run_on = |why| (why, End::RunOn);
         let result = match (step, core::mem::replace(&mut gpu, Gpu::Untouched)) {
@@ -981,8 +999,10 @@ pub(super) fn go_through<B: Board>(
             (COPY_STEP, Gpu::Running(running)) => {
                 copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
             }
-            (_, Gpu::Running(running)) => compute::compute(board, running, kernels, &mut step)
-                .map(|running| gpu = Gpu::Running(running)),
+            (_, Gpu::Running(running)) => {
+                compute::compute(board, running, kernels, limit, &mut step)
+                    .map(|running| gpu = Gpu::Running(running))
+            }
         };
         if let Err((why, _)) = result {
             board.say(format_args!("GPU step {step} of {limit} FAILED: {why}"));

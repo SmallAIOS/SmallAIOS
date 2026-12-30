@@ -17,11 +17,11 @@ use alloc::{
 use super::channel::{Contents, What};
 use super::finish::{finish, Hands};
 use super::image::Kind::{Address, Number};
-use super::image_tests::{code_of, fake, invented, usual};
+use super::image_tests::{code_of, fake, invented, usual, Fake};
 use super::launch::{self, Argument, Asked, Pieces, Program};
 use super::launch_reference::{FIELDS, METHODS};
 use super::launch_walk::{look_again, time_of, Around, Change, CheckedLaunch, Idle, Notes, Wrong};
-use super::page_tables::{Rights, Tables};
+use super::page_tables::{page_entry, Rights, Tables};
 use super::page_walk::Checked;
 use super::region::{tests::lend, Ours, Piece, Region, PAGE};
 use super::regs::{self, Register};
@@ -92,13 +92,15 @@ impl Bench {
 
     /// The memory of the launches, with these kernels in it. Those used most.
     fn idle(&mut self, region: &mut Region) -> Idle<'static> {
+        self.idle_with(region, &usual(), &["vector_add", "write_last", "pass_on"])
+    }
+
+    fn idle_with(&mut self, region: &mut Region, all: &[Fake], names: &[&str]) -> Idle<'static> {
         let pieces = Pieces::take(region).unwrap();
         let mut tables = self.tables.take().unwrap();
         pieces.map(&mut tables).unwrap();
         self.checked = Some(Checked::new(tables, no_clean).unwrap());
-        let image = invented(&usual());
-        let names = ["vector_add", "write_last", "pass_on"];
-        let loaded = pieces.load(&image, &names, SEED).unwrap();
+        let loaded = pieces.load(&invented(all), names, SEED).unwrap();
         Idle::check(loaded, self.checked.as_ref().unwrap(), no_clean).unwrap()
     }
 
@@ -1187,6 +1189,136 @@ fn a_wrong_launch_is_refused() {
 }
 
 /// Each address that a kernel gets, against what the page tables show.
+/// 128 rows of 256 weights, a vector behind them, and their product.
+const PRODUCT: [Argument; 5] = [
+    Argument::Input {
+        place: INPUTS,
+        bytes: 0x1_0000,
+    },
+    Argument::Input {
+        place: INPUTS + 0x1_0000,
+        bytes: 1024,
+    },
+    Argument::Output {
+        place: C,
+        bytes: 512,
+    },
+    Argument::Number(128),
+    Argument::Number(256),
+];
+
+/// Prepare one matrix product. The change is to its arguments and its shape.
+fn product(change: impl FnOnce(&mut [Argument; 5], &mut Asked<'_>)) -> Result<(), Wrong> {
+    lend(|mut region| {
+        let mut bench = Bench::new(&mut region);
+        let kinds = [Address, Address, Address, Number, Number];
+        let all = [
+            fake("mv_panel", 7936, 40, &kinds),
+            usual().pop().expect("the kernel with shared memory"),
+        ];
+        let idle = bench.idle_with(&mut region, &all, &["mv_panel"]);
+        let mut arguments = PRODUCT;
+        let mut asked = Asked {
+            program: idle.program("mv_panel").unwrap(),
+            blocks: [1, 1, 1],
+            threads: [128, 1, 1],
+            arguments: &[],
+            number: 7,
+        };
+        change(&mut arguments, &mut asked);
+        let asked = Asked {
+            arguments: &arguments,
+            ..asked
+        };
+        bench.prepare(idle, &asked).map(|_| ())
+    })
+}
+
+#[test]
+fn rows_and_columns_of_a_product_are_those_of_its_memory() {
+    use Argument::{Input, Output};
+    assert_eq!(product(|_, _| ()), Ok(()));
+    let sizes = Err(Wrong::Asked("rows and columns are not those of its memory"));
+    for (number, value) in [
+        (3, 0),
+        (3, 127),
+        (3, 129),
+        (3, 256),
+        (4, 0),
+        (4, 252),
+        (4, 254),
+        (4, 260),
+        (4, 1 << 31),
+        (4, u32::MAX),
+    ] {
+        let changed = product(|arguments, _| arguments[number] = Argument::Number(value));
+        assert_eq!(changed, sizes, "{number}: {value}");
+    }
+    for (number, bytes) in [
+        (0, 0xfffc),
+        (0, 0x1_0004),
+        (1, 1020),
+        (1, 1028),
+        (2, 508),
+        (2, 516),
+    ] {
+        let changed = product(|arguments, _| match &mut arguments[number] {
+            Input { bytes: old, .. } | Output { bytes: old, .. } => *old = bytes,
+            Argument::Number(_) => unreachable!(),
+        });
+        assert_eq!(changed, sizes, "{number}: {bytes} bytes");
+    }
+    // Too few blocks leave rows out, too many or too large ones go beyond.
+    assert_eq!(product(|_, asked| asked.blocks = [2, 1, 1]), sizes);
+    assert_eq!(product(|_, asked| asked.blocks = [1, 2, 1]), sizes);
+    assert_eq!(product(|_, asked| asked.threads = [64, 1, 1]), sizes);
+    assert_eq!(product(|_, asked| asked.threads = [128, 2, 1]), sizes);
+    let twice = product(|arguments, asked| {
+        // Twice the rows and half the columns, in the same memory.
+        arguments[1] = Input {
+            place: INPUTS + 0x1_0000,
+            bytes: 512,
+        };
+        arguments[2] = Output {
+            place: C,
+            bytes: 1024,
+        };
+        arguments[3] = Argument::Number(256);
+        arguments[4] = Argument::Number(128);
+        asked.blocks = [2, 1, 1];
+    });
+    assert_eq!(twice, Ok(()));
+    for (number, place, bytes, what) in [
+        (0, INPUTS + 128, 0x1_0000, "matrix"),
+        (1, INPUTS + 0x1_0008, 1024, "vector"),
+    ] {
+        let changed = product(|arguments, _| arguments[number] = Input { place, bytes });
+        assert_eq!(changed, Err(Wrong::Address(what, place)));
+    }
+}
+
+/// The second reader remembers what the tables showed. A later look finds each
+/// change.
+#[test]
+fn changed_page_tables_are_found() {
+    lend(|mut region| {
+        let mut bench = Bench::new(&mut region);
+        let idle = bench.idle(&mut region);
+        bench.look(&idle).unwrap();
+        let tables = bench.checked.as_ref().unwrap().memory();
+        let old = page_entry(bench.inputs.address(), Rights::READ);
+        let new = page_entry(bench.inputs.address(), Rights::READ_WRITE);
+        let is_there = |at: &u64| peek(*at) == old as u32 && peek(at + 4) == (old >> 32) as u32;
+        let mut entries = (tables.start()..tables.start() + tables.length() as u64).step_by(8);
+        let entry = entries.find(is_there).expect("no such entry");
+        poke(entry, new as u32);
+        let changed = Wrong::Asked("the page tables show something else now");
+        assert_eq!(bench.look(&idle).unwrap_err(), changed);
+        poke(entry, old as u32);
+        bench.look(&idle).unwrap();
+    });
+}
+
 #[test]
 fn arguments_lead_only_to_memory_for_data() {
     let input = |place, bytes| Argument::Input { place, bytes };

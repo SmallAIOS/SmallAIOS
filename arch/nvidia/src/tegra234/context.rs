@@ -155,8 +155,9 @@ pub(super) struct Wanted<'a> {
     pub parts: &'a Parts,
     /// For the numbers of the two marks. Another one than in step 6.
     pub contents: Contents,
-    /// Whether step 8 will add its memory to the channel's tables.
-    pub launches: bool,
+    /// More pages for the channel's tables, if step 8 or step 9 will add its
+    /// memory to them.
+    pub more_pages: u64,
 }
 
 /// Memory that was filled, and nobody has checked.
@@ -186,7 +187,7 @@ pub(super) fn build(region: &mut Region, wanted: Wanted<'_>) -> Result<Built, &'
         Ok::<_, &str>((memory.address(), Tables::new(memory)))
     };
     let (first_root, mut first) = tables(regs::PRIVATE_TABLE_PAGES)?;
-    let pages = regs::GRAPHICS_TABLE_PAGES + u64::from(wanted.launches);
+    let pages = regs::GRAPHICS_TABLE_PAGES + wanted.more_pages;
     let (root, mut channel) = tables(pages)?;
     let mut pieces = Pieces::take(region, u64::from(bytes).div_ceil(PAGE)).ok_or(NONE)?;
 

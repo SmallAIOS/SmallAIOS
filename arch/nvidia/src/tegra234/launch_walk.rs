@@ -94,7 +94,9 @@ pub struct Around<'a> {
     pub data: &'a [&'a Piece],
 }
 
-/// What the page tables show, read once.
+/// What the page tables show, read once: before the first launch, and again with
+/// each [`Idle::look`], where it must still be the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shown {
     runs: [Option<Run>; MOST],
 }
@@ -153,6 +155,7 @@ impl Shown {
 #[derive(Debug)]
 pub struct Idle<'a> {
     loaded: Loaded<'a>,
+    shown: Shown,
     /// How many launches there were.
     count: usize,
 }
@@ -195,7 +198,11 @@ impl<'a> Idle<'a> {
         tables: &Checked,
         clean: impl FnMut(Ours),
     ) -> Result<Self, Wrong> {
-        let idle = Self { loaded, count: 0 };
+        let idle = Self {
+            loaded,
+            shown: Shown::read(tables)?,
+            count: 0,
+        };
         idle.look(tables, clean)?;
         Ok(idle)
     }
@@ -210,8 +217,8 @@ impl<'a> Idle<'a> {
         self.count
     }
 
-    /// Look at everything again, while no launch runs: code, banks and bands,
-    /// and that descriptors not yet used are empty. What has changed in used
+    /// Look at everything again, while no launch runs: page tables, code, banks
+    /// and bands, and that descriptors not yet used are empty. What has changed in used
     /// ones is only noted.
     pub(super) fn look(
         &self,
@@ -223,6 +230,9 @@ impl<'a> Idle<'a> {
             clean(piece.memory());
         }
         let shown = Shown::read(tables)?;
+        if shown != self.shown {
+            return Err(Wrong::Asked("the page tables show something else now"));
+        }
         for (what, place, piece, write) in [
             ("code", CODE, &pieces.code, false),
             ("constant banks", BANKS, &pieces.banks, false),
@@ -344,7 +354,7 @@ impl<'a> Idle<'a> {
             return Err(Wrong::Asked("its program is not in this memory"));
         }
         let Around {
-            tables,
+            tables: _,
             ring,
             commands,
             marks,
@@ -358,7 +368,7 @@ impl<'a> Idle<'a> {
             clean(piece.memory());
         }
         let look = Look {
-            shown: Shown::read(tables)?,
+            shown: self.shown,
             pieces,
             number,
             asked,
@@ -707,6 +717,9 @@ impl Look<'_> {
             self.commands,
             self.marks,
         ];
+        if self.asked.program.kernel().name() == "mv_panel" {
+            self.product()?;
+        }
         let mut outputs = [None; MOST_PARAMETERS];
         let mut free = outputs.iter_mut();
         for (number, argument) in self.asked.arguments.iter().enumerate() {
@@ -750,6 +763,49 @@ impl Look<'_> {
             }
         }
         Ok(outputs)
+    }
+}
+
+impl Look<'_> {
+    /// The matrix product finds the end of its memory by rows and columns, so
+    /// they must be those of the memory that was looked up: 2 bytes for each
+    /// weight, 4 for each number of the two vectors. A row for each of 128
+    /// threads of a block, four columns at once.
+    fn product(&self) -> Result<(), Wrong> {
+        let [Argument::Input {
+            place: weights,
+            bytes: of_weights,
+        }, Argument::Input {
+            place: input,
+            bytes: of_input,
+        }, Argument::Output {
+            bytes: of_output, ..
+        }, Argument::Number(rows), Argument::Number(cols)] = *self.asked.arguments
+        else {
+            return Err(Wrong::Asked("not the arguments of a matrix product"));
+        };
+        let (rows, cols) = (u64::from(rows), u64::from(cols));
+        let fits = rows > 0
+            && cols > 0
+            && rows.is_multiple_of(128)
+            && cols.is_multiple_of(4)
+            && self.asked.threads == [128, 1, 1]
+            && self.asked.blocks.map(u64::from) == [rows / 128, 1, 1]
+            // Below 2^64: both are below 2^32.
+            && Some(of_weights) == (rows * cols).checked_mul(2)
+            && of_input == cols * 4
+            && of_output == rows * 4;
+        if !fits {
+            return Err(Wrong::Asked("rows and columns are not those of its memory"));
+        }
+        // It reads 256 bytes of weights in a row, and 16 of the vector.
+        if !weights.is_multiple_of(256) {
+            return Err(Wrong::Address("matrix", weights));
+        }
+        if !input.is_multiple_of(16) {
+            return Err(Wrong::Address("vector", input));
+        }
+        Ok(())
     }
 }
 

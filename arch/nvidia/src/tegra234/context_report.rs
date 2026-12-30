@@ -42,6 +42,10 @@ pub(super) enum Reached {
     FirstLaunch,
     ManyLaunches,
     LongLaunches,
+    /// Step 9.
+    Numbers,
+    FirstProduct,
+    Products,
     Stop,
     After,
 }
@@ -64,6 +68,9 @@ impl Reached {
             Self::FirstLaunch => "with the first vector_add",
             Self::ManyLaunches => "with the 100 launches of vector_add",
             Self::LongLaunches => "with the 100 launches of write_last",
+            Self::Numbers => "with the numbers for the matrix products",
+            Self::FirstProduct => "with the first matrix product",
+            Self::Products => "with the matrix products",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
         }
@@ -162,7 +169,11 @@ impl<B: Board> Step<'_, '_, B> {
         let _ = show_flags(
             self.window,
             board,
-            if number == 7 { "step 7" } else { "step 8" },
+            match number {
+                7 => "step 7",
+                8 => "step 8",
+                _ => "step 9",
+            },
         );
         if let Some((region, entry)) = self.own.entry {
             self.going.tell(format_args!(
