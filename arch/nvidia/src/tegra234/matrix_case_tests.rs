@@ -187,13 +187,13 @@ fn old_memory_is_found() {
     let cases = [
         (
             Part::Input,
-            String::from("512 of 512 results are too far off, first row 0: "),
+            String::from("128 of 128 results are too far off, first row 0: "),
             format!("all of them are the right ones for vector {vector}"),
         ),
         (
             Part::Bank,
-            String::from("512 of 512 results are too far off, first row 0: "),
-            String::from("in 4 of 4 blocks"),
+            String::from("128 of 128 results are too far off, first row 0: "),
+            String::from("in 1 of 1 blocks"),
         ),
         (
             Part::Descriptor,
@@ -208,7 +208,9 @@ fn old_memory_is_found() {
     ];
     each_of(&[0, 1, 2, 3], |case| {
         let (part, why, more) = &cases[case];
-        let result = minute(8, 512, vec![(number, Fault::Stale(*part))], |_| {});
+        // Only an old descriptor needs matrices of more than 128 rows.
+        let rows = if *part == Part::Descriptor { 512 } else { 128 };
+        let result = minute(8, rows, vec![(number, Fault::Stale(*part))], |_| {});
         failed_with(&result, &format!("{MINUTE}launch {launch}: {why}"));
         has(&result.0, more);
         has(
@@ -240,20 +242,20 @@ fn other_failures_in_the_minute() {
     let long = "its mark did not come in 1000 ms. ";
     let cases = [
         (270, Fault::NeverEnds, long),
-        (270, Fault::Mark(EVER, 0), long),
+        (70, Fault::Mark(EVER, 0), long),
         (
-            270,
+            70,
             Fault::Error(0x50_4fb0, 0x17, false),
             "its mark did not come",
         ),
-        (270, Fault::Nothing, "its mark is there, and no result. "),
+        (70, Fault::Nothing, "its mark is there, and no result. "),
         (
-            270,
+            70,
             Fault::Other(Slip::Row(3)),
             "1 of 128 results are too far off, first row 3: ",
         ),
         (
-            270,
+            70,
             // Its place is that of an odd launch: right behind the result.
             Fault::Stray(0x1010_b200, 1),
             "the memory beside the products changed, first at byte ",
@@ -324,7 +326,11 @@ fn the_minute_ends_when_the_board_says_so() {
     let result = with(&|board| board.stop_at = Some((time, Reason::FanStopped)));
     failed(&result, &format!("{MINUTE}told to stop: the fan"));
     // The limit of all of step 9.
-    let result = with(&|board| board.matrix_seconds = 100);
+    let result = with(&|board| {
+        board.matrix_seconds = 100;
+        board.boundary_takes = 40_000;
+        board.boundary_slow_from = time;
+    });
     failed(&result, &format!("{MINUTE}it took longer than 90000 ms"));
 }
 

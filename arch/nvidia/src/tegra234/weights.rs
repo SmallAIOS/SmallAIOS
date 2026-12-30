@@ -95,8 +95,8 @@ impl Weights {
             clean(memory);
         }
         let view = self.piece.view();
-        let words = part.step_by(8).map(|at| view.long(at));
-        let sum = words.fold(Some(0), |sum, word| Some(add(sum?, word?)));
+        let mut words = part.step_by(8).map(|at| view.long(at));
+        let sum = words.try_fold(0, |sum, word| Some(add(sum, word?)));
         match self.sums.get(start / PART) {
             Some(wanted) if sum == Some(*wanted) => Ok(()),
             _ => Err(Wrong::Changed("a MiB of the weights in high memory", start)),
