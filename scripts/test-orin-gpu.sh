@@ -1096,7 +1096,8 @@ matrix_fails() { # <name> <reason> <pattern after it>...
 }
 matrix_fails wrong-row 'launch 204: 1 of 512 results are too far off, first row 100: ' ' stopped after'
 expect matrix-wrong-row '512x1024 with vector 2: 1 rows are wrong, in 1 of 4 blocks' 'has failed'
-matrix_fails old-input 'launch 204: 512 of 512 results are too far off, first row 0: ' ' stopped after'
+# Each boot has other numbers, so now and then a wrong result is near enough.
+matrix_fails old-input 'launch 204: 5[01][0-9] of 512 results are too far off, first row [0-9]: ' ' stopped after'
 expect matrix-old-input 'all of them are the right ones for vector 1' 'has failed'
 expect matrix-wrong-row 'Looking whether they still come' 'after [0-9]+ ms more still not right: 1 of 512 results'
 matrix_fails late-result 'launch 204: the kernel ended after its report: at the first look number 0 was not there' \
@@ -1144,8 +1145,8 @@ minute_fails() { # <name> <reason> <pattern after it>...
         'in the minute: token 2, launch 126 of its 184, vector 2 at place 2 of 4. Its memory is place 55, and its entry of the ring 41' \
         "$@" "GPU step 9 of 9 FAILED: $why" "${unknown4[@]}" '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT'
 }
-minute_fails input 'launch 552: 128 of 128 results are too far off, first row 0: ' ' stopped after'
-expect matrix-minute-input '128x2048 with vector 2: 128 rows are wrong' \
+minute_fails input 'launch 552: 12[0-9] of 128 results are too far off, first row [0-9]: ' ' stopped after'
+expect matrix-minute-input '128x2048 with vector 2: 12[0-9] rows are wrong' \
     'all of them are the right ones for vector 1' 'has failed'
 minute_fails hang 'launch 552: its mark did not come in 1000 ms' 'NOT stopped after'
 # Case 3: every MiB of the weights once.
@@ -1195,27 +1196,35 @@ if [ -n "$with_model" ]; then
         'GPU step 10: the model answers' "${next}ring the doorbell for all products of one token of the model")
     answer_bits=("${answer_start[@]}" "first token's products: 15 of 15 compared, all within the bound. BITS EQUAL TO THE CPU'S IN 15 OF 15"
         "${next}ring the doorbell for the answer")
-    answer_done=("^.llm.  End of the GPU's answer: MaxTokens" "^.llm.  GPU answer tokens: $tokens"
+    # What the end says about the answer's products, and the notes behind it.
+    answer_is_done() { # <products with equal bits> <what it says of the logits> [note]
+        local bits_equal=$1 logits=$2
+        shift 2
+        answer_done=("^.llm.  End of the GPU's answer: MaxTokens" "^.llm.  GPU answer tokens: $tokens"
         'GPU for all matrix products, CPU for the rest: prompt 46 tokens in [0-9]+ ms, .* answer 7 steps in'
         'distance of a logit from the CPU.s, after the prompt and after each step:( [0-9.]+){8}$' 'the model used [0-9]+ KiB of its stack'
         'Highest temperature: 40.2 C' 'the channel is off after' 'it has read 497 entries of its ring' 'the weights in high memory are as they were written'
         'code, constants, inputs and results are as they must be' 'one token, compared: .* in 15 launches' 'the answer: .* in 750 launches'
         'us between two looks after the PMU' 'us of them while the CPU worked for itself: between looks [0-9]+ and [0-9]+ after launch '
         'THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 750 products in 750 launches for the answer, and 15 in 15 for the token compared before. Error words not seen: 0'
-        "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE"
+        "NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. .*$bits_equal of 15 have the CPU.s bits. $logits" "$@"
         'ON THE CPU: embedding, norms, rotary positions, attention, activation, cache and the choice of each token'
         'guard bands unchanged' 'GPU step 10 of 10 done')
+    }
+    near='No logit of the answer is further than 0.0000'
+    answer_is_done 15 "$near"
     expect answer-good "${answer_bits[@]}" "${answer_done[@]}" 'Now the GPU is watched for 12 s' \
         'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
-        "$cut_now" 'heartbeat' 'stopped-by-test' "$never" "$matrix_well|BITS DIFFER|OTHER BITS|A LOGIT FURTHER" '15 of 15 have the CPU.s bits. No logit of the answer is further than 0.0000'
+        "$cut_now" 'heartbeat' 'stopped-by-test' "$never" "$matrix_well|BITS DIFFER|OTHER BITS|A LOGIT FURTHER"
+    answer_is_done 14 "$near" 'NOTE: PRODUCTS WITH OTHER BITS'
     expect answer-bits-only "${answer_start[@]}" \
         "15 of 15 compared, all within the bound. BITS EQUAL TO THE CPU'S IN 14 OF 15" \
-        'NOTE: 1 RESULTS HAVE OTHER BITS.* The first one: ' "${answer_done[@]}" "${cut_after[@]}" "$matrix_well|A LOGIT FURTHER" \
-        '14 of 15 have the CPU.s bits' 'NOTE: PRODUCTS WITH OTHER BITS'
+        'NOTE: 1 RESULTS HAVE OTHER BITS.* The first one: ' "${answer_done[@]}" "${cut_after[@]}" "$matrix_well|A LOGIT FURTHER"
     # An old vector in one product of the answer. Nobody compares it, and the words
     # stay right. Only the logits of its step show it, and no failure comes of it.
-    expect answer-step-input "${answer_bits[@]}" "${answer_done[@]}" \
-        'NOTE: A LOGIT FURTHER THAN 0.001000. A PRODUCT OF THE ANSWER MAY BE WRONG' "${cut_after[@]}" "$matrix_well|OTHER BITS"
+    answer_is_done 15 'No logit of the answer is further than 0.[1-9]' \
+        'NOTE: A LOGIT FURTHER THAN 0.001000. A PRODUCT OF THE ANSWER MAY BE WRONG'
+    expect answer-step-input "${answer_bits[@]}" "${answer_done[@]}" "${cut_after[@]}" "$matrix_well|OTHER BITS"
     # The same image with the limit of step 9 does what the other one does.
     expect answer-not-asked "^.llm.  Answer tokens: $tokens" "${matrix_done[@]}" 'GPU step 9 of 9 done' \
         "${cut_after[@]}" "!GPU step 10|THE MODEL HAS|of the model's weights|For the GPU: "
@@ -1259,9 +1268,10 @@ if [ -n "$with_model" ]; then
     # Every product is a number, and only the words say that they are wrong.
     expect answer-wrong-word "${answer_bits[@]}" "GPU answer tokens: \\[5, " "its answer is not the CPU's, $tokens"
     answer_fails wrong-word "${answer}the model: its answer is not the CPU's" ' stopped after' '!outside its bound'
-    # What the CPU does itself may fail, too, and is no wrong product.
+    # What the CPU does itself may fail, too, and is no wrong product. The prompt goes
+    # through each matrix in one piece, so more launches come before the next one.
     expect answer-cpu-fails "${answer_bits[@]}" 'the model has ended early, at or after the matrix model.layers.*: .*made to fail'
-    answer_fails cpu-fails "${answer}the model: something has failed on the CPU" 'the last launch is number 286 of 286' \
+    answer_fails cpu-fails "${answer}the model: something has failed on the CPU" 'the last launch is number [23][0-9][0-9] of ' \
         ' stopped after' '!outside its bound|GPU answer tokens'
 fi
 

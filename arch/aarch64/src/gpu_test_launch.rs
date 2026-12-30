@@ -120,10 +120,11 @@ pub fn flushed() {
     }
 }
 
-/// The CPU's own part of the answer fails, in the middle of a token.
+/// The CPU's own part of the answer fails, at the first matrix after
+/// [`WRONG_ANSWER`].
 #[cfg(feature = "llm")]
 pub fn cpu_fails() -> Result<(), smallaios_onnx_rt::llm::DecoderError> {
-    let is_there = STARTED.load(Relaxed) + 1 == BEFORE + WRONG_ANSWER;
+    let is_there = STARTED.load(Relaxed) >= BEFORE + WRONG_ANSWER;
     if is_there && wrong_answer("cpu-fails") {
         return Err(smallaios_onnx_rt::llm::DecoderError::Backend(
             "made to fail".into(),
