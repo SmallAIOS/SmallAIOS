@@ -4,7 +4,7 @@
 #
 # test-orin-gpu.sh — boot the kernel in QEMU with a pretend Orin GPU, and
 # check that it does what the step file permits and stops where it should
-# (OpenSpec orin-ga10b-compute-v1, steps 1 to 8, with stand-ins for NVIDIA's
+# (OpenSpec orin-ga10b-compute-v1, steps 1 to 9, with stand-ins for NVIDIA's
 # firmware files and for our compiled kernels). The hardware-independent
 # part has its own tests in arch/nvidia/src/tegra234; this is about the real
 # page tables, the real file system, the temperature monitor and the console.
@@ -178,12 +178,13 @@ stand_in 8 100 > "$work/model/config.json"
 
 # Our compiled kernels: an invented image of the shape that `just gpu-kernels`
 # makes, and its manifest. gpu_test_launch.rs knows the first word of each code.
-for c in good changed no-manifest long other; do mkdir "$work/kernels-$c"; done
+for c in good changed no-manifest long other old; do mkdir "$work/kernels-$c"; done
 python3 -I - "$work" <<'PY' || { echo "FAIL: no kernels"; exit 1; }
 import hashlib, pathlib, struct, sys
 ADDRESS, NUMBER = (8, 0x21F500), (4, 0x11F000)
 KERNELS = [("write_last", 1024, 8, 0x1A570001, [ADDRESS, NUMBER]),
            ("vector_add", 768, 12, 0x5ADD0001, [ADDRESS] * 3 + [NUMBER]),
+           ("mv_panel", 7936, 40, 0x3A780001, [ADDRESS] * 3 + [NUMBER] * 2),
            ("pass_on", 256, 11, 0x9A550001, [ADDRESS, NUMBER])]
 # The last one has a barrier and shared memory, as an image without any is
 # refused: nobody has seen one.
@@ -271,7 +272,10 @@ write("good", good, KERNELS)
 write("changed", good, KERNELS, lambda file: file[:2000] + bytes([file[2000] ^ 1]) + file[2001:])
 write("no-manifest", good, KERNELS, manifest=False)
 write("long", good, KERNELS, lambda file: file + bytes((1 << 20) + 1 - len(file)))
-write("other", image(KERNELS[::2]), KERNELS[::2])
+write("other", image(KERNELS[::3]), KERNELS[::3])
+# That of step 8.
+old = KERNELS[:2] + KERNELS[3:]
+write("old", image(old), old)
 PY
 
 good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0 0x1000000 0x0 0x18000000 0x0 0x1000000>; };'
@@ -281,8 +285,8 @@ good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0
 #      <pattern that ends the run> [seconds to go on after it, default 3]
 # With variables: fw=<which firmware directory>, kernels=<which of our
 # compiled kernels>, memory=<size>, model=yes,
-# screen=yes, copy=, launch= and probe=<content of copy.txt, launch.txt and
-# probe.txt>.
+# screen=yes, copy=, launch=, probe= and matrix=<content of copy.txt, launch.txt,
+# probe.txt and matrix.txt>.
 boot() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
     local d=$work/$name log=$logs/$name.log temperatures=40250
@@ -309,7 +313,7 @@ boot() {
         mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
     fi
     [ -z "${kernels:-}" ] || mcopy -i "$d/img" "$work/kernels-$kernels"/* ::/gpu/
-    for file in copy launch probe; do
+    for file in copy launch probe matrix; do
         [ -n "${!file+set}" ] || continue
         printf "${!file}" > "$d/$file.txt"
         mcopy -i "$d/img" "$d/$file.txt" "::/gpu/$file.txt"
@@ -410,7 +414,7 @@ run blind         "$two"     good gpu-blind 'nothing ends this run'
 run no-units      "$two"     good gpu-no-units "$done2"
 # Getting ready for step 3, and what happens without that.
 three='3\r\n' done3='GPU step 3 of 3 done' forever='nothing ends this run'
-run nine          '9'        good none "$beat"
+run ten           '10'       good none "$beat"
 fw=good run fw-good            "$three" good none "$done3" 5
 fw=extra run fw-extra          "$three" good none "$done3"
 fw=changed run fw-not-needed   "$two"   good none 'step 1 of 2'
@@ -502,6 +506,21 @@ fw=acr kernels=good run vector-not-asked "$sevens" good none "$cut_now"
 for what in wrong-number late-result hang hot; do
     fw=acr kernels=good run vector-$what "$eights" good gpu-vector@$what "$forever"
 done
+# Step 9: matrix products, after step 8 on the same channel. Without its kernel,
+# or with a file that asks for another case, step 8 is the last one.
+nines='9\r\n'
+fw=acr kernels=good run matrix-good "$nines" good none "$cut_now" 14
+fw=acr kernels=good matrix='1\r\n' run matrix-file-1 "$nines" good gpu-matrix@bits-only "$cut_now"
+fw=acr kernels=good run matrix-memory-fast "$nines" good gpu-memory-fast "$cut_now"
+fw=acr kernels=old run matrix-old-image "$nines" good none "$cut_now"
+fw=acr run matrix-none         "$nines" good none "$cut_now"
+fw=acr kernels=good matrix='' run matrix-file-empty "$nines" good none "$cut_now"
+for case in 2 4; do
+    fw=acr kernels=good matrix=$case run matrix-file-$case "$nines" good none "$cut_now"
+done
+for what in wrong-row old-input late-result no-results beside hang hot; do
+    fw=acr kernels=good run matrix-$what "$nines" good gpu-matrix@$what "$forever"
+done
 wait
 
 untouched='!(GPU step|GPU power|ask the power controller)'
@@ -511,7 +530,7 @@ expect zero      'Step limit 0, the GPU stays untouched' "$beat" "$untouched" "$
 expect empty     'it is empty: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect letters   'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
 expect negative  'not one decimal number: step limit 0' "$beat" "$untouched" "$never"
-expect too-high  'it says 99, and this image knows steps up to 8: step limit 0' "$beat" "$untouched" "$never"
+expect too-high  'it says 99, and this image knows steps up to 9: step limit 0' "$beat" "$untouched" "$never"
 expect too-long  'longer than 16 bytes: step limit 0' "$beat" "$untouched" "$never"
 expect directory 'step.txt: .*: step limit 0, the GPU stays untouched' "$beat" "$untouched" "$never"
 expect one       'Step limit 1' 'power: state 1' 'step 1 of 1 done' 'heartbeat' '!power-up|>> .gpu.  (read|write|map|ask)' "$never"
@@ -577,7 +596,7 @@ expect blind       "switch the GPU's power on" "$done2" 'no new work, temperatur
 expect no-units    'wpr1 0x47f000000' 'apart from all memory' \
     'gpcs 1, tpcs unknown: no answer, the register reads 0xbadf1201' "$done2" "$never" '!FAILED'
 
-expect nine        'it says 9, and this image knows steps up to 8: step limit 0' "$beat" "$untouched" "$never"
+expect ten         'it says 10, and this image knows steps up to 9: step limit 0' "$beat" "$untouched" "$never"
 reading='>> .gpu.  Reading the firmware for steps up to 3'
 prepared=('Step limit 3, from' "$reading" "$one: 136048 bytes" 'checksum right' 'Memory for the GPU: 64 MiB at 0x'
     'Calling ExitBootServices' 'Work is accepted')
@@ -928,7 +947,7 @@ expect context-guard "${context_c2[@]}" 'changed a byte at 0x' 'a guard band has
 # Step 8.
 vector_start=('Step limit 8, from' 'Step 6 will be: case 1'
     "${next}Reading our kernels, .gpu.kernels-sm_87.cubin and .gpu.kernels-sm_87.manifest"
-    'Our kernels: [0-9]+ bytes at 0x.*, 3 in it, checksum and shape right' 'Calling ExitBootServices' "$terms"
+    'Our kernels: [0-9]+ bytes at 0x.*, 4 in it, checksum and shape right' 'Calling ExitBootServices' "$terms"
     'mark C2 is there after' 'GPU step 7 of 8 done' 'GPU step 8: our first kernels, 201 launches, one at a time'
     "${next}ring the doorbell 0xbb0090 for launch 1 of 201: vector_add" 'test. launch 1, bank at 0x'
     'vector_add, the first time: 1 of 1 right' "${next}ring the doorbell for vector_add, launches 1 to 25 of 100"
@@ -969,6 +988,63 @@ vector_fails hang 'launch 57: its mark did not come in 1000 ms' 'NOT stopped aft
 vector_fails hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
     'NOT stopped after'
 expect vector-hang '!still under way|doorbell was not rung'
+
+# Step 9.
+matrix_start=('Step limit 9, from' 'Step 6 will be: case 1' "${next}Reading our kernels"
+    'Our kernels: [0-9]+ bytes at 0x.*, 4 in it, checksum and shape right'
+    'Step 9 will be: case 1, matrix products of made-up numbers' 'Calling ExitBootServices' "$terms"
+    'GPU step 7 of 9 done' 'write_last, the 99 long ones: 99 of 99 right'
+    'OUR KERNELS RUN ON THE GPU: 201 of 201 launches right, all results compared. Error words not seen: 0'
+    'guard bands unchanged' 'GPU step 8 of 9 done. Its channel stays for step 9'
+    'GPU step 9: matrix products, 41 launches, one at a time' 'made-up weights and 4 vectors: written in'
+    "${next}ring the doorbell for product 1 of 41: a matrix of 256x1024 and a vector"
+    'the first product: 1 of 1 right' "${next}ring the doorbell for each shape once")
+matrix_done=("${next}ring the doorbell for each shape 5 times" 'each shape 5 times: 25 of 25 right'
+    "${next}ring the doorbell for the largest shape 10 times" 'the largest shape: 10 of 10 right'
+    '512x1024: 10 times, .* GB/s of weights in the mean' 'the channel is off after'
+    'it has read 244 entries of its ring' 'code, constants, inputs and results are as they must be')
+matrix_well='!FAILED|has failed|STILL ON|CHANGED IN THE WATCH|ERROR FLAGS|instead of|Going on|still busy|does not answer'
+expect matrix-good "${matrix_start[@]}" "${matrix_done[@]}" \
+    'THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 41 of 41. Error words not seen: 0' \
+    'guard bands unchanged' 'GPU step 9 of 9 done' 'Now the GPU is watched for 12 s' \
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB behind unchanged' "$cut_now" 'heartbeat .*fan=full' \
+    "$cut_now" 'heartbeat' 'stopped-by-test' "$never" "$matrix_well|BITS DIFFER"
+expect matrix-file-1 "${matrix_start[@]}" \
+    'NOTE: launch 204, 512x1024: BITS DIFFER from the CPU.s in 1 of 512 rows, first row 100' "${matrix_done[@]}" \
+    'THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 40 of 41' 'GPU step 9 of 9 done' "${cut_after[@]}" \
+    "$matrix_well"
+expect matrix-memory-fast "${matrix_start[@]}" "${matrix_done[@]}" 'memory 3199000000 Hz' \
+    'THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 41 of 41' 'GPU step 9 of 9 done' "${cut_after[@]}" \
+    "$matrix_well"
+no_matrix() { # <name> <reason>
+    expect matrix-$1 'Step limit 9, from' "${next}Reading our kernels" "$2" \
+        'NOTE: step 9 is left out: step limit 8 instead of 9' 'Calling ExitBootServices' \
+        'OUR KERNELS RUN ON THE GPU: 201 of 201' 'GPU step 8 of 8 done' "${cut_after[@]}" \
+        '!GPU step 9|Step 9 will be|MATRIX|of 41'
+}
+no_matrix old-image 'our kernels, for step 9: there is no mv_panel in it'
+no_matrix file-2 '.gpu.matrix.txt: cases 2 and 3 are not in this image'
+no_matrix file-4 '.gpu.matrix.txt: the file for step 9 must say 1'
+no_matrix file-empty '.gpu.matrix.txt: the file for step 9 must say 1'
+expect matrix-none 'NOTE: without our kernels nothing beyond step 7 is done: step limit 7 instead of 9' \
+    'GPU step 7 of 7 done' "${cut_after[@]}" '!GPU step [89]|MATRIX'
+matrix_fails() { # <name> <reason> <pattern after it>...
+    local name=$1 why=$2
+    shift 2
+    expect matrix-$name "${matrix_start[@]}" "Step 9 has failed with the matrix products: $why" \
+        'the last launch is number 204 of 242' "$@" "GPU step 9 of 9 FAILED: $why" "${unknown4[@]}" \
+        '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT|each shape 5 times'
+}
+matrix_fails wrong-row 'launch 204: 1 of 512 results are too far off, first row 100: ' ' stopped after'
+expect matrix-wrong-row '512x1024 with vector 2: 1 rows are wrong, in 1 of 4 blocks' 'has failed'
+matrix_fails old-input 'launch 204: 512 of 512 results are too far off, first row 0: ' ' stopped after'
+expect matrix-old-input 'all of them are the right ones for vector 1' 'has failed'
+matrix_fails late-result 'launch 204: 1 of 512 results are too far off, first row 0: ' ' stopped after'
+matrix_fails no-results 'launch 204: its mark is there, and no result' ' stopped after'
+matrix_fails beside 'launch 204: the memory beside the products changed, first at byte 0x1800' ' stopped after'
+matrix_fails hang 'launch 204: its mark did not come in 1000 ms' 'NOT stopped after'
+matrix_fails hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
+    'NOT stopped after'
 
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
@@ -1056,6 +1132,7 @@ for log in $(grep -al 'stack for the GPU steps' "$logs"/*.log); do
 done
 expect context-good 'stack for the GPU steps, KiB: [0-9]+$'
 expect vector-good 'stack for the GPU steps, KiB: [0-9]+$'
+expect matrix-good 'stack for the GPU steps, KiB: [0-9]+$'
 
 # Files and memory that are not used after all are free again.
 usable() { sed -nE 's/^\[mem\] .* ([0-9]+) MiB usable.*/\1/p' "$logs/$1.log"; }
@@ -1066,7 +1143,7 @@ done
 [ "$(usable no-room)" -ge $(($(usable good) - 1)) ] || fail no-room "the firmware's memory is not free"
 
 # Nothing lies in the GPU's memory or its guards, and they lie where they must.
-for name in fw-good high everything acr-good pmu-good copy-good context-good vector-good; do
+for name in fw-good high everything acr-good pmu-good copy-good context-good vector-good matrix-good; do
     python3 -I - "$name" "$logs/$name.log" <<'PY' || fail $name "memory overlaps"
 import re, sys
 log = open(sys.argv[2], errors="replace").read()
@@ -1092,7 +1169,7 @@ if sys.argv[1] == "everything":
     w, h, line, at = re.search(r"Graphics service: (\d+)x(\d+), pixels per line (\d+).*address 0x(\w+)", log).groups()
     used["screen"] = (int(at, 16), int(at, 16) + int(h) * int(line) * 4)
 assert len(files) == {"everything": 3, "acr-good": 11, "pmu-good": 11, "copy-good": 11, "context-good": 11,
-                      "vector-good": 11}.get(sys.argv[1], 1), files
+                      "vector-good": 11, "matrix-good": 11}.get(sys.argv[1], 1), files
 for size, at in re.findall(r"Our kernels: (\d+) bytes at 0x(\w+)", log):
     used["kernels"] = (int(at, 16), int(at, 16) + int(size))
 inside = {n: r for n, r in used.items() if r[0] < end and start < r[1]}
@@ -1105,4 +1182,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: GPU steps 1 to 8, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: GPU steps 1 to 9, $(find "$logs" -name '*.log' | wc -l) boots"

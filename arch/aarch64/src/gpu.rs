@@ -208,6 +208,10 @@ impl Board for Orin {
     type Registers = hardware::Gpu;
     #[cfg(feature = "cooling-test")]
     const WATCH_SECONDS: u64 = crate::gpu_test::WATCH_SECONDS;
+    #[cfg(feature = "cooling-test")]
+    fn most_rows(&self) -> u32 {
+        crate::gpu_test_launch::MOST_ROWS
+    }
 
     fn device_tree(&self) -> Option<Fdt<'_>> {
         cooling::device_tree()

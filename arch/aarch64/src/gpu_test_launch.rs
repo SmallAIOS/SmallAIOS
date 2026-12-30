@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! TEST BUILDS ON QEMU ONLY. Stands in for the shader units of the Orin's GPU:
-//! part of `gpu_test.rs`, for step 8. The channel that starts them is in
+//! part of `gpu_test.rs`, for steps 8 and 9. The channel that starts them is in
 //! `gpu_test_copy.rs`.
 //!
 //! A launch is found through the kernel's page tables: the descriptor, then the
-//! code and the constant bank that it names, then what the bank names. The two
+//! code and the constant bank that it names, then what the bank names. The three
 //! kernels are told apart by the first word of their invented code, which
 //! `scripts/test-orin-gpu.sh` makes. So the addresses are compared with real
 //! ones. What is strict about the order is in the model in
@@ -16,14 +16,23 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use crate::cooling::{counter, frequency};
 use crate::cooling_test::has_parts;
 use crate::gpu_test_copy::Host;
 use crate::uart;
 
 const THREADS: u64 = 1024;
-/// The first word of the code of `vector_add`, and of `write_last`.
+/// The first word of the code of `vector_add`, of `write_last`, and of
+/// `mv_panel`.
 const ADD: u32 = 0x5add_0001;
 const LAST: u32 = 0x1a57_0001;
+const PRODUCT: u32 = 0x3a78_0001;
+/// The launches of step 8.
+const BEFORE: u32 = 201;
+/// Of a matrix. The largest one of step 9 has 6272 rows, and takes 0.7 s here
+/// instead of milliseconds: all 41 products were right, and took longer than the
+/// step may.
+pub const MOST_ROWS: u32 = 512;
 
 static STARTED: AtomicU32 = AtomicU32::new(0);
 static HANGS: AtomicBool = AtomicBool::new(false);
@@ -31,10 +40,17 @@ static HANGS: AtomicBool = AtomicBool::new(false);
 static LATE_PLACE: AtomicU64 = AtomicU64::new(0);
 static LATE_VALUE: AtomicU32 = AtomicU32::new(0);
 static LATE_FLUSHES: AtomicU32 = AtomicU32::new(0);
+/// The vector of the last matrix product.
+static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a flag asks for this fault of the kernels.
 fn wrong(what: &str) -> bool {
     has_parts("gpu-vector@", what)
+}
+
+/// The same for a matrix product.
+fn wrong_product(what: &str) -> bool {
+    has_parts("gpu-matrix@", what)
 }
 
 /// A kernel runs, and will not end.
@@ -44,7 +60,7 @@ pub fn hangs() -> bool {
 
 /// Whether the temperature monitor must read a chip that is too hot.
 pub fn is_hot() -> bool {
-    hangs() && wrong("hot")
+    hangs() && (wrong("hot") || wrong_product("hot"))
 }
 
 /// After the first launches the log would only repeat itself.
@@ -96,7 +112,6 @@ pub fn start(instance: u64, place: u64) {
     let descriptor = see(place, true);
     let bits = |first, last| bits(descriptor, first, last);
     let shape = [bits(384, 415), bits(592, 607)];
-    assert_eq!(shape, [4, 256], "not 1024 threads");
     let code = Host::get(see(bits(1536, 1584), false));
     let bank = bits(1024, 1072);
     let word = |at: u64| Host::get(see(bank + at, false));
@@ -108,6 +123,18 @@ pub fn start(instance: u64, place: u64) {
         uart::put_hex(see(bank, false));
         uart::puts("\n");
     }
+    if code == PRODUCT {
+        let words = [0x160, 0x168, 0x170].map(long);
+        product(
+            &see,
+            launch - BEFORE,
+            shape,
+            words,
+            [0x178, 0x17c].map(word),
+        );
+        return;
+    }
+    assert_eq!(shape, [4, 256], "not 1024 threads");
     if launch == 57 && (wrong("hang") || wrong("hot")) {
         HANGS.store(true, Relaxed);
         return;
@@ -130,12 +157,94 @@ pub fn start(instance: u64, place: u64) {
             value ^= 1;
         }
         if (launch, i) == (57, 0) && wrong("late-result") {
-            LATE_PLACE.store(result, Relaxed);
-            LATE_VALUE.store(value, Relaxed);
             // The three flushes of a launch, and the first of the second look.
-            LATE_FLUSHES.store(4, Relaxed);
+            comes_late(result, value, 4);
             continue;
         }
         Host::put(result, value);
+    }
+}
+
+fn comes_late(place: u64, value: u32, flushes: u32) {
+    LATE_PLACE.store(place, Relaxed);
+    LATE_VALUE.store(value, Relaxed);
+    LATE_FLUSHES.store(flushes, Relaxed);
+}
+
+/// The shader's fused multiply-add is this CPU's.
+fn fused(a: f32, b: f32, c: f32) -> f32 {
+    let sum: f32;
+    // SAFETY: only these registers.
+    unsafe {
+        core::arch::asm!("fmadd {0:s}, {1:s}, {2:s}, {3:s}", out(vreg) sum, in(vreg) a,
+            in(vreg) b, in(vreg) c, options(pure, nomem, nostack, preserves_flags));
+    }
+    sum
+}
+
+/// A matrix times a vector. The matrix lies in panels of 32 rows: four columns
+/// of the first row, then of the next one. A fault hits the third product.
+fn product(
+    see: &dyn Fn(u64, bool) -> u64,
+    number: u32,
+    [blocks, threads]: [u64; 2],
+    [weights, input, output]: [u64; 3],
+    [rows, cols]: [u32; 2],
+) {
+    let start = counter();
+    assert_eq!((blocks * threads, threads), (u64::from(rows), 128));
+    let wrong = |what| number == 3 && wrong_product(what);
+    if wrong("hang") || wrong("hot") {
+        HANGS.store(true, Relaxed);
+        return;
+    }
+    let before = LAST_INPUT.swap(input, Relaxed);
+    let input = if wrong("old-input") { before } else { input };
+    let mut at = weights;
+    for first in (0..u64::from(rows)).step_by(32) {
+        let mut sums = [[0.0f32; 4]; 32];
+        for four in 0..u64::from(cols / 4) {
+            let x = see(input + 16 * four, false);
+            let x = [0, 4, 8, 12].map(|more| f32::from_bits(Host::get(x + more)));
+            // 32 rows are 256 bytes, within one page.
+            let mut place = see(at, false);
+            at += 256;
+            for sums in &mut sums {
+                for two in 0..2 {
+                    let word = Host::get(place);
+                    place += 4;
+                    for (half, bits) in [word << 16, word & 0xffff_0000].into_iter().enumerate() {
+                        let sum = &mut sums[2 * two + half];
+                        *sum = fused(f32::from_bits(bits), x[2 * two + half], *sum);
+                    }
+                }
+            }
+        }
+        for (row, [a, b, c, d]) in (first..).zip(sums) {
+            let mut value = ((a + b) + (c + d)).to_bits();
+            let place = see(output + 4 * row, true);
+            match row {
+                100 if wrong("wrong-row") => value ^= 1 << 31,
+                100 if wrong("bits-only") => value ^= 1,
+                0 if wrong("late-result") => {
+                    // After the three flushes of a launch.
+                    comes_late(place, value, 4);
+                    continue;
+                }
+                _ if wrong("no-results") => continue,
+                _ => {}
+            }
+            Host::put(place, value);
+        }
+    }
+    if wrong("beside") {
+        Host::put(see(output + 4 * u64::from(rows), true), 0);
+    }
+    if number <= 6 {
+        uart::puts("[test] product ");
+        uart::put_dec(u64::from(number));
+        uart::puts(": microseconds in QEMU: ");
+        uart::put_dec(counter().wrapping_sub(start) * 1_000_000 / frequency());
+        uart::puts("\n");
     }
 }

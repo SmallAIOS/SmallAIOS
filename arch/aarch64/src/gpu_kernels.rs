@@ -5,22 +5,25 @@
 //! `orin-ga10b-compute-v1`), read from `\\gpu` while UEFI still runs: the image
 //! and its manifest, which `just gpu-kernels` makes.
 //!
-//! If one of them is missing, damaged, or has other kernels than the step needs,
-//! the step limit falls to 7. Nobody has seen the GPU by then.
+//! If one of them is missing, damaged, or has other kernels than step 8 needs,
+//! the step limit falls to 7. Step 9 needs one kernel more, and `\gpu\matrix.txt`
+//! must not ask for anything that is not in this image: otherwise the limit
+//! falls to 8. Nobody has seen the GPU by then.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use core::fmt;
 
 use smallaios_arch_nvidia::tegra234::image::{Image, MOST_BYTES, MOST_MANIFEST};
-use smallaios_arch_nvidia::tegra234::steps::CONTEXT_STEP;
+use smallaios_arch_nvidia::tegra234::matrix::{check_kernel, parse_matrix, MAX_MATRIX_FILE};
+use smallaios_arch_nvidia::tegra234::steps::{CONTEXT_STEP, KERNEL_STEP};
 use smallaios_arch_nvidia::tegra234::vector::check_kernels;
 use smallaios_kernel::model_files::Sha256;
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
-use crate::gpu::{say, say_next};
+use crate::gpu::{read_small, say, say_next};
 use crate::uart;
-use crate::uefi::{BootServices, Handle, SystemTable};
+use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{FileError, Opened, Pages};
 
 /// The GPU of the Orin runs no code for another version.
@@ -51,13 +54,60 @@ pub unsafe fn before_exit(image: Handle, system_table: *const SystemTable, limit
     uart::flush();
     // SAFETY: as the caller promises.
     if unsafe { load(image, system_table) } {
-        return limit;
+        // SAFETY: as above.
+        return if limit <= KERNEL_STEP || unsafe { is_step_9_ready(image, system_table) } {
+            limit
+        } else {
+            say(format_args!(
+                "NOTE: step 9 is left out: step limit {KERNEL_STEP} instead of {limit}"
+            ));
+            KERNEL_STEP
+        };
     }
     say(format_args!(
         "NOTE: without our kernels nothing beyond step {CONTEXT_STEP} is done: step limit \
          {CONTEXT_STEP} instead of {limit}"
     ));
     CONTEXT_STEP
+}
+
+/// Whether the kernels that were read have the one for matrix products, and the
+/// file for step 9 asks for what we can do. False after a line that says why.
+///
+/// # Safety
+/// As for [`before_exit`].
+#[inline(never)]
+unsafe fn is_step_9_ready(image: Handle, system_table: *const SystemTable) -> bool {
+    let checked = kernels().ok_or("they are not there");
+    if let Err(why) = checked.and_then(|image| check_kernel(&image)) {
+        say(format_args!("our kernels, for step 9: {why}"));
+        return false;
+    }
+    let mut buffer = [0; MAX_MATRIX_FILE + 1];
+    // SAFETY: as the caller promises.
+    let read = unsafe {
+        let services = &*(*system_table).boot_services;
+        read_small(services, image, "matrix.txt", &mut buffer)
+    };
+    let content = match read {
+        Ok(length) => Some(&buffer[..length]),
+        Err((_, Status::NOT_FOUND)) => None,
+        Err((what, status)) => {
+            say(format_args!(
+                "\\gpu\\matrix.txt: {what} failed, status={:#x}",
+                status.0
+            ));
+            return false;
+        }
+    };
+    if let Err(why) = parse_matrix(content) {
+        say(format_args!("\\gpu\\matrix.txt: {why}"));
+        return false;
+    }
+    say(format_args!(
+        "Step 9 will be: case 1, matrix products of made-up numbers"
+    ));
+    true
 }
 
 /// False after a line that says what is wrong. Then nothing is kept.

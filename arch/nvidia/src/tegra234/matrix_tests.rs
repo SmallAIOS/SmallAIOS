@@ -15,7 +15,7 @@ use super::copy_tests::each_of;
 use super::first_context_tests::our_files;
 use super::image::{Image, Kind};
 use super::image_tests::{code_of, fake, invented, usual, Fake};
-use super::matrix::{check_kernel, limit, Answer, Numbers, SHAPES};
+use super::matrix::{check_kernel, limit, parse_matrix, Answer, Numbers, MAX_MATRIX_FILE, SHAPES};
 use super::matrix_run::PRODUCTS;
 use super::region::tests::lend;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
@@ -777,4 +777,19 @@ fn what_is_near_enough() {
         assert_eq!(answer.accepts(value.to_bits(), g), is_near, "{value}");
     }
     assert_eq!(SHAPES.iter().map(|shape| shape.rows).max(), Some(6272));
+}
+
+#[test]
+fn the_file_asks_for_case_1_or_for_nothing() {
+    for good in [None, Some(&b"1"[..]), Some(b"1\r\n"), Some(b" 1 ")] {
+        assert_eq!(parse_matrix(good), Ok(()));
+    }
+    let other = Err("cases 2 and 3 are not in this image");
+    assert_eq!(parse_matrix(Some(b"2\n")), other);
+    assert_eq!(parse_matrix(Some(b"3")), other);
+    let long = [b'1'; MAX_MATRIX_FILE + 1];
+    for wrong in [&b""[..], b" ", b"0", b"4", b"11", b"1x", b"yes", &long] {
+        let why = Err("the file for step 9 must say 1");
+        assert_eq!(parse_matrix(Some(wrong)), why);
+    }
 }

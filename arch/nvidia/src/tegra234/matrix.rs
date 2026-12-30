@@ -86,6 +86,20 @@ impl fmt::Display for Shape {
     }
 }
 
+/// The content of `\gpu\matrix.txt` is at most this long, with blanks.
+pub const MAX_MATRIX_FILE: usize = 16;
+
+/// Whether the file, `None` if there is none, asks for what this image can do
+/// in step 9: case 1, the products of made-up numbers. Two more cases are
+/// planned. Somebody who asks for one of them must not get this one.
+pub fn parse_matrix(content: Option<&[u8]>) -> Result<(), &'static str> {
+    match content.map(|content| (content.len() <= MAX_MATRIX_FILE, content.trim_ascii())) {
+        None | Some((true, b"1")) => Ok(()),
+        Some((true, b"2" | b"3")) => Err("cases 2 and 3 are not in this image"),
+        Some(_) => Err("the file for step 9 must say 1"),
+    }
+}
+
 /// Vectors, and the numbers of each.
 pub(super) const VECTORS: usize = 4;
 const LONGEST: usize = 2048;

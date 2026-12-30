@@ -31,6 +31,8 @@
 //! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
 //! | `gpu-context@W` | step 7: `no-answer`: the front end's power register does not answer; `bind`: FECS refuses the bind; `save`: it does not answer the save; `no-marks`: it says that it saved, and did not; `bundle`: the engine hangs at bundle 1000, in list 28; `ready`: the second mark does not come; `class`: nor does it, and the engine reports a class error; `stuck`: the channel never leaves; `guard`: a guard band changes; `hot`: too hot from the first change on |
 //! | `gpu-vector@W` | step 8, at launch 57 of 201: `wrong-number`: one bit of a result is wrong; `late-result`: one result comes after the mark; `hang`: the kernel never ends; `hot`: nor does it, and the chip gets too hot |
+//! | `gpu-matrix@W` | step 9, at product 3 of 41: `wrong-row`: one result has the other sign; `bits-only`: the lowest bit of one is wrong, which is only told; `old-input`: the vector is that of the product before; `beside`: something is written behind the results; `late-result`: one comes after the mark; `no-results`: none comes; `hang` and `hot` as in step 8 |
+//! | `gpu-memory-fast` | the memory clock reads 3199 MHz, which is only told |
 //! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
 //! From the reset of the graphics engine on, every other write to it counts as
@@ -38,7 +40,7 @@
 //! printed when the kernel waits for the engine to be idle, and the script
 //! compares them with its netlist file. Those of step 5 go to
 //! `gpu_test_pmu.rs`, those of step 6 to `gpu_test_copy.rs`, and those of step
-//! 7 to `gpu_test_context.rs`, and the launches of step 8 to
+//! 7 to `gpu_test_context.rs`, and the launches of steps 8 and 9 to
 //! `gpu_test_launch.rs`. The same is done with what goes into the memories of
 //! the GSP before ACR is started there.
 //!
@@ -125,6 +127,7 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
         (22, 1) if has("gpu-fast") && ON.load(Relaxed) & GPC != 0 => 918_000_000,
         (22, 1) if since_start("fast-clock") && matches!(clock, 41 | 236) => 409_000_000,
         (22, 1) if matches!(clock, 41 | 236) => GPC_HZ.load(Relaxed),
+        (22, 1) if clock == 31 && has("gpu-memory-fast") => 3_199_000_000,
         (22, 1) => 204_000_000,
         (22, 2) => {
             GPC_HZ.store(third, Relaxed);
