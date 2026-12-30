@@ -86,6 +86,7 @@ macro_rules! say_llm {
         let _ = writeln!(crate::llm::Console, $($arg)*);
     }};
 }
+#[cfg(feature = "orin-gpu")]
 pub(crate) use say_llm;
 use say_llm as say;
 
