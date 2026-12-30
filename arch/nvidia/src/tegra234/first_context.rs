@@ -20,6 +20,7 @@
 //! hangs, is told with the list and the entry.
 
 use alloc::boxed::Box;
+use core::cell::RefCell;
 
 use super::access::{answered, FecsMethod, GivenPage, Window, BIND, MIRRORED, SAVE};
 use super::channel::Contents;
@@ -516,6 +517,9 @@ impl<B: Board> Step<'_, '_, B> {
             more_pages: match (&self.own.kernels, self.own.limit > KERNEL_STEP) {
                 (None, _) => 0,
                 (Some(_), false) => 1,
+                (Some(_), true) if self.own.weights.is_some() => {
+                    1 + regs::MATRIX_TABLE_PAGES + regs::WINDOW_TABLE_PAGES
+                }
                 (Some(_), true) => 1 + regs::MATRIX_TABLE_PAGES,
             },
         };
@@ -531,19 +535,40 @@ impl<B: Board> Step<'_, '_, B> {
             };
             let tables = &mut built.channel;
             let vector = Vector::make(region, tables, contents, &kernels, names);
-            let mut vector = vector.map_err(Failure::Channel)?;
+            let vector = vector.map_err(Failure::Channel)?;
             if with_matrix {
-                let matrix = Matrix::make(region, tables, contents, most_rows);
-                let matrix = matrix.map_err(Failure::Channel)?;
-                vector.show_too(matrix.shown());
-                self.own.matrix = Some(matrix);
+                let matrix = Matrix::make(region, tables, contents, most_rows, self.own.case);
+                self.own.matrix = Some(matrix.map_err(Failure::Channel)?);
             }
             self.own.vector = Some(vector);
         }
         let rest = region.rest();
+        let mut last = 0;
+        if let Some(weights) = self.own.weights.take() {
+            // From here on the tables take their time.
+            last = self.going.board.now();
+            let matrix = self.own.matrix.as_mut().ok_or(NO_MEMORY)?;
+            let board = &mut *self.going.board;
+            matrix
+                .show_window(weights, &mut built.channel, || {
+                    let _ = board.boundary();
+                })
+                .map_err(Failure::Channel)?;
+        }
+        if let (Some(vector), Some(matrix)) = (&mut self.own.vector, &self.own.matrix) {
+            vector.show_too(matrix.shown());
+        }
+        let has_window = last != 0;
+        let mut longest = 0;
+        if has_window {
+            longest = self.going.since(last);
+        }
         self.serve()?;
         let before = self.roots_before();
         let inside = inside(self.going.board)?;
+        if has_window {
+            last = self.going.board.now();
+        }
         let board = &mut *self.going.board;
         // Zeros from the start. They must not come out of a cache later.
         board.clean_and_invalidate(rest);
@@ -555,11 +580,25 @@ impl<B: Board> Step<'_, '_, B> {
             before: &before,
             work: work(&self.own.vector),
         };
-        let context = CheckedContext::check(built, parts, outside, |piece| {
-            board.clean_and_invalidate(piece);
-        })
-        .map_err(Failure::ContextMemory)?;
+        let board = RefCell::new(board);
+        let clean = |piece| board.borrow_mut().clean_and_invalidate(piece);
+        let between = || {
+            if has_window {
+                let _ = board.borrow_mut().boundary();
+            }
+        };
+        let context = CheckedContext::check_long(built, parts, outside, clean, between)
+            .map_err(Failure::ContextMemory)?;
+        if has_window {
+            longest = longest.max(self.going.since(last));
+        }
         self.serve()?;
+        if has_window {
+            self.going.tell(format_args!(
+                "the tables also show the window with weights in high memory, read-only. Nobody \
+                 could look after the PMU for {longest} us while they were made and checked"
+            ));
+        }
         let [first, channel] = context.roots();
         self.going.tell(format_args!(
             "memory for the context: its instance block {:#x}, page tables {first:#x}, those of \

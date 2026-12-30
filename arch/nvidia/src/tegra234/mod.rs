@@ -30,7 +30,8 @@
 //! | The GPU finds only a channel that was checked where it lies | the window's `bind_bar2` and `name_runlist` take what only a second reader makes: a [`channel_walk::CheckedChannel`] or a [`context_walk::CheckedChannel`] |
 //! | One channel for the copy and one for the graphics engine in a boot | `submit` consumes a [`region::OneChannel`], of which the region gives out one for each, and nothing after a failure rings the doorbell |
 //! | No doorbell before the submit | `ring` takes what `submit` returns, and step 8 rings only with a checked launch: `start` in `vector_run.rs` |
-//! | The GPU cannot write to memory above the region | the page tables refuse it for a piece of [`region::High`] |
+//! | The GPU cannot write to memory above the region | the page tables refuse it for a piece of [`region::High`] or [`region::Window`], and [`context_walk`] permits the window only read-only and in its own place |
+//! | Memory of a launch is written again only when it has ended | [`launch_walk::Idle`] alone writes it, and there is none while a launch runs |
 //! | The graphics engine stays out of reset | the window's `switch_engines` writes nothing without its bit |
 //! | The GPU's page tables lead only to pieces of that memory | [`page_tables`] takes no number for one |
 //! | The GPU gets only page tables that were checked in memory | [`page_walk::Checked`] alone has their address |
@@ -98,6 +99,7 @@ mod report;
 pub mod steps;
 pub mod vector;
 mod vector_run;
+mod weights;
 pub mod window;
 
 #[cfg(test)]
@@ -124,6 +126,8 @@ mod image_tests;
 mod launch_reference;
 #[cfg(all(test, unix))]
 mod launch_tests;
+#[cfg(all(test, unix))]
+mod matrix_case_tests;
 #[cfg(all(test, unix))]
 mod matrix_tests;
 #[cfg(all(test, unix))]

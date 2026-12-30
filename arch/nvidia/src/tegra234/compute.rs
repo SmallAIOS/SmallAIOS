@@ -37,12 +37,12 @@ use super::copy_stop::said;
 use super::falcons::Layout;
 use super::first_context::{ErrorWords, FecsMethodOpen, Unfinished};
 use super::image::Image;
-use super::matrix::Matrix;
+use super::matrix::{Case, Filled, Matrix};
 use super::matrix_run::Products;
 use super::programs::{check_clocks, Known, Running};
 use super::region;
 use super::regs;
-use super::steps::{Board, End, Failure, Going, MEMORY_UNKNOWN, STATE_UNKNOWN};
+use super::steps::{Board, End, Failure, Going, KERNEL_STEP, MEMORY_UNKNOWN, STATE_UNKNOWN};
 use super::vector::Vector;
 use super::vector_run::SmWords;
 
@@ -99,6 +99,10 @@ pub(super) struct Own {
     pub sm_words: SmWords,
     /// For step 9: its memory, and what its results were like.
     pub matrix: Option<Box<Matrix>>,
+    /// Which case it is, and for case 3 the weights in high memory until the
+    /// matrix has them.
+    pub case: Case,
+    pub weights: Option<Filled>,
     pub products: Products,
     /// Microseconds: bind, the five lists, save.
     pub times: [u64; 7],
@@ -112,6 +116,7 @@ pub(super) fn compute<B: Board>(
     board: &mut B,
     gpu: Running<B::Registers>,
     kernels: Option<Image<'static>>,
+    weights: Option<Filled>,
     limit: u32,
     number: &mut u32,
 ) -> Result<Running<B::Registers>, (Failure, End)> {
@@ -160,6 +165,12 @@ pub(super) fn compute<B: Board>(
         rung: 0,
         sm_words: SmWords::NONE,
         matrix: None,
+        case: if limit > KERNEL_STEP {
+            going.board.matrix_case()
+        } else {
+            Case::Products
+        },
+        weights,
         products: Products::NONE,
         times: [0; 7],
     };
@@ -468,6 +479,8 @@ impl<B: Board> Step<'_, '_, B> {
             let [first, channel] = memory.kinds_set();
             let words = memory.words_written();
             let get = memory.read_up_to().unwrap_or(0);
+            // The channel counts entries of the ring, which goes round.
+            let rung = (2 + launches as u32) % (1 << regs::RING_ENTRIES_LOG2);
             board.say(format_args!(
                 "the context's memory is as it must be. In its own image {words} words are other \
                  ones than in the first"
@@ -475,7 +488,7 @@ impl<B: Board> Step<'_, '_, B> {
             let _ = board.boundary();
             board.say(format_args!(
                 "the channel's page says it has read {get} entries of its ring{}",
-                if passed && get != 2 + launches as u32 {
+                if passed && get != rung {
                     ". NOTE: that is another number than the doorbells"
                 } else {
                     ""

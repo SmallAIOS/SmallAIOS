@@ -23,7 +23,7 @@
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use super::vector_simulator::Kernels;
+use super::vector_simulator::{Fault, Kernels, Part};
 
 /// Microseconds.
 type After = u64;
@@ -224,6 +224,12 @@ pub struct Copy {
     /// last.
     memory: BTreeMap<u64, [u8; 64]>,
     seen: BTreeMap<u64, [u8; 64]>,
+    /// Lines as they were before the CPU has changed them in step 7 or later,
+    /// and how many doorbells were rung by then.
+    before: BTreeMap<u64, (usize, [u8; 64])>,
+    /// Memory that was cleaned before step 6 and that nobody may write: start
+    /// and length. Hundreds of megabytes, so its lines are not kept.
+    pub weights: (u64, u64),
     refused: bool,
 }
 
@@ -317,6 +323,8 @@ impl Copy {
             methods: BTreeMap::new(),
             memory: BTreeMap::new(),
             seen: BTreeMap::new(),
+            before: BTreeMap::new(),
+            weights: (0, 0),
             refused: false,
         }
     }
@@ -437,7 +445,9 @@ impl Copy {
         self.go_on(now);
         assert_eq!((start % 64, length % 64), (0, 0));
         // Of the large parts, which nobody was given, only what is known.
-        let all: Vec<u64> = if length > 0x10_0000 {
+        let (weights, bytes) = self.weights;
+        let is_weights = (weights..weights + bytes).contains(&start);
+        let all: Vec<u64> = if length > 0x20_0000 || is_weights {
             let known = self.memory.range(start..start + length);
             known.map(|(line, _)| *line).collect()
         } else {
@@ -462,8 +472,11 @@ impl Copy {
             let mut cpu = unsafe { (line as *const [u8; 64]).read_volatile() };
             let before = self.seen.get(&line);
             if before != Some(&cpu) {
-                if before.is_some() {
+                if let Some(before) = before.copied() {
                     self.may_change(line, &cpu);
+                    if self.graphics {
+                        self.before.insert(line, (self.doorbells, before));
+                    }
                 }
                 self.memory.insert(line, cpu);
             }
@@ -510,7 +523,24 @@ impl Copy {
     }
 
     pub fn memory_line(&self, line: u64) -> [u8; 64] {
+        let (weights, bytes) = self.weights;
+        if (weights..weights + bytes).contains(&line) && !self.memory.contains_key(&line) {
+            // SAFETY: the test's own memory, which was cleaned and not written
+            // since.
+            return unsafe { (line as *const [u8; 64]).read_volatile() };
+        }
         self.memory[&line]
+    }
+
+    /// A word as it was before the CPU has changed its line for the launch whose
+    /// doorbell was rung last.
+    pub fn word_before(&self, address: u64) -> u32 {
+        let line = match self.before.get(&(address / 64 * 64)) {
+            Some((bells, line)) if bells + 1 == self.doorbells => line,
+            _ => return self.word(address),
+        };
+        let at = (address % 64) as usize;
+        u32::from_le_bytes(line[at..at + 4].try_into().unwrap())
     }
 
     /// What was last given to this method on the engine's subchannel.
@@ -708,7 +738,9 @@ impl Copy {
         self.doorbells += 1;
         let known = self.channel.unwrap();
         let put = self.word(known.user + 0x8c);
-        assert_eq!(put, stage as u32 + 1, "one entry for each doorbell");
+        let entries = if self.graphics { 512 } else { u32::MAX };
+        let wanted = (stage as u32 + 1) % entries;
+        assert_eq!(put, wanted, "one entry for each doorbell");
         // The host's part of the instance block.
         let block = |at: u64| self.word(known.instance + at);
         assert_eq!(block(0x10), 0xc76f, "the signature");
@@ -721,12 +753,9 @@ impl Copy {
         let ring = u64::from(block(0x48)) | u64::from(block(0x4c) & 0xff) << 32;
         while self.get != put {
             let entry = self.long(self.shown(ring + 8 * u64::from(self.get % size), false));
-            self.do_commands(
-                stage,
-                entry & 0xff_ffff_fffc,
-                (entry >> 42) as usize & 0x1f_ffff,
-            );
-            self.get += 1;
+            let (start, words) = (entry & 0xff_ffff_fffc, (entry >> 42) as usize & 0x1f_ffff);
+            self.do_commands(stage, start, words);
+            self.get = (self.get + 1) % size;
         }
         self.write_word(known.user + 0x88, self.get);
         for (_, after, place, at, bits) in self.strays.clone().iter().filter(|s| s.0 == stage) {
@@ -748,8 +777,15 @@ impl Copy {
     }
 
     fn do_commands(&mut self, stage: usize, start: u64, words: usize) {
+        let is_old = |(at, fault): &(usize, Fault)| {
+            *at + 2 == stage && *fault == Fault::Stale(Part::Commands)
+        };
+        let is_old = self.kernels.faults.iter().any(is_old);
         let words: Vec<u32> = (0..words as u64)
-            .map(|i| self.word(self.shown(start + 4 * i, false)))
+            .map(|i| match self.shown(start + 4 * i, false) {
+                at if is_old => self.word_before(at),
+                at => self.word(at),
+            })
             .collect();
         let mut words = words.into_iter();
         while let Some(header) = words.next() {

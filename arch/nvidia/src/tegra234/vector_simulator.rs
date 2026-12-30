@@ -51,7 +51,23 @@ pub enum Fault {
     Descriptor(u64, u32),
     /// The time in its report is 0.
     NoClock,
+    /// The GPU sees this part of the launch as it was before the CPU has
+    /// written it for the last time.
+    Stale(Part),
 }
+
+/// What a launch gets from a place that was used before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Descriptor,
+    Bank,
+    Commands,
+    Input,
+}
+
+/// Launches that have places of their own, and entries of the ring. By our own
+/// `design.md`: from then on they are used again.
+const PLACES: u64 = 248;
 
 /// What a matrix product can get wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +85,8 @@ pub enum Slip {
     Block(usize),
     /// The vector that begins so many bytes later.
     Input(u64),
+    /// What was at the vector's place before.
+    OldInput,
     /// The sums are added in another order.
     Order,
 }
@@ -177,6 +195,7 @@ impl Copy {
             (0x1001_0000, 0x1003_0000),
             (0x1003_1000, 0x1004_1000),
             (0x1009_0000, 0x100d_0000),
+            (0x100e_8000, 0x100f_0000),
             (0x1010_0000, 0x1011_4000),
         ];
         for place in ranges.into_iter().flat_map(|(a, b)| (a..b).step_by(4096)) {
@@ -203,12 +222,16 @@ impl Copy {
         let place = place + line % 4096;
         let next = self.doorbells as u64 - 2;
         let inside = |start: u64, bytes: u64| {
-            let start = start + next * bytes;
+            let start = start + next % PLACES * bytes;
             (start..start + bytes).contains(&place)
         };
+        // An old mark goes, and nothing else comes there.
+        if (0x42_0000..0x43_0000).contains(&place) {
+            return next >= PLACES && inside(0x42_0080, 64) && *new == [0; 64];
+        }
         if (0x40_0000..0x40_1000).contains(&place) {
             let old = self.memory_line(line);
-            let own = 0x40_0010 + next * 8;
+            let own = 0x40_0000 + (next + 2) % 512 * 8;
             return (0..64)
                 .filter(|at| new[*at as usize] != old[*at as usize])
                 .all(|at| (own..own + 8).contains(&(place + at)));
@@ -217,6 +240,12 @@ impl Copy {
             || inside(0x1001_0000, 512)
             || inside(0x1003_1000, 256)
             || inside(0x41_0400, 128)
+    }
+
+    /// The same as it was before the last change by the CPU.
+    fn stale_words_at(&self, place: u64, count: usize) -> Vec<(u64, u32)> {
+        let words = self.words_at(place, count, false).into_iter();
+        words.map(|(at, _)| (at, self.word_before(at))).collect()
     }
 
     fn words_at(&self, place: u64, count: usize, write: bool) -> Vec<(u64, u32)> {
@@ -258,7 +287,7 @@ impl Copy {
             0x168 => {
                 assert!(self.kernels.written_back, "the results stay in the shader");
                 let place = u64::from(own(0x160).unwrap());
-                assert_eq!(place, 0x42_0080 + launch as u64 * 64);
+                assert_eq!(place, 0x42_0080 + launch as u64 % PLACES * 64);
                 let place = self.shown(place, true);
                 let number = own(0x158).unwrap();
                 let (after, wrong) = match fault {
@@ -302,7 +331,10 @@ impl Copy {
             Some(Slip::Input(later)) => input + later,
             _ => input,
         };
-        let input = self.words_at(input, cols, false);
+        let input = match slip {
+            Some(Slip::OldInput) => self.stale_words_at(input, cols),
+            _ => self.words_at(input, cols, false),
+        };
         let input: Vec<f32> = input.iter().map(|(_, w)| f32::from_bits(*w)).collect();
         let row_of = |row: usize| {
             let mut sums = [0f32; 4];
@@ -345,8 +377,13 @@ impl Copy {
     /// Decode the descriptor, and do what the kernel does.
     fn start(&mut self, launch: usize, fault: Option<Fault>) {
         let place = self.kernels.descriptor;
-        assert_eq!(place, 0x1003_1000 + launch as u64 * 256);
-        let descriptor = self.words_at(place, 64, true);
+        assert_eq!(place, 0x1003_1000 + launch as u64 % PLACES * 256);
+        let is_stale = |part| fault == Some(Fault::Stale(part));
+        let descriptor = if is_stale(Part::Descriptor) {
+            self.stale_words_at(place, 64)
+        } else {
+            self.words_at(place, 64, true)
+        };
         let bits = |first: u32, last: u32| {
             (first..=last).rev().fold(0u64, |value, bit| {
                 let word = descriptor[bit as usize / 32].1;
@@ -366,11 +403,18 @@ impl Copy {
         });
         let program = known.expect("code that is no kernel").1;
         let bank: Vec<u32> = {
-            let words = self.words_at(bank, 128, false);
+            let words = if is_stale(Part::Bank) {
+                self.stale_words_at(bank, 128)
+            } else {
+                self.words_at(bank, 128, false)
+            };
             words.into_iter().map(|(_, word)| word).collect()
         };
         let grid = [threads[0], blocks[0]];
-        assert_eq!([bank[0], bank[3]].map(u64::from), grid, "the bank's words");
+        let is_mixed = is_stale(Part::Bank) || is_stale(Part::Descriptor);
+        if !is_mixed {
+            assert_eq!([bank[0], bank[3]].map(u64::from), grid, "the bank's words");
+        }
         assert_eq!([blocks[1], blocks[2], threads[1], threads[2]], [1; 4]);
         if program != Program::Product {
             assert_eq!(grid, [256, 4]);
@@ -403,9 +447,12 @@ impl Copy {
             Program::Product => {
                 let [w, x, y] = [0x160, 0x168, 0x170].map(address);
                 let (rows, cols) = (word(0x178), word(0x17c));
-                assert_eq!(grid, [128, u64::from(rows / 128)]);
+                // Each block does its own 128 rows, whatever the bank says.
+                let rows = rows.min(blocks[0] as u32 * 128);
+                assert!(is_mixed || grid == [128, u64::from(rows / 128)]);
                 let slip = match fault {
                     Some(Fault::Other(slip)) => Some(slip),
+                    Some(Fault::Stale(Part::Input)) => Some(Slip::OldInput),
                     _ => None,
                 };
                 let all = self.product([w, x], rows as usize, cols as usize, slip);

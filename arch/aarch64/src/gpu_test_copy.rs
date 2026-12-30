@@ -28,10 +28,16 @@ use crate::uart;
 static BEGUN: AtomicBool = AtomicBool::new(false);
 
 /// What the GPU may be given: first address, and the one after the last, of its
-/// memory and of the high memory.
-static MEMORY: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+/// memory, of the high memory, and of the weights' high memory.
+static MEMORY: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
 
-pub fn remember(spans: [Option<(u64, u64)>; 2]) {
+/// The weights' high memory with its guards, or zeros.
+pub fn weights() -> (u64, u64) {
+    let [start, end] = &MEMORY[2];
+    (start.load(Relaxed), end.load(Relaxed))
+}
+
+pub fn remember(spans: [Option<(u64, u64)>; 3]) {
     for (place, span) in MEMORY.iter().zip(spans) {
         let (start, end) = span.unwrap_or_default();
         place[0].store(start, Relaxed);
@@ -413,7 +419,8 @@ impl Host {
             uart::puts("\n");
         }
         let put = Self::get(self.user + 0x8c);
-        assert_eq!(put, self.stage + 1);
+        // The ring has 512 entries, and is used again.
+        assert_eq!(put, (self.stage + 1) % 512);
         if wrong("reset") {
             // The engine was not reset, it says.
             self.raise(P + 0x108, 1 << 24);
@@ -428,7 +435,7 @@ impl Host {
             let at = Self::walk(self.instance, ring + 8 * u64::from(self.get), false);
             let entry = Self::long(at);
             self.commands(entry & 0xff_ffff_fffc, entry >> 42 & 0x1f_ffff);
-            self.get += 1;
+            self.get = (self.get + 1) % 512;
         }
         Self::put(self.user + 0x88, self.get);
         self.stage += 1;

@@ -290,7 +290,7 @@ pub(super) struct Vector {
     results: Piece,
     contents: Contents,
     /// The first ones are its own, then those of step 9.
-    shown: [Work; 8],
+    shown: [Work; 9],
     works: usize,
     /// What was asked for last at each place.
     places: [Option<Right>; PLACES],
@@ -358,6 +358,7 @@ impl Vector {
             code,
             code,
             code,
+            code,
         ];
         pattern(&mut inputs, contents);
         pattern(&mut results, contents);
@@ -390,9 +391,11 @@ impl Vector {
     }
 
     /// The channel's tables show this, too: the memory of step 9.
-    pub fn show_too(&mut self, more: [Work; 3]) {
-        self.shown[5..].copy_from_slice(&more);
-        self.works = self.shown.len();
+    pub fn show_too(&mut self, more: impl Iterator<Item = Work>) {
+        for (free, work) in self.shown[5..].iter_mut().zip(more) {
+            *free = work;
+            self.works += 1;
+        }
     }
 
     /// Launches for which something was written, those of step 9 included.

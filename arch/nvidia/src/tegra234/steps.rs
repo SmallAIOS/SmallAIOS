@@ -35,7 +35,7 @@ use super::pmu_walk;
 use super::prepare::{self, Prepared};
 use super::probe;
 use super::programs::{self, Running};
-use super::region::{High, Ours, Region};
+use super::region::{self, High, Ours, Region};
 use super::regs::{self, Register};
 use super::vector;
 
@@ -112,6 +112,19 @@ pub trait Board {
     /// Our compiled kernels, checked against their manifest. Asked only with a
     /// limit of 8 or more.
     fn kernels(&self) -> Option<Image<'static>>;
+    /// Which case of step 9 the person at the board wants. Asked only with a
+    /// limit of 9.
+    fn matrix_case(&self) -> matrix::Case {
+        matrix::Case::Products
+    }
+    /// The window with weights, if the case needs it and it is there.
+    fn window(&mut self) -> Option<&mut region::Window> {
+        None
+    }
+    /// How long case 2 of step 9 goes on. A test may say less.
+    fn matrix_seconds(&self) -> u64 {
+        60
+    }
     /// The most rows of a matrix in step 9. A test may take fewer: a multiple
     /// of 128.
     fn most_rows(&self) -> u32 {
@@ -305,6 +318,9 @@ pub enum Failure {
     FecsRefused(&'static str, u32, Option<u32>),
     /// The same without an answer.
     FecsSilent(&'static str, Option<u32>, Option<u32>),
+    /// The window with weights, before step 1: from which address on memory does
+    /// not hold what was written.
+    Weights(u64),
     /// Steps 8 and 9: which launch, counted from 1, and what is wrong with it.
     Launch(u32, vector::Wrong),
 }
@@ -697,6 +713,11 @@ impl fmt::Display for Failure {
                 f.write_str(", its error word ")?;
                 status(f, error)
             }
+            Self::Weights(address) => write!(
+                f,
+                "the weights in high memory are not what was written, somewhere in the MiB from \
+                 {address:#x} on"
+            ),
             Self::Launch(number, why) => write!(f, "launch {number}: {why}"),
         }
     }
@@ -937,6 +958,9 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
                  {KERNEL_STEP} is done"
             ));
             limit = KERNEL_STEP;
+        } else if board.matrix_case() == matrix::Case::Window && board.window().is_none() {
+            board.say(format_args!("{NO_WINDOW}"));
+            limit = KERNEL_STEP;
         }
     }
     let running = match go_through(board, limit) {
@@ -962,6 +986,9 @@ pub fn run<B: Board>(board: &mut B, limit: u32) -> End {
     }
 }
 
+const NO_WINDOW: &str = "NOTE: case 3 of step 9 needs memory for the weights, and there is none. \
+                         Nothing beyond step 8 is done";
+
 /// The steps alone: none after one that failed, and a look at the guard bands
 /// after each. Returns the GPU if programs run on it now.
 #[inline(never)]
@@ -972,10 +999,27 @@ pub(super) fn go_through<B: Board>(
     let mut gpu = Gpu::Untouched;
     let kernels = (limit > CONTEXT_STEP).then(|| board.kernels()).flatten();
     // Without them step 7 is the last one, whoever asks.
-    let limit = match kernels {
+    let mut limit = match kernels {
         Some(_) => limit,
         None => limit.min(CONTEXT_STEP),
     };
+    let mut weights = None;
+    if limit > KERNEL_STEP && board.matrix_case() == matrix::Case::Window {
+        // While nothing of the GPU runs yet: it takes a second or two.
+        weights = match matrix::fill_window(board) {
+            Ok(weights) => weights,
+            Err(why) => {
+                board.say(format_args!(
+                    "No GPU step is done: {why}. The board runs on"
+                ));
+                return Err(End::RunOn);
+            }
+        };
+        if weights.is_none() {
+            board.say(format_args!("{NO_WINDOW}"));
+            limit = KERNEL_STEP;
+        }
+    }
     let mut done = 0;
     while done < limit {
         // Step 7 goes on to steps 8 and 9, whose kernels run on its channel.
@@ -1000,7 +1044,7 @@ pub(super) fn go_through<B: Board>(
                 copy::copy(board, running).map(|running| gpu = Gpu::Running(running))
             }
             (_, Gpu::Running(running)) => {
-                compute::compute(board, running, kernels, limit, &mut step)
+                compute::compute(board, running, kernels, weights.take(), limit, &mut step)
                     .map(|running| gpu = Gpu::Running(running))
             }
         };
@@ -1113,13 +1157,14 @@ pub(super) fn guard_change<B: Board>(board: &mut B) -> Option<u64> {
     for guard in board.region()?.guards() {
         board.clean_and_invalidate(guard);
     }
-    if let Some(guards) = board.high().map(|high| high.guards()) {
-        for guard in guards {
-            board.clean_and_invalidate(guard);
-        }
+    let high = board.high().map(|high| high.guards());
+    let window = board.window().map(|window| window.guards());
+    for guard in [high, window].into_iter().flatten().flatten() {
+        board.clean_and_invalidate(guard);
     }
     let low = board.region()?.first_change();
     low.or_else(|| board.high()?.first_change())
+        .or_else(|| board.window()?.first_change())
 }
 
 const CLOCKS: [(&str, u32); 5] = [

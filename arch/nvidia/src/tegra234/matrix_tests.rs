@@ -16,9 +16,9 @@ use super::first_context_tests::our_files;
 use super::image::{Image, Kind};
 use super::image_tests::{code_of, fake, invented, usual, Fake};
 use super::matrix::{
-    check_kernel, limit, parse_matrix, Answer, Numbers, MAX_MATRIX_FILE, ROWS_AT_ONCE, SHAPES,
+    check_kernel, limit, parse_matrix, Answer, Case, Numbers, MAX_MATRIX_FILE, PRODUCTS,
+    ROWS_AT_ONCE, SHAPES,
 };
-use super::matrix_run::PRODUCTS;
 use super::region::tests::lend;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
 use super::simulator::{Chip, Orin, SECOND};
@@ -26,12 +26,12 @@ use super::steps::{go_through, run, End};
 use super::vector_simulator::{Fault, Kernels, Program, Slip};
 use smallaios_kernel::work_gate::Reason;
 
-const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
-const DOORBELL: Event = Wrote(0xbb_0090, 1);
+pub(super) const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
+pub(super) const DOORBELL: Event = Wrote(0xbb_0090, 1);
 /// Launches of step 8.
-const BEFORE: usize = 201;
+pub(super) const BEFORE: usize = 201;
 
-type Result9 = (Orin, Result<bool, End>);
+pub(super) type Result9 = (Orin, Result<bool, End>);
 
 fn product() -> Fake {
     use Kind::{Address, Number};
@@ -46,12 +46,12 @@ fn all_kernels() -> Vec<Fake> {
     all
 }
 
-fn our_kernels() -> Image<'static> {
+pub(super) fn our_kernels() -> Image<'static> {
     static IMAGE: OnceLock<Image<'static>> = OnceLock::new();
     *IMAGE.get_or_init(|| invented(&all_kernels()))
 }
 
-fn prepare(board: &mut Orin) {
+pub(super) fn prepare(board: &mut Orin) {
     let all = all_kernels();
     let of = |name: &str| code_of(all.iter().find(|fake| fake.name == name).unwrap());
     prepare_with(board, our_kernels(), of);
@@ -68,7 +68,7 @@ fn prepare_with(board: &mut Orin, image: Image<'static>, of: impl Fn(&str) -> Ve
 }
 
 /// Steps 1 to 9 without the watch.
-fn go(change: impl FnOnce(&mut Orin)) -> Result9 {
+pub(super) fn go(change: impl FnOnce(&mut Orin)) -> Result9 {
     lend(|region| {
         let mut board = Orin::with_context(region, our_files());
         prepare(&mut board);
@@ -107,32 +107,32 @@ fn fault(product: usize, fault: Fault) -> Result9 {
     kernels(move |kernels| kernels.faults = vec![(BEFORE + product - 1, fault)])
 }
 
-fn text(board: &Orin) -> String {
+pub(super) fn text(board: &Orin) -> String {
     let all = board.text();
     let start = all.find("GPU step 9: ");
     all[start.unwrap_or_else(|| panic!("no step 9:\n{all}"))..].into()
 }
 
 #[track_caller]
-fn has(board: &Orin, wanted: &str) {
+pub(super) fn has(board: &Orin, wanted: &str) {
     let all = text(board);
     assert!(all.contains(wanted), "no '{wanted}' in:\n{all}");
 }
 
-fn step_9(board: &Orin) -> Vec<Event> {
+pub(super) fn step_9(board: &Orin) -> Vec<Event> {
     let mut events = board.events();
     let first = |e: &Event| matches!(e, Said(line) if line.starts_with("GPU step 9: "));
     let start = events.iter().position(first).expect("no step 9");
     events.split_off(start)
 }
 
-fn bells(board: &Orin) -> usize {
+pub(super) fn bells(board: &Orin) -> usize {
     step_9(board).iter().filter(|e| **e == DOORBELL).count()
 }
 
 /// The temperature gets its turn at least every 100 ms, from the first register
 /// of step 9 on.
-fn no_long_gap(board: &Orin) {
+pub(super) fn no_long_gap(board: &Orin) {
     let is_access = |event: &&Event| matches!(event, Read(_) | Wrote(..));
     let begins = {
         let chip = board.chip.borrow();
@@ -170,7 +170,7 @@ fn passed((board, end): &Result9, equal: usize) {
 /// Failed for this reason and for good: a report, no launch after it, and the
 /// board goes off.
 #[track_caller]
-fn failed((board, end): &Result9, why: &str) {
+pub(super) fn failed((board, end): &Result9, why: &str) {
     let all = text(board);
     has(board, &format!("Step 9 has failed {why}"));
     assert_eq!(all.matches("Step 9 has failed").count(), 1, "{all}");
@@ -191,8 +191,8 @@ fn failed((board, end): &Result9, why: &str) {
     no_long_gap(board);
 }
 
-const FIRST: &str = "with the first matrix product: ";
-const MANY: &str = "with the matrix products: ";
+pub(super) const FIRST: &str = "with the first matrix product: ";
+pub(super) const MANY: &str = "with the matrix products: ";
 
 /// What each launch has to be: rows, columns and vector.
 fn wanted() -> Vec<(u32, u32, usize)> {
@@ -867,16 +867,25 @@ fn what_is_near_enough() {
 }
 
 #[test]
-fn the_file_asks_for_case_1_or_for_nothing() {
+fn the_file_asks_for_a_case_or_for_nothing() {
     for good in [None, Some(&b"1"[..]), Some(b"1\r\n"), Some(b" 1 ")] {
-        assert_eq!(parse_matrix(good), Ok(()));
+        assert_eq!(parse_matrix(good), Ok(Case::Products));
     }
-    let other = Err("cases 2 and 3 are not in this image");
-    assert_eq!(parse_matrix(Some(b"2\n")), other);
-    assert_eq!(parse_matrix(Some(b"3")), other);
+    assert_eq!(parse_matrix(Some(b"2\n")), Ok(Case::Minute));
+    assert_eq!(parse_matrix(Some(b"3")), Ok(Case::Window));
     let long = [b'1'; MAX_MATRIX_FILE + 1];
-    for wrong in [&b""[..], b" ", b"0", b"4", b"11", b"1x", b"yes", &long] {
-        let why = Err("the file for step 9 must say 1");
+    for wrong in [
+        &b""[..],
+        b" ",
+        b"0",
+        b"4",
+        b"11",
+        b"23",
+        b"1x",
+        b"yes",
+        &long,
+    ] {
+        let why = Err("the file for step 9 must say 1, 2 or 3");
         assert_eq!(parse_matrix(Some(wrong)), why);
     }
 }

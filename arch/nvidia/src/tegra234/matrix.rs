@@ -5,6 +5,11 @@
 //! 4.0 350M, vectors, and what the CPU says their products are. Nothing here
 //! needs the board; the launches are in `matrix_run.rs`.
 //!
+//! **Three cases,** one in a boot. Each has the shapes of case 1 or a part of
+//! them. Case 2 gives each launch a vector that the CPU has just written to a
+//! place used before, and case 3 reads its weights from the window in high
+//! memory, in tiles of [`TILE`].
+//!
 //! **The numbers are made up,** by a formula, so that the CPU's answer is exact.
 //! A weight is a BF16 with an exponent of 118 to 125, an input an `f32` with
 //! 126 or 127. So every product is a multiple of 2^-40 below 1, and a sum of
@@ -31,7 +36,9 @@ use super::launch_walk::CheckedLaunch;
 use super::page_tables::{Rights, Tables};
 use super::region::{Ours, Piece, Region, PAGE};
 use super::regs;
+use super::steps::{Board, Failure};
 use super::vector::{Grid, Vector, Wrong};
+use super::weights::Weights;
 
 /// The kernel, `mv_panel` in `gpu-kernels/src/lib.rs`.
 pub(super) const PRODUCT: &str = "mv_panel";
@@ -59,8 +66,16 @@ pub(super) const SHAPES: [Shape; 5] = [
     shape(1024, 2048),
     shape(6272, 1024),
 ];
-/// The rows of the largest.
+/// The most rows of [`SHAPES`].
 pub(super) const MOST_ROWS: u32 = 6272;
+/// Case 3 takes the window apart like this: 45 of them fill it.
+pub(super) const TILE: Shape = shape(7680, 1024);
+
+/// Launches of case 1 for each shape in its third part, and in its fourth part.
+pub(super) const EACH: usize = 5;
+pub(super) const LARGEST: usize = 10;
+/// All of them.
+pub(super) const PRODUCTS: usize = 1 + SHAPES.len() + EACH * SHAPES.len() + LARGEST;
 
 impl Shape {
     pub const fn weight_bytes(self) -> usize {
@@ -89,14 +104,25 @@ impl fmt::Display for Shape {
 /// The content of `\gpu\matrix.txt` is at most this long, with blanks.
 pub const MAX_MATRIX_FILE: usize = 16;
 
-/// Whether the file, `None` if there is none, asks for what this image can do
-/// in step 9: case 1, the products of made-up numbers. Two more cases are
-/// planned. Somebody who asks for one of them must not get this one.
-pub fn parse_matrix(content: Option<&[u8]>) -> Result<(), &'static str> {
+/// What step 9 does. One of them in a boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Case {
+    /// 1: products of each shape, 41 launches.
+    Products,
+    /// 2: the same, and then for a minute the launches of Granite's tokens.
+    Minute,
+    /// 3: weights in high memory, each byte of them once.
+    Window,
+}
+
+/// The case that the file asks for. `None`, no file, is case 1. Somebody who
+/// writes something else must not get a case that he did not mean.
+pub fn parse_matrix(content: Option<&[u8]>) -> Result<Case, &'static str> {
     match content.map(|content| (content.len() <= MAX_MATRIX_FILE, content.trim_ascii())) {
-        None | Some((true, b"1")) => Ok(()),
-        Some((true, b"2" | b"3")) => Err("cases 2 and 3 are not in this image"),
-        Some(_) => Err("the file for step 9 must say 1"),
+        None | Some((true, b"1")) => Ok(Case::Products),
+        Some((true, b"2")) => Ok(Case::Minute),
+        Some((true, b"3")) => Ok(Case::Window),
+        Some(_) => Err("the file for step 9 must say 1, 2 or 3"),
     }
 }
 
@@ -113,6 +139,11 @@ pub(super) struct Numbers {
 impl Numbers {
     pub const fn new(seed: u64) -> Self {
         Self { seed }
+    }
+
+    /// The weights alone, counted from word `at` on.
+    const fn weights_from(self, at: usize) -> Self {
+        Self::new(self.seed.wrapping_add(at as u64))
     }
 
     /// Word `at` of the weights' memory: four BF16, by their place alone.
@@ -145,10 +176,15 @@ pub(super) struct Answer {
     pub size: f64,
 }
 
-/// One row with all vectors.
-fn answers(numbers: Numbers, shape: Shape, row: usize, inputs: &[f32]) -> [Answer; VECTORS] {
-    let mut sums = [[0f32; 4]; VECTORS];
-    let mut both = [[0f64; 2]; VECTORS];
+/// One row with `N` vectors, which follow each other in `inputs`.
+fn answers<const N: usize>(
+    numbers: Numbers,
+    shape: Shape,
+    row: usize,
+    inputs: &[f32],
+) -> [Answer; N] {
+    let mut sums = [[0f32; 4]; N];
+    let mut both = [[0f64; 2]; N];
     for col in (0..shape.cols as usize).step_by(4) {
         let weights = numbers.four(shape, row, col);
         let inputs = inputs.chunks_exact(LONGEST);
@@ -167,7 +203,7 @@ fn answers(numbers: Numbers, shape: Shape, row: usize, inputs: &[f32]) -> [Answe
         result: 0.0,
         exact: 0.0,
         size: 0.0,
-    }; VECTORS];
+    }; N];
     for ((answer, [a, b, c, d]), [exact, size]) in all.iter_mut().zip(sums).zip(both) {
         *answer = Answer {
             result: (a + b) + (c + d),
@@ -194,11 +230,53 @@ impl Answer {
     }
 }
 
-/// One launch: which of [`SHAPES`], with which vector.
+/// Which weights a launch reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// A matrix of this one of [`SHAPES`], in the region.
+    Region(usize),
+    /// This tile of the window.
+    Tile(usize),
+}
+
+/// One launch: which matrix, with which vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Task {
-    pub shape: usize,
+    pub from: Source,
     pub vector: usize,
+    /// The CPU writes the vector to this one of [`COPIES`] places first. `None`:
+    /// it is read where it has been from the start.
+    pub copy: Option<usize>,
+}
+
+/// Places for vectors that the CPU writes again and again, behind the vectors.
+pub(super) const COPIES: usize = 4;
+const VECTOR_BYTES: usize = LONGEST * 4;
+
+/// The weights of case 3, and the formula they were made with.
+#[derive(Debug)]
+pub(super) struct Filled {
+    weights: Weights,
+    numbers: Numbers,
+}
+
+/// Fill the window with made-up weights, before step 1. `None` if there is no
+/// window.
+#[inline(never)]
+pub(super) fn fill_window<B: Board>(board: &mut B) -> Result<Option<Filled>, Failure> {
+    let start = board.now();
+    // Other numbers than those in the region.
+    let numbers = Numbers::new(mix(start | 1 << 63));
+    let Some(weights) = Weights::fill(board, |at| numbers.word(at))? else {
+        return Ok(None);
+    };
+    let took = board.now().wrapping_sub(start) * 1000 / board.frequency();
+    let (address, bytes) = (weights.piece().address(), weights.piece().length());
+    board.say(format_args!(
+        "{bytes} bytes of made-up weights in high memory, from {address:#x} on: written and read \
+         again in {took} ms"
+    ));
+    Ok(Some(Filled { weights, numbers }))
 }
 
 /// How many of the results that are near enough have other bits than the CPU's,
@@ -267,10 +345,18 @@ pub(super) struct Matrix {
     numbers: Numbers,
     /// A test may take fewer rows.
     most_rows: u32,
+    case: Case,
     /// For each shape, row after row.
     answers: [Vec<[Answer; VECTORS]>; SHAPES.len()],
+    /// Case 3: the weights in high memory.
+    window: Option<Filled>,
+    /// For the tile and the vector of the next launch, row after row.
+    of_tile: Vec<Answer>,
+    tile: Option<(usize, usize)>,
     /// The numbers of [`Self::inputs`], one vector after the other.
     own: Vec<f32>,
+    /// Which vector is at each place for one, none before the first.
+    copies: [Option<usize>; COPIES],
     /// What was asked for last at each place.
     places: [Option<Task>; PLACES],
     begun: usize,
@@ -298,6 +384,7 @@ impl Matrix {
         tables: &mut Tables,
         contents: Contents,
         most_rows: u32,
+        case: Case,
     ) -> Result<Box<Self>, &'static str> {
         let mut take = |pages| region.take(pages * PAGE, PAGE).ok_or(NONE);
         let weights = take(regs::WEIGHT_PAGES)?;
@@ -324,27 +411,68 @@ impl Matrix {
             contents,
             numbers,
             most_rows,
+            case,
             answers: [const { Vec::new() }; SHAPES.len()],
+            window: None,
+            of_tile: Vec::new(),
+            tile: None,
             own,
+            copies: [None; COPIES],
             places: [None; PLACES],
             begun: 0,
         }))
     }
 
-    /// For the check of the channel's tables.
-    pub const fn shown(&self) -> [Work; 3] {
-        const fn work(piece: &Piece, place: u64, write: bool) -> Work {
-            Work {
-                memory: piece.memory(),
-                place,
-                write,
-            }
+    /// Show the window to the channel, whose tables nobody has checked yet.
+    /// `between` is called after every 2 MiB.
+    #[inline(never)]
+    pub fn show_window(
+        &mut self,
+        filled: Filled,
+        tables: &mut Tables,
+        between: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        let piece = filled.weights.piece();
+        if !piece
+            .length()
+            .is_multiple_of(self.tile().weight_bytes() as u64)
+        {
+            return Err("a window that is not a whole number of tiles");
         }
+        tables.map_long(piece, regs::WINDOW_PLACE, Rights::READ, between)?;
+        self.window = Some(filled);
+        Ok(())
+    }
+
+    /// For the check of the channel's tables.
+    pub fn shown(&self) -> impl Iterator<Item = Work> + use<'_> {
+        let work = |piece: &Piece, place, write| Work {
+            memory: piece.memory(),
+            place,
+            write,
+        };
+        let window = self.window.as_ref();
         [
             work(&self.weights, regs::WEIGHTS_PLACE, false),
             work(&self.inputs, regs::FACTORS_PLACE, false),
             work(&self.results, regs::PRODUCTS_PLACE, true),
         ]
+        .into_iter()
+        .chain(window.map(move |filled| work(filled.weights.piece(), regs::WINDOW_PLACE, false)))
+    }
+
+    /// The weights in high memory.
+    pub fn window(&self) -> Option<&Weights> {
+        self.window.as_ref().map(|filled| &filled.weights)
+    }
+
+    /// Launches of this case. In case 2 the minute says how many there are.
+    pub fn planned(&self) -> usize {
+        match self.case {
+            Case::Products => PRODUCTS,
+            Case::Minute => self.begun.max(PRODUCTS),
+            Case::Window => 1 + self.tiles(),
+        }
     }
 
     /// Launches for which something was written.
@@ -352,11 +480,39 @@ impl Matrix {
         self.begun
     }
 
-    pub fn shape(&self, number: usize) -> Shape {
-        let shape = SHAPES[number];
+    fn of_most(&self, shape: Shape) -> Shape {
         Shape {
             rows: shape.rows.min(self.most_rows),
             ..shape
+        }
+    }
+
+    pub fn shape(&self, number: usize) -> Shape {
+        self.of_most(SHAPES[number])
+    }
+
+    pub fn tile(&self) -> Shape {
+        self.of_most(TILE)
+    }
+
+    pub fn tiles(&self) -> usize {
+        let bytes = self.window().map_or(0, |weights| weights.piece().length());
+        bytes as usize / self.tile().weight_bytes()
+    }
+
+    pub fn shape_of(&self, from: Source) -> Shape {
+        match from {
+            Source::Region(number) => self.shape(number),
+            Source::Tile(_) => self.tile(),
+        }
+    }
+
+    /// What the CPU says, if it has worked it out.
+    fn answer(&self, from: Source, vector: usize, row: usize) -> Option<&Answer> {
+        match from {
+            Source::Region(number) => self.answers.get(number)?.get(row)?.get(vector),
+            Source::Tile(tile) if self.tile == Some((tile, vector)) => self.of_tile.get(row),
+            Source::Tile(_) => None,
         }
     }
 
@@ -401,7 +557,13 @@ impl Matrix {
     /// Work out the next rows of the CPU's answers. False when all are there.
     /// Only while the GPU does nothing: both share one memory.
     pub fn work_out(&mut self) -> Result<bool, &'static str> {
-        for number in 0..SHAPES.len() {
+        // Case 3 has only one launch of them.
+        let shapes = if self.case == Case::Window {
+            1
+        } else {
+            SHAPES.len()
+        };
+        for number in 0..shapes {
             let shape = self.shape(number);
             let rows = shape.rows as usize;
             let there = self.answers[number].len();
@@ -418,6 +580,45 @@ impl Matrix {
         Ok(false)
     }
 
+    /// The same for one tile of the window and one vector, right before their
+    /// launch.
+    pub fn work_out_tile(&mut self, tile: usize, vector: usize) -> Result<bool, &'static str> {
+        let shape = self.tile();
+        let rows = shape.rows as usize;
+        let window = self.window.as_ref().ok_or("there is no window")?;
+        if self.tile != Some((tile, vector)) {
+            self.of_tile.clear();
+            self.of_tile.try_reserve_exact(rows).map_err(|_| NONE)?;
+            self.tile = Some((tile, vector));
+        }
+        let there = self.of_tile.len();
+        if there == rows {
+            return Ok(false);
+        }
+        let numbers = window
+            .numbers
+            .weights_from(tile * (shape.weight_bytes() / 8));
+        let input = self.own.get(vector * LONGEST..).unwrap_or_default();
+        for row in there..rows.min(there + ROWS_AT_ONCE) {
+            let [answer] = answers(numbers, shape, row, input);
+            self.of_tile.push(answer);
+        }
+        Ok(true)
+    }
+
+    /// Write a vector to a place for one, whatever was there. The GPU does
+    /// nothing meanwhile, or nobody could prepare a launch.
+    fn copy(&mut self, copy: usize, vector: usize, clean: &mut impl FnMut(Ours)) -> Option<()> {
+        *self.copies.get_mut(copy)? = Some(vector);
+        let start = (VECTORS + copy) * VECTOR_BYTES;
+        let numbers = self.own.get(vector * LONGEST..)?.iter().take(LONGEST);
+        for (at, number) in (start..).step_by(4).zip(numbers) {
+            self.inputs.put(at, number.to_bits())?;
+        }
+        clean(self.inputs.part(start, VECTOR_BYTES)?);
+        Some(())
+    }
+
     /// Get everything ready for the next launch, and look at it.
     pub fn prepare(
         &mut self,
@@ -426,12 +627,17 @@ impl Matrix {
         channel: &mut CheckedChannel,
         mut clean: impl FnMut(Ours),
     ) -> Result<Ready, Wrong> {
-        let shape = self.shape(task.shape);
+        let shape = self.shape_of(task.from);
         let place = self.begun % PLACES;
         let start = result_of(place);
-        let answers = &self.answers[task.shape];
-        if answers.len() != shape.rows as usize || task.vector >= VECTORS {
+        let rows = shape.rows as usize;
+        let last = self.answer(task.from, task.vector, rows - 1);
+        if last.is_none() || task.vector >= VECTORS {
             return Err(Wrong::Asked("nobody has worked out what it must give"));
+        }
+        if let Some(copy) = task.copy {
+            self.copy(copy, task.vector, &mut clean)
+                .ok_or(Wrong::Asked("no place for its vector"))?;
         }
         let bytes = place * PLACE_BYTES..(place + 1) * PLACE_BYTES;
         // Also what a larger result has left behind the end of this one.
@@ -442,8 +648,9 @@ impl Matrix {
                 .try_for_each(|(at, word)| self.results.put(at, word));
             put.ok_or(NO_PLACE)?;
         }
-        for (at, answer) in (start..).step_by(4).zip(answers) {
-            let wanted = answer[task.vector].result.to_bits();
+        for (row, at) in (start..).step_by(4).take(rows).enumerate() {
+            let answer = self.answer(task.from, task.vector, row).ok_or(NO_PLACE)?;
+            let wanted = answer.result.to_bits();
             self.results.put(at, !wanted).ok_or(NO_PLACE)?;
         }
         clean(
@@ -454,10 +661,14 @@ impl Matrix {
         self.places[place] = Some(task);
         self.begun += 1;
 
-        let input = LONGEST * 4 * task.vector;
+        let input = VECTOR_BYTES * task.copy.map_or(task.vector, |copy| VECTORS + copy);
+        let weights = match task.from {
+            Source::Region(_) => regs::WEIGHTS_PLACE,
+            Source::Tile(tile) => regs::WINDOW_PLACE + (tile * shape.weight_bytes()) as u64,
+        };
         let arguments = [
             Argument::Input {
-                place: regs::WEIGHTS_PLACE,
+                place: weights,
                 bytes: shape.weight_bytes() as u64,
             },
             Argument::Input {
@@ -471,8 +682,14 @@ impl Matrix {
             Argument::Number(shape.rows),
             Argument::Number(shape.cols),
         ];
-        let data = [&self.weights, &self.inputs, &self.results];
-        let around = channel.around(&data);
+        let window = self.window.as_ref().map(|filled| filled.weights.piece());
+        let data = [
+            &self.weights,
+            &self.inputs,
+            &self.results,
+            window.unwrap_or(&self.weights),
+        ];
+        let around = channel.around(&data[..3 + usize::from(window.is_some())]);
         let launch = vector.prepare_other(PRODUCT, shape.grid(), &arguments, around, clean)?;
         Ok(Ready { launch, place })
     }
@@ -484,18 +701,18 @@ impl Matrix {
 
     fn task(&self, place: usize) -> Result<(Task, Shape), Wrong> {
         let task = self.places.get(place).copied().flatten().ok_or(NO_PLACE)?;
-        Ok((task, self.shape(task.shape)))
+        Ok((task, self.shape_of(task.from)))
     }
 
     /// Compare all results at a place. Clean and invalidate before.
     pub fn compare(&self, place: usize) -> Result<Bits, Wrong> {
         let (task, shape) = self.task(place)?;
         let limit = limit(shape.cols);
-        let answers = &self.answers[task.shape];
+        let rows = shape.rows as usize;
         let (mut bits, mut wrong) = (Bits::default(), None);
         let (mut count, mut untouched) = (0, 0);
-        for (row, answer) in answers.iter().enumerate() {
-            let answer = &answer[task.vector];
+        for row in 0..rows {
+            let answer = self.answer(task.from, task.vector, row).ok_or(NO_PLACE)?;
             let (found, wanted) = (self.found(place, row), answer.result.to_bits());
             if found == wanted {
                 continue;
@@ -512,10 +729,8 @@ impl Matrix {
             bits.other += 1;
         }
         match wrong {
-            _ if untouched == answers.len() => Err(Wrong::Nothing),
-            Some((row, found, wanted)) => {
-                Err(Wrong::Rows([count, answers.len(), row], found, wanted))
-            }
+            _ if untouched == rows => Err(Wrong::Nothing),
+            Some((row, found, wanted)) => Err(Wrong::Rows([count, rows, row], found, wanted)),
             None => Ok(bits),
         }
     }
@@ -531,14 +746,14 @@ impl Matrix {
     pub fn detail(&self, place: usize) -> Option<Detail> {
         let (task, shape) = self.task(place).ok()?;
         let limit = limit(shape.cols);
-        let answers = &self.answers[task.shape];
+        let rows = shape.rows as usize;
         let is_right = |row: usize, vector: usize| {
-            let answer = answers.get(row).map(|answer| &answer[vector]);
+            let answer = self.answer(task.from, vector, row);
             answer.is_some_and(|answer| answer.accepts(self.found(place, row), limit))
         };
         let wrong = |row: &usize| !is_right(*row, task.vector);
-        let row = (0..answers.len()).find(wrong)?;
-        let answer = answers.get(row)?[task.vector];
+        let row = (0..rows).find(wrong)?;
+        let answer = *self.answer(task.from, task.vector, row)?;
         let of_block = |block: &usize| {
             let first = block * THREADS as usize;
             (first..first + THREADS as usize).any(|row| wrong(&row))
@@ -550,13 +765,11 @@ impl Matrix {
             found: self.found(place, row),
             answer,
             most: limit * answer.size,
-            count: (0..answers.len()).filter(wrong).count(),
-            blocks: (0..answers.len() / THREADS as usize)
-                .filter(of_block)
-                .count(),
+            count: (0..rows).filter(wrong).count(),
+            blocks: (0..rows / THREADS as usize).filter(of_block).count(),
             fits: (0..VECTORS)
                 .filter(|vector| *vector != task.vector)
-                .find(|vector| (0..answers.len()).all(|row| is_right(row, *vector))),
+                .find(|vector| (0..rows).all(|row| is_right(row, *vector))),
         })
     }
 
@@ -572,7 +785,7 @@ impl Matrix {
         let result = match self.places[place] {
             Some(task) => {
                 let start = result_of(place);
-                start..start + self.shape(task.shape).result_bytes()
+                start..start + self.shape_of(task.from).result_bytes()
             }
             None => all.start..all.start,
         };
@@ -602,16 +815,30 @@ impl Matrix {
         clean(self.inputs.memory());
         let view = self.inputs.view();
         let numbers = (0..).step_by(4).zip(&self.own);
-        let end = VECTORS * LONGEST * 4;
+        let end = (VECTORS + COPIES) * VECTOR_BYTES;
         for (at, number) in numbers {
             if view.word(at) != Some(number.to_bits()) {
                 return Err(Wrong::Changed("the vectors", at));
             }
         }
-        let rest = self
-            .contents
-            .difference(&view, What::Bands, end..view.length());
-        if let Some(at) = rest {
+        for (copy, vector) in self.copies.iter().enumerate() {
+            let start = (VECTORS + copy) * VECTOR_BYTES;
+            let part = start..start + VECTOR_BYTES;
+            let change = match vector {
+                None => self.contents.difference(&view, What::Bands, part),
+                Some(vector) => {
+                    let numbers = self.own.get(vector * LONGEST..).unwrap_or_default();
+                    let mut both = part.step_by(4).zip(numbers);
+                    both.find(|(at, number)| view.word(*at) != Some(number.to_bits()))
+                        .map(|(at, _)| at)
+                }
+            };
+            if let Some(at) = change {
+                return Err(Wrong::Changed("the vectors", at));
+            }
+        }
+        let rest = end..view.length();
+        if let Some(at) = self.contents.difference(&view, What::Bands, rest) {
             return Err(Wrong::Changed("the vectors", at));
         }
         clean(self.results.memory());
@@ -624,9 +851,11 @@ impl Matrix {
         let place = self.begun.checked_sub(1)? % PLACES;
         let (task, _) = self.task(place).ok()?;
         clean(self.results.part(place * PLACE_BYTES, PLACE_BYTES)?);
-        let answers = self.answers[task.shape].get(..4)?;
         let words = [0, 1, 2, 3].map(|row| self.found(place, row));
-        let wanted = [0, 1, 2, 3].map(|row| answers[row][task.vector].result.to_bits());
+        let wanted = [0, 1, 2, 3].map(|row| {
+            let answer = self.answer(task.from, task.vector, row);
+            answer.map_or(0, |answer| answer.result.to_bits())
+        });
         let start = regs::PRODUCTS_PLACE + result_of(place) as u64;
         Some((start, words, wanted))
     }

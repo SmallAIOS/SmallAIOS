@@ -18,7 +18,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Powered;
 use smallaios_arch_nvidia::tegra234::image::Image;
-use smallaios_arch_nvidia::tegra234::region::{High, Ours, Region};
+use smallaios_arch_nvidia::tegra234::matrix;
+use smallaios_arch_nvidia::tegra234::region::{High, Ours, Region, Window};
 use smallaios_arch_nvidia::tegra234::steps::{ask_for_power_cut, MAX_LIMIT_FILE};
 use smallaios_arch_nvidia::tegra234::{self, Board, Choice, End, Memory};
 use smallaios_kernel::fdt::Fdt;
@@ -175,9 +176,15 @@ pub fn run() {
         work,
         region: gpu_prepare::take_region(),
         high: gpu_prepare::take_high(),
+        window: gpu_kernels::take_window(),
     };
     #[cfg(feature = "cooling-test")]
-    crate::gpu_test::show_memory(board.region.as_ref(), board.high.as_ref(), limit);
+    crate::gpu_test::show_memory(
+        board.region.as_ref(),
+        board.high.as_ref(),
+        board.window.as_ref(),
+        limit,
+    );
     let end = tegra234::run(&mut board, limit);
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::stack_ends();
@@ -202,6 +209,7 @@ struct Orin {
     work: Work<'static>,
     region: Option<Region>,
     high: Option<High>,
+    window: Option<Window>,
 }
 
 /// A device page in use, to map the window like it.
@@ -213,7 +221,11 @@ impl Board for Orin {
     const WATCH_SECONDS: u64 = crate::gpu_test::WATCH_SECONDS;
     #[cfg(feature = "cooling-test")]
     fn most_rows(&self) -> u32 {
-        crate::gpu_test_launch::MOST_ROWS
+        crate::gpu_test_launch::most_rows(self.matrix_case())
+    }
+    #[cfg(feature = "cooling-test")]
+    fn matrix_seconds(&self) -> u64 {
+        crate::gpu_test_launch::MATRIX_SECONDS
     }
 
     fn device_tree(&self) -> Option<Fdt<'_>> {
@@ -288,7 +300,12 @@ impl Board for Orin {
             let name = "the GPU's high memory and its guards";
             Memory { name, start, end }
         });
-        region.chain(high).chain(map).nth(index)
+        let window = self.window.iter().map(|window| {
+            let (start, end) = window.span();
+            let name = "the weights' high memory and its guards";
+            Memory { name, start, end }
+        });
+        region.chain(high).chain(window).chain(map).nth(index)
     }
 
     fn region(&mut self) -> Option<&mut Region> {
@@ -303,9 +320,17 @@ impl Board for Orin {
         self.high.as_mut()
     }
 
+    fn matrix_case(&self) -> matrix::Case {
+        gpu_kernels::matrix_case()
+    }
+
+    fn window(&mut self) -> Option<&mut Window> {
+        self.window.as_mut()
+    }
+
     fn clean_and_invalidate(&mut self, memory: Ours) {
-        // SAFETY: only `Region` and `High` make an `Ours`, of memory that UEFI gave us
-        // for the GPU and that the kernel reads itself: so it is mapped.
+        // SAFETY: only `Region`, `High` and `Window` make an `Ours`, of memory that
+        // UEFI gave us for the GPU and that the kernel reads itself: so it is mapped.
         unsafe { cache::clean_and_invalidate(memory.start(), memory.length()) };
     }
 
@@ -346,6 +371,8 @@ impl Board for Orin {
 #[cfg(not(feature = "cooling-test"))]
 pub(crate) mod orin {
     use smallaios_arch_nvidia::tegra234::{access::Registers, firmware, regs};
+
+    pub use smallaios_arch_nvidia::tegra234::region::WINDOW_ASK;
 
     pub fn window() -> u64 {
         regs::WINDOW_BASE

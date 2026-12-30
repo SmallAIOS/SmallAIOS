@@ -39,8 +39,9 @@ use super::context_simulator::Engine;
 use super::copy::Choice;
 use super::copy_simulator::{Copy, DEVICES, ENGINES};
 use super::image::Image;
+use super::matrix::Case;
 use super::pmu_simulator::Pmu;
-use super::region::{High, Ours, Region};
+use super::region::{High, Ours, Region, Window as WeightWindow};
 use super::steps::{Board, Memory};
 use super::vector_simulator::Program;
 use super::window;
@@ -195,7 +196,7 @@ pub struct Chip {
     /// The GPU writes to this address at that access, counted from the first
     /// of all. The CPU does not see it at once.
     pub stray: Option<(usize, u64)>,
-    strayed: Vec<u64>,
+    pub strayed: Vec<u64>,
     // The shared pages of the channel.
     send: [u32; 64],
     receive: [u32; 64],
@@ -732,6 +733,10 @@ pub struct Orin {
     pub memory: Vec<Memory>,
     pub region: Option<Region>,
     pub high: Option<High>,
+    pub window: Option<WeightWindow>,
+    /// Which case of step 9, and how long case 2 goes on.
+    pub case: Case,
+    pub matrix_seconds: u64,
     pub choice: Choice,
     pub kernels: Option<Image<'static>>,
     pub netlist: Option<&'static [u8]>,
@@ -853,6 +858,9 @@ impl Orin {
             .map(|(name, start, end)| Memory { name, start, end })
             .to_vec(),
             region: None,
+            window: None,
+            case: Case::Products,
+            matrix_seconds: 60,
             high: None,
             choice: Choice::USUAL,
             kernels: None,
@@ -1050,6 +1058,18 @@ impl Board for Orin {
         self.most_rows
     }
 
+    fn matrix_case(&self) -> Case {
+        self.case
+    }
+
+    fn matrix_seconds(&self) -> u64 {
+        self.matrix_seconds
+    }
+
+    fn window(&mut self) -> Option<&mut WeightWindow> {
+        self.window.as_mut()
+    }
+
     fn choice(&self) -> Choice {
         self.choice
     }
@@ -1125,6 +1145,20 @@ impl Board for Orin {
         if line.starts_with("GPU step 7: ") && !chip.is_step_7 {
             chip.is_step_7 = true;
             chip.copy.as_mut().unwrap().begin_graphics();
+            if let Some(window) = &self.window {
+                // All of it has gone to memory, part by part.
+                let (start, end) = window.span();
+                let (mut at, end) = (start + 0x1_0000, end - 0x1_0000);
+                let weights = (at, end - at);
+                for (start, length) in &chip.cleaned {
+                    if *start == at && at < end {
+                        at += length;
+                    }
+                }
+                if at == end {
+                    chip.copy.as_mut().unwrap().weights = weights;
+                }
+            }
             if let Some(programs) = chip.at_step_8.take() {
                 chip.copy.as_mut().unwrap().kernels.programs = programs;
             }

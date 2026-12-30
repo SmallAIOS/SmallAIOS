@@ -828,13 +828,26 @@ const fn writes([first, second]: [u32; 2]) -> [(u32, Value); COUNT] {
 }
 
 impl CheckedContext {
-    /// Look at everything before FECS gets any of it. `clean` must clean and
-    /// invalidate, so that this sees what the GPU will.
+    /// As [`Self::check_long`], for tables that take no time.
+    #[cfg(test)]
     pub(super) fn check(
         built: Built,
         parts: &Parts,
         outside: Outside<'_>,
+        clean: impl FnMut(Ours),
+    ) -> Result<Self, Wrong> {
+        Self::check_long(built, parts, outside, clean, || ())
+    }
+
+    /// Look at everything before FECS gets any of it. `clean` must clean and
+    /// invalidate, so that this sees what the GPU will. `between` is called after
+    /// each 2 MiB of what the channel's tables show.
+    pub(super) fn check_long(
+        built: Built,
+        parts: &Parts,
+        outside: Outside<'_>,
         mut clean: impl FnMut(Ours),
+        between: impl FnMut(),
     ) -> Result<Self, Wrong> {
         let Built {
             pieces,
@@ -847,7 +860,7 @@ impl CheckedContext {
         let all = Box::new(All {
             pieces,
             first: Checked::new(first, &mut clean).map_err(Wrong::Tables)?,
-            channel: Checked::new(channel, &mut clean).map_err(Wrong::Tables)?,
+            channel: Checked::new_long(channel, &mut clean, between).map_err(Wrong::Tables)?,
             pairs,
             image_bytes,
             numbers,

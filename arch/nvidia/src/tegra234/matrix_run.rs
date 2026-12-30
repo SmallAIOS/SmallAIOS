@@ -9,34 +9,75 @@
 //! 3. Each shape five times, the vectors in turn.
 //! 4. The largest shape ten times.
 //!
+//! That is case 1. **Case 2** goes on for a minute with the launches of one
+//! Granite token after the other, in their order and sizes. Before each launch
+//! the CPU writes its vector to a place that was used before, and the places of
+//! launches and the ring go round. **Case 3** has only the first launch of
+//! case 1, and then reads every byte of the window in high memory once.
+//!
 //! **What decides** is in `matrix.rs`: how far each result may be off. That is
 //! arithmetic and no guess about this chip. Speed, the memory's rate, and
 //! whether the bits are the CPU's are told and never judged.
 //!
 //! The CPU works out its answers before the first launch, so it never competes
-//! with the GPU for memory while a time is taken.
+//! with the GPU for memory while a time is taken. For case 3 it does so between
+//! the launches.
 
 use super::access::Submitted;
 use super::channel_run::NO_MEMORY;
 use super::compute::Step;
 use super::context_report::Reached;
 use super::finish::finish;
-use super::matrix::{Detail, Shape, Task, SHAPES, VECTORS};
+use super::launch::{entry_of, place_of};
+use super::matrix::{Case, Detail, Shape, Source, Task, COPIES};
+use super::matrix::{EACH, LARGEST, PRODUCTS, SHAPES, VECTORS};
 use super::programs::check_clocks;
 use super::region;
 use super::steps::{check_guards, Board, Failure};
-use super::vector::Wrong;
+use super::vector::{Wrong, LAUNCHES};
 use super::vector_run::{first_and_second, OnTheWindow, Times};
 
-const STEP_9_MS: u64 = 20_000;
+/// The limits of the three cases. The minute itself is in the second one.
+const PRODUCTS_MS: u64 = 20_000;
+const MINUTE_MS: u64 = 90_000;
+const WINDOW_MS: u64 = 30_000;
 /// A launch takes from 80 us to some milliseconds, and its time shall say how
 /// fast the memory is.
 const ROUND_US: u64 = 20;
-/// Launches of the third part for each shape, and of the fourth part.
-const EACH: usize = 5;
-const LARGEST: usize = 10;
-/// All of them.
-pub(super) const PRODUCTS: usize = 1 + SHAPES.len() + EACH * SHAPES.len() + LARGEST;
+
+/// The matrix products of one token of Granite: in each of its layers queries,
+/// keys, values, the way out of the attention, into and out of the MLP; then
+/// the head in 16 parts. All of them read 704,643,072 bytes, as Granite does.
+const LAYERS: usize = 28;
+const OF_LAYER: [usize; 6] = [1, 0, 0, 1, 2, 3];
+const HEAD: usize = 4;
+const HEAD_PARTS: usize = 16;
+pub(super) const ROUND: usize = LAYERS * OF_LAYER.len() + HEAD_PARTS;
+/// The minute ends here, however fast the launches are: 32 bits of a launch's
+/// number are far from used up, and 120,000 say all that there is to say.
+const MOST_OF_MINUTE: usize = 120_000;
+/// Between two looks at all memory in the minute.
+const LOOK_EVERY_US: u64 = 5_000_000;
+
+/// Which shape launch `number` of a round has.
+pub(super) const fn shape_in_round(number: usize) -> usize {
+    if number < LAYERS * OF_LAYER.len() {
+        OF_LAYER[number % OF_LAYER.len()]
+    } else {
+        HEAD
+    }
+}
+
+/// Launch `number` of the minute. Its place for the vector had another vector
+/// the last time, so a GPU that sees old memory gives another result.
+pub(super) const fn task_of_minute(number: usize) -> Task {
+    let copy = number % COPIES;
+    Task {
+        from: Source::Region(shape_in_round(number % ROUND)),
+        vector: (copy + number / COPIES) % VECTORS,
+        copy: Some(copy),
+    }
+}
 
 /// What is told of all products at the end.
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +107,27 @@ const fn speed(bytes: u64, microseconds: u64) -> u64 {
 /// The times of each shape in a part.
 type OfShapes = [Times; SHAPES.len()];
 
+/// What is told of the minute: all of it, and since the last look.
+#[derive(Debug, Clone, Copy)]
+struct Minute {
+    /// The kernels of each whole round, and everything of a round but the looks
+    /// at all memory.
+    kernels: Times,
+    rounds: Times,
+    /// The kernels of all launches.
+    all_kernels: u64,
+    /// What a launch takes beside its kernel.
+    beside: Times,
+    /// Bytes of weights.
+    bytes: u64,
+}
+
+/// Everything of one launch, in microseconds: its kernel, and the rest.
+struct Took {
+    kernel: u64,
+    beside: u64,
+}
+
 impl<B: Board> Step<'_, '_, B> {
     /// Step 8 has passed as far as it can while its channel stays.
     #[inline(never)]
@@ -79,11 +141,30 @@ impl<B: Board> Step<'_, '_, B> {
         ));
         self.own.number = 9;
         self.reached = Reached::Numbers;
-        self.going.renew(STEP_9_MS);
-        self.going.tell(format_args!(
-            "GPU step 9: matrix products, {PRODUCTS} launches, one at a time. Any failure \
-             switches the board off"
-        ));
+        let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
+        let (tiles, tile) = (matrix.tiles(), matrix.tile());
+        let seconds = self.going.board.matrix_seconds();
+        self.going.renew(match self.own.case {
+            Case::Products => PRODUCTS_MS,
+            Case::Minute => MINUTE_MS,
+            Case::Window => WINDOW_MS,
+        });
+        match self.own.case {
+            Case::Products => self.going.tell(format_args!(
+                "GPU step 9: matrix products, {PRODUCTS} launches, one at a time. Any failure \
+                 switches the board off"
+            )),
+            Case::Minute => self.going.tell(format_args!(
+                "GPU step 9: case 2, matrix products, {PRODUCTS} launches, then for {} s the \
+                 {ROUND} launches of one Granite token over and over, one at a time. Any failure \
+                 switches the board off",
+                seconds
+            )),
+            Case::Window => self.going.tell(format_args!(
+                "GPU step 9: case 3, matrix products with weights in high memory, 1 launch and \
+                 then {tiles} of {tile}, one at a time. Any failure switches the board off"
+            )),
+        }
         self.make_numbers()
     }
 
@@ -145,10 +226,24 @@ impl<B: Board> Step<'_, '_, B> {
     pub(super) fn run_products(&mut self, submitted: &Submitted) -> Result<(), Failure> {
         self.reached = Reached::FirstProduct;
         let shape = self.shape(0)?;
+        let all = self.own.matrix.as_ref().ok_or(NO_MEMORY)?.planned();
         self.going.next(format_args!(
-            "ring the doorbell for product 1 of {PRODUCTS}: a matrix of {shape} and a vector"
+            "ring the doorbell for product 1 of {all}: a matrix of {shape} and a vector"
         ))?;
         self.part(submitted, "the first product", 0, |_| 0, 1)?;
+        if self.own.case == Case::Window {
+            return self.run_window(submitted);
+        }
+        self.run_shapes(submitted)?;
+        if self.own.case == Case::Minute {
+            self.run_minute(submitted)?;
+        }
+        Ok(())
+    }
+
+    /// The rest of case 1.
+    #[inline(never)]
+    fn run_shapes(&mut self, submitted: &Submitted) -> Result<(), Failure> {
         self.reached = Reached::Products;
         let count = SHAPES.len();
         self.going
@@ -167,6 +262,207 @@ impl<B: Board> Step<'_, '_, B> {
         let largest = |_| count - 1;
         let first = first + EACH * count;
         self.part(submitted, "the largest shape", first, largest, LARGEST)
+    }
+
+    /// The launches of one token after the other, for a minute.
+    #[inline(never)]
+    fn run_minute(&mut self, submitted: &Submitted) -> Result<(), Failure> {
+        self.reached = Reached::Minute;
+        let seconds = self.going.board.matrix_seconds();
+        self.going.next(format_args!(
+            "ring the doorbell for {} s. The CPU writes each vector, and the places of launches \
+             and the ring are used again",
+            seconds
+        ))?;
+        let equal = self.own.products.equal;
+        let mut minute = Minute {
+            kernels: Times::NONE,
+            rounds: Times::NONE,
+            all_kernels: 0,
+            beside: Times::NONE,
+            bytes: 0,
+        };
+        let start = self.going.board.now();
+        let mut looked = start;
+        let mut times = Times::NONE;
+        // Of the round that is under way.
+        let mut round = [0; 2];
+        let mut number = 0;
+        loop {
+            let task = task_of_minute(number);
+            let took = self.timed_product(submitted, task)?;
+            times.add(took.kernel);
+            minute.all_kernels += took.kernel;
+            minute.beside.add(took.beside);
+            minute.bytes += self.shape_from(task.from)?.weight_bytes() as u64;
+            round[0] += took.kernel;
+            round[1] += took.kernel + took.beside;
+            number += 1;
+            if number % ROUND == 0 {
+                minute.kernels.add(round[0]);
+                minute.rounds.add(round[1]);
+                round = [0; 2];
+            }
+            let is_last =
+                self.going.since(start) >= seconds * 1_000_000 || number == MOST_OF_MINUTE;
+            if is_last || self.going.since(looked) >= LOOK_EVERY_US {
+                self.look_in_minute(&times, number)?;
+                times = Times::NONE;
+                looked = self.going.board.now();
+            }
+            if is_last {
+                break;
+            }
+        }
+        if number == MOST_OF_MINUTE {
+            self.going
+                .tell(format_args!("NOTE: {number} launches are enough"));
+        }
+        let all = self.going.since(start);
+        self.tell_minute(&minute, number, all, equal);
+        Ok(())
+    }
+
+    /// Everything that is looked at after a part, and all marks.
+    #[inline(never)]
+    fn look_in_minute(&mut self, times: &Times, number: usize) -> Result<(), Failure> {
+        self.serve()?;
+        self.look_at_matrix()?;
+        self.marks_are_there()?;
+        check_guards(self.going.board)?;
+        let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
+        self.after_part("the minute", times, begun - times.count as usize)?;
+        self.going.tell(format_args!(
+            "{number} launches of the minute, whole tokens: {}",
+            number / ROUND
+        ));
+        self.serve()?;
+        check_clocks(self.going)
+    }
+
+    #[inline(never)]
+    fn tell_minute(&mut self, minute: &Minute, number: usize, all: u64, equal: usize) {
+        let equal = self.own.products.equal - equal;
+        let Minute {
+            kernels,
+            rounds,
+            all_kernels,
+            beside,
+            bytes,
+        } = minute;
+        let rate = speed(*bytes, *all_kernels);
+        self.going.tell(format_args!(
+            "the minute: {number} launches in {} ms, bits equal to the CPU's in {equal}. The \
+             launches took {} us beside their kernels in the mean, {} us at most. The kernels \
+             read {}.{:02} GB/s of weights",
+            all / 1000,
+            beside.mean(),
+            beside.most,
+            rate / 100,
+            rate % 100
+        ));
+        if rounds.count == 0 {
+            self.going
+                .tell(format_args!("NOTE: not one whole token in this time"));
+            return;
+        }
+        self.going.tell(format_args!(
+            "the {ROUND} matrix products of a token, {} times: the kernels {} us in the mean, {} \
+             at least, {} at most. With everything between them {} us in the mean, {} at most",
+            rounds.count,
+            kernels.mean(),
+            kernels.least,
+            kernels.most,
+            rounds.mean(),
+            rounds.most
+        ));
+    }
+
+    /// Every byte of the window once, each tile with one vector.
+    #[inline(never)]
+    fn run_window(&mut self, submitted: &Submitted) -> Result<(), Failure> {
+        self.reached = Reached::Window;
+        let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
+        let (tiles, shape) = (matrix.tiles(), matrix.tile());
+        self.going.next(format_args!(
+            "ring the doorbell for {tiles} matrices of {shape} in high memory, each another part \
+             of it. The CPU works out its answer before each"
+        ))?;
+        let mut times = Times::NONE;
+        let equal = self.own.products.equal;
+        let start = self.going.board.now();
+        let mut last = start;
+        for tile in 0..tiles {
+            let vector = tile % VECTORS;
+            loop {
+                let matrix = self.own.matrix.as_mut().ok_or(NO_MEMORY)?;
+                let is_more = matrix.work_out_tile(tile, vector);
+                self.serve_soon(&mut last)?;
+                if !is_more.map_err(|why| self.wrong(Wrong::Asked(why)))? {
+                    break;
+                }
+            }
+            let task = Task {
+                from: Source::Tile(tile),
+                vector,
+                copy: None,
+            };
+            times.add(self.product(submitted, task)?);
+            last = self.going.board.now();
+        }
+        let all = self.going.since(start);
+        self.serve()?;
+        self.look_at_matrix()?;
+        let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
+        self.after_part("the weights in high memory", &times, begun - tiles)?;
+        self.tell_speed(shape, &times);
+        let equal = self.own.products.equal - equal;
+        self.going.tell(format_args!(
+            "the weights in high memory: bits equal to the CPU's in {equal} of {tiles}. {} ms in \
+             all, most of them for the CPU's answers",
+            all / 1000
+        ));
+        self.serve()?;
+        check_clocks(self.going)
+    }
+
+    /// The sums of all weights in high memory. After a failure nobody looks
+    /// after the PMU, and this ends when the board must go off.
+    #[inline(never)]
+    pub(super) fn look_at_window(&mut self, passed: bool) -> Result<(), Failure> {
+        let matrix = self.own.matrix.as_ref();
+        let Some(weights) = matrix.and_then(|matrix| matrix.window()) else {
+            return Ok(());
+        };
+        let start = self.going.board.now();
+        for part in weights.parts() {
+            let window = self.own.matrix.as_ref().and_then(|matrix| matrix.window());
+            let board = &mut *self.going.board;
+            let clean = |piece| board.clean_and_invalidate(piece);
+            let looked = window.ok_or(NO_MEMORY)?.look(part, clean);
+            looked.map_err(|why| self.wrong(why))?;
+            if passed {
+                self.serve()?;
+            }
+            self.going.board.boundary().map_err(Failure::Stopped)?;
+        }
+        let took = self.going.since(start) / 1000;
+        self.going.tell(format_args!(
+            "the weights in high memory are as they were written, looked at in {took} ms"
+        ));
+        Ok(())
+    }
+
+    fn shape_from(&self, from: Source) -> Result<Shape, Failure> {
+        let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
+        Ok(matrix.shape_of(from))
+    }
+
+    fn timed_product(&mut self, submitted: &Submitted, task: Task) -> Result<Took, Failure> {
+        let start = self.going.board.now();
+        let kernel = self.product(submitted, task)?;
+        let beside = self.going.since(start).saturating_sub(kernel);
+        Ok(Took { kernel, beside })
     }
 
     fn shape(&self, number: usize) -> Result<Shape, Failure> {
@@ -192,7 +488,12 @@ impl<B: Board> Step<'_, '_, B> {
             let shape = shape_of(number);
             // Every shape gets every vector: 4 and 5 have no common divisor.
             let vector = (first + number) % VECTORS;
-            let took = self.product(submitted, Task { shape, vector })?;
+            let task = Task {
+                from: Source::Region(shape),
+                vector,
+                copy: None,
+            };
+            let took = self.product(submitted, task)?;
             times.add(took);
             of_shapes[shape].add(took);
         }
@@ -265,7 +566,7 @@ impl<B: Board> Step<'_, '_, B> {
 
         let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
         let result = matrix.compare(ready.place);
-        let shape = matrix.shape(task.shape);
+        let shape = matrix.shape_of(task.from);
         match result {
             Ok(bits) if bits.other == 0 => self.own.products.equal += 1,
             Ok(bits) => self.going.tell(format_args!(
@@ -353,6 +654,23 @@ impl<B: Board> Step<'_, '_, B> {
         }
     }
 
+    /// Where in the minute a launch was, counted from 0 over all of the boot.
+    pub(super) fn tell_place(&mut self, launch: usize) {
+        let Some(number) = launch.checked_sub(LAUNCHES + PRODUCTS) else {
+            return;
+        };
+        self.going.tell(format_args!(
+            "in the minute: token {}, launch {} of its {ROUND}, vector {} at place {} of \
+             {COPIES}. Its memory is place {}, and its entry of the ring {}",
+            number / ROUND + 1,
+            number % ROUND + 1,
+            task_of_minute(number).vector,
+            number % COPIES + 1,
+            place_of(launch),
+            entry_of(launch)
+        ));
+    }
+
     /// The weights in parts, with a look after the PMU between, then the rest.
     #[inline(never)]
     pub(super) fn look_at_matrix(&mut self) -> Result<(), Failure> {
@@ -375,10 +693,10 @@ impl<B: Board> Step<'_, '_, B> {
     /// The end of a good step 9.
     pub(super) fn products_were_right(&mut self) {
         let not_seen = self.not_seen();
+        let all = self.own.matrix.as_ref().map_or(0, |all| all.planned());
         let Products { right, equal, .. } = self.own.products;
         self.going.tell(format_args!(
-            "THE MATRIX PRODUCT IS RIGHT: {right} of {PRODUCTS}, bits equal in {equal} of \
-             {PRODUCTS}. Error words not seen: {not_seen}"
+            "THE MATRIX PRODUCT IS RIGHT: {right} of {all}, bits equal in {equal} of {all}. Error words not seen: {not_seen}"
         ));
     }
 }

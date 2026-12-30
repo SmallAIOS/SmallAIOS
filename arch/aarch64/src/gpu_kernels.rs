@@ -7,21 +7,23 @@
 //!
 //! If one of them is missing, damaged, or has other kernels than step 8 needs,
 //! the step limit falls to 7. Step 9 needs one kernel more, and `\gpu\matrix.txt`
-//! must not ask for anything that is not in this image: otherwise the limit
-//! falls to 8. Nobody has seen the GPU by then.
+//! must not say anything but a case that we know: otherwise the limit falls to 8.
+//! Case 3 also needs 675 MiB of high memory for its weights, and without them it
+//! falls to 8, too. Nobody has seen the GPU by then.
 
 #![cfg(all(feature = "orin-gpu", target_os = "uefi"))]
 
 use core::fmt;
 
 use smallaios_arch_nvidia::tegra234::image::{Image, MOST_BYTES, MOST_MANIFEST};
-use smallaios_arch_nvidia::tegra234::matrix::{check_kernel, parse_matrix, MAX_MATRIX_FILE};
+use smallaios_arch_nvidia::tegra234::matrix::{check_kernel, parse_matrix, Case, MAX_MATRIX_FILE};
+use smallaios_arch_nvidia::tegra234::region::Window;
 use smallaios_arch_nvidia::tegra234::steps::{CONTEXT_STEP, KERNEL_STEP};
 use smallaios_arch_nvidia::tegra234::vector::check_kernels;
 use smallaios_kernel::model_files::Sha256;
 
 use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
-use crate::gpu::{read_small, say, say_next};
+use crate::gpu::{hardware, read_small, say, say_next};
 use crate::uart;
 use crate::uefi::{BootServices, Handle, Status, SystemTable};
 use crate::uefi_files::{FileError, Opened, Pages};
@@ -31,6 +33,23 @@ const IMAGE: &str = "kernels-sm_87.cubin";
 const MANIFEST: &str = "kernels-sm_87.manifest";
 
 static mut KERNELS: Option<Image<'static>> = None;
+
+/// Case 1 without a file.
+static mut CASE: Case = Case::Products;
+static mut WINDOW: Option<Window> = None;
+
+/// What step 9 has to do.
+pub fn matrix_case() -> Case {
+    // SAFETY: written only by `before_exit`, before anything calls this.
+    unsafe { CASE }
+}
+
+/// The memory for the weights of case 3, once. None in every other case.
+pub fn take_window() -> Option<Window> {
+    let window = &raw mut WINDOW;
+    // SAFETY: one core, and only `before_exit` writes it, long before.
+    unsafe { (*window).take() }
+}
 
 /// The kernels, if all is well with them.
 pub fn kernels() -> Option<Image<'static>> {
@@ -100,13 +119,72 @@ unsafe fn is_step_9_ready(image: Handle, system_table: *const SystemTable) -> bo
             return false;
         }
     };
-    if let Err(why) = parse_matrix(content) {
-        say(format_args!("\\gpu\\matrix.txt: {why}"));
-        return false;
-    }
+    let case = match parse_matrix(content) {
+        Ok(case) => case,
+        Err(why) => {
+            say(format_args!("\\gpu\\matrix.txt: {why}"));
+            return false;
+        }
+    };
     say(format_args!(
-        "Step 9 will be: case 1, matrix products of made-up numbers"
+        "Step 9 will be: {}",
+        match case {
+            Case::Products => "case 1, matrix products of made-up numbers",
+            Case::Minute => "case 2, the same and then a minute of Granite's launches",
+            Case::Window => "case 3, matrix products with weights in high memory",
+        }
     ));
+    // SAFETY: nothing reads it yet.
+    unsafe { CASE = case };
+    // SAFETY: as the caller promises.
+    case != Case::Window || unsafe { get_window(system_table) }
+}
+
+/// Memory for the weights of case 3. UEFI gives the highest that is free, on our
+/// board above 0x280000000. False after a line that says what is wrong. Then
+/// nothing is kept.
+///
+/// # Safety
+/// As for [`before_exit`].
+#[inline(never)]
+unsafe fn get_window(system_table: *const SystemTable) -> bool {
+    // SAFETY: as the caller promises.
+    let services = unsafe { &*(*system_table).boot_services };
+    let refused = |why: &str| {
+        say(format_args!("high memory for the weights: {why}"));
+        false
+    };
+    // SAFETY: as above.
+    let pages = match unsafe { Pages::new(services, hardware::WINDOW_ASK) } {
+        Ok(pages) => pages,
+        Err(why) => {
+            uart::puts("[gpu]  high memory for the weights: ");
+            why.print();
+            uart::puts("\n");
+            return false;
+        }
+    };
+    let (start, length) = pages.place();
+    if let Err(why) = Window::check(start, length) {
+        return refused(why);
+    }
+    // SAFETY: as above.
+    if unsafe { heap_after_exit(system_table) } < HEAP_AT_LEAST {
+        return refused("it leaves too little memory for the heap");
+    }
+    // SAFETY: from UEFI, so mapped at its own address and ours alone; kept below.
+    // The heap takes only what UEFI's last map says is free.
+    let window = match unsafe { Window::new(start, length) } {
+        Ok(window) => window,
+        Err(why) => return refused(why),
+    };
+    pages.keep();
+    let (first, end) = window.span();
+    say(format_args!(
+        "Weights in high memory: {first:#x} to {end:#x}, guards included"
+    ));
+    // SAFETY: nothing reads it yet.
+    unsafe { WINDOW = Some(window) };
     true
 }
 

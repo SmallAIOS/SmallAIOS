@@ -31,7 +31,7 @@
 //! | `gpu-copy@W` | step 6: `reset`: the PBDMA says that its engine was not reset; `no-mark`, `no-copy`, `wrong-byte`, `band` and `guard` of the copy; `old`: the GPU does not see what is only in the CPU's caches; `stuck`: the channel never leaves; `hot`: too hot during the copy |
 //! | `gpu-context@W` | step 7: `no-answer`: the front end's power register does not answer; `bind`: FECS refuses the bind; `save`: it does not answer the save; `no-marks`: it says that it saved, and did not; `bundle`: the engine hangs at bundle 1000, in list 28; `ready`: the second mark does not come; `class`: nor does it, and the engine reports a class error; `stuck`: the channel never leaves; `guard`: a guard band changes; `hot`: too hot from the first change on |
 //! | `gpu-vector@W` | step 8, at launch 57 of 201: `wrong-number`: one bit of a result is wrong; `late-result`: one result comes after the mark; `hang`: the kernel never ends; `hot`: nor does it, and the chip gets too hot |
-//! | `gpu-matrix@W` | step 9, at product 3 of 41: `wrong-row`: one result has the other sign; `bits-only`: the lowest bit of one is wrong, which is only told; `old-input`: the vector is that of the product before; `beside`: something is written behind the results; `late-result`: one comes after the mark; `no-results`: none comes; `hang` and `hot` as in step 8 |
+//! | `gpu-matrix@W` | step 9, at product 3 of 41: `wrong-row`: one result has the other sign; `bits-only`: the lowest bit of one is wrong, which is only told; `old-input`: the vector is that of the product before; `beside`: something is written behind the results; `late-result`: one comes after the mark; `no-results`: none comes; `hang` and `hot` as in step 8. In the minute of case 2, at a place used for the third time: `minute-input`: the vector is that of the launch before; `minute-hang`. `weights`: with the last product of case 3 a byte of its weights changes; `weights-guard`: a guard band behind them |
 //! | `gpu-memory-fast` | the memory clock reads 3199 MHz, which is only told |
 //! | `gpu-probe@W` | the probe after step 6: `silent`: no register of its own answers, and each leaves an error flag; `flags-stay`: nor can the flag be cleared; `hot`: too hot meanwhile |
 //!
@@ -54,7 +54,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_arch_nvidia::tegra234::access::Registers;
-use smallaios_arch_nvidia::tegra234::region::{High, Region, SIZE};
+use smallaios_arch_nvidia::tegra234::region::{High, Region, Window, SIZE};
 use smallaios_arch_nvidia::tegra234::regs::{self, WINDOW_SIZE};
 use smallaios_arch_nvidia::tegra234::window::{BLOCK, BLOCKS};
 
@@ -154,6 +154,10 @@ pub fn window() -> u64 {
 
 pub const FIRMWARE_LIST: &str = include_str!("gpu_test_firmware.list");
 
+/// Memory for the weights of case 3 of step 9: 45 matrices of 512 rows instead of
+/// 7680, for the time that they take here, and both guard bands.
+pub const WINDOW_ASK: u64 = (45 << 20) + (128 << 10);
+
 /// Where the GPU's memory must end. QEMU has nothing below 1 GiB that UEFI
 /// could give away.
 pub fn region_below() -> u64 {
@@ -206,10 +210,19 @@ pub fn stack_ends() {
 /// Print what the script compares with the GPU's memory: where this kernel's
 /// image, stack, page tables and device tree are. The heap, the files and the
 /// screen have lines of their own.
-pub fn show_memory(region: Option<&Region>, high: Option<&High>, limit: u32) {
+pub fn show_memory(
+    region: Option<&Region>,
+    high: Option<&High>,
+    window: Option<&Window>,
+    limit: u32,
+) {
     gpu_test_context::step_limit(limit);
     let Some(region) = region else { return };
-    gpu_test_copy::remember([Some(region.span()), high.map(High::span)]);
+    gpu_test_copy::remember([
+        Some(region.span()),
+        high.map(High::span),
+        window.map(Window::span),
+    ]);
     REGION.store(region.base(), Relaxed);
     try_cache();
     extern "C" {

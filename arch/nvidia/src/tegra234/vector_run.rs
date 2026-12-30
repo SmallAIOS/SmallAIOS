@@ -24,8 +24,8 @@ use super::context_report::Reached;
 use super::context_walk::Outside;
 use super::copy_report::Explained;
 use super::finish::{finish, Hands};
+use super::launch::place_of;
 use super::launch_walk::{time_of, CheckedLaunch, Notes};
-use super::matrix_run::PRODUCTS;
 use super::region::Ours;
 use super::regs::{self, Register};
 use super::steps::{check_guards, Board, Failure};
@@ -127,7 +127,7 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
 
     fn wait_for(&mut self, mark: Ours, number: u32) -> Result<(), Failure> {
         let launch = self.launch;
-        let which = regs::LAUNCH_ENTRY + launch;
+        let which = regs::LAUNCH_ENTRY + place_of(launch);
         let wrong = |why| Failure::Launch(launch as u32 + 1, why);
         let line = {
             let memory = self.step.memory.as_ref().ok_or(NO_MEMORY)?;
@@ -527,6 +527,8 @@ impl<B: Board> Step<'_, '_, B> {
         let marks = memory.around(&[]).marks.view();
         let time = |launch| time_of(marks, launch).unwrap_or(0);
         let last = first + count.saturating_sub(1);
+        // Marks of earlier ones are written over.
+        let first = first.max((last + 1).saturating_sub(regs::MOST_LAUNCHES));
         let (from, to) = (time(first), time(last));
         let is_rising = (first..last).all(|launch| time(launch) < time(launch + 1));
         let is_there = (first..=last).all(|launch| time(launch) != 0);
@@ -567,6 +569,7 @@ impl<B: Board> Step<'_, '_, B> {
                     .and_then(|()| matrix.look_at_rest(&mut clean))
                     .map_err(wrong)?;
             }
+            self.look_at_window(false)?;
             self.going.tell(format_args!(
                 "what the kernels read, and all memory between their results, is as it was"
             ));
@@ -576,19 +579,21 @@ impl<B: Board> Step<'_, '_, B> {
         let notes = vector.look(memory, &mut clean).map_err(wrong)?;
         self.tell_notes(notes);
         self.look_at_matrix()?;
+        self.look_at_window(true)?;
         self.going.tell(format_args!(
             "code, constants, inputs and results are as they must be"
         ));
         Ok(())
     }
 
-    /// All marks are still there.
+    /// All marks are still there: those of the last launch at each place.
     #[inline(never)]
     pub(super) fn marks_are_there(&mut self) -> Result<(), Failure> {
         let memory = self.memory.as_ref().ok_or(NO_MEMORY)?;
         let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
-        for launch in 0..begun {
-            let (now, wanted) = (memory.mark(regs::LAUNCH_ENTRY + launch), number(launch));
+        for launch in begun.saturating_sub(regs::MOST_LAUNCHES)..begun {
+            let which = regs::LAUNCH_ENTRY + place_of(launch);
+            let (now, wanted) = (memory.mark(which), number(launch));
             if now != Some(wanted) {
                 let why = Wrong::WrongMark(now.unwrap_or(0), wanted);
                 return Err(Failure::Launch(launch as u32 + 1, why));
@@ -620,7 +625,7 @@ impl<B: Board> Step<'_, '_, B> {
             return;
         };
         let is_rung = self.own.rung == begun;
-        let which = regs::LAUNCH_ENTRY + launch;
+        let which = regs::LAUNCH_ENTRY + place_of(launch);
         let board = &mut *self.going.board;
         let mark = self.memory.as_ref().map(|memory| {
             if let Some(line) = memory.mark_line(which) {
@@ -635,13 +640,16 @@ impl<B: Board> Step<'_, '_, B> {
             (None, Some(vector)) => vector.last(clean),
             (None, None) => None,
         };
-        let all = LAUNCHES + if matrix.is_some() { PRODUCTS } else { 0 };
+        let all = LAUNCHES + matrix.map_or(0, |matrix| matrix.planned());
         self.going.tell(format_args!(
             "the last launch is number {begun} of {all}. Its mark: {:#010x}, wanted \
              {:#010x}",
             mark.unwrap_or(0),
             number(launch)
         ));
+        if self.reached == Reached::Minute {
+            self.tell_place(launch);
+        }
         if !is_rung {
             self.going.tell(format_args!(
                 "its doorbell was not rung, so there can be neither mark nor results"

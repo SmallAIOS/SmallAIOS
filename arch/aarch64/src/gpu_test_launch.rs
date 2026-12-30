@@ -16,9 +16,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use smallaios_arch_nvidia::tegra234::matrix::Case;
+
 use crate::cooling::{counter, frequency};
 use crate::cooling_test::has_parts;
-use crate::gpu_test_copy::Host;
+use crate::gpu_test::change_byte;
+use crate::gpu_test_copy::{weights as weights_memory, Host};
 use crate::uart;
 
 const THREADS: u64 = 1024;
@@ -29,10 +32,20 @@ const LAST: u32 = 0x1a57_0001;
 const PRODUCT: u32 = 0x3a78_0001;
 /// The launches of step 8.
 const BEFORE: u32 = 201;
+/// Products of case 1, which case 2 begins with.
+const FIRST_PRODUCTS: u32 = 41;
+
 /// Of a matrix. The largest one of step 9 has 6272 rows, and takes 0.7 s here
 /// instead of milliseconds: all 41 products were right, and took longer than the
-/// step may.
-pub const MOST_ROWS: u32 = 512;
+/// step may. The minute of case 2 has still fewer, so that the ring goes round.
+pub fn most_rows(case: Case) -> u32 {
+    match case {
+        Case::Minute => 128,
+        Case::Products | Case::Window => 512,
+    }
+}
+/// Of case 2, instead of 60.
+pub const MATRIX_SECONDS: u64 = 12;
 
 static STARTED: AtomicU32 = AtomicU32::new(0);
 static HANGS: AtomicBool = AtomicBool::new(false);
@@ -194,12 +207,29 @@ fn product(
     let start = counter();
     assert_eq!((blocks * threads, threads), (u64::from(rows), 128));
     let wrong = |what| number == 3 && wrong_product(what);
-    if wrong("hang") || wrong("hot") {
+    // Launch 201 + 41 + 310 of the boot: its place is used for the third time.
+    let in_minute = |what| number == FIRST_PRODUCTS + 310 && wrong_product(what);
+    if wrong("hang") || wrong("hot") || in_minute("minute-hang") {
         HANGS.store(true, Relaxed);
         return;
     }
     let before = LAST_INPUT.swap(input, Relaxed);
-    let input = if wrong("old-input") { before } else { input };
+    let is_old = wrong("old-input") || in_minute("minute-input");
+    let input = if is_old { before } else { input };
+    let (start_of_high, end_of_high) = weights_memory();
+    // The first one reads from the region, then come 45 tiles.
+    if end_of_high != 0 && number == 46 {
+        // SAFETY: the GPU's memory: in the middle of the weights, which nobody
+        // reads any more, or the first byte of the guard band behind them.
+        unsafe {
+            if wrong_product("weights") {
+                change_byte(start_of_high + 0x10_0000 + 0x1_0000 + 5);
+            }
+            if wrong_product("weights-guard") {
+                change_byte(end_of_high - 0x1_0000);
+            }
+        }
+    }
     let mut at = weights;
     for first in (0..u64::from(rows)).step_by(32) {
         let mut sums = [[0.0f32; 4]; 32];

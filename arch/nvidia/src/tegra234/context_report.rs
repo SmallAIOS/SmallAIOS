@@ -46,6 +46,8 @@ pub(super) enum Reached {
     Numbers,
     FirstProduct,
     Products,
+    Minute,
+    Window,
     Stop,
     After,
 }
@@ -71,6 +73,8 @@ impl Reached {
             Self::Numbers => "with the numbers for the matrix products",
             Self::FirstProduct => "with the first matrix product",
             Self::Products => "with the matrix products",
+            Self::Minute => "with the minute of matrix products",
+            Self::Window => "with the matrix products from high memory",
             Self::Stop => "with the stop of the channel, after both marks",
             Self::After => "with the last looks",
         }
