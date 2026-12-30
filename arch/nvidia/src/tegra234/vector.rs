@@ -598,7 +598,9 @@ impl Vector {
     ) -> Result<Notes, Wrong> {
         const RUNS: Wrong = Wrong::Asked("the last one has not ended");
         let idle = self.idle.as_ref().ok_or(RUNS)?;
-        let notes = idle.look(channel.around(&[]).tables, &mut clean)?;
+        let around = channel.around(&[]);
+        let notes = idle.look(around.tables, &mut clean)?;
+        idle.look_at_ring(around.ring, &mut clean)?;
         self.look_at_data(true, clean)?;
         Ok(notes)
     }

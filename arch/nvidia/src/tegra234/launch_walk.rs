@@ -16,6 +16,13 @@
 //! launches. It comes back as [`Idle`] only when the launch has ended, so there
 //! are never two at once.
 //!
+//! **There are 248 places and 512 entries in the ring,** and launches go round in
+//! both. A place is used again only by [`Idle::prepare`], so never while a
+//! launch runs. Before that, its last launch is looked at once more; after it,
+//! everything at the place, and every entry of the ring: each must be empty or
+//! what its own last launch had. The first 248 launches find new places, and
+//! for them everything behind the place must be empty instead.
+//!
 //! **After a launch** the words of its descriptor that we set must be as they
 //! were. The others belong to the hardware, which may have used them: they are
 //! told and never judged.
@@ -82,6 +89,10 @@ const WORDS: usize = 14;
 const MARKS: u64 = 4_325_376;
 const FIRST_MARK: usize = 128;
 const MARK: usize = 64;
+/// So many places there are for launches, and so many entries in the ring. The
+/// first two entries of a boot are the channel's own.
+const PLACES: usize = 248;
+const ENTRIES: usize = 512;
 
 /// What the channel has, and the memory that kernels may use.
 pub struct Around<'a> {
@@ -89,7 +100,7 @@ pub struct Around<'a> {
     pub tables: &'a Checked,
     pub ring: &'a mut Piece,
     pub commands: &'a mut Piece,
-    pub marks: &'a Piece,
+    pub marks: &'a mut Piece,
     /// Each argument must lie in one of these.
     pub data: &'a [&'a Piece],
 }
@@ -158,6 +169,9 @@ pub struct Idle<'a> {
     shown: Shown,
     /// How many launches there were.
     count: usize,
+    /// What the hardware had changed in descriptors that are written over by
+    /// now.
+    past: Notes,
 }
 
 /// A launch whose memory was looked at and found right.
@@ -173,12 +187,20 @@ pub struct CheckedLaunch<'a> {
 
 /// What is no longer as we wrote it and is no failure: words of descriptors
 /// that were used. The hardware may keep its own state there, also in words of
-/// which we set other bits, and no descriptor is used twice.
+/// which we set other bits, and each launch gets a whole new descriptor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Notes {
     /// In how many descriptors, and one bit for each of their 64 words.
     pub descriptors: usize,
     pub words: u64,
+}
+
+impl Notes {
+    /// The changed words of one more descriptor.
+    fn add(&mut self, words: u64) {
+        self.descriptors += usize::from(words != 0);
+        self.words |= words;
+    }
 }
 
 /// A word of a used descriptor that is no longer as we wrote it.
@@ -202,6 +224,7 @@ impl<'a> Idle<'a> {
             loaded,
             shown: Shown::read(tables)?,
             count: 0,
+            past: Notes::default(),
         };
         idle.look(tables, clean)?;
         Ok(idle)
@@ -249,14 +272,24 @@ impl<'a> Idle<'a> {
                 return Err(Wrong::Byte("bands beside the descriptors", at));
             }
         }
-        let mut notes = Notes::default();
-        for number in 0..self.count {
-            let words = self.look_at_used(number)?;
-            notes.descriptors += usize::from(words != 0);
-            notes.words |= words;
+        let mut notes = self.past;
+        for place in 0..self.count.min(PLACES) {
+            notes.add(self.look_at_used(place)?);
         }
         self.must_be_empty(self.count)?;
         Ok(notes)
+    }
+
+    /// Look at the ring, once launches have come round to places that were used:
+    /// each entry must be empty or that of the last launch that had it. The
+    /// first two are the business of `context_walk.rs` until they are used
+    /// again.
+    pub(super) fn look_at_ring(&self, ring: &Piece, clean: impl FnOnce(Ours)) -> Result<(), Wrong> {
+        if self.count <= PLACES {
+            return Ok(());
+        }
+        clean(ring.memory());
+        look_at_ring(ring.view(), self.count)
     }
 
     fn look_at_code(&self) -> Result<(), Wrong> {
@@ -282,15 +315,16 @@ impl<'a> Idle<'a> {
         }
     }
 
-    /// Bank and descriptor of a launch that has ended, against what was
-    /// written. Gives one bit for each word that the hardware has changed.
-    fn look_at_used(&self, number: usize) -> Result<u64, Wrong> {
+    /// Bank and descriptor of the last launch at a place, which has ended,
+    /// against what was written. Gives one bit for each word that the hardware
+    /// has changed.
+    fn look_at_used(&self, place: usize) -> Result<u64, Wrong> {
         let pieces = &self.loaded.pieces;
         let bank = pieces.banks.view();
         for word in (0..BANK).step_by(4) {
-            let at = number * BANK + word;
+            let at = place * BANK + word;
             // The copy has the descriptor first.
-            let written = pieces.written(number, DESCRIPTOR + word);
+            let written = pieces.written(place, DESCRIPTOR + word);
             if written.is_none() || bank.word(at) != written {
                 return Err(Wrong::Byte("constant banks", at));
             }
@@ -298,8 +332,8 @@ impl<'a> Idle<'a> {
         let descriptor = pieces.descriptors.view();
         let mut changed = 0;
         for word in 0..64 {
-            let at = FIRST_DESCRIPTOR + number * DESCRIPTOR + word * 4;
-            let written = pieces.written(number, word * 4);
+            let at = FIRST_DESCRIPTOR + place * DESCRIPTOR + word * 4;
+            let written = pieces.written(place, word * 4);
             if written.is_none() {
                 return Err(Wrong::Byte("descriptors", at));
             }
@@ -308,14 +342,15 @@ impl<'a> Idle<'a> {
         Ok(changed)
     }
 
-    /// The first launch that has this word of its descriptor changed. After
-    /// [`Self::look`], which cleans.
+    /// The first launch that has this word of its descriptor changed, of those
+    /// whose descriptor is still there. After [`Self::look`], which cleans.
     pub(super) fn changed_word(&self, word: usize) -> Option<Change> {
         let pieces = &self.loaded.pieces;
         let descriptor = pieces.descriptors.view();
-        (0..self.count).find_map(|launch| {
-            let written = pieces.written(launch, word * 4)?;
-            let now = descriptor.word(FIRST_DESCRIPTOR + launch * DESCRIPTOR + word * 4)?;
+        (self.count.saturating_sub(PLACES)..self.count).find_map(|launch| {
+            let place = launch % PLACES;
+            let written = pieces.written(place, word * 4)?;
+            let now = descriptor.word(FIRST_DESCRIPTOR + place * DESCRIPTOR + word * 4)?;
             (now != written).then_some(Change {
                 launch,
                 written,
@@ -324,8 +359,9 @@ impl<'a> Idle<'a> {
         })
     }
 
-    /// Banks and descriptors from this launch on.
+    /// Banks and descriptors from this launch on, as far as none had them.
     fn must_be_empty(&self, number: usize) -> Result<(), Wrong> {
+        let number = number.min(PLACES);
         let pieces = &self.loaded.pieces;
         let banks = pieces.banks.view();
         if let Some(at) = banks.not_zero(number * BANK..banks.length()) {
@@ -338,9 +374,11 @@ impl<'a> Idle<'a> {
         }
     }
 
-    /// Write the next launch into memory that was never used, clean it, and
-    /// read it again. Only then may the ring be filled up to
-    /// [`CheckedLaunch::entries`].
+    /// Write the next launch at its place, clean it, and read it again. Only then
+    /// may the ring be filled up to [`CheckedLaunch::entries`].
+    ///
+    /// The place was never used, or its last launch has ended: while one runs,
+    /// there is no [`Idle`].
     ///
     /// After an error there is no memory for another launch.
     pub fn prepare(
@@ -361,16 +399,31 @@ impl<'a> Idle<'a> {
             data,
         } = around;
         let number = self.count;
-        launch::write(&mut self.loaded.pieces, number, asked, commands, ring)
-            .map_err(Wrong::Asked)?;
+        let place = number % PLACES;
+        let was_used = number != place;
+        if was_used {
+            // What the GPU did there must not be lost, nor come out of the
+            // CPU's caches later.
+            clean_place(&self.loaded.pieces, commands, marks, place, &mut clean)?;
+            let words = self.look_at_used(place)?;
+            self.past.add(words);
+        }
+        let pieces = &mut self.loaded.pieces;
+        launch::write(pieces, number, asked, [commands, ring, marks]).map_err(Wrong::Asked)?;
         let pieces = &self.loaded.pieces;
-        for piece in [&pieces.banks, &pieces.descriptors, commands, ring, marks] {
-            clean(piece.memory());
+        if was_used {
+            clean_place(pieces, commands, marks, place, &mut clean)?;
+            clean(ring.memory());
+        } else {
+            for piece in [&pieces.banks, &pieces.descriptors, commands, ring, marks] {
+                clean(piece.memory());
+            }
         }
         let look = Look {
             shown: self.shown,
             pieces,
             number,
+            place,
             asked,
             ring,
             commands,
@@ -378,20 +431,68 @@ impl<'a> Idle<'a> {
             data,
         };
         let outputs = look.at_everything()?;
-        let mark = marks.part(FIRST_MARK + number * MARK, 16);
+        let mark = marks.part(FIRST_MARK + place * MARK, 16);
         self.count += 1;
         Ok(CheckedLaunch {
             mark: mark.ok_or(Wrong::Asked("no place for its mark"))?,
             number: asked.number,
-            entries: number as u32 + 3,
+            entries: ((number + 3) % ENTRIES) as u32,
             outputs,
             memory: self,
         })
     }
 }
 
+/// Clean what one place has, and nothing else.
+fn clean_place(
+    pieces: &Pieces,
+    commands: &Piece,
+    marks: &Piece,
+    place: usize,
+    mut clean: impl FnMut(Ours),
+) -> Result<(), Wrong> {
+    for (piece, start, bytes) in [
+        (&pieces.banks, place * BANK, BANK),
+        (
+            &pieces.descriptors,
+            FIRST_DESCRIPTOR + place * DESCRIPTOR,
+            DESCRIPTOR,
+        ),
+        (commands, FIRST_COMMANDS + place * LIST, LIST),
+        (marks, FIRST_MARK + place * MARK, MARK),
+    ] {
+        let part = piece.part(start, bytes);
+        clean(part.ok_or(Wrong::Asked("no such place for a launch"))?);
+    }
+    Ok(())
+}
+
+/// See [`Idle::look_at_ring`].
+fn look_at_ring(ring: View<'_>, launches: usize) -> Result<(), Wrong> {
+    // Counted without going round, with the channel's own two before launches.
+    let last = launches + 1;
+    for entry in 0..ENTRIES {
+        let wanted = match last.checked_sub(entry) {
+            None => [0; 2],
+            Some(since) => match (last - since % ENTRIES).checked_sub(2) {
+                None => continue,
+                Some(launch) => {
+                    let list = FIRST_COMMANDS + launch % PLACES * LIST;
+                    [COMMANDS as u32 + list as u32, WORDS as u32 * 1024]
+                }
+            },
+        };
+        let at = entry * 8;
+        if [ring.word(at), ring.word(at + 4)] != wanted.map(Some) {
+            return Err(Wrong::Byte("ring", at));
+        }
+    }
+    Ok(())
+}
+
 impl<'a> CheckedLaunch<'a> {
-    /// How many entries of the ring are ready, this launch's included.
+    /// Up to where the ring is ready, this launch's entry included: the entry
+    /// behind it. After the last one of the ring that is entry 0.
     pub const fn entries(&self) -> u32 {
         self.entries
     }
@@ -454,6 +555,7 @@ struct Look<'a> {
     shown: Shown,
     pieces: &'a Pieces,
     number: usize,
+    place: usize,
     asked: &'a Asked<'a>,
     ring: &'a Piece,
     commands: &'a Piece,
@@ -462,6 +564,11 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
+    /// Its place had another launch before.
+    const fn was_used(&self) -> bool {
+        self.number != self.place
+    }
+
     fn at_everything(&self) -> Result<[Option<Ours>; MOST_PARAMETERS], Wrong> {
         let list = self.entry()?;
         let [first, second, third, last] = self.commands(list)?;
@@ -480,11 +587,12 @@ impl Look<'_> {
         self.arguments()
     }
 
-    /// The ring leads to our list, and to nothing after it.
+    /// The ring leads to our list, and to nothing after it: no other entry is
+    /// one that the GPU has not read.
     fn entry(&self) -> Result<usize, Wrong> {
         const NAME: &str = "ring";
         let view = self.ring.view();
-        let at = (self.number + 2) * 8;
+        let at = (self.number + 2) % ENTRIES * 8;
         let (Some(low), Some(high)) = (view.word(at), view.word(at + 4)) else {
             return Err(Wrong::Byte(NAME, at));
         };
@@ -492,10 +600,12 @@ impl Look<'_> {
         if high as usize != WORDS * 1024 {
             return Err(Wrong::Byte(NAME, at + 4));
         }
-        if let Some(at) = view.not_zero(at + 8..view.length()) {
+        if self.was_used() {
+            look_at_ring(view, self.number + 1)?;
+        } else if let Some(at) = view.not_zero(at + 8..view.length()) {
             return Err(Wrong::Byte(NAME, at));
         }
-        let list = FIRST_COMMANDS + self.number * LIST;
+        let list = FIRST_COMMANDS + self.place * LIST;
         let place = (low.into(), LIST);
         let what = "commands";
         self.shown
@@ -510,7 +620,12 @@ impl Look<'_> {
     fn commands(&self, start: usize) -> Result<[Option<Deed>; 4], Wrong> {
         let view = self.commands.view();
         let end = start + WORDS * 4;
-        if let Some(at) = view.not_zero(end..view.length()) {
+        let rest = if self.was_used() {
+            start + LIST
+        } else {
+            view.length()
+        };
+        if let Some(at) = view.not_zero(end..rest) {
             return Err(Wrong::Command("something behind them", at));
         }
         let mut deeds = [None; 4];
@@ -567,7 +682,7 @@ impl Look<'_> {
     /// The mark goes to its own line, where nothing is yet.
     fn mark(&self, place: u64, number: u64) -> Result<(), Wrong> {
         const NAME: &str = "mark";
-        let at = FIRST_MARK + self.number * MARK;
+        let at = FIRST_MARK + self.place * MARK;
         self.shown
             .must_be(NAME, (place, 16), self.marks, at, true)?;
         if place != MARKS + at as u64 {
@@ -577,14 +692,19 @@ impl Look<'_> {
             return Err(Wrong::Command("another number for its mark", at));
         }
         let marks = self.marks.view();
-        match marks.not_zero(at..marks.length()) {
+        let rest = if self.was_used() {
+            at + MARK
+        } else {
+            marks.length()
+        };
+        match marks.not_zero(at..rest) {
             Some(at) => Err(Wrong::Byte("marks", at)),
             None => Ok(()),
         }
     }
 
     fn descriptor(&self, place: u64) -> Result<(), Wrong> {
-        let at = FIRST_DESCRIPTOR + self.number * DESCRIPTOR;
+        let at = FIRST_DESCRIPTOR + self.place * DESCRIPTOR;
         let piece = &self.pieces.descriptors;
         self.shown
             .must_be("descriptor", (place, DESCRIPTOR), piece, at, true)?;
@@ -656,7 +776,7 @@ impl Look<'_> {
     /// Bank 0, all of it.
     fn bank(&self, place: u64, bytes: u64) -> Result<(), Wrong> {
         const NAME: &str = "constant bank";
-        let start = self.number * BANK;
+        let start = self.place * BANK;
         let piece = &self.pieces.banks;
         self.shown
             .must_be(NAME, (place, BANK), piece, start, false)?;
@@ -820,6 +940,7 @@ pub(super) fn look_again(
         shown: Shown::read(around.tables)?,
         pieces: &launch.memory.loaded.pieces,
         number: launch.memory.count - 1,
+        place: (launch.memory.count - 1) % PLACES,
         asked,
         ring: around.ring,
         commands: around.commands,
@@ -833,6 +954,5 @@ pub(super) fn look_again(
 /// 0, and a time. **That the last two are nanoseconds is inferred.** Clean and
 /// invalidate before.
 pub(super) fn time_of(marks: View<'_>, launch: usize) -> Option<u64> {
-    let at = launch.checked_mul(MARK)?.checked_add(FIRST_MARK + 8)?;
-    marks.long(at)
+    marks.long(launch % PLACES * MARK + FIRST_MARK + 8)
 }

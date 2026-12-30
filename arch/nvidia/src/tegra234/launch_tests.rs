@@ -23,7 +23,7 @@ use super::launch_reference::{FIELDS, METHODS};
 use super::launch_walk::{look_again, time_of, Around, Change, CheckedLaunch, Idle, Notes, Wrong};
 use super::page_tables::{page_entry, Rights, Tables};
 use super::page_walk::Checked;
-use super::region::{tests::lend, Ours, Piece, Region, PAGE};
+use super::region::{tests::lend, tests::twin, Ours, Piece, Region, PAGE};
 use super::regs::{self, Register};
 use super::sources::document;
 
@@ -109,7 +109,7 @@ impl Bench {
             tables: self.checked.as_ref().unwrap(),
             ring: &mut self.ring,
             commands: &mut self.commands,
-            marks: &self.marks,
+            marks: &mut self.marks,
             data: &[&self.inputs, &self.results, &self.private],
         })
     }
@@ -482,10 +482,6 @@ fn every_bit_of_the_descriptor_is_as_the_header_says() {
             idle = launch.ended();
         }
         assert_eq!(bench.look(&idle), Ok(Notes::default()));
-        // There is no room for one more.
-        let asked = adds(idle.program("k1").unwrap());
-        let wrong = Wrong::Asked("no more launches in this boot");
-        assert_eq!(bench.prepare(idle, &asked).unwrap_err(), wrong);
     });
 }
 
@@ -1048,6 +1044,206 @@ fn a_used_or_dirty_place_is_not_used_again() {
     }
 }
 
+/// What the GPU does with a launch that is ready: it leaves the mark.
+fn leave_mark(bench: &Bench, launch: &CheckedLaunch<'_>) {
+    let (mark, number) = launch.mark();
+    poke(mark.start(), number);
+    poke(mark.start() + 8, number);
+    assert!(mark.start() < bench.marks.address() + bench.marks.length());
+}
+
+/// Bring so many launches behind each other to their end, and give the memory
+/// back. `see` gets each that is ready, with its number.
+fn many(
+    bench: &mut Bench,
+    idle: Idle<'static>,
+    count: u32,
+    mut see: impl FnMut(&mut Bench, u32, &CheckedLaunch<'static>),
+) -> Idle<'static> {
+    let mut idle = idle;
+    for number in 0..count {
+        let asked = Asked {
+            number: 0x5a08_0001 + number,
+            ..adds(idle.program("vector_add").unwrap())
+        };
+        let launch = bench.prepare(idle, &asked).unwrap();
+        see(bench, number, &launch);
+        leave_mark(bench, &launch);
+        idle = launch.ended();
+    }
+    idle
+}
+
+/// Places go round after 248 launches, the ring after 512 entries, of which the
+/// first two were the channel's own.
+#[test]
+fn places_and_ring_go_round() {
+    lend(|mut region| {
+        let mut bench = Bench::new(&mut region);
+        let launches = places(&mut region);
+        let idle = bench.idle(&mut region);
+        let mut seen = 0;
+        let idle = many(&mut bench, idle, 1100, |bench, number, launch| {
+            // Launch, its place, its entry, and the put pointer behind it.
+            let (place, entry, put) = match number {
+                0 => (0, 2, 3),
+                247 => (247, 249, 250),
+                248 => (0, 250, 251),
+                249 => (1, 251, 252),
+                495 => (247, 497, 498),
+                496 => (0, 498, 499),
+                508 => (12, 510, 511),
+                509 => (13, 511, 0),
+                510 => (14, 0, 1),
+                511 => (15, 1, 2),
+                512 => (16, 2, 3),
+                760 => (16, 250, 251),
+                1021 => (29, 511, 0),
+                1022 => (30, 0, 1),
+                _ => return,
+            };
+            seen += 1;
+            assert_eq!(launch.entries(), put, "{number}");
+            let at = |place| bench.memory(launches, place);
+            let (mark, wanted) = launch.mark();
+            assert_eq!(mark.start(), at(MARKS + 0x80 + place * 64));
+            assert_eq!(wanted, 0x5a08_0001 + number);
+            assert_eq!(peek(mark.start()), 0);
+            let list = COMMANDS + 0x400 + place * 128;
+            let words = [list as u32, 14 << 10];
+            assert_eq!(peek_all(at(RING + entry * 8), 2), words, "{number}");
+            let commands = peek_all(at(list), 14);
+            assert_eq!(commands[1], ((DESCRIPTORS + place * 256) >> 8) as u32);
+            assert_eq!(commands[9], wanted);
+            assert_eq!(commands[11], (MARKS + 0x80 + place * 64) as u32);
+            // The low half of the bank's address, in the descriptor.
+            let bank = peek(at(DESCRIPTORS + place * 256) + 128);
+            assert_eq!(bank, (BANKS + place * 512) as u32);
+        });
+        assert_eq!((seen, idle.count()), (14, 1100));
+        assert_eq!(bench.look(&idle), Ok(Notes::default()));
+        assert_eq!(idle.look_at_ring(&bench.ring, no_clean), Ok(()));
+        // Of the clocks in the marks the last launch at a place has its own.
+        assert_eq!(time_of(bench.marks.view(), 1099), Some(0x5a08_044c));
+        assert_eq!(time_of(bench.marks.view(), 1099 - 248), Some(0x5a08_044c));
+    });
+}
+
+/// Every word of a place that is used again, and of the ring, before the
+/// doorbell. (Every bit of a new place is changed in the test above.)
+#[test]
+fn every_changed_word_of_a_place_used_again_is_found() {
+    for before in [248, 510, 515] {
+        lend(|mut region| {
+            let mut bench = Bench::new(&mut region);
+            let launches = places(&mut region);
+            let idle = bench.idle(&mut region);
+            let idle = many(&mut bench, idle, before, |_, _, _| ());
+            let asked = Asked {
+                number: 0x77,
+                ..adds(idle.program("vector_add").unwrap())
+            };
+            let launch = bench.prepare(idle, &asked).unwrap();
+            let place = u64::from(before % 248);
+            let good = |bench: &mut Bench| bench.with(|a| look_again(&launch, &asked, a));
+            assert_eq!(good(&mut bench), Ok(()));
+            // The first two entries are the channel's own until they are used.
+            let own = if before == 515 { 0 } else { 2 };
+            for (start, words) in [
+                (DESCRIPTORS + place * 256, 64),
+                (BANKS + place * 512, 128),
+                (COMMANDS + 0x400 + place * 128, 32),
+                (MARKS + 0x80 + place * 64, 16),
+                (RING + own * 8, 1024 - own * 2),
+            ] {
+                // Entry 1 of the ring is the channel's until launch 511.
+                for word in (0..words).filter(|w| before != 510 || start != RING + 16 || *w > 0) {
+                    let at = bench.memory(launches, start + word * 4);
+                    let old = peek(at);
+                    for bits in [1 << (word % 32), 1 << (31 - word % 32)] {
+                        poke(at, old ^ bits);
+                        let found = good(&mut bench);
+                        assert!(found.is_err(), "{before}: {start:#x} {word} {bits:#x}");
+                    }
+                    poke(at, old);
+                }
+            }
+            assert_eq!(good(&mut bench), Ok(()));
+            // Nobody but the chip may have changed a bank of an old launch, and
+            // it is looked at before it is written over.
+            let next = (place + 1) * 512;
+            poke(bench.memory(launches, BANKS + next + 8), 9);
+            let looked = bench.prepare(launch.ended(), &asked).unwrap_err();
+            let wanted = Wrong::Byte("constant banks", next as usize + 8);
+            assert_eq!(looked, wanted);
+        });
+    }
+}
+
+/// Memory of the launch before in a place: what a CPU would have that forgot
+/// to write or to clean. Each is refused before the doorbell.
+#[test]
+fn what_an_old_launch_has_left_is_refused() {
+    for (start, words, wanted) in [
+        (DESCRIPTORS, 64, "descriptor"),
+        (BANKS, 128, "bank"),
+        (COMMANDS + 0x400, 32, "commands"),
+        (MARKS + 0x80, 16, "marks"),
+        (RING + 250 * 8, 2, "ring"),
+    ] {
+        lend(|mut region| {
+            let mut bench = Bench::new(&mut region);
+            let launches = places(&mut region);
+            let idle = bench.idle(&mut region);
+            let last = idle.program("write_last").unwrap();
+            let idle = many(&mut bench, idle, 248, |_, _, _| ());
+            let at = bench.memory(launches, start);
+            let old = peek_all(at, words);
+            let arguments = [ADDS[2], Argument::Number(5)];
+            let asked = Asked {
+                program: last,
+                arguments: &arguments,
+                ..adds(last)
+            };
+            let launch = bench.prepare(idle, &asked).unwrap();
+            for (at, word) in (at..).step_by(4).zip(old) {
+                poke(at, word);
+            }
+            let found = bench.with(|around| look_again(&launch, &asked, around));
+            let found = found.unwrap_err().to_string();
+            assert!(found.contains(wanted), "{wanted}: {found}");
+        });
+    }
+}
+
+/// What the hardware did to a descriptor is remembered when it is written over.
+#[test]
+fn changes_of_old_descriptors_stay_told() {
+    lend(|mut region| {
+        let mut bench = Bench::new(&mut region);
+        let launches = places(&mut region);
+        let idle = bench.idle(&mut region);
+        let mut old = 0;
+        let idle = many(&mut bench, idle, 260, |bench, number, _| {
+            let at = bench.memory(launches, DESCRIPTORS + u64::from(number % 248) * 256);
+            match number {
+                3 => poke(at + 7 * 4, 0x40),
+                251 => old = peek(at + 7 * 4),
+                255 => poke(at + 9 * 4, 0x50),
+                _ => {}
+            }
+        });
+        assert_eq!(old, 0);
+        let notes = Notes {
+            descriptors: 2,
+            words: 1 << 7 | 1 << 9,
+        };
+        assert_eq!(bench.look(&idle), Ok(notes));
+        assert_eq!(idle.changed_word(7), None);
+        assert_eq!(idle.changed_word(9).unwrap().launch, 255);
+    });
+}
+
 /// What may not be started, and why.
 #[test]
 fn a_wrong_launch_is_refused() {
@@ -1148,21 +1344,27 @@ fn a_wrong_launch_is_refused() {
                     "no kernel with shared memory can be started yet",
                 ),
             ] {
-                let Bench { ring, commands, .. } = &mut bench;
-                let wrote = launch::write(&mut pieces, 0, &asked, commands, ring);
+                let Bench {
+                    ring,
+                    commands,
+                    marks,
+                    ..
+                } = &mut bench;
+                let wrote = launch::write(&mut pieces, 0, &asked, [commands, ring, marks]);
                 assert_eq!(wrote, Err(wanted));
             }
-            let late = launch::write(
-                &mut pieces,
-                248,
-                &good,
-                &mut bench.commands,
-                &mut bench.ring,
-            );
-            assert_eq!(late, Err("no more launches in this boot"));
             let mut short = region.take(PAGE, PAGE).unwrap();
-            let late = launch::write(&mut pieces, 24, &good, &mut short, &mut bench.ring);
-            assert_eq!(late, Err("the channel has no place for this launch"));
+            let Bench {
+                ring,
+                commands,
+                marks,
+                ..
+            } = &mut bench;
+            let wanted = Err("the channel has no place for this launch");
+            let late = launch::write(&mut pieces, 24, &good, [&mut short, ring, marks]);
+            assert_eq!(late, wanted);
+            let late = launch::write(&mut pieces, 63, &good, [commands, ring, &mut short]);
+            assert_eq!(late, wanted);
             for piece in [
                 &pieces.banks,
                 &pieces.descriptors,
@@ -1386,7 +1588,7 @@ fn arguments_lead_only_to_memory_for_data() {
             tables: bench.checked.as_ref().unwrap(),
             ring: &mut bench.ring,
             commands: &mut bench.commands,
-            marks: &bench.marks,
+            marks: &mut twin(&bench.marks),
             data: &[&bench.inputs, &bench.results, &bench.marks],
         };
         let looked = idle.prepare(&asked, around, no_clean).map(drop);
@@ -1543,7 +1745,40 @@ fn everything_the_gpu_reads_is_cleaned() {
         poke(at + 4, 0x0123_4567);
         assert_eq!(time_of(bench.marks.view(), 0), Some(0x0123_4567_89ab_cdef));
         assert_eq!(time_of(bench.marks.view(), 1), Some(0));
-        assert_eq!(time_of(bench.marks.view(), 1 << 20), None);
-        assert_eq!(time_of(bench.marks.view(), usize::MAX), None);
+        assert_eq!(time_of(bench.marks.view(), 247), Some(0));
+    });
+}
+
+/// At a place that is used again only its own memory is cleaned, once before
+/// the CPU writes there and once after, and the ring.
+#[test]
+fn of_a_place_used_again_only_that_is_cleaned() {
+    lend(|mut region| {
+        let mut bench = Bench::new(&mut region);
+        let launches = places(&mut region);
+        let idle = bench.idle(&mut region);
+        let idle = many(&mut bench, idle, 250, |_, _, _| ());
+        let asked = adds(idle.program("vector_add").unwrap());
+        // The third place, and entry 252.
+        let mark = bench.memory(launches, MARKS + 0x100);
+        let entry = bench.memory(launches, RING + 252 * 8);
+        let mut cleaned = Vec::new();
+        let launch = bench.with(|around| {
+            idle.prepare(&asked, around, |memory: Ours| {
+                let is_written = (peek(mark), peek(entry)) == (0, 0x41_0500);
+                cleaned.push((memory.start(), memory.length(), is_written));
+            })
+        });
+        assert!(launch.is_ok());
+        let places = [
+            (BANKS + 1024, 512),
+            (DESCRIPTORS + 512, 256),
+            (COMMANDS + 0x500, 128),
+            (MARKS + 0x100, 64),
+        ];
+        let places = places.map(|(place, bytes)| (bench.memory(launches, place), bytes));
+        let of = |is_written| places.map(|(at, bytes)| (at, bytes, is_written));
+        let ring = (bench.ring.address(), PAGE, true);
+        assert_eq!(cleaned, [&of(false)[..], &of(true), &[ring]].concat());
     });
 }

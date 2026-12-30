@@ -5,11 +5,16 @@
 //! descriptor (which NVIDIA calls QMD, here version 3.0), its constant bank,
 //! its commands and its entry in the ring.
 //!
-//! Each launch has its own places, which are never used again. Code and banks
-//! are read-only for the GPU. Descriptors are not: their format has room for
-//! the hardware's own state, and it may write that back. So they have pages of
-//! their own, with a band before and behind them, and nobody judges the words
-//! that we leave at 0.
+//! There are places for 248 launches. The launch after the last place takes the
+//! first one again, and the ring wraps in the same way behind its 512 entries.
+//! That is safe because a launch is written only when the one before it has
+//! ended: see [`super::launch_walk::Idle`]. Everything of a place is written
+//! anew, and the old mark is cleared.
+//!
+//! Code and banks are read-only for the GPU. Descriptors are not: their format
+//! has room for the hardware's own state, and it may write that back. So they
+//! have pages of their own, with a band before and behind them, and nobody
+//! judges the words that we leave at 0.
 //!
 //! This file only writes. Whether the result is right says `launch_walk.rs`,
 //! and only its [`super::launch_walk::CheckedLaunch`] may be started.
@@ -154,10 +159,10 @@ impl Pieces {
         })
     }
 
-    /// The words of the descriptor and of the bank of a launch, as we wrote
-    /// them. None if there is no such launch or word.
-    pub(super) fn written(&self, launch: usize, at: usize) -> Option<u32> {
-        let start = launch.checked_mul(COPY)?;
+    /// The words of the descriptor and of the bank at a place, as we wrote them
+    /// for its last launch. None if there is no such place or word.
+    pub(super) fn written(&self, place: usize, at: usize) -> Option<u32> {
+        let start = place.checked_mul(COPY)?;
         let word = self.copies.view().word(start.checked_add(at)?);
         word.filter(|_| at < COPY)
     }
@@ -273,18 +278,25 @@ fn bank(asked: &Asked<'_>) -> Result<[u32; regs::BANK_BYTES / 4], &'static str> 
     }
 }
 
-/// Write everything for launch number `launch`, counted from 0. If it is
-/// refused, nothing was written.
+/// The place of a launch, counted from 0: for its descriptor, bank, commands
+/// and mark.
+pub(super) const fn place_of(launch: usize) -> usize {
+    launch % regs::MOST_LAUNCHES
+}
+
+/// The entry of a launch in the ring, behind the channel's own first two.
+pub(super) const fn entry_of(launch: usize) -> usize {
+    (regs::LAUNCH_ENTRY + launch) % (1 << regs::RING_ENTRIES_LOG2)
+}
+
+/// Write everything for launch number `launch`, counted from 0, whose place no
+/// launch uses any more. If it is refused, nothing was written.
 pub(super) fn write(
     pieces: &mut Pieces,
     launch: usize,
     asked: &Asked<'_>,
-    commands: &mut Piece,
-    ring: &mut Piece,
+    [commands, ring, marks]: [&mut Piece; 3],
 ) -> Result<(), &'static str> {
-    if launch >= regs::MOST_LAUNCHES {
-        return Err("no more launches in this boot");
-    }
     let threads = asked
         .threads
         .iter()
@@ -300,28 +312,30 @@ pub(super) fn write(
         return Err("a mark of 0 cannot be seen");
     }
     let code = regs::CODE_PLACE + asked.program.at() as u64;
-    let bank_at = launch * regs::BANK_BYTES;
-    let descriptor_at = regs::DESCRIPTORS_AT + launch * regs::DESCRIPTOR_BYTES;
+    let place = place_of(launch);
+    let bank_at = place * regs::BANK_BYTES;
+    let descriptor_at = regs::DESCRIPTORS_AT + place * regs::DESCRIPTOR_BYTES;
     let descriptor = descriptor(asked, code, regs::BANKS_PLACE + bank_at as u64)?;
     let bank = bank(asked)?;
-    let mark = regs::LAUNCH_MARK_AT + launch * regs::LAUNCH_MARK_BYTES;
+    let mark = regs::LAUNCH_MARK_AT + place * regs::LAUNCH_MARK_BYTES;
     let words = launch_commands::words(
         regs::DESCRIPTORS_PLACE + descriptor_at as u64,
         regs::MARKS_PLACE + mark as u64,
         asked.number,
     )
     .ok_or("a descriptor at a place that no command can say")?;
-    let commands_at = regs::LAUNCH_COMMANDS_AT + launch * regs::LAUNCH_COMMANDS_BYTES;
+    let commands_at = regs::LAUNCH_COMMANDS_AT + place * regs::LAUNCH_COMMANDS_BYTES;
     let entry = [
         // Far below 4 GiB, so the second word has only the length.
         (regs::COMMANDS_PLACE + commands_at as u64) as u32,
         (words.len() as u32) << regs::RING_WORDS_SHIFT,
     ];
-    let entry_at = (regs::LAUNCH_ENTRY + launch) * 8;
-    let copy = launch * COPY;
+    let entry_at = entry_of(launch) * 8;
+    let copy = place * COPY;
     let ends = [
         (&*ring, entry_at + 8),
         (&*commands, commands_at + regs::LAUNCH_COMMANDS_BYTES),
+        (&*marks, mark + regs::LAUNCH_MARK_BYTES),
     ];
     if ends.iter().any(|(piece, end)| *end as u64 > piece.length()) {
         return Err("the channel has no place for this launch");
@@ -339,6 +353,11 @@ pub(super) fn write(
         }
         Ok::<_, &str>(())
     };
+    if launch != place {
+        // The mark that the place's last launch has left. A new place is not
+        // cleared, so that a mark in there is found.
+        put(marks, mark, &[0; regs::LAUNCH_MARK_BYTES / 4])?;
+    }
     put(copies, copy, &descriptor.0)?;
     put(copies, copy + regs::DESCRIPTOR_BYTES, &bank)?;
     put(banks, bank_at, &bank)?;
