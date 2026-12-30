@@ -58,7 +58,7 @@ impl Speed {
 }
 
 /// Two back ends with the same weights should not differ by more in any logit of
-/// Granite 4.0 350M. Its usual answer came to 0.00007 on the PC, and one product
+/// Granite 4.0 350M. Its usual answer came to 0.00008 at most, and one product
 /// of zeros in the prompt to 0.0028 at least.
 pub const USUAL_DISTANCE: f32 = 0.001;
 

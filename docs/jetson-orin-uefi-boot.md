@@ -1620,7 +1620,8 @@ A stick of 1 GB or more. Everything that must be on it, and nothing else:
 | `model/config.json`, `model/tokenizer.json`, `model/model.safetensors`, `model/SHA256SUMS` | `scripts/make-model-dir.py 350m build/model`, 712 MB |
 
 **No** `gpu/matrix.txt`, `gpu/copy.txt`, `gpu/launch.txt`, `gpu/probe.txt`, and **no**
-`model/prompt.txt`: with another question there is no step 10.
+`model/prompt.txt`: with another question there is no step 10. **A copy of the model
+from an earlier visit may have one.**
 
 ```bash
 just build-kernel-uefi-gpu-llm
@@ -1638,7 +1639,8 @@ sync && umount "$STICK"
 
 ### The boot
 
-**Ten seconds without power,** then stick in, log running, plug in. Reading the model
+**Ten seconds without power,** then stick in, log running, plug in. From leaving UEFI
+to `CUT THE POWER NOW` it takes about 3 minutes, two of them for the watch. Reading the model
 takes about 8 seconds. Before `Calling ExitBootServices` there must be all of these:
 
 - `Model in memory: 3 files`
@@ -1666,7 +1668,7 @@ Then, with the times to expect:
 | `No GPU step is done: …` | The copy is not right. The GPU was left alone and the board runs on. Cut the power and bring back the log |
 | `GPU power-up in 20 s …` | The last moment to stop without a consequence |
 | Steps 1 to 9 as on their sheets | About 28 s with the countdown |
-| `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. **Note it if it is above 100000 us** |
+| `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. 10752 us in case 3 of step 9 |
 | `[gpu]  GPU step 9 of 10 done. Its channel stays for step 10 …`, `GPU step 10: the model answers …` | It begins |
 | `>> [gpu]  ring the doorbell for all products of one token …` | 5 to 12 seconds: the CPU works out each product again |
 | `[gpu]  the first token's products: 169 of 169 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 169 …` | **Note both numbers.** 169 are expected |
@@ -1675,9 +1677,9 @@ Then, with the times to expect:
 | `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
 | `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
 | `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure |
-| `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** About 0.00005 to 0.00007 each on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
+| `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** 0.00004 to 0.00008 each in QEMU and on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
-| `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be below 87000. A NOTE behind the first one is no failure |
+| `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be some thousands, and below 87000. A NOTE behind the first one is no failure |
 | `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, and 169 in 184 for the token compared before …` | **Passed** |
 | `[gpu]  NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, 169 of 169 have the CPU's bits. No logit of the answer is further than 0.0000… from the CPU's` | **As good as it gets.** Both numbers belong to the result |
 | `[gpu]  NOTE: PRODUCTS WITH OTHER BITS …`, `[gpu]  NOTE: A LOGIT FURTHER THAN 0.001000 …` | Passed, but **no further boot** until somebody has explained it |
