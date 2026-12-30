@@ -97,6 +97,9 @@ const DIRECTORIES: [u32; 4] = [
     regs::LAST_DIRECTORY_SHIFT,
 ];
 
+/// How much of the GPU's addresses one table of pages shows.
+const TABLE_SHOWS: u64 = 1 << regs::LAST_DIRECTORY_SHIFT;
+
 const fn overlap(a: u64, a_length: u64, b: u64, b_length: u64) -> bool {
     a < b + b_length && b < a + a_length
 }
@@ -157,6 +160,18 @@ impl Tables {
     /// If the tables run out of memory halfway, what was written stays, and
     /// the check afterwards refuses these tables.
     pub fn map(&mut self, piece: &Piece, place: u64, rights: Rights) -> Result<(), &'static str> {
+        self.map_long(piece, place, rights, || ())
+    }
+
+    /// The same for a piece whose tables take a while: `between` is called after
+    /// each table, which is one for 2 MiB.
+    pub fn map_long(
+        &mut self,
+        piece: &Piece,
+        place: u64,
+        rights: Rights,
+        mut between: impl FnMut(),
+    ) -> Result<(), &'static str> {
         let (address, length) = (piece.address(), piece.length());
         if !place.is_multiple_of(PAGE) {
             return Err("the GPU's address is not that of a page");
@@ -193,8 +208,20 @@ impl Tables {
         if self.count == MOST {
             return Err("too many pieces for one set of tables");
         }
-        for offset in (0..length).step_by(PAGE as usize) {
-            self.map_page(place + offset, page_entry(address + offset, rights))?;
+        let mut offset = 0;
+        while offset < length {
+            let table = self.table_of(place + offset)?;
+            let first = (place + offset) % TABLE_SHOWS;
+            let last = (first + length - offset).min(TABLE_SHOWS);
+            for page in (first..last).step_by(PAGE as usize) {
+                let entry = page_entry(address + offset, rights);
+                self.write(
+                    table + (page >> regs::PAGE_SHIFT) * regs::ENTRY_BYTES,
+                    entry,
+                );
+                offset += PAGE;
+            }
+            between();
         }
         self.mappings[self.count] = Mapping {
             place,
@@ -206,7 +233,9 @@ impl Tables {
         Ok(())
     }
 
-    fn map_page(&mut self, place: u64, entry: u64) -> Result<(), &'static str> {
+    /// The table with the page at `place`. New ones on the way there if there
+    /// are none.
+    fn table_of(&mut self, place: u64) -> Result<u64, &'static str> {
         let mut table = 0;
         // The root's part of the address ends where the address ends.
         let mut end = regs::PLACE_BITS;
@@ -215,9 +244,7 @@ impl Tables {
             table = self.table_below(table, number, shift == regs::LAST_DIRECTORY_SHIFT)?;
             end = shift;
         }
-        let number = (place % (1 << end)) >> regs::PAGE_SHIFT;
-        self.write(table + number * regs::ENTRY_BYTES, entry);
-        Ok(())
+        Ok(table)
     }
 
     /// Where the table is that an entry leads to. A new one if there is none.

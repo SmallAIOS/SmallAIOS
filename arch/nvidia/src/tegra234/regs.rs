@@ -774,6 +774,11 @@ smallaios_kernel::sourced! {
     PRODUCTS_PLACE: u64 = 0x1010_0000;
     PRODUCT_PAGES: u64 = 20;
     MATRIX_TABLE_PAGES: u64 = 7;
+    /// Case 3 of step 9: the window with weights in high memory, as large as all
+    /// of Granite's matrices, and the pages that the tables need for it.
+    WINDOW_PLACE: u64 = 0x4000_0000;
+    WINDOW_PAGES: u64 = 172_800;
+    WINDOW_TABLE_PAGES: u64 = 340;
     /// The numbers of step 9, made of random bits. Of four BF16 in a word: which
     /// bits stay, and what is added, so that the exponents are 118 to 125. Of an
     /// input the same for exponents of 126 and 127.

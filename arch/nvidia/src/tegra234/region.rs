@@ -103,7 +103,7 @@ pub struct OnePmuStart(());
 pub struct OneChannel(());
 
 /// A part of the region that belongs to one use. Or memory above it, which the
-/// GPU may only read: see [`High`].
+/// GPU may only read: see [`High`] and [`Window`].
 #[derive(Debug)]
 pub struct Piece {
     address: u64,
@@ -479,6 +479,92 @@ impl High {
     }
 }
 
+/// Bytes of the window with weights, and what to ask UEFI for: guard, weights,
+/// guard.
+pub const WINDOW: u64 = regs::WINDOW_PAGES * PAGE;
+pub const WINDOW_ASK: u64 = HIGH_GUARD + WINDOW + HIGH_GUARD;
+
+/// Memory above the region's limit for the weights of a model, which is far
+/// larger than the region. As with [`High`] the GPU's page tables may show it
+/// read-only and in no other way, and there is a guard on each side.
+#[derive(Debug)]
+pub struct Window {
+    start: u64,
+    length: u64,
+    weights: Option<Piece>,
+}
+
+impl Window {
+    /// Whether [`Window::new`] would accept this memory. Touches nothing. A test
+    /// may have less than [`WINDOW_ASK`].
+    pub fn check(start: u64, length: u64) -> Result<(), &'static str> {
+        if !start.is_multiple_of(PAGE) || !length.is_multiple_of(PAGE) {
+            return Err("the window's memory is not whole pages");
+        }
+        if length <= 2 * HIGH_GUARD {
+            return Err("the window's memory is too small");
+        }
+        if length > WINDOW_ASK {
+            return Err("the window's memory is too large");
+        }
+        if start < regs::REGION_BELOW {
+            return Err("the window's memory is not high");
+        }
+        let end = start.checked_add(length);
+        if end.is_none_or(|end| end > 1 << regs::MEMORY_BITS) {
+            return Err("the window's memory lies too high for an entry");
+        }
+        Ok(())
+    }
+
+    /// Set it up: the guards. The weights' memory holds whatever was there. On
+    /// an error nothing was written.
+    ///
+    /// # Safety
+    /// As for [`Region::new`].
+    pub unsafe fn new(start: u64, length: u64) -> Result<Self, &'static str> {
+        Self::check(start, length)?;
+        let window = Self {
+            start,
+            length,
+            weights: Some(Piece {
+                address: start + HIGH_GUARD,
+                length: length - 2 * HIGH_GUARD,
+                read_only: true,
+            }),
+        };
+        for guard in window.guards() {
+            for address in (guard.start..guard.start + guard.length).step_by(8) {
+                // SAFETY: inside the memory the caller gives us, aligned.
+                unsafe { (address as *mut u64).write_volatile(pattern(address)) };
+            }
+        }
+        Ok(window)
+    }
+
+    pub fn guards(&self) -> [Ours; 2] {
+        [self.start, self.start + self.length - HIGH_GUARD].map(|start| Ours {
+            start,
+            length: HIGH_GUARD,
+        })
+    }
+
+    /// First byte, and first byte after it, guards included.
+    pub const fn span(&self) -> (u64, u64) {
+        (self.start, self.start + self.length)
+    }
+
+    /// The first changed byte in a guard, as [`Region::first_change`].
+    pub fn first_change(&self) -> Option<u64> {
+        self.guards().iter().find_map(changed)
+    }
+
+    /// The memory for the weights, for the first caller.
+    pub(super) const fn take_weights(&mut self) -> Option<Piece> {
+        self.weights.take()
+    }
+}
+
 /// The first byte of a guard that is not as [`pattern`] says.
 fn changed(guard: &Ours) -> Option<u64> {
     (guard.start..guard.start + guard.length)
@@ -506,6 +592,7 @@ const _: () = {
     let () = <OnePmuStart as Single<_>>::YES;
     let () = <OneChannel as Single<_>>::YES;
     let () = <High as Single<_>>::YES;
+    let () = <Window as Single<_>>::YES;
     assert!(!core::mem::needs_drop::<Region>() && !core::mem::needs_drop::<Piece>());
 };
 
@@ -515,6 +602,16 @@ pub(super) mod tests {
     use alloc::{vec, vec::Vec};
 
     const FREE: u64 = 0x8000_0000;
+
+    /// Any memory, for what somebody claims.
+    pub const fn memory_at(start: u64, length: u64) -> Ours {
+        Ours { start, length }
+    }
+
+    /// The same memory once more, which no driver can have.
+    pub const fn twin(piece: &Piece) -> Piece {
+        Piece { ..*piece }
+    }
 
     /// A region in this process's memory, which lies above the limit. The
     /// memory lives as long as the second value.
@@ -640,6 +737,81 @@ pub(super) mod tests {
                 return unsafe { High::new(got, HIGH_ASK) }.unwrap();
             }
         }
+    }
+
+    /// The same for the window, for so many bytes of weights. Nobody has touched
+    /// them, so they need no real memory yet.
+    #[cfg(unix)]
+    pub fn window(bytes: u64) -> Window {
+        use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(0x8_0000_0000);
+        let length = bytes + 2 * HIGH_GUARD;
+        loop {
+            let got = map(NEXT.fetch_add(length, Relaxed), length);
+            if Window::check(got, length).is_ok() {
+                // SAFETY: mapped just now, and nobody else has it.
+                return unsafe { Window::new(got, length) }.unwrap();
+            }
+        }
+    }
+
+    /// Give memory of [`map`] back.
+    #[cfg(unix)]
+    pub fn unmap(start: u64, length: u64) {
+        use core::ffi::{c_int, c_void};
+        extern "C" {
+            fn munmap(at: *mut c_void, length: usize) -> c_int;
+        }
+        // SAFETY: the callers have mapped it, and nobody uses it any more.
+        assert_eq!(unsafe { munmap(start as *mut c_void, length as usize) }, 0);
+    }
+
+    #[test]
+    fn the_window_must_be_high_and_fit() {
+        const TOP: u64 = 1 << 37;
+        const ASK: u64 = WINDOW_ASK;
+        // 675 MiB: 45 matrices of 7680 rows, 1024 columns and 2 bytes.
+        assert_eq!(ASK, 45 * 7680 * 1024 * 2 + (128 << 10));
+        for (start, length, good) in [
+            (0x2_8000_0000, ASK, true),
+            // Where UEFI has put a model of that size.
+            (0x4_338c_2000, ASK, true),
+            (TOP - ASK, ASK, true),
+            (0x4_338c_2000, (128 << 10) + PAGE, true),
+            (0x4_338c_2000, 128 << 10, false),
+            (0x4_338c_2000, 0, false),
+            (0x4_338c_2000, ASK + PAGE, false),
+            (0x4_338c_2000, ASK - 8, false),
+            (0x4_338c_2800, ASK, false),
+            (0x2_7fff_f000, ASK, false),
+            (0x8000_0000, ASK, false),
+            (TOP - ASK + PAGE, ASK, false),
+            (u64::MAX - PAGE + 1, PAGE * 40, false),
+        ] {
+            let checked = Window::check(start, length);
+            assert_eq!(checked.is_ok(), good, "{start:#x} {length:#x}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_window_has_guards_and_its_weights_once() {
+        let mut window = window(3 << 20);
+        let (start, end) = window.span();
+        assert_eq!(end - start, (3 << 20) + (128 << 10));
+        assert_eq!(window.first_change(), None);
+        let weights = window.take_weights().unwrap();
+        assert_eq!(weights.address(), start + (64 << 10));
+        assert_eq!(weights.length(), 3 << 20);
+        assert!(weights.is_read_only() && window.take_weights().is_none());
+        for at in [start, start + (64 << 10) - 1, end - (64 << 10), end - 1] {
+            // SAFETY: a guard of this test's own memory.
+            unsafe { *(at as *mut u8) ^= 0x10 };
+            assert_eq!(window.first_change(), Some(at));
+            // SAFETY: the same.
+            unsafe { *(at as *mut u8) ^= 0x10 };
+        }
+        unmap(start, end - start);
     }
 
     /// Memory of this process below the limit, where the real region lies, so

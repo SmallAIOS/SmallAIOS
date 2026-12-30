@@ -91,16 +91,22 @@ const IMAGE: u64 = 135_266_304;
 const ATTRIBUTES: u64 = 136_314_880;
 const TARGETS: u64 = 138_412_032;
 const ACCESS_MAP: u64 = 139_460_608;
-/// Between these step 8 may have its memory.
+/// Between these steps 8 and 9 may have their memory.
 const WORK: Range<u64> = 268_435_456..536_870_912;
+/// And between these the window with weights, which the GPU may only read: 45
+/// matrices of 7680 rows, 1024 columns and 2 bytes, from 1 GiB on.
+const WINDOW: Range<u64> = 1_073_741_824..1_781_530_624;
+/// Where the window may lie in memory: above 10 GiB, below 128 GiB.
+const HIGH: Range<u64> = 10_737_418_240..137_438_953_472;
 
 /// Bytes of the image's own head.
 const HEAD: usize = 768;
 /// How many patches there are.
 const COUNT: usize = 34;
-/// Where in ring, commands and marks the launches of step 8 begin, and the
-/// bytes of one.
-const LAUNCHES: [(usize, usize); 3] = [(16, 8), (1024, 128), (128, 64)];
+/// Where in ring, commands and marks the launches of step 8 begin, the bytes of
+/// one, and how many there is room for. In the ring that is one round, which
+/// ends with the two entries of the channel's own.
+const LAUNCHES: [(usize, usize, usize); 3] = [(16, 8, 510), (1024, 128, 248), (128, 64, 248)];
 
 /// Memory of step 8, which the channel's tables show as well.
 #[derive(Debug, Clone, Copy)]
@@ -365,8 +371,14 @@ impl All {
                 want((COMMANDS, pieces.commands.memory(), rights(false, false)))?;
                 want((MARKS, pieces.marks.memory(), rights(true, false)))?;
                 for work in work {
-                    let end = work.place.checked_add(work.memory.length());
-                    if work.place < WORK.start || end.is_none_or(|end| end > WORK.end) {
+                    let is_in = |range: &Range<u64>, start: u64| {
+                        let end = start.checked_add(work.memory.length());
+                        start >= range.start && end.is_some_and(|end| end <= range.end)
+                    };
+                    let is_window = is_in(&WINDOW, work.place)
+                        && is_in(&HIGH, work.memory.start())
+                        && !work.write;
+                    if !is_in(&WORK, work.place) && !is_window {
                         return Err(Wrong::Shown(work.place));
                     }
                     want((work.place, work.memory, rights(work.write, false)))?;
@@ -560,7 +572,7 @@ impl All {
         };
         // The launches of step 8 are the business of `launch_walk.rs`.
         let [ring_rest, commands_rest, marks_rest] =
-            LAUNCHES.map(|(first, bytes)| (first, first + launches * bytes));
+            LAUNCHES.map(|(first, bytes, most)| (first, first + launches.min(most) * bytes));
 
         let [first, second] = self.numbers;
         if first == 0 || second == 0 || first == second {
@@ -599,7 +611,10 @@ impl All {
         for (entry, (start, count, wanted)) in lists.into_iter().enumerate() {
             let at = entry * 8;
             let place = COMMANDS as u32 + start as u32;
-            if ring.word(at) != Some(place) || ring.word(at + 4) != Some(count * 1024) {
+            // The ring goes round: launches 511 and 512 get these two entries.
+            let is_there = launches <= 510 + entry;
+            if is_there && (ring.word(at) != Some(place) || ring.word(at + 4) != Some(count * 1024))
+            {
                 return Err(Wrong::Byte(NAMES[4], at));
             }
             zero(&pieces.commands, NAMES[5], free..start)?;
@@ -1001,7 +1016,7 @@ impl CheckedChannel {
             tables: channel,
             ring: &mut pieces.ring,
             commands: &mut pieces.commands,
-            marks: &pieces.marks,
+            marks: &mut pieces.marks,
             data,
         }
     }

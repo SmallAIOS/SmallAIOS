@@ -10,7 +10,7 @@ use alloc::{collections::BTreeMap, format, string::ToString, vec::Vec};
 
 use super::page_tables::{directory_entry, page_entry, Rights, Tables, MOST};
 use super::page_walk::{compare, Checked, Run, Wrong};
-use super::region::{tests::lend, Piece, Region, PAGE};
+use super::region::{tests::lend, tests::unmap, tests::window, Piece, Region, PAGE, WINDOW};
 
 const READ: Rights = Rights::READ;
 const WRITE: Rights = Rights::READ_WRITE;
@@ -593,5 +593,61 @@ fn too_many_tables_are_refused() {
         let tables = Tables::new(pages(&mut region, 513));
         let wrong = verdict(&tables).unwrap_err();
         assert_eq!(wrong.what, "more tables than can be looked at");
+    });
+}
+
+/// All 675 MiB: as many tables as the plan has counted, each byte where it
+/// belongs, and somebody can look after other things after each 2 MiB.
+#[test]
+fn the_whole_window_has_its_tables() {
+    use std::time::Instant;
+    const START: u64 = 0x4000_0000;
+    lend(|mut region| {
+        let mut window = window(WINDOW);
+        let (start, end) = window.span();
+        let weights = window.take_weights().unwrap();
+        // Root and two directories above, then what the constant says.
+        let count = 3 + super::regs::WINDOW_TABLE_PAGES;
+        let mut tables = Tables::new(pages(&mut region, count));
+        let refused = tables.map(&weights, START, WRITE);
+        assert_eq!(refused, Err("the GPU may never write to this memory"));
+        let mut last = Instant::now();
+        let (mut calls, mut longest) = (0, 0);
+        let mut between = || {
+            calls += 1;
+            longest = longest.max(last.elapsed().as_micros());
+            last = Instant::now();
+        };
+        let mapped = tables.map_long(&weights, START, READ, &mut between);
+        assert_eq!(mapped, Ok(()));
+        let last_page = tables.memory().address() + (count - 1) * PAGE;
+        assert_ne!(peek(last_page), 0, "a page too many");
+        let begun = Instant::now();
+        let checked = Checked::new_long(tables, |_| {}, between).unwrap();
+        let took = begun.elapsed();
+        assert_eq!(calls, 2 * 338);
+        let mut runs = Vec::new();
+        let begun = Instant::now();
+        checked.list(|run| runs.push(run)).unwrap();
+        std::println!(
+            "check {took:?}, list {:?}, longest between {longest} us",
+            begun.elapsed()
+        );
+        let whole = Run {
+            place: START,
+            memory: start + (64 << 10),
+            length: 45 * 7680 * 1024 * 2,
+            rights: READ,
+        };
+        assert_eq!(runs, [whole]);
+        assert_eq!(START + whole.length, 0x6a30_0000);
+        unmap(start, end - start);
+        // One page less is too little.
+        let mut window = super::region::tests::window(WINDOW);
+        let (start, end) = window.span();
+        let mut tables = Tables::new(pages(&mut region, count - 1));
+        let mapped = tables.map(&window.take_weights().unwrap(), START, READ);
+        assert_eq!(mapped, Err("no memory left for the tables"));
+        unmap(start, end - start);
     });
 }

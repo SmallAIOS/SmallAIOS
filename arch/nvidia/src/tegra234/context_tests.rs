@@ -18,7 +18,8 @@ use super::image_tests::{invented, usual};
 use super::launch::{self, Argument, Asked};
 use super::launch_walk::Idle;
 use super::page_tables::{Rights, Tables};
-use super::region::{tests::lend, Ours, Region, PAGE, SIZE};
+use super::region::tests::{lend, memory_at, unmap, window};
+use super::region::{Ours, Region, PAGE, SIZE};
 use super::regs::{self, Register};
 
 /// What our board said in step 5.
@@ -1173,4 +1174,86 @@ fn no_page_covers_the_windows() {
         }
         assert!(map(0x1_0000_0000, 1).is_ok());
     });
+}
+
+/// The window with weights: high memory, from 1 GiB on for the GPU, and only to
+/// be read. Everything else is refused before FECS or the host knows the
+/// tables.
+#[test]
+fn the_window_is_high_read_only_and_in_its_place() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Slip {
+        None,
+        /// The GPU's address, for the tables and for what is said of them.
+        Place(u64),
+        /// Memory of the region.
+        Low,
+        /// They say other things than the tables show.
+        SaysWritable,
+        SaysPlace(u64),
+        SaysLonger,
+        SaysNothing,
+    }
+    const START: u64 = 0x4000_0000;
+    const BYTES: u64 = 3 << 20;
+    const END: u64 = 0x6a30_0000;
+    let shown = |place| Err(Wrong::Shown(place));
+    for (slip, verdict) in [
+        (Slip::None, Ok(())),
+        (Slip::Place(END - BYTES), Ok(())),
+        (Slip::Place(END - BYTES + PAGE), shown(END - BYTES + PAGE)),
+        (Slip::Place(END), shown(END)),
+        (Slip::Place(START - PAGE), shown(START - PAGE)),
+        (Slip::Place(0x2000_0000), shown(0x2000_0000)),
+        (Slip::Low, shown(START)),
+        (Slip::SaysWritable, shown(START)),
+        (Slip::SaysPlace(START + PAGE), shown(START)),
+        (Slip::SaysLonger, shown(START)),
+        (Slip::SaysNothing, shown(START)),
+    ] {
+        lend(|mut region| {
+            let parts = ours();
+            let more = Wanted {
+                more_pages: 6,
+                ..wanted(&parts)
+            };
+            let mut built = build(&mut region, more).unwrap();
+            let mut high = window(BYTES);
+            let (start, end) = high.span();
+            let weights = match slip {
+                Slip::Low => region.take(BYTES, PAGE).unwrap(),
+                _ => high.take_weights().unwrap(),
+            };
+            let place = match slip {
+                Slip::Place(place) => place,
+                _ => START,
+            };
+            built.channel.map(&weights, place, Rights::READ).unwrap();
+            let longer = memory_at(weights.address(), BYTES + PAGE);
+            let work = [Work {
+                memory: if slip == Slip::SaysLonger {
+                    longer
+                } else {
+                    weights.memory()
+                },
+                place: match slip {
+                    Slip::SaysPlace(other) => other,
+                    _ => place,
+                },
+                write: slip == Slip::SaysWritable,
+            }];
+            let outside = Outside {
+                inside: inside(&region),
+                before: &[],
+                work: if slip == Slip::SaysNothing {
+                    &[]
+                } else {
+                    &work
+                },
+            };
+            let checked = CheckedContext::check(built, &parts, outside, no_clean);
+            assert_eq!(checked.map(drop), verdict, "{slip:?}");
+            unmap(start, end - start);
+        });
+    }
 }

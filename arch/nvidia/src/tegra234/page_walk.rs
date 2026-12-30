@@ -88,10 +88,20 @@ impl Checked {
     /// Look at finished tables. `clean` must clean and invalidate, so that
     /// this sees what the GPU will.
     pub fn new(tables: Tables, clean: impl FnOnce(Ours)) -> Result<Self, Wrong> {
+        Self::new_long(tables, clean, || ())
+    }
+
+    /// The same for tables that take a while: `between` is called after each
+    /// 2 MiB of what they show.
+    pub fn new_long(
+        tables: Tables,
+        clean: impl FnOnce(Ours),
+        mut between: impl FnMut(),
+    ) -> Result<Self, Wrong> {
         clean(tables.memory().memory());
         let checked = Self { tables };
         let wanted = checked.tables.mappings();
-        compare(checked.view(), checked.address(), wanted)?;
+        compare_long(checked.view(), checked.address(), wanted, &mut between)?;
         Ok(checked)
     }
 
@@ -133,9 +143,22 @@ impl Checked {
 }
 
 /// Walk, and compare each page with what was asked for.
+#[cfg(test)]
 pub(super) fn compare(tables: View<'_>, start: u64, wanted: &[Mapping]) -> Result<(), Wrong> {
+    compare_long(tables, start, wanted, &mut || ())
+}
+
+fn compare_long(
+    tables: View<'_>,
+    start: u64,
+    wanted: &[Mapping],
+    between: &mut impl FnMut(),
+) -> Result<(), Wrong> {
     let mut found = [0; MOST];
     walk(tables, start, |page| {
+        if page.place.is_multiple_of(2 << 20) {
+            between();
+        }
         let of = wanted
             .iter()
             .zip(&mut found)
