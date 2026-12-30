@@ -543,6 +543,18 @@ The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 cl
 
 *Alternative:* real weights at once. 705 MB must then be read, checked and rearranged in the same image, and a failure has more possible causes.
 
+**On the board, case 1,** 2026-12-30, image `3522ca01…`, commit d081618, from a cold start, passed at the first try: 41 of 41 products right, and every bit the CPU's in all 41.
+
+| Shape | Mean time | GB/s of weights in the mean |
+|---|---|---|
+| 256x1024 | 270 to 275 us | 1.9 |
+| 1024x1024 | 451 us | 4.65 |
+| 1024x2048 | 843 us | 4.97 |
+| 4096x1024 | 1583 us | 5.29 |
+| 6272x1024 | 2392 to 2397 us, 2408 us at most | 5.35 to 5.37 |
+
+So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 MHz, and that rate did not move under this load. Each launch took 359 to 530 us beside the kernel's time. The CPU's answers took 347 ms, with at most 1.6 ms between two looks after the PMU. The channel was off after 220 us. 120 s of watch were quiet, 37.5 °C at most.
+
 ### 25. Launches use memory again, and weights get a window of their own
 
 **As built,** on the PC and in QEMU; not on a board yet. Step 10 is to use both as they are. Both are chosen by `\gpu\matrix.txt`. Without it case 1 of step 9 does the same as before they were built: all events of a run in the full sizes, addresses and lines included, were compared once with those of the commit before.

@@ -1440,10 +1440,10 @@ serial log.
 For step 9 of OpenSpec `orin-ga10b-compute-v1`. After the 201 launches of step 8,
 on the same channel, the kernel multiplies matrices of Granite's sizes with
 vectors, 41 times, and compares every result with its own. The numbers are made
-up; no model is needed. **It has not run on a board yet.** In QEMU it ran with at
+up; no model is needed. **Case 1 passed on an Orin NX on 2026-12-30; cases 2 and 3
+have not run on a board yet.** In QEMU it ran with at
 most 512 rows. The full sizes, up to 6272 rows in 49 blocks, have run in the
-simulator of the tests and on the PC's GPU, which is another chip. So this visit
-is their first run on the Orin's.
+simulator of the tests and on the PC's GPU, which is another chip.
 
 **There are three cases,** one in a boot, each from a cold start. This sheet is
 about case 1. Cases 2 and 3 are at its end, and may come only after it has passed.
