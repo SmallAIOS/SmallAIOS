@@ -563,6 +563,11 @@ pub fn run() {
         used.div_ceil(1024),
         STACK.size() / 1024
     );
+    say_highest_temperature();
+}
+
+/// Since the last work on a stack of its own began.
+pub(crate) fn say_highest_temperature() {
     match HOTTEST.load(Relaxed) {
         i32::MIN => uart::puts("[llm]  Highest temperature: not known\n"),
         value => {

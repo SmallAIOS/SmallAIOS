@@ -1196,7 +1196,7 @@ if [ -n "$with_model" ]; then
         "${next}ring the doorbell for the answer")
     answer_done=("^.llm.  End of the GPU's answer: MaxTokens" "^.llm.  GPU answer tokens: $tokens"
         'GPU for all matrix products, CPU for the rest: prompt 46 tokens in [0-9]+ ms, .* answer 7 steps in' 'the model used [0-9]+ KiB of its stack'
-        'the channel is off after' 'it has read 497 entries of its ring' 'the weights in high memory are as they were written'
+        'Highest temperature: 40.2 C' 'the channel is off after' 'it has read 497 entries of its ring' 'the weights in high memory are as they were written'
         'code, constants, inputs and results are as they must be' 'one token, compared: .* in 15 launches' 'the answer: .* in 750 launches'
         'us between two looks after the PMU'
         'THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 750 products in 750 launches for the answer, and 15 in 15 for the token compared before. Error words not seen: 0'

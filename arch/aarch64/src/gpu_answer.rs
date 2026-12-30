@@ -122,6 +122,7 @@ impl Model for Answering {
                 "the model used {} KiB of its stack",
                 used.div_ceil(1024)
             ));
+            llm::say_highest_temperature();
         }
         result
     }
