@@ -132,7 +132,7 @@ impl Numbers {
     fn four(self, shape: Shape, row: usize, col: usize) -> [f32; 4] {
         let panel = row / PANEL * (shape.cols as usize / 4) * PANEL;
         let word = self.word(panel + col / 4 * PANEL + row % PANEL);
-        [0, 16, 32, 48].map(|shift| f32::from_bits((word >> shift) as u32 % (1 << 16) << 16))
+        [0, 16, 32, 48].map(|shift| f32::from_bits((word >> shift) as u16 as u32 * (1 << 16)))
     }
 }
 
