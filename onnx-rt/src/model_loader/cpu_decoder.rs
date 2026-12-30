@@ -61,6 +61,7 @@ use super::granite::{
     build_granite_graph_watched, past_key_name, past_value_name, present_key_name,
     present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
+use super::panels::{PanelError, PanelLayout};
 use super::products::MatrixProduct;
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
@@ -302,6 +303,28 @@ impl CpuDecoderSession {
             session: self,
             products,
         }
+    }
+
+    /// The weights as they are stored.
+    pub fn weights(&self) -> &dyn WeightSource {
+        self.weights.as_ref()
+    }
+
+    /// The weight matrices that activations are multiplied with, in the order
+    /// in which a token needs them.
+    pub fn projections(&self) -> impl Iterator<Item = &str> {
+        let graph = &self.graph.graph;
+        let nodes = graph.topological_order.iter();
+        nodes
+            .map(|&index| &graph.nodes[index.index()])
+            .filter(|node| node.op_type == "Gemm")
+            .filter_map(|node| node.inputs.get(1).map(String::as_str))
+            .filter(|name| self.external(name).is_some())
+    }
+
+    /// A place for each of [`Self::projections`] in one copy for the GPU.
+    pub fn panel_layout(&self) -> Result<PanelLayout, PanelError> {
+        PanelLayout::new(self.projections(), self.weights())
     }
 
     fn cpu(&self) -> CpuProducts {
@@ -755,12 +778,12 @@ fn gather_rows(table: &TensorView<'_>, ids: &Tensor) -> Result<Tensor, String> {
 
 /// Computes the outputs of `count` weight rows from the first one on, for every
 /// input row, into a buffer laid out `[input row][weight row]`.
-type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
+pub(super) type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
 
 /// Split the weight rows across threads; each fills a private buffer that is
 /// then interleaved back into row order.
 #[cfg(feature = "std")]
-fn fill_in_parallel(
+pub(super) fn fill_in_parallel(
     out: &mut [f32],
     rows: usize,
     out_width: usize,
@@ -795,7 +818,7 @@ fn fill_in_parallel(
 
 /// One core only, until there are others to hand rows to.
 #[cfg(not(feature = "std"))]
-fn fill_in_parallel(
+pub(super) fn fill_in_parallel(
     out: &mut [f32],
     _rows: usize,
     out_width: usize,
@@ -889,6 +912,8 @@ fn linear(
 #[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::granite::tests::{fixture, fixture_dir};
+    use super::super::panels::{HostKernel, PanelProducts};
+    use super::super::products::Checked;
     use super::*;
     use crate::llm::json::Json;
     use crate::llm::{
@@ -1541,6 +1566,53 @@ mod tests {
             chat.get("generated_text").unwrap().as_str().unwrap()
         );
         assert_eq!(output.finish_reason, FinishReason::MaxTokens);
+    }
+
+    /// The tiny model's weights in panels.
+    fn panels(s: &CpuDecoderSession) -> (PanelLayout, Vec<u8>) {
+        let layout = s.panel_layout().unwrap();
+        let mut copy = vec![0xa5; layout.bytes()];
+        layout.fill(s.weights(), &mut copy, &mut || true).unwrap();
+        layout.check(s.weights(), &copy, &mut || true).unwrap();
+        (layout, copy)
+    }
+
+    #[test]
+    fn every_product_goes_through_the_other_back_end() {
+        let reference = reference();
+        let chat = reference.get("chat").unwrap();
+        let prompt = ids(chat.get("prompt_ids").unwrap());
+        let expected = ids(chat.get("generated_ids").unwrap());
+
+        let mut cpu = session();
+        let names: Vec<_> = cpu.projections().map(str::to_string).collect();
+        // In this model the two ways into the MLP are apart.
+        assert_eq!(names.len(), 2 * 7 + 1);
+        assert_eq!(names[14], "model.embed_tokens.weight");
+        let (layout, copy) = panels(&cpu);
+        assert_eq!(layout.matrices(), names.len());
+
+        let mut session = session().with_prefill_chunk(5);
+        let mut products = Checked::new(
+            PanelProducts::new(&layout, HostKernel::new(&copy, 2)),
+            || Ok(()),
+        );
+        let mut through = session.through(&mut products);
+        let mut logits = through.prefill(&prompt).unwrap();
+        let mut on_cpu = cpu.prefill(&prompt).unwrap();
+        for &token in &expected {
+            assert!(max_abs_diff(&logits, &on_cpu) < 1e-4);
+            let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+            assert_eq!(best, Some(token as usize));
+            logits = through.step(token).unwrap();
+            on_cpu = cpu.step(token).unwrap();
+        }
+        // The head once for the prompt, and once for each step.
+        let vectors = prompt.len() * 14 + 1 + expected.len() * 15;
+        assert_eq!((products.count, products.equal), (vectors, vectors));
+        // The session's own products are as before.
+        assert_eq!(session.position(), cpu.position());
+        assert_eq!(session.step(3).unwrap().len(), session.vocab_size());
     }
 
     /// Fails at product `at`, with this error.

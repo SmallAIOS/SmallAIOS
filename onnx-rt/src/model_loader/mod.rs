@@ -22,6 +22,7 @@ pub mod gemma;
 pub mod granite;
 pub mod graph_builder;
 mod math;
+pub mod panels;
 pub mod products;
 pub mod safetensors;
 pub mod sharded;
