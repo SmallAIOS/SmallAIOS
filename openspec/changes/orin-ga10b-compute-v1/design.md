@@ -620,6 +620,8 @@ A token of the prompt other than the last needs no head: 168 launches. The refer
 
 **On the PC** (2026-12-30, `granite_checkpoint.rs`, ignored by default): with the stand-in and with `mv_panel` on the RTX A2000, on the real weights, the 8 tokens are the reference's. All 169 products of the first token have the CPU's bits in the kernel's order. The strongest logits after the prompt are within 0.00022 of the reference and all logits within 0.00007 of the session's own.
 
+**In QEMU, the real model once** (2026-12-30, by hand, with two numbers changed: the window in its full size, and hours instead of 60 s). The kernel read the 705 MB file, answered on the CPU, filled and checked 704,643,072 bytes, went through steps 1 to 9 and answered again with the stand-in for the GPU: 169 of 169 products with equal bits, the largest error 0.083 of the bound, 7,400 products in 7,520 launches, the reference's words, no logit further than 0.000046 from the CPU's. So size and place of file, window, heap and stacks go together. **It says nothing about the GPU:** the stand-in computes on the CPU, slowly, and QEMU has no caches. The tests in CI take the tiny model.
+
 **What is judged, and the value it passes with**
 
 | Condition | Limit | Known value |
@@ -665,7 +667,7 @@ In that worst matrix any one of 61 % of the columns could be missing without a s
 
 `mv_panel` takes one vector and reads the weights again for each token of a prompt; the CPU reads them once for 16. A kernel for several vectors is what makes the prompt faster, and the memory's rate what makes the steps faster. Both belong to step 12.
 
-**Order on the board.** (1) CPU's answer. (2) Copy filled, checked, cleaned to memory, all before GPU step 1. (3) Steps 1 to 8, and case 1 of step 9. (4) The first token's products, compared. (5) The reference answer, not compared, word by word on serial. (6) The channel off, then all memory, and the checksums of the whole window. (7) The watch. New on the board is that the GPU's results feed the next launch, and the image with the model in it; a boot with case 2 and one with case 3 must have passed before.
+**Order on the board.** (1) CPU's answer. (2) Copy filled, checked, cleaned to memory, all before GPU step 1. (3) Steps 1 to 8, and case 1 of step 9. (4) The first token's products, compared. (5) The reference answer, not compared, word by word on serial. (6) The channel off, then all memory, and the checksums of the whole window. (7) The watch. New on the board is that the GPU's results feed the next launch, the image with the model in it, and a channel that waits for the CPU for up to some seconds between launches, while the head's products are compared. In step 9 it waited 0.57 s; a boot with case 2 and one with case 3 must have passed before.
 
 **Case 1 of step 9 stays in front,** though it was not planned: 41 launches and about 1.5 seconds. If something is wrong with this image or this boot, then it shows with made-up numbers in the region, where we know every value, and not first with a model in the window. 201 + 41 launches come before the model's, and 7,704 are its own.
 
@@ -678,8 +680,8 @@ In that worst matrix any one of 61 % of the columns could be missing without a s
 | Window for the panels | directly below the model's file, about 0x409580000 to 0x4338c0000 | 675 MiB and 128 KiB, the model's part 672 MiB |
 | The model's file | about 0x4338c0000 to 0x45d900000 | 672 MiB |
 | Tokenizer, configuration, firmware, our kernels | above the file | 8 MiB |
-| Stack of the GPU steps | UEFI's, 128 KiB | 49 KiB used in QEMU, and the test's limit is 56 |
-| Stack of the model | in the heap | 1 MiB, about 30 KiB used in QEMU |
+| Stack of the GPU steps | UEFI's, 128 KiB | up to 50 KiB used in QEMU, and the test's limit is 56 |
+| Stack of the model | in the heap | 1 MiB, 35 KiB used in QEMU with the real model |
 
 UEFI gives the window the highest free place, so its address is a guess. The kernel refuses a window below 0x280000000, and one that leaves the heap too little, and then step 9 is the last one.
 
