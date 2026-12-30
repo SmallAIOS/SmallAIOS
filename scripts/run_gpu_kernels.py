@@ -6,7 +6,7 @@
 
 Usage: run_gpu_kernels.py [--ptxas FILE] [--driver LIBCUDA]
 
-Needs an NVIDIA GPU of generation sm_86, its driver, and ptxas. Builds the
+Needs an NVIDIA GPU of generation sm_86, its driver, ptxas and NumPy. Builds the
 kernels for sm_86 and compares every result bit by bit. That tests the source
 and the arithmetic. It tests neither the machine code for the Orin nor our own
 way to launch it.
@@ -24,6 +24,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import numpy as np
+
 import build_gpu_kernels as builder
 
 BLOCKS = (1, 7, 32, 33, 64, 256, 1024)
@@ -31,6 +33,10 @@ BLOCKS = (1, 7, 32, 33, 64, 256, 1024)
 GUARD = 1024
 OLD = 0xA5
 MULTIPLIER = 0x9E3779B1
+# Rows and columns of the matrices on the board (design decision 24), and one
+# whose last block is only partly used.
+SHAPES = ((256, 1024), (1024, 1024), (4096, 1024), (1024, 2048), (6272, 1024), (7680, 1024),
+          (224, 64))
 # Some milliseconds.
 MOST_ROUNDS = 100_000
 
@@ -162,6 +168,86 @@ def pass_on(gpu, module, threads, rounds):
     return list(out) == [want[i // threads * threads + (i + 1) % threads] for i in range(len(want))]
 
 
+def mix(values):
+    """As in arch/nvidia/src/tegra234/channel.rs."""
+    values = values * np.uint64(11400714819323198485)
+    values = (values ^ values >> np.uint64(32)) * np.uint64(13787848793156543929)
+    return values ^ values >> np.uint64(29)
+
+
+def board_numbers(seed, rows, cols):
+    """The numbers of arch/nvidia/src/tegra234/matrix.rs: words of four BF16 by
+    their place in memory, and one vector."""
+    at = np.arange(rows * cols // 4, dtype=np.uint64) + np.uint64(seed)
+    words = (mix(at) & np.uint64(0x83FF83FF83FF83FF)) + np.uint64(0x3B003B003B003B00)
+    at = np.arange(cols, dtype=np.uint64) + np.uint64(seed + (1 << 40))
+    vector = (mix(at) & np.uint64(0x80FFFFFF)).astype(np.uint32) + np.uint32(0x3F000000)
+    return words, vector.view(np.float32)
+
+
+def by_rows(words, rows, cols):
+    """The matrix that `words` hold in panels of 32 rows."""
+    panels = words.view(np.uint16).reshape(rows // 32, cols // 4, 32, 4)
+    pieces = panels.transpose(0, 2, 1, 3).reshape(rows, cols).astype(np.uint32) << 16
+    return pieces.view(np.float32)
+
+
+def mv_panel(gpu, module, threads, words, vector, rows, cols):
+    """What the GPU makes of it, and nothing behind the last row."""
+    behind = 5
+    y = (C.c_float * (rows + behind))(*[math.nan] * rows, *range(behind))
+    w = (C.c_uint64 * len(words)).from_buffer_copy(words)
+    x = (C.c_float * cols).from_buffer_copy(vector)
+    gpu.launch(module, "mv_panel", -(-(rows + behind) // threads), threads, w, x, y, rows, cols)
+    return np.array(y[:rows], np.float32), y[rows:] == [*range(behind)]
+
+
+def product(matrix, vector):
+    """In the kernel's order. Only for the board's numbers: with them the sum in
+    f64 is exact, so rounding it to f32 is the fused operation."""
+    wide = matrix.astype(np.float64) * vector.astype(np.float64)
+    parts = np.zeros((4, len(matrix)), np.float32)
+    for column in range(matrix.shape[1]):
+        part = column % 4
+        parts[part] = (wide[:, column] + parts[part].astype(np.float64)).astype(np.float32)
+    result = (parts[0] + parts[1]) + (parts[2] + parts[3])
+    return result, wide.sum(axis=1), np.abs(wide).sum(axis=1)
+
+
+def board_matrix(gpu, module, rows, cols):
+    """The bits, and the limit that decides on the board, for all block sizes."""
+    words, vector = board_numbers(random.getrandbits(48), rows, cols)
+    want, exact, size = product(by_rows(words, rows, cols), vector)
+    steps = (cols // 4 + 2) * 2.0**-24
+    limit = steps / (1 - steps)
+    for threads in (1, 7, 32, 64, 128, 256):
+        got, kept = mv_panel(gpu, module, threads, words, vector, rows, cols)
+        ok = kept and got.tobytes() == want.tobytes()
+        error = (np.abs(got.astype(np.float64) - exact) / size).max()
+        yield ok and error <= limit, (f"mv_panel, {rows}x{cols}, blocks of {threads}: "
+                                      f"error {error:.1e}, limit {limit:.1e}")
+
+
+def any_matrix(gpu, module, rows, cols, usual):
+    """Any BF16, or usual ones, against the C library's fused operation."""
+    if usual:
+        pieces = np.random.normal(0, 0.05, rows * cols).astype(np.float32).view(np.uint32) >> 16
+        vector = np.random.normal(0, 1, cols).astype(np.float32)
+    else:
+        pieces = np.random.randint(0, 2**16, rows * cols)
+        vector = np.random.randint(0, 2**32, cols, np.uint32).view(np.float32)
+    words = pieces.astype(np.uint16).view(np.uint64)
+    want = []
+    for row in by_rows(words, rows, cols):
+        parts = [0.0] * 4
+        for column, (weight, x) in enumerate(zip(row.tolist(), vector.tolist())):
+            parts[column % 4] = fmaf(weight, x, parts[column % 4])
+        half = [C.c_float(parts[i] + parts[i + 1]).value for i in (0, 2)]
+        want.append(C.c_float(sum(half)).value)
+    got, kept = mv_panel(gpu, module, 128, words, vector, rows, cols)
+    return kept and bits(got.tolist()) == bits(want)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -176,6 +262,7 @@ def main():
 
     seed = random.randrange(2**32)
     random.seed(seed)
+    np.random.seed(seed)
     print(f"seed {seed}")
     failed = False
 
@@ -205,6 +292,11 @@ def main():
                              ("endless", 1), ("endless", 99_999)):
             ok, _ = steps(gpu, module, name, 3, threads, rounds)
             result(ok, f"{name}, blocks of {threads}, {rounds} rounds")
+    for rows, cols in SHAPES:
+        for ok, what in board_matrix(gpu, module, rows, cols):
+            result(ok, what)
+    result(any_matrix(gpu, module, 256, 1024, True), "mv_panel, usual BF16")
+    result(any_matrix(gpu, module, 256, 64, False), "mv_panel, any BF16")
     for rounds in (10_000_000, 100_000_000):
         ok, took = steps(gpu, module, "write_last", 1, 256, rounds)
         result(ok, f"write_last, {rounds} rounds in {took * 1000:.0f} ms")

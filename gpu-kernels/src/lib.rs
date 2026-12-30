@@ -12,7 +12,9 @@
 
 mod gpu;
 
-use gpu::{barrier, block, declare_kernel, fma, index, shared_load, shared_store, thread, threads};
+use gpu::{
+    barrier, block, declare_kernel, fma, index, load4, shared_load, shared_store, thread, threads,
+};
 
 /// One step of a generator that visits all 2^32 values before it repeats, so
 /// an unfinished run never has the value of the finished one. After n steps
@@ -136,3 +138,60 @@ pub unsafe extern "ptx-kernel" fn endless(out: *mut u32, limit: u32) {
 
 /// What [`endless`] writes before its loop.
 pub const STARTED: u32 = 0x5354_4152;
+
+/// The lower of two BF16 in a word.
+#[inline(always)]
+fn low(word: u32) -> f32 {
+    f32::from_bits(word << 16)
+}
+
+/// The upper one.
+#[inline(always)]
+fn high(word: u32) -> f32 {
+    f32::from_bits(word & 0xffff_0000)
+}
+
+declare_kernel!(mv_panel, barriers = 0);
+/// `y[row]` = sum over c of `w[row][c] * x[c]`, one thread for each row.
+///
+/// `w` stands in panels of 32 rows: the 64-bit word (panel, c / 4, row % 32)
+/// has four BF16 of one row, the first in the lowest bits. So the 32 threads of
+/// a warp read 256 bytes in a row, whether or not a cache keeps anything.
+///
+/// Four sums, for c % 4 = 0 to 3, each rounded once for each product, then
+/// `(a + b) + (c + d)`.
+///
+/// # Safety
+/// `cols` is a multiple of 4. `w` has all rows of its last panel, aligned to 8
+/// bytes; `x` has `cols` numbers, aligned to 16 bytes; `y` has `rows` and
+/// overlaps nothing in use.
+#[no_mangle]
+pub unsafe extern "ptx-kernel" fn mv_panel(
+    w: *const u64,
+    x: *const f32,
+    y: *mut f32,
+    rows: u32,
+    cols: u32,
+) {
+    let row = index();
+    if row < rows {
+        let panel = (row / 32) as usize * (cols / 4) as usize * 32;
+        let mut w = w.add(panel + (row % 32) as usize);
+        let mut x = x;
+        let (mut a, mut b, mut c, mut d) = (0f32, 0f32, 0f32, 0f32);
+        let mut i = 0;
+        while i < cols {
+            let four = *w;
+            let (first, second) = (four as u32, (four >> 32) as u32);
+            let [x0, x1, x2, x3] = load4(x);
+            a = fma(low(first), x0, a);
+            b = fma(high(first), x1, b);
+            c = fma(low(second), x2, c);
+            d = fma(high(second), x3, d);
+            w = w.add(32);
+            x = x.add(4);
+            i += 4;
+        }
+        *y.add(row as usize) = (a + b) + (c + d);
+    }
+}

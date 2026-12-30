@@ -135,7 +135,7 @@ class Build(unittest.TestCase):
         for gpu in builder.GPUS:
             code, said = self.build("--ptx-only", "--gpu", gpu)
             self.assertEqual(code, 0, said)
-            self.assertIn("block_dot, endless, pass_on, vector_add, write_last", said)
+            self.assertIn("block_dot, endless, mv_panel, pass_on, vector_add, write_last", said)
             self.assertEqual([f.name for f in self.out.glob(f"*{gpu}*")], [f"kernels-{gpu}.ptx"])
 
     def test_the_place_and_the_environment_do_not_matter(self):

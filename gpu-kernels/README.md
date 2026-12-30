@@ -11,6 +11,7 @@ not build it.
 | `block_dot` | Dot product for each block, summed in shared memory | The wrappers, in the shape of a matrix product |
 | `pass_on` | Each thread hands a value to a faster one, across a barrier | Shows a barrier that does not hold |
 | `write_last` | Computes for a given number of rounds, then writes | Is a launch reported as finished too early? |
+| `mv_panel` | Matrix of BF16 in panels of 32 rows, times a vector | The matrix products of Granite |
 | `endless` | Never ends if its limit is 0 | Can a hung kernel be stopped? |
 
 ## Build and test

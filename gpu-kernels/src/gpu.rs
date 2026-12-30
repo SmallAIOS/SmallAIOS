@@ -122,3 +122,23 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
     }
     f32::from_bits(result)
 }
+
+/// Four numbers from global memory with one access. Four single ones would make
+/// a warp read the same 32 bytes four times where no cache keeps them.
+///
+/// # Safety
+/// `at` is aligned to 16 bytes, and the kernel may read 16 bytes there.
+#[inline(always)]
+pub unsafe fn load4(at: *const f32) -> [f32; 4] {
+    let (a, b, c, d): (u32, u32, u32, u32);
+    asm!(
+        "ld.global.v4.b32 {{{}, {}, {}, {}}}, [{}];",
+        out(reg32) a,
+        out(reg32) b,
+        out(reg32) c,
+        out(reg32) d,
+        in(reg64) at,
+        options(pure, readonly, nostack),
+    );
+    [a, b, c, d].map(f32::from_bits)
+}
