@@ -18,6 +18,15 @@
 //!
 //! The expected values were recorded from the reference implementation
 //! by `tools/llm-fixtures/granite_reference.py`.
+//!
+//! The last two tests answer with every product with a weight matrix worked
+//! out from the panels of the GPU kernel `mv_panel`: once by its stand-in on
+//! the CPU, once by the kernel itself on this PC's GPU. That one also needs the
+//! kernels for this GPU in `SMALLAIOS_KERNELS`:
+//!
+//! ```text
+//! python3 scripts/build_gpu_kernels.py --gpu sm_86 --out DIR
+//! ```
 
 #![cfg(feature = "safetensors")]
 
@@ -26,10 +35,16 @@ use std::time::Instant;
 
 use smallaios_onnx_rt::llm::json::Json;
 use smallaios_onnx_rt::llm::{
-    ChatMessage, ChatRole, DecoderStep, FinishReason, GenerationConfig, GenerationLoop,
-    PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
+    ChatMessage, ChatRole, DecoderError, DecoderStep, FinishReason, GenerationConfig,
+    GenerationLoop, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
 };
+use smallaios_onnx_rt::model_loader::cpu_decoder::Through;
+use smallaios_onnx_rt::model_loader::panels::{HostKernel, Launcher, PanelProducts};
+use smallaios_onnx_rt::model_loader::products::Checked;
 use smallaios_onnx_rt::model_loader::CpuDecoderSession;
+
+#[cfg(target_os = "linux")]
+mod pc_gpu;
 
 const TOKENIZER_CASES: &str = include_str!("fixtures/granite-4.0-350m/tokenizer_cases.json");
 const REFERENCE: &str = include_str!("fixtures/granite-4.0-350m/reference.json");
@@ -256,4 +271,171 @@ fn greedy_decode_matches_the_reference() {
             peak as f64 / (1 << 20) as f64
         );
     }
+}
+
+/// The largest value, and how far the next one is below it.
+fn best(logits: &[f32]) -> (usize, f32) {
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    (order[0], logits[order[0]] - logits[order[1]])
+}
+
+/// The session through another back end, with the CPU beside it.
+struct Beside<'a> {
+    through: Through<'a>,
+    cpu: &'a mut CpuDecoderSession,
+    /// The largest difference of any logit, and the smallest lead of a token.
+    difference: f32,
+    lead: f32,
+    first: Vec<f32>,
+    seconds: f64,
+}
+
+impl Beside<'_> {
+    fn both(
+        &mut self,
+        run: impl Fn(&mut dyn DecoderStep) -> Result<Vec<f32>, DecoderError>,
+    ) -> Result<Vec<f32>, DecoderError> {
+        let started = Instant::now();
+        let logits = run(&mut self.through)?;
+        self.seconds += started.elapsed().as_secs_f64();
+        let cpu = run(self.cpu)?;
+        let differences = logits.iter().zip(&cpu).map(|(a, b)| (a - b).abs());
+        self.difference = differences.fold(self.difference, f32::max);
+        assert_eq!(best(&logits).0, best(&cpu).0);
+        self.lead = self.lead.min(best(&logits).1);
+        if self.first.is_empty() {
+            self.first = logits.clone();
+        }
+        Ok(logits)
+    }
+}
+
+impl DecoderStep for Beside<'_> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.both(|decoder| decoder.prefill(tokens))
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+        self.both(|decoder| decoder.step(token))
+    }
+
+    fn reset(&mut self) {
+        self.through.reset();
+        self.cpu.reset();
+    }
+}
+
+/// Granite answers with every product in launches of `mv_panel`, in the course
+/// planned for the board: arrange the weights, check them, compare all products
+/// of one token, answer.
+fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [u8]) -> L) {
+    let mut session = CpuDecoderSession::open(model_dir()).expect("open checkpoint");
+    let layout = session.panel_layout().unwrap();
+    assert_eq!(session.projections().count(), 169);
+    assert_eq!((layout.matrices(), layout.bytes()), (169, 704_643_072));
+
+    let started = Instant::now();
+    let copy = vec![0u8; layout.bytes()].leak();
+    layout
+        .fill(session.weights(), copy, &mut || true)
+        .expect("fill");
+    let fill_time = started.elapsed();
+    let started = Instant::now();
+    layout
+        .check(session.weights(), copy, &mut || true)
+        .expect("check");
+    let check_time = started.elapsed();
+    let mut products = PanelProducts::new(&layout, launcher(copy));
+
+    // All products of the prompt's first token, each row against its bound.
+    let reference = Json::parse(REFERENCE).unwrap();
+    let prompt = ids(reference.get("prompt_ids").unwrap());
+    let mut checked = Checked::new(&mut products, || Ok(()));
+    session
+        .through(&mut checked)
+        .prefill(&prompt[..1])
+        .expect("within the bounds");
+    let (count, equal, worst) = (checked.count, checked.equal, checked.worst);
+    if let Some(first) = &checked.first_unequal {
+        panic!(
+            "{equal} of {count} products with equal bits, {} results differ, the first: {first}",
+            checked.unequal_rows
+        );
+    }
+    assert_eq!((count, equal), (169, 169));
+    assert_eq!((products.launches, products.read), (184, 704_643_072));
+
+    // The answer.
+    let tokenizer = tokenizer();
+    let config = GenerationConfig {
+        max_tokens: reference.get("max_new_tokens").unwrap().as_u32().unwrap() as usize,
+        eos_token_ids: session.eos_token_id().into_iter().collect(),
+        stop_sequences: Vec::new(),
+        sampling: SamplingParams::greedy(),
+    };
+    let mut beside = Beside {
+        through: session.through(&mut products),
+        cpu: &mut CpuDecoderSession::open(model_dir()).unwrap(),
+        difference: 0.0,
+        lead: f32::INFINITY,
+        first: Vec::new(),
+        seconds: 0.0,
+    };
+    let output = GenerationLoop::new(&mut beside, &tokenizer)
+        .generate(&prompt, &config, &mut |_| true)
+        .expect("generate");
+    let expected = ids(reference.get("generated_ids").unwrap());
+    assert_eq!(output.tokens, expected[..expected.len() - 1]);
+    assert_eq!(output.finish_reason, FinishReason::Stop);
+    assert_eq!(output.text, text(&reference, "generated_text"));
+
+    let top = reference.get("next_token_top_logits").unwrap();
+    let mut off = 0.0f32;
+    for entry in top.as_array().unwrap() {
+        let id = entry.get("id").unwrap().as_u32().unwrap() as usize;
+        let want = entry.get("logit").unwrap().as_f64().unwrap() as f32;
+        off = off.max((beside.first[id] - want).abs());
+    }
+    let tolerance = reference.get("logit_tolerance").unwrap().as_f64().unwrap() as f32;
+    assert!(off <= tolerance, "{off}");
+    let (difference, lead, seconds) = (beside.difference, beside.lead, beside.seconds);
+    // 37 tokens, the head for the last; then 7 whole ones.
+    let steps = expected.len() - 1;
+    let launches = 184 + prompt.len() * 168 + 16 + steps * 184;
+    assert_eq!(products.launches, launches);
+
+    println!("granite-4.0-350m, products by {name}");
+    println!("  answer:         {:?}", output.text);
+    println!("  arrange, check: {fill_time:.2?}, {check_time:.2?}");
+    println!("  first token:    {equal} of {count} products with equal bits");
+    println!("  largest error:  {worst:.4} of its bound");
+    println!("  logits:         {off:.6} from the reference, {difference:.6} from the CPU");
+    println!("  smallest lead:  {lead:.3}");
+    println!("  launches:       {launches}, {} bytes", products.read);
+    println!("  prompt and {steps} steps in {seconds:.2} s");
+    if let Some(peak) = peak_resident_bytes() {
+        println!("  peak resident:  {} MiB", peak >> 20);
+    }
+}
+
+/// The stand-in for `mv_panel` on the CPU.
+#[test]
+#[ignore = "needs the Granite checkpoint (SMALLAIOS_GRANITE_DIR)"]
+fn answers_from_panels_on_the_cpu() {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    answers_from_panels("the stand-in", |copy| HostKernel::new(copy, threads));
+}
+
+/// The kernel itself. Not under a small `ulimit -v`: the driver reserves tens
+/// of GB of addresses, but no memory for them.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs the Granite checkpoint, an NVIDIA GPU and SMALLAIOS_KERNELS"]
+fn answers_from_panels_on_the_gpu_of_this_pc() {
+    let kernels = std::env::var_os("SMALLAIOS_KERNELS")
+        .expect("set SMALLAIOS_KERNELS to the kernels for this PC's GPU, a .cubin file");
+    answers_from_panels("mv_panel on this PC's GPU", |copy| {
+        pc_gpu::Gpu::new(kernels.as_ref(), copy)
+    });
 }
