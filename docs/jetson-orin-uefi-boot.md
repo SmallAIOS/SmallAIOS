@@ -1146,11 +1146,8 @@ make the first context, and gives a copy of it to a channel. The channel selects
 the compute class and leaves two marks. **No kernel runs on the GPU in this
 step.**
 
-**It has not passed on a board yet.** The first run, on 2026-12-29, ended while
-step 7 only looked: `the device table: it does not have one graphics engine`. The
-board has two, and the kernel had expected one. Nothing was changed in this step,
-and the board switched itself off as it should. The kernel now takes graphics
-engine 0 and leaves number 1 alone. So use a new image, not the one of that day.
+**It passed on an Orin NX on 2026-12-30.** Use an image from after 2026-12-29: older
+ones stop at the device table, because they expect only one graphics engine.
 
 **One boot, from a cold start,** about nine minutes. No second one before the owner
 has read the log.
@@ -1303,7 +1300,8 @@ out of NVIDIA's files.
 For step 8 of OpenSpec `orin-ga10b-compute-v1`. On the channel of step 7 the
 kernel starts programs of our own on the GPU: `vector_add` once, then 100 times,
 then `write_last` 100 times. After each launch it compares all 1024 results with
-its own. **It has not run on a board yet.**
+its own. **It passed on an Orin NX on
+2026-12-30.**
 
 **One visit, two boots, each from a cold start.** The first has step limit 7 and
 the sheet above. The second has step limit 8, and it needs a go.

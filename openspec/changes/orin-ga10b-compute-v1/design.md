@@ -469,6 +469,10 @@ Then the registers (task 6.1a): `compute.rs` has the step, `first_context.rs` al
 
 What follows from it: both now have the board's own table, all 20 rows, with its copy engine 2, and what the runlists, PBDMAs and the memory unit read on the board. They panic at any access to the runlist of graphics engine 1 and at any write that would take it out of reset. All values that the look had read up to there passed. The checks behind it have not run on the board: by the values that the probe read they pass. One is not known from any log, what 0x001714 reads after a channel has used BAR2; the step now prints it before it judges it.
 
+**The second run passed,** 2026-12-30, image `526c5a4a…`, commit 11f3ca2, step limit 7, from a cold start. 0x001714 read 0xb027bf5f, as written. FECS bound the first context after 102 us and saved it after 202 us. Lists 5, 4, 28, 34 and 7 took 408, 11173, 15761, 786 and 1849 us, and the longest wait for the engine was 2 us. No write was refused, and every setting read back as written. Submit 2 us, mark C1 103 us, mark C2 406 us, channel off after 220 us. FECS's current context was 0 after C1 and the channel's after C2, so the context is loaded only for the first command that needs the engine. 177 words of the channel's own image changed. All eight error words answered, none had a new bit. 120 s of watch were quiet, 36.9 °C at most.
+
+One finding: all five of FECS's marks were in the image after "bind" already, with 13 words of its head changed. They therefore prove that FECS had the image, not that it saved the state. That the state is good is shown by mark C2, and by the kernels of step 8.
+
 **The stack.** UEFI's is all there is, and its specification asks for no more than 128 KiB. The first boot in QEMU overflowed it: each step handed its state to the next by value, and steps 5 and 6 alone had come to about 100 KiB. Now the large parts are on the heap and each step has a frame of its own: 40 KiB for all of steps 1 to 8, and as much for steps 1 to 7. `test-orin-gpu.sh` measures it in each boot and fails above 56 KiB.
 
 *Alternative:* let FECS save into the channel's own image. Fewer pages, but a failed save would leave a half-made image where the channel uses it.
@@ -493,6 +497,16 @@ What follows from it: both now have the board's own table, all 20 rows, with its
 - **A line for every 25 launches** and none in between. A line takes 27 ms, and 201 of them would take most of the time.
 
 *Alternative:* one launch, and the others in another boot. Each boot costs a visit and the same risk up to step 7.
+
+**On the board,** 2026-12-30, the same image with step limit 8, from a cold start, passed at the first try: 201 of 201 launches right, all results compared.
+
+| Launches | From doorbell to mark, least / mean / most |
+|---|---|
+| `vector_add`, the first | 111 us |
+| `vector_add`, 100 | 103 / 103 / 106 us, which is one look of the CPU |
+| `write_last`, 99 long ones | 2176 / 19886 / 20097 us |
+
+The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 clocks for each. No descriptor was changed by the chip, no SM word had a bit, and no error answer came. The channel was off after 218 us, and 883 words of its image had changed. 0x4041b0 read 0x00200000 after C2 and 0 in the boot before, without any error. 120 s of watch were quiet, 37.5 °C at most.
 
 ## Risks / Trade-offs
 
