@@ -37,7 +37,7 @@ use super::page_tables::{Rights, Tables};
 use super::region::{Ours, Piece, Region, PAGE};
 use super::regs;
 use super::steps::{Board, Failure};
-use super::vector::{Grid, Vector, Wrong};
+use super::vector::{Grid, Last, Vector, Wrong};
 use super::weights::Weights;
 
 /// The kernel, `mv_panel` in `gpu-kernels/src/lib.rs`.
@@ -846,16 +846,21 @@ impl Matrix {
     }
 
     /// For the report: the place of the last result for the GPU, its first four
-    /// words, and what they are on the CPU.
-    pub fn last(&self, mut clean: impl FnMut(Ours)) -> Option<(u64, [u32; 4], [u32; 4])> {
+    /// words, and what they are on the CPU. `None` for these: the CPU already
+    /// works for the next tile, which it does only after this one was right.
+    pub fn last(&self, mut clean: impl FnMut(Ours)) -> Option<Last> {
         let place = self.begun.checked_sub(1)? % PLACES;
         let (task, _) = self.task(place).ok()?;
         clean(self.results.part(place * PLACE_BYTES, PLACE_BYTES)?);
         let words = [0, 1, 2, 3].map(|row| self.found(place, row));
-        let wanted = [0, 1, 2, 3].map(|row| {
-            let answer = self.answer(task.from, task.vector, row);
-            answer.map_or(0, |answer| answer.result.to_bits())
-        });
+        let answer = |row| {
+            let answer = self.answer(task.from, task.vector, row)?;
+            Some(answer.result.to_bits())
+        };
+        let wanted = match [0, 1, 2, 3].map(answer) {
+            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
+            _ => None,
+        };
         let start = regs::PRODUCTS_PLACE + result_of(place) as u64;
         Some((start, words, wanted))
     }

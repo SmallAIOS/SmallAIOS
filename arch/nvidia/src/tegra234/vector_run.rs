@@ -661,16 +661,21 @@ impl<B: Board> Step<'_, '_, B> {
                 "it was still under way when the step ended for another reason"
             ));
         }
-        if let Some((place, [a, b, c, d], [e, f, g, h])) = last {
+        if let Some((place, [a, b, c, d], wanted)) = last {
             self.going.tell(format_args!(
                 "its first results, at GPU address {place:#x}: {a:#010x} {b:#010x} {c:#010x} \
                  {d:#010x}"
             ));
-            self.going.tell(format_args!(
-                "wanted {e:#010x} {f:#010x} {g:#010x} {h:#010x}, and before the launch it was {:#010x} \
-                 {:#010x} {:#010x} {:#010x}",
-                !e, !f, !g, !h
-            ));
+            match wanted {
+                Some([e, f, g, h]) => self.going.tell(format_args!(
+                    "wanted {e:#010x} {f:#010x} {g:#010x} {h:#010x}, and before the launch it was \
+                     {:#010x} {:#010x} {:#010x} {:#010x}",
+                    !e, !f, !g, !h
+                )),
+                None => self.going.tell(format_args!(
+                    "the CPU's answers for it are no longer kept: it was compared and right"
+                )),
+            }
         }
         for word in [regs::WARP_ERROR_0, regs::WARP_ERROR_1] {
             for register in (0..regs::TPC_COUNT).map_while(|tpc| word.row(tpc)) {

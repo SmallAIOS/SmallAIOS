@@ -615,7 +615,7 @@ impl Vector {
 
     /// For the report: the place of the last result for the GPU, its first four
     /// words, and what they must be.
-    pub fn last(&self, mut clean: impl FnMut(Ours)) -> Option<(u64, [u32; 4], [u32; 4])> {
+    pub fn last(&self, mut clean: impl FnMut(Ours)) -> Option<Last> {
         let place = self.begun.checked_sub(1)? % PLACES;
         let right = self.places[place]?;
         clean(self.result(place).ok()?);
@@ -623,7 +623,7 @@ impl Vector {
         let view = self.results.view();
         let words = [0, 1, 2, 3].map(|at| view.word(start + at * 4).unwrap_or(0));
         let wanted = [0, 1, 2, 3].map(|at| right.number(at));
-        Some((regs::RESULTS_PLACE + start as u64, words, wanted))
+        Some((regs::RESULTS_PLACE + start as u64, words, Some(wanted)))
     }
 }
 
@@ -633,6 +633,10 @@ impl Ready {
         (self.place, self.right)
     }
 }
+
+/// Where the last result is for the GPU, its first four words, and what they
+/// must be, if somebody still knows.
+pub(super) type Last = (u64, [u32; 4], Option<[u32; 4]>);
 
 /// The mark that this launch must leave, counted from 0.
 pub(super) const fn number(launch: usize) -> u32 {

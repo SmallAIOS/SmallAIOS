@@ -467,6 +467,9 @@ fn failures_with_weights_in_high_memory() {
         assert!(line.contains(why), "{line}");
         failed(&result, &line["Step 9 has failed ".len()..]);
         assert_eq!(bells(&result.0), number + 1);
+        // Its answers are still there for the report.
+        assert!(all.contains(", and before the launch it was 0x"), "{all}");
+        assert!(!all.contains("no longer kept"), "{all}");
         // Also then somebody looks at all of it.
         has(
             &result.0,
@@ -505,6 +508,13 @@ fn failures_with_weights_in_high_memory() {
     });
     has(&result.0, "it took longer than 30000 ms");
     assert_eq!(result.1, Err(UNKNOWN));
+    // It ended while the CPU worked for the next matrix. The answers for the
+    // last launch are gone then, and the report must not invent any.
+    let all = result.0.text();
+    let gone = "the CPU's answers for it are no longer kept: it was compared and right";
+    assert!(all.contains(gone), "{all}");
+    assert!(!all.contains("wanted 0x00000000 "), "{all}");
+    assert!(!all.contains(", and before the launch it was "), "{all}");
 }
 
 /// Whatever the memory's rate is said to be, 204 MHz or one of its higher ones,
