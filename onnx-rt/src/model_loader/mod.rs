@@ -18,6 +18,7 @@ use core::fmt;
 pub mod config;
 pub mod cpu_decoder;
 mod dot;
+mod exact;
 pub mod gemma;
 pub mod granite;
 pub mod graph_builder;

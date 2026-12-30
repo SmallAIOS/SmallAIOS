@@ -322,6 +322,30 @@ impl CpuDecoderSession {
             .filter(|name| self.external(name).is_some())
     }
 
+    /// Products for a prompt of so many tokens whose results reach no logit, of the
+    /// prompt or of any later token: two passes with equal logits say nothing about
+    /// them.
+    pub fn products_without_a_logit(&self, prompt: usize) -> usize {
+        let of_token = |token| {
+            let names = self.projections();
+            names
+                .filter(|name| !self.reaches_a_logit(name, token, prompt))
+                .count()
+        };
+        (0..prompt).map(of_token).sum()
+    }
+
+    /// Whether this matrix's product for token `token` of so many can change a logit.
+    /// In the last layer later tokens see only keys and values of the earlier ones.
+    /// And the first token attends to itself alone, whatever its query is.
+    fn reaches_a_logit(&self, name: &str, token: usize, prompt: usize) -> bool {
+        let is_query = name.contains(".q_proj.");
+        let last = format!("model.layers.{}.", self.cache.len().saturating_sub(1));
+        let is_seen = name.contains(".k_proj.") || name.contains(".v_proj.");
+        let is_unseen = name.starts_with(&last) && !is_seen && token + 1 < prompt;
+        !(is_unseen || is_query && token == 0)
+    }
+
     /// A place for each of [`Self::projections`] in one copy for the GPU.
     pub fn panel_layout(&self) -> Result<PanelLayout, PanelError> {
         PanelLayout::new(self.projections(), self.weights())
@@ -1614,6 +1638,48 @@ mod tests {
         // The session's own products are as before.
         assert_eq!(session.position(), cpu.position());
         assert_eq!(session.step(3).unwrap().len(), session.vocab_size());
+    }
+
+    /// One result of this matrix is wrong for this vector.
+    struct Off<'a>(&'a str, usize);
+
+    impl MatrixProduct for Off<'_> {
+        fn multiply(
+            &mut self,
+            name: &str,
+            weight: &TensorView<'_>,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), DecoderError> {
+            CpuProducts { threads: 1 }.multiply(name, weight, input, output)?;
+            if name == self.0 {
+                output[self.1 * weight.shape[0] as usize] += 1.0;
+            }
+            Ok(())
+        }
+    }
+
+    /// Two passes with the same logits do not vouch for every product, and exactly
+    /// these are the ones.
+    #[test]
+    fn only_these_products_reach_no_logit() {
+        let mut session = session();
+        let names: Vec<_> = session.projections().map(str::to_string).collect();
+        let prompt = [3, 9, 27, 17];
+        let good = session.prefill(&prompt).unwrap();
+        let mut unseen = 0;
+        for name in &names[..14] {
+            for token in 0..prompt.len() {
+                let mut off = Off(name, token);
+                let logits = session.through(&mut off).prefill(&prompt).unwrap();
+                let reaches = session.reaches_a_logit(name, token, prompt.len());
+                assert_eq!(logits != good, reaches, "{name}, token {token}");
+                unseen += usize::from(!reaches);
+            }
+        }
+        // Five matrices of the last layer for three tokens, and one more query.
+        assert_eq!(unseen, 16);
+        assert_eq!(session.products_without_a_logit(prompt.len()), unseen);
     }
 
     /// Fails at product `at`, with this error.

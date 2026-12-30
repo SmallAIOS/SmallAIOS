@@ -34,7 +34,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use smallaios_onnx_rt::llm::json::Json;
-use smallaios_onnx_rt::llm::report::{farthest, USUAL_DISTANCE};
+use smallaios_onnx_rt::llm::report::{farthest, unlike, USUAL_DISTANCE};
 use smallaios_onnx_rt::llm::{
     ChatMessage, ChatRole, DecoderError, DecoderStep, FinishReason, GenerationConfig,
     GenerationLoop, PromptTemplate, SamplingParams, TemplateKind, Tokenizer,
@@ -288,7 +288,8 @@ struct Beside<'a> {
     /// The largest difference of any logit, and the smallest lead of a token.
     difference: f32,
     lead: f32,
-    first: Vec<f32>,
+    /// After the prompt and after each step.
+    logits: Vec<Vec<f32>>,
     seconds: f64,
 }
 
@@ -304,9 +305,7 @@ impl Beside<'_> {
         self.difference = self.difference.max(farthest(&logits, &cpu));
         assert_eq!(best(&logits).0, best(&cpu).0);
         self.lead = self.lead.min(best(&logits).1);
-        if self.first.is_empty() {
-            self.first = logits.clone();
-        }
+        self.logits.push(logits.clone());
         Ok(logits)
     }
 }
@@ -328,7 +327,7 @@ impl DecoderStep for Beside<'_> {
 
 /// Granite answers with every product in launches of `mv_panel`, in the course
 /// planned for the board: arrange the weights, check them, compare all products
-/// of one token, answer.
+/// of one token, answer, compare all products of a second pass.
 fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [u8]) -> L) {
     let mut session = CpuDecoderSession::open(model_dir()).expect("open checkpoint");
     let layout = session.panel_layout().unwrap();
@@ -380,7 +379,7 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
         cpu: &mut CpuDecoderSession::open(model_dir()).unwrap(),
         difference: 0.0,
         lead: f32::INFINITY,
-        first: Vec::new(),
+        logits: Vec::new(),
         seconds: 0.0,
     };
     let output = GenerationLoop::new(&mut beside, &tokenizer)
@@ -396,13 +395,14 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     for entry in top.as_array().unwrap() {
         let id = entry.get("id").unwrap().as_u32().unwrap() as usize;
         let want = entry.get("logit").unwrap().as_f64().unwrap() as f32;
-        off = off.max((beside.first[id] - want).abs());
+        off = off.max((beside.logits[0][id] - want).abs());
     }
     let tolerance = reference.get("logit_tolerance").unwrap().as_f64().unwrap() as f32;
     assert!(off <= tolerance, "{off}");
     // Far below what step 10 wants explained.
     assert!(beside.difference < USUAL_DISTANCE / 4.0);
     let (difference, lead, seconds) = (beside.difference, beside.lead, beside.seconds);
+    let logits = beside.logits;
     // 37 tokens, the head for the last; then 7 whole ones.
     let steps = expected.len() - 1;
     let launches = 184 + prompt.len() * 168 + 16 + steps * 184;
@@ -410,6 +410,30 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     // The numbers that step 10 must say on the board.
     let counts = [products.products - 169, launches - 184];
     assert_eq!((prompt.len(), steps, counts), (37, 7, [7400, 7520]));
+
+    // The second pass. Every product has the bits of the kernel's order, and every
+    // logit those of the answer.
+    let started = Instant::now();
+    let mut checked = Checked::new(&mut products, || Ok(()));
+    let mut through = session.through(&mut checked);
+    for (position, before) in logits.iter().enumerate() {
+        let again = match position {
+            0 => through.prefill(&prompt),
+            step => through.step(expected[step - 1]),
+        };
+        let other = unlike(before, &again.expect("within the bounds"));
+        assert!(other.is_none(), "position {position}: {}", other.unwrap());
+    }
+    assert_eq!(logits.len(), 1 + steps);
+    let (all, all_equal, all_worst) = (checked.count, checked.equal, checked.worst);
+    if let Some(first) = &checked.first_unequal {
+        panic!("{all_equal} of {all} products with equal bits, the first: {first}");
+    }
+    assert_eq!((all, all_equal), (7400, 7400));
+    let second = started.elapsed();
+    // Four matrices of the last layer for 36 tokens, and the first token's query in the
+    // 27 other layers.
+    assert_eq!(session.products_without_a_logit(prompt.len()), 171);
 
     println!("granite-4.0-350m, products by {name}");
     println!("  answer:         {:?}", output.text);
@@ -420,6 +444,8 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     println!("  smallest lead:  {lead:.3}");
     println!("  launches:       {launches}, {} bytes", products.read);
     println!("  prompt and {steps} steps in {seconds:.2} s");
+    println!("  second pass:    {all_equal} of {all} products with equal bits, in {second:.2?}");
+    println!("  largest error:  {all_worst:.4} of its bound");
     if let Some(peak) = peak_resident_bytes() {
         println!("  peak resident:  {} MiB", peak >> 20);
     }

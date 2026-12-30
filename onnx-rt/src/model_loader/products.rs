@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt;
 
-use super::panels::{bf16, fused};
+use super::exact;
 use super::TensorView;
 use crate::llm::generation::DecoderError;
 use crate::tensor::DataType;
@@ -68,8 +68,8 @@ impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
 ///
 /// A product goes through at most `cols / 4` fused steps and two additions.
 /// Each rounds once: by a part of 2^-24, or by half of the smallest `f32`,
-/// 2^-149. The exact sum is worked out in `f64`, whose own `cols` additions
-/// round by 2^-53 each.
+/// 2^-149. The exact sum is worked out in `f64`, whose own additions, no more
+/// than `cols` for one product, round by 2^-53 each.
 fn limit(cols: usize) -> (f64, f64) {
     let steps = (cols / 4 + 2) as f64;
     let error = steps / 16_777_216.0;
@@ -166,16 +166,11 @@ impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> MatrixProduct for
             let unequal_before = self.unequal_rows;
             let weights = weight.data.chunks_exact(cols * 2);
             for (row, (weights, &result)) in weights.zip(results).enumerate() {
-                let mut sums = [0f32; 4];
-                let (mut exact, mut size) = (0f64, 0f64);
-                for (c, (w, &x)) in weights.as_chunks().0.iter().zip(x).enumerate() {
-                    let w = bf16(*w);
-                    let product = f64::from(w) * f64::from(x);
-                    exact += product;
-                    size += product.abs();
-                    sums[c % 4] = fused(w, x, sums[c % 4]);
-                }
-                let same = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+                let exact::Row {
+                    kernel: same,
+                    exact,
+                    size,
+                } = exact::row(weights, x);
                 let off = (f64::from(result) - exact).abs();
                 let most = part * size + rest;
                 // What is not a number is not near enough, nor is anything
