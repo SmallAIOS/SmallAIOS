@@ -1665,8 +1665,9 @@ mod tests {
         let operators = s.graph.graph.nodes.len();
         assert!(operators > 2 * 15, "{operators}");
         let stopped = DecoderError::Stopped(work_gate::Reason::TooHot);
-        for (last, wanted) in [(0, Ok(())), (1, Err(stopped.clone())), (40, Err(stopped))] {
+        for (last, wanted) in [(0, Ok(())), (1, Err(stopped.clone())), (20, Err(stopped))] {
             let mut asked = 0;
+            s.prefill(&[4]).unwrap();
             let watching = Watching {
                 operators: &mut asked,
                 last,
@@ -1677,7 +1678,7 @@ mod tests {
             match last {
                 0 => assert_eq!((asked, done), (operators, 15)),
                 1 => assert_eq!(done, 0),
-                _ => assert!(asked == 40 && done < 15),
+                _ => assert!(asked == 20 && done < 15),
             }
         }
     }
