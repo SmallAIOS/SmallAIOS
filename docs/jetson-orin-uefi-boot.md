@@ -1087,7 +1087,7 @@ nothing new comes, not even a heartbeat, and the last `>>` line names the place.
 | `>> [gpu]  write 0x001714: where BAR2's instance block is` | BAR2. No step before has touched it |
 | `>> [gpu]  read the runlist of this engine, from 0x…` | The runlist, its PBDMA and the channel's table |
 | `>> [gpu]  write 0x000600: …`, then `>> [gpu]  read the copy engine, 0x104028 and from 0x…` | The copy engine right after its reset |
-| `>> [gpu]  write 0xc00b00, 0xc00828, and clear old events …` | The first writes to the runlist |
+| `>> [gpu]  write 0xc00700, 0xc00428, and clear old events …` | The first writes to the runlist |
 | `>> [gpu]  submit the runlist …`, `>> [gpu]  enable the channel …` | The GPU reads our structures |
 | `>> [gpu]  ring the doorbell …. Stage A` or `Stage B` | The GPU fetches commands, or copies |
 | `>> [gpu]  disable the channel …`, `>> [gpu]  submit an empty runlist …` | The channel is taken off |
