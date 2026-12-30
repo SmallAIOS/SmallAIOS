@@ -129,8 +129,19 @@ Step 7 SHALL give the GPCs' memory unit the two debug pages that step 3 took fro
 - **WHEN** the hub's debug page register reads an address that step 3 did not write
 - **THEN** the step fails, serial shows both values, and nothing of the graphics engine was written
 
+### Requirement: Only graphics engine 0 is used
+Step 7 SHALL take from the device table the device of type 0 with number 0. It SHALL end before its first write unless there is exactly one, which is the first on its runlist, has reset number 12, and has a runlist that the kernel has registers for. Other devices of type 0 SHALL be permitted and not used: no step SHALL write to their runlist or change their reset. If another one has the runlist or the reset number of number 0, the step SHALL end before its first write.
+
+#### Scenario: The board has two graphics engines
+- **WHEN** the device table has number 0 with reset 12 and runlist 0xc00000, and number 1 with reset 1 and runlist 0xc00c00
+- **THEN** step 7 takes number 0, and nothing at 0xc00c00 is read or written
+
+#### Scenario: Number 0 is not there, or twice
+- **WHEN** the device table has only number 1, or two devices of type 0 with number 0
+- **THEN** the step fails, and nothing of the graphics engine was written
+
 ### Requirement: Every engine on the graphics runlist is out of reset
-Before its first write step 7 SHALL take from the device table all engines on the graphics engine's runlist, and SHALL end if one of them is in reset.
+Before its first write step 7 SHALL take from the device table all engines on the runlist of graphics engine 0, and SHALL end if one of them is in reset.
 
 #### Scenario: A copy engine beside it is in reset
 - **WHEN** copy engine 0 is on the graphics runlist and its reset bit is 0

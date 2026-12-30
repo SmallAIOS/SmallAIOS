@@ -1144,7 +1144,13 @@ For step 7 of OpenSpec `orin-ga10b-compute-v1`. Steps 1 to 6 run as before, with
 the usual copy. Then the kernel sets up the graphics engine, lets NVIDIA's FECS
 make the first context, and gives a copy of it to a channel. The channel selects
 the compute class and leaves two marks. **No kernel runs on the GPU in this
-step. It has not run on a board yet.**
+step.**
+
+**It has not passed on a board yet.** The first run, on 2026-12-29, ended while
+step 7 only looked: `the device table: it does not have one graphics engine`. The
+board has two, and the kernel had expected one. Nothing was changed in this step,
+and the board switched itself off as it should. The kernel now takes graphics
+engine 0 and leaves number 1 alone. So use a new image, not the one of that day.
 
 **One boot, from a cold start,** about nine minutes. No second one before the owner
 has read the log.
@@ -1207,7 +1213,8 @@ It should take one to five seconds, ten at most: it prints about 160 lines.
 | `[gpu]  GPU step 7: a compute context, and a channel with it on the graphics engine …` | It begins. At first it only reads |
 | about 60 lines `[gpu]  0x… name: value` | How everything was before. Any value is good to know |
 | `[gpu]  the debug pages of step 3 for the GPCs: 0x… 0x…` | The same two numbers as in step 3 |
-| `[gpu]  taken: graphics engine, runlist at 0xc00000` | The engine that it will use |
+| `[gpu]  taken: graphics engine 0, runlist at 0xc00000` | The engine that it will use. The board has a second one, number 1 with runlist `0xc00c00`, which stays in reset. **The first run ended right before this line** |
+| `[gpu]  0x001714 BAR2's instance block: 0xb0…` | Nobody has seen this value at this point yet: **note it** |
 | `[gpu]  NOTE: … does not answer …`, `NOTE: … gave … error answers before a good one`, `NOTE: not as in step 5. It runs` | A finding, not a failure |
 | `[gpu]  NOTE: … reads 0x…, wanted 0x… in the bits 0x…. Going on` | A setting does not read back as it was written. A finding: **note the line** |
 | `… FAILED: … does not answer`, `… it is not 0 any more`, `… is not empty`, `an engine on the graphics engine's runlist is in reset …`, `debug page … after a write, wanted …` | It ended before its first change of this step; the board switches off all the same |
@@ -1263,7 +1270,8 @@ thing changes between two runs.
 
 | Seen | Most likely | Next |
 |---|---|---|
-| Ends while it only looked | A register that answered to the probe does not now | Which one; whether the step needs it |
+| Ends while it only looked | A register that answered to the probe does not now, or a value is not as expected | Which one; whether the step needs it |
+| `the device table: …` | The table is not the one of 2026-12-29 | The devices that step 6 printed |
 | `an engine on the graphics engine's runlist is in reset` | Step 6 has not left all copy engines out of reset | `0x000600` at the look, and what step 6 wrote there |
 | `debug page for … after a write` | Something has changed step 3's pages in the memory unit | Which value; NVIDIA's two programs that ran since. **No further run** before the cause is known |
 | Refused write in or after list 5 | A register that the CPU may not write | Which address the report shows; nothing else. **There may be none:** the ring keeps an address, but the bus only sets its flag (`bus 0x4`, both ring words 0). Then the list and the entry count, and the refused write is that one or one before it in the same list |

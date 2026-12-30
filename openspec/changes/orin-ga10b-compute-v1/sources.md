@@ -99,7 +99,7 @@ Checked on 2026-12-28 against the cited lines. "Ours" marks a limit we chose. "S
 |---|---|---|---|---|---|
 | Error answer of the ring | 0xbad0xxxx: 0xbad001, 0xbad002, 0xbad00f, 0xbad0b0 at the top | `hal/priv_ring/priv_ring_ga10b_fusa.c:97`, `:107`, `:116` | treated like "no register here", everywhere | | `NO_ANSWER` 0xbad0 |
 | Device table, size | 0x224fc: version in the bits 0xf, must be 2; rows from bit 20 on. At most 256 rows: ours | `hw/hw_top_ga10b.h:80` to `:83`; `hal/top/top_ga10b_fusa.c:139` | `ewokos` | version accepted, 20 rows | `DEVICE_TABLE` 0x224fc, `TABLE_VERSION_MASK` 0xf, `TABLE_VERSION` 2, `TABLE_ROWS_SHIFT` 20, `TABLE_ROWS_MOST` 256 |
-| Device table, rows | 0x22800 + 4 i. Bit 31: another row of this device follows. At most 3 | `hw/hw_top_ga10b.h:84` to `:87`; `hal/top/top_ga10b_fusa.c:153` to `:181` | `ewokos` | every device complete | `DEVICE_ROWS` 0x22800, `ROW_MORE_BIT` 31, `DEVICE_ROWS_MOST` 3 |
+| Device table, rows | 0x22800 + 4 i. Bit 31: another row of this device follows. At most 3 | `hw/hw_top_ga10b.h:84` to `:87`; `hal/top/top_ga10b_fusa.c:153` to `:181` | `ewokos` | every device complete: two of type 0, four of type 19, one of type 20 | `DEVICE_ROWS` 0x22800, `ROW_MORE_BIT` 31, `DEVICE_ROWS_MOST` 3 |
 | First row: type, number | type from bit 24, 0x7f, graphics is 0; number from bit 16, 0xff | `hw/hw_top_ga10b.h:91`, `:90`; `include/nvgpu/device.h:49` | | | `DEVICE_TYPE_SHIFT` 24, `DEVICE_TYPE_MASK` 0x7f, `DEVICE_GRAPHICS` 0, `DEVICE_NUMBER_SHIFT` 16, `DEVICE_NUMBER_MASK` 0xff |
 | Second row: is an engine, reset number | bit 30; bits 0xff, must be 12 | `hw/hw_top_ga10b.h:95`, `:92` | `slm-os` demands 12, too | an engine, 12 | `DEVICE_IS_ENGINE_BIT` 30, `DEVICE_RESET_MASK` 0xff, `GRAPHICS_RESET` 12 |
 | Refused write, by GPC | 0x12005c; GPC 0 is bit 0 | `hw/hw_pri_ringmaster_ga10b.h:82` | | 0 throughout | `RING_ERROR_GPCS` 0x12005c, `REFUSED_GPC0_BIT` 0 |
@@ -445,6 +445,8 @@ A register with several of a kind is given with the first; the code computes the
 | In a device's third row: its runlist's registers, and its place there | bits 0x3fffc00, in place; bits 3 | `hw/hw_top_ga10b.h:97` to `:99` | `E` | `DEVICE_RUNLIST_MASK` 0x3fffc00, `DEVICE_PLACE_MASK` 3 |
 | Runlists that we have registers for | 4 from 0xc00000 on, one every 0x400. Seen from the table and from `E`; the number for the doorbell does not follow the place | `hw/hw_top_ga10b.h:98` | both | `RUNLISTS` 4, `RUNLIST_STRIDE` 0x400 |
 
+**Two graphics engines.** Our board's device table (2026-12-29) has two devices of type 0: number 0 with reset 12 and runlist 0xc00000, number 1 with reset 1 and runlist 0xc00c00. Only number 0 is used, as step 3 has always done, and there must be exactly one.
+
 **Engines and what may be left over**
 
 | Constant | Value | Primary | Also | In code |
@@ -763,7 +765,7 @@ Checked on 2026-12-29 against the cited lines. `hg` is `hw/hw_gr_ga10b.h`, `gi`x
 
 | Register | Value | Primary | Also | In code |
 |---|---|---|---|---|
-| Engines out of reset; only read. The graphics engine is bit 12 | 0x600 | `hw/hw_mc_ga10b.h:74` | as in step 6 | `ENGINES_SEEN` 0x600 |
+| Engines out of reset; only read. Graphics engine 0 is bit 12; graphics engine 1, which is in reset and which nobody uses, bit 1 | 0x600 | `hw/hw_mc_ga10b.h:74` | as in step 6 | `ENGINES_SEEN` 0x600 |
 | BAR2's instance block; only read | 0x1714 | as in step 6 | seen on our board | `BAR2_SEEN` 0x1714 |
 | The hub's debug pages, only compared with what step 3 wrote: for writes, for reads. Without an answer nothing depends on them | 0x100cc8, 0x100ccc | as in step 3 | read back on our board in step 3, before ACR; not asked since | `DEBUG_WRITE_SEEN` 0x100cc8, `DEBUG_READ_SEEN` 0x100ccc |
 | FECS's error word, only read | 0x409818 | `hg:572`, word 6 | seen on our board | `FECS_ERROR_SEEN` 0x409818 |
