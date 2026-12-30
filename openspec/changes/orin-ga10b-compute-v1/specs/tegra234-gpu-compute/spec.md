@@ -388,18 +388,22 @@ After the timed answer the same prompt and the same tokens SHALL go through the 
 - **THEN** the pass ends within its limit, and the PMU is looked after at least every 100 ms
 
 ### Requirement: The second pass says what it has compared
-Serial SHALL say how many of how many products were compared, in how many every bit is the CPU's, the first result with other bits and its place, the largest error as a part of its bound, and the time.
+Serial SHALL say how many of how many products were compared, in how many every bit is the CPU's, the first result with other bits and its place, the largest error as a part of its bound, and the time. It SHALL say that other bits are no failure only if the pass has not failed.
 
 #### Scenario: Second pass ends early
 - **WHEN** the second pass ends with a failure
 - **THEN** serial says how many products were compared until then, and in how many every bit was the CPU's
 
-### Requirement: The timed answer is vouched for by the second pass
-The logits of the timed answer SHALL be compared with those of the second pass, bit for bit, after the prompt and after each step. A difference SHALL fail the step, and serial SHALL say at which position, in how many logits, and both values of the first. Serial SHALL say that the timed answer's own products were not compared, that equal logits vouch for them, and for how many of them no logit can.
+### Requirement: The timed answer has the logits of the second pass
+The logits of the timed answer SHALL be compared with those of the second pass, bit for bit, after the prompt and after each step. A difference SHALL fail the step, and serial SHALL say at which position, in how many logits, and both values of the first. If the logits of a position were not kept, the step SHALL fail. Serial SHALL say that the timed answer's own products were not compared, that equal logits speak only against faults that change a logit, and how many products reach none.
 
 #### Scenario: One wrong product in the timed answer only
 - **WHEN** one launch in a step of the timed answer gets an old vector, the tokens are still the recorded ones, and all products of the second pass are right
 - **THEN** the step fails with the position of that step
+
+#### Scenario: Logits of a position are missing
+- **WHEN** the timed answer has logits at fewer positions than it has tokens to compare
+- **THEN** the step fails before the first launch of the second pass
 
 #### Scenario: Second pass fails
 - **WHEN** the second pass fails for any reason
