@@ -507,7 +507,7 @@ for what in wrong-number late-result hang hot; do
     fw=acr kernels=good run vector-$what "$eights" good gpu-vector@$what "$forever"
 done
 # Step 9: matrix products, after step 8 on the same channel. Without its kernel,
-# or with a file that asks for another case, step 8 is the last one.
+# or with a file that says nothing we know, step 8 is the last one.
 nines='9\r\n'
 fw=acr kernels=good run matrix-good "$nines" good none "$cut_now" 14
 fw=acr kernels=good matrix='1\r\n' run matrix-file-1 "$nines" good gpu-matrix@bits-only "$cut_now"
@@ -515,8 +515,16 @@ fw=acr kernels=good run matrix-memory-fast "$nines" good gpu-memory-fast "$cut_n
 fw=acr kernels=old run matrix-old-image "$nines" good none "$cut_now"
 fw=acr run matrix-none         "$nines" good none "$cut_now"
 fw=acr kernels=good matrix='' run matrix-file-empty "$nines" good none "$cut_now"
-for case in 2 4; do
-    fw=acr kernels=good matrix=$case run matrix-file-$case "$nines" good none "$cut_now"
+fw=acr kernels=good matrix=4 run matrix-file-4 "$nines" good none "$cut_now"
+# Case 2, a minute of 12 s, and case 3, whose weights need high memory.
+fw=acr kernels=good matrix='2\r\n' run matrix-minute "$nines" good none "$cut_now" 14
+fw=acr kernels=good matrix='3\r\n' memory=10G run matrix-window "$nines" good none "$cut_now" 14
+fw=acr kernels=good matrix=3 run matrix-no-window "$nines" good none "$cut_now"
+for what in input hang; do
+    fw=acr kernels=good matrix=2 run matrix-minute-$what "$nines" good gpu-matrix@minute-$what "$forever"
+done
+for what in weights weights-guard wrong-row; do
+    fw=acr kernels=good matrix=3 memory=10G run matrix-window-$what "$nines" good gpu-matrix@$what "$forever"
 done
 for what in wrong-row old-input late-result no-results beside hang hot; do
     fw=acr kernels=good run matrix-$what "$nines" good gpu-matrix@$what "$forever"
@@ -1024,9 +1032,12 @@ no_matrix() { # <name> <reason>
         '!GPU step 9|Step 9 will be|MATRIX|of 41'
 }
 no_matrix old-image 'our kernels, for step 9: there is no mv_panel in it'
-no_matrix file-2 '.gpu.matrix.txt: cases 2 and 3 are not in this image'
-no_matrix file-4 '.gpu.matrix.txt: the file for step 9 must say 1'
-no_matrix file-empty '.gpu.matrix.txt: the file for step 9 must say 1'
+no_matrix file-4 '.gpu.matrix.txt: the file for step 9 must say 1, 2 or 3'
+no_matrix file-empty '.gpu.matrix.txt: the file for step 9 must say 1, 2 or 3'
+expect matrix-no-window 'Step limit 9, from' 'Step 9 will be: case 3, matrix products with weights in high memory' \
+    "high memory for the weights: the window's memory is not high" \
+    'NOTE: step 9 is left out: step limit 8 instead of 9' 'Calling ExitBootServices' \
+    'OUR KERNELS RUN ON THE GPU: 201 of 201' 'GPU step 8 of 8 done' "${cut_after[@]}" '!GPU step 9|MATRIX'
 expect matrix-none 'NOTE: without our kernels nothing beyond step 7 is done: step limit 7 instead of 9' \
     'GPU step 7 of 7 done' "${cut_after[@]}" '!GPU step [89]|MATRIX'
 matrix_fails() { # <name> <reason> <pattern after it>...
@@ -1050,6 +1061,70 @@ matrix_fails beside 'launch 204: the memory beside the products changed, first a
 matrix_fails hang 'launch 204: its mark did not come in 1000 ms' 'NOT stopped after'
 matrix_fails hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
     'NOT stopped after'
+
+# Case 2: more than 510 launches in all, so that the ring goes round, and each
+# place of a launch is used at least twice.
+minute_start=('Step limit 9, from' 'Step 9 will be: case 2, the same and then a minute of Granite.s launches'
+    'GPU step 8 of 9 done. Its channel stays for step 9'
+    'GPU step 9: case 2, matrix products, 41 launches, then for 12 s the 184 launches of one Granite token'
+    "${next}ring the doorbell for product 1 of 41: a matrix of 128x1024 and a vector"
+    'the first product: 1 of 1 right' 'the largest shape: 10 of 10 right'
+    "${next}ring the doorbell for 12 s. The CPU writes each vector, and the places of launches")
+expect matrix-minute "${minute_start[@]}" 'the minute: [0-9]+ of [0-9]+ right' ' launches of the minute, ' \
+    'the minute: [0-9]+ launches in 1[2-9][0-9]+ ms' 'the 184 matrix products of a token, [0-9]+ times: the kernels' \
+    'the channel is off after' 'it has read [0-9]+ entries of its ring' \
+    'code, constants, inputs and results are as they must be' 'THE MATRIX PRODUCT IS RIGHT: ' \
+    'guard bands unchanged' 'GPU step 9 of 9 done' 'watched for 1[0-9] of 12 s: guard bands and the 4 MiB' \
+    "${cut_after[@]}" "$never" "$matrix_well|BITS DIFFER|another number than the doorbells"
+python3 -I - "$logs/matrix-minute.log" <<'PY' || fail matrix-minute "not as many launches as there must be"
+import re, sys
+log = open(sys.argv[1], errors="replace").read()
+right, all, equal, too = map(int, re.search(
+    r"IS RIGHT: (\d+) of (\d+), bits equal in (\d+) of (\d+)", log).groups())
+minute = int(re.search(r"the minute: (\d+) launches in", log)[1])
+# The last one: step 6 has a ring, too.
+get = int(re.findall(r"it has read (\d+) entries of its ring", log)[-1])
+assert right == all == equal == too == 41 + minute, (right, all, equal, too, minute)
+assert 2 + 201 + all > 512 + 100, all
+assert get == (2 + 201 + all) % 512, (get, all)
+print(f"PASS matrix-minute: {minute} launches, the ring went round")
+PY
+minute_fails() { # <name> <reason> <pattern after it>...
+    local name=$1 why=$2
+    shift 2
+    expect matrix-minute-$name "${minute_start[@]}" "Step 9 has failed with the minute of matrix products: $why" \
+        'the last launch is number 552 of 552' \
+        'in the minute: token 2, launch 126 of its 184, vector 2 at place 2 of 4. Its memory is place 55, and its entry of the ring 41' \
+        "$@" "GPU step 9 of 9 FAILED: $why" "${unknown4[@]}" '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT'
+}
+minute_fails input 'launch 552: 128 of 128 results are too far off, first row 0: ' ' stopped after'
+expect matrix-minute-input '128x2048 with vector 2: 128 rows are wrong' \
+    'all of them are the right ones for vector 1' 'has failed'
+minute_fails hang 'launch 552: its mark did not come in 1000 ms' 'NOT stopped after'
+# Case 3: every MiB of the weights once.
+window_start=('Step limit 9, from' 'Step 9 will be: case 3, matrix products with weights in high memory'
+    'Weights in high memory: 0x2[89ab][0-9a-f]* to 0x.*, guards included' 'Calling ExitBootServices'
+    '47185920 bytes of made-up weights in high memory, from 0x2[89ab][0-9a-f]* on: written and read again in'
+    'GPU step 1 of 9' 'the tables also show the window with weights in high memory, read-only'
+    'GPU step 8 of 9 done. Its channel stays for step 9'
+    'GPU step 9: case 3, matrix products with weights in high memory, 1 launch and then 45 of 512x1024'
+    "${next}ring the doorbell for product 1 of 46: a matrix of 256x1024 and a vector"
+    'the first product: 1 of 1 right' "${next}ring the doorbell for 45 matrices of 512x1024 in high memory")
+expect matrix-window "${window_start[@]}" 'the weights in high memory: 45 of 45 right' \
+    '512x1024: 45 times, .* GB/s of weights in the mean' 'the channel is off after' \
+    'it has read 249 entries of its ring' 'the weights in high memory are as they were written' \
+    'code, constants, inputs and results are as they must be' \
+    'THE MATRIX PRODUCT IS RIGHT: 46 of 46, bits equal in 46 of 46' 'guard bands unchanged' 'GPU step 9 of 9 done' \
+    'watched for 1[0-9] of 12 s: guard bands and the 4 MiB' "${cut_after[@]}" "$never" "$matrix_well|BITS DIFFER"
+window_ends=("${unknown4[@]}" '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT')
+expect matrix-window-wrong-row "${window_start[@]}" \
+    'Step 9 has failed with the matrix products from high memory: launch 204: 1 of 512 results are too far off, first row 100' \
+    'the last launch is number 204 of 247' ' stopped after' 'the weights in high memory are as they were written' \
+    'GPU step 9 of 9 FAILED: launch 204' "${window_ends[@]}"
+expect matrix-window-weights "${window_start[@]}" 'bits equal to the CPU.s in 45 of 45' \
+    'launch 247: a MiB of the weights in high memory changed, first at byte 0x100000' "${window_ends[@]}"
+expect matrix-window-weights-guard "${window_start[@]}" 'changed a byte at 0x2' 'guard' \
+    '!step 9 of 9 done|CUT THE POWER NOW|MATRIX PRODUCT IS RIGHT'
 
 # A second builder of the image for ACR, written from the tables in sources.md:
 # the kernel must print the same checksum. And what it loaded into the GSP, and
