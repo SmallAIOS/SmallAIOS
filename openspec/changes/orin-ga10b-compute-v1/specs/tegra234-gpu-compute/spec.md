@@ -372,12 +372,45 @@ Before each launch of an answer, every row of its result SHALL hold a value that
 - **WHEN** the mark of a launch is there and one row still holds what the CPU wrote before
 - **THEN** the step fails, and serial shows how many rows have no result and the first of them
 
-### Requirement: An answer says how well its products are known
-The largest distance of a logit from the CPU's in the same boot SHALL be told, after the prompt and after each step of the answer. The end of the step SHALL say that nobody has compared these products one by one, in how many products of the compared token every bit was the CPU's, and that somebody has to explain a distance above 0.001. That distance SHALL NOT fail the step.
+### Requirement: Every product is compared in a second pass
+After the timed answer the same prompt and the same tokens SHALL go through the model a second time, with every product with a weight matrix on the GPU. The CPU SHALL work out each of these products itself, and each result SHALL be within its bound. The CPU's results SHALL only be compared with, never used. The pass SHALL have a time limit of its own.
 
-#### Scenario: Wrong numbers that leave the words alone
-- **WHEN** one launch in a step of the answer gets an old vector, and the tokens are still the recorded ones
-- **THEN** serial shows the distance of the logits after that step, and a note stands behind the line that says that the model has answered
+#### Scenario: One wrong product in the second pass
+- **WHEN** one launch of the second pass gives a result outside its bound
+- **THEN** the step fails with the matrix, the row and both values, no further launch starts, and the board switches off
+
+#### Scenario: Launch that hangs, or a chip that gets too hot, in the second pass
+- **WHEN** a mark of the second pass does not come, or the work gate closes
+- **THEN** the step ends as in the answer, with the launch and the reason
+
+#### Scenario: Slow comparison
+- **WHEN** the CPU needs for the comparison as long as for that of step 9, case 3, on the board
+- **THEN** the pass ends within its limit, and the PMU is looked after at least every 100 ms
+
+### Requirement: The second pass says what it has compared
+Serial SHALL say how many of how many products were compared, in how many every bit is the CPU's, the first result with other bits and its place, the largest error as a part of its bound, and the time.
+
+#### Scenario: Second pass ends early
+- **WHEN** the second pass ends with a failure
+- **THEN** serial says how many products were compared until then, and in how many every bit was the CPU's
+
+### Requirement: The timed answer is vouched for by the second pass
+The logits of the timed answer SHALL be compared with those of the second pass, bit for bit, after the prompt and after each step. A difference SHALL fail the step, and serial SHALL say at which position, in how many logits, and both values of the first. Serial SHALL say that the timed answer's own products were not compared, that equal logits vouch for them, and for how many of them no logit can.
+
+#### Scenario: One wrong product in the timed answer only
+- **WHEN** one launch in a step of the timed answer gets an old vector, the tokens are still the recorded ones, and all products of the second pass are right
+- **THEN** the step fails with the position of that step
+
+#### Scenario: Second pass fails
+- **WHEN** the second pass fails for any reason
+- **THEN** words, speed, distances and launch times of the timed answer are on serial already
+
+### Requirement: An answer says how far it is from the CPU's
+The largest distance of a logit from the CPU's in the same boot SHALL be told, after the prompt and after each step of the answer. The end of the step SHALL say that somebody has to explain a distance above 0.001, or a product with other bits than the CPU's. Neither SHALL fail the step.
+
+#### Scenario: Products with other bits in both passes
+- **WHEN** one product has another lowest bit than the CPU's, the same in the answer and in the second pass
+- **THEN** the step passes, serial names the matrix and the row, and a note stands behind the line that says that the model has answered
 
 ### Requirement: Nothing holds up the channel's stop
 From the start of the model's first launch until the channel is off, the kernel SHALL NOT free the model. Serial SHALL show the longest time between two looks after the PMU, and the longest one while no launch was under way, with the launch before it.

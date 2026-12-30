@@ -948,6 +948,10 @@ None of these is a fact about the chip. Checked with the model's file on 2026-12
 | Threads of a block, a row for each | 128 | our choice, as in step 9 | `BLOCK` |
 | Most rows of one launch | 6272 | our choice, 100352 / 16, the largest of step 9 | `MOST_ROWS` |
 | Bytes of all weights in panels | 704,643,072 | shapes in the model's file, 169 matrices | in the test only |
+| Products and launches of the reference answer, and of the second pass over it | 7,400 and 7,520 each | 37 tokens of the prompt, 7 steps, the head for 8 of them | none: the kernel counts them from the layout |
+| Of these, products that reach no logit | 171 | our count, tested: 4 matrices of the last layer for 36 tokens, and the first token's query in 27 layers | `products_without_a_logit` in `cpu_decoder.rs` |
+| Limit for the second pass | 240 s | our choice: 173 s at the pace of the CPU in step 9, case 3, on the board | `CHECKED_MS` in `answer_run.rs` |
+| Between two looks after the PMU, at least | 1 ms | our choice; it wants one every 100 ms | `SOON_US` |
 | Step of a rounding, `f32` and `f64` | 2^-24, 2^-53 | IEEE 754, to nearest; `fma.rn.f32` in NVIDIA's PTX manual rounds once | `limit` in `products.rs` |
 
 ## Firmware files

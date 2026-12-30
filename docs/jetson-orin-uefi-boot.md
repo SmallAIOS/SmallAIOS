@@ -1592,8 +1592,9 @@ serial log.
 ## Granite with the GPU: the visit sheet for step 10
 
 For step 10 of OpenSpec `orin-ga10b-compute-v1`. IBM Granite 4.0 350M answers "What
-is the capital of France?" twice in one boot: first on the CPU, as on 2026-12-28, and
-then with every product with a weight matrix worked out by the GPU. **It has not run
+is the capital of France?" in one boot first on the CPU, as on 2026-12-28, then with
+every product with a weight matrix worked out by the GPU, whose time is taken, and
+then once more in the same way, while the CPU compares every product. **It has not run
 on a board yet.** Neither has this image, which has the GPU steps and the language
 model in one.
 
@@ -1640,7 +1641,8 @@ sync && umount "$STICK"
 ### The boot
 
 **Ten seconds without power,** then stick in, log running, plug in. From leaving UEFI
-to `CUT THE POWER NOW` it takes about 3 minutes, two of them for the watch. Reading the model
+to `CUT THE POWER NOW` it takes about 3.5 minutes, two of them for the watch. If the
+CPU's comparison is slow, it may be up to 7. Reading the model
 takes about 8 seconds. Before `Calling ExitBootServices` there must be all of these:
 
 - `Model in memory: 3 files`
@@ -1670,18 +1672,23 @@ Then, with the times to expect:
 | Steps 1 to 9 as on their sheets | About 28 s with the countdown |
 | `[gpu]  the tables also show the window … Nobody could look after the PMU for … us …` | In step 7. 10752 us in case 3 of step 9 |
 | `[gpu]  GPU step 9 of 10 done. Its channel stays for step 10 …`, `GPU step 10: the model answers …` | It begins |
-| `>> [gpu]  ring the doorbell for all products of one token …` | 5 to 12 seconds: the CPU works out each product again |
-| `[gpu]  the first token's products: 169 of 169 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 169 …` | **Note both numbers.** 169 are expected |
+| `>> [gpu]  ring the doorbell for all products of one token …` | About a second: the CPU works out each product again |
+| `[gpu]  the first token's products: 169 of 169 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 169 … ms` | **Note both numbers.** 169 are expected. **And the time:** the second pass takes about 34 times as long, plus some seconds |
+| `[gpu]  one token, compared: … ms in all, …` | Launches and their times, right after each part |
 | `[gpu]  NOTE: … RESULTS HAVE OTHER BITS …` | No failure. **No further boot** until somebody has explained it |
 | `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2 |
 | `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
 | `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
 | `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure |
 | `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** 0.00004 to 0.00008 each in QEMU and on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
+| `[gpu]  the answer is there: 7400 products in 7520 launches, and its words are the CPU's. Nobody has compared these products yet`, `[gpu]  the answer: … ms in all, …` | **The timed answer is complete.** These lines stay, whatever comes after them. **Note the second one** |
+| `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **20 to 45 seconds with little on serial but the heartbeat and, every 5 seconds, the clocks.** 4 minutes at most, then the board ends it |
+| `[gpu]  the second pass's products: 7400 of 7400 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 7400. The largest error is … ms` | **Note all of it.** 7400 with equal bits, and 0.083 as the largest error, are expected |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
 | `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be some thousands, and below 87000. A NOTE behind the first one is no failure |
-| `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, and 169 in 184 for the token compared before …` | **Passed** |
-| `[gpu]  NOBODY HAS COMPARED THE ANSWER'S PRODUCTS ONE BY ONE. Of the token compared before, 169 of 169 have the CPU's bits. No logit of the answer is further than 0.0000… from the CPU's` | **As good as it gets.** Both numbers belong to the result |
+| `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, 169 in 184 for the token compared before, and 7400 in 7520 for the second pass …` | **Passed** |
+| `[gpu]  THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: 7400 of 7400, all within the bound, 7400 with the CPU's bits …` | **As good as it gets** |
+| `[gpu]  The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions, and that is what vouches for them, but for 171 whose results reach no logit. No logit is further than 0.0000… from the CPU's` | What is known of the timed answer. It belongs to the result |
 | `[gpu]  NOTE: PRODUCTS WITH OTHER BITS …`, `[gpu]  NOTE: A LOGIT FURTHER THAN 0.001000 …` | Passed, but **no further boot** until somebody has explained it |
 | `[gpu]  ON THE CPU: embedding, norms, …` | What the GPU did not do |
 | `[gpu]  GPU step 10 of 10 done`, `Now the GPU is watched for 120 s` | **Leave the power on** |
@@ -1690,7 +1697,8 @@ Then, with the times to expect:
 | `[gpu]  Step 10 has failed …: …`, then `for the model: … launches … have ended well …` | The reason, and which launch. Then the report |
 | `[gpu]  GPU step 10 of 10 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
 
-Step 10 should take 10 to 25 seconds, 60 at most, and the watch after it 120. In the minute of case 2 `temp_c`
+Step 10 should take 30 to 70 seconds: at most 60 for the compared token and the
+answer, and at most 240 for the second pass. The watch after it takes 120. In the minute of case 2 `temp_c`
 rose by less than 5 degrees.
 
 ### What a failure points to
@@ -1701,11 +1709,13 @@ rose by less than 5 degrees.
 | The same, with a matrix of which case 1 has had the shape, and all rows | The place of its weights in the window | The byte in the copy, in `for the model: …` |
 | `… of … rows have no result` | Blocks that did not run, or results still in a cache | The first row, and whether they came late |
 | `is infinite or no number` | Weights or a vector read from a wrong place | The matrix and the launch |
+| `the second pass has other logits than the answer` | One of the two passes got other numbers from the same launch. If all products of the second pass were within the bound with equal bits, it was the timed answer: old memory, or a result that came late | The line `the model has ended early …`: position, both values, the distance. **No further run** before the cause is known |
+| A product outside its bound or a launch that fails, and only in the second pass | As in the answer. The same product was right enough in the answer, so it does not happen each time | The launch, how long the GPU had waited before it, the temperature |
 | `its answer is not the CPU's`, and all products before were within the bound | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
 | `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9 | As there |
 | `something has failed on the CPU` | Not the GPU | The line `the model has ended early …` says what |
 | `it counts other products than so many tokens need` | Our program | The numbers in the line `the model has ended early …` |
-| `it took longer than 60000 ms` | The CPU's work between the products | The times and the heartbeats |
+| `it took longer than 60000 ms`, or `240000` in the second pass | The CPU's work between the products | The times and the heartbeats, and the time of the first token's comparison |
 
 **Do not repeat a failed step 10.** Set `step.txt` to `0` and bring back the whole
 serial log.
