@@ -48,7 +48,7 @@ See `proposal.md` for why and for the owner's decisions, `sources.md` for every 
 | **7. Compute channel** | Sets up the graphics engine; five lists of the netlist file bring it into its first state; FECS saves that as the first context image; a channel with a copy of it, submitted **once in a boot** on the graphics engine's runlist. No kernel runs | `THE COMPUTE CONTEXT WORKS`: the compute class was selected and both marks are there; times; after a failure about 200 registers, with the list and the entry | Second reader for all memory; a model of engine, FECS and host that panics at a wrong order; every read with one error answer, and with none at all; the same in QEMU with a stand-in for FECS that writes the image through the kernel's real tables | **High.** 34 registers get addresses, and FECS writes 0x7d500 bytes to one of them | 2 s for each of FECS's two answers, 500 ms for an idle engine, 1 s for each mark, 10 s in all, then 120 s of watching | One try to stop the channel. The graphics engine is not put into reset, because FECS runs in it. Every failure switches the board off (decision 22) |
 | **8. First kernel** | On the channel of step 7, before it is taken off: `vector_add` over 1024 numbers once, then 100 times, then `write_last` 100 times. One launch at a time, all results compared | `OUR KERNELS RUN ON THE GPU: 201 of 201`, times; after a failure the launch, its mark and first results, and the report of step 7 | Image parser with damaged files; launch descriptor by field; same kernels on the PC's GPU; a model of the shader units that decodes the descriptor itself; wrong results at each place; the same in QEMU | Medium. First GPU heat, small | 1 s for each launch, 30 s in all, then 120 s of watching | One try to stop the channel. A kernel that hangs cannot be stopped in the default mode. Every failure switches the board off (decision 23) |
 | **8b. Hang on purpose** | An endless kernel, then stop it | Time until stopped, whether a kernel runs afterwards | Recovery order in the simulator | Medium. May need the power cut | 10 s | Switch the board off |
-| **9. Matrix product** | BF16 matrix times vector against the CPU | Largest error, GB/s, temperature | Same kernel and data on the PC's GPU | Medium: heat and power | 1 s per launch, 60 s per run | End at the launch boundary |
+| **9. Matrix product** | On the channel of step 7, after step 8: BF16 matrix times vector, 41 launches in five of Granite's shapes, made-up numbers. **Not yet built:** 60 seconds with memory of launches used again (case 2), and weights in 675 MiB of high memory (case 3) | `THE MATRIX PRODUCT IS RIGHT: 41 of 41`, in how many every bit is the CPU's, GB/s for each shape, the memory's rate | Same kernel and data on the PC's GPU; a model that computes from the GPU's view of memory; wrong, late and missing results; the same in QEMU with fewer rows | Medium: heat and power | 1 s for each launch, 20 s in all, then 120 s of watching | One try to stop the channel. Every failure switches the board off (decision 24) |
 | **10. All kernels, one layer** | Each kernel against vectors, then one Granite layer | Pass or fail, largest difference | Same on the PC's GPU | Medium | 1 s per launch | As step 9 |
 | **11. Granite 350M** | The reference prompt | Answer, `tokens match` | Whole session on the PC's GPU | Medium: longest load | 1 s per launch; gate between | As step 9 |
 | **12. Speed** | Memory rate, GPU rate, batching, one change at a time | Tokens/s, only with matching tokens | Message encoding | Medium-high: most heat and power; the supply may cut out | As step 11 | Take the rate request back, then as step 9 |
@@ -507,6 +507,37 @@ One finding: all five of FECS's marks were in the image after "bind" already, wi
 | `write_last`, 99 long ones | 2176 / 19886 / 20097 us |
 
 The last `write_last` did 1810590 rounds in about 20 ms at 306 MHz, about 3.4 clocks for each. No descriptor was changed by the chip, no SM word had a bit, and no error answer came. The channel was off after 218 us, and 883 words of its image had changed. 0x4041b0 read 0x00200000 after C2 and 0 in the boot before, without any error. 120 s of watch were quiet, 37.5 °C at most.
+
+### 24. Step 9 judges a matrix product by a proven bound
+
+**As built,** on the PC and in QEMU; not on a board yet. `matrix.rs` has the memory and the numbers, `matrix_run.rs` the launches.
+
+- **What is new on the board is the kernel, and nothing else.** `mv_panel` multiplies a BF16 matrix with one vector, in blocks of 128 threads, a row for each. It uses neither shared memory nor a barrier, so it launches with the descriptor of step 8 and other values in it. The refusal of shared memory stays. The weights lie in panels of 32 rows, four columns at a time, so that threads of one instruction read neighbours.
+- **41 launches,** all after the 201 of step 8, one at a time, each with a descriptor, constants and commands of its own; the results go to two places in turn: 256x1024 once, each shape once, each shape five times with the vectors in turn, 6272x1024 ten times. The shapes are Granite's, the last one a sixteenth of the head. With a limit of 8 every event is as before; a test compares them.
+- **The weights and vectors are made up,** by a formula with another seed in each boot. Weights have exponents 118 to 125, inputs 126 and 127. So each product is a multiple of 2^-40 below 1, a sum of 2048 needs 51 bits, and the CPU's `f64` holds it without an error. Real weights come in step 10; this argument does not hold for them.
+- **What decides is |y - r| <= g S,** with r the exact sum, S the sum of the absolute products, g = k u / (1 - k u), u = 2^-24, k = columns / 4 + 2: 1.54e-5 for 1024 columns. A product passes at most columns / 4 fused steps and two additions, each rounded once. This is arithmetic and no guess about the chip, so no logged value is needed for it. On the PC's GPU the largest error was 1.1e-7 S.
+- **Whether every bit is the CPU's is always looked at and only told.** The bound sees only a small part of errors in the lowest bit of a weight, 8 % on the PC. A log with less than `bits equal in 41 of 41` is a pass that somebody has to explain before the next boot.
+- **The layout is stated twice.** Memory is filled word by word, by a formula that knows no rows. The CPU's answer finds a weight by row and column in a way of its own.
+- **The CPU's answers are ready before the first launch,** so it never competes with the GPU for memory while a time is taken. It works in pieces, with a look after the PMU between.
+- **The second reader compares numbers with sizes.** For this kernel it states in decimal: weights rows x columns x 2 bytes at a multiple of 256, vector columns x 4 at a multiple of 16, result rows x 4, rows a multiple of 128 and equal to the threads. Until now nobody compared an argument that is a number with the memory beside it.
+- **The page tables are read in full once,** when the memory of launches is first checked, and compared again after each part. Before, they were read before each launch.
+- **Looks for the mark come every 20 us** instead of 100, as the time shall say how fast the memory is. That holds for these launches only.
+- **After wrong results** the report says how many rows, in how many blocks, the first one with its bound, and which other vector they would fit. There is no look whether the right ones still come, unlike in step 8: `write_last` has shown on the board that the mark comes at the kernel's end.
+- **Without the kernel, or if `\gpu\matrix.txt` says anything but 1, the limit falls to 8.** No file means case 1.
+- **Told and never judged:** GB/s, times, bits, and the memory's rate, which the power controller may raise by itself.
+
+**Narrowed, openly.** Tasks 8.2 and 8.3 of the first plan asked for block sizes 1, 64 and 256, and for 60 seconds at 306, then 408 MHz.
+
+| Was planned | Now | Why |
+|---|---|---|
+| Shared memory in the kernel, its sizes in the descriptor before step 9 | Not used. Still refused | Nothing we may use has a source for those fields, and the product does without |
+| 408 MHz in step 9 | Moved to step 12, speed | At 204 MHz the memory gives 6.5 GB/s at most, by calculation. A faster GPU would show nothing |
+| 60 seconds of launches | Case 2, not built yet | It needs places of launches used again and a ring that wraps. Both are changes in the code that decides where the GPU writes, and case 1 says first whether the speed is worth it |
+| Weights where Granite's will be | Case 3, not built yet | The second reader permits work only below 0x20000000. A window needs a second range and 340 pages of tables |
+
+**Power, by calculation and not measured.** At the supply: 24 W for step 9 and for Granite at 306 and 204 MHz; 33 W if the power controller raises the memory's rate to 3199 MHz; 33 to 38 W with the GPU at up to 918 MHz as well. The limit stays 35 W. Before the memory's or the GPU's rate is raised, a wattmeter is needed; above 32 W measured, no further stage. If the board goes dark, take the supply as the first suspect and do not repeat the stage.
+
+*Alternative:* real weights at once. 705 MB must then be read, checked and rearranged in the same image, and a failure has more possible causes.
 
 ## Risks / Trade-offs
 

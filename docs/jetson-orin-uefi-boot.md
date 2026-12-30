@@ -1435,6 +1435,94 @@ serial log.
 
 ---
 
+## Matrix products: the visit sheet for step 9
+
+For step 9 of OpenSpec `orin-ga10b-compute-v1`. After the 201 launches of step 8,
+on the same channel, the kernel multiplies matrices of Granite's sizes with
+vectors, 41 times, and compares every result with its own. The numbers are made
+up; no model is needed. **It has not run on a board yet.**
+
+**One visit, one boot, from a cold start,** and it needs a go. The terms of the
+sheets for steps 4, 5 and 8 apply in full: a person stays at the board all the
+time with the plug in reach, and a kernel that hangs cannot be stopped.
+
+**The supply** gives 19 V and 2.34 A. About 24 W are expected, by calculation, and
+33 W if the power controller raises the memory's rate by itself. If you have a
+wattmeter for the wall, note idle and highest. If the board goes dark or starts
+again under load, suspect the supply, cut the power and do not repeat it.
+
+### Prepare the stick on the PC
+
+As on the sheet for step 8, with the new kernel and **both new files of our
+compiled kernels**, and:
+
+```bash
+echo 9 > "$STICK/gpu/step.txt"
+rm -f "$STICK/gpu/copy.txt" "$STICK/gpu/launch.txt" \
+   "$STICK/gpu/probe.txt" "$STICK/gpu/matrix.txt"
+sync && umount "$STICK"
+```
+
+Run the parser of the kernel over the image first, as there.
+
+### The boot
+
+**Ten seconds without power,** then stick in, log running, plug in. Before
+`Calling ExitBootServices` there must be all three:
+
+- `Step limit 9`
+- `Our kernels: … 6 in it, checksum and shape right`
+- `Step 9 will be: case 1, matrix products of made-up numbers`
+
+| Line | What is wrong on the stick |
+|---|---|
+| `… step limit 8 instead of 9` | The files of our kernels are those of step 8, or there is a `matrix.txt` that does not say 1. The line before says what |
+| `… step limit 7 instead of 9`, or 6, 5, 2 | As on the sheet for step 8 |
+
+Cut the power, put it right and start again. That is safe at any line.
+
+Up to the end of step 8 everything is as on its sheet. Then:
+
+| Line | Meaning |
+|---|---|
+| `[gpu]  OUR KERNELS RUN ON THE GPU: 201 of 201 …`, `GPU step 8 of 9 done. Its channel stays for step 9 …` | |
+| `[gpu]  GPU step 9: matrix products, 41 launches …` | It begins |
+| `[gpu]  made-up weights and 4 vectors: written in … us, and the CPU's answers in … us …` | Up to a few seconds. Note them |
+| `[gpu]  clocks: GPC 0 306000000 Hz, … memory 204000000 Hz` | Comes after every part. **Note a memory rate other than 204000000.** It is no failure |
+| `>> [gpu]  ring the doorbell for product 1 of 41 …` | The first matrix product on this GPU |
+| `[gpu]  the first product: 1 of 1 right …` | **It has computed** |
+| `[gpu]  256x1024: … GB/s of weights …`, and the same for the four other shapes | **Note the GB/s of 6272x1024.** At most about 6.5 are possible at 204 MHz |
+| `[gpu]  …: bits equal to the CPU's in … of …` | All of them are expected |
+| `[gpu]  NOTE: launch …: BITS DIFFER from the CPU's in … rows …` | The answer is near enough, and somebody must find out why it differs. Nothing to do at the board |
+| `[gpu]  THE MATRIX PRODUCT IS RIGHT: 41 of 41, bits equal in 41 of 41 …` | **Passed** |
+| `[gpu]  GPU step 9 of 9 done`, `Now the GPU is watched for 120 s` | **Leave the power on** |
+| `[gpu]  DONE. … CUT THE POWER NOW …` | **Do it** |
+| `[gpu]  Step 9 has failed …: …` | Which part, which launch, and the reason. Then the report |
+| `[gpu]  … rows are wrong, in … blocks`, `row …: …, wanted …`, `all of them are the right ones for vector …` | **Note them** |
+| `[gpu]  GPU step 9 of 9 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
+
+Step 9 should take two to five seconds, 20 at most. `temp_c` should rise by a few
+degrees at most.
+
+**This is the end of the visit.** If the bits differ, or 6272x1024 has less than
+1 GB/s, the next step waits until the log was read.
+
+### What a failure points to
+
+| Seen | Most likely | Next |
+|---|---|---|
+| Few rows wrong, in one block | One group of threads, or its place | The first row and both values |
+| All rows wrong, and they fit another vector | Old memory seen by the GPU | The caches at the start of a launch |
+| All rows wrong, and nothing fits | The layout, or the parameters | The same shape on the PC's GPU |
+| `its mark did not come` | As on the sheet for step 8 | The shape and the number of blocks |
+| `the memory beside the products changed` | A wrong address | **No further run** before the cause is known |
+| `it took longer than 20000 ms` | The CPU's own work, or a very slow memory | The times in the log |
+
+**Do not repeat a failed step 9.** Set `step.txt` to `0` and bring back the whole
+serial log.
+
+---
+
 ## CI parity
 
 Phase 2 doesn't yet have a CI gate that boots the .efi under emulation —

@@ -62,18 +62,22 @@ No signed firmware, no GPU memory access.
 
 - [x] 7.1 Make the Rust kernel crate with the wrappers for shared memory, barrier and fused multiply-add, and `vectorAdd`; verify on the build PC's GPU (`sm_86`) against the CPU
 - [x] 7.2 Write the kernel build script: Rust to PTX, `ptxas` to image, manifest; verify two clean builds give the same checksum, a wrong version of either tool is refused, and PTX with a call, or with another number of barriers than declared, is refused
-- [x] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header. (`image.rs`, `launch.rs`, `launch_walk.rs`. The test of our real image is run by hand, since no image may be in the repository. A kernel with shared memory is refused at the launch until its sizes in the descriptor have a source: before step 9)
+- [x] 7.3 Write the image parser and the launch descriptor; verify with random and damaged images, and each descriptor field against NVIDIA's class header. (`image.rs`, `launch.rs`, `launch_walk.rs`. The test of our real image is run by hand, since no image may be in the repository. A kernel with shared memory is refused at the launch until its sizes in the descriptor have a source. Step 9 does without: design decision 24)
 - [x] 7.4 Write the finish sequence of design decision 14; verify the command order with host tests. (The commands are in `launch_commands.rs`, the CPU's half in `finish.rs`, and on the window, with the limits of step 8, in `vector_run.rs`. The simulator refuses another order)
 - [x] 7.4a Write step 8 as design decision 23 has it: kernels from the stick, 201 launches, all results compared; verify on the PC and in QEMU with wrong, late and missing results, a kernel that never ends, writes beside the results, error answers and silent registers
 - [x] 7.4b Independent review of step 8; verify its findings are fixed before boot 2 (2026-12-29: nothing that lets the GPU write to a wrong place, and no wrong result that passes. Two findings to fix first, both true and fixed with tests: a changed word of a used descriptor could have failed a good run, and `write_last` would have run 1 to 2 ms instead of 20. Design decision 23 has both)
 - [x] 7.5 On the board, attended, in one visit with two cold starts: step limit 7, and only if that log is good step limit 8, by the visit sheet; verify all results of 1 + 100 launches of `vector_add` and 100 of `write_last` (2026-12-30, both boots passed at the first try with this image: 201 of 201 launches right. Values in design decision 23)
-- [ ] 7.6 On the board, attended: the endless kernel; verify it stops within 10 seconds and `vectorAdd` works afterwards, or record that it does not and that the board switched off
+- [ ] 7.6 (Moved behind Granite's first answer: no launch before that takes longer than about 20 ms.) On the board, attended: the endless kernel; verify it stops within 10 seconds and `vectorAdd` works afterwards, or record that it does not and that the board switched off
 
 ## 8. Matrix product: step 9
 
-- [ ] 8.1 Write the power plan for steps 9 to 12 against the 44 W supply: expected draw per stage, how it is measured, when to go back; verify each stage stays at or below 35 W
-- [ ] 8.2 Write the BF16 matrix-vector kernel in Rust; verify on the build PC's GPU with block sizes 1, 64 and 256 against the CPU
-- [ ] 8.3 On the board, attended: 60 seconds with the gate between launches at 306, then 408 MHz; verify the error limit and record speed and temperature
+- [ ] 8.1 Write the power plan for steps 9 to 12 against the 44 W supply: expected draw per stage, how it is measured, when to go back; verify each stage stays at or below 35 W. (Written, in design decision 24. Open: the figures are calculated from another board's, and nothing was measured on ours. The last stage, with the GPU at 918 MHz, may pass 35 W)
+- [x] 8.2 Write the BF16 matrix-vector kernel in Rust; verify on the build PC's GPU with block sizes 1, 64 and 256 against the CPU. (2026-12-30: `mv_panel`, with blocks of 1, 7, 32, 64, 128 and 256 threads, in Granite's shapes, every bit the CPU's, and with any BF16. It has no shared memory: design decision 24)
+- [x] 8.2a Write case 1 of step 9 as design decision 24 has it: 41 products after step 8, on its channel, behind a limit of 9; verify that a limit of 8 gives the same events as before, and on the PC and in QEMU wrong, late and missing results, those of another vector, a kernel that never ends, writes beside the results, and an image without the kernel. (2026-12-30. In QEMU with at most 512 rows; there the full size takes longer than the step may)
+- [ ] 8.2b Independent reviews of step 9, one of the memory and one of what is judged and by which logged value; verify findings are fixed before the visit
+- [ ] 8.2c Write case 2, 60 seconds with memory of launches used again and a ring that wraps, and case 3, weights in a window of high memory; verify as in 8.2a. Only if the board's GB/s in case 1 is worth it
+- [ ] 8.3 On the board, attended: case 1 with step limit 9, by the visit sheet; verify all 41 products and record GB/s for each shape, the memory's rate and the temperature. (Was: 60 seconds at 306, then 408 MHz. The 60 seconds are case 2, and 408 MHz has moved to step 12: design decision 24)
+- [ ] 8.4 On the board, attended: 60 seconds with the gate between launches at 306 MHz; verify the error limit and record speed and temperature. Needs 8.2c
 
 ## 9. Granite: steps 10 and 11
 

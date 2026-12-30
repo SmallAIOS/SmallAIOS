@@ -217,8 +217,41 @@ A launch SHALL count as finished only when the GPU kernel has ended and its writ
 - **WHEN** one of the 1024 numbers of any launch differs in one bit
 - **THEN** the step fails, no further launch starts, and serial names the launch, the number, and both values
 
+### Requirement: A matrix product is judged by a proven bound
+In step 9 each result SHALL be compared with the exact sum of the same numbers, and SHALL differ by no more than the kernel's roundings can make at most. How many products have every bit in common with the CPU's SHALL be told and SHALL NOT decide. Speed and the memory's rate SHALL only be told. Step 9 SHALL take at most 20 seconds in all.
+
+#### Scenario: One row outside the bound
+- **WHEN** one result of any launch is farther from the exact sum than its bound
+- **THEN** the step fails, no further launch starts, and serial names the shape, the vector, the row, both values and the bound
+
+#### Scenario: Near enough with other bits
+- **WHEN** all results are within their bounds and one differs from the CPU's in its lowest bit
+- **THEN** the step goes on, and serial names the launch and the row and counts the product as not equal
+
+#### Scenario: Result of another vector
+- **WHEN** the results are those that another vector of the step would give
+- **THEN** the step fails, and serial says which vector fits
+
+### Requirement: Rows and columns fit the memory of a launch
+Before the doorbell of a matrix product, a second reader SHALL compare its rows, columns, blocks and threads with the sizes and places of the matrix, the vector and the result.
+
+#### Scenario: Too many rows
+- **WHEN** the rows of a launch would need more memory than was set aside for its matrix or its result
+- **THEN** the launch is refused before its doorbell
+
+#### Scenario: Page tables that have changed
+- **WHEN** the channel's page tables show something else than before the first launch
+- **THEN** the step fails
+
+### Requirement: Step 9 runs only what was asked for
+If the image of our kernels has no matrix product, or `\gpu\matrix.txt` holds anything but the number of a case that the kernel can do, the step limit SHALL fall to 8. Without the file, case 1 SHALL run.
+
+#### Scenario: Case that this image does not have
+- **WHEN** the file says 2
+- **THEN** serial says so before the exit from UEFI, and step 8 is the last one
+
 ### Requirement: Kernels change nothing but their results
-After each part of step 8 and at its end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure, except in the descriptor of a launch that has ended: the hardware may keep its state there, so a change SHALL only be told, with the word, a launch, and the old and the new value. A descriptor SHALL NOT be used twice, and SHALL be compared in full before its doorbell.
+After each part of steps 8 and 9 and at their end, the kernel SHALL look at the code, the constant banks, the descriptors, the inputs, and the memory between and around the results. A change there SHALL be a failure, except in the descriptor of a launch that has ended: the hardware may keep its state there, so a change SHALL only be told, with the word, a launch, and the old and the new value. A descriptor SHALL NOT be used twice, and SHALL be compared in full before its doorbell.
 
 #### Scenario: Write beside the results
 - **WHEN** a byte between two results has changed
