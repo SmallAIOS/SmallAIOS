@@ -1440,8 +1440,8 @@ serial log.
 For step 9 of OpenSpec `orin-ga10b-compute-v1`. After the 201 launches of step 8,
 on the same channel, the kernel multiplies matrices of Granite's sizes with
 vectors, 41 times, and compares every result with its own. The numbers are made
-up; no model is needed. **Case 1 passed on an Orin NX on 2026-12-30; cases 2 and 3
-have not run on a board yet.** In QEMU it ran with at
+up; no model is needed. **Cases 1 and 2 passed on an Orin NX on 2026-12-30; case 3
+has not.** In QEMU it ran with at
 most 512 rows. The full sizes, up to 6272 rows in 49 blocks, have run in the
 simulator of the tests and on the PC's GPU, which is another chip.
 
@@ -1528,7 +1528,11 @@ sync && umount "$STICK"
 
 **Ten seconds without power,** then as before. New is that memory of launches is
 used again and that the GPU works for most of a minute. **It is the longest load so
-far:** watch `temp_c` and listen to the fan.
+far:** watch `temp_c` and listen to the fan. If there is a wattmeter, note its highest
+value. If the board goes dark, do not repeat the run.
+
+On 2026-12-30 the memory's rate went from 204 to 2133 MHz by itself under this load,
+and back afterwards. The 120000 launches that are enough were then done after 48 s.
 
 | Line | Meaning |
 |---|---|
@@ -1537,7 +1541,7 @@ far:** watch `temp_c` and listen to the fan.
 | `>> [gpu]  ring the doorbell for 60 s …` | The minute begins |
 | `[gpu]  the minute: … of … right …`, `… launches of the minute, whole tokens: …`, `clocks: …` | Every 5 s. **Note a memory rate that changes** |
 | `[gpu]  the minute: … launches in … ms …` | **Note the GB/s,** and what a launch takes beside its kernel |
-| `[gpu]  the 184 matrix products of a token, … times: the kernels … us in the mean …` | **The number this boot is for.** By the times of case 1 on 2026-12-30: about 147000 us for the kernels, and about 210000 to 245000 us with everything between them. 108000 us would be the best possible, at 6.5 GB/s. Another number is no failure: **note it** |
+| `[gpu]  the 184 matrix products of a token, … times: the kernels … us in the mean …` | **The number this boot is for.** On 2026-12-30: 28370 us for the kernels and 73122 us with everything between them, with the memory at 2133 MHz. At 204 MHz about 147000 and 210000 to 245000 us, by the times of case 1. Another number is no failure: **note it** |
 | `[gpu]  THE MATRIX PRODUCT IS RIGHT: N of N, bits equal in N of N …` | **Passed,** if all the numbers are the same |
 | `[gpu]  in the minute: token …, launch … of its 184, vector … at place … …` | Only after a failure. **Note it** |
 
@@ -1576,7 +1580,7 @@ Cut the power and bring back the log.
 | All rows wrong, and nothing fits | The layout, or the parameters | The same shape on the PC's GPU |
 | `its mark did not come` | As on the sheet for step 8 | The shape and the number of blocks |
 | `the memory beside the products changed` | A wrong address | **No further run** before the cause is known |
-| Case 2 only, and `right ones for vector …` or `its mark is 0x5a08…, wanted …` | Old memory of a place that was used before | The place, the entry, and how many launches were right before |
+| Case 2 only, and `right ones for vector …` or `its mark is 0x5a0…, wanted …`, or `its mark did not come` | Old memory of a place or of an entry of the ring that was used before | The place, the entry, and how many launches were right before. Launch 249 is the first in a used place, 511 the first behind the wrap of the ring |
 | Case 3 only, `a MiB of the weights in high memory changed` | Somebody has written there. The GPU may not | **No further run** before the cause is known |
 | Case 3 only, wrong results or a fault | The page tables of the window | The first matrix that is wrong, and the fault's address |
 | `it took longer than … ms` | The CPU's own work, or a very slow memory | The times in the log |

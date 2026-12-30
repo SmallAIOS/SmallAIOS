@@ -16,7 +16,7 @@ use super::first_context_tests::our_files;
 use super::image::{Image, Kind};
 use super::image_tests::{code_of, fake, invented, usual, Fake};
 use super::matrix::{
-    check_kernel, limit, parse_matrix, Answer, Case, Numbers, MAX_MATRIX_FILE, PRODUCTS,
+    check_kernel, limit, parse_matrix, Answer, Case, Numbers, MAX_MATRIX_FILE, MOST_ROWS, PRODUCTS,
     ROWS_AT_ONCE, SHAPES,
 };
 use super::region::tests::lend;
@@ -83,7 +83,7 @@ pub(super) fn go(change: impl FnOnce(&mut Orin)) -> Result9 {
 /// the test that takes one from this PC.
 pub fn an_image_gets_through(image: Image<'static>) {
     let result = go(|board| {
-        board.most_rows = 6272;
+        board.most_rows = MOST_ROWS;
         prepare_with(board, image, |name| {
             image.kernel(name).unwrap().code().to_vec()
         });
@@ -213,7 +213,7 @@ fn wanted() -> Vec<(u32, u32, usize)> {
 /// tests.
 #[test]
 fn a_good_run_makes_exactly_these_products() {
-    let result = go(|board| board.most_rows = 6272);
+    let result = go(|board| board.most_rows = MOST_ROWS);
     passed(&result, 41);
     let board = result.0;
     let chip = board.chip.borrow();
