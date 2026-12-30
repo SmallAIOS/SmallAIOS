@@ -343,13 +343,20 @@ pub trait Launcher {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), DecoderError>;
+
+    /// As [`MatrixProduct::between`].
+    fn between(&mut self) -> Result<(), DecoderError> {
+        Ok(())
+    }
 }
 
 /// Works out a decoder's products in launches of `mv_panel`.
 pub struct PanelProducts<'a, L> {
     layout: &'a PanelLayout,
     launcher: L,
-    /// Launches that came back without an error.
+    /// Products with one vector that came back without an error, and the launches
+    /// that they took.
+    pub products: usize,
     pub launches: usize,
     /// Bytes of weights that they read.
     pub read: u64,
@@ -360,6 +367,7 @@ impl<'a, L: Launcher> PanelProducts<'a, L> {
         Self {
             layout,
             launcher,
+            products: 0,
             launches: 0,
             read: 0,
         }
@@ -386,8 +394,13 @@ impl<L: Launcher> MatrixProduct for PanelProducts<'_, L> {
                 self.launches += 1;
                 self.read += launch.weights().len() as u64;
             }
+            self.products += 1;
         }
         Ok(())
+    }
+
+    fn between(&mut self) -> Result<(), DecoderError> {
+        self.launcher.between()
     }
 }
 

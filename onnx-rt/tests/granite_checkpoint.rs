@@ -365,6 +365,7 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     }
     assert_eq!((count, equal), (169, 169));
     assert_eq!((products.launches, products.read), (184, 704_643_072));
+    assert_eq!(products.products, 169);
 
     // The answer.
     let tokenizer = tokenizer();
@@ -404,6 +405,9 @@ fn answers_from_panels<L: Launcher>(name: &str, launcher: impl FnOnce(&'static [
     let steps = expected.len() - 1;
     let launches = 184 + prompt.len() * 168 + 16 + steps * 184;
     assert_eq!(products.launches, launches);
+    // The numbers that step 10 must say on the board.
+    let counts = [products.products - 169, launches - 184];
+    assert_eq!((prompt.len(), steps, counts), (37, 7, [7400, 7520]));
 
     println!("granite-4.0-350m, products by {name}");
     println!("  answer:         {:?}", output.text);

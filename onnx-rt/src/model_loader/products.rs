@@ -38,6 +38,13 @@ pub trait MatrixProduct {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), DecoderError>;
+
+    /// The session calls this before each of its operators, those that it works
+    /// out by itself included. For a back end that needs somebody to look after
+    /// it every few milliseconds. An error ends the answer.
+    fn between(&mut self) -> Result<(), DecoderError> {
+        Ok(())
+    }
 }
 
 impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
@@ -49,6 +56,10 @@ impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
         output: &mut [f32],
     ) -> Result<(), DecoderError> {
         (**self).multiply(name, weight, input, output)
+    }
+
+    fn between(&mut self) -> Result<(), DecoderError> {
+        (**self).between()
     }
 }
 
@@ -192,6 +203,10 @@ impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> MatrixProduct for
             self.equal += usize::from(self.unequal_rows == unequal_before);
         }
         Ok(())
+    }
+
+    fn between(&mut self) -> Result<(), DecoderError> {
+        self.products.between()
     }
 }
 

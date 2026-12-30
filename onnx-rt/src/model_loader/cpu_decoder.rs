@@ -424,6 +424,7 @@ impl CpuDecoderSession {
 
         for (step, &index) in graph.topological_order.iter().enumerate() {
             work.boundary().map_err(DecoderError::Stopped)?;
+            products.between()?;
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
@@ -912,7 +913,7 @@ fn linear(
 #[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::granite::tests::{fixture, fixture_dir};
-    use super::super::panels::{HostKernel, PanelProducts};
+    use super::super::panels::{HostKernel, Launch, Launcher, PanelProducts};
     use super::super::products::Checked;
     use super::*;
     use crate::llm::json::Json;
@@ -1631,6 +1632,53 @@ mod tests {
             }
             self.0 -= 1;
             CpuProducts { threads: 1 }.multiply(name, weight, input, output)
+        }
+    }
+
+    /// Counts operators, and stops before the last of so many.
+    struct Watching<'a> {
+        operators: &'a mut usize,
+        last: usize,
+    }
+
+    impl Launcher for Watching<'_> {
+        fn launch(&mut self, _: Launch, _: &[f32], y: &mut [f32]) -> Result<(), DecoderError> {
+            y.fill(1.0);
+            Ok(())
+        }
+
+        fn between(&mut self) -> Result<(), DecoderError> {
+            *self.operators += 1;
+            if *self.operators == self.last {
+                return Err(DecoderError::Stopped(work_gate::Reason::TooHot));
+            }
+            Ok(())
+        }
+    }
+
+    /// Also while the CPU works, a back end has its turn: before every operator,
+    /// through all layers of the boundary. It can end the answer there.
+    #[test]
+    fn a_back_end_is_asked_between_the_operators() {
+        let mut s = session();
+        let (layout, _) = panels(&s);
+        let operators = s.graph.graph.nodes.len();
+        assert!(operators > 2 * 15, "{operators}");
+        let stopped = DecoderError::Stopped(work_gate::Reason::TooHot);
+        for (last, wanted) in [(0, Ok(())), (1, Err(stopped.clone())), (40, Err(stopped))] {
+            let mut asked = 0;
+            let watching = Watching {
+                operators: &mut asked,
+                last,
+            };
+            let mut products = PanelProducts::new(&layout, watching);
+            assert_eq!(s.through(&mut products).step(3).map(|_| ()), wanted);
+            let done = products.products;
+            match last {
+                0 => assert_eq!((asked, done), (operators, 15)),
+                1 => assert_eq!(done, 0),
+                _ => assert!(asked == 40 && done < 15),
+            }
         }
     }
 
