@@ -421,6 +421,7 @@ fn failed((board, end): &Result9, why: &str) {
     assert!(!all.contains("THE MODEL HAS ANSWERED"), "{all}");
     assert_eq!(*end, Err(UNKNOWN), "{all}");
     has(board, "flags left by step 10: ring");
+    has(board, " us between two looks after the PMU");
     let last = all.lines().last().unwrap();
     assert!(last.ends_with("STILL ON appears: CUT THE POWER AT ONCE"));
     let events = step_10(board);
@@ -736,6 +737,17 @@ fn a_change_of_memory_is_found_at_the_end() {
             &format!("{CHECKED}launch {}: {why}", EARLIER + last + 1),
         );
     }
+    // The mark of an older launch, whose wait has ended long ago.
+    let older = EARLIER + ALL - 40;
+    let mark = 0x42_0080 + older as u64 % 248 * 64;
+    let result = fault(last, Fault::Stray(mark, 2));
+    let number = 0x5a08_0001 + older;
+    let why = format!(
+        "{CHECKED}launch {}: its mark is {:#x}, wanted {number:#x}",
+        older + 1,
+        number ^ 2
+    );
+    failed(&result, &why);
     // Weights of the model, the zeros behind them, and the guards of the window.
     for (at, why) in [
         (0x1_0000 + 77, "changed, first at byte 0x0"),
@@ -827,7 +839,7 @@ fn a_gap_in_a_launch_is_not_the_cpus() {
     gap.launch_begins(7);
     gap.looked(500, 630);
     assert_eq!((gap.longest, gap.outside), (500, (30, 0, 1)));
-    gap.in_launch = false;
+    gap.is_ours = false;
     gap.looked(20, 650);
     gap.looked(40, 690);
     gap.looked(40, 730);

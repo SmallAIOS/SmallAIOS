@@ -118,13 +118,14 @@ pub(super) struct Gap {
     pub last: u64,
     /// Of all.
     pub longest: u64,
-    /// Whether a launch is under way: from its vector's copy to its results.
-    pub in_launch: bool,
+    /// Whether the step is at work itself: a launch, from its vector's copy to
+    /// its results, or the looks at all memory with their lines.
+    pub is_ours: bool,
     /// The number of the last launch, and looks since its end.
     pub launch: usize,
     looks: u32,
-    /// The longest one outside of a launch, the launch before it, and which look
-    /// after that launch ended it.
+    /// The longest one while the step was not at work, the launch before it, and
+    /// which look after that launch ended it.
     pub outside: (u64, usize, u32),
 }
 
@@ -137,13 +138,13 @@ impl Gap {
     }
 
     pub fn launch_begins(&mut self, number: usize) {
-        (self.in_launch, self.launch, self.looks) = (true, number, 0);
+        (self.is_ours, self.launch, self.looks) = (true, number, 0);
     }
 
     pub fn looked(&mut self, took: u64, now: u64) {
         self.last = now;
         self.longest = self.longest.max(took);
-        if self.in_launch {
+        if self.is_ours {
             return;
         }
         self.looks += 1;

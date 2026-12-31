@@ -205,6 +205,26 @@ impl Pace {
     }
 }
 
+/// All results of a launch. Each is read once, so that what is told is what was
+/// judged, also of one that comes at this moment.
+pub(super) fn judge(found: impl Fn(usize) -> u32, right: Right) -> Result<(), Wrong> {
+    let (mut count, mut first, mut nothing) = (0, None, true);
+    for at in 0..NUMBERS {
+        let (now, wanted) = (found(at), right.number(at));
+        // Before the launch the opposite of the right one lies there.
+        nothing &= now == !wanted;
+        if now != wanted {
+            count += 1;
+            first = first.or(Some((at, now, wanted)));
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(_) if nothing => Err(Wrong::Nothing),
+        Some((at, now, wanted)) => Err(Wrong::Results(count, at, now, wanted)),
+    }
+}
+
 /// What a kernel must give, worked out by the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Right {
@@ -525,21 +545,7 @@ impl Vector {
     pub fn compare(&self, (place, right): (usize, Right)) -> Result<(), Wrong> {
         let view = self.results.view();
         let start = result_of(place).start;
-        let found = |at| view.word(start + at * 4).unwrap_or(0);
-        let mut wrong = (0..NUMBERS).filter(|at| found(*at) != right.number(*at));
-        let Some(first) = wrong.next() else {
-            return Ok(());
-        };
-        let count = 1 + wrong.count();
-        if (0..NUMBERS).all(|at| found(at) == !right.number(at)) {
-            return Err(Wrong::Nothing);
-        }
-        Err(Wrong::Results(
-            count,
-            first,
-            found(first),
-            right.number(first),
-        ))
+        judge(|at| view.word(start + at * 4).unwrap_or(0), right)
     }
 
     /// The memory before and behind a result, up to those of the next places.

@@ -265,6 +265,17 @@ fn words(
     start: usize,
     words: impl Iterator<Item = (usize, u32)>,
 ) -> Result<(), Wrong> {
+    words_but(piece, name, start, words, 0)
+}
+
+/// The same, but these bits of word 132 may be anything.
+fn words_but(
+    piece: &Piece,
+    name: &'static str,
+    start: usize,
+    words: impl Iterator<Item = (usize, u32)>,
+    free: u32,
+) -> Result<(), Wrong> {
     // The longest are the 81 words of an instance block.
     let mut all = [(0, 0); 96];
     let mut count = 0;
@@ -272,7 +283,7 @@ fn words(
         *free = (at, word);
         count += 1;
     }
-    match compare_from(start, piece.view(), &all[..count]) {
+    match compare_from(start, piece.view(), &all[..count], (528, free)) {
         Some(at) => Err(Wrong::Byte(name, at)),
         None => Ok(()),
     }
@@ -389,18 +400,17 @@ impl All {
         Ok(())
     }
 
-    /// Bit 3 of word 132 of both instance blocks, where the chip may have set it
-    /// by now. It says how the engine's state was saved, so it is not ours once
-    /// FECS has the block. Before that it must be 0.
-    fn kinds(&self, when: When) -> [u32; 2] {
-        let kind = |piece: &Piece, is_theirs| match piece.view().word(528) {
-            Some(word) if is_theirs => word / 8 % 2 * 8,
-            _ => 0,
-        };
-        [
-            kind(&self.pieces.block, when != When::Fresh),
-            kind(&self.pieces.instance, matches!(when, When::Ended(_))),
-        ]
+    /// The bits of word 132 of both instance blocks that the chip may have set by
+    /// now: bit 3, which says how the engine's state was saved, so it is not ours
+    /// once FECS has the block. Before that it must be 0.
+    ///
+    /// It is left out where the word is compared, and not read before: it could
+    /// come between the two reads.
+    fn theirs(when: When) -> [u32; 2] {
+        [when != When::Fresh, matches!(when, When::Ended(_))].map(|is_theirs| match is_theirs {
+            true => 8,
+            false => 0,
+        })
     }
 
     /// Both instance blocks, the channel's own page and the runlist: what is
@@ -408,19 +418,25 @@ impl All {
     fn look_at_blocks(&self, when: When) -> Result<(), Wrong> {
         let pieces = &self.pieces;
         let [first, channel] = self.roots();
-        let block = |root, kind| {
+        let block = |root| {
             // The header at 128 MiB. Bit 2: the GPU's own address.
-            let context = [(528, 134_217_728 + 4 + kind)];
+            let context = [(528, 134_217_728 + 4)];
             let spaces = space_words(root);
             let (head, rest) = (spaces.into_iter().take(3), spaces.into_iter().skip(3));
             (head.chain(context), rest)
         };
-        let [kind_of_first, kind_of_channel] = self.kinds(when);
+        let [free_in_first, free_in_channel] = Self::theirs(when);
         // Before word 128 FECS and the host keep their own.
         let after = |fresh: bool| if fresh { 0 } else { 512 };
-        let (head, rest) = block(first, kind_of_first);
+        let (head, rest) = block(first);
         let start = after(when == When::Fresh);
-        words(&pieces.block, NAMES[0], start, head.chain(rest))?;
+        words_but(
+            &pieces.block,
+            NAMES[0],
+            start,
+            head.chain(rest),
+            free_in_first,
+        )?;
 
         let host = [
             // The class of the channel.
@@ -442,14 +458,20 @@ impl All {
         ];
         // The method buffer of step 6, 2 MiB into BAR2.
         let method_buffer = [(544, 2_097_152)];
-        let (head, rest) = block(channel, kind_of_channel);
+        let (head, rest) = block(channel);
         let all = host
             .into_iter()
             .chain(head)
             .chain(method_buffer)
             .chain(rest);
         let ended = matches!(when, When::Ended(_));
-        words(&pieces.instance, NAMES[1], after(!ended), all)?;
+        words_but(
+            &pieces.instance,
+            NAMES[1],
+            after(!ended),
+            all,
+            free_in_channel,
+        )?;
 
         // The chip writes to the first 512 bytes of the channel's own page.
         let user = after(!ended)..pieces.user.length() as usize;
@@ -479,8 +501,8 @@ impl All {
     fn look_at_headers(&self, when: When, sets: &[Shown; 2]) -> Result<(), Wrong> {
         let pieces = &self.pieces;
         let blocks = [&pieces.block, &pieces.instance];
-        let blocks = blocks.into_iter().zip(self.kinds(when));
-        for (set, (shown, (block, kind))) in sets.iter().zip(blocks).enumerate() {
+        let blocks = blocks.into_iter().zip(Self::theirs(when));
+        for (set, (shown, (block, free))) in sets.iter().zip(blocks).enumerate() {
             // The high half of the image's address is before its low half.
             let long = |view: View<'_>, low: usize, high: usize| {
                 let word = |at| view.word(at).map(u64::from);
@@ -491,8 +513,8 @@ impl All {
                 other => Err(Wrong::Lead(what, other.unwrap_or(0))),
             };
             let header = &pieces.headers[set];
-            let place =
-                long(block.view(), 528, 532).and_then(|p| p.checked_sub(4 + u64::from(kind)));
+            let place = long(block.view(), 528, 532);
+            let place = place.and_then(|place| (place & !u64::from(free)).checked_sub(4));
             must_lead("instance block", place, header)?;
             // FECS uses it once it knows the instance block, and may keep
             // something in there.
@@ -1007,9 +1029,10 @@ impl CheckedChannel {
         self.all.channel.address()
     }
 
-    /// Whether the chip has set the bit of [`All::kinds`], in both blocks.
+    /// Whether the chip has set the bit of [`All::theirs`], in both blocks.
     pub(super) fn kinds_set(&self) -> [bool; 2] {
-        self.all.kinds(When::Ended(0)).map(|kind| kind != 0)
+        let blocks = [&self.all.pieces.block, &self.all.pieces.instance];
+        blocks.map(|block| block.view().word(528).is_some_and(|word| word & 8 != 0))
     }
 
     /// In how many words the channel's image is another one than the first by

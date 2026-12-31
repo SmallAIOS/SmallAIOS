@@ -22,7 +22,9 @@ use super::regs;
 use super::simulator::Event::{self, Announced, Read, Said, Wrote};
 use super::simulator::{Chip, Orin, SECOND};
 use super::steps::{go_through, highest_step, parse_limit, run, End, LimitError};
-use super::vector::{a, b, check_kernels, warp_error, Pace, Right, Task, LAUNCHES, NUMBERS};
+use super::vector::{
+    a, b, check_kernels, judge, warp_error, Pace, Right, Task, Wrong, LAUNCHES, NUMBERS,
+};
 use super::vector_simulator::{Fault, Kernels, Program};
 
 const UNKNOWN: End = End::SwitchOff("a GPU step failed after it had changed the GPU");
@@ -1242,4 +1244,32 @@ fn the_pace_is_that_of_the_fastest_launch() {
     pace.learn(137_757, 1340);
     pace.learn(500, u64::MAX);
     assert_eq!(pace.next(), 2_056_074);
+}
+
+/// Results that come while they are compared: what was seen first is told, and
+/// not what is there by then.
+#[test]
+fn a_result_is_judged_and_told_by_one_read() {
+    let right = Right::of(Task::Add { from: 0 });
+    let reads = core::cell::RefCell::new([0; NUMBERS]);
+    let seen = |late: core::ops::Range<usize>| {
+        *reads.borrow_mut() = [0; NUMBERS];
+        let reads = &reads;
+        move |at: usize| {
+            reads.borrow_mut()[at] += 1;
+            match late.contains(&at) && reads.borrow()[at] == 1 {
+                true => !right.number(at),
+                false => right.number(at),
+            }
+        }
+    };
+    let nine = Wrong::Results(3, 9, !right.number(9), right.number(9));
+    for (late, end) in [
+        (0..0, Ok(())),
+        (9..12, Err(nine)),
+        (0..NUMBERS, Err(Wrong::Nothing)),
+    ] {
+        assert_eq!(judge(seen(late), right), end);
+        assert_eq!(*reads.borrow(), [1; NUMBERS]);
+    }
 }

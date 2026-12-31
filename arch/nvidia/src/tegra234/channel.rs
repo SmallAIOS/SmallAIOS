@@ -165,10 +165,12 @@ impl Contents {
     ) -> Option<usize> {
         range.step_by(8).find_map(|at| {
             let wanted = self.long(what, at);
-            if view.long(at) == Some(wanted) {
-                return None;
-            }
-            view.difference(at, &wanted.to_le_bytes())
+            let Some(found) = view.long(at) else {
+                return view.difference(at, &wanted.to_le_bytes());
+            };
+            // Told from what was read: in a second look it could be gone.
+            let other = found ^ wanted;
+            (other != 0).then(|| at + other.trailing_zeros() as usize / 8)
         })
     }
 
@@ -302,5 +304,31 @@ pub(super) fn fill_runlist(runlist: &mut Piece, user: &Piece, instance: &Piece) 
     ];
     for (at, word) in (0..).step_by(4).zip(entries) {
         put(runlist, at, word);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tegra234::region::tests::{written_after_a_read, Longs};
+
+    /// What the GPU puts right after the CPU has seen it wrong was wrong.
+    #[test]
+    fn a_byte_that_is_right_only_at_a_second_look_is_told() {
+        let contents = Contents::new(7);
+        let right = [0, 8, 16].map(|at| contents.long(What::Second, at));
+        for byte in 0..8 {
+            let wrong = right[1] ^ 0x80 << (byte * 8);
+            let memory = Longs::from([right[0], wrong, right[2]]);
+            let look = || contents.difference(&memory.view(), What::Second, 0..24);
+            written_after_a_read(memory.address(8), right[1]);
+            assert_eq!(look(), Some(8 + byte));
+            // It is right by now.
+            assert_eq!(look(), None);
+        }
+        // What lies behind the memory is not right, either.
+        let memory = Longs::from(right);
+        let all = contents.difference(&memory.view(), What::Second, 0..32);
+        assert_eq!(all, Some(24));
     }
 }

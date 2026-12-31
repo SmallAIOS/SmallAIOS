@@ -44,9 +44,10 @@ use super::vector_run::{first_and_second, Times};
 /// take about 15 s.
 const STEP_10_MS: u64 = 60_000;
 /// For the second pass: 7,520 launches of Granite, and 11.8 thousand million
-/// multiplications on the CPU, each in three sums. 20 to 45 s are expected, most of
-/// them for the CPU. Were it as slow as in case 3 of step 9 on the board, 5192 ms for
-/// 354 million, it would take 173 s, and that is no fault of the GPU's.
+/// multiplications on the CPU, each in three sums. 16 to 19 s are expected by the
+/// pace of the first run on the board, most of them for the CPU. Were it as slow as
+/// in case 3 of step 9, 5192 ms for 354 million, it would take 173 s, and that is no
+/// fault of the GPU's.
 const CHECKED_MS: u64 = 240_000;
 /// Between two operators, or 32 rows of a comparison, nobody looks after the PMU
 /// again before so many microseconds have passed. It wants a look every 100 ms.
@@ -64,6 +65,8 @@ struct OfPart {
     bytes: u64,
     /// Microseconds from its beginning to its end.
     all: u64,
+    /// Launches of this boot before it. The largest number: it has not begun.
+    before: usize,
 }
 
 impl OfPart {
@@ -72,6 +75,7 @@ impl OfPart {
         beside: Times::NONE,
         bytes: 0,
         all: 0,
+        before: usize::MAX,
     };
 }
 
@@ -152,6 +156,7 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
 
     fn begin_part(&mut self, part: Part) -> Result<(), Failure> {
         let step = &mut *self.step;
+        step.own.answered.parts[part as usize].before = step.launches();
         match part {
             Part::Compared => {
                 step.reached = Reached::Compared;
@@ -189,21 +194,32 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         self.step.own.answered.parts[part as usize].all = all;
         // Lines came before this one, each some 10 ms long. It comes in any case.
         let served = self.serve();
+        self.is_ours(true);
         self.step.tell_part(part);
         served?;
         self.look()
     }
 
+    /// What follows is not the CPU's work for the model, or it is again.
+    fn is_ours(&mut self, is_ours: bool) {
+        if let Some(gap) = &mut self.step.gap {
+            gap.is_ours = is_ours;
+        }
+    }
+
     /// Everything that is looked at after a part, and all marks.
     fn look(&mut self) -> Result<(), Failure> {
         self.serve()?;
+        self.is_ours(true);
         self.step.look_at_matrix()?;
         self.step.marks_are_there()?;
         check_guards(self.step.going.board)?;
         self.step.look_after_part()?;
         check_clocks(self.step.going)?;
         self.looked = self.step.going.board.now();
-        self.serve()
+        self.serve()?;
+        self.is_ours(false);
+        Ok(())
     }
 
     /// One launch from its memory to its results in the model's hands.
@@ -233,9 +249,7 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         of_part.beside.add(all.saturating_sub(kernel));
         of_part.bytes += product.rows as u64 * product.cols as u64 * 2;
         self.serve()?;
-        if let Some(gap) = &mut self.step.gap {
-            gap.in_launch = false;
-        }
+        self.is_ours(false);
         Ok(())
     }
 }
@@ -291,6 +305,10 @@ impl<B: Board> Step<'_, '_, B> {
             result = Err(Ended::Gpu);
         }
         let failure = gpu.failure;
+        if result.is_err() {
+            // What the report and the stop take is another matter.
+            self.own.answered.gap = self.gap.take();
+        }
         let said = result.map_err(|why| match why {
             Ended::Gpu => failure.unwrap_or(Failure::Answer("it ended for no reason")),
             Ended::Stopped(why) => Failure::Stopped(why),
@@ -405,12 +423,12 @@ impl<B: Board> Step<'_, '_, B> {
         ));
     }
 
-    /// The end of a good step 10.
+    /// How long nobody has looked after the PMU, also up to a failure: too long
+    /// may be its reason.
     #[inline(never)]
-    pub(super) fn model_has_answered(&mut self) {
-        let Answered { parts, said, gap } = self.own.answered;
-        // Both are there after a good end.
-        let (Some(said), Some(gap)) = (said, gap) else {
+    pub(super) fn tell_gap(&mut self) {
+        let Answered { parts, gap, .. } = self.own.answered;
+        let Some(gap) = gap.or(self.gap) else {
             return;
         };
         self.going.tell(format_args!(
@@ -423,20 +441,27 @@ impl<B: Board> Step<'_, '_, B> {
             }
         ));
         let (took, launch, look) = gap.outside;
-        // Launches up to the end of the part before.
-        let [_, of_answer, of_checked] = parts.map(|part| part.kernels.count);
-        let before_checked = self.launches() as u64 - of_checked;
-        let before_answer = before_checked - of_answer;
+        let [_, answer, checked] = parts.map(|part| part.before);
         self.going.tell(format_args!(
             "at most {took} us of them while the CPU worked for itself: between looks {} and {look} \
              after launch {launch}, {}",
             look.saturating_sub(1),
-            match launch as u64 {
-                launch if launch > before_checked => "in the second pass",
-                launch if launch > before_answer => "in the answer",
+            match launch {
+                launch if launch > checked => "in the second pass",
+                launch if launch > answer => "in the answer",
                 _ => "before the answer",
             }
         ));
+    }
+
+    /// The end of a good step 10.
+    #[inline(never)]
+    pub(super) fn model_has_answered(&mut self) {
+        // It is there after a good end.
+        let Some(said) = self.own.answered.said else {
+            return;
+        };
+        self.tell_gap();
         let not_seen = self.not_seen();
         let Said {
             compared,

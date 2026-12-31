@@ -207,7 +207,9 @@ impl View<'_> {
     pub fn byte(&self, at: usize) -> Option<u8> {
         // SAFETY: inside the memory this view was made of. Volatile, because
         // the GPU may write it.
-        (at < self.length).then(|| unsafe { self.start.add(at).read_volatile() })
+        let found = (at < self.length).then(|| unsafe { self.start.add(at).read_volatile() });
+        self.was_read(at);
+        found
     }
 
     /// The first byte from `at` on that is not as wanted. One that is not in
@@ -221,6 +223,7 @@ impl View<'_> {
             if let (Ok(eight), true, true) = (wanted.try_into(), inside, place.is_aligned()) {
                 // SAFETY: inside this memory and aligned. Volatile as above.
                 let found = unsafe { place.read_volatile() };
+                self.was_read(at);
                 let other = (found ^ u64::from_ne_bytes(eight)).to_le();
                 if other != 0 {
                     return Some(at + other.trailing_zeros() as usize / 8);
@@ -257,7 +260,10 @@ impl View<'_> {
         let place = self.start.wrapping_add(at).cast::<u32>();
         let inside = at.checked_add(4).is_some_and(|end| end <= self.length);
         // SAFETY: inside this memory and aligned. Volatile as above.
-        (inside && place.is_aligned()).then(|| u32::from_le(unsafe { place.read_volatile() }))
+        let found =
+            (inside && place.is_aligned()).then(|| u32::from_le(unsafe { place.read_volatile() }));
+        self.was_read(at);
+        found
     }
 
     /// The little-endian eight bytes at a byte. None if they do not lie at a
@@ -266,7 +272,20 @@ impl View<'_> {
         let place = self.start.wrapping_add(at).cast::<u64>();
         let inside = at.checked_add(8).is_some_and(|end| end <= self.length);
         // SAFETY: inside this memory and aligned. Volatile as above.
-        (inside && place.is_aligned()).then(|| u64::from_le(unsafe { place.read_volatile() }))
+        let found =
+            (inside && place.is_aligned()).then(|| u64::from_le(unsafe { place.read_volatile() }));
+        self.was_read(at);
+        found
+    }
+
+    /// Here a test writes, as the GPU could between two reads.
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn was_read(&self, _: usize) {}
+
+    #[cfg(test)]
+    fn was_read(&self, at: usize) {
+        tests::write_after_a_read((self.start as usize).wrapping_add(at));
     }
 }
 
@@ -620,6 +639,55 @@ pub(super) mod tests {
 
     const FREE: u64 = 0x8000_0000;
 
+    /// Memory that changes while somebody has a view of it.
+    pub struct Longs<const N: usize>([core::sync::atomic::AtomicU64; N]);
+
+    impl<const N: usize> From<[u64; N]> for Longs<N> {
+        fn from(longs: [u64; N]) -> Self {
+            Self(longs.map(|long| long.to_le().into()))
+        }
+    }
+
+    impl<const N: usize> Longs<N> {
+        pub fn view(&self) -> View<'_> {
+            View {
+                start: self.0.as_ptr().cast(),
+                length: N * 8,
+                memory: PhantomData,
+            }
+        }
+        pub fn address(&self, at: usize) -> usize {
+            self.0.as_ptr() as usize + at
+        }
+    }
+
+    mod meanwhile {
+        extern crate std;
+        use core::cell::Cell;
+        std::thread_local! {
+            /// Where to write eight bytes, once this thread has read there.
+            pub static WRITE: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+        }
+    }
+
+    /// Right after the next read of one of the eight bytes at `address`, by this
+    /// thread and through a [`View`], these are there. Once. The memory must live
+    /// until then.
+    pub fn written_after_a_read(address: usize, long: u64) {
+        assert!(address.is_multiple_of(8));
+        meanwhile::WRITE.set(Some((address, long)));
+    }
+
+    pub(super) fn write_after_a_read(place: usize) {
+        if let Some((address, long)) = meanwhile::WRITE.get() {
+            if place / 8 * 8 == address {
+                meanwhile::WRITE.set(None);
+                // SAFETY: aligned, and memory of the test that asked for this.
+                unsafe { (address as *mut u64).write_volatile(long.to_le()) };
+            }
+        }
+    }
+
     /// Any memory, for what somebody claims.
     pub const fn memory_at(start: u64, length: u64) -> Ours {
         Ours { start, length }
@@ -955,6 +1023,14 @@ pub(super) mod tests {
                 assert_eq!(view.difference(0, &wanted), Some(at), "from {start}");
             }
         }
+    }
+
+    #[test]
+    fn a_difference_that_is_gone_at_a_second_look_is_told() {
+        let memory = Longs::from([0, 0x80 << 24, 0]);
+        written_after_a_read(memory.address(8), 0);
+        assert_eq!(memory.view().difference(0, &[0; 24]), Some(11));
+        assert_eq!(memory.view().difference(0, &[0; 24]), None);
     }
 
     #[test]

@@ -236,20 +236,27 @@ fn message(slot: u32) -> Option<usize> {
 
 /// The first byte that is not as in these words. Everything else is zero.
 fn compare(memory: View<'_>, words: &[(usize, u32)]) -> Option<usize> {
-    compare_from(0, memory, words)
+    compare_from(0, memory, words, (0, 0))
 }
 
-/// The same from a byte on.
+/// The same from a byte on. `free`: the place of one of the words, and its bits
+/// that may be anything. Every word is read once.
 pub(super) fn compare_from(
     start: usize,
     memory: View<'_>,
     words: &[(usize, u32)],
+    free: (usize, u32),
 ) -> Option<usize> {
     let mut next = start;
     for (at, word) in words {
-        let wrong = memory
-            .not_zero(next..*at)
-            .or_else(|| memory.difference(*at, &word.to_le_bytes()));
+        let any = if *at == free.0 { free.1 } else { 0 };
+        let wrong = memory.not_zero(next..*at).or_else(|| {
+            let Some(found) = memory.word(*at) else {
+                return memory.difference(*at, &word.to_le_bytes());
+            };
+            let other = (found ^ word) & !any;
+            (other != 0).then(|| at + other.trailing_zeros() as usize / 8)
+        });
         if wrong.is_some() {
             return wrong;
         }

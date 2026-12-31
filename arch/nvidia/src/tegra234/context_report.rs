@@ -221,6 +221,7 @@ impl<B: Board> Step<'_, '_, B> {
         self.group("memory faults", Some, FAULT);
         self.marks(why);
         self.tell_last_launch(why);
+        self.tell_gap();
         show_pmu(self.window, self.going.board, Some(self.pmu));
         show_memory(self.going.board, self.pmu);
     }
@@ -314,12 +315,14 @@ impl<B: Board> Step<'_, '_, B> {
             board.clean_and_invalidate(line);
         }
         let _ = board.boundary();
-        let there = [0, 1].map(|which| memory.mark(which) == memory.number(which));
-        for (which, name) in ["C1", "C2"].into_iter().enumerate() {
+        // Read once, so that what follows is about what was told.
+        let marks = [0, 1].map(|which| (memory.mark(which), memory.number(which)));
+        let there = marks.map(|(mark, wanted)| mark == wanted);
+        for ((mark, wanted), name) in marks.into_iter().zip(["C1", "C2"]) {
             board.say(format_args!(
                 "mark {name}: {:#010x}, wanted {:#010x}",
-                memory.mark(which).unwrap_or(0),
-                memory.number(which).unwrap_or(0)
+                mark.unwrap_or(0),
+                wanted.unwrap_or(0)
             ));
             let _ = board.boundary();
         }

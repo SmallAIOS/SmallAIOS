@@ -264,7 +264,7 @@ impl CheckedChannel {
             (&pieces.ring, NAMES[4], 0, &ring),
         ];
         for (piece, name, start, words) in all {
-            if let Some(at) = compare_from(start, piece.view(), words) {
+            if let Some(at) = compare_from(start, piece.view(), words, (0, 0)) {
                 return Err(Wrong::Byte(name, at));
             }
         }

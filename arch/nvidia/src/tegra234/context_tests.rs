@@ -18,7 +18,7 @@ use super::image_tests::{invented, usual};
 use super::launch::{self, Argument, Asked};
 use super::launch_walk::Idle;
 use super::page_tables::{Rights, Tables};
-use super::region::tests::{lend, memory_at, unmap, window};
+use super::region::tests::{lend, memory_at, unmap, window, written_after_a_read};
 use super::region::{Ours, Region, PAGE, SIZE};
 use super::regs::{self, Register};
 
@@ -1003,6 +1003,15 @@ fn strays_after_the_copy_are_found() {
                 assert!(look(0).is_err(), "bit {bit}");
             }
             poke(at[piece] + 0x210, 0x0800_0004);
+            // It may come at any moment, also between two reads.
+            for next in [0x0800_000c, 0x0800_0004] {
+                let now = peek(at[piece] + 0x210);
+                assert_ne!(now, next);
+                let above = u64::from(peek(at[piece] + 0x214)) << 32;
+                written_after_a_read(at[piece] as usize + 0x210, above | u64::from(next));
+                assert_eq!(look(0), Ok(()));
+                assert_eq!(peek(at[piece] + 0x210), next);
+            }
         }
         for fixed in [
             at[BLOCK] + 0x200,

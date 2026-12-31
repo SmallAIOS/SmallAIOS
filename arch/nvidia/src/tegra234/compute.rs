@@ -524,10 +524,10 @@ impl<B: Board> Step<'_, '_, B> {
         let memory = self.memory.as_ref().ok_or(NO_MEMORY)?;
         for which in 0..2 {
             // Both were seen in time. They must still be there.
-            if memory.mark(which) != memory.number(which) {
+            let [now, wanted] = [memory.mark(which), memory.number(which)];
+            if now != wanted {
                 let name = ["C1", "C2"][which];
-                let [now, wanted] =
-                    [memory.mark(which), memory.number(which)].map(Option::unwrap_or_default);
+                let [now, wanted] = [now, wanted].map(Option::unwrap_or_default);
                 return Err(Failure::WrongMark(name, now, wanted));
             }
         }

@@ -459,9 +459,10 @@ impl<B: Board> Step<'_, '_, B> {
         board.say(format_args!(
             "the channel's page, words 16 to 19, 22 to 24, 34 to 36: {words:x?}"
         ));
-        for (which, name) in ["A", "B"].into_iter().enumerate() {
+        // Read once, so that what follows is about what was told.
+        let marks = [0, 1].map(|which| (memory.mark(which), memory.number(which)));
+        for ((mark, wanted), name) in marks.into_iter().zip(["A", "B"]) {
             let _ = board.boundary();
-            let (mark, wanted) = (memory.mark(which), memory.number(which));
             board.say(format_args!(
                 "mark {name}: {:#010x}, wanted {:#010x}",
                 mark.unwrap_or(0),
@@ -486,7 +487,8 @@ impl<B: Board> Step<'_, '_, B> {
             _ => return,
         };
         let _ = board.boundary();
-        if memory.mark(which) == memory.number(which) {
+        let (mark, wanted) = marks[which];
+        if mark == wanted {
             board.say(format_args!("so the mark did come, too late"));
         } else if which == 0 && get == Some(0) && memory.read_up_to() == Some(0) {
             board.say(format_args!("so the channel never ran"));

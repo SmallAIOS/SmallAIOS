@@ -180,7 +180,8 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
 }
 
 impl<B: Board> Step<'_, '_, B> {
-    /// How many entries of its ring the channel says it has read.
+    /// How many entries of its ring the channel says it has read. **Only to be
+    /// told:** see [`Step::start`].
     fn entries_read(&mut self) -> Result<u32, Failure> {
         let memory = self.memory.as_ref().ok_or(NO_MEMORY)?;
         let line = memory.shared_line().ok_or(NO_MEMORY)?;
@@ -390,7 +391,11 @@ impl<B: Board> Step<'_, '_, B> {
     ) -> Result<(), Failure> {
         let memory = self.memory.as_mut().ok_or(NO_MEMORY)?;
         let line = memory.shared_line().ok_or(NO_MEMORY)?;
-        // The chip writes to this line, too.
+        // The chip writes to this line, too: its count of entries read lies beside
+        // our count of entries filled, by its own layout. The CPU writes back the
+        // whole line. A count that the chip writes between these two lines of ours
+        // is lost until its next one, so its page may name fewer entries than were
+        // read. What the PBDMA's registers say is right.
         self.going.board.clean_and_invalidate(line);
         let entries = launch.entries();
         memory.fill_ring_up_to(entries).ok_or(NO_MEMORY)?;
@@ -601,7 +606,10 @@ impl<B: Board> Step<'_, '_, B> {
     /// All marks are still there: those of the last launch at each place.
     #[inline(never)]
     pub(super) fn marks_are_there(&mut self) -> Result<(), Failure> {
-        let memory = self.memory.as_ref().ok_or(NO_MEMORY)?;
+        let memory = self.memory.as_mut().ok_or(NO_MEMORY)?;
+        // Or the CPU could see what the last wait has left in its cache.
+        let marks = memory.around(&[]).marks.memory();
+        self.going.board.clean_and_invalidate(marks);
         let begun = self.own.vector.as_ref().map_or(0, |vector| vector.begun());
         for launch in begun.saturating_sub(regs::MOST_LAUNCHES)..begun {
             let which = regs::LAUNCH_ENTRY + place_of(launch);

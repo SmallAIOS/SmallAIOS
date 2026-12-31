@@ -1262,7 +1262,7 @@ if [ -n "$with_model" ]; then
             'for the model: 15 launches of one token, compared, 29 of the answer and 0 of the second pass have ended well' "$@" \
             "!GPU answer tokens"
     }
-    in_answer hang 'launch 287: its mark did not come in 1000 ms' 'NOT stopped after'
+    in_answer hang 'launch 287: its mark did not come in 1000 ms' 'us between two looks after the PMU' 'us of them while the CPU worked for itself: ' 'NOT stopped after'
     in_answer hot 'told to stop: the chip is too hot' 'it was still under way when the step ended for another reason' \
         'NOT stopped after'
     in_answer no-results 'launch 287: its mark is there, and no result' ' stopped after'
@@ -1281,12 +1281,12 @@ if [ -n "$with_model" ]; then
         answer_fails $name "$checked$why" "the last launch is number $last of $last" \
             "for the model: 15 launches of one token, compared, 750 of the answer and $well of the second pass have ended well" "$@"
     }
-    in_checked checked-row 'the model: a product is outside its bound' 1039 32 ' stopped after'
+    in_checked checked-row 'the model: a product is outside its bound' 1039 32 'us between two looks after the PMU' 'us of them while the CPU worked for itself: ' ' stopped after'
     expect answer-checked-row "the second pass's products: [0-9]+ of 750 compared and within the bound, then it ended early" \
         'the model has ended early, at or after the matrix model.layers.0.*, row 3: '
-    in_checked checked-hang 'launch 1037: its mark did not come in 1000 ms' 1037 29 'NOT stopped after'
+    in_checked checked-hang 'launch 1037: its mark did not come in 1000 ms' 1037 29 'us between two looks after the PMU' 'us of them while the CPU worked for itself: ' 'NOT stopped after'
     in_checked checked-hot 'told to stop: the chip is too hot' 1037 29 \
-        'it was still under way when the step ended for another reason' 'NOT stopped after'
+        'it was still under way when the step ended for another reason' 'us between two looks after the PMU' 'us of them while the CPU worked for itself: ' 'NOT stopped after'
     # One bit, which the bound permits. But the answer had another one.
     other_logits='the model: the second pass has other logits than the answer'
     in_checked checked-bits "$other_logits" '1[67][0-9][0-9]' '[67][0-9][0-9]' ' stopped after'
