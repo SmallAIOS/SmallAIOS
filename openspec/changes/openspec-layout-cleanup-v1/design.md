@@ -6,14 +6,16 @@ The 30 misplaced specs are byte-identical to the deltas in the archived changes 
 
 ## Goals / Non-Goals
 
-**Goals:** every accepted spec is visible to the CLI, passes `openspec validate --strict`, and says plainly when its implementation is missing.
+**Goals:** every accepted spec is visible to the CLI, passes `openspec validate`, and says plainly when its implementation is missing.
 
-**Non-Goals:** changing, deleting or implementing requirements; filling the placeholder Purposes of the specs that were already in `openspec/specs/`; renaming the numbered delta directories of `formal-proving-and-redteam-v1`.
+**Non-Goals:** changing, deleting or implementing requirements; renaming the numbered delta directories of `formal-proving-and-redteam-v1`.
 
 ## Decisions
 
 - **Edit the main specs directly and set `skip_specs: true`.** Deltas would fail at archive time, because the requirements already exist in the main specs by then.
 - **Move first, convert second, in separate commits.** Git then records pure renames and `git log --follow` keeps working.
+- **Split long requirements only where the text allows it.** 15 specs still fail `openspec validate --specs --strict`, all with only the warning "requirement text is very long". A split there would leave a sentence without its subject, break up a table or list, need new scenarios, or collide with an active change that modifies the requirement.
+- **Guard in the `Format Check` job.** It is a required check and runs on every pull request, so the guard can stop a merge. It uses only the Python standard library.
 - **Keep outdated requirements and list them here.** Only the owner can decide whether a requirement or the code is wrong.
 - **Point "update this document" tasks at the current specs.** Tasks in `formal-proving-and-redteam-v1` that would have edited the numbered files now name `formal-verification` and `safety-critical`. References to the threat table point to the history file, because nothing replaces that table.
 
@@ -27,9 +29,56 @@ There were three texts: the February spec (CPU image, compose, local recipes, CI
 | GPU service builds with `ENABLE_GPU=1` (February) | "with GPU features enabled" (April) | `docker-compose.yml` uses `Dockerfile.cuda` |
 | `ENABLE_GPU=1` also enables `cuda` (April) | Not taken; February text kept | `Dockerfile` passes only `nvidia_gpu` |
 | Builder target always x86-64 | Limited to x86-64 hosts | `Dockerfile` also builds ARM64 |
+| Builder stage compiles "the workspace" | "the container binary" | `Dockerfile` builds only `-p smallaios-container` |
 | Binary takes model path and configuration as arguments | Not taken | `container/src/main.rs` reads environment variables; the only arguments are `--health-check` and `--management-console` |
 | ARM64 GPU image with musl and CUDA 12.x (April) | Not taken | `Dockerfile.cuda` uses glibc and CUDA 13.0.0 |
 | `docker-build-gpu` runs on every push and PR (April) | Not taken | `ci.yml` runs it on schedule or by hand only |
+
+## Split requirements
+
+The old requirement keeps its name and the first part of its text.
+
+| Spec | Old requirement | New requirements |
+|------|-----------------|------------------|
+| `audit-export-config-surface` | `/data/audit_export/immudb.toml` schema | Separate TLS and state-signing pins |
+| `audit-export-config-surface` | Token keyfile at `/data/audit_export/immudb.token` | Token contents stay out of commands and audit records |
+| `audit-export-config-surface` | Explicitly enabled normal container startup | Remote failures after container startup |
+| `audit-export-immudb-client` | Native HTTP/2 TLS negotiation without client credentials | Initial TLS client-certificate request |
+| `audit-export-immudb-client` | Clean-room immudb gRPC client over HTTP/2 + TLS 1.3 | HTTP/2 and gRPC subset; Trailers-only gRPC responses |
+| `audit-export-immudb-client` | Immudb `verifiableSet` write path | Durable exporter state before batch acknowledgement |
+| `audit-export-immudb-client` | Re-authentication after a transport failure | Rollback check on re-authentication after a transport failure |
+| `audit-export-immudb-client` | Bounded protobuf aggregate messages | Shared allocation budget for nested protobuf collections |
+| `audit-export-pipeline` | Audit ring fan-out tap | Non-blocking audit ring fan-out tap |
+| `audit-export-pipeline` | Batching policy | Batch size under the wire limit; Batch interval timing |
+| `codeql-suppression-policy` | Test-Vector Module Convention for Cryptographic KAT Data | CodeQL Exclusion of Test-Vector Modules |
+| `console-login` | First-boot initial root setup | First-boot root record |
+| `console-login` | Recovery skip-firstboot boot argument | Recovery boot argument with a pre-computed hash |
+| `fs-block-device` | Per-op timeout and retry policy | No indefinite block retries |
+| `fs-f2fs-readwrite` | F2FS read path | F2FS read compatibility with Linux |
+| `fs-f2fs-readwrite` | Format on first boot when physical presence asserted | Halt on unformatted partition without physical presence |
+| `ipc-zenoh` | Bearer-token authentication wrapper | Requests that fail authentication are rejected before dispatch |
+| `mgmt-audit-log` | Hybrid rotation with hard failsafe | Total disk usage failsafe |
+| `mgmt-audit-log` | Container service audit events | HTTP request summaries |
+| `mgmt-audit-log` | Chain and numbering continue across rotated files | Start-up verifies the active file and its link to the newest archive |
+| `mgmt-audit-log` | Rotation survives interruption and full disks | One process owns the audit directory |
+| `mgmt-config-layout` | Per-file permission declaration | Loader refuses laxer modes |
+| `mgmt-config-layout` | Per-file permission table — audit-export entries | Loader refuses laxer modes on audit-export files |
+| `mgmt-config-model` | Apply lifecycle | Failed or interrupted writes leave the configuration unchanged |
+| `onnx-cpu-execution` | Node Attribute Propagation | Shared Attribute Parsers for CPU and CUDA Dispatch; Conv Attribute Propagation; Unsupported Attribute Values Are Rejected |
+| `onnx-runtime` | Device-Resident Hybrid Execution Mode | Tensor Residency Tracking in Hybrid Mode |
+| `onnx-runtime` | CUDA Grouped Convolution Support | cuDNN Group Count Is Set Before Algorithm Selection |
+| `onnx-runtime` | Multi-Stream Overlap Mode | Single-Stream Execution Is the Default |
+| `onnx-runtime` | Session Configuration Is Validated Eagerly at Construction | SessionConfig::validate Is the Single Validation Authority |
+| `peripheral-uart` | Per-read echo and raw mode options | Echo-off and raw reads; Read options are not kept between reads |
+| `posix-vfs` | /models/ becomes a merged view when overlay feature is enabled | /models/ stays a direct squashfs mount when overlay feature is disabled |
+| `security` | Argon2id KDF | Argon2id SIMD shims; Argon2id API |
+| `security-ecdsa-p256-verify` | ECDSA-P256 Verify Module Is a Verify-Only Layer-0 Primitive | ECDSA-P256 Verification Adds No External Dependency |
+| `security-ecdsa-p256-verify` | Wycheproof Corpus Replay | Wycheproof Verdicts Match |
+| `security-rsa-pss-verify` | RSA-PSS Verify Module Is a Verify-Only Layer-0 Primitive | RSA-OAEP and RSA-PKCS#1 v1.5 Are Not Supported; RSA-PSS Module Placement and Dependencies |
+| `tls-client-cert-chain` | Minimal X.509v3 DER parser | Certificates the parser rejects |
+| `tls-client-record-layer` | TLS 1.3 record framing | Oversized records are rejected before allocation |
+| `tls-client-record-layer` | AEAD-protected application records use the negotiated cipher suite | AEAD authentication failure is reported without plaintext |
+| `tls-client-trust-store` | PEM bundle loader | PEM bundles the loader refuses |
 
 ## Requirements that the code does not meet
 
@@ -78,7 +127,28 @@ Found by reading the code on 2026-12-30, without building or running it. Registe
 
 `tegra-x1-platform` is otherwise met; no gaps were found in `crypto-complexity`, `network-complexity` and `posix-complexity` beyond the last row.
 
+### Specs that were already in `openspec/specs/`
+
+The most important ones only; found by reading and searching the code.
+
+| Spec | Evidence |
+|------|----------|
+| `pqc-crypto`, `boot-integrity` | Model signatures: see the first row under Security. |
+| `ipc-messaging` | `ipc/src/tls.rs` sends zero-filled random and verify data and sets `peer_verified` for any Finished message. |
+| `pqc-crypto` | AES is not constant-time: `security/src/crypto/aes_gcm.rs` indexes `SBOX` with secret bytes, although its module comment says "bitsliced or table-less". |
+| `auth-roles`, `kernel-syscalls` | `current_role()` in `kernel/src/syscall/mod.rs` always returns `None`, and only a test calls `set_auth_gate_enabled`. |
+| `crypto-validation-policy` | No official vectors for SHAKE256, ML-KEM-768 and ML-DSA-65; `rsa_pss_test_vectors.rs` was generated with LibreSSL. `docs/crypto-validation.md` still lists Ed25519 as a gap, but `ed25519.rs` replays three RFC 8032 vectors. |
+| `tls-client-handshake` | RSA keys of at least 3072 bits are required for `rsa_pss_rsae_sha256`; `security/src/crypto/rsa_pss.rs` accepts 2048 and `tls-client` does not check. |
+| `fs-overlay-integrity` | Stricter than the spec: with `require_signed = false`, `verify_load` refuses an invalid signature, the spec calls it non-fatal. `pqc-cnsa2-migration-v1` plans to change the spec to match. |
+| `kernel-core` | `kernel_main` in `arch/x86_64/src/lib.rs` reads the memory map, prints and halts. |
+| `coverage-unit-tests` | Eleven memory-mapped drivers in `peripheral/src` have a `read_reg` that always returns `MmioError`, so they cannot reach hardware. |
+| `fs-squashfs-readonly` | `fs/src/squashfs/decompress/zstd.rs` returns `Unsupported` for Huffman literals, which ordinary zstd images use. |
+| `formal-verification` | The TLA+ and SPIN jobs have `continue-on-error: true`, no workflow runs Lean, and `formal/lean4/CapabilityNonForgery.lean` line 144 has a `sorry`. |
+| `safety-critical` | No workflow measures MC/DC. |
+
 ### Seen on the way
+
+- `onnx-rt` does not compile with `cuda` and `safetensors` together: the constructor at `onnx-rt/src/session.rs:1250` does not set `input_shapes` (E0063). No CI group builds the two together. This needs its own fix.
 
 - The `smallaios` compose service is always unhealthy: its image is `FROM scratch`, without the shell and `curl` that the health check calls, and the check asks for `/health` while the server offers `/healthz`.
 - `IqRingBuffer::write` (`sdr/src/pipeline.rs`) reads the read index once. A call that writes past the full mark by more than one sample can leave the buffer looking empty.
@@ -87,6 +157,10 @@ Found by reading the code on 2026-12-30, without building or running it. Registe
 
 - [Readers take the moved specs as proof that a feature exists] → the Purpose of each affected spec says what is missing.
 - [Other branches still edit files at the old paths] → Git follows the renames at merge; new files under `openspec/smallaios-kernel/` would have to be moved by hand.
+
+- [`pqc-cnsa2-migration-v1` modifies "Crypto Primitives Replay an Official Test Corpus" and renames "Optional ML-DSA-65 signature sidecar", both with the full old text] → these two requirements are not split. Other active changes that modify a main requirement were compared by script; no other split requirement is affected.
+- [Task 4.13 of `pqc-cnsa2-migration-v1` names `openspec/smallaios-kernel/specs/boot-integrity`] → change it to `openspec/specs/boot-integrity` when that branch is merged.
+- [A branch that adds files to `openspec/smallaios-kernel/` or archives a change without a Purpose] → the CI check names the file and says what to do.
 
 ## Open Questions
 

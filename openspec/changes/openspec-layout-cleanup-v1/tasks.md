@@ -17,3 +17,14 @@
 - [x] 3.1 Repair the references in `CLAUDE.md` and `formal-proving-and-redteam-v1`
 - [x] 3.2 Check that requirement text and scenarios of the 29 specs are unchanged
 - [x] 3.3 Run `openspec validate --all`, and `--strict` for the 30 specs
+
+## 4. Existing specs
+
+- [x] 4.1 Write the 63 missing Purposes, checked against the code
+- [x] 4.2 Split long requirements; compare sentences and scenarios before and after
+- [x] 4.3 List the split requirements in `design.md`
+
+## 5. Guard
+
+- [x] 5.1 Add `scripts/check_openspec_layout.py` with tests that it fails when it should
+- [x] 5.2 Run both in the `Format Check` CI job

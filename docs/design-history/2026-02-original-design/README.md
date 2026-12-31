@@ -7,7 +7,8 @@ came from.
 
 They lived in `openspec/smallaios-kernel/` until December 2026. The change
 [`openspec-layout-cleanup-v1`](../../../openspec/changes/) moved them here
-without changing their text; some links inside them were already broken. Use
+without changing their text; some may carry a short note at the top that marks
+them as history. Some links inside them were already broken. Use
 `git log --follow <file>` to see their history.
 
 Current requirements are in `openspec/specs/`, current documentation in
