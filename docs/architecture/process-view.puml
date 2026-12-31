@@ -1,6 +1,6 @@
 @startuml SmallAIOS Process View
 !theme plain
-title SmallAIOS Process View — Boot to Inference
+title SmallAIOS Process View — Boot to Inference\ntarget design, no kernel runs the whole sequence today
 
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
@@ -31,7 +31,7 @@ endif
 |Init|
 :Parse container config;
 :Initialize network stack;
-note right: ARP/NDP, DHCP/static IP\nTCP listeners, QUIC endpoints
+note right: ARP/NDP, DHCP/static IP\nTCP listeners\n(QUIC: library only, not secure)
 :Initialize IPC pub/sub;
 :Load ONNX model;
 note right: Parse protobuf\nBuild operator graph\nAllocate tensors

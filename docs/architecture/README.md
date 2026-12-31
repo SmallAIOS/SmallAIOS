@@ -10,7 +10,7 @@ This directory contains architectural documentation following the Kruchten 4+1 V
 | **Process** | `process-view.puml` | Boot sequence, cooperative scheduler, async task flow |
 | **Physical** | `physical-view.puml` | Deployment targets: bare metal, VM, container, Jetson |
 | **Development** | `development-view.puml` | CI pipeline, build matrix, workspace structure |
-| **Scenarios** | `scenarios.puml` | Key use cases: boot-to-inference, QUIC handshake, tensor lifecycle |
+| **Scenarios** | `scenarios.puml` | Key use cases: boot-to-inference, QUIC handshake (library only, stand-in crypto), tensor lifecycle |
 
 ## Framework
 

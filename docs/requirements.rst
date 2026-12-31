@@ -623,7 +623,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :links: REQ_030
 
    ML-KEM-768 (FIPS 203) implementation with keygen, encapsulate,
-   decapsulate, and X25519 hybrid mode.
+   decapsulate, and X25519 hybrid mode. Not yet checked against official
+   test vectors.
 
 .. impl:: security/src/capability/
    :id: IMPL_031

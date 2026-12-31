@@ -24,7 +24,8 @@ skinparam component {
 package "Foundation" {
   [security] <<foundation>> as SEC
   note right of SEC
-    PQC crypto (ML-KEM, ML-DSA)
+    PQC crypto (ML-KEM-768, ML-DSA-65;
+    no official vectors checked yet)
     Capability system
     Formal gate
   end note
@@ -48,7 +49,7 @@ package "Services" {
   note bottom of IPC : Zenoh pub/sub
 
   [net] <<service>> as NET
-  note bottom of NET : IPv4/6, TCP, QUIC/H3
+  note bottom of NET : IPv4/6, TCP\nQUIC/H3 (stand-in crypto,\nnot secure)
 
   [posix] <<service>> as PSX
 

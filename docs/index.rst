@@ -17,10 +17,17 @@ Key Features
 
 - **Unikernel architecture** — single address space, ~46 syscalls (vs Linux ~450)
 - **Clean-room ONNX runtime** — ``#![no_std]`` Rust, 7 operators, CPU + CUDA providers
-- **Post-quantum cryptography** — ML-KEM-768, ML-DSA-65, hybrid signatures
+- **Post-quantum cryptography** (library) — ML-KEM-768, ML-DSA-65, hybrid
+  signatures; not yet checked against official test vectors
 - **Multi-architecture** — x86-64, AArch64, RISC-V 64, NVIDIA Tegra
 - **Safety-critical** — DO-178C DAL A compliance target, TLA+/SPIN/Kani verification
 - **Tiny footprint** — <8 MB kernel, <600 KB Docker image, <50ms container boot
+
+.. warning::
+
+   SmallAIOS is a prototype. The container serves plain HTTP without TLS or
+   login; put a proxy that ends TLS and checks clients in front of it. QUIC and
+   HTTP/3 use stand-in cryptography and give no security.
 
 Quick Links
 -----------

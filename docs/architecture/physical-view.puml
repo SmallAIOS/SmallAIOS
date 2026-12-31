@@ -50,7 +50,8 @@ frame "Container" {
 
 ' === Network ===
 cloud "Network" as net {
-  [QUIC/H3 + TLS 1.3]
+  [HTTP/1.1, plain\n(container)]
+  [QUIC/H3 (library only,\nstand-in crypto, not secure)]
   [TCP/UDP]
   [DHCP / Static IP]
 }

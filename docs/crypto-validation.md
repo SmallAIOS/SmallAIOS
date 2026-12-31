@@ -105,6 +105,13 @@ well-defined upstream corpus and is closable independently:
 - **ML-KEM-768** — pin NIST FIPS 203 / ACVP known-answer vectors.
 - **ML-DSA-65** — pin NIST FIPS 204 / ACVP known-answer vectors.
 
+ML-KEM-768 and ML-DSA-65 are also below the CNSA 2.0 parameter sets
+(ML-KEM-1024 and ML-DSA-87). A plan for the vectors and the larger
+parameter sets, `pqc-cnsa2-migration-v1`, is being written.
+
+QUIC in `net/src/quic/` does not use these primitives. Its key derivation,
+packet encryption and transcript hash are XOR stand-ins and give no security.
+
 These are tracked as follow-on work; this policy applies in full to all
 *new* primitives from the ECDSA-P256 change forward, and the four gaps
 above must be closed rather than grandfathered. They do not block this

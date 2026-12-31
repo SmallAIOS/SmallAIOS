@@ -62,7 +62,7 @@ SmallAIOS is a 20-crate `#![no_std]` Rust workspace organized into a strict 4-la
 | 0 | `smallaios-security` | Capability system, PQC crypto stack, formal verification gate |
 | 0 | `smallaios-compute` | Unified compute abstraction: device registry, kernel dispatch, tensor buffers |
 | 0 | `smallaios-sched-types` | Shared scheduler primitive types (`OperatorClass`, `OperatorBudget`, `BudgetResult`) |
-| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP, QUIC/HTTP3, TLS 1.3 |
+| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; QUIC/HTTP3 framing with stand-in cryptography (library only, **not secure**) |
 | 1 | `smallaios-ipc` | Zenoh-inspired pub/sub messaging |
 | 1 | `smallaios-posix` | Minimal POSIX compatibility layer |
 | 1 | `smallaios-onnx-rt` | Clean-room ONNX runtime (protobuf parser, optimizer, 6 operators) |
@@ -156,7 +156,15 @@ All 21 crates are `#![no_std]`. This enables bare-metal deployment on x86-64, AR
 
 ### Post-Quantum Cryptography by Default
 
-The `pqc-hybrid` feature is on by default, providing ML-KEM-768 (key encapsulation) + ML-DSA-65 (signatures) alongside classical X25519/Ed25519. This future-proofs deployed systems against quantum attacks without waiting for a migration event. The `classical-only` and `pqc-only` feature flags allow operators to choose.
+This is a design goal. The `security` crate implements ML-KEM-768 (key encapsulation) and ML-DSA-65 (signatures) alongside X25519 and Ed25519, and its `pqc-hybrid` feature is on by default.
+
+State today:
+
+- **Works:** the outbound TLS 1.3 client (`tls-client`) can use X25519 with ML-KEM-768. This is off by default (`require_pqc = false`).
+- **Library only:** ML-DSA-65 signature checks (`fs`, `security`). No program calls them.
+- **Not secure:** the hybrid key exchange in `net/src/quic/tls.rs`. Its key derivation and transcript hash are XOR stand-ins, and it runs no ML-KEM-768 operation.
+- **No protection for inbound traffic:** the container serves plain HTTP.
+- **Not validated:** ML-KEM-768 and ML-DSA-65 have not been checked against official test vectors yet, and they are below the CNSA 2.0 parameter sets (ML-KEM-1024, ML-DSA-87). A plan, `pqc-cnsa2-migration-v1`, is being written.
 
 ### DO-178C DAL A Compliance Target
 
@@ -220,7 +228,7 @@ One dev-dependency cycle exists and is intentional:
 security ──[dev-dep]──▶ net ──[normal]──▶ kernel ──[normal]──▶ security
 ```
 
-`security` has a dev-dependency on `net` for integration testing (verifying that TLS handshakes work with the real network stack). This creates a cycle in the full dependency graph but **not** in the production graph. Cargo handles this correctly — dev-dependencies are only compiled for `cargo test` of that specific crate and are never included in release builds.
+`security` has a dev-dependency on `net` for integration testing (running the handshake messages of `net::quic::tls`, whose key derivation is a stand-in, next to the real primitives). This creates a cycle in the full dependency graph but **not** in the production graph. Cargo handles this correctly — dev-dependencies are only compiled for `cargo test` of that specific crate and are never included in release builds.
 
 ### Enforcement Mechanism
 

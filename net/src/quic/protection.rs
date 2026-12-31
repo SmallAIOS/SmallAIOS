@@ -6,8 +6,12 @@
 //! Provides AEAD encrypt/decrypt interface for QUIC packet payloads
 //! and header protection for packet number confidentiality.
 //!
-//! This is a stub that defines the interface. Full AES-256-GCM and
-//! ChaCha20-Poly1305 implementations will come from the security crate.
+//! # WARNING: stand-in cryptography, NOT SECURE
+//!
+//! **Do not use this module to protect data.** It only defines the interface.
+//! Encryption XORs the payload with one key byte and the nonce, the tag is
+//! XOR arithmetic, and header protection is XOR as well. Real AES-256-GCM and
+//! ChaCha20-Poly1305 exist in the security crate but are not connected here.
 
 use crate::NetError;
 use alloc::vec::Vec;
@@ -87,7 +91,8 @@ impl PacketProtectionKeys {
     }
 }
 
-/// AEAD encryption (stub — returns plaintext with a dummy tag appended).
+/// Stand-in for AEAD encryption. **NOT SECURE:** it XORs the plaintext with
+/// one key byte and the nonce, and appends a tag that can be forged.
 ///
 /// Real implementation would use AES-256-GCM or ChaCha20-Poly1305 from
 /// the security crate.
@@ -129,7 +134,7 @@ pub fn aead_encrypt(
     Ok(total)
 }
 
-/// AEAD decryption (stub — reverses the stub encryption).
+/// Stand-in for AEAD decryption, reverses [`aead_encrypt`]. **NOT SECURE.**
 pub fn aead_decrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -176,7 +181,7 @@ pub fn aead_decrypt(
     Ok(plaintext_len)
 }
 
-/// Apply header protection (stub — XORs first byte and PN bytes with HP mask).
+/// Stand-in for header protection. **NOT SECURE:** the mask is XOR arithmetic.
 pub fn apply_header_protection(
     hp_key: &[u8],
     sample: &[u8; HP_SAMPLE_LEN],

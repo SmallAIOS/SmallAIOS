@@ -14,12 +14,31 @@ on x86-64, ARM64, and RISC-V platforms.
 
 - **Single purpose** — Boot to ONNX inference. Nothing else.
 - **6 architectures** — x86-64, AArch64, RISC-V 64, NVIDIA GPU, AMD GPU, Intel GPU
-- **Post-quantum crypto** — ML-KEM-768 + ML-DSA-65 hybrid mode by default
-- **Full network stack** — IPv4/IPv6, TCP/UDP, QUIC/HTTP3, TLS 1.3
+- **Post-quantum crypto** (library, used by the TLS client when asked for) — ML-KEM-768 and ML-DSA-65, alone or as hybrids with X25519 and Ed25519; not yet checked against official test vectors
+- **Network library** — IPv4/IPv6, TCP/UDP; QUIC and HTTP/3 framing with stand-in cryptography (**not secure**, see below)
+- **TLS 1.3 client** — clean-room, over TCP, used by the optional audit export; there is no TLS server
 - **ONNX operators** — 29 in `develop`, 109 after Phase 1 PRs land; see the [coverage roadmap](docs/onnx-coverage-roadmap.md) for the full plan
 - **Formally verified** — 19 TLA+ models, SPIN protocols, Lean 4 proofs
 - **4,143 tests** — Zero clippy warnings, MC/DC coverage on safety-critical paths
 - **< 15 MB** — Release binary per architecture
+
+## Security status
+
+SmallAIOS is a prototype. Before you deploy it, know what is **not** protected today:
+
+- **The container serves plain HTTP** on all interfaces, without TLS and without login.
+  Put a proxy that ends TLS and checks clients in front of it.
+- **QUIC and HTTP/3 are not secure.** Key derivation, packet encryption and the transcript hash in
+  `net/src/quic/` are XOR stand-ins. No program uses this code; do not use it to protect data.
+- **ML-KEM-768 and ML-DSA-65 have not been checked against official test vectors yet**, and they are
+  below the parameter sets of CNSA 2.0 (ML-KEM-1024, ML-DSA-87). A plan to close both gaps,
+  `pqc-cnsa2-migration-v1`, is being written.
+- **Model signatures are not checked** when the container loads a model.
+
+What works: with the build feature `audit-export`, the container sends its audit log to an immudb server
+over TLS 1.3 (see [docs/tls-client.md](docs/tls-client.md)). The control-by-control status is in the
+[System Security Plan](docs/security/nist-800-53-ssp.md), the state of each cryptographic primitive in
+[docs/crypto-validation.md](docs/crypto-validation.md).
 
 ## Architecture
 
@@ -44,7 +63,7 @@ See [`docs/architecture.puml`](docs/architecture.puml)
 | `smallaios-arch-intel-gpu` | Intel GPU HAL: Xe, EU compute, SPIR-V |
 | `smallaios-onnx-rt` | ONNX runtime: protobuf parser, 29 operators in `develop` (109 after Phase 1) — see [coverage roadmap](docs/onnx-coverage-roadmap.md) |
 | `smallaios-security` | Capabilities, PQC crypto, audit, compliance |
-| `smallaios-net` | IPv4/IPv6, TCP/UDP, QUIC/HTTP3, TLS 1.3 |
+| `smallaios-net` | IPv4/IPv6, TCP/UDP; QUIC/HTTP3 framing with stand-in cryptography (not secure) |
 | `smallaios-ipc` | Zenoh-inspired pub/sub with security gate |
 | `smallaios-posix` | Minimal POSIX compatibility layer |
 | `smallaios-container` | Container interface, health, metrics |

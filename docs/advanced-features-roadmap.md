@@ -54,7 +54,9 @@ What we have right now, on `origin/develop`:
 - **Formal verification scaffolding:** 25 TLA+ models (22 in CI),
   6 SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
-- **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is default. No NIST
+- **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of
+  the `security` crate, but only the outbound TLS client can use ML-KEM-768,
+  and QUIC in `net` uses stand-in cryptography. No NIST
   KAT gate yet, no differential fuzz vs `pqcrypto-{kyber,dilithium}` —
   also tracked under `formal-proving-and-redteam-v1` Phase 2.
 - **22 active OpenSpec changes:** see Proposal Inventory below.

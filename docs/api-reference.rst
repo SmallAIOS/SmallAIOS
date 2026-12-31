@@ -14,7 +14,8 @@ The 18-crate workspace includes:
 - ``smallaios-kernel`` — memory management, scheduler, syscall interface
 - ``smallaios-security`` — capability system, PQC crypto stack
 - ``smallaios-onnx-rt`` — ONNX protobuf parser, graph optimizer, operators
-- ``smallaios-net`` — IPv4/IPv6, TCP/UDP, QUIC, HTTP/3, TLS 1.3
+- ``smallaios-net`` — IPv4/IPv6, TCP/UDP; QUIC and HTTP/3 framing with
+  stand-in cryptography (not secure)
 - ``smallaios-ipc`` — Zenoh-inspired pub/sub messaging
 - ``smallaios-bus`` — CAN, ARINC 429/664, MIL-STD-1553, SpaceWire, DDS
 - ``smallaios-peripheral`` — I2C, SPI, GPIO, UART, CSI camera, I2S audio
