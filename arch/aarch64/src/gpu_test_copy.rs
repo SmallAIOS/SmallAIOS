@@ -332,7 +332,7 @@ impl Host {
                     _ => panic!("not our copy engine"),
                 }
             }
-            C => u32::from(self.enabled) << 1 | 0xc0 * u32::from(self.loaded),
+            C => (u32::from(self.enabled) << 1) | (0xc0 * u32::from(self.loaded)),
             _ if offset == P + 0x15c || offset == L + 0x200 => group,
             _ if (L..L + 0x400).contains(&offset) => of_board,
             // The graphics engine's runlist, only for the probe.
