@@ -1487,7 +1487,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - name: Install SPIN
@@ -1500,59 +1499,17 @@ jobs:
             make
             sudo cp spin /usr/local/bin/
           }
+          spin -V
+      # `./pan` ends with status 0 even when it finds an error, so
+      # scripts/spin_verify.py reads its output. Models that are known to
+      # fail are named in formal/known-failures.toml; the job is red when
+      # the run and that list differ in either direction.
+      - name: Check the runner against models it must accept and reject
+        env:
+          REQUIRE_SPIN: "1"
+        run: python3 scripts/test_spin_verify.py
       - name: Verify all Promela models
-        run: |
-          failed=()
-          timed_out=()
-          for model in formal/spin/*.pml formal/promela/*.pml; do
-            [ -f "$model" ] || continue
-            name=$(basename "$model" .pml)
-            echo "=== Verifying $name ==="
-            set +e
-
-            # Generate verifier
-            spin -a "$model" 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to generate verifier (syntax error?)"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Compile verifier
-            cc -DMEMLIM=1024 -DVECTORSZ=4096 -o pan pan.c 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to compile verifier"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Run verification with 5 min timeout
-            timeout 300 ./pan -a 2>&1
-            rc=$?
-            set -e
-
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $name timed out (5 min limit)"
-              timed_out+=("$name")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $name verification found errors (exit $rc)"
-              failed+=("$name")
-            else
-              echo "OK: $name verified"
-            fi
-            rm -f pan.* *.trail
-          done
-
-          echo ""
-          echo "=== SPIN Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "WARNING: ${#failed[@]} model(s) had issues"
-          fi
-          echo "SPIN verification complete."
+        run: python3 scripts/spin_verify.py
 
   mutation-testing:
     name: Mutation Testing (on-demand)

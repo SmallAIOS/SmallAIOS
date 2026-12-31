@@ -383,21 +383,10 @@ fmt-check:
 tla-verify *args:
     python3 scripts/tla_verify.py --jar "${TLA2TOOLS:-/usr/local/lib/tla2tools.jar}" {{args}}
 
-# Verify SPIN/Promela models
-spin-verify:
-    @echo "Verifying SPIN/Promela models..."
-    @for model in formal/spin/*.pml formal/promela/*.pml; do \
-        [ -f "$model" ] || continue; \
-        name=$(basename "$model" .pml); \
-        echo "--- Checking $name ---"; \
-        spin -a "$model" && \
-        cc -DMEMLIM=1024 -o pan pan.c && \
-        timeout 300 ./pan -a && \
-        echo "OK: $name verified" || \
-        echo "WARNING: $name had issues"; \
-        rm -f pan.* *.trail; \
-    done
-    @echo "SPIN verification complete."
+# Verify SPIN/Promela models, as the CI job does. Models that are known to
+# fail are listed in formal/known-failures.toml.
+spin-verify *args:
+    python3 scripts/spin_verify.py {{args}}
 
 # === Supply Chain Security ===
 

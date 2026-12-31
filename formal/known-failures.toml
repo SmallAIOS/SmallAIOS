@@ -1,0 +1,45 @@
+# Formal models that are known to fail. The CI job "SPIN Model Verification"
+# runs them all the same and compares the outcome with this list:
+#
+#   * a model that fails and is not listed here fails the job,
+#   * a listed model that passes fails the job until its entry is removed,
+#   * a listed model that fails in another way than `result` fails the job,
+#   * an entry for a model that does not exist fails the job.
+#
+# `result` is one of
+#   error       the search found an error (`errors:` is not 0)
+#   unfinished  the search stopped at its time or memory limit
+#   broken      the model cannot be generated, compiled or run
+#
+# A model on this list is NOT verified. Its property is unproven or false.
+# Results as of 2026-12-31, Spin 6.5.4.
+
+[[spin]]
+model = "InferencePipeline"
+result = "error"
+reason = "assertion violated (result_id==id) at depth 38"
+change = "spin-models-repair-v1"
+
+[[spin]]
+model = "quic_handshake"
+result = "error"
+reason = "acceptance cycle for the claim handshake_liveness: a run exists in which the handshake neither completes nor times out"
+change = "spin-models-repair-v1"
+
+[[spin]]
+model = "scheduler_fairness"
+result = "error"
+reason = "acceptance cycle for the claim no_starvation_0: a run exists in which task 0 never finishes. This may be a real way to starve a task"
+change = "spin-models-repair-v1"
+
+[[spin]]
+model = "PubSubRouting"
+result = "unfinished"
+reason = "the search needs more than the 1024 MB the job allows; no error was found in the part that was searched"
+change = "spin-models-repair-v1"
+
+[[spin]]
+model = "lockout"
+result = "broken"
+reason = "the verifier stops at once: proctype 'attacker_b' state 86, inherits 2 'else' stmnts"
+change = "spin-models-repair-v1"
