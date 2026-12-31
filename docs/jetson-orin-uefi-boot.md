@@ -1601,8 +1601,9 @@ token's 169 products had the CPU's bits, and the timed answer was right: 8.22 to
 the CPU alone 6.12. The second pass ended after 1312 of 7400 products, all with equal
 bits, at launch 9265: `its mark is 0x5a082400, wanted 0x5a082431`. That was a mistake in
 our kernel and no fault of the GPU: the CPU read the mark byte by byte while the GPU
-wrote it. **Use an image that was built with task 9.2e of the change in it:** an older one
-can fail in the same way at any launch. Step 10 has passed only when the second pass was complete.
+wrote it. **Use an image that was built with tasks 9.2e and 9.2f of the change in it:** an older
+one can fail in the same way at any launch. Compare its SHA-256 on the stick with the one
+of the build. Step 10 has passed only when the second pass was complete.
 
 **It is a hybrid.** The GPU does the 169 matrix products of each token. Embedding,
 norms, attention and the choice of each word stay on the CPU, and serial says so. If
@@ -1633,6 +1634,7 @@ from an earlier visit may have one.**
 ```bash
 just build-kernel-uefi-gpu-llm
 cp build/smallaios-gpu-llm.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"
+sha256sum build/smallaios-gpu-llm.efi "$STICK/EFI/BOOT/BOOTAA64.EFI"   # the same twice
 cp build/gpu-kernels/kernels-sm_87.cubin \
    build/gpu-kernels/kernels-sm_87.manifest "$STICK/gpu/"
 ls "$STICK/gpu/firmware" | wc -l     # 11
@@ -1688,10 +1690,10 @@ Then, with the times to expect:
 | `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure. On 2026-12-30: 10.46 for the prompt and 8.22 for the answer |
 | `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** 0.00004 to 0.00008 each in QEMU and on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
 | `[gpu]  the answer is there: 7400 products in 7520 launches, and its words are the CPU's. Nobody has compared these products yet`, `[gpu]  the answer: … ms in all, …` | **The timed answer is complete.** These lines stay, whatever comes after them. **Note the second one** |
-| `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **15 to 45 seconds with little on serial but the heartbeat and, every 5 seconds, the clocks.** 4 minutes at most, then the board ends it |
+| `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **About 16 to 19 seconds, by the pace of 2026-12-30, with little on serial but the heartbeat and, every 5 seconds, the clocks.** With the memory at 204 MHz some 5 more. 4 minutes at most, then the board ends it |
 | `[gpu]  the second pass's products: 7400 of 7400 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 7400. The largest error is … ms` | **Note all of it.** 7400 with equal bits, and 0.083 as the largest error, are expected |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
-| `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be 15000 to 35000, which is a long line on serial with a heartbeat. Above 35000 it is one of the CPU's operators, and the launch says about where; 87000 is the most known from the board. A NOTE behind the first one is no failure |
+| `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be at most 35000, which is a long line on serial with a heartbeat. Above 35000 it is one of the CPU's operators, and the launch says about where; 87000 is the most known from the board. The first one also counts launches and the looks at all memory. A NOTE behind it is no failure. **After a failure of step 10 both lines are in the report, too** |
 | `[gpu]  THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 7400 products in 7520 launches for the answer, 169 in 184 for the token compared before, and 7400 in 7520 for the second pass …` | **Passed** |
 | `[gpu]  THE CPU HAS COMPARED EVERY PRODUCT OF THE SECOND PASS: 7400 of 7400, all within the bound, 7400 with the CPU's bits …` | **As good as it gets** |
 | `[gpu]  The answer's own products were not compared. Its logits have the same bits as the second pass's at all 8 positions. That speaks against any fault that changes a logit. A very small one can be rounded away before, and 171 products reach no logit at all. No logit is further than 0.0000… from the CPU's` | What is known of the timed answer. It belongs to the result |
@@ -1703,7 +1705,7 @@ Then, with the times to expect:
 | `[gpu]  Step 10 has failed …: …`, then `for the model: … launches … have ended well …` | The reason, and which launch. Then the report |
 | `[gpu]  GPU step 10 of 10 FAILED: …` | The power goes off within a few seconds. `STILL ON`: cut it at once |
 
-Step 10 should take 30 to 70 seconds: at most 60 for the compared token and the
+Step 10 should take 20 to 35 seconds: at most 60 for the compared token and the
 answer, and at most 240 for the second pass. The watch after it takes 120. In the minute of case 2 `temp_c`
 rose by less than 5 degrees.
 
@@ -1719,7 +1721,7 @@ rose by less than 5 degrees.
 | A product outside its bound or a launch that fails, and only in the second pass | As in the answer. **For a product outside its bound it is not known whether the answer had the same fault:** nobody compared it there, and the logits of this position were not compared either. A hint are only the distances from the CPU in the line `Largest distance of a logit …`: 0.001 or more speaks for a fault in the answer, too. A launch that fails did not fail in the answer | The product, those distances, how long the GPU had waited before it, the temperature |
 | `its mark is 0x…, wanted 0x5a08…`, and the report's `Its mark:` is right | On 2026-12-30 it was the CPU, which read the word in four pieces. In an image after that it is something new | Both values, the launch, the time. **No further run** before the cause is known |
 | `its answer is not the CPU's`, and all products before were within the bound | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
-| `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9 | As there |
+| `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9. `The channel's page says it has read … entries` may be one too few, since the CPU and the chip write to the same line of memory: what the PBDMA's registers in the report say is right | As there |
 | `something has failed on the CPU` | Not the GPU | The line `the model has ended early …` says what |
 | `the answer's logits were not kept at every position` | Our program | The same line |
 | `it counts other products than so many tokens need` | Our program | The numbers in the line `the model has ended early …` |

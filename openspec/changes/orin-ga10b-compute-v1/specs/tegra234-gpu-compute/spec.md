@@ -209,6 +209,10 @@ A launch SHALL count as finished only when the GPU kernel has ended and its writ
 - **WHEN** the GPU writes the mark of a launch at the moment when the CPU looks for it
 - **THEN** the CPU sees the word before or after that write, never bytes of both, and any value but 0 and the launch's number ends the step at the first look
 
+#### Scenario: Memory that is right only at a second look
+- **WHEN** a byte that the GPU may write is wrong at the CPU's look for it and right a moment later
+- **THEN** the look counts as a difference, at that byte, and serial tells the value that was judged
+
 #### Scenario: Result that comes after the report
 - **WHEN** a result is wrong at the first look and right within 250 ms after it
 - **THEN** the step fails, and serial says that the kernel ended after its report
@@ -421,7 +425,7 @@ The largest distance of a logit from the CPU's in the same boot SHALL be told, a
 - **THEN** the step passes, serial names the matrix and the row, and a note stands behind the line that says that the model has answered
 
 ### Requirement: Nothing holds up the channel's stop
-From the start of the model's first launch until the channel is off, the kernel SHALL NOT free the model. Serial SHALL show the longest time between two looks after the PMU, and the longest one while no launch was under way, with the launch before it.
+From the start of the model's first launch until the channel is off, the kernel SHALL NOT free the model. Serial SHALL show, after a pass and after a failure of step 10, the longest time between two looks after the PMU, and the longest one while neither a launch nor a look at all memory was under way, with the launch before it.
 
 #### Scenario: Failure in the answer
 - **WHEN** a launch of the answer fails
