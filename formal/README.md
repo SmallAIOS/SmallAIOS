@@ -96,6 +96,11 @@ another way than the list says, or when the list names a model that does not exi
 
 For a model with several LTL claims, `./pan -a` checks only the first one. The script says so in its output.
 
+The two verified models have no LTL claim. For them `./pan` checks only their assertions and that no process stops
+in a state that is not marked as an end state. "Verified" therefore means safety within the model's bounds, and no
+liveness property. All LTL claims of this folder are in three of the five failing models (`lockout`,
+`quic_handshake`, `scheduler_fairness`).
+
 ## CI Integration
 
 - **TLA+**: Runs on every PR and push to main/develop (`.github/workflows/ci.yml`, job `tla-verify`)

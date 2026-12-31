@@ -110,7 +110,7 @@ enforced in the kernel syscalls only; the container does not use it.
 
 | Control | Title | Status | SmallAIOS Mechanism | Evidence |
 |---------|-------|--------|---------------------|----------|
-| CA-2 | Control Assessments | Partial | Unit tests block a merge. The TLA+ job runs TLC and is a required check; a failed or unfinished model fails it (since 2026-12-31). Five of the seven SPIN models fail and are listed in `formal/known-failures.toml`. The Lean 4 proofs are not run in CI. No independent assessment | `.github/workflows/ci.yml`, `formal/` |
+| CA-2 | Control Assessments | Partial | Unit tests block a merge. The TLA+ job runs TLC and is a required check. It was repaired on 2026-12-31 so that a failed or unfinished model fails it; that has been seen on a PC, not yet in a CI run. Five of the seven SPIN models fail and are listed in `formal/known-failures.toml`. The Lean 4 proofs are not run in CI. No independent assessment | `.github/workflows/ci.yml`, `formal/` |
 | CA-7 | Continuous Monitoring | Library only | Trackers for denial rate, memory failures and latency exist. No program feeds them | `security/src/monitoring/` |
 | CA-8 | Penetration Testing | Planned | Security test categories defined: capability bypass, crypto validation, timing side-channel, resource exhaustion | `security/src/compliance/test_categories.rs` |
 
