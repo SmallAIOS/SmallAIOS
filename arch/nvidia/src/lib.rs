@@ -31,6 +31,8 @@ pub mod ptx;
 
 #[cfg(feature = "tegra")]
 pub mod tegra;
+#[cfg(feature = "tegra234")]
+pub mod tegra234;
 
 /// GPU error type used throughout the NVIDIA crate.
 #[derive(Clone, Debug, PartialEq)]
