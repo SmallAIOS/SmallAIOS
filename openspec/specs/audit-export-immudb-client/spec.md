@@ -26,6 +26,12 @@ application data. It SHALL reject missing, malformed, duplicate or unoffered
 ALPN selections. TLS 1.3, CA-chain validation, hostname validation, configured
 certificate pin and PQC requirements SHALL remain enforced.
 
+#### Scenario: No h2 or required client credentials
+- **WHEN** the server does not select `h2` or refuses an empty client Certificate
+- **THEN** the connection SHALL fail without falling back to HTTP/1, cleartext or relaxed authentication
+
+### Requirement: Initial TLS client-certificate request
+
 An initial TLS 1.3 CertificateRequest MAY be accepted only in its correct
 handshake position with an empty request context and valid required extensions.
 The client SHALL authenticate the server, transcript-bind the request, and
@@ -39,13 +45,9 @@ Malformed, duplicate and post-handshake requests SHALL be rejected; immudb
 - **THEN** the client SHALL answer with an empty Certificate and correct Finished
 - **AND** retain all server-authentication and configured PQC checks
 
-#### Scenario: No h2 or required client credentials
-- **WHEN** the server does not select `h2` or refuses an empty client Certificate
-- **THEN** the connection SHALL fail without falling back to HTTP/1, cleartext or relaxed authentication
-
 ### Requirement: Clean-room immudb gRPC client over HTTP/2 + TLS 1.3
 
-The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library. The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, PRIORITY frames and dynamic-table HPACK on the inbound side. A trailers-only response (one HEADERS frame with `END_STREAM`) SHALL be accepted and its `grpc-status` applied like a trailing one; without an error status it SHALL fail as a decode error. A complete trailers-only response SHALL also be applied when it arrives before the request is completely sent; the client SHALL then send no more of that request.
+The `audit-export/` crate SHALL provide a `#![no_std]` immudb client that speaks gRPC over HTTP/2 over TLS 1.3, without taking a dependency on `tokio`, `tonic`, `hyper`, `prost`, or any other `std`-only library.
 
 The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc`. The protobuf message subset SHALL be hand-written from a checked-in `schema.proto` snapshot whose source commit SHA is recorded in `audit-export/vendor/IMMUDB_SCHEMA_SHA`.
 
@@ -60,10 +62,18 @@ The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c0
 - **THEN** the client's ClientHello SHALL list `X25519+ML-KEM-768` as the first key share
 - **AND** SHALL refuse pure-classical fallback
 
+### Requirement: HTTP/2 and gRPC subset
+
+The client SHALL implement exactly the gRPC subset required for length-prefixed protobuf framing (5-byte length prefix + protobuf body) with end-of-stream signaling via `END_STREAM` HTTP/2 flag, and SHALL reject server push, PRIORITY frames and dynamic-table HPACK on the inbound side.
+
 #### Scenario: HTTP/2 server push refused
 - **WHEN** the server sends a `PUSH_PROMISE` frame
 - **THEN** the client SHALL respond `GOAWAY` with `PROTOCOL_ERROR`
 - **AND** SHALL drop the connection
+
+### Requirement: Trailers-only gRPC responses
+
+A trailers-only response (one HEADERS frame with `END_STREAM`) SHALL be accepted and its `grpc-status` applied like a trailing one; without an error status it SHALL fail as a decode error. A complete trailers-only response SHALL also be applied when it arrives before the request is completely sent; the client SHALL then send no more of that request.
 
 #### Scenario: Trailers-only error status is applied
 - **WHEN** the server answers an RPC with one HEADERS frame carrying `END_STREAM` and `grpc-status: 14`
@@ -79,8 +89,6 @@ The client SHALL pin to immudb wire protocol version 1.11.0, commit `f07d3ac01c0
 
 Each export batch SHALL be sent via the immudb `VerifiableSet` RPC at path `/immudb.schema.ImmuService/VerifiableSet`. The request SHALL include `proveSinceTx` set to the last-known transaction id loaded from `/data/audit_export/last_state.bin`, or `0` on first-time use. The reply SHALL be parsed as a `VerifiableTx` protobuf message containing the new signed state and the dual proof.
 
-Successful writes SHALL atomically replace `/data/audit_export/last_state.bin` with the new state via stage-and-rename. Failure to durably persist the new state SHALL prevent acknowledging the batch upstream, causing the records to remain in the in-memory buffer for retry.
-
 #### Scenario: First-ever export uses proveSinceTx = 0
 - **WHEN** the exporter starts on a fresh `/data/audit_export/` with no `last_state.bin`
 - **THEN** the first `VerifiableSet` request SHALL carry `proveSinceTx: 0`
@@ -89,6 +97,10 @@ Successful writes SHALL atomically replace `/data/audit_export/last_state.bin` w
 #### Scenario: Subsequent batches use last-known tx id
 - **WHEN** `/data/audit_export/last_state.bin` contains `{ txId: 42 }` at batch time
 - **THEN** the next `VerifiableSet` request SHALL carry `proveSinceTx: 42`
+
+### Requirement: Durable exporter state before batch acknowledgement
+
+Successful writes SHALL atomically replace `/data/audit_export/last_state.bin` with the new state via stage-and-rename. Failure to durably persist the new state SHALL prevent acknowledging the batch upstream, causing the records to remain in the in-memory buffer for retry.
 
 #### Scenario: State persist failure prevents batch ack
 - **WHEN** `VerifiableSet` succeeds but writing `last_state.bin` returns I/O error
@@ -142,13 +154,17 @@ Any verification step that fails SHALL cause the exporter to halt, emit an `audi
 
 ### Requirement: Re-authentication after a transport failure
 
-After an RPC fails without a complete response, the exporter SHALL NOT send any record until it has fetched `currentState` again and authenticated it as at startup: a valid signature by the pinned key, and a state equal to the saved state or a verified extension of it. A server state older than the newest one already authenticated in this process SHALL be treated as a suspected rollback. The records still pending SHALL then be sent with unchanged keys and values, and `proveSinceTx` from the saved state. If the failed request was in fact committed, the server stores a second, identical revision under the same keys.
+After an RPC fails without a complete response, the exporter SHALL NOT send any record until it has fetched `currentState` again and authenticated it as at startup: a valid signature by the pinned key, and a state equal to the saved state or a verified extension of it. The records still pending SHALL then be sent with unchanged keys and values, and `proveSinceTx` from the saved state. If the failed request was in fact committed, the server stores a second, identical revision under the same keys.
 
 #### Scenario: Reply lost after commit
 - **WHEN** the server commits a batch but the connection is lost before its reply arrives
 - **THEN** the exporter SHALL authenticate the server's newer state against the saved state before it sends any record
 - **AND** SHALL resend the pending records with unchanged keys and values
 - **AND** SHALL acknowledge them only after the retry's own reply is verified and its state saved
+
+### Requirement: Rollback check on re-authentication after a transport failure
+
+A server state older than the newest one already authenticated in this process SHALL be treated as a suspected rollback.
 
 #### Scenario: Server lost history during the outage
 - **WHEN** the first `currentState` after a transport failure reports a lower `txId` than the saved state
@@ -177,9 +193,6 @@ valid transaction containing many entries is not mistaken for one oversized
 individual field. Individual byte/string fields and skipped unknown fields
 SHALL retain their 64 KiB cap. Located errors SHALL identify a real offset
 relative to the root protobuf body, including offsets inside nested messages.
-All nested repeated collections SHALL share a finite allocation-item budget,
-charged before collection growth, so tiny malformed messages cannot bypass
-the aggregate bound through decoded metadata amplification.
 
 #### Scenario: Large bounded transaction retains field limits
 - **WHEN** a transaction exceeds 64 KiB in aggregate but fits within 4 MiB
@@ -187,6 +200,12 @@ the aggregate bound through decoded metadata amplification.
 - **THEN** decoding SHALL accept its aggregate size
 - **AND** an oversized individual field SHALL still be rejected
 - **AND** an aggregate exceeding 4 MiB SHALL fail before unbounded allocation
+
+### Requirement: Shared allocation budget for nested protobuf collections
+
+All nested repeated collections SHALL share a finite allocation-item budget,
+charged before collection growth, so tiny malformed messages cannot bypass
+the aggregate bound through decoded metadata amplification.
 
 #### Scenario: Empty repeated messages cannot amplify allocations without bound
 - **WHEN** an otherwise bounded root message contains repeated empty entries or proofs that exhaust the shared item budget

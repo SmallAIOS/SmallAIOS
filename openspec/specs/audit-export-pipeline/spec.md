@@ -8,18 +8,22 @@ Defines how the audit exporter takes committed records from the local audit ring
 
 ### Requirement: Audit ring fan-out tap
 
-When enabled, the `audit-export/` exporter SHALL register as the single subscriber of the `mgmt-audit-log` audit ring. Each new record SHALL be offered to the exporter after the local JSONL writer has accepted it; a rejected offer SHALL NOT affect the local record. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker. The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
+When enabled, the `audit-export/` exporter SHALL register as the single subscriber of the `mgmt-audit-log` audit ring. Each new record SHALL be offered to the exporter after the local JSONL writer has accepted it; a rejected offer SHALL NOT affect the local record. In v1, one serialized audit ring SHALL produce into a single-producer/single-consumer (SPSC) handoff consumed by one exporter worker.
+
+#### Scenario: Exporter disabled = zero overhead
+- **WHEN** `[exporter] enabled = false`
+- **THEN** the exporter SHALL not register a tap on the audit ring
+- **AND** new audit records SHALL incur no additional CPU or memory beyond the existing fan-out
+
+### Requirement: Non-blocking audit ring fan-out tap
+
+The tap SHALL be non-blocking on the producer side, with preallocated storage and no waits for locks or a consumer; an exporter that cannot keep up SHALL drop records inside its own buffer, never block the producer or delay the JSONL flusher.
 
 #### Scenario: Producer never blocks on exporter
 - **WHEN** the exporter's in-memory buffer is full and a new audit record is appended
 - **THEN** the audit producer SHALL return immediately
 - **AND** the oldest record in the exporter buffer SHALL be evicted
 - **AND** the local JSONL log SHALL already contain the new record
-
-#### Scenario: Exporter disabled = zero overhead
-- **WHEN** `[exporter] enabled = false`
-- **THEN** the exporter SHALL not register a tap on the audit ring
-- **AND** new audit records SHALL incur no additional CPU or memory beyond the existing fan-out
 
 #### Scenario: Paused consumer cannot stall producer
 - **WHEN** the exporter consumer is paused during handoff processing
@@ -44,9 +48,20 @@ Ordinal exhaustion SHALL fail closed before reusing an identifier.
 
 ### Requirement: Batching policy
 
-Records SHALL be batched for transmission. A batch SHALL be cut and dispatched when any condition first holds: (a) `batch_size` records have accumulated since the previous dispatch (default 100, range 1–10,000); (b) `batch_interval_ms` milliseconds have elapsed since the previous dispatch (default 1000, range 100–60,000); or (c) the encoded request would exceed the 4 MiB gRPC message limit by adding another record. The first two bounds SHALL be operator-configurable in `immudb.toml`. `batch_size` SHALL be an upper record-count limit, not permission to exceed the wire limit. A proven conservative encoded-size bound MAY cut the batch earlier.
+Records SHALL be batched for transmission. A batch SHALL be cut and dispatched when any condition first holds: (a) `batch_size` records have accumulated since the previous dispatch (default 100, range 1–10,000); (b) `batch_interval_ms` milliseconds have elapsed since the previous dispatch (default 1000, range 100–60,000); or (c) the encoded request would exceed the 4 MiB gRPC message limit by adding another record. The first two bounds SHALL be operator-configurable in `immudb.toml`.
 
-Before the first dispatch, the interval SHALL run from the arrival of the first pending record. Evicting pending records SHALL NOT postpone the interval. A dispatch that fails SHALL NOT restart it: the retry waits for the backoff only.
+#### Scenario: Size threshold triggers dispatch
+- **WHEN** 100 records have been accepted by the batcher and only 200 ms have elapsed
+- **THEN** a batch of 100 records SHALL be dispatched immediately
+
+#### Scenario: Empty interval emits no batch
+- **WHEN** no records have been accepted in the previous 1000 ms
+- **THEN** no batch SHALL be dispatched
+- **AND** the connection SHALL remain idle
+
+### Requirement: Batch size under the wire limit
+
+`batch_size` SHALL be an upper record-count limit, not permission to exceed the wire limit. A proven conservative encoded-size bound MAY cut the batch earlier.
 
 #### Scenario: Large configured batches split safely
 - **WHEN** a pending prefix exceeds the wire limit before reaching `batch_size`
@@ -55,9 +70,9 @@ Before the first dispatch, the interval SHALL run from the arrival of the first 
 - **AND** retries SHALL retain original record keys and queue ordering
 - **AND** no second pending-record reservoir SHALL be created
 
-#### Scenario: Size threshold triggers dispatch
-- **WHEN** 100 records have been accepted by the batcher and only 200 ms have elapsed
-- **THEN** a batch of 100 records SHALL be dispatched immediately
+### Requirement: Batch interval timing
+
+Before the first dispatch, the interval SHALL run from the arrival of the first pending record. Evicting pending records SHALL NOT postpone the interval. A dispatch that fails SHALL NOT restart it: the retry waits for the backoff only.
 
 #### Scenario: Time threshold triggers dispatch
 - **WHEN** 3 records have been accepted and 1000 ms have elapsed since the previous dispatch
@@ -67,11 +82,6 @@ Before the first dispatch, the interval SHALL run from the arrival of the first 
 #### Scenario: Sustained eviction does not postpone dispatch
 - **WHEN** records arrive so fast that the buffer evicts every record before it is `batch_interval_ms` old, and neither the count nor the size bound is reached
 - **THEN** a batch SHALL still be dispatched every `batch_interval_ms`
-
-#### Scenario: Empty interval emits no batch
-- **WHEN** no records have been accepted in the previous 1000 ms
-- **THEN** no batch SHALL be dispatched
-- **AND** the connection SHALL remain idle
 
 ### Requirement: Server per-transaction entry limit
 

@@ -15,8 +15,7 @@ RFC/FIPS document — as part of the crate's standard `cargo test` run.
 The corpus SHALL be checked into the repository (generated modules or
 fixture files), every vector SHALL be executed (no sampling), and a
 failing vector SHALL identify itself (test-case id or vector index)
-in the failure output. New primitive changes SHALL name their corpus
-in the change proposal before implementation starts.
+in the failure output.
 
 #### Scenario: Existing primitives carry their corpus in-tree
 
@@ -28,6 +27,18 @@ in the change proposal before implementation starts.
 - **AND** the vectors SHALL execute in `cargo test -p smallaios-security`
   without network access
 
+#### Scenario: Corpus failure output identifies the vector
+
+- **WHEN** any replayed vector produces the wrong outcome
+- **THEN** the test failure output SHALL include the corpus's
+  identifier for that vector (e.g. Wycheproof `tc_id`, CAVP case
+  number)
+
+### Requirement: New Primitives Name Their Corpus First
+
+New primitive changes SHALL name their corpus
+in the change proposal before implementation starts.
+
 #### Scenario: A new primitive without a named corpus is rejected in review
 
 - **WHEN** a change proposal adds a crypto primitive to `security/`
@@ -35,13 +46,6 @@ in the change proposal before implementation starts.
 - **THEN** the proposal SHALL be considered incomplete against this
   policy
 - **AND** the corpus SHALL be named before implementation tasks begin
-
-#### Scenario: Corpus failure output identifies the vector
-
-- **WHEN** any replayed vector produces the wrong outcome
-- **THEN** the test failure output SHALL include the corpus's
-  identifier for that vector (e.g. Wycheproof `tc_id`, CAVP case
-  number)
 
 ### Requirement: No C or C++ Crypto Libraries in the Workspace
 

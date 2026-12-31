@@ -1,20 +1,30 @@
 # console-login Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+
+Defines login on a local terminal: first-boot root password, password
+prompt, lockout after failures, recovery, logout and idle timeout. The logic
+is in the `auth` crate; the container management console uses its login
+part, while the kernel boot path does not call it yet.
+
 ## Requirements
 ### Requirement: First-boot initial root setup
-On a system whose `/data/auth/shadow` does not exist, the kernel SHALL prompt for an initial root password before any service that handles untrusted data starts. The prompt SHALL: print `Set initial root password:`, read with echo suppressed, prompt `Confirm:`, verify the two entries match, hash with the runtime-tier Argon2id parameters, and atomically write the resulting shadow record. The created record SHALL have `role=root` and `flags=0` (no forced rotation; the operator just chose the password).
 
-#### Scenario: First-boot creates root entry
-- **WHEN** the kernel boots and `/data/auth/shadow` does not exist
-- **THEN** the kernel SHALL prompt for and confirm a root password
-- **AND** SHALL atomically write a shadow file containing exactly one record with `role=root`
+On a system whose `/data/auth/shadow` does not exist, the kernel SHALL prompt for an initial root password before any service that handles untrusted data starts. The prompt SHALL: print `Set initial root password:`, read with echo suppressed, prompt `Confirm:`, verify the two entries match, hash with the runtime-tier Argon2id parameters, and atomically write the resulting shadow record.
 
 #### Scenario: Mismatched confirmation re-prompts
 - **WHEN** the operator's confirmation does not match the first entry
 - **THEN** the kernel SHALL print a mismatch message and re-prompt up to 3 attempts
 - **AND** if 3 attempts fail, the kernel SHALL halt with a recovery message
+
+### Requirement: First-boot root record
+
+The created record SHALL have `role=root` and `flags=0` (no forced rotation; the operator just chose the password).
+
+#### Scenario: First-boot creates root entry
+- **WHEN** the kernel boots and `/data/auth/shadow` does not exist
+- **THEN** the kernel SHALL prompt for and confirm a root password
+- **AND** SHALL atomically write a shadow file containing exactly one record with `role=root`
 
 ### Requirement: TTY login flow
 On every subsequent boot, the kernel SHALL prompt `username:` then `password:` (with echo suppressed). On success, the kernel SHALL establish a session token bound to the caller's role and emit a banner naming the user and role. On failure, the kernel SHALL re-prompt subject to the lockout requirement.
@@ -54,7 +64,8 @@ After 5 consecutive failed login attempts from a single source, the kernel SHALL
 - **THEN** the TTY source SHALL still accept login attempts
 
 ### Requirement: Recovery skip-firstboot boot argument
-The kernel SHALL honor an `auth.skip-firstboot` kernel boot argument **only** when a `PhysicalPresenceProvider` registered for the current architecture asserts presence. When honored, the kernel SHALL: generate a cryptographically random 16-character root password, hash it with the runtime-tier Argon2id parameters, write a fresh shadow record with `must_change_password_on_login` set, print the cleartext password once on the serial console, and append an audit record naming the recovery event. An alternative form `auth.skip-firstboot=<argon2id-phc-string>` SHALL accept a pre-computed PHC hash instead of generating a random password; the same `must_change_password_on_login` flag SHALL be set.
+
+The kernel SHALL honor an `auth.skip-firstboot` kernel boot argument **only** when a `PhysicalPresenceProvider` registered for the current architecture asserts presence. When honored, the kernel SHALL: generate a cryptographically random 16-character root password, hash it with the runtime-tier Argon2id parameters, write a fresh shadow record with `must_change_password_on_login` set, print the cleartext password once on the serial console, and append an audit record naming the recovery event.
 
 #### Scenario: Skip-firstboot honored with presence asserted
 - **WHEN** the kernel boots with `auth.skip-firstboot` and the GPIO presence pin is asserted
@@ -63,6 +74,10 @@ The kernel SHALL honor an `auth.skip-firstboot` kernel boot argument **only** wh
 #### Scenario: Skip-firstboot ignored without presence
 - **WHEN** the kernel boots with `auth.skip-firstboot` but no presence provider asserts
 - **THEN** the boot argument SHALL be ignored and the kernel SHALL proceed with normal boot
+
+### Requirement: Recovery boot argument with a pre-computed hash
+
+An alternative form `auth.skip-firstboot=<argon2id-phc-string>` SHALL accept a pre-computed PHC hash instead of generating a random password; the same `must_change_password_on_login` flag SHALL be set.
 
 #### Scenario: Pre-baked hash form
 - **WHEN** the kernel boots with `auth.skip-firstboot=$argon2id$v=19$m=...` and presence is asserted

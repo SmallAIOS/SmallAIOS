@@ -1,7 +1,11 @@
 # fs-overlay-integrity Specification
 
 ## Purpose
-TBD - created by archiving change embedded-overlay-v1. Update Purpose after archive.
+
+Defines the integrity checks for models that an operator adds on top of the
+read-only model partition: a SHA-3-256 fingerprint file for each model and
+an optional ML-DSA-65 signature file.
+
 ## Requirements
 ### Requirement: SHA-3-256 fingerprint sidecar
 Every successful `model_add` SHALL produce a sidecar file `<name>.sha3` in the upper layer containing the hex-encoded SHA-3-256 of the model file's bytes. The sidecar SHALL be written atomically alongside the model file (staged + renamed in the same `model_add` transaction). Reads from `/models/` SHALL hash-verify the upper-layer file against the sidecar before bytes flow into ONNX runtime; mismatch SHALL fail closed with `-EIO`.
@@ -23,7 +27,8 @@ Every successful `model_add` SHALL produce a sidecar file `<name>.sha3` in the u
 - **AND** an audit record SHALL be appended
 
 ### Requirement: Optional ML-DSA-65 signature sidecar
-When `fs.overlay.require_signed = true`, every `model_load` from the upper layer SHALL find and verify a `<name>.sig` sidecar containing an ML-DSA-65 signature over the file's SHA-3-256 fingerprint, signed by the SmallAIOS model-signing key. Missing sidecar SHALL return `-EAUTH`. Invalid signature SHALL return `-EAUTH` and append an audit record. When `fs.overlay.require_signed = false` (default), the sidecar SHALL be ignored (verification still runs if a sig is present, but is non-fatal on mismatch).
+
+When `fs.overlay.require_signed = true`, every `model_load` from the upper layer SHALL find and verify a `<name>.sig` sidecar containing an ML-DSA-65 signature over the file's SHA-3-256 fingerprint, signed by the SmallAIOS model-signing key. Missing sidecar SHALL return `-EAUTH`. Invalid signature SHALL return `-EAUTH` and append an audit record.
 
 #### Scenario: Required-signed missing rejected
 - **WHEN** `fs.overlay.require_signed = true` and `/data/models-upper/foo.onnx.sig` is absent
@@ -36,15 +41,19 @@ When `fs.overlay.require_signed = true`, every `model_load` from the upper layer
 - **THEN** the load SHALL fail with `-EAUTH`
 - **AND** an audit record `model_signature_invalid` SHALL be appended
 
-#### Scenario: Default-off allows unsigned
-- **WHEN** `fs.overlay.require_signed = false` and a model has no sig sidecar
-- **THEN** the load SHALL succeed (subject to fingerprint verify)
-
 #### Scenario: Policy flip rejects existing unsigned
 - **WHEN** an unsigned model exists in the upper
 - **AND** an operator flips `fs.overlay.require_signed` to `true`
 - **THEN** subsequent `model_load` of that model SHALL fail with `-EAUTH`
 - **AND** the file remains in place — re-uploading with a sig restores access
+
+### Requirement: Signature sidecar when signing is not required
+
+When `fs.overlay.require_signed = false` (default), the sidecar SHALL be ignored (verification still runs if a sig is present, but is non-fatal on mismatch).
+
+#### Scenario: Default-off allows unsigned
+- **WHEN** `fs.overlay.require_signed = false` and a model has no sig sidecar
+- **THEN** the load SHALL succeed (subject to fingerprint verify)
 
 ### Requirement: Lower-layer integrity unchanged
 Files read from the lower (squashfs) layer SHALL continue to use `embedded-filesystem-v1`'s per-block SHA-3-256 manifest verification. The overlay SHALL NOT add any second-layer hash check on top of the lower; the manifest is sufficient. The merged read path SHALL apply the appropriate verification per-source.

@@ -1,7 +1,12 @@
 # gemma-architecture Specification
 
 ## Purpose
-TBD - created by archiving change safetensors-model-loader-v1. Update Purpose after archive.
+
+Defines how the runtime builds the execution graph of a Gemma model from its
+`config.json` values and safetensors weights: layer order, attention
+windows, rotary embeddings, normalization and the output head. The builder
+is `onnx-rt/src/model_loader/gemma.rs`.
+
 ## Requirements
 ### Requirement: Gemma transformer layer template
 The runtime SHALL provide a function that constructs the Gemma transformer layer pattern as an `ExecutionGraph` segment from a `GemmaConfig` and weight bindings.

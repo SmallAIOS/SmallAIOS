@@ -1,7 +1,11 @@
 # coverage-ci-gates Specification
 
 ## Purpose
-TBD - created by archiving change test-coverage-v1. Update Purpose after archive.
+
+Defines how code coverage is measured in continuous integration and reported
+to Codecov: targets for the project and for changed lines, per-crate flags,
+exclusions, and the rule for raising the targets over time.
+
 ## Requirements
 ### Requirement: Codecov Configuration File
 A codecov.yml file SHALL be present at the repository root configuring coverage targets, flags, and exclusions.

@@ -1,7 +1,10 @@
 # docs-ci-deploy Specification
 
 ## Purpose
-TBD - created by archiving change github-pages-v1. Update Purpose after archive.
+
+Defines how the Sphinx documentation is built on every relevant change and
+published to GitHub Pages by the `docs.yml` workflow.
+
 ## Requirements
 ### Requirement: Auto-deployment on push to main
 A GitHub Actions workflow SHALL build the Sphinx documentation and deploy it to GitHub Pages on every push to the `main` branch. The workflow SHALL use the `actions/deploy-pages` action pattern (artifact upload + deploy) rather than the legacy `gh-pages` branch approach.
