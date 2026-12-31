@@ -68,8 +68,20 @@ Result file, one per setup, <out>/<setup>.json:
                 or "missing" with the reason
       client    the same, taken by this script over HTTP; "missing" for the bare board
       seen      rates of GPU, memory and CPU at each look during the run, highest
-                temperature, current and power, GPU load, signs of throttling
+                temperature, current and power, GPU load, signs of throttling;
+                for the bare board also CPU cores and GPU units in use
+      log_sha256  bare board only: checksum of the serial log the run was read from
     looks       one row per second while the host ran
+
+A result of the bare board has no host, board, limits and looks: its log holds
+what the kernel printed and nothing about Linux. `serial` reads the kernel's
+report lines. SETUP says which answer of the boot is read: the CPU's alone
+("Answer tokens", "Prompt: N tokens in M ms", "Answer: N tokens, S steps in
+M ms") or the one with the matrix products on the GPU ("GPU answer tokens",
+"... prompt N tokens in M ms, ...; answer S steps in M ms"). The kernel does
+not print the end token; it is counted when the line with the end's reason
+says the model ended the answer. For the GPU's answer the clocks are those of
+the kernel's last look before the answer and its first look after it.
     simulated   true if the script ran against made-up system files (its own test)
 
 Speeds. prompt_rate is prompt tokens divided by the time until the first answer
@@ -1471,30 +1483,74 @@ def cmd_setups(_args, config):
 # --------------------------------------------------------------------------
 
 
+# The kernel's own lines, as arch/aarch64/src/llm.rs and gpu_answer.rs print
+# them. One boot answers on the CPU alone and, with GPU support, once more
+# with the matrix products on the GPU. Neither list of answer tokens holds
+# the end token: the line with the end's reason tells whether the model chose it.
+NOT_A_NEW_ANSWER = r"(?:(?!Prompt tokens: \[|End of the GPU's answer: ).)*?"
+SERIAL_ANSWER = {
+    "cpu": re.compile(
+        r"Prompt tokens: \[(?P<prompt>[^\]]*)\]" + NOT_A_NEW_ANSWER
+        + r"End of answer: (?P<end>[^\r\n]*)" + NOT_A_NEW_ANSWER
+        + r"Answer tokens: \[(?P<tokens>[^\]]*)\]" + NOT_A_NEW_ANSWER
+        + r"Prompt: (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms," + NOT_A_NEW_ANSWER
+        + r"Answer: (?P<answer_n>\d+) tokens, (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,[^\r\n]*", re.S),
+    "gpu": re.compile(
+        r"End of the GPU's answer: (?P<end>[^\r\n]*)" + NOT_A_NEW_ANSWER
+        + r"GPU answer tokens: \[(?P<tokens>[^\]]*)\]" + NOT_A_NEW_ANSWER
+        + r"CPU for the rest: prompt (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms,[^;\r\n]*; "
+        r"answer (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,[^\r\n]*", re.S),
+}
+SERIAL_ENDED_BY_THE_MODEL = {"cpu": "the model ended it", "gpu": "Stop"}
+SERIAL_CLOCKS = re.compile(r"clocks: GPC 0 (\d+) Hz, GPUSYS \d+ Hz, memory (\d+) Hz")
+SERIAL_GPU_UNITS = re.compile(r"gpcs \d+, tpcs (\d+) in GPC 0")
+SERIAL_CORES = re.compile(r"tokens/s, on (\d+) core")
+
+
 def ids_in(text):
-    return [int(word) for word in re.findall(r"-?\d+", text)]
+    """The token ids of a list as the kernel prints it. None if it is not such a list."""
+    if not re.fullmatch(r"\s*(?:\d+\s*(?:,\s*\d+\s*)*)?", text):
+        return None
+    return [int(word) for word in re.findall(r"\d+", text)]
 
 
-def read_serial(text, config, question, which):
-    """One run from one boot's serial log."""
-    prompts = re.findall(r"Prompt tokens: \[([^\]]*)\]", text)
-    answers = re.findall(r"Answer tokens: \[([^\]]*)\]", text)
-    prompt_times = re.findall(r"Prompt: (\d+) tokens in (\d+) ms,", text)
-    answer_times = re.findall(r"Answer: (\d+) tokens, (\d+) steps in (\d+) ms,", text)
-    count = len(answer_times)
+def read_serial(text, config, question, which, setup):
+    """One run from one boot's serial log: the CPU's answer, or the one with the GPU."""
+    device = setup["device"]
+    found = list(SERIAL_ANSWER[device].finditer(text))
     run = {"counted": True, "status": "failed", "reason": "", "client": {"missing": NO_NETWORK}}
-    if count == 0 or not (len(prompts) == len(answers) == len(prompt_times) == count):
-        why = re.search(r"(No answer: .*|Answer ended early: .*|No model, no answer)", text)
-        run["reason"] = "the log has no complete answer" + (": " + why.group(1).strip()[:200] if why else "")
+    if not found:
+        why = re.search(r"(No answer: [^\r\n]*|Answer ended early: [^\r\n]*|No model, no answer)", text)
+        run["reason"] = "the log has no complete answer {}".format(
+            "of the CPU alone" if device == "cpu" else "with the GPU") + (
+                ": " + why.group(1).strip()[:200] if why else "")
         return run
-    if which is None and count > 1:
-        raise Refusal("the log has {} answers; say which with --answer".format(count))
+    if which is None and len(found) > 1:
+        raise Refusal("the log has {} answers; say which with --answer".format(len(found)))
     at = (which or 1) - 1
-    if not 0 <= at < count:
-        raise Refusal("the log has {} answers, not {}".format(count, at + 1))
-    prompt, tokens = ids_in(prompts[at]), ids_in(answers[at])
-    prompt_n, prompt_ms = (int(word) for word in prompt_times[at])
-    answer_n, steps, answer_ms = (int(word) for word in answer_times[at])
+    if not 0 <= at < len(found):
+        raise Refusal("the log has {} answers, not {}".format(len(found), at + 1))
+    block = found[at]
+    if device == "cpu":
+        prompt = ids_in(block["prompt"])
+    else:
+        # The kernel keeps the prompt of the CPU's answer for the GPU's and
+        # prints it once, so it is the last list before this answer.
+        lists = re.findall(r"Prompt tokens: \[([^\]]*)\]", text[:block.start()])
+        prompt = ids_in(lists[-1]) if lists else None
+    tokens = ids_in(block["tokens"])
+    if prompt is None or tokens is None:
+        run["reason"] = "a list of tokens in the log cannot be read"
+        return run
+    run["end_token"] = "none"
+    if tokens and tokens[-1] == question["end_token"]:
+        run["end_token"] = "sent"
+    elif block["end"].strip() == SERIAL_ENDED_BY_THE_MODEL[device]:
+        # The model chose the end token, and the kernel counts it and its step.
+        tokens.append(question["end_token"])
+        run["end_token"] = "implied by the end's reason: " + block["end"].strip()
+    prompt_n, prompt_ms, steps, answer_ms = (int(block[key]) for key in ("prompt_n", "prompt_ms", "steps", "answer_ms"))
+    answer_n = int(block["answer_n"]) if device == "cpu" else len(tokens)
     run["tokens"] = tokens
     if prompt != question["prompt_ids"]:
         run["reason"] = "the log answers another prompt than question '{}'".format(question["name"])
@@ -1503,15 +1559,29 @@ def read_serial(text, config, question, which):
         run["reason"] = "the log's counts do not fit its tokens"
         return run
     run["engine"] = timing("serial report of the bare board", prompt_n, prompt_ms, answer_n, steps, answer_ms)
-    run["end_token"] = "sent" if tokens and tokens[-1] == question["end_token"] else "none"
     run["status"], run["first_difference"], run["reason"] = judge(tokens, question)
     seen = {}
     for key, pattern in config["serial"]["rates"].items():
         found = sorted({float(value) for value in re.findall(pattern, text)})
         seen[key] = found or NOT_MEASURED
-    heat = re.findall(r"Highest temperature: (-?\d+(?:\.\d+)?) C", text)
-    seen["temperature_c_max"] = max(float(value) for value in heat) if heat else NOT_MEASURED
+    if device == "gpu":
+        # The kernel looks at the clocks between its steps: the last look
+        # before this answer and the first after it. Both are kept.
+        looks = [SERIAL_CLOCKS.findall(text[:block.start()])[-1:], SERIAL_CLOCKS.findall(text[block.end():])[:1]]
+        looks = [look[0] for look in looks if look]
+        for key, column in (("gpu_mhz", 0), ("memory_mhz", 1)):
+            if seen[key] == NOT_MEASURED and looks:
+                seen[key] = sorted({int(look[column]) / 1e6 for look in looks})
+        seen["clock_looks"] = len(looks)
+    heat = re.search(r"Highest temperature: (-?\d+(?:\.\d+)?) C", text[block.end():])
+    seen["temperature_c_max"] = float(heat.group(1)) if heat else NOT_MEASURED
     seen["throttle"] = NOT_MEASURED
+    units = SERIAL_GPU_UNITS.findall(text[:block.start()])
+    cores = SERIAL_CORES.search(block.group(0))
+    seen["gpu_units"] = int(units[-1]) if device == "gpu" and units else "not used" if device == "cpu" else NOT_MEASURED
+    seen["cpu_cores"] = int(cores.group(1)) if cores else setup.get("cores", NOT_MEASURED)
+    if not cores and setup.get("cores"):
+        seen["cpu_cores_from"] = "the setup's entry in the config: the log does not print the cores of this answer"
     run["seen"] = seen
     return run
 
@@ -1525,10 +1595,14 @@ def cmd_serial(args, config):
     runs = []
     for path in args.logs:
         try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                runs.append(read_serial(handle.read(), config, question, args.answer))
+            with open(path, "rb") as handle:
+                raw = handle.read()
         except OSError:
             raise Refusal("a log cannot be read: {}".format(os.path.basename(path))) from None
+        run = read_serial(raw.decode("utf-8", "replace"), config, question, args.answer, setup)
+        # The log itself may name the machine and need not be in the repository.
+        run["log_sha256"] = hashlib.sha256(raw).hexdigest()
+        runs.append(run)
     bad = [run for run in runs if run["status"] == "failed"]
     result = {
         "format": FORMAT, "setup": args.setup, "simulated": False, "date": today(),
@@ -1620,10 +1694,19 @@ def table_row(result):
         return sorted(found)
 
     clocks = {key: clock(key) for key in ("gpu_mhz", "memory_mhz", "cpu_mhz")}
+    if bare:
+        units = ["/".join(sorted({str(run.get("seen", {}).get(key, NOT_MEASURED)) for run in good}))
+                 for key in ("cpu_cores", "gpu_units")]
+    else:
+        board = result.get("board") or {}
+        online, in_use = (board.get("cpu") or {}).get("online"), (board.get("gpu") or {}).get("units_in_use")
+        units = [NOT_MEASURED if online is None else "{} online".format(online),
+                 "not used" if result["path"].startswith("CPU") else NOT_MEASURED if in_use is None else str(in_use)]
     version = result.get("version") or "not given"
     return {
         "result": result, "cells": [result["system"] + ("" if version == "not given" else " " + version), result["path"],
                                     engine[0], engine[1], client[0], client[1], str(len(good)),
+                                    " / ".join(units),
                                     " / ".join(c if c == NOT_MEASURED else ", ".join("{:g}".format(v) for v in c)
                                                for c in clocks.values()),
                                     "; ".join(marks)],
@@ -1639,14 +1722,15 @@ def equal_clocks(rows):
         return False, ["no result of {} to compare with".format("a host" if bare else "SmallAIOS")]
     differences = []
     for key, name in (("gpu_mhz", "GPU"), ("memory_mhz", "memory"), ("cpu_mhz", "CPU")):
-        ours = [row["clocks"][key] for row in bare]
-        theirs = [row["clocks"][key] for row in hosts]
-        if NOT_MEASURED in ours + theirs:
-            differences.append("{} rate not measured on {}".format(
-                name, "the bare board" if NOT_MEASURED in ours else "Linux"))
+        for side, members in (("the bare board", bare), ("Linux", hosts)):
+            without = [row["result"].get("path") for row in members if row["clocks"][key] == NOT_MEASURED]
+            if without:
+                paths = "; ".join(path for path in without if path)
+                differences.append("{} rate not measured on {}{}".format(name, side, paths and " ({})".format(paths)))
+        all_ours = [value for row in bare if row["clocks"][key] != NOT_MEASURED for value in row["clocks"][key]]
+        all_theirs = [value for row in hosts if row["clocks"][key] != NOT_MEASURED for value in row["clocks"][key]]
+        if not all_ours or not all_theirs:
             continue
-        all_ours = [value for values in ours for value in values]
-        all_theirs = [value for values in theirs for value in values]
         low, high = min(all_ours + all_theirs), max(all_ours + all_theirs)
         if low <= 0 or high / low - 1 > EQUAL_CLOCKS:
             differences.append("{}: SmallAIOS {:g} to {:g} MHz, Linux {:g} to {:g} MHz".format(
@@ -1715,9 +1799,11 @@ def cmd_tables(args, _config):
             lines.append("Any factor from this table is provisional: it rests on the 7 answer steps of the "
                          "recorded question.")
         lines += ["", "Rates in tokens/s: median (lowest to highest). Engine times are taken inside the engine, "
-                  "client times by the script over HTTP.", "",
+                  "client times by the script over HTTP. Runs: counted requests under Linux, boots on the bare "
+                  "board. Clocks: every rate seen at a look during the runs.", "",
                   "| System | Path | Engine: prompt | Engine: answer | Client: prompt | Client: answer | Runs "
-                  "| GPU / memory / CPU, MHz | Marks |", "|---|---|---|---|---|---|---|---|---|"]
+                  "| CPU cores / GPU units in use | GPU / memory / CPU, MHz | Marks |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
         lines += ["| " + " | ".join(row["cells"]) + " |" for row in shown]
         lines.append("")
     out = [r for r in results if not rows[id(r)]]

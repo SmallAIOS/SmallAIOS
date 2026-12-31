@@ -161,7 +161,7 @@
     }
   },
   "serial": {
-    "about": "Lines of the bare board's serial log that 'serial' reads. The rate lines are a proposal for task 3.2; until the board prints them the rates are 'not measured'.",
+    "about": "Lines of the bare board's serial log that 'serial' reads beside the kernel's report lines, which are in the script. Each setup's 'device' says which answer of a boot is read, and 'cores' how many cores the kernel works on where the log does not print it. The rate lines are a proposal for task 3.2; until the board prints them the CPU rate is 'not measured', and GPU and memory rates come from the kernel's own looks at the clocks around the GPU's answer.",
     "rates": {
       "gpu_mhz": "GPU rate: ([0-9.]+) MHz",
       "memory_mhz": "Memory rate: ([0-9.]+) MHz",
@@ -169,10 +169,10 @@
     }
   },
   "setups": {
-    "smallaios-cpu-recorded": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "recorded"},
-    "smallaios-gpu-recorded": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "recorded"},
-    "smallaios-cpu-longer": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "longer"},
-    "smallaios-gpu-longer": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "longer"},
+    "smallaios-cpu-recorded": {"system": "SmallAIOS", "serial": true, "device": "cpu", "cores": 1, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "recorded"},
+    "smallaios-gpu-recorded": {"system": "SmallAIOS", "serial": true, "device": "gpu", "cores": 1, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "recorded"},
+    "smallaios-cpu-longer": {"system": "SmallAIOS", "serial": true, "device": "cpu", "cores": 1, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "longer"},
+    "smallaios-gpu-longer": {"system": "SmallAIOS", "serial": true, "device": "gpu", "cores": 1, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "longer"},
 
     "llama-gpu-0-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "0", "question": "recorded"},
 

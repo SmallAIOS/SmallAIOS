@@ -1,0 +1,87 @@
+  SmallAIOS 0.2.1 ready
+[llm]  Tokenizer read in 825 ms, model in 85 ms
+[llm]  Heap in use after loading: 54 MiB
+[llm]  Prompt: What is the capital of France?
+[llm]  Prompt tokens: [100264, 9125, 100265, 2675, 527, 264, 11190, 18328, 13, 5321, 6106, 14847, 527, 6721, 11, 13687, 11, 323, 6220, 13, 100257, 198, 100264, 882, 100265, 3923, 374, 279, 6864, 315, 9822, 30, 100257, 198, 100264, 78191, 100265]
+[llm] | The
+[llm] >  capital of France is Paris.
+[llm]  End of answer: the model ended it
+[llm] | The capital of France is Paris.
+[llm]  Answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]
+[llm]  Prompt: 37 tokens in 2985 ms, 12.39 tokens/s
+[llm]  Answer: 8 tokens, 7 steps in 1150 ms, 6.08 tokens/s, on 1 core
+[llm]  Longest time between two checks: 27 ms while loading, 87 ms while answering
+[llm]  Most memory used: 67 MiB of heap, 11 KiB of 1024 KiB of stack
+[llm]  Highest temperature: 32.8 C
+[gpu]  GPU step 1: look. Changes nothing
+[gpu]  clock GPUSYS: enabled=0
+[gpu]  clock GPUSYS: 918000000 Hz
+[gpu]  clock GPC 0: enabled=0
+[gpu]  clock GPC 0: 918000000 Hz
+[gpu]  clock GPC 1: state refused, error -22
+[gpu]  clock GPC 1: rate refused, error -22
+[gpu]  clock FUSE: enabled=1
+[gpu]  clock FUSE: 38400000 Hz
+[gpu]  clock memory: enabled=0
+[gpu]  clock memory: 665600000 Hz
+[gpu]  clock GPC 0: asked for 306000000 Hz it would run at 306000000
+[gpu]  GPU step 1 of 10 done
+[gpu]  GPU step 2: power and identify
+[gpu]  clock GPC 0: set to 306000000 Hz before switching it on
+[gpu]  clock GPC 0: on, 306000000 Hz
+[gpu]  gpcs 1, tpcs 4 in GPC 0 (register 0x440004)
+[gpu]  GPU step 2 of 10 done
+[gpu]  GPU step 3: prepare. Starts no program on the GPU
+[gpu]  GPU step 3 of 10 done
+[gpu]  GPU step 4: NVIDIA's signed loader (ACR), started once. Any failure switches the board off
+[gpu]  GPU step 4 of 10 done
+[gpu]  GPU step 5: NVIDIA's signed programs for the PMU, FECS and GPCCS. The PMU is started once. Any failure switches the board off
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  GPU step 5 of 10 done
+[gpu]  GPU step 6: the first copy, 64 KiB, once: case 1, low memory; launch form 1, NVIDIA's, the host leaves the mark. Any failure switches the board off
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  GPU step 6 of 10 done
+[gpu]  GPU step 7: a compute context, and a channel with it on the graphics engine. No kernel runs. Any failure switches the board off
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  GPU step 7 of 10 done. Its channel stays for step 8 and is taken off after it
+[gpu]  GPU step 8: our first kernels, 201 launches, one at a time. Any failure switches the board off
+[gpu]  GPU step 8 of 10 done. Its channel stays for step 9 and is taken off after it
+[gpu]  GPU step 9: matrix products, 41 launches, one at a time. Any failure switches the board off
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  GPU step 9 of 10 done. Its channel stays for step 10 and is taken off after it
+[gpu]  GPU step 10: the model answers. The GPU does every product with a weight matrix, and the CPU the rest. Any failure switches the board off, and the CPU does not step in
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[llm] | The capital of
+[llm] >  France is Paris.
+[llm]  End of the GPU's answer: Stop
+[llm] | The capital of France is Paris.
+[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]
+[llm]  GPU for all matrix products, CPU for the rest: prompt 37 tokens in 3471 ms, 10.66 tokens/s; answer 7 steps in 824 ms, 8.49 tokens/s
+[llm]  CPU alone, before: prompt 12.39 tokens/s, answer 6.08 tokens/s
+[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: 0.000046 0.000056 0.000082 0.000055 0.000061 0.000037 0.000076 0.000055
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[llm]  Highest temperature: 35.4 C
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  GPU step 10 of 10 done
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz

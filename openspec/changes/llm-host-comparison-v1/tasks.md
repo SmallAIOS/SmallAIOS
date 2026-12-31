@@ -8,7 +8,7 @@ script or a file.
 - [x] 1.1 Write `bench/configs/llm-hosts.json` with images, model files, options and setups of design decisions 1, 2, 4, 5 and 6; verify each checksum against registry and model page
 - [x] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
 - [x] 1.3 Write `run`: start, warm-up, repeats, the client with its times, looks at rates, power and heat every second, stop at the limits; verify with a made-up host: empty first event, wrong token, close second choice, end token counted, engine times missing, rate from counts and times, each limit passed, logger's file missing or old, host that dies, and that only its own container is stopped
-- [ ] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
+- [x] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
 - [ ] 1.5 Run the script's test in CI; verify the job fails when a test fails
 
 Notes on group 1, 2026-12-31:
@@ -25,11 +25,20 @@ Notes on group 1, 2026-12-31:
   gives the figure; and the program `nvpmodel` is not recorded, so the mode comes
   from the status file alone. The board's `/etc/nvpmodel.conf` forbids copies:
   the record keeps its headings only, and `check --record` now does that itself.
-- 1.4 is written and tested, and stays open for one word of its verify clause:
-  "recorded". The serial log in the script's test is built from the kernel's
-  format strings and is no recording. What remains: `serial` on a real log of
-  the bare board (`orin-ga10b-compute-v1` 9.3). A format that was guessed wrong
-  shows there.
+- 1.4, done on 2026-12-31 with the bare board's log of that day (step 10 of
+  `orin-ga10b-compute-v1`). **The format had been guessed wrong, and it showed:**
+  the kernel prints neither list of answer tokens with the end token, and the
+  answer with the GPU has lines of its own ("GPU answer tokens", one line with
+  both times). The first `serial` on the real log failed with "the log's counts
+  do not fit its tokens". `serial` now reads both answers of a boot, the setup
+  says which, and the end token is counted when the line with the end's reason
+  says that the model ended the answer. For the GPU's answer it keeps the
+  clocks of the kernel's last look before and first look after. The test reads
+  the recording cut to the kernel's report lines (87 of 2,100 lines, unchanged,
+  `docs/benchmarks/data/llm-hosts-orin-nx/bare-board/`); the whole log gives the
+  same result and is not in the repository. Tables got a column for CPU cores
+  and GPU units in use, and a row without a rate no longer hides the rates of
+  the other rows.
 - Review of 2026-12-31 added refusals and stops that the verify clauses do not
   name: a voltage or current of zero or less is no reading; the second between
   two looks cannot be stretched by the config; a power mode that changes during a

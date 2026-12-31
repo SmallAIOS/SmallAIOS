@@ -7,7 +7,9 @@ The script runs against a directory of made-up system files and a made-up
 container runtime that starts a made-up host (llm_hosts_fakes/). Most tests
 build their system files here from the formats that L4T 36 documents.
 RecordedBoardTests runs `check` on the files that `check --record` kept on
-the board on 2026-12-31 (task 2.4 of llm-host-comparison-v1).
+the board on 2026-12-31 (task 2.4 of llm-host-comparison-v1), and
+`serial` reads the bare board's log of the same day, cut to the kernel's
+report lines.
 
     python3 bench/scripts/test_llm_hosts.py
 """
@@ -49,13 +51,19 @@ LOGGER_LINE = ("12-31-2026 20:00:01 RAM 2345/15656MB (lfb 3x4MB) SWAP 0/7828MB (
                "CPU [1%@1190,0%@1190,0%@1190,0%@1190,off,off,off,off] EMC_FREQ 0%@2133 GR3D_FREQ 0%@[305] "
                "cpu@41C tj@41.5C VDD_IN 6105mW/6105mW VDD_CPU_GPU_CV 615mW/615mW VDD_SOC 1464mW/1464mW\n")
 
+# Made up, in the form of the bare board's log of 2026-12-31: the CPU's answer,
+# then the one with the matrix products on the GPU. The kernel prints neither
+# list with the end token. BARE_LOG below is the recording itself.
 SERIAL_LOG = """\
 [llm]  Tokenizer read in 412 ms, model in 9731 ms
 [llm]  Heap in use after loading: 67 MiB
 [llm]  Prompt: What is the capital of France?
 [llm]  Prompt tokens: {prompt}
-The capital of France is Paris.
+[tick] heartbeat 3 ticks=3004 irqs=2993 uptime_ms=3005 temp_c=32.5 fan=full work=accepted
+[llm] | The
+[llm] >  capital of France is Paris.
 [llm]  End of answer: the model ended it
+[llm] | The capital of France is Paris.
 [llm]  Answer tokens: {answer}
 [llm]  Prompt: 37 tokens in 2986 ms, 12.39 tokens/s
 [llm]  Answer: 8 tokens, 7 steps in 1143 ms, 6.12 tokens/s, on 1 core
@@ -63,6 +71,22 @@ The capital of France is Paris.
 [llm]  Most memory used: 67 MiB of heap, 11 KiB of 512 KiB of stack
 [llm]  Highest temperature: 32.8 C
 """
+SERIAL_LOG_GPU = """\
+[gpu]  gpcs 1, tpcs 4 in GPC 0 (register 0x440004)
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 2133000000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 204000000 Hz
+[llm] | The capital of
+[llm]  End of the GPU's answer: Stop
+[llm] | The capital of France is Paris.
+[llm]  GPU answer tokens: {answer}
+[llm]  GPU for all matrix products, CPU for the rest: prompt 37 tokens in 3500 ms, 10.57 tokens/s; \
+answer 7 steps in 851 ms, 8.22 tokens/s
+[llm]  CPU alone, before: prompt 12.39 tokens/s, answer 6.12 tokens/s
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
+[gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 2133000000 Hz
+[llm]  Highest temperature: 35.4 C
+"""
+BARE_LOG = REPO / "docs/benchmarks/data/llm-hosts-orin-nx/bare-board/2026-12-31-gpu-step10-run2.cut.log"
 
 
 def free_port():
@@ -1130,9 +1154,9 @@ class RunTests(Sandbox):
 class SerialAndTableTests(Sandbox):
     """Task 1.4."""
 
-    def log(self, name="boot.log", prompt=None, answer=None, more="", text=SERIAL_LOG):
+    def log(self, name="boot.log", prompt=None, answer=None, more="", text=SERIAL_LOG + SERIAL_LOG_GPU):
         path = self.box / name
-        path.write_text(text.format(prompt=prompt or REFERENCE["prompt_ids"], answer=answer or ANSWER) + more)
+        path.write_text(text.format(prompt=prompt or REFERENCE["prompt_ids"], answer=answer or ANSWER[:-1]) + more)
         return str(path)
 
     def serial(self, setup, *logs, more=()):
@@ -1159,24 +1183,116 @@ class SerialAndTableTests(Sandbox):
         self.assertEqual((result["system"], result["status"], result["version"], result["path"]),
                          ("SmallAIOS", "ok", "0123abc", "CPU, 1 core"))
         (run,) = result["runs"]
-        self.assertEqual((run["status"], run["tokens"], run["end_token"]), ("ok", ANSWER, "sent"))
+        self.assertEqual((run["status"], run["tokens"], run["end_token"]),
+                         ("ok", ANSWER, "implied by the end's reason: the model ended it"))
         self.assertEqual(run["client"], {"missing": "none: no network driver"})
+        self.assertEqual(run["log_sha256"], hashlib.sha256((self.box / "boot.log").read_bytes()).hexdigest())
         engine = run["engine"]
         self.assertEqual((engine["prompt_tokens"], engine["prompt_ms"], engine["answer_tokens"],
                           engine["answer_steps"], engine["answer_ms"]), (37, 2986, 8, 7, 1143))
         # From counts and times, to three places; the log prints 12.39 and 6.12.
         self.assertEqual((engine["prompt_rate"], engine["answer_rate"]), (12.391, 6.124))
         self.assertEqual(run["seen"]["temperature_c_max"], 32.8)
-        self.assertEqual({run["seen"][key] for key in ("gpu_mhz", "memory_mhz", "cpu_mhz")}, {"not measured"})
+        self.assertEqual({run["seen"][key] for key in ("gpu_mhz", "memory_mhz", "cpu_mhz")}, {"not measured"},
+                         "the looks at the clocks belong to the GPU's answer")
+        self.assertEqual((run["seen"]["cpu_cores"], run["seen"]["gpu_units"]), (1, "not used"))
         self.assertEqual(result["model"]["files"]["granite-4.0-350m/model.safetensors"]["sha256"],
                          self.config["models"]["granite-350m-safetensors"]["files"]["granite-4.0-350m/model.safetensors"]["sha256"])
 
+    def test_gpu_setup_reads_the_answer_with_the_gpu(self):
+        done = self.serial("smallaios-gpu-recorded", self.log())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        result = self.result("smallaios-gpu-recorded")
+        (run,) = result["runs"]
+        self.assertEqual((result["path"], run["status"], run["tokens"], run["end_token"]),
+                         ("GPU for the weight matrices, 1 core for the rest", "ok", ANSWER,
+                          "implied by the end's reason: Stop"))
+        engine = run["engine"]
+        self.assertEqual((engine["prompt_tokens"], engine["prompt_ms"], engine["answer_tokens"],
+                          engine["answer_steps"], engine["answer_ms"]), (37, 3500, 8, 7, 851))
+        # Not the 10.57 and 8.22 that the log prints, and never the CPU's 12.39 and 6.12.
+        self.assertEqual((engine["prompt_rate"], engine["answer_rate"]), (10.571, 8.226))
+        seen = run["seen"]
+        # The last look before the answer and the first after it; the looks further away are not its own.
+        self.assertEqual((seen["gpu_mhz"], seen["memory_mhz"], seen["cpu_mhz"], seen["clock_looks"]),
+                         ([306.0], [204.0, 665.6], "not measured", 2))
+        self.assertEqual((seen["gpu_units"], seen["cpu_cores"], seen["temperature_c_max"]), (4, 1, 35.4))
+        self.assertIn("the log does not print", seen["cpu_cores_from"])
+
+    def test_recorded_log_of_the_bare_board(self):
+        """The board's own log of 2026-12-31, cut to the kernel's report lines."""
+        text = BARE_LOG.read_text()
+        self.assertEqual(llm_hosts.private_parts(text), [])
+        self.assertIsNone(re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b|serial|[^\x20-\x7e\n]", text, re.I))
+        want = {"smallaios-cpu-recorded": ((37, 2985, 8, 7, 1150, 12.395, 6.087), "the model ended it", 32.8,
+                                           ("not measured", "not measured", "not measured"), (1, "not used")),
+                "smallaios-gpu-recorded": ((37, 3471, 8, 7, 824, 10.66, 8.495), "Stop", 35.4,
+                                           ([306.0], [204.0, 665.6], "not measured"), (1, 4))}
+        for setup, (times, end, heat, clocks, units) in want.items():
+            with self.subTest(setup=setup):
+                done = self.serial(setup, str(BARE_LOG), more=("--version", "c5e1849"))
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                result = self.result(setup)
+                (run,) = result["runs"]
+                self.assertEqual((result["status"], run["status"], run["tokens"], run["first_difference"]),
+                                 ("ok", "ok", ANSWER, None))
+                self.assertEqual(run["end_token"], "implied by the end's reason: " + end)
+                engine = run["engine"]
+                self.assertEqual(tuple(engine[key] for key in (
+                    "prompt_tokens", "prompt_ms", "answer_tokens", "answer_steps", "answer_ms", "prompt_rate",
+                    "answer_rate")), times)
+                seen = run["seen"]
+                self.assertEqual((seen["gpu_mhz"], seen["memory_mhz"], seen["cpu_mhz"]), clocks)
+                self.assertEqual((seen["cpu_cores"], seen["gpu_units"], seen["temperature_c_max"]), units + (heat,))
+                self.assertEqual(run["client"], {"missing": "none: no network driver"})
+                self.assertEqual(run["log_sha256"], hashlib.sha256(BARE_LOG.read_bytes()).hexdigest())
+
     def test_serial_log_with_rates(self):
         more = ("[llm]  CPU rate: 1984.0 MHz\n[llm]  Memory rate: 204 MHz\n[llm]  GPU rate: 306 MHz\n"
-                "[llm]  Memory rate: 665.6 MHz\n[llm]  CPU rate: 1984.0 MHz\n")
-        self.serial("smallaios-gpu-recorded", self.log(more=more))
-        seen = self.result("smallaios-gpu-recorded")["runs"][0]["seen"]
-        self.assertEqual((seen["cpu_mhz"], seen["memory_mhz"], seen["gpu_mhz"]), ([1984.0], [204.0, 665.6], [306.0]))
+                "[llm]  Memory rate: 1600 MHz\n[llm]  CPU rate: 1984.0 MHz\n")
+        for setup in ("smallaios-gpu-recorded", "smallaios-cpu-recorded"):
+            self.serial(setup, self.log(more=more))
+            seen = self.result(setup)["runs"][0]["seen"]
+            self.assertEqual((seen["cpu_mhz"], seen["memory_mhz"], seen["gpu_mhz"]),
+                             ([1984.0], [204.0, 1600.0], [306.0]), "the lines of task 3.2 come first")
+
+    def test_answer_that_the_model_did_not_end_gets_no_end_token(self):
+        log = self.log(text=SERIAL_LOG.replace("the model ended it", "length limit")
+                       + SERIAL_LOG_GPU.replace("answer: Stop", "answer: MaxTokens"))
+        self.assertEqual(self.serial("smallaios-cpu-recorded", log).returncode, 2)
+        result = self.result("smallaios-cpu-recorded")
+        self.assertEqual((result["runs"][0]["tokens"], result["reason"]),
+                         (ANSWER[:-1], "the log's counts do not fit its tokens"))
+        self.assertEqual(self.serial("smallaios-gpu-recorded", log).returncode, 2)
+        result = self.result("smallaios-gpu-recorded")
+        self.assertEqual((result["runs"][0]["end_token"], result["reason"]),
+                         ("none", "the log's counts do not fit its tokens"))
+        self.assertNotIn("engine", result["runs"][0])
+
+    def test_end_token_that_the_log_prints_is_counted_once(self):
+        self.assertEqual(self.serial("smallaios-gpu-recorded", self.log(answer=ANSWER)).returncode, 0)
+        run = self.result("smallaios-gpu-recorded")["runs"][0]
+        self.assertEqual((run["tokens"], run["end_token"]), (ANSWER, "sent"))
+
+    def test_log_without_the_gpus_answer_gives_the_gpu_setup_nothing(self):
+        log = self.log(text=SERIAL_LOG)
+        self.assertEqual(self.serial("smallaios-gpu-recorded", log).returncode, 2)
+        result = self.result("smallaios-gpu-recorded")
+        self.assertEqual(result["reason"], "the log has no complete answer with the GPU")
+        self.assertNotIn("engine", result["runs"][0], "the CPU's times are not taken for the GPU's")
+        self.assertEqual(self.serial("smallaios-cpu-recorded", log).returncode, 0)
+
+    def test_list_of_tokens_that_a_line_broke_into_fails(self):
+        broken = SERIAL_LOG_GPU.replace("{answer}", "[791, 6864, 3[tick] heartbeat 9 ticks=9000\n15, 9822]")
+        self.assertEqual(self.serial("smallaios-gpu-recorded", self.log(text=SERIAL_LOG + broken)).returncode, 2)
+        self.assertEqual(self.result("smallaios-gpu-recorded")["reason"], "a list of tokens in the log cannot be read")
+
+    def test_answers_of_two_boots_in_one_log_are_not_mixed(self):
+        # The first boot ends before its report; the second is whole.
+        first = SERIAL_LOG.split("[llm]  Answer tokens")[0].replace("{prompt}", "[1, 2, 3]")
+        log = self.log(text=first + SERIAL_LOG)
+        self.assertEqual(self.serial("smallaios-cpu-recorded", log).returncode, 0)
+        self.assertEqual(self.result("smallaios-cpu-recorded")["runs"][0]["engine"]["prompt_ms"], 2986)
 
     def test_one_log_per_boot(self):
         logs = [self.log("boot{}.log".format(n)) for n in range(3)]
@@ -1184,7 +1300,7 @@ class SerialAndTableTests(Sandbox):
         self.assertEqual(len(self.result("smallaios-cpu-recorded")["runs"]), 3)
 
     def test_serial_log_with_a_wrong_answer_fails(self):
-        done = self.serial("smallaios-cpu-recorded", self.log(answer=ANSWER[:5] + [9] + ANSWER[6:]))
+        done = self.serial("smallaios-cpu-recorded", self.log(answer=ANSWER[:5] + [9] + ANSWER[6:-1]))
         self.assertEqual(done.returncode, 2)
         result = self.result("smallaios-cpu-recorded")
         self.assertEqual((result["status"], result["runs"][0]["first_difference"]), ("failed", 5))
@@ -1199,10 +1315,13 @@ class SerialAndTableTests(Sandbox):
         self.assertIn("No answer: needs 900 MiB", self.result("smallaios-cpu-recorded")["reason"])
 
     def test_serial_log_with_two_answers_needs_a_choice(self):
-        log = self.log(more=SERIAL_LOG.format(prompt=REFERENCE["prompt_ids"], answer=ANSWER).replace("1143", "851"))
-        self.assert_refused(self.serial("smallaios-gpu-recorded", log), "the log has 2 answers")
-        self.assertEqual(self.serial("smallaios-gpu-recorded", log, more=("--answer", "2")).returncode, 0)
-        self.assertEqual(self.result("smallaios-gpu-recorded")["runs"][0]["engine"]["answer_ms"], 851)
+        log = self.log(more=(SERIAL_LOG + SERIAL_LOG_GPU).format(
+            prompt=REFERENCE["prompt_ids"], answer=ANSWER[:-1]).replace("851", "799").replace("1143", "1099"))
+        for setup, second in (("smallaios-gpu-recorded", 799), ("smallaios-cpu-recorded", 1099)):
+            self.assert_refused(self.serial(setup, log), "the log has 2 answers")
+            self.assert_refused(self.serial(setup, log, more=("--answer", "3")), "the log has 2 answers, not 3")
+            self.assertEqual(self.serial(setup, log, more=("--answer", "2")).returncode, 0)
+            self.assertEqual(self.result(setup)["runs"][0]["engine"]["answer_ms"], second)
 
     def test_serial_and_run_keep_to_their_setups(self):
         self.assert_refused(self.serial("llama-gpu-0-recorded", self.log()), "use `run`")
@@ -1222,19 +1341,22 @@ class SerialAndTableTests(Sandbox):
         rows = {line.split("|")[1].strip() + "/" + line.split("|")[2].strip(): [c.strip() for c in line.split("|")]
                 for line in text.splitlines() if line.startswith("| ") and "System" not in line}
         cpu = rows["SmallAIOS/CPU, 1 core"]
-        self.assertEqual(cpu[3:8], ["12.39 (12.39 to 12.39)", "6.12 (6.12 to 6.12)", "none: no network driver",
-                                    "none: no network driver", "3"])
+        self.assertEqual(cpu[3:11], ["12.39 (12.39 to 12.39)", "6.12 (6.12 to 6.12)", "none: no network driver",
+                                     "none: no network driver", "3", "1 / not used",
+                                     "not measured / not measured / not measured",
+                                     "provisional: 7 answer steps"])
         gpu = rows["SmallAIOS/GPU for the weight matrices, 1 core for the rest"]
-        self.assertEqual((gpu[3], gpu[7]), ("12.39", "1"))
-        self.assertIn("single run", gpu[9])
-        self.assertIn("provisional: 7 answer steps", gpu[9])
-        self.assertNotIn("single run", cpu[9])
+        self.assertEqual((gpu[3], gpu[4], gpu[7], gpu[8], gpu[9]),
+                         ("10.57", "8.23", "1", "1 / 4", "306 / 204, 665.6 / not measured"))
+        self.assertIn("single run", gpu[10])
+        self.assertIn("provisional: 7 answer steps", gpu[10])
+        self.assertNotIn("single run", cpu[10])
         host = rows["llama.cpp b8708, CUDA 12.6, L4T r36.4/GPU"]
         self.assertEqual(host[7], "5")
         self.assertRegex(host[3], r"^\d+\.\d\d \(\d+\.\d\d to \d+\.\d\d\)$")
         self.assertRegex(host[5], r"^\d+\.\d\d \(")
         self.assertNotEqual(host[4], host[6], "engine and client times are two columns")
-        self.assertEqual(host[8], "306 / not measured / 1190.4")
+        self.assertEqual((host[8], host[9]), ("4 online / 2", "306 / not measured / 1190.4"))
         # Made again, they are the same.
         self.assertEqual(self.tables().stdout, text)
 
@@ -1341,6 +1463,17 @@ class SerialAndTableTests(Sandbox):
         unknown = self.row("SmallAIOS", gpu_mhz=[306.0], memory_mhz="not measured", cpu_mhz=[1497.6])
         self.assertEqual(llm_hosts.equal_clocks([unknown, near]),
                          (False, ["memory rate not measured on the bare board"]))
+        # One row without a rate does not hide what the other rows show.
+        one = {"result": {"system": "SmallAIOS", "path": "CPU, 1 core"},
+               "clocks": {"gpu_mhz": "not measured", "memory_mhz": "not measured", "cpu_mhz": "not measured"}}
+        host = self.row("llama.cpp", gpu_mhz=[612.0], memory_mhz=[2133.0], cpu_mhz=[1420.8])
+        self.assertEqual(llm_hosts.equal_clocks([one, moved, host]), (False, [
+            "GPU rate not measured on the bare board (CPU, 1 core)",
+            "GPU: SmallAIOS 306 to 306 MHz, Linux 612 to 612 MHz",
+            "memory rate not measured on the bare board (CPU, 1 core)",
+            "memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 to 2133 MHz",
+            "CPU rate not measured on the bare board (CPU, 1 core)",
+            "CPU: SmallAIOS 1497.6 to 1497.6 MHz, Linux 1420.8 to 1420.8 MHz"]))
 
     def test_table_at_setting_b_is_named_by_the_5_percent_rule(self):
         self.mode("25W")
@@ -1368,7 +1501,8 @@ class SerialAndTableTests(Sandbox):
         text = self.tables().stdout
         self.assertIn("The 25 W mode limits the GPU to 408 MHz of 918 MHz; a host would probably be faster in the "
                       "standard MAXN mode, which was not run.", text)
-        self.assertIn("Not at equal clocks: GPU rate not measured on the bare board", text)
+        self.assertIn("Not at equal clocks: memory rate not measured on Linux (GPU); CPU rate not measured on the "
+                      "bare board (GPU for the weight matrices, 1 core for the rest).", text)
 
     def test_help_describes_the_result_format(self):
         with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
