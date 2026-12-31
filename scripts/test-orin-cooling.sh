@@ -23,6 +23,8 @@ jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+. "$(dirname "$0")/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
 
 img=$work/boot.img
 dd if=/dev/zero of="$img" bs=1M count=64 status=none
@@ -41,7 +43,7 @@ vhe="virt,gic-version=3,acpi=off,virtualization=on cortex-a76"
 #      "/" fan speeds in the same way>
 #      <pattern that ends the run, or "off" to wait for the power-off>
 #      [seconds to go on after the pattern, default 1]
-boot() {
+boot_once() {
     local name=$1 machine=${2% *} cpu=${2#* } flags=$3 until=$4 linger=${5:-1}
     local d=$work/$name log=$logs/$name.log
     mkdir -p "$d"
@@ -87,6 +89,8 @@ boot() {
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
+# A boot in which the firmware never got to our image is repeated.
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
 
 failures=$work/failures
 : > "$failures"
@@ -269,6 +273,7 @@ done
 expect tach-dead      "$full" 'Rotation not checked: its register does not answer' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
 expect tach-refused   "$full" 'Rotation not checked: clock on: refused' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
 
+aavmf_summary
 if [ -s "$failures" ]; then
     echo "$(wc -l < "$failures") check(s) failed; logs are in $logs"
     exit 1
