@@ -85,6 +85,7 @@ class Sandbox(unittest.TestCase):
     """A made-up board in a temporary directory."""
 
     setup = "llama-gpu-0-recorded"
+    user = "tester42"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="llm-hosts-test-")
@@ -205,7 +206,7 @@ class Sandbox(unittest.TestCase):
     def environment(self, runtime=True):
         env = {
             "PATH": os.environ["PATH"], "HOME": str(self.box / "home"), "TMPDIR": str(self.box / "tmp"),
-            "LOGNAME": "tester42", "PYTHONDONTWRITEBYTECODE": "1",
+            "LOGNAME": self.user, "PYTHONDONTWRITEBYTECODE": "1",
             "LLM_HOSTS_TEST_ROOT": str(self.root), "LLM_HOSTS_TEST_INTERVAL": "0.05",
             "FAKE_RUNTIME_DIR": str(self.state),
         }
@@ -478,8 +479,9 @@ class CheckTests(Sandbox):
             before = tree(self.box)
             self.assertEqual(self.check(*words).returncode, code)
             after = tree(self.box)
-            after.pop("runtime/calls.jsonl")
-            before.pop("runtime/calls.jsonl", None)
+            for log in ("runtime/calls.jsonl", "runtime/sessions.jsonl"):
+                after.pop(log)
+                before.pop(log, None)
             self.assertEqual(before, after)
         self.assertFalse(self.out.exists())
         self.assertEqual(tree(HERE).keys() - {"llm_hosts.py", "test_llm_hosts.py"},
@@ -492,7 +494,7 @@ class CheckTests(Sandbox):
         done = self.check("--record")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         after = tree(self.box)
-        new = sorted(set(after) - set(before) - {"runtime/calls.jsonl"})
+        new = sorted(set(after) - set(before) - {"runtime/calls.jsonl", "runtime/sessions.jsonl"})
         self.assertTrue(new and all(path.startswith("out/check-") for path in new), new)
         self.assertEqual({k: v for k, v in after.items() if k in before}, before)
         kept = [path.split("/files/")[1] for path in new if "/files/" in path]
@@ -509,7 +511,8 @@ class CheckTests(Sandbox):
                      r"os\.system", "shell=True", r"""["']su["']""", "devfreq/.*(min|max)_freq.*\"w", "os.remove",
                      "os.unlink", "rmtree", "chmod", "chown"):
             self.assertIsNone(re.search(word, code), word)
-        self.assertEqual(code.count('"w"'), 3, "result, host log and --record are the only files written")
+        self.assertEqual(code.count('"w"'), 1, "one place writes files: result, host log and --record use it")
+        self.assertEqual(len(re.findall(r"\bopen\(", code)), 6, "and every other file is opened to be read")
         self.assertEqual(len(re.findall(r"subprocess\.(run|Popen|call|check_\w+)\(", code)), 2,
                          "`nvpmodel -q` and the container runtime are the only programs run")
 
@@ -589,8 +592,10 @@ class RunTests(Sandbox):
             self.assertEqual((engine["prompt_tokens"], engine["answer_tokens"], engine["answer_steps"]), (37, 8, 7))
             self.assertEqual((client["prompt_tokens"], client["answer_tokens"], client["answer_steps"]), (37, 8, 7))
             # Rate from counts and times: 7 steps, not the host's 8 tokens over 7 steps.
-            self.assertAlmostEqual(engine["answer_rate"], 7000 / engine["answer_ms"], places=2)
-            self.assertAlmostEqual(engine["prompt_rate"], 37000 / engine["prompt_ms"], places=2)
+            # The times in the file are rounded to a thousandth of a millisecond,
+            # which moves a rate of some hundred tokens/s by up to 0.01.
+            self.assertAlmostEqual(engine["answer_rate"], 7000 / engine["answer_ms"], delta=0.02)
+            self.assertAlmostEqual(engine["prompt_rate"], 37000 / engine["prompt_ms"], delta=0.02)
             self.assertLess(engine["answer_rate"], 8000 / engine["answer_ms"] * 0.9)
             # The two kinds of time stay apart, and fit each other.
             self.assertNotEqual(engine["source"], client["source"])
@@ -900,7 +905,7 @@ class RunTests(Sandbox):
             self.assertEqual((run["status"], run["tokens"], run["end_token"]), ("ok", ANSWER, "sent"))
             self.assertIn("/metrics", run["engine"]["source"])
             self.assertEqual((run["engine"]["answer_steps"], run["client"]["answer_steps"]), (7, 7))
-            self.assertAlmostEqual(run["engine"]["answer_rate"], 7000 / run["engine"]["answer_ms"], places=2)
+            self.assertAlmostEqual(run["engine"]["answer_rate"], 7000 / run["engine"]["answer_ms"], delta=0.02)
         body = self.requests()[0]["body"]
         self.assertEqual((self.requests()[0]["path"], body["prompt"], body["temperature"], body["max_tokens"]),
                          ("/v1/completions", REFERENCE["prompt_ids"], 0, 128))
@@ -1113,8 +1118,7 @@ class SerialAndTableTests(Sandbox):
         self.assert_refused(self.serial("smallaios-cpu-recorded", self.log(), more=("--version", SOMEBODYS_HOME + "/x")),
                             "the result would hold a home path", "nothing was written")
         self.assertFalse(self.out.exists())
-        self.config["hosts"]["llama.cpp-b8708"]["version"] = "built by tester42"
-        self.save_config()
+        self.settings(version="27.5.1, built by tester42")
         self.assert_refused(self.run_setup(), "the result would hold this machine's user name")
         self.assertEqual(self.started(), [])
 
@@ -1187,6 +1191,217 @@ class SerialAndTableTests(Sandbox):
         done = subprocess.run([sys.executable, str(SCRIPT), "setups"], capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, 0)
         self.assertIn("llama-gpu-0-recorded             ready", done.stdout)
+
+
+class ReviewCheckTests(Sandbox):
+    """Found in review: ways past `check` that the first tests did not close."""
+
+    def test_sensor_that_reads_zero_or_less_is_no_reading(self):
+        for name, text in (("in1_input", "0\n"), ("curr1_input", "0\n"), ("curr1_input", "-40\n")):
+            with self.subTest(file=name, text=text.strip()):
+                self.board("15W")
+                self.put("/sys/class/hwmon/hwmon1/" + name, text)
+                self.assert_no_host("input current or voltage (VDD_IN) cannot be read")
+        limits = llm_hosts.Limits(llm_hosts.limits({}))
+        for milliamp, millivolt in ((0, 5000), (1200, 0), (-1, 5000)):
+            seen = {"time": 0, "milliamp": milliamp, "millivolt": millivolt, "temperature_mc": 40000,
+                    "milliwatt": milliamp * millivolt // 1000}
+            self.assertIn("can no longer be read", limits.passed(seen) or "")
+
+    def test_config_cannot_stretch_the_time_between_looks(self):
+        for given, used in ((60, 1), (1, 1), (0.5, 0.5), (0, 1), (-3, 1), ("often", 1), (True, 1)):
+            with self.subTest(given=given):
+                self.assertEqual(llm_hosts.limits({"limits": {"look_seconds": given}})["look_seconds"], used)
+
+    def test_system_file_named_with_a_way_up_is_refused(self):
+        self.config["system_files"]["l4t_release"] = "/etc/../etc/nv_tegra_release"
+        self.save_config()
+        self.assert_refused(self.check("--record"), "..")
+        self.assertFalse(self.out.exists())
+
+    def test_file_beside_the_pinned_ones_starts_no_host(self):
+        self.setup = "vllm-gpu-A-recorded"
+        self.mode("25W")
+        self.assert_host_allowed()
+        # What the model page has besides, and what a download tool leaves, is no part of the model.
+        for harmless in ("README.md", ".gitattributes", "model.sig",
+                         ".cache/huggingface/download/config.json.metadata"):
+            self.put(harmless, "x", root=self.models / "granite-4.0-350m")
+        self.assert_host_allowed()
+        extra = self.put("added_tokens.json", '{"<mine>": 100300}', root=self.models / "granite-4.0-350m")
+        self.assert_no_host("granite-4.0-350m/added_tokens.json", "is not pinned")
+        extra.unlink()
+        self.put("onnx/model.safetensors", "x", root=self.models / "granite-4.0-350m")
+        self.assert_no_host("granite-4.0-350m/onnx/model.safetensors", "is not pinned")
+
+    def test_other_files_beside_a_single_model_file_are_left_alone(self):
+        # The model directory may hold the other hosts' models: llama.cpp is given one file by name.
+        self.put("something-else.gguf", "x", root=self.models)
+        self.assert_host_allowed()
+
+    def test_model_file_that_is_a_link_out_of_the_directory_starts_no_host(self):
+        name = "granite-4.0-350m-bf16.gguf"
+        elsewhere = self.box / "elsewhere.gguf"
+        (self.models / name).rename(elsewhere)
+        (self.models / name).symlink_to(elsewhere)
+        self.assert_no_host("model file {} is a link that leaves the model directory".format(name))
+        (self.models / name).unlink()
+        (self.models / "real.gguf").write_bytes(elsewhere.read_bytes())
+        (self.models / name).symlink_to("real.gguf")
+        self.assert_host_allowed()
+
+    def test_model_directory_with_a_colon_starts_no_host(self):
+        other = self.box / "models:rw"
+        shutil.copytree(self.models, other)
+        self.models = other
+        self.assert_no_host("--models", "':'")
+
+    def test_made_up_board_is_never_given_to_the_real_runtime(self):
+        (self.box / "bin").mkdir()
+        (self.box / "bin/docker").symlink_to(HERE / "llm_hosts_fakes/runtime.py")
+        env = dict(self.environment(), LLM_HOSTS_TEST_RUNTIME=str(self.box / "bin/docker"))
+        for words in (("check", self.setup), ("run", self.setup)):
+            done = subprocess.run(self.command(*words, *self.paths()), capture_output=True, text=True, check=False,
+                                  env=env, cwd=self.box / "cwd", timeout=120)
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("made-up system files are never used with a real container runtime", done.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+class ReviewRunTests(Sandbox):
+    """Found in review: what could go wrong while a host runs."""
+
+    def stopped_at_request_3(self, path, text, reason):
+        self.scenario(tokens=ANSWER[:-1], at={"request": 3, "token_seconds": 2.0,
+                                              "write": {str(self.root / path.lstrip("/")): text}})
+        begun = time.monotonic()
+        self.run_setup(code=2)
+        self.assertLess(time.monotonic() - begun, 8.0, "the host was not stopped at once")
+        result = self.result()
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn(reason, result["reason"])
+        self.assertEqual([run["status"] for run in result["runs"]], ["ok", "ok", "stopped"])
+        self.assertEqual([p for p in (self.state / "containers").iterdir() if p.suffix != ".log"], [])
+
+    def test_power_mode_that_changes_during_a_run_stops_the_host(self):
+        self.stopped_at_request_3("/var/lib/nvpmodel/status", "pmode:{:04d}\n".format(MODES.index("MAXN")),
+                                  "the power mode changed from 15W to MAXN")
+
+    def test_power_mode_that_can_no_longer_be_read_stops_the_host(self):
+        self.stopped_at_request_3("/var/lib/nvpmodel/status", "\n", "the power mode changed from 15W to unknown")
+
+    def test_sensor_that_reads_zero_stops_the_host(self):
+        self.stopped_at_request_3("/sys/class/hwmon/hwmon1/curr1_input", "0\n", "can no longer be read")
+
+    def monitor(self, stop):
+        config = self.config
+        return llm_hosts.Monitor(llm_hosts.Board(), config, None, llm_hosts.limits(config), 0.01, stop)
+
+    def test_monitor_that_breaks_stops_the_host_and_says_so(self):
+        stops = []
+        monitor = self.monitor(lambda: stops.append(1) or True)
+        monitor.armed = True
+        real, llm_hosts.look = llm_hosts.look, lambda *_: {}["no such key"]
+        self.addCleanup(setattr, llm_hosts, "look", real)
+        with contextlib.redirect_stderr(io.StringIO()):
+            monitor.start()
+            monitor.join(timeout=5)
+        self.assertFalse(monitor.is_alive())
+        self.assertEqual(stops, [1])
+        self.assertIn("the looks at power and heat failed (KeyError)", monitor.stopped_for or "")
+
+    def test_host_that_is_not_gone_is_stopped_again_at_the_next_look(self):
+        stops = []
+
+        def stop():
+            stops.append(1)
+            return len(stops) >= 3
+
+        monitor = self.monitor(stop)
+        monitor.armed = True
+        hot = {"time": 0, "milliamp": 5000, "millivolt": 5000, "milliwatt": 25000, "temperature_mc": 40000}
+        real, llm_hosts.look = llm_hosts.look, lambda *_: dict(hot, time=time.monotonic())
+        self.addCleanup(setattr, llm_hosts, "look", real)
+        monitor.start()
+        time.sleep(0.5)
+        monitor.done.set()
+        monitor.join(timeout=5)
+        self.assertEqual(len(stops), 3, "stopped again until the host was gone, and then no more")
+        self.assertIn("input current 5.00 A", monitor.stopped_for)
+
+    def interrupt(self, times):
+        self.scenario(tokens=ANSWER[:-1], token_seconds=1.0)
+        self.settings(stop_seconds=1.5)
+        script = subprocess.Popen(self.command("run", self.setup, *self.paths()), env=self.environment(),
+                                  cwd=self.box / "cwd", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(script.kill)
+        deadline = time.monotonic() + 20
+        while not (self.state / "requests.jsonl").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        script.send_signal(signal.SIGTERM)
+        for _ in range(times - 1):
+            while not any(call[0] == "stop" for call in self.calls()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.2)
+            script.send_signal(signal.SIGINT)
+        _, errors = script.communicate(timeout=30)
+        return script.returncode, errors
+
+    def test_second_interrupt_while_the_host_is_being_stopped_changes_nothing(self):
+        code, errors = self.interrupt(times=2)
+        self.assertEqual(code, 2, errors)
+        self.assertNotIn("Traceback", errors)
+        self.assertEqual([p for p in (self.state / "containers").iterdir() if p.suffix != ".log"], [])
+        result = self.result()
+        self.assertIn("interrupted", result["reason"])
+        self.assertTrue(result["host_removed"])
+
+    def test_runtime_is_out_of_reach_of_the_terminals_interrupt(self):
+        # Ctrl-C goes to every program of the terminal's session at once. A
+        # `stop` that died of it would leave the host running.
+        self.run_setup(code=0)
+        sessions = [json.loads(line) for line in (self.state / "sessions.jsonl").read_text().splitlines()]
+        self.assertIn("stop", [verb for verb, _ in sessions])
+        self.assertEqual([verb for verb, same in sessions if same], [])
+
+    def test_files_are_not_written_through_links(self):
+        self.out.mkdir()
+        outside = self.box / "outside"
+        outside.mkdir()
+        for name in (self.setup + ".host.log", self.setup + ".json.part"):
+            (self.out / name).symlink_to(outside / name)
+        self.run_setup(code=0)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.result()["status"], "ok")
+        self.assertFalse((self.out / (self.setup + ".host.log")).is_symlink())
+
+    def test_user_whose_name_is_a_word_of_the_config_can_still_measure(self):
+        # "nvidia" is a usual user name on a Jetson, and part of every image's name.
+        self.user = "nvidia"
+        self.run_setup(code=0)
+        self.assertEqual(self.result()["status"], "ok")
+        # A name that the public files do not hold is still found.
+        self.user = "tester42"
+        (self.out / (self.setup + ".json")).unlink()
+        self.settings(version="27.5.1, built by tester42")
+        self.assert_refused(self.run_setup(), "the result would hold this machine's user name")
+
+
+class ReviewTableTests(Sandbox):
+    """Found in review: what a table must not keep quiet."""
+
+    host_result = SerialAndTableTests.host_result
+    tables = SerialAndTableTests.tables
+
+    def test_board_that_was_not_as_the_setting_says_is_marked(self):
+        self.mode("25W")
+        self.host_result("llama-gpu-A-recorded")
+        text = self.tables().stdout
+        self.assertIn("the board was not as setting A says: cpus_online is 4, the setting expects 8, "
+                      "gpu_hz_max is 612000000, the setting expects 408000000, "
+                      "gpu_units is 2, the setting expects 4", text)
+        self.assertIn("The 25 W mode limits the GPU to 408 MHz of 918 MHz", text)
+        self.assertIn("That did not hold for every row: see the marks.", text)
 
 
 if __name__ == "__main__":

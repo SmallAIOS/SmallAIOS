@@ -8,7 +8,10 @@ directory named by FAKE_RUNTIME_DIR:
 
     calls.jsonl        every call, one list of arguments per line
     settings.json      optional: {"version_error": "...", "runtimes": {...},
-                       "run_error": "..."}
+                       "run_error": "...", "stop_seconds": 1.5,
+                       "version": "..."}
+    sessions.jsonl     per call: whether it ran in its caller's session, and so
+                       would get the terminal's Ctrl-C as well
     images.json        {"name@sha256:...": {"RepoDigests": [...], "Size": N}}
     containers/NAME    process id of a "container"; NAME.log is its output
 
@@ -21,6 +24,7 @@ import pathlib
 import signal
 import subprocess
 import sys
+import time
 
 STATE = pathlib.Path(os.environ["FAKE_RUNTIME_DIR"])
 HOST = pathlib.Path(__file__).resolve().parent / "host.py"
@@ -57,12 +61,14 @@ def end(pid):
 def main(words):
     with open(STATE / "calls.jsonl", "a", encoding="utf-8") as log:
         log.write(json.dumps(words) + "\n")
+    with open(STATE / "sessions.jsonl", "a", encoding="utf-8") as log:
+        log.write(json.dumps([words[0], os.getsid(0) == os.getsid(os.getppid())]) + "\n")
     settings = read("settings.json", {})
     verb, name = words[0], words[-1]
     if verb == "version":
         if settings.get("version_error"):
             sys.exit(settings["version_error"])
-        print("27.5.1")
+        print(settings.get("version", "27.5.1"))
     elif verb == "info":
         if "Runtimes" in words[2]:
             print(json.dumps(settings.get("runtimes", {"nvidia": {}, "runc": {}})))
@@ -95,6 +101,8 @@ def main(words):
         elif verb == "logs":
             print((STATE / "containers" / (name + ".log")).read_text(encoding="utf-8"))
         else:
+            if verb in ("stop", "kill"):
+                time.sleep(settings.get("stop_seconds", 0))
             end(pid)
             if verb == "rm":
                 (STATE / "containers" / name).unlink()

@@ -24,13 +24,21 @@ When no host starts. `run` starts nothing if the power mode is not one of 10W,
 15W, 25W (so not in 40W, MAXN, MAXN_SUPER or a mode it does not know), if the
 module's input current or the chip's temperature cannot be read, if disk or
 memory are short, if the runtime, the image or a model file is missing, or if
-the image or a file has another checksum than the pinned one.
+the image or a file has another checksum than the pinned one, if a model file
+is a link that leaves the model directory, or if a model's own directory holds
+a file that is not pinned (README.md, LICENSE, .gitattributes, *.sig and .cache
+apart).
+A voltage or current of zero or less counts as not readable.
 
 When a running host is stopped. Every second the script reads voltage and
 current of VDD_IN and the temperatures. It stops the host at once when the
 current passes 4.8 A, the chip reaches 85 C, the module has drawn more than
-25 W for 5 seconds, or one of these can no longer be read. The limits are built
-in; the config file can lower them and cannot raise them.
+25 W for 5 seconds, one of these can no longer be read, or the power mode's
+status file names another mode than at the check. If the looks themselves
+fail, the host is stopped as well. The limits and the second between two
+looks are built in; the config file can lower them and cannot raise them.
+Ctrl-C stops the host and still writes the result; a second Ctrl-C changes
+nothing. Only `kill -9` of the script leaves a host running unwatched.
 
 The memory's rate needs root rights, which the script does not have. The owner
 starts a logger in a second terminal, and the script reads its file (--logger):
@@ -71,7 +79,9 @@ calculated here from counts and milliseconds. A rate printed by an engine is not
 used: llama.cpp divides 8 tokens by the time of 7 steps.
 
 A result file holds no host name, user name, address, serial number or home
-path. `run`, `serial` and `tables` refuse a file that does.
+path. `run`, `serial` and `tables` refuse a file that does. A host or user name
+that is a word of the public config or of this script, such as "nvidia", is
+not taken for one: it is in every result.
 
 Python 3.10 or newer, standard library only.
 """
@@ -93,8 +103,10 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 
 FORMAT = 1
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -108,6 +120,7 @@ MODES_ALLOWED = frozenset({"10W", "15W", "25W"})
 CURRENT_MA_MAX = 4800
 POWER_MW_MAX = 25000
 POWER_OVER_SECONDS = 5
+LOOK_SECONDS_MAX = 1
 TEMPERATURE_MC_MAX = 85000
 RUNS_COUNTED_MIN = 5
 BOOTS_MIN = 3
@@ -116,6 +129,18 @@ EQUAL_CLOCKS = 0.05
 NOT_MEASURED = "not measured"
 ALL_CORES = "<cores online>"
 NO_NETWORK = "none: no network driver"
+
+# Real container runtimes. The script's own test, with its made-up system
+# files, is never let near one of them.
+REAL_RUNTIMES = ("docker", "podman", "nerdctl")
+# Files of a model's page, and of a download tool, that no host reads.
+NOT_OF_THE_MODEL = frozenset({"README.md", "LICENSE", ".gitattributes"})
+# IBM's signature beside a model file, as its page has it.
+NOT_OF_THE_MODEL_ENDINGS = (".sig",)
+NOT_OF_THE_MODEL_FOLDERS = frozenset({".cache"})
+# Words of the public files of this repository: the config and this script.
+# A host or user name that is one of them tells nothing about the machine.
+PUBLIC_WORDS = ""
 
 # What the script may ask of the container runtime, and nothing else.
 RUNTIME_CALLS = frozenset({"version", "info", "image", "run", "inspect", "logs", "kill", "stop", "rm"})
@@ -221,7 +246,8 @@ def limits(config):
         "power_mw_max": stricter("power_mw_max", POWER_MW_MAX),
         "power_over_seconds": stricter("power_over_seconds", POWER_OVER_SECONDS),
         "temperature_mc_max": stricter("temperature_mc_max", TEMPERATURE_MC_MAX),
-        "look_seconds": given.get("look_seconds", 1),
+        # How often the limits are looked at is a limit as well.
+        "look_seconds": stricter("look_seconds", LOOK_SECONDS_MAX),
         "logger_max_age_seconds": given.get("logger_max_age_seconds", 5),
         "memory_free_mb_min": given.get("memory_free_mb_min", 4096),
         "disk_reserve_gb": given.get("disk_reserve_gb", 2),
@@ -237,19 +263,34 @@ def l4t_version(board, files):
     return "{}.{}".format(found.group(1), found.group(2)) if found else None
 
 
-def power_mode(board, files):
-    """The power mode by every way there is to read it, and the list of modes."""
+def power_modes(board, files):
+    """The board's list of power modes: number and name."""
     table = board.read(files["power_modes"]) or ""
-    modes = {
+    return {
         int(number): name
         for number, name in re.findall(r"<\s*POWER_MODEL\s+ID=(\d+)\s+NAME=([^\s>]+)\s*>", table)
     }
-    names = {}
+
+
+def power_mode_in_status_file(board, files, modes=None):
+    """The mode that the status file names. None if it cannot be read.
+
+    Two small files and no program: cheap enough to look at every second.
+    """
+    modes = power_modes(board, files) if modes is None else modes
     status = re.search(r"pmode:\s*0*(\d+)", board.read(files["power_mode_now"]) or "")
-    if status and int(status.group(1)) in modes:
-        names["status file"] = modes[int(status.group(1))]
-    elif status:
-        names["status file"] = "mode {} of an unknown list".format(int(status.group(1)))
+    if not status:
+        return None
+    return modes.get(int(status.group(1)), "mode {} of an unknown list".format(int(status.group(1))))
+
+
+def power_mode(board, files):
+    """The power mode by every way there is to read it, and the list of modes."""
+    modes = power_modes(board, files)
+    names = {}
+    status = power_mode_in_status_file(board, files, modes)
+    if status:
+        names["status file"] = status
     told = re.search(r"NV Power Mode:\s*(\S+)", board.power_mode_tool(files["power_mode_tool"]) or "")
     if told:
         names["nvpmodel -q"] = told.group(1)
@@ -287,9 +328,14 @@ def input_power(board, files):
         found = re.search(r"^(.*)/in(\d+)_label$", label)
         if found:
             folder, channel = found.groups()
-            return (board.number("{}/in{}_input".format(folder, channel)),
-                    board.number("{}/curr{}_input".format(folder, channel)))
+            return (reading(board.number("{}/in{}_input".format(folder, channel))),
+                    reading(board.number("{}/curr{}_input".format(folder, channel))))
     return None, None
+
+
+def reading(value):
+    """A voltage or current of a module that runs is above zero. Anything else is no reading."""
+    return value if value is not None and value > 0 else None
 
 
 def temperatures(board, files):
@@ -401,20 +447,28 @@ def look(board, config, logger):
         "memory_mhz": rate,
         "memory_why": why,
         "throttle": throttle_state(board, files),
+        "power_mode": power_mode_in_status_file(board, files),
     }
 
 
 class Limits:
     """Decides from one look after another whether the host must stop."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, mode=None):
+        """`mode`: the power mode that `check` allowed, as the status file named it.
+
+        With it, a mode that changes while the host runs stops the host.
+        """
         self.limit = limit
+        self.mode = mode
         self.over_since = None
 
     def passed(self, seen):
         """The reason to stop now, or None."""
         limit = self.limit
-        if seen["milliamp"] is None or seen["millivolt"] is None:
+        if self.mode is not None and seen.get("power_mode") != self.mode:
+            return "the power mode changed from {} to {}".format(self.mode, seen.get("power_mode") or "unknown")
+        if reading(seen["milliamp"]) is None or reading(seen["millivolt"]) is None:
             return "the module's input current or voltage can no longer be read"
         if seen["temperature_mc"] is None:
             return "the chip's temperature can no longer be read"
@@ -444,6 +498,12 @@ class Runtime:
     def __init__(self, board):
         if board.simulated:
             self.program = os.environ.get("LLM_HOSTS_TEST_RUNTIME")
+            real = {os.path.realpath(found) for found in map(shutil.which, REAL_RUNTIMES) if found}
+            if self.program and (os.path.basename(self.program) in REAL_RUNTIMES
+                                 or os.path.basename(os.path.realpath(self.program)) in REAL_RUNTIMES
+                                 or os.path.realpath(self.program) in real):
+                raise Refusal("made-up system files are never used with a real container runtime: "
+                              "LLM_HOSTS_TEST_ROOT is for the script's own test")
         else:
             self.program = shutil.which("docker")
         self.own = None
@@ -458,9 +518,11 @@ class Runtime:
         if words[0] in OWN_ONLY and (self.own is None or words[-1] != self.own):
             raise AssertionError("`{}` is only for the container this script started".format(words[0]))
         try:
+            # A session of its own: Ctrl-C at the terminal reaches this script
+            # alone, and a `stop` under way is not killed by it.
             done = subprocess.run(
                 [self.program, *words], capture_output=True, text=True, timeout=timeout,
-                stdin=subprocess.DEVNULL, check=False,
+                stdin=subprocess.DEVNULL, check=False, start_new_session=True,
             )
         except (OSError, subprocess.SubprocessError) as error:
             return 1, "", type(error).__name__
@@ -517,6 +579,12 @@ def load_config(path):
         config = json.load(handle)
     if config.get("format") != FORMAT:
         raise Refusal("{} is not a config of format {}".format(os.path.basename(str(path)), FORMAT))
+    for key, value in config.get("system_files", {}).items():
+        for pattern in value if isinstance(value, list) else [value]:
+            if key != "about" and isinstance(pattern, str) and key != "sensor_name" and (
+                    not pattern.startswith("/") or ".." in pattern.split("/")):
+                raise Refusal("system file '{}' of the config is no whole path, or has '..' in it: {}".format(
+                    key, pattern))
     return config
 
 
@@ -572,6 +640,40 @@ def file_refusal(path, pinned):
     if digest.hexdigest() != pinned[kind]:
         return "has another checksum than the pinned one"
     return None
+
+
+def model_refusals(models, model):
+    """Why the host may not be given this model from this directory. Empty if it may."""
+    if models is None:
+        return ["no model directory was given (--models)"]
+    if ":" in os.path.abspath(models):
+        # The runtime reads "<directory>:/models:ro"; a ':' would make other words of it.
+        return ["the model directory (--models) has a ':' in its path"]
+    refusals = []
+    inside = os.path.realpath(models)
+    for relative, pinned in sorted(model["files"].items()):
+        path = os.path.join(models, relative)
+        if os.path.exists(path) and os.path.commonpath([inside, os.path.realpath(path)]) != inside:
+            # The host sees the directory alone, so it would not get the file that was checked.
+            refusals.append("model file {} is a link that leaves the model directory".format(relative))
+            continue
+        why = file_refusal(path, pinned)
+        if why:
+            refusals.append("model file {} {}".format(relative, why))
+    # A host that is given a directory reads what it finds there. So a
+    # directory of pinned files holds nothing else.
+    for top in sorted({relative.split("/")[0] for relative in model["files"] if "/" in relative}):
+        for folder, folders, names in os.walk(os.path.join(models, top)):
+            below = os.path.relpath(folder, models)
+            links = [name for name in folders if os.path.islink(os.path.join(folder, name))]
+            folders[:] = [name for name in folders if name not in NOT_OF_THE_MODEL_FOLDERS and name not in links]
+            for name in sorted(names + links):
+                relative = "{}/{}".format(below, name)
+                if (relative not in model["files"] and name not in NOT_OF_THE_MODEL
+                        and not name.endswith(NOT_OF_THE_MODEL_ENDINGS)):
+                    refusals.append("file {} is beside the model's files and is not pinned; "
+                                    "the host would read it unchecked".format(relative))
+    return refusals
 
 
 def board_report(board, config, logger):
@@ -664,15 +766,7 @@ def setup_report(board, config, name, models, out, runtime, report):
             "unknown" if free is None else report["disk_free_gb"], need,
             "" if image_bytes else " before the image is fetched"))
 
-    model = config["models"][setup["model"]]
-    for relative, pinned in sorted(model["files"].items()):
-        if models is None:
-            refusals.append("no model directory was given (--models)")
-            break
-        why = file_refusal(os.path.join(models, relative), pinned)
-        if why:
-            refusals.append("model file {} {}".format(relative, why))
-    return refusals
+    return refusals + model_refusals(models, config["models"][setup["model"]])
 
 
 def host_command(config, name, cpus_online):
@@ -925,11 +1019,11 @@ def judge(tokens, question):
 class Monitor(threading.Thread):
     """Looks every second, and stops the host itself when a limit is passed."""
 
-    def __init__(self, board, config, logger, limit, interval, stop_host):
+    def __init__(self, board, config, logger, limit, interval, stop_host, mode=None):
         super().__init__(daemon=True)
         self.board, self.config, self.logger = board, config, logger
         self.interval, self.stop_host = interval, stop_host
-        self.limits = Limits(limit)
+        self.limits = Limits(limit, mode)
         self.looks = []
         self.stopped_for = None
         self.armed = False
@@ -942,14 +1036,26 @@ class Monitor(threading.Thread):
         return seen["time"]
 
     def run(self):
+        gone, broken = True, False
         while not self.done.is_set():
-            seen = look(self.board, self.config, self.logger)
-            self.looks.append(seen)
-            reason = self.limits.passed(seen)
+            try:
+                seen = look(self.board, self.config, self.logger)
+                self.looks.append(seen)
+                reason = self.limits.passed(seen)
+            except Exception as error:  # pylint: disable=broad-except
+                # A host that nobody watches must not go on. Whatever went
+                # wrong here, it ends the run.
+                traceback.print_exc()
+                reason, broken = "the looks at power and heat failed ({})".format(type(error).__name__), True
             if reason and self.stopped_for is None:
                 self.stopped_for = reason
-                if self.armed:
-                    self.stop_host()
+                gone = False
+            if not gone and self.armed:
+                # Again at every look until the host is gone: one failed call
+                # of the runtime must not leave it running above a limit.
+                gone = bool(self.stop_host())
+            if broken and (gone or not self.armed):
+                return
             self.done.wait(self.interval)
 
     def between(self, start, end):
@@ -1018,10 +1124,24 @@ def private_parts(text):
         pass
     for what, name in names.items():
         # A name of one or two letters would be found in every file; its home
-        # path is found above.
-        if len(name) >= 3 and re.search(r"(?<![A-Za-z0-9]){}(?![A-Za-z0-9])".format(re.escape(name)), text, re.I):
+        # path is found above. A name that is a word of the public config or
+        # of this script ("nvidia" is a usual user name on a Jetson, and part
+        # of every image's name) is in every result and tells nothing.
+        word = r"(?<![A-Za-z0-9]){}(?![A-Za-z0-9])".format(re.escape(name))
+        if len(name) >= 3 and re.search(word, text, re.I) and not re.search(word, PUBLIC_WORDS, re.I):
             found.append("this machine's {}".format(what))
     return found
+
+
+def write_file(folder, name, text):
+    """Writes <folder>/<name>. A link at that place is replaced and never written through."""
+    os.makedirs(folder, exist_ok=True)
+    handle, part = tempfile.mkstemp(dir=folder, prefix=".part-")
+    with os.fdopen(handle, "w", encoding="utf-8") as file:
+        file.write(text)
+    target = os.path.join(folder, name)
+    os.replace(part, target)
+    return target
 
 
 def write_result(out, name, result):
@@ -1032,12 +1152,7 @@ def write_result(out, name, result):
         raise Refusal("the result would hold {}; nothing was written".format(", ".join(found)))
     if os.sep in name or name.startswith("."):
         raise AssertionError("a result's name is no path")
-    os.makedirs(out, exist_ok=True)
-    target = os.path.join(out, name)
-    with open(target + ".part", "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(target + ".part", target)
-    return target
+    return write_file(out, name, text)
 
 
 def today():
@@ -1110,7 +1225,14 @@ def cmd_run(args, config):
         interval = float(os.environ["LLM_HOSTS_TEST_INTERVAL"])
         limit = dict(limit, power_over_seconds=limit["power_over_seconds"] * interval)
     runtime.own = "llm-hosts-{}-{}".format(os.getpid(), secrets.token_hex(4))
-    monitor = Monitor(board, config, args.logger, limit, interval, lambda: runtime.end(fast=True))
+    watched = report["power_mode_read_from"].get("status file")
+    if watched is None:
+        print("note: the power mode's status file cannot be read, so a change of mode during the run "
+              "would not be seen", flush=True)
+    for difference in report.get("setting_differences", []):
+        print("note: the board is not as setting {} says: {}. The table will say so".format(
+            setup["setting"], difference), flush=True)
+    monitor = Monitor(board, config, args.logger, limit, interval, lambda: runtime.end(fast=True), watched)
 
     def interrupted(signum, _frame):
         raise KeyboardInterrupt("signal {}".format(signum))
@@ -1191,15 +1313,17 @@ def cmd_run(args, config):
     except KeyboardInterrupt as error:
         failure = ("failed", "interrupted: {}".format(error or "by the keyboard"))
     finally:
+        # From here on the host is stopped and the result written, whatever
+        # else is asked: a second Ctrl-C must not leave the host running.
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, signal.SIG_IGN)
         gone = True
         if started:
             code, log, more = runtime.call("logs", "--tail", "400", runtime.own)
             gone = runtime.end()
             if code == 0 and (log or more):
                 # Not a result: it may name the machine. It is not committed.
-                os.makedirs(args.out, exist_ok=True)
-                with open(os.path.join(args.out, name + ".host.log"), "w", encoding="utf-8") as handle:
-                    handle.write(log + "\n" + more + "\n")
+                write_file(args.out, name + ".host.log", log + "\n" + more + "\n")
             if not gone:
                 print("THE HOST COULD NOT BE REMOVED. Its container is {}; stop it by hand".format(runtime.own),
                       file=sys.stderr)
@@ -1263,15 +1387,17 @@ def cmd_check(args, config):
     show(report)
     if args.record:
         folder = os.path.join(args.out, "check-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+        if os.path.lexists(folder):
+            raise Refusal("there is a record of this second already; nothing is written into it")
         kept = 0
         for path, text in sorted(board.seen.items()):
             if private_parts(text):
                 print("  not recorded, it may name the machine: {}".format(path))
                 continue
-            target = os.path.join(folder, "files", path.lstrip("/"))
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w", encoding="utf-8") as handle:
-                handle.write(text)
+            target = os.path.normpath(os.path.join(folder, "files", path.lstrip("/")))
+            if os.path.commonpath([os.path.join(folder, "files"), target]) != os.path.join(folder, "files"):
+                raise AssertionError("a system file's record is below the record's directory")
+            write_file(os.path.dirname(target), os.path.basename(target), text)
             kept += 1
         write_result(folder, "report.json", {"format": FORMAT, "report": report, "refusals": refusals})
         print("recorded the report and {} system files as read, below {}".format(kept, os.path.relpath(folder)))
@@ -1455,6 +1581,10 @@ def table_row(result):
         marks.append("same as the reference for {} tokens".format(min(same)))
     if result["question"].get("mark"):
         marks.append(result["question"]["mark"])
+    differences = (result.get("board") or {}).get("setting_differences")
+    if differences:
+        marks.append("the board was not as setting {} says: {}".format(
+            result["setting"]["name"], ", ".join(differences)))
 
     def clock(key):
         found = set()
@@ -1555,6 +1685,8 @@ def cmd_tables(args, _config):
         mark = next((r["setting"]["mark"] for r in members if r["setting"]["name"] == setting), "")
         if mark and mark != "not at equal clocks":
             lines.append(mark[0].upper() + mark[1:] + ".")
+            if any((r.get("board") or {}).get("setting_differences") for r in members if rows[id(r)]):
+                lines.append("That did not hold for every row: see the marks.")
         if any(r["question"].get("mark", "").startswith("provisional") for r in members):
             lines.append("Any factor from this table is provisional: it rests on the 7 answer steps of the "
                          "recorded question.")
@@ -1618,6 +1750,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
+        global PUBLIC_WORDS  # pylint: disable=global-statement
+        PUBLIC_WORDS = pathlib.Path(__file__).read_text(encoding="utf-8") + json.dumps(config)
         return {"setups": cmd_setups, "check": cmd_check, "plan": cmd_plan, "run": cmd_run,
                 "serial": cmd_serial, "tables": cmd_tables}[args.command](args, config)
     except Refusal as error:
