@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod auth;
 pub mod boot_success;
+pub mod cores;
 pub mod fdt;
 pub mod hal;
 pub mod mem;

@@ -218,6 +218,34 @@ impl<'a> Node<'a> {
             .is_some_and(|v| v.split(|&b| b == 0).any(|s| s == wanted.as_bytes()))
     }
 
+    /// Whether this is a direct child of the node at the absolute `path`.
+    pub fn is_child_of(&self, path: &str) -> bool {
+        let Some(parent) = self.parent() else {
+            return false;
+        };
+        let mut depth = 1;
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            depth += 1;
+            if depth > parent.depth || parent.name_at(depth) != Some(part.as_bytes()) {
+                return false;
+            }
+        }
+        depth == parent.depth
+    }
+
+    /// The number in the first `cells` cells of a property, one or two.
+    pub fn number(&self, property: &str, cells: usize) -> Option<u64> {
+        if !(1..=2).contains(&cells) {
+            return None;
+        }
+        number(self.property(property)?, &mut 0, cells)
+    }
+
+    /// Whether a property that lists strings holds `wanted`.
+    pub fn has_string(&self, property: &str, wanted: &str) -> bool {
+        self.lists(property, wanted)
+    }
+
     pub fn is_compatible(&self, wanted: &str) -> bool {
         self.lists("compatible", wanted)
     }
@@ -304,7 +332,7 @@ pub fn root_is_compatible(blob: &[u8], wanted: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloc::vec::Vec;
 
@@ -404,13 +432,14 @@ mod tests {
     }
 
     /// Builds a tree the way `dtc` would.
-    struct Builder {
+    #[derive(Default)]
+    pub(crate) struct Builder {
         structure: Vec<u8>,
         strings: Vec<u8>,
     }
 
     impl Builder {
-        fn begin(&mut self, name: &str) -> &mut Self {
+        pub(crate) fn begin(&mut self, name: &str) -> &mut Self {
             push(&mut self.structure, FDT_BEGIN_NODE);
             self.structure.extend_from_slice(name.as_bytes());
             self.structure.push(0);
@@ -420,12 +449,12 @@ mod tests {
             self
         }
 
-        fn end(&mut self) -> &mut Self {
+        pub(crate) fn end(&mut self) -> &mut Self {
             push(&mut self.structure, FDT_END_NODE);
             self
         }
 
-        fn bytes(&mut self, name: &str, value: &[u8]) -> &mut Self {
+        pub(crate) fn bytes(&mut self, name: &str, value: &[u8]) -> &mut Self {
             let offset = self.strings.len() as u32;
             self.strings.extend_from_slice(name.as_bytes());
             self.strings.push(0);
@@ -433,12 +462,12 @@ mod tests {
             self
         }
 
-        fn cells(&mut self, name: &str, cells: &[u32]) -> &mut Self {
+        pub(crate) fn cells(&mut self, name: &str, cells: &[u32]) -> &mut Self {
             let value: Vec<u8> = cells.iter().flat_map(|c| c.to_be_bytes()).collect();
             self.bytes(name, &value)
         }
 
-        fn finish(&mut self) -> Vec<u8> {
+        pub(crate) fn finish(&mut self) -> Vec<u8> {
             push(&mut self.structure, 9);
             let mut v = Vec::new();
             push(&mut v, FDT_MAGIC);

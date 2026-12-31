@@ -47,6 +47,35 @@ pub trait MatrixProduct {
     }
 }
 
+pub use smallaios_sched_types::handover::Lane;
+
+/// Other cores that work out parts of one product.
+///
+/// A part is called with its number and a [`Lane`]: it asks the lane before
+/// each of its rows whether to stop, and tells it each row that is written.
+/// Parts write straight into the caller's output and allocate nothing.
+pub trait Helpers {
+    /// For how many cores a product can be cut now, the caller's included.
+    /// 1: nobody helps.
+    fn cores(&self) -> usize;
+
+    /// Call `job` once for each of `parts` parts, 2 up to [`Self::cores`],
+    /// part 0 on the caller's core and every other part on a core of its own.
+    /// `name` is the weight's name, for messages.
+    ///
+    /// `Ok(true)`: every part has ended, and nobody uses `job` any more.
+    /// `Ok(false)`: no part was called; the caller works the product out
+    /// alone. `Err`: the answer ends; parts may be unfinished, and nobody
+    /// uses `job` any more. An implementation that cannot say so must not
+    /// return.
+    fn lend(
+        &self,
+        name: &str,
+        parts: usize,
+        job: &(dyn Fn(usize, &Lane<'_>) + Sync),
+    ) -> Result<bool, DecoderError>;
+}
+
 impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
     fn multiply(
         &mut self,

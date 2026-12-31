@@ -11,11 +11,13 @@
 //!
 //! Everything here is `no_std` and alloc-free. The types are `Copy`, except
 //! for [`work_gate`], which holds the one state both sides share: whether
-//! inference work may run.
+//! inference work may run, and [`handover`], which hands parts of one piece of
+//! work to further cores.
 
 #![no_std]
 #![deny(unsafe_code)]
 
+pub mod handover;
 pub mod work_gate;
 
 /// Operator category for budget lookup.

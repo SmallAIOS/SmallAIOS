@@ -51,6 +51,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(feature = "safetensors")]
@@ -62,7 +63,7 @@ use super::granite::{
     present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::panels::{PanelError, PanelLayout};
-use super::products::MatrixProduct;
+use super::products::{Helpers, Lane, MatrixProduct};
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
     TensorView, WeightSource,
@@ -78,8 +79,12 @@ use smallaios_sched_types::work_gate;
 pub const SUPPORTED_ARCHITECTURES: &str =
     "Granite (GraniteForCausalLM, dense GraniteMoeHybridForCausalLM)";
 
-/// Products below this size run on the calling thread.
+/// Products below this size run on the calling thread, unless the session is
+/// told another size.
 const PARALLEL_THRESHOLD: usize = 1 << 20;
+
+/// Other cores for a session's products.
+pub type SharedHelpers = Arc<dyn Helpers + Send + Sync>;
 
 /// For which of its tokens a run computes the output head.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +103,22 @@ type KvCache = Vec<Option<(Tensor, Tensor)>>;
 /// The session's own products: on the CPU, from the weights as stored.
 struct CpuProducts {
     threads: usize,
+    /// Products of fewer multiply-adds stay on the caller.
+    threshold: usize,
+    /// Other cores, if the session was given any.
+    helpers: Option<SharedHelpers>,
+}
+
+impl CpuProducts {
+    /// Without other cores, as a session is made.
+    #[cfg(all(test, feature = "safetensors"))]
+    fn alone(threads: usize) -> Self {
+        Self {
+            threads,
+            threshold: PARALLEL_THRESHOLD,
+            helpers: None,
+        }
+    }
 }
 
 /// A safetensors decoder model running on the CPU.
@@ -114,6 +135,8 @@ pub struct CpuDecoderSession {
     eos_token_id: Option<u32>,
     threads: usize,
     prefill_chunk: usize,
+    threshold: usize,
+    helpers: Option<SharedHelpers>,
 }
 
 impl CpuDecoderSession {
@@ -240,6 +263,8 @@ impl CpuDecoderSession {
             eos_token_id,
             threads,
             prefill_chunk: usize::MAX,
+            threshold: PARALLEL_THRESHOLD,
+            helpers: None,
         })
     }
 
@@ -249,6 +274,20 @@ impl CpuDecoderSession {
     pub fn with_prefill_chunk(mut self, tokens: usize) -> Self {
         self.prefill_chunk = tokens.max(1);
         self
+    }
+
+    /// Hand parts of the session's own large products to other cores, or to
+    /// nobody again. Each result is still one dot product of the same two
+    /// rows, so every logit keeps its bits, however many cores there are.
+    /// Products that go [`Self::through`] another back end are not touched.
+    pub fn set_helpers(&mut self, helpers: Option<SharedHelpers>) {
+        self.helpers = helpers;
+    }
+
+    /// Share products from this many multiply-adds on, with other cores or
+    /// threads. The usual value is 2^20.
+    pub fn set_parallel_threshold(&mut self, multiply_adds: usize) {
+        self.threshold = multiply_adds;
     }
 
     /// Number of tokens the model has seen since the last reset.
@@ -354,6 +393,8 @@ impl CpuDecoderSession {
     fn cpu(&self) -> CpuProducts {
         CpuProducts {
             threads: self.threads,
+            threshold: self.threshold,
+            helpers: self.helpers.clone(),
         }
     }
 
@@ -853,13 +894,109 @@ pub(super) fn fill_in_parallel(
     fill(0, out_width, out);
 }
 
+/// Where the parts of one product write: the caller's output, laid out
+/// `[input row][weight row]`.
+struct Cells(*mut f32);
+// SAFETY: a pointer to plain numbers. Who may write where is the business of
+// `fill_in_place`, whose callers give each part other cells.
+unsafe impl Sync for Cells {}
+
+/// The outputs of weight rows `first..first + count` for every input row,
+/// written where they belong: cell `[r * out_width + o]` for input row `r`
+/// and weight row `o`. Leaves at a row boundary when the lane says stop.
+///
+/// # Safety
+/// `out` must be valid for `input.len() / in_width * out_width` numbers.
+/// While this runs, nobody else may read or write the cells of these weight
+/// rows, and nobody may hold a reference to any part of the output.
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_in_place(
+    weight: &[u8],
+    bf16: bool,
+    input: &[f32],
+    in_width: usize,
+    out: *mut f32,
+    out_width: usize,
+    (first, count): (usize, usize),
+    lane: &Lane<'_>,
+) {
+    let length = in_width * if bf16 { 2 } else { 4 };
+    for o in first..first + count {
+        if lane.stopped() {
+            return;
+        }
+        // One weight row for all input rows, as in the plain loop.
+        let weights = &weight[o * length..][..length];
+        for (r, x_row) in input.chunks_exact(in_width).enumerate() {
+            // SAFETY: `r` is below the number of input rows and `o` below
+            // `out_width`, so the cell is inside the output; it is this
+            // part's own, as the caller promises.
+            unsafe { out.add(r * out_width + o).write(dot(x_row, weights, bf16)) };
+        }
+        lane.row_done();
+    }
+}
+
+impl CpuProducts {
+    /// Hand weight rows to other cores, if there are any and the product is
+    /// large enough. `Ok(false)`: nothing was done.
+    fn share(
+        &self,
+        name: &str,
+        (weight, bf16): (&[u8], bool),
+        input: &[f32],
+        output: &mut [f32],
+        out_width: usize,
+    ) -> Result<bool, DecoderError> {
+        let Some(helpers) = &self.helpers else {
+            return Ok(false);
+        };
+        if out_width == 0 || output.is_empty() {
+            return Ok(false);
+        }
+        let in_width = input.len() / (output.len() / out_width);
+        if output.len() * in_width < self.threshold {
+            return Ok(false);
+        }
+        let (per, parts) = smallaios_sched_types::handover::split(out_width, helpers.cores());
+        if parts < 2 {
+            return Ok(false);
+        }
+        let cells = Cells(output.as_mut_ptr());
+        let job = |part: usize, lane: &Lane<'_>| {
+            let first = part * per;
+            let count = per.min(out_width.saturating_sub(first));
+            // Not `cells.0`: that would capture the bare pointer.
+            let cells = &cells;
+            // SAFETY: the output has a cell for every input row and weight
+            // row. Parts are disjoint ranges of weight rows, a cell `(r, o)`
+            // is written by the one part that holds `o`, and `output` is not
+            // used again before `lend` has returned: it returns `Ok` only
+            // when every part has ended.
+            unsafe {
+                fill_in_place(
+                    weight,
+                    bf16,
+                    input,
+                    in_width,
+                    cells.0,
+                    out_width,
+                    (first, count),
+                    lane,
+                );
+            }
+        };
+        helpers.lend(name, parts, &job)
+    }
+}
+
 impl MatrixProduct for CpuProducts {
     /// Each output is the dot product of one input row with one contiguous
     /// weight row, so the weight is read in place with no packing or
     /// transposition.
     fn multiply(
         &mut self,
-        _name: &str,
+        name: &str,
         weight: &TensorView<'_>,
         input: &[f32],
         output: &mut [f32],
@@ -867,6 +1004,9 @@ impl MatrixProduct for CpuProducts {
         let bf16 = is_bf16(weight).map_err(DecoderError::Backend)?;
         let (out_width, in_width) = (weight.shape[0] as usize, weight.shape[1] as usize);
         let rows = input.len() / in_width;
+        if self.share(name, (weight.data, bf16), input, output, out_width)? {
+            return Ok(());
+        }
 
         // Fills `chunk`, the outputs for weight rows `first..` of every
         // input row laid out `[row][weight row - first]`.
@@ -883,7 +1023,7 @@ impl MatrixProduct for CpuProducts {
         };
 
         let workers = self.threads.min(out_width).max(1);
-        if workers == 1 || rows * out_width * in_width < PARALLEL_THRESHOLD {
+        if workers == 1 || rows * out_width * in_width < self.threshold {
             fill(0, out_width, output);
         } else {
             fill_in_parallel(output, rows, out_width, workers, &fill);
@@ -945,13 +1085,14 @@ mod tests {
         ChatMessage, ChatRole, FinishReason, GenerationConfig, GenerationLoop, PromptTemplate,
         SamplingParams, TemplateKind, Tokenizer,
     };
+    use smallaios_sched_types::handover::{self, Host, Idle, Lent, Limits, Pool, State};
 
     fn session() -> CpuDecoderSession {
         CpuDecoderSession::open(fixture_dir()).unwrap()
     }
 
     fn on_cpu(x: &Tensor, w: &TensorView<'_>, threads: usize) -> Result<Tensor, DecoderError> {
-        linear(&mut CpuProducts { threads }, "w", x, w)
+        linear(&mut CpuProducts::alone(threads), "w", x, w)
     }
 
     fn reference() -> Json {
@@ -1522,6 +1663,436 @@ mod tests {
         assert_eq!(serial, parallel);
     }
 
+    /// Threads that stand in for further cores, with the kernel's own
+    /// hand-over between them.
+    struct ThreadCores {
+        pool: &'static Pool,
+        threads: Vec<std::thread::JoinHandle<()>>,
+        /// Lent products, and how many parts each had.
+        lent: std::sync::Mutex<Vec<usize>>,
+        limits: Limits,
+    }
+
+    struct ThreadHost(std::time::Instant);
+
+    impl Host for ThreadHost {
+        fn micros(&self) -> u64 {
+            self.0.elapsed().as_micros() as u64
+        }
+        fn refused(&self) -> Option<work_gate::Reason> {
+            None
+        }
+        fn boundary(&mut self) -> Result<(), work_gate::Reason> {
+            Ok(())
+        }
+        fn wake(&self) {}
+        fn relax(&self) {
+            std::thread::yield_now();
+        }
+    }
+
+    struct Yield;
+
+    impl Idle for Yield {
+        fn wait(&mut self, looks: u32) {
+            if looks > 50 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    impl ThreadCores {
+        /// `cores` in all, the caller's included.
+        fn new(cores: usize) -> Arc<Self> {
+            let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+            let threads = (1..cores)
+                .map(|core| {
+                    pool.starting(core);
+                    std::thread::spawn(move || {
+                        assert!(pool.arrive(core));
+                        pool.serve(core, &mut Yield);
+                    })
+                })
+                .collect();
+            while (1..cores).any(|core| pool.state(core) != State::Online) {
+                std::thread::yield_now();
+            }
+            Arc::new(Self {
+                pool,
+                threads,
+                lent: std::sync::Mutex::new(Vec::new()),
+                limits: Limits {
+                    overrun_us: 60_000_000,
+                    grace_us: 60_000_000,
+                },
+            })
+        }
+    }
+
+    impl Drop for ThreadCores {
+        fn drop(&mut self) {
+            self.pool.retire(&ThreadHost(std::time::Instant::now()));
+            for thread in self.threads.drain(..) {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    impl Helpers for ThreadCores {
+        fn cores(&self) -> usize {
+            self.pool.cores()
+        }
+
+        fn lend(
+            &self,
+            _name: &str,
+            parts: usize,
+            job: &(dyn Fn(usize, &Lane<'_>) + Sync),
+        ) -> Result<bool, DecoderError> {
+            let mut host = ThreadHost(std::time::Instant::now());
+            // SAFETY: tests call this from one thread at a time, which is the
+            // first core; after anything but `Done` the test panics, and the
+            // pool's threads end with the process.
+            let lent = unsafe { self.pool.lend(parts, job, &mut host, self.limits) };
+            match lent {
+                Lent::Done => {
+                    self.lent.lock().unwrap().push(parts);
+                    Ok(true)
+                }
+                Lent::Alone(_) => Ok(false),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Different bits, without a library.
+    fn random(seed: u64) -> impl FnMut() -> f32 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (state ^ state >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ z >> 31) >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        }
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn rows_written_in_place_by_other_cores_have_the_bits_of_the_plain_loop() {
+        let mut next = random(7);
+        // Widths that no number of cores divides, and fewer weight rows than cores.
+        for (out_width, in_width) in [(1usize, 5usize), (3, 130), (7, 33), (61, 67), (128, 96)] {
+            let w: Vec<f32> = (0..out_width * in_width).map(|_| next()).collect();
+            let f32_bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bf16_bytes = crate::tensor::f32_to_bf16(&w);
+            let shape = [out_width as i64, in_width as i64];
+            for rows in [1usize, 16] {
+                let x: Vec<f32> = (0..rows * in_width).map(|_| next()).collect();
+                for (dtype, data) in [
+                    (DataType::Float, &f32_bytes),
+                    (DataType::BFloat16, &bf16_bytes),
+                ] {
+                    let view = TensorView {
+                        dtype,
+                        shape: &shape,
+                        data,
+                    };
+                    let bf16 = dtype == DataType::BFloat16;
+                    let length = in_width * if bf16 { 2 } else { 4 };
+                    // The plain loop: each cell one `dot` of its two rows.
+                    let mut plain = vec![0.0f32; rows * out_width];
+                    for r in 0..rows {
+                        for o in 0..out_width {
+                            plain[r * out_width + o] = dot(
+                                &x[r * in_width..][..in_width],
+                                &data[o * length..][..length],
+                                bf16,
+                            );
+                        }
+                    }
+                    let mut alone = vec![f32::NAN; rows * out_width];
+                    CpuProducts::alone(1)
+                        .multiply("w", &view, &x, &mut alone)
+                        .unwrap();
+                    assert_eq!(bits(&alone), bits(&plain));
+                    for cores in [1usize, 2, 3, 4, 7, 8] {
+                        let helpers = ThreadCores::new(cores);
+                        let mut products = CpuProducts {
+                            threads: 1,
+                            threshold: 0,
+                            helpers: Some(helpers.clone()),
+                        };
+                        let mut out = vec![f32::NAN; rows * out_width];
+                        products.multiply("w", &view, &x, &mut out).unwrap();
+                        assert_eq!(
+                            bits(&out),
+                            bits(&plain),
+                            "{out_width}x{in_width}, {rows} rows, {dtype:?}, {cores} cores"
+                        );
+                        let expected = handover::split(out_width, cores).1;
+                        let lent = helpers.lent.lock().unwrap().clone();
+                        if expected > 1 {
+                            assert_eq!(lent, [expected], "{out_width} rows, {cores} cores");
+                        } else {
+                            assert!(lent.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sixteen parts: more than the kernel's pool has cores, so plain threads.
+    struct Scoped(usize);
+
+    impl Helpers for Scoped {
+        fn cores(&self) -> usize {
+            self.0
+        }
+
+        fn lend(
+            &self,
+            _name: &str,
+            parts: usize,
+            job: &(dyn Fn(usize, &Lane<'_>) + Sync),
+        ) -> Result<bool, DecoderError> {
+            let pool = Pool::new();
+            std::thread::scope(|scope| {
+                for part in 0..parts {
+                    let pool = &pool;
+                    scope.spawn(move || pool.with_lane(|lane| job(part, lane)));
+                }
+            });
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn sixteen_parts_and_a_product_below_the_threshold() {
+        let mut next = random(11);
+        let (out_width, in_width, rows) = (50usize, 40usize, 16usize);
+        let w: Vec<f32> = (0..out_width * in_width).map(|_| next()).collect();
+        let x: Vec<f32> = (0..rows * in_width).map(|_| next()).collect();
+        let data = crate::tensor::f32_to_bf16(&w);
+        let shape = [out_width as i64, in_width as i64];
+        let view = TensorView {
+            dtype: DataType::BFloat16,
+            shape: &shape,
+            data: &data,
+        };
+        let mut plain = vec![0.0f32; rows * out_width];
+        CpuProducts::alone(1)
+            .multiply("w", &view, &x, &mut plain)
+            .unwrap();
+        let mut out = vec![f32::NAN; rows * out_width];
+        let mut products = CpuProducts {
+            threads: 1,
+            threshold: 0,
+            helpers: Some(Arc::new(Scoped(16))),
+        };
+        products.multiply("w", &view, &x, &mut out).unwrap();
+        assert_eq!(bits(&out), bits(&plain));
+
+        // One multiply-add less than the product has: shared. One more: not.
+        let helpers = ThreadCores::new(4);
+        for (threshold, shared) in [
+            (rows * out_width * in_width, true),
+            (rows * out_width * in_width + 1, false),
+        ] {
+            let mut products = CpuProducts {
+                threads: 1,
+                threshold,
+                helpers: Some(helpers.clone()),
+            };
+            let before = helpers.lent.lock().unwrap().len();
+            let mut out = vec![f32::NAN; rows * out_width];
+            products.multiply("w", &view, &x, &mut out).unwrap();
+            assert_eq!(bits(&out), bits(&plain));
+            assert_eq!(
+                helpers.lent.lock().unwrap().len() - before,
+                usize::from(shared)
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_that_is_told_to_stop_leaves_within_a_row() {
+        let (out_width, in_width, rows) = (40usize, 8usize, 3usize);
+        let data = vec![0u8; out_width * in_width * 4];
+        let x = vec![1.0f32; rows * in_width];
+        let mut out = vec![f32::NAN; rows * out_width];
+        let pool = Pool::new();
+        pool.with_lane(|lane| {
+            // SAFETY: the output has `rows * out_width` cells and nobody else
+            // uses it.
+            unsafe {
+                fill_in_place(
+                    &data,
+                    false,
+                    &x,
+                    in_width,
+                    out.as_mut_ptr(),
+                    out_width,
+                    (10, 5),
+                    lane,
+                )
+            };
+        });
+        assert_eq!(pool.rows(0), 5);
+        for (cell, value) in out.iter().enumerate() {
+            let written = (10..15).contains(&(cell % out_width));
+            assert_eq!(value.is_nan(), !written, "cell {cell}");
+        }
+        // Told to stop before it begins: nothing is written.
+        pool.stop_all();
+        let mut out = vec![f32::NAN; rows * out_width];
+        pool.with_lane(|lane| {
+            // SAFETY: as above.
+            unsafe {
+                fill_in_place(
+                    &data,
+                    false,
+                    &x,
+                    in_width,
+                    out.as_mut_ptr(),
+                    out_width,
+                    (0, 40),
+                    lane,
+                )
+            };
+        });
+        assert!(out.iter().all(|v| v.is_nan()));
+        assert_eq!(pool.rows(0), 5);
+    }
+
+    /// The tiny Granite's logits for the recorded prompt and answer: after the
+    /// prompt and after each token.
+    fn chat_logits(session: &mut CpuDecoderSession) -> (Vec<Vec<u32>>, Vec<u32>) {
+        let reference = reference();
+        let chat = reference.get("chat").unwrap();
+        let prompt = ids(chat.get("prompt_ids").unwrap());
+        let expected = ids(chat.get("generated_ids").unwrap());
+        let mut all = Vec::new();
+        let mut tokens = Vec::new();
+        let mut logits = session.prefill(&prompt).unwrap();
+        for _ in 0..expected.len() {
+            let best = (0..logits.len())
+                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+                .unwrap() as u32;
+            tokens.push(best);
+            all.push(bits(&logits));
+            logits = session.step(best).unwrap();
+        }
+        all.push(bits(&logits));
+        assert_eq!(tokens, expected, "not the recorded answer");
+        (all, tokens)
+    }
+
+    #[test]
+    fn tiny_granite_has_the_same_logit_bits_on_1_2_4_and_8_cores() {
+        let reference = reference();
+        let tolerance = reference.get("tolerance").unwrap().as_f64().unwrap() as f32;
+        let full = reference.get("full_pass").unwrap();
+        let tokens = ids(full.get("input_ids").unwrap());
+        let recorded: Vec<f32> = full
+            .get("logits")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap() as f32)
+            })
+            .collect();
+
+        // One core, as a session is made: no helpers, and too small for threads.
+        let mut alone = session();
+        let full_alone = alone.forward(&tokens).unwrap();
+        assert!(max_abs_diff(&full_alone, &recorded) <= tolerance);
+        alone.reset();
+        let (chat_alone, answer) = chat_logits(&mut alone);
+
+        for cores in [1usize, 2, 4, 8] {
+            let helpers = ThreadCores::new(cores);
+            // Chunks of the prompt as the kernel feeds them, and all at once.
+            for chunk in [usize::MAX, 5] {
+                let mut shared = session().with_prefill_chunk(chunk);
+                shared.set_parallel_threshold(0);
+                shared.set_helpers(Some(helpers.clone()));
+                let full_shared = shared.forward(&tokens).unwrap();
+                assert_eq!(bits(&full_shared), bits(&full_alone), "{cores} cores");
+                assert!(max_abs_diff(&full_shared, &recorded) <= tolerance);
+                shared.reset();
+                let (chat_shared, tokens_shared) = chat_logits(&mut shared);
+                assert_eq!(tokens_shared, answer);
+                assert_eq!(chat_shared, chat_alone, "{cores} cores, chunks of {chunk}");
+            }
+            let lent = helpers.lent.lock().unwrap();
+            if cores == 1 {
+                assert!(lent.is_empty());
+            } else {
+                // The comparison is not empty: products were shared, and the
+                // widest among all the cores there are.
+                assert!(lent.len() > 100, "only {} products were shared", lent.len());
+                assert_eq!(lent.iter().max(), Some(&cores));
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_row_from_another_core_shows_in_the_logits() {
+        /// Runs every part but the last one of one product.
+        struct Spoils(Arc<ThreadCores>, std::sync::atomic::AtomicUsize);
+        impl Helpers for Spoils {
+            fn cores(&self) -> usize {
+                self.0.cores()
+            }
+            fn lend(
+                &self,
+                name: &str,
+                parts: usize,
+                job: &(dyn Fn(usize, &Lane<'_>) + Sync),
+            ) -> Result<bool, DecoderError> {
+                use std::sync::atomic::Ordering::Relaxed;
+                let count = self.1.fetch_add(1, Relaxed);
+                // The fifteenth product of a prompt is the output head.
+                if count != 14 {
+                    return self.0.lend(name, parts, job);
+                }
+                assert_eq!(name, "model.embed_tokens.weight");
+                // Leave the last part out: its rows keep what was there.
+                let fewer = |part: usize, lane: &Lane<'_>| {
+                    if part + 1 < parts {
+                        job(part, lane);
+                    }
+                };
+                self.0.lend(name, parts, &fewer)
+            }
+        }
+        let mut alone = session();
+        let (chat_alone, _) = chat_logits(&mut alone);
+        let mut shared = session();
+        shared.set_parallel_threshold(0);
+        shared.set_helpers(Some(Arc::new(Spoils(
+            ThreadCores::new(4),
+            std::sync::atomic::AtomicUsize::new(0),
+        ))));
+        let reference = reference();
+        let prompt = ids(reference.get("chat").unwrap().get("prompt_ids").unwrap());
+        let logits = shared.prefill(&prompt).unwrap();
+        assert_ne!(
+            bits(&logits),
+            chat_alone[0],
+            "a missing part went unnoticed"
+        );
+    }
+
     #[test]
     fn gather_kernel_checks_indices() {
         let table = crate::tensor::f32_to_bf16(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
@@ -1651,7 +2222,7 @@ mod tests {
             input: &[f32],
             output: &mut [f32],
         ) -> Result<(), DecoderError> {
-            CpuProducts { threads: 1 }.multiply(name, weight, input, output)?;
+            CpuProducts::alone(1).multiply(name, weight, input, output)?;
             if name == self.0 {
                 output[self.1 * weight.shape[0] as usize] += 1.0;
             }
@@ -1697,7 +2268,7 @@ mod tests {
                 return Err(self.1.clone());
             }
             self.0 -= 1;
-            CpuProducts { threads: 1 }.multiply(name, weight, input, output)
+            CpuProducts::alone(1).multiply(name, weight, input, output)
         }
     }
 
