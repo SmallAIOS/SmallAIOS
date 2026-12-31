@@ -14,6 +14,10 @@ Reading the code and the sources for this plan turned up three things the owner 
 2. **NVIDIA's UEFI switches that root port off when we leave it, if it switched it on at all.** Its source says so for a device-tree boot, which is how the board boots today. So after `ExitBootServices` the chip is most likely unreachable until the root port is powered and trained again. It is also not known whether the firmware starts this port on a boot from the USB stick (its build has "quick boot" on). Whether either is true on this board, and whether it can be avoided, is the first thing to read.
 3. **The repository already has a file called `net/src/rtl8169.rs` and a network "stack", and neither works as it stands.** The driver was written for the Jetson Nano in February 2026 and never met hardware; its descriptor ring layout is wrong for the chip. The stack has packet parsers and state machines but nothing that connects a device to them, no TCP data transfer and no UDP sockets. Nothing in the tree uses the device interface.
 
+## When
+
+Decided by the owner on 2026-12-31: this change is part of release 0.4.0. Nothing of it is built before release 0.3.0 is out.
+
 ## What Changes
 
 - **Read first.** One attended visit under Linux (commands typed by the owner) for the chip version, its PCIe capabilities and how Linux drives it. One probe image that prints, before and after leaving UEFI, what the firmware set up and what is left of it. Neither writes anything to the board.
