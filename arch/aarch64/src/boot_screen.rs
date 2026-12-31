@@ -13,6 +13,7 @@
 #![cfg(all(feature = "boot-screen", target_os = "uefi"))]
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::screen::framebuffer::Service;
@@ -58,24 +59,31 @@ impl Screen {
     /// Boot services must be running, here and in every other method.
     unsafe fn open(system_table: *const SystemTable) -> Result<Self, Failure> {
         let bs: &BootServices = unsafe { &*(*system_table).boot_services };
-        let mut found: *mut c_void = core::ptr::null_mut();
+        // None is the null pointer, so UEFI can fill this in.
+        let mut found: Option<NonNull<c_void>> = None;
         // The console's own graphics output comes first: it stands for all
         // screens the firmware uses.
         let console = unsafe { (*system_table).console_out_handle };
         let mut status = crate::uefi::Status(usize::MAX);
         if !console.0.is_null() {
-            status = unsafe { (bs.handle_protocol)(console, &GRAPHICS_OUTPUT_GUID, &mut found) };
-        }
-        if !status.is_success() || found.is_null() {
-            found = core::ptr::null_mut();
             status = unsafe {
-                (bs.locate_protocol)(&GRAPHICS_OUTPUT_GUID, core::ptr::null(), &mut found)
+                (bs.handle_protocol)(console, &GRAPHICS_OUTPUT_GUID, (&raw mut found).cast())
             };
         }
-        if !status.is_success() || found.is_null() {
-            return Err(Failure::NoService);
+        if !status.is_success() || found.is_none() {
+            found = None;
+            status = unsafe {
+                (bs.locate_protocol)(
+                    &GRAPHICS_OUTPUT_GUID,
+                    core::ptr::null(),
+                    (&raw mut found).cast(),
+                )
+            };
         }
-        let service = found as *mut GraphicsOutput;
+        let Some(found) = found.filter(|_| status.is_success()) else {
+            return Err(Failure::NoService);
+        };
+        let service = found.cast::<GraphicsOutput>().as_ptr();
         let mode = unsafe { (*service).mode };
         if mode.is_null() || unsafe { (*mode).info }.is_null() {
             return Err(Failure::NoService);
@@ -238,9 +246,10 @@ fn size(width: u32, height: u32) {
 /// TEST BUILDS ON QEMU ONLY: failures the firmware there does not have.
 #[cfg(feature = "cooling-test")]
 mod test {
-    use super::{c_void, interrupts, read_cntfrq, Failure, SystemTable, SHOWN};
+    use super::{interrupts, read_cntfrq, Failure, SystemTable, SHOWN};
     use crate::cooling_test::has;
     use crate::uefi::{Guid, Status};
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use smallaios_kernel::screen::framebuffer::PAGE;
 
@@ -300,12 +309,13 @@ mod test {
         }
         let bytes = u64::from(service.pixels_per_line) * 4 * u64::from(service.height);
         let middle = service.base + bytes / 2 / PAGE * PAGE;
-        let mut cpu: *mut c_void = core::ptr::null_mut();
+        let mut cpu: Option<NonNull<CpuArch>> = None;
         unsafe {
             let bs = &*(*system_table).boot_services;
-            let found = (bs.locate_protocol)(&CPU_ARCH_GUID, core::ptr::null(), &mut cpu);
-            assert!(found.is_success() && !cpu.is_null());
-            let cpu = cpu as *mut CpuArch;
+            let found =
+                (bs.locate_protocol)(&CPU_ARCH_GUID, core::ptr::null(), (&raw mut cpu).cast());
+            assert!(found.is_success());
+            let cpu = cpu.expect("no CPU service").as_ptr();
             let set = (*cpu).set_memory_attributes;
             let all = set(cpu, service.base, bytes.next_multiple_of(PAGE), NOT_CACHED);
             assert!(all.is_success());
