@@ -1,0 +1,81 @@
+{
+ "format": 1,
+ "refusals": [],
+ "report": {
+  "cpu": {
+   "khz": [
+    1420800,
+    1420800,
+    1420800,
+    1420800,
+    729600,
+    729600,
+    729600,
+    729600
+   ],
+   "khz_max": 1984000,
+   "online": 4
+  },
+  "disk_free_gb": 17.5,
+  "gpu": {
+   "hz": 306000000,
+   "hz_max": 612000000,
+   "hz_min": 306000000,
+   "load_per_mille": 0,
+   "units_in_use": 2,
+   "units_off_mask": 252
+  },
+  "images": {
+   "llama.cpp-b8708": "missing: the image is not on the board: ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b. The script fetches nothing; the owner may run `docker pull ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b`",
+   "vllm-0.19.0": "missing: the image is not on the board: ghcr.io/nvidia-ai-iot/vllm@sha256:817f0f940d2d9c9067d861d2118d7bf58c40873598f0c35e19c8516269ebc4bd. The script fetches nothing; the owner may run `docker pull ghcr.io/nvidia-ai-iot/vllm@sha256:817f0f940d2d9c9067d861d2118d7bf58c40873598f0c35e19c8516269ebc4bd`"
+  },
+  "input_milliamp": 1016,
+  "input_millivolt": 5064,
+  "l4t": "36.4.7",
+  "memory_free_mb": 13123,
+  "memory_mhz": "not measured",
+  "memory_mhz_why": "the logger's file has no memory rate (was the logger started with sudo?)",
+  "power_mode": "15W",
+  "power_mode_read_from": {
+   "nvpmodel -q": "15W",
+   "status file": "15W"
+  },
+  "power_modes": [
+   "MAXN",
+   "10W",
+   "15W",
+   "25W"
+  ],
+  "runtime": {
+   "nvidia": true,
+   "version": "29.4.2"
+  },
+  "temperature_c": {
+   "cpu-thermal": 48.062,
+   "cv0-thermal": 46.906,
+   "cv1-thermal": 47.531,
+   "cv2-thermal": 46.062,
+   "gpu-thermal": 45.593,
+   "soc0-thermal": 48.5,
+   "soc1-thermal": 49.718,
+   "soc2-thermal": 47.218,
+   "tj-thermal": 49.343
+  },
+  "throttle": {
+   "cooling cooling_device0 cpufreq-cpu0": 0,
+   "cooling cooling_device1 devfreq-17000000.gpu": 0,
+   "cooling cooling_device10 soc2-throttle-alert": 0,
+   "cooling cooling_device11 hot-surface-alert": 0,
+   "cooling cooling_device3 cpu-throttle-alert": 0,
+   "cooling cooling_device4 gpu-throttle-alert": 0,
+   "cooling cooling_device5 cv0-throttle-alert": 0,
+   "cooling cooling_device6 cv1-throttle-alert": 0,
+   "cooling cooling_device7 cv2-throttle-alert": 0,
+   "cooling cooling_device8 soc0-throttle-alert": 0,
+   "cooling cooling_device9 soc1-throttle-alert": 0,
+   "oc1_event_cnt": 0,
+   "oc2_event_cnt": 0,
+   "oc3_event_cnt": 0
+  }
+ }
+}

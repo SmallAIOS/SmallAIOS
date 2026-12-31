@@ -1364,6 +1364,26 @@ def show(report, indent="  "):
             print("{}{}: {}".format(indent, key, NOT_MEASURED if value is None else value))
 
 
+NO_COPIES = re.compile(r"all rights reserved|strictly prohibited|proprietary", re.I)
+EXTRACT = ("# Extract of {}. The file's notice forbids copies, so only the lines that\n"
+           "# llm_hosts.py reads are kept: the modes' numbers and names, and the default.\n")
+
+
+def text_for_record(path, text, files):
+    """What `check --record` may keep of a system file. None: nothing.
+
+    A record is made to be committed. A file whose notice forbids copies is
+    not kept; of the list of power modes the lines that this script reads
+    are, which are names and numbers and none of the file's own text.
+    """
+    if not NO_COPIES.search(text):
+        return text
+    if path != files["power_modes"]:
+        return None
+    lines = re.findall(r"^<\s*(?:POWER_MODEL\s+ID=\d+\s+NAME=[^\s>]+|PM_CONFIG\s+DEFAULT=\d+)\s*>[ \t]*$", text, re.M)
+    return EXTRACT.format(path) + "".join(line.rstrip() + "\n" for line in lines)
+
+
 def cmd_check(args, config):
     board = Board()
     report, refusals = board_report(board, config, args.logger)
@@ -1393,6 +1413,10 @@ def cmd_check(args, config):
         for path, text in sorted(board.seen.items()):
             if private_parts(text):
                 print("  not recorded, it may name the machine: {}".format(path))
+                continue
+            text = text_for_record(path, text, config["system_files"])
+            if text is None:
+                print("  not recorded, its notice forbids copies: {}".format(path))
                 continue
             target = os.path.normpath(os.path.join(folder, "files", path.lstrip("/")))
             if os.path.commonpath([os.path.join(folder, "files"), target]) != os.path.join(folder, "files"):
