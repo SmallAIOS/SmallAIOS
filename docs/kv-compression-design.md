@@ -1,6 +1,6 @@
 # KV Cache Compression Design
 
-**Status:** Planning — tracked by OpenSpec change `kv-cache-quantization-v1`.
+**Status:** Library only. `onnx-rt/src/kv_compression.rs` implements the parts; no attention operator uses them yet. The OpenSpec change `kv-cache-quantization-v1` was archived on 2026-04-28.
 **Owners:** ONNX runtime team.
 **Depends on:** `generative-llm-v1` (Phase 2 sub-graph executor, real i8 GEMM), `microsoft-fused-ops-v1` (GroupQueryAttention with KV-cache lifecycle).
 **Related issue:** [#92 — memory-hierarchy KV offload](https://github.com/SmallAIOS/SmallAIOS/issues/92).
@@ -103,10 +103,12 @@ where `U_k ∈ R^(T × k)`, `S_k ∈ R^(k × k)`, `V_k^T ∈ R^(k × D)`. The st
 
 ## 4. Data flow overview
 
+The box "GQA kernel" is planned: the attention operator does not call this cache yet. The other boxes and the method names are those of `onnx-rt/src/kv_compression.rs`.
+
 ```
-+--------------+      write_block      +-------------------+
++--------------+        write_kv        +-------------------+
 | GQA kernel   |----------------------->|  PolarQuantizer   |
-| (per token)  |    (k_new, v_new)      |  rotate, quantize |
+| (per token)  |        (k, v)          |  rotate, quantize |
 +--------------+                        +-------------------+
        |                                          |
        |                                          v
@@ -121,17 +123,15 @@ where `U_k ∈ R^(T × k)`, `S_k ∈ R^(k × k)`, `V_k^T ∈ R^(k × D)`. The st
        |                                 |  U_S, Vt          |
        |                                 +-------------------+
        |
-       |    attention_logits(q)
-       |    weighted_value_sum(w)
+       |    read_k, read_v
        v
 +--------------+                        +-------------------+
 | GQA kernel   |<-----------------------|  CompressedKVCache|
-| (read path)  |    (f16 results)       |  fast-path inner  |
-+--------------+                        |  product          |
-                                        +-------------------+
+| (read path)  |    (f32 results)       |  decompress rows  |
++--------------+                        +-------------------+
 ```
 
-The GQA kernel calls `write_block` on every new token row and calls the fast-path methods (`attention_logits`, `weighted_value_sum`) on every query. It never sees the rotated, quantized, or low-rank representation directly.
+The attention operator is meant to call `write_kv` for every new token row and `read_k` and `read_v` for every query. It never sees the rotated, quantized, or low-rank representation directly.
 
 ## 5. Memory layout of `CompressedKVCache`
 
@@ -301,6 +301,8 @@ where `SMALLAIOS_KV_ROTATION_SALT` is a fixed 256-bit project constant. The seed
 The salt exists so that the rotation is distinct from the identity `BLAKE3(model_bytes)` value, which might be used for other purposes (e.g., cache keying).
 
 ## 9. GroupQueryAttention read path
+
+Planned. `write_block`, `attention_logits` and `weighted_value_sum` in sections 9 to 12 are names from the plan. The code has `write_kv`, `read_k` and `read_v`, which return whole rows as f32.
 
 On each decode step the GQA kernel:
 

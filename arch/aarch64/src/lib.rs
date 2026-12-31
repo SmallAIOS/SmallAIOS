@@ -21,9 +21,10 @@
 #[cfg(target_os = "none")]
 pub mod boot;
 pub mod console;
-// Exception vectors, bare metal only: the Tegra234 UEFI application runs
-// with UEFI's own vector table installed.
-#[cfg(target_os = "none")]
+pub mod el2;
+// Exception vectors. In the UEFI builds they are installed only after the
+// kernel has left UEFI.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod exceptions;
 #[cfg(feature = "tegra-x1")]
 pub mod fb_console;
@@ -33,7 +34,7 @@ pub mod gicv2;
 pub mod gicv3;
 pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
-#[cfg(all(feature = "irq-selftest", target_os = "none"))]
+#[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
 pub mod paging;
 pub mod platform;
@@ -41,8 +42,9 @@ pub mod platform;
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
 pub mod syscall;
-/// Timer interrupt and idle-loop heartbeat (QEMU `virt`, bare metal).
-#[cfg(all(feature = "qemu-virt", target_os = "none"))]
+/// Timer interrupt and idle-loop heartbeat (QEMU `virt` on bare metal, and
+/// the UEFI builds).
+#[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
 pub mod tick;
 pub mod uart;
 #[cfg(feature = "fs-block-virtio")]
@@ -62,14 +64,21 @@ pub mod tegra_pcie;
 pub mod tegra_sor;
 
 // UEFI boot path for Tegra234. The types module compiles for any target as
-// long as `tegra234` is on (lets host tests reach the GUID parsing code);
+// long as `uefi` is on (lets host tests reach the GUID parsing code);
 // `boot_uefi::efi_main` uses `extern "efiapi"` which is portable.
-#[cfg(feature = "tegra234")]
+#[cfg(feature = "uefi")]
 pub mod boot_uefi;
 #[cfg(feature = "tegra234")]
 pub mod tegra234_uart;
-#[cfg(feature = "tegra234")]
+#[cfg(feature = "uefi")]
 pub mod uefi;
+/// The move from UEFI's EL2 to our EL1.
+#[cfg(all(feature = "uefi", target_os = "uefi"))]
+pub mod uefi_el1;
+
+/// Kept free at the start of the first memory region, for the kernel image,
+/// stack and BSS on bare metal.
+const HEAP_OFFSET: usize = 16 * 1024 * 1024;
 
 /// Kernel entry point called from assembly boot code.
 ///
@@ -115,30 +124,19 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     uart::put_dec((current_el >> 2) & 0x3);
     uart::puts("\n");
 
-    // Bare metal: say which EL the firmware handed over at, and install
-    // the exception vectors before anything else can fault. From here on
-    // a fault prints an `[exc] FATAL` line instead of hanging silently.
-    #[cfg(target_os = "none")]
-    #[cfg_attr(not(feature = "qemu-virt"), allow(unused_variables))]
+    // Say which EL the firmware handed over at, and install the exception
+    // vectors before anything else can fault. From here on a fault prints
+    // an `[exc] FATAL` line instead of hanging silently.
+    #[cfg(any(target_os = "none", target_os = "uefi"))]
+    #[cfg_attr(
+        not(any(feature = "qemu-virt", target_os = "uefi")),
+        allow(unused_variables)
+    )]
     let vectors_installed = {
         uart::puts("[boot] Entered at EL");
-        uart::put_dec(boot::BOOT_ENTRY_EL.load(core::sync::atomic::Ordering::Relaxed));
+        uart::put_dec(el2::BOOT_ENTRY_EL.load(core::sync::atomic::Ordering::Relaxed));
         uart::puts("\n");
-        // SAFETY: early boot, interrupts still masked.
-        match unsafe { exceptions::install() } {
-            Ok(table) => {
-                uart::puts("[boot] Exception vectors at 0x");
-                uart::put_hex(table);
-                uart::puts("\n");
-                true
-            }
-            Err(e) => {
-                uart::puts("[boot] WARN: exception vectors not installed: ");
-                uart::puts(e.name());
-                uart::puts("\n");
-                false
-            }
-        }
+        install_vectors()
     };
 
     uart::puts("[boot] DTB address: 0x");
@@ -165,7 +163,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     //
     // For qemu-virt and tegra-x1 we still use the existing DTB parser
     // — those firmwares populate `/memory@…` normally.
-    #[cfg(feature = "tegra234")]
+    #[cfg(feature = "uefi")]
     {
         let count = boot_uefi::efi_memory_region_count();
         for i in 0..count {
@@ -181,7 +179,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // QEMU passes no device tree pointer (x0 = 0) when it loads the kernel
     // as an ELF. Reading address 0 as a device tree is not valid, and in a
     // debug build the null-pointer check there panics.
-    #[cfg(not(feature = "tegra234"))]
+    #[cfg(not(feature = "uefi"))]
     if dtb_addr != 0 {
         unsafe {
             smallaios_kernel::mem::phys::parse_dtb(dtb_addr as usize, &mut phys_map);
@@ -202,8 +200,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     if let Some(region) = phys_map.usable_regions().next() {
         let base = region.base.as_usize();
         let size = region.size;
-        // Skip first 16 MiB for kernel image/stack/BSS
-        let heap_offset = 16 * 1024 * 1024;
+        let heap_offset = HEAP_OFFSET;
         if size > heap_offset {
             unsafe {
                 smallaios_kernel::mem::global::global_allocator().init(
@@ -225,7 +222,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     uart::puts("\n[boot] Stage 3: Interrupt controller\n");
     #[cfg(feature = "qemu-virt")]
     uart::puts("[irq]  QEMU virt: expecting a GICv3\n");
-    #[cfg(all(feature = "qemu-virt", target_os = "none"))]
+    #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
     let tick_running = if vectors_installed {
         // SAFETY: boot CPU, once, with the exception vectors installed.
         unsafe { tick::start() }
@@ -243,8 +240,6 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("\n");
         uart::puts("[irq]  Interrupts stay off: no GICv2 interrupt path yet\n");
     }
-    #[cfg(all(feature = "tegra234", not(target_os = "none")))]
-    uart::puts("[irq]  Interrupts stay off: UEFI still owns the exception vectors\n");
     #[cfg(all(feature = "tegra234", target_os = "none"))]
     uart::puts("[irq]  Interrupts stay off: the tick is not wired up for Tegra234 yet\n");
 
@@ -388,7 +383,15 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     console::puts("========================================\n");
     console::puts("\n");
 
-    #[cfg(all(feature = "qemu-virt", target_os = "none"))]
+    // A console that lost output looks like a kernel that skipped steps.
+    #[cfg(feature = "tegra234")]
+    if tegra234_uart::dropped() > 0 {
+        uart::puts("[uart] Bytes lost so far: ");
+        uart::put_dec(tegra234_uart::dropped() as u64);
+        uart::puts("\n");
+    }
+
+    #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
     if tick_running {
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
@@ -397,6 +400,47 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     }
 
     halt_loop();
+}
+
+/// Install the exception vectors and say so. Returns whether they are ours.
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+fn install_vectors() -> bool {
+    // While UEFI is running, its vectors serve its own timer interrupt.
+    #[cfg(target_os = "uefi")]
+    if !boot_uefi::boot_services_exited() {
+        uart::puts("[boot] Exception vectors: left to UEFI, which is still running\n");
+        return false;
+    }
+    // SAFETY: early boot, interrupts still masked.
+    match unsafe { exceptions::install() } {
+        Ok(table) => {
+            uart::puts("[boot] Exception vectors at 0x");
+            uart::put_hex(table);
+            uart::puts("\n");
+        }
+        Err(e) => {
+            uart::puts("[boot] WARN: exception vectors not installed: ");
+            uart::puts(e.name());
+            uart::puts("\n");
+            return false;
+        }
+    }
+    // Use them once while nothing depends on them yet.
+    #[cfg(target_os = "uefi")]
+    {
+        uart::puts("[boot] Exception vectors: system call and back ... ");
+        uart::flush();
+        // SAFETY: installed just above.
+        let answer = unsafe { exceptions::svc_round_trip() };
+        if answer != smallaios_kernel::syscall::SyscallError::NoSys.as_i64() {
+            uart::puts("WRONG ANSWER 0x");
+            uart::put_hex(answer as u64);
+            uart::puts("\n");
+            return false;
+        }
+        uart::puts("ok\n");
+    }
+    true
 }
 
 /// Halt the CPU using WFI (Wait For Interrupt).

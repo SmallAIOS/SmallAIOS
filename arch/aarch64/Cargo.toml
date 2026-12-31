@@ -25,6 +25,13 @@ name = "smallaios-uefi"
 path = "src/main_uefi.rs"
 required-features = ["tegra234"]
 
+# The same boot path on QEMU's `virt` machine, for CI. Test builds only:
+# see the file. Never copied to a USB stick.
+[[bin]]
+name = "smallaios-uefi-virt-test"
+path = "src/main_uefi_virt_test.rs"
+required-features = ["uefi-virt-test"]
+
 [features]
 default = ["qemu-virt"]
 qemu-virt = []
@@ -41,7 +48,11 @@ tegra-x1 = ["smallaios-onnx-rt", "smallaios-arch-nvidia"]
 # Phase 2 modules (boot_uefi, tegra234_uart, gicv3) added by subsequent
 # sub-PRs of `unikernel-orin-bringup-v1`. Distinct from `arch/nvidia`'s
 # `tegra-orin` (Orin userspace CUDA) by design.
-tegra234 = []
+tegra234 = ["uefi"]
+# The UEFI entry path. Not useful alone: it needs a platform.
+uefi = []
+# QEMU `virt` booted through UEFI. Exists to test the Tegra234 path.
+uefi-virt-test = ["qemu-virt", "uefi"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

@@ -21,6 +21,13 @@
 //! 2. **Sign**: Using secret_key + message, produce signature
 //! 3. **Verify**: Using public_key + message + signature, verify authenticity
 //!
+//! # Validation status
+//!
+//! **Not yet checked against official test vectors** (NIST ACVP). The tests
+//! are round trips and internal checks, which do not prove that this code
+//! works with other implementations. This parameter set is also below
+//! CNSA 2.0, which asks for ML-DSA-87.
+//!
 //! # Security
 //!
 //! ML-DSA-65 provides EUF-CMA (Existential Unforgeability under Chosen Message

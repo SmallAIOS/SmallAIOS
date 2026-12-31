@@ -21,6 +21,13 @@
 //! 1. **KeyGen**: Generate (public_key, secret_key) pair
 //! 2. **Encaps**: Using public_key, produce (ciphertext, shared_secret)
 //! 3. **Decaps**: Using secret_key + ciphertext, recover shared_secret
+//!
+//! # Validation status
+//!
+//! **Not yet checked against official test vectors** (NIST ACVP). The tests
+//! are round trips and internal checks, which do not prove that this code
+//! works with other implementations. This parameter set is also below
+//! CNSA 2.0, which asks for ML-KEM-1024.
 
 #![allow(unused)]
 // Crypto code uses indexed loops for audit clarity and to match reference implementations.

@@ -3,6 +3,9 @@
 > **Status:** Living roadmap. Last revised 2026-05-10. Authoritative for the
 > 15 advanced-feature proposals drafted in batches 1–4 alongside the 22
 > currently active OpenSpec changes. Re-revise after each quarterly review.
+> The dependency graph and the state of finished changes were corrected on
+> 2026-12-30. The dates for 2026 in this document are the plan of May 2026;
+> they have passed, and new dates are not set.
 >
 > **Audience:** This document serves two readers. Engineering teams should
 > read it as a build sequence with concrete acceptance criteria.
@@ -46,15 +49,17 @@ What we have right now, on `origin/develop`:
   `unikernel-orin-bringup-v1` is **done** (1.1–1.8 checked).
 - **Unikernel UEFI USB boot:** Phase 2 of `unikernel-orin-bringup-v1` is
   ~55% done. UEFI entry, DTB discovery via `EFI_DTB_TABLE_GUID`, and
-  banner-via-`con_out` are landed. **Open blocker:** Tegra Combined UART
-  (TCU) post-`ExitBootServices` access faults (SError EC=0x2F / sync
-  translation fault) — we don't yet have the NVIDIA-side privileged
-  path. This blocker is on the critical path of every Q4 2026
-  Orin-unikernel item below.
-- **Formal verification scaffolding:** 25 TLA+ models (22 in CI),
-  6 SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
+  banner-via-`con_out` are landed. The post-`ExitBootServices` serial
+  console, long the open blocker, was resolved on 2026-12-27: the driver
+  had been using the SPE's UART address instead of the CPU's mailbox.
+  The timer tick at EL1 followed on the same day (2.15). Left: a run of ten
+  minutes or more (2.16).
+- **Formal verification scaffolding:** CI runs <!--count:tla-models-->23<!--/count--> TLA+ models and
+  <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
-- **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is default. No NIST
+- **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of
+  the `security` crate, but only the outbound TLS client can use ML-KEM-768,
+  and QUIC in `net` uses stand-in cryptography. No NIST
   KAT gate yet, no differential fuzz vs `pqcrypto-{kyber,dilithium}` —
   also tracked under `formal-proving-and-redteam-v1` Phase 2.
 - **22 active OpenSpec changes:** see Proposal Inventory below.
@@ -116,7 +121,7 @@ here — they ride on their own cadence.
 |---|---|---|---|---|
 | `tegra-smmu-isolation-v1` | 1 | Draft | 6–8 weeks | `unikernel-orin-bringup-v1` Phase 2 complete, GPU access from kernel mode |
 | `aarch64-mte-pac-hardening-v1` | 1 | Draft | 4–6 weeks | `unikernel-orin-bringup-v1` Phase 2 complete; A78AE MTE confirmed in EL1 |
-| `spec-exec-mitigations-v1` | 1 | Draft | 3–4 weeks | None (cross-arch) |
+| `spec-exec-mitigations-v1` | 1 | Done, archived 2026-05-16 | 3–4 weeks | None (cross-arch) |
 | `ecc-scrubbing-v1` | 1 | Draft | 4–5 weeks | Hardware: Orin Industrial (ECC LPDDR5) OR datacenter ECC DIMMs |
 | `cheri-capability-v1` | 1 | Draft | 8–12 weeks (research-grade) | Morello board — see Open Questions |
 
@@ -149,12 +154,12 @@ here — they ride on their own cadence.
 
 | Name | Tier | Progress | Roadmap role |
 |---|---|---|---|
-| `unikernel-orin-bringup-v1` | 0 | 21/38 | **Critical-path.** Phase 2 TCU-post-EBS blocker gates almost everything ARM |
-| `embedded-overlay-v1` | 0 | Phase 5 landed (PR #185) | Provides ML-DSA-65 model integrity policy that `boot-root-of-trust-v1` extends to the kernel binary |
-| `embedded-filesystem-v1` | 0 | 0/131 | A/B boot infrastructure that `remote-update-v1` and `boot-root-of-trust-v1` chain through |
-| `embedded-flash-fs-v1` | 0 | 0/71 | Raw-flash littlefs for MCU/FPGA targets; `cheri-capability-v1` and `fpga-*` reach further into that surface |
+| `unikernel-orin-bringup-v1` | 0 | In progress | **Critical-path.** Phase 2 gates almost everything ARM; its serial blocker was resolved on 2026-12-27 |
+| `embedded-overlay-v1` | 0 | Done, archived 2026-05-10 | Provides ML-DSA-65 model integrity policy that `boot-root-of-trust-v1` extends to the kernel binary |
+| `embedded-filesystem-v1` | 0 | Done, archived 2026-05-10 | A/B boot infrastructure that `remote-update-v1` and `boot-root-of-trust-v1` chain through |
+| `embedded-flash-fs-v1` | 0 | In progress | Raw-flash littlefs for MCU/FPGA targets; `cheri-capability-v1` and `fpga-*` reach further into that surface |
 | `formal-proving-and-redteam-v1` | 4 | 0/119 | **Foundation for the DAL A claim map.** Phase 1 Lean-in-CI must land before any of the new tier-0/1 proposals can claim formal evidence |
-| `management-login-v1` | 0 | 0/121 | Provides the auth surface that `remote-attestation-v1` quote-verification rides through |
+| `management-login-v1` | 0 | Done, archived 2026-05-10 | Provides the auth surface that `remote-attestation-v1` quote-verification rides through |
 | `remote-update-v1` | 0 | drafted | A/B rollback + ML-DSA-65 in-field updates; `boot-root-of-trust-v1` extends the measurement chain to updates |
 | `automotive-bus-management-v1` | 4 | drafted | UDS-over-ISO-TP; `tsn-integration-v1` is its Ethernet sibling — sequence together |
 | `fpga-accelerator-hal-v1` | — | 0/53 | Foundation for `fpga-dpu-backend-v1`, `fpga-custom-npu-v1`, `fpga-manager-v1` — independent of the 15-new track |
@@ -170,61 +175,47 @@ Not roadmapped here (independent cadence): `llm-api-translation-v1`,
 
 ## Dependency Graph
 
-ASCII below. Read top-to-bottom as time; arrows mean "blocks". Items
-side-by-side parallelize. Existing active changes are in `[brackets]`;
-new proposals are bare.
+ASCII below, redrawn on 2026-12-30. Read top to bottom as order, not as dates.
+Arrows mean "blocks". Items side by side can run in parallel. Every name is an
+open change in `openspec/changes/`; finished changes are left out. Their
+progress is in each `tasks.md`. Brackets mean that work has started.
 
 ```
-                                    Q3 2026
-                                       │
-        ┌──────────────────────────────┼──────────────────────────────────┐
-        │                              │                                  │
-[unikernel-orin-bringup-v1]    [formal-proving-and-redteam-v1]    spec-exec-mitigations-v1
-   Phase 2 TCU post-EBS              Phase 1 (Lean-CI, SMT,             (cross-arch,
-   (current blocker)                  TLA+ delegation)                   independent)
-        │                              │
-        │ unblocks ARM kernel-mode     │ unblocks DAL A claim format
-        ▼                              ▼
-                                    Q4 2026
-        │                              │
-        ├──────────────────┬───────────┴─────────────┬───────────────────┐
-        ▼                  ▼                         ▼                   ▼
-boot-root-of-trust-v1   op-tee-bridge-v1     aarch64-mte-pac-      ecc-scrubbing-v1
-(x86 Phase 1: TPM2)     (ARM SMC dispatch +  hardening-v1          (independent, but
-                         OP-TEE pseudo-TA)   (needs Phase 2 EL1)    ECC DIMM/Orin Ind.)
-        │                  │                         │
-        │ both feed remote-attestation              │
-        └─────────┬────────┘                         │
-                  ▼                                  │
-                                    Q1 2027
-        ┌─────────────────────┐                      │
-        ▼                     ▼                      ▼
-remote-attestation-v1   tegra-smmu-isolation-v1   deterministic-scheduling-v1
-(consumes RoT quotes)   (needs Orin EL1 kernel +  (independent — TLA+ +
-                         SMMU programming via       OperatorBudget rigor)
-                         GIC/SMC path)
-        │                     │                      │
-        │ both feed CC story  │ unblocks GPU isolation
-        ▼                     ▼                      │
-                                    Q2 2027
-        ┌──────────────────────────────────────┐    │
-        ▼                                      ▼    │
-confidential-compute-v1                  watchdog-lockstep-v1
-  ├─ x86 SEV-SNP / TDX (requires hw)    (Orin Industrial Cortex-R52F
-  └─ ARM CCA (requires Neoverse N3/V4    safety island OR Zynq R5F
-     silicon, TBD shipment date)         lockstep pair)
-        │
-        ├─────────────┬─────────────┬──────────────┐
-        ▼             ▼             ▼              ▼
-                                    Q3 2027+
-numa-aware-     persistent-     gpu-mig-       tsn-integration-v1
-tensor-alloc-v1 memory-v1       partitioning-  (rides on
-                                v1             network-management-v1)
-                                (A100/H100/
-                                 B200 only)
+ ORIN AND LANGUAGE MODELS                  EVIDENCE AND x86
 
-   Far future / research:
-   cheri-capability-v1 — Morello-only until production CHERI ARM ships
+ [unikernel-orin-bringup-v1]               formal-proving-and-redteam-v1
+   on develop: EL1 and timer tick            Lean in CI, SMT, TLA+
+   left: a run of ten minutes                (evidence for all safety claims)
+           |                               deterministic-scheduling-v1
+           |                                 --> watchdog-lockstep-v1
+           |
+           +------------------------+      boot-root-of-trust-v1
+           v                        v      (x86, TPM2)
+ [orin-baremetal-llm-cpu-v1]   op-tee-bridge-v1       |
+   (in progress, not merged)   (ARM trust)            |
+           |                        |                 |
+           v                        +--------+--------+
+ [orin-ga10b-compute-v1]                     v
+   (in progress, not merged)       remote-attestation-v1
+           |                                 |
+           v                                 v
+ tegra-smmu-isolation-v1           confidential-compute-v1
+ (bounds the GPU's memory)         (SEV-SNP, TDX; CCA later)
+
+ LANGUAGE MODEL MILESTONES
+ M0 Granite in the container, CPU     shown 2026-12-20
+  --> M1 llm-operator-contract-v1    (kernels, quantized weights)
+  --> M2 orin-baremetal-llm-cpu-v1   (pull request #296)
+  --> M3 orin-ga10b-compute-v1       (pull requests #297 to #301)
+ The pull requests for M2 and M3 are open before M1 is merged.
+
+ ALSO AFTER EL1 ON THE ORIN        NEEDS OTHER HARDWARE
+   aarch64-mte-pac-hardening-v1      ecc-scrubbing-v1, watchdog-lockstep-v1
+                                     numa-aware-tensor-alloc-v1
+                                     persistent-memory-v1
+                                     gpu-mig-partitioning-v1
+                                     tsn-integration-v1
+                                     cheri-capability-v1 (research)
 ```
 
 The two parallel critical paths through the diagram:
@@ -241,28 +232,16 @@ sequencing decision is what keeps the team from forking the codebase.
 
 ## Critical Path Analysis
 
-The single highest-leverage unblock is **`unikernel-orin-bringup-v1`
-Phase 2 task 2.10/2.11** — the TCU post-`ExitBootServices` UART access
-that currently faults with SError EC=0x2F / sync translation fault.
-Until that is resolved, every kernel-mode ARM feature
-(`aarch64-mte-pac-hardening-v1`, `tegra-smmu-isolation-v1`,
-`op-tee-bridge-v1`, `watchdog-lockstep-v1` on the Orin Cortex-R52F)
-is gated by interim `con_out`-routed output that doesn't survive EBS.
-The likely resolution paths, in order of cost:
+**Resolved 2026-12-27.** The single highest-leverage unblock was
+`unikernel-orin-bringup-v1` tasks 2.10/2.11, serial output after
+`ExitBootServices`. It needed neither an SMC into TF-A nor our own page
+tables: the driver was writing to `0x0C28_0000`, the physical UART owned by
+the SPE, instead of the TCU mailbox at `0x0C16_8000`.
 
-1. **SMC into TF-A vendor namespace** — cheapest if NVIDIA exposes a
-   TCU-print SMC in their reference TF-A. 1–2 weeks to discover and
-   wire up.
-2. **DTB parse + our own page tables + TCU MMIO map** — full solution.
-   3–4 weeks. Path generalizes to every other Tegra234 MMIO peripheral.
-3. **Status-quo: keep `con_out` until EBS deferred indefinitely** —
-   not viable; UEFI services aren't allowed to persist into a DAL A
-   kernel. Rule it out.
-
-Phase 2 sub-PR 2e.1 (or whatever the follow-up labels it) is the gate
-on which Q4 2026's ARM critical path hinges. **Recommend dedicating one
-engineer to it for Q3 2026** without parallelizing onto adjacent
-proposals.
+The gate on the kernel-mode ARM features (`aarch64-mte-pac-hardening-v1`,
+`tegra-smmu-isolation-v1`, `op-tee-bridge-v1`, `watchdog-lockstep-v1`) is
+now down to task 2.16. EL1, our own exception vectors and the timer tick run
+on Orin hardware (2.15, 2026-12-27); a run of ten minutes or more is left.
 
 Items that **can** parallelize Q3:
 
@@ -335,7 +314,8 @@ that doesn't double-back.
 
 **Targets:**
 
-- **Unblock TCU post-ExitBootServices on Tegra234.** Complete
+- **Unblock TCU post-ExitBootServices on Tegra234** (done
+  2026-12-27; a run of ten minutes or more remains). Complete
   `unikernel-orin-bringup-v1` Phase 2 sub-PR 2e.1 + 2f (GICv3 + timer
   + minimal interrupt dispatch on real Orin hardware). **One engineer,
   full-time.** Acceptance: kernel banner from a kernel-side

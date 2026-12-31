@@ -539,9 +539,9 @@ jobs:
   # entry regressions even without a self-hosted Jetson runner.
   #
   # `continue-on-error: true` keeps this advisory while Phase 2 is still
-  # in interim mode (`efi_main` skips ExitBootServices; the kernel-side
-  # post-EBS UART driver is a follow-up sub-PR). Once that lands and the
-  # whole boot path is "real," promote this to a gate by removing
+  # being brought up: the kernel exits UEFI and has its own serial console,
+  # but still has no timer tick on hardware (task 2.16). Once the whole
+  # boot path is "real," promote this to a gate by removing
   # `continue-on-error` and adding the job to `change-gates.needs`.
   #
   # Notes:
@@ -599,13 +599,13 @@ jobs:
   # regressions in CI without a self-hosted Jetson runner — the on-J4012
   # boot is task 2.16 (a later on-hardware sub-PR).
   #
-  # Why this is meaningful even though the kernel is interim-mode:
+  # Why this is meaningful although QEMU virt is not a Tegra234 (so the
+  # kernel stays on the UEFI console here and does not exit UEFI):
   # `efi_main` prints "Hello, world from SmallAIOS on Tegra234" via UEFI
   # `con_out` *before* DTB lookup / GetMemoryMap / ExitBootServices and
   # before any Tegra234 MMIO. OVMF routes con_out to the serial line, so
   # the assertion exercises firmware → PE loader → our `efi_main`
-  # independent of the firewalled-MMIO post-EBS quirks that gate
-  # real-hardware output (tasks 2.10/2.11).
+  # independent of the Tegra234 serial mailbox.
   #
   # Design decisions resolved for this sub-PR (the task left these open):
   #   - OVMF source: the `qemu-efi-aarch64` Ubuntu package (AAVMF) —
@@ -619,9 +619,9 @@ jobs:
   #     silicon-agnostic and a76 is the newest core reliably supported
   #     across the QEMU TCG versions on `ubuntu-latest`.
   #
-  # `continue-on-error: true` keeps this advisory while Phase 2 is in
-  # interim mode. Promote to a gate (remove continue-on-error + add to
-  # `change-gates.needs`) once the post-EBS UART lands and the whole
+  # `continue-on-error: true` keeps this advisory while Phase 2 is
+  # being brought up. Promote to a gate (remove continue-on-error + add to
+  # `change-gates.needs`) once the whole
   # boot path is "real" — same promotion seam as build-jetson-orin-uefi.
   jetson-orin-ovmf-smoke:
     name: Jetson Orin OVMF Smoke (advisory)
@@ -688,7 +688,101 @@ jobs:
             echo "FAIL: efi_main banner missing — PE/COFF load or UEFI entry regressed under emulated UEFI"
             exit 1
           }
+          # QEMU is not a Tegra234, so the kernel must stay inside UEFI and
+          # leave the firmware's exception vectors alone.
+          grep -qF "Exception vectors: left to UEFI" boot.log || {
+            echo "FAIL: kernel did not leave the firmware's vectors alone"
+            exit 1
+          }
+          if grep -aqF "TEST BUILD" target/aarch64-unknown-uefi/release/smallaios-uefi.efi; then
+            echo "FAIL: the shipping file contains test-build code"
+            exit 1
+          fi
           echo "PASS: smallaios-uefi.efi boots under emulated UEFI; efi_main banner observed"
+
+  # The rest of the Orin's boot path, on QEMU: leave UEFI, drop from EL2 to
+  # EL1 with the MMU on, install the exception vectors, run the tick. The
+  # job above cannot get that far because the shipping file refuses to leave
+  # UEFI on anything but a Tegra234. `smallaios-uefi-virt-test` is the same
+  # code with QEMU's addresses and console.
+  #
+  # `acpi=off` matters: with ACPI tables this firmware hides the device
+  # tree, and the kernel then refuses the machine. The last boot relies on
+  # that to check the refusal.
+  aarch64-uefi-tick-smoke:
+    name: AArch64 UEFI Tick Smoke (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Install QEMU + AArch64 UEFI firmware + mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
+      - name: Build the normal and the self-test image
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in tick selftest; do
+            features=uefi-virt-test
+            [ "$name" = tick ] || features=uefi-virt-test,irq-selftest
+            cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+              --no-default-features --features "$features" $BUILD_STD
+            img=build/$name.img
+            dd if=/dev/zero of="$img" bs=1M count=64 status=none
+            mformat -F -v SMALLAIOS -i "$img" ::
+            mmd -i "$img" ::/EFI ::/EFI/BOOT
+            mcopy -i "$img" target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi ::/EFI/BOOT/BOOTAA64.EFI
+          done
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
+        run: |
+          set -uo pipefail
+          # Current firmware turns on HCR_EL2.E2H when the CPU has VHE, and
+          # the kernel then stays at EL2 on purpose. So the EL2 boots use a
+          # CPU without VHE, and one more boot checks that fallback.
+          boot() { # <image> <machine options> <log> <cpu>
+            cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
+            cp "build/$1.img" "$3.img"
+            timeout 90 qemu-system-aarch64 \
+              -M "virt,gic-version=3$2" -cpu "$4" -m 1G -display none -nic none \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file="$3.vars" \
+              -drive if=none,format=raw,file="$3.img",id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial "file:$3" -monitor none -no-reboot || true
+          }
+          boot tick     ,acpi=off,virtualization=on el2.log      cortex-a72 &
+          boot tick     ,acpi=off                   el1.log      cortex-a76 &
+          boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
+          boot tick     ,acpi=off,virtualization=on vhe.log      cortex-a76 &
+          boot tick     ,virtualization=on          wrong.log    cortex-a72 &
+          wait
+          for log in el2 el1 selftest vhe wrong; do echo "=== $log"; cat "$log.log"; done
+          fail=0
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
+          scripts/check-aarch64-irq-boot.sh selftest --entry-el 2 selftest.log || fail=1
+          if grep -aqF "reason=hcr-e2h-set" vhe.log && grep -aqE "SmallAIOS .* ready" vhe.log; then
+            echo "PASS: with VHE on, the kernel stays at EL2 and finishes booting"
+          else
+            echo "FAIL: the kernel did not fall back cleanly with VHE on"
+            fail=1
+          fi
+          if ! grep -aqF "wrong machine" wrong.log || grep -aqF "Calling ExitBootServices" wrong.log; then
+            echo "FAIL: the test build did not refuse a machine without the expected device tree"
+            fail=1
+          fi
+          exit "$fail"
 
   image-size:
     name: Image Size Check (<15 MB)

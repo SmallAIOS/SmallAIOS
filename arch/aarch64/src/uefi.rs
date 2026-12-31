@@ -18,7 +18,7 @@
 //!    `b1b621d5-f19c-41a5-830b-d9152c69aae0` (de-facto standard, used by
 //!    U-Boot, GRUB, systemd-boot, NVIDIA UEFI on Jetson)
 
-#![cfg(feature = "tegra234")]
+#![cfg(feature = "uefi")]
 
 use core::ffi::c_void;
 
