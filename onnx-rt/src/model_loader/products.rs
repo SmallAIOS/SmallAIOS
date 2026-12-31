@@ -57,6 +57,9 @@ pub use smallaios_sched_types::handover::Lane;
 pub trait Helpers {
     /// For how many cores a product can be cut now, the caller's included.
     /// 1: nobody helps.
+    ///
+    /// The session asks this once for each product that is large enough to
+    /// share, and for no other reason: an implementation may count them.
     fn cores(&self) -> usize;
 
     /// Call `job` once for each of `parts` parts, 2 up to [`Self::cores`],

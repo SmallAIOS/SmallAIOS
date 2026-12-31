@@ -1671,7 +1671,7 @@ mod tests {
     /// Threads that stand in for further cores, with the kernel's own
     /// hand-over between them.
     struct ThreadCores {
-        pool: &'static Pool,
+        pool: Arc<Pool>,
         threads: Vec<std::thread::JoinHandle<()>>,
         /// Lent products, and how many parts each had.
         lent: std::sync::Mutex<Vec<usize>>,
@@ -1709,10 +1709,11 @@ mod tests {
     impl ThreadCores {
         /// `cores` in all, the caller's included.
         fn new(cores: usize) -> Arc<Self> {
-            let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+            let pool = Arc::new(Pool::new());
             let threads = (1..cores)
                 .map(|core| {
                     pool.starting(core);
+                    let pool = Arc::clone(&pool);
                     std::thread::spawn(move || {
                         assert!(pool.arrive(core));
                         pool.serve(core, &mut Yield);
@@ -2096,6 +2097,51 @@ mod tests {
             chat_alone[0],
             "a missing part went unnoticed"
         );
+    }
+
+    /// The kernel counts the products that are large enough to share where
+    /// it is asked for the number of cores, and sets its shared ones beside
+    /// that count. So the question must come once for each such product.
+    #[test]
+    fn the_helpers_are_asked_once_for_each_large_product() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        /// Counts, and lends to the cores it has.
+        struct Counts(Arc<ThreadCores>, AtomicUsize);
+        impl Helpers for Counts {
+            fn cores(&self) -> usize {
+                self.1.fetch_add(1, Relaxed);
+                self.0.cores()
+            }
+            fn lend(
+                &self,
+                name: &str,
+                parts: usize,
+                job: &(dyn Fn(usize, &Lane<'_>) + Sync),
+            ) -> Result<bool, DecoderError> {
+                self.0.lend(name, parts, job)
+            }
+        }
+        let reference = reference();
+        let prompt = ids(reference.get("chat").unwrap().get("prompt_ids").unwrap());
+        for (threshold, cores) in [(0, 4), (0, 1), (usize::MAX, 4)] {
+            let helpers = Arc::new(Counts(ThreadCores::new(cores), AtomicUsize::new(0)));
+            let mut shared = session();
+            shared.set_parallel_threshold(threshold);
+            shared.set_helpers(Some(helpers.clone()));
+            shared.prefill(&prompt).unwrap();
+            let (asked, lent) = (
+                helpers.1.load(Relaxed),
+                helpers.0.lent.lock().unwrap().len(),
+            );
+            match (threshold, cores) {
+                // Every product of the prompt, the output head the last.
+                (0, 4) => assert_eq!((asked, lent), (15, 15)),
+                // Asked as often when nobody can help.
+                (0, _) => assert_eq!((asked, lent), (15, 0)),
+                // No product of the tiny model is that large.
+                _ => assert_eq!((asked, lent), (0, 0)),
+            }
+        }
     }
 
     #[test]

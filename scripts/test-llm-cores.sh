@@ -16,7 +16,9 @@
 # With names of boots after the log directory, only those run.
 # `real` takes Granite 4.0 350M, made by make-model-dir.py, and an image built
 # with `--features uefi-virt-test,llm,more-cores`; one boot for each number of
-# cores (1 2 4 8 if none is named), one at a time, a few minutes each.
+# cores (1 2 4 8 if none is named), one at a time, a few minutes each. Every
+# boot has a line `cores N`, the one on one core too, so each prints the sum
+# of its logits, and all sums must be one.
 #
 # JOBS (default 3) boots run at once. A machine with several cores gets one
 # host thread (`-accel tcg,thread=single`): an idle core spins in QEMU, and
@@ -141,20 +143,23 @@ has() {
     echo "PASS $name"
 }
 
-# answers <name> <reference.json> <cores that compute, or 1 for the first
-#         answer alone> <ms>
+# answers <name> <reference.json> <cores that compute, 1 for the first
+#         answer alone, or 1+sum if the stage file says `cores 1`> <ms>
 # The first answer is the reference's: prompt, tokens and text. With more
 # cores the second one has the same tokens, both sums of the logits are equal,
-# products were shared, and the kernel found every logit equal. Every line of
-# the console is whole, and the monitor was never away for more than <ms>.
+# and the kernel found every logit equal. Every product that is large enough
+# was shared, $products of them, and exactly so many cores wrote rows of them
+# as the answer says it was worked out on. Every line of the console is whole,
+# and the monitor was never away for more than <ms>.
 answers() {
     wanted "$1" || return 0
-    python3 -I - "$logs/$1.log" "$2" "$3" "$4" <<'PY' || fail "$1" "not the reference answer on every core"
+    python3 -I - "$logs/$1.log" "$2" "$3" "$4" "$products" <<'PY' || fail "$1" "not the reference answer on every core"
 import json, re, sys
 log = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 reference = json.load(open(sys.argv[2]))
 reference = reference.get("chat", reference)
-cores, limit = int(sys.argv[3]), int(sys.argv[4])
+cores, _, with_sum = sys.argv[3].partition("+")
+cores, limit, products = int(cores), int(sys.argv[4]), int(sys.argv[5])
 def numbers(what):
     return json.loads(re.search(rf"^\[llm\]  {what}: (\[.*\])$", log, re.M).group(1))
 def text(part):
@@ -176,22 +181,33 @@ assert all(0 < int(ms) <= limit for ms in longest), ("longest", longest)
 started = log[log.index("[llm]  Tokenizer read"):]
 for line in started.splitlines():
     assert re.match(r"$|\[(llm|tick|temp|fan|test|scrn|smp)\]|qemu-system", line), ("broken line", line)
+sums = re.findall(r"^\[llm\]  Logits sha256 on (\d+) cores?: ([0-9a-f]{64})$", log, re.M)
 if cores == 1:
     assert len(rates) == 1, rates
-    assert "sha256" not in log and "bits of the answer" not in log
+    assert "bits of the answer" not in log and "Products shared" not in log
+    if with_sum:
+        assert [n for n, _ in sums] == ["1"] and log.count("sha256") == 1, sums
+        print(f"  sha256 {sums[0][1]}")
+    else:
+        assert "sha256" not in log
 else:
     assert len(rates) == 2 and rates[1][3].startswith(f"{cores} cores"), rates
     assert numbers(f"Answer tokens on {cores} cores") == expected, "tokens on all cores"
-    sums = re.findall(r"^\[llm\]  Logits sha256 on (\d+) cores?: ([0-9a-f]{64})$", log, re.M)
     assert [n for n, _ in sums] == ["1", str(cores)] and sums[0][1] == sums[1][1], sums
     positions = int(re.search(r"^\[llm\]  Logits: (\d+) positions have the bits of the answer on 1 core$", log, re.M).group(1))
     assert positions == min(8, len(expected) + 1), positions
-    assert int(re.search(r"^\[llm\]  Products shared with other cores: (\d+)$", log, re.M).group(1)) > 0
+    # Not "some were shared": all of them, and by all the cores.
+    shared = re.search(r"^\[llm\]  Products shared with other cores: (\d+) of (\d+) that are large enough$", log, re.M).groups()
+    assert shared == (str(products), str(products)), ("products shared", shared, products)
+    rows = re.search(r"^\[smp\]  Rows of shared products by core: (.*)$", log, re.M).group(1)
+    rows = {int(core): int(count) for core, count in (entry.split(": ") for entry in rows.split(", "))}
+    assert rows[0] > 0 and sum(1 for count in rows.values() if count > 0) == cores, ("rows by core", rows)
+    assert "were to compute" not in log
     away = int(re.search(rf"^\[llm\]  Longest time between two checks on {cores} cores: (\d+) ms$", log, re.M).group(1))
     assert 0 < away <= limit, ("longest on all cores", away)
     assert "WRONG" not in log
     print(f"  sha256 {sums[1][1]}")
-print("  " + "\n  ".join(l for l in log.splitlines() if re.match(r"\[llm\]  (Prompt( on \d+ cores)?: \d|Answer: |Longest)|\[smp\]  (Core|\d+ cores|Most)", l)))
+print("  " + "\n  ".join(l for l in log.splitlines() if re.match(r"\[llm\]  (Prompt( on \d+ cores)?: \d|Answer: |Longest|Products)|\[smp\]  (Core|\d+ cores|Most|Rows|No further)", l)))
 PY
 }
 
@@ -209,16 +225,27 @@ start() {
 if [ "$kind" = real ]; then
     [ "$only" != "  " ] || only=" 1 2 4 8 "
     reference=$fixtures/granite-4.0-350m/reference.json
+    # So many of Granite 4.0 350M's products for the recorded question have
+    # 2^20 multiply-adds or more.
+    products=1296
+    expected=0
     for n in $only; do
-        stage="cores $n"
-        [ "$n" != 1 ] || stage=
-        boot "$n" "$n" on "$stage" "${LIMIT:-2400}"
+        boot "$n" "$n" on "cores $n" "${LIMIT:-2400}"
         has "$n" 'Model in memory' 'End of answer: the model ended it' 'Highest temperature: not known' 'heartbeat' '!WRONG|FATAL|PANIC'
-        answers "$n" "$reference" "$n" 10000
+        if [ "$n" = 1 ]; then
+            answers 1 "$reference" 1+sum 10000
+            expected=$((expected + 1))
+        else
+            answers "$n" "$reference" "$n" 10000
+            expected=$((expected + 2))
+        fi
     done
-    sums=$(grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs"/[1-8].log | awk '{ print $NF }' | sort -u | wc -l)
-    echo "Different sums of logits in all boots with more cores than one: $sums"
-    [ "$sums" -le 1 ] || fail real "the logits differ between the boots"
+    # One sum from the boot on one core, two from each other boot: its answer
+    # on one core and the one on all of them.
+    sums=$(for n in $only; do grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs/$n.log"; done | awk '{ print $NF }' | sort | uniq -c)
+    echo "Sums of logits in the boots on$only cores: $sums"
+    [ "$(echo "$sums" | wc -l)" = 1 ] && [ "$(echo "$sums" | awk '{ print $1 }')" = "$expected" ] ||
+        fail real "not one sum of logits, $expected times"
     [ ! -e "$work/failed" ] || exit 1
     echo "PASS: the reference answer from the real model, on$only cores"
     exit
@@ -226,10 +253,14 @@ fi
 
 tiny=$fixtures/granite-tiny/reference.json
 orin=40250
+# The tiny model's products for its question. With `smp-all` each is shared.
+products=148
 # One core, and nothing asked for: today's boot, also when the machine has more.
 start one       1 on  ""        90
 start one-of-8  8 on  ""        120
 start alone     1 on  "cores 4" 90
+# One core asked for by name: the same boot, and the sum of its logits.
+start asked-one 1 on  "cores 1" 90
 # Entered at EL2, as on the Orin, and at EL1.
 start el2-2     2 on  "cores 2" 120
 start el2-4     4 on  "cores 4" 150 "$orin"
@@ -247,6 +278,7 @@ start not-a-number 4 on "cores many" 90
 start lost      4 on  "cores 4" 150 "" smp-lost@2
 start late      4 on  "cores 4" 150 "" smp-late@2
 start rounding  4 on  "cores 4" 150 "" smp-fpcr@2
+start lost-all  2 on  "cores 2" 120 "" smp-lost@1
 # A worker that fails. With the Orin's stand-in the fan has the last word.
 start fault     4 on  "cores 4" 120 "$orin" smp-fault@1
 start fault-el1 4 off "cores 4" 120 "" smp-fault@3
@@ -256,6 +288,12 @@ start stack     4 on  "cores 4" 120 "" smp-stack@1
 start slow      4 on  "cores 4" 150 "" smp-slow@1
 start stuck     4 on  "cores 4" 120 "$orin" smp-stuck@1
 start first     4 on  "cores 4" 120 "$orin" brk@shared
+# A worker that fails while it has no job, with no other worker to notice it
+# in: between two products, which `llm-slow` holds 20 ms apart, and after the
+# answer. And one that asks the heap.
+start idle-fault 2 on "cores 2" 120 "" smp-idle-fault@1,llm-slow
+start end-fault 2 on  "cores 2" 120 "" smp-end-fault@1
+start alloc     4 on  "cores 4" 120 "" smp-alloc@2
 # Heat while the cores compute: `cores` holds the list until they have worked
 # out a product. In `hot` one core then waits before its part, so that the
 # order to stop comes in the middle of a product.
@@ -269,6 +307,8 @@ has one 'prompt.txt: none' 'End of answer' 'Highest temperature: not known' 'hea
 has one-of-8 'End of answer' 'Highest temperature: not known' 'heartbeat' "$none" && answers one-of-8 "$tiny" 1 1000
 has alone 'End of answer' 'Asked for 4 cores\. Device tree: 1 core\. The answer stays on 1 core' 'Highest temperature' 'heartbeat' \
     '!Core [0-9]|sha256|WRONG|FATAL|PANIC' && answers alone "$tiny" 1 1000
+has asked-one 'End of answer' '\[llm\]  Logits sha256 on 1 core: [0-9a-f]{64}$' 'Highest temperature: not known' 'heartbeat' \
+    '!\[smp\]|WRONG|FATAL|PANIC' && answers asked-one "$tiny" 1+sum 1000
 
 # equal <name> <cores of the machine> <cores that compute> <smc|hvc> <level>
 equal() {
@@ -280,7 +320,7 @@ equal() {
         "${lines[@]}" "\[smp\]  $n cores compute: 0(, [1-7])+\. Rows are shared from 0 products on$" \
         "Answer: .* tokens/s, on $n cores$" 'Logits: [0-9]+ positions have the bits of the answer on 1 core' \
         'Highest temperature' "\[smp\]  $((n - 1)) cores? retired$" \
-        '\[smp\]  Most stack used by a worker: [0-9]+ KiB of 64 KiB' 'heartbeat' '!WRONG|FATAL|PANIC|NOT STARTED|LEFT OUT' && answers "$name" "$tiny" "$n" 1000
+        '\[smp\]  Most stack used by a worker: [1-8] KiB of 64 KiB' 'heartbeat' '!WRONG|FATAL|PANIC|NOT STARTED|LEFT OUT' && answers "$name" "$tiny" "$n" 1000
 }
 equal el2-2 2 2 smc 2
 equal el2-4 4 4 smc 2
@@ -289,11 +329,12 @@ equal el1-2 2 2 hvc 1
 equal el1-8 8 8 hvc 1
 equal more  4 4 smc 2
 equal fewer 8 3 smc 2
-# All of these computed the same answer: one sum of logits in all of them.
+# All of these computed the same answer, and so did the boot that was asked
+# for one core: one sum of logits in all of them, on 1, 2, 3, 4 and 8 cores.
 if [ "$only" = "  " ]; then
-    sums=$(grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs"/{el2-2,el2-4,el2-8,el1-2,el1-8,more,fewer}.log | awk '{ print $NF }' | sort | uniq -c)
-    [ "$(echo "$sums" | wc -l)" = 1 ] && [ "$(echo "$sums" | awk '{ print $1 }')" = 14 ] ||
-        fail sums "not one sum of logits in seven boots: $sums"
+    sums=$(grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs"/{asked-one,el2-2,el2-4,el2-8,el1-2,el1-8,more,fewer}.log | awk '{ print $NF }' | sort | uniq -c)
+    [ "$(echo "$sums" | wc -l)" = 1 ] && [ "$(echo "$sums" | awk '{ print $1 }')" = 15 ] ||
+        fail sums "not one sum of logits in eight boots: $sums"
 fi
 
 has refused 'Device tree: 5 cores' 'Core 1 \(0x9\) NOT STARTED: the firmware answered -2, invalid parameters\. Left out' \
@@ -312,9 +353,13 @@ has late 'Core 2 \(0x2\) NOT STARTED: nothing from it in 2000 ms\. Left out' '\[
     answers late "$tiny" 3 1000
 has rounding 'Core 2 \(0x2\) LEFT OUT: FPCR 0xc00000 is not core 0.s 0x0' '\[smp\]  3 cores compute: 0, 1, 3\.' \
     'on 3 cores$' '\[smp\]  3 cores retired' 'heartbeat' '!WRONG|FATAL|PANIC' && answers rounding "$tiny" 3 1000
+# Nobody came: it is said, and the boot is the one on one core.
+has lost-all 'End of answer' 'Core 1 \(0x1\) NOT STARTED: nothing from it in 2000 ms\. Left out' \
+    '\[smp\]  No further core computes\. The answer stays on 1 core$' 'Highest temperature' 'heartbeat' \
+    '!sha256|WRONG|FATAL|PANIC|cores compute|retired' && answers lost-all "$tiny" 1 1000
 
 # After a fatal error nothing goes on: no answer on more cores, no heartbeat.
-dead='!Answer tokens on|bits of the answer|cores retired'
+dead='!Answer tokens on|bits of the answer|cores? retired'
 quiet() { # <name>   No heartbeat after the fatal line.
     wanted "$1" || return 0
     ! sed -n '/FATAL/,$p' "$logs/$1.log" | grep -aq heartbeat || fail "$1" "a heartbeat after the fatal error"
@@ -328,7 +373,7 @@ has fault-el2 '\[smp\]  FATAL: core 1 \(0x1\) faulted at EL2, slot 8: esr=0x5a00
     '\[smp\]  The answer is not used\. 3 of 3 other cores stopped' "$dead" && quiet fault-el2
 has panic '\[smp\]  FATAL: core 2 \(0x2\) panicked at arch.aarch64.src.cores\.rs:[0-9]+$' \
     '\[smp\]  The answer is not used\. 3 of 3 other cores stopped' "$dead" && quiet panic
-has stack '\[smp\]  FATAL: core 1 \(0x1\) has used its stack down to the last page' \
+has stack '\[smp\]  FATAL: core 1 \(0x1\) has used its stack down to the last 16 KiB' \
     '\[smp\]  The answer is not used\. 3 of 3 other cores stopped' "$dead" && quiet stack
 # The slow one listens: no fatal error, no answer, and the kernel goes on.
 has slow '\[smp\]  4 cores compute' \
@@ -343,6 +388,16 @@ has stuck '\[smp\]  FATAL: core 1 \(0x1\) did not stop within 2[0-9]{3} ms: 0 ro
     '\[smp\]  The answer is not used\. 2 of 3 other cores stopped' 'Full speed, and nothing else runs' "$dead" && quiet stuck
 has first '\[smp\]  4 cores compute' '\[exc\] FATAL slot=4 .*\(brk\)' '\[smp\]  3 of 3 other cores stopped' \
     'Full speed, and nothing else runs' "$dead" '!The answer is not used'
+# With one worker there is no product any more that it could be missed in.
+has idle-fault 'End of answer' '\[smp\]  2 cores compute' \
+    '\[smp\]  FATAL: core 1 \(0x1\) faulted at EL1, slot 4: .*far=0x800000000000' \
+    '\[smp\]  The answer is not used\. 1 of 1 other cores stopped' "$dead" && quiet idle-fault
+# The answer was there already. The core is not counted as one that left.
+has end-fault 'on 2 cores$' 'bits of the answer on 1 core' 'Highest temperature' \
+    '\[smp\]  FATAL: core 1 \(0x1\) faulted at EL1, slot 4: .*far=0x800000000000' \
+    '\[smp\]  The answer is not used\. 1 of 1 other cores stopped' '!cores? retired' && quiet end-fault
+has alloc '\[smp\]  4 cores compute' '\[smp\]  FATAL: core 2 \(0x2\) panicked at kernel.src.mem.global\.rs:[0-9]+$' \
+    '\[smp\]  The answer is not used\. 3 of 3 other cores stopped' "$dead" && quiet alloc
 
 has hot 'End of answer' '\[smp\]  4 cores compute' 'WARNING: all work stops, too-hot' \
     '\[smp\]  All work stops: 3 cores idle after [0-9]+ us' 'Answer ended early: stopped, too-hot' \

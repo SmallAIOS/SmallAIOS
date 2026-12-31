@@ -7,9 +7,11 @@
 //! The first core runs the system: tick, console, temperature, the
 //! generation loop. The others are started by the firmware (PSCI `CPU_ON`)
 //! when the stage file asks for them, and then do one thing: work out the
-//! rows of a product that the first core hands them. A worker has no heap, no
-//! console, no interrupt, no timer, no device and no firmware call. Whatever
-//! it does wrong, the first core says it.
+//! rows of a product that the first core hands them. A worker has no heap (the
+//! heap panics if a worker asks), no console, no interrupt, no timer, no
+//! device and no firmware call. Whatever it does wrong, the first core says
+//! it: in the product in which it happens, before the next one if it happens
+//! between two, and at the latest when the workers are sent away.
 //!
 //! The hand-over itself, and what the device tree says, are in
 //! `smallaios_kernel::cores`, where they are tested without a machine. Here
@@ -67,9 +69,19 @@ macro_rules! say {
 /// Cores asked for by the stage file, the first one included.
 static ASKED: AtomicUsize = AtomicUsize::new(1);
 
+/// Whether the stage file has a line `cores`, whatever its number.
+static ASKED_BY_A_LINE: AtomicBool = AtomicBool::new(false);
+
 /// How many cores the stage file asks for. 1 without it.
 pub fn asked() -> usize {
     ASKED.load(Relaxed)
+}
+
+/// Whether the stage file says `cores 1`: the answer stays on one core, and
+/// the sum of its logits is printed, for a comparison with boots on more.
+/// Without the line a boot on one core says nothing more than it ever did.
+pub fn asked_for_one() -> bool {
+    ASKED_BY_A_LINE.load(Relaxed) && asked() == 1
 }
 
 /// Look for `\gpu\stages.txt` beside the kernel and its line `cores N`.
@@ -111,7 +123,10 @@ pub unsafe fn read_stages(image: Handle, system_table: *const SystemTable) {
     };
     match read.map(|length| stages::cores(&buffer[..length])) {
         Ok(Cores::NotAsked) => {}
-        Ok(Cores::Asked(cores)) => ASKED.store(cores, Relaxed),
+        Ok(Cores::Asked(cores)) => {
+            ASKED.store(cores, Relaxed);
+            ASKED_BY_A_LINE.store(true, Relaxed);
+        }
         Ok(Cores::Wrong) => {
             say!("\\gpu\\stages.txt: its line \"cores\" is not a number from 1 to {MOST}. One core")
         }
@@ -204,8 +219,10 @@ static POOL: Pool = Pool::new();
 
 /// A worker's stack: 64 KiB.
 const STACK_WORDS: usize = 64 * 1024 / 8;
-/// This many words at its end must stay unused.
-const MARGIN: usize = 512;
+/// This many words at its end must stay unused: 16 KiB. There is no unmapped
+/// page below a stack (design decision 9, "Stacks"), so this band is what is
+/// looked at. A worker used 1 KiB in every test.
+const MARGIN: usize = 2048;
 /// What the unused part holds.
 const UNUSED: u64 = 0x5AFE_C04E_5AFE_C04E;
 
@@ -406,7 +423,13 @@ smp_entry:
 
     // At EL2, as on the Orin: what the first core did for itself, less what
     // is not this core's own.
-2:  ldr     x9, [x19, #{SCTLR_OFF}]
+    // Its own vectors and its record first, so that an exception in the
+    // lines below is this core's to report, not the firmware's to swallow.
+2:  ldr     x9, [x19, #{VBAR_EL2}]
+    msr     vbar_el2, x9
+    msr     tpidr_el2, x19
+    isb
+    ldr     x9, [x19, #{SCTLR_OFF}]
     msr     sctlr_el1, x9
     isb
     mov     x9, #2                      // masked at the source
@@ -430,9 +453,6 @@ smp_entry:
     mrs     x9, mdcr_el2
     and     x9, x9, #0x1f
     msr     mdcr_el2, x9
-    ldr     x9, [x19, #{VBAR_EL2}]
-    msr     vbar_el2, x9
-    msr     tpidr_el2, x19
     bl      smp_el1_regime
     // Forget every EL1 translation of an earlier owner. Twice, because of a
     // Cortex-A78AE erratum (Arm 4193793), as for the first core.
@@ -561,6 +581,47 @@ mod wrong {
     pub const SLOW: u64 = 1 << 6;
     pub const STUCK: u64 = 1 << 7;
     pub const FPCR: u64 = 1 << 8;
+    pub const IDLE_FAULT: u64 = 1 << 9;
+    pub const END_FAULT: u64 = 1 << 10;
+    pub const ALLOC: u64 = 1 << 11;
+}
+
+/// Test builds: the first core is about to send the workers away.
+#[cfg(feature = "cooling-test")]
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// In a test build, each time a worker finds no job, `idle` ticks after the
+/// first such look: fail as asked. The one that fails between two products
+/// waits 2 ms first, so that the first core has left the product before.
+#[cfg(feature = "cooling-test")]
+fn test_while_idle(record: &Record, idle: u64) {
+    let test = record.get(TEST);
+    let between = record.get(JOBS) >= 3 && idle >= cooling::frequency() / 500;
+    if test & wrong::IDLE_FAULT != 0 && between
+        || test & wrong::END_FAULT != 0 && LEAVING.load(Relaxed)
+    {
+        // SAFETY: none. Nothing is mapped there, and that is the test.
+        unsafe { ((1u64 << 47) as *const u64).read_volatile() };
+    }
+}
+
+/// In a test build, before the workers are sent away: if one of them is to
+/// fail after the answer, give it 200 ms to do so.
+#[cfg(feature = "cooling-test")]
+fn test_before_retiring() {
+    if !(1..MOST).any(|core| {
+        POOL.state(core) == State::Online && RECORDS[core].get(TEST) & wrong::END_FAULT != 0
+    }) {
+        return;
+    }
+    LEAVING.store(true, Relaxed);
+    wake();
+    let began = cooling::counter();
+    while POOL.failed().is_none()
+        && cooling::counter().wrapping_sub(began) < cooling::frequency() / 5
+    {
+        give_way();
+    }
 }
 
 /// In a test build, before a core reports: fail as asked.
@@ -600,7 +661,14 @@ extern "C" fn worker_main(record: &'static Record, level: u64) -> ! {
     // "Online" publishes the report. If the first core gave up meanwhile,
     // this core never touches a job.
     if POOL.arrive(core) {
-        POOL.serve(core, &mut Wfe { since: 0 });
+        POOL.serve(
+            core,
+            &mut Wfe {
+                since: 0,
+                #[cfg(feature = "cooling-test")]
+                record,
+            },
+        );
     }
     park()
 }
@@ -610,6 +678,8 @@ extern "C" fn worker_main(record: &'static Record, level: u64) -> ! {
 /// no wake-up is lost.
 struct Wfe {
     since: u64,
+    #[cfg(feature = "cooling-test")]
+    record: &'static Record,
 }
 
 impl Idle for Wfe {
@@ -618,6 +688,8 @@ impl Idle for Wfe {
         if looks == 0 {
             self.since = now;
         }
+        #[cfg(feature = "cooling-test")]
+        test_while_idle(self.record, now.wrapping_sub(self.since));
         if now.wrapping_sub(self.since) < cooling::frequency() / 50_000 {
             core::hint::spin_loop();
         } else {
@@ -668,6 +740,9 @@ fn test_flags(core: usize) -> u64 {
             ("smp-slow@", wrong::SLOW),
             ("smp-stuck@", wrong::STUCK),
             ("smp-fpcr@", wrong::FPCR),
+            ("smp-idle-fault@", wrong::IDLE_FAULT),
+            ("smp-end-fault@", wrong::END_FAULT),
+            ("smp-alloc@", wrong::ALLOC),
         ]
         .iter()
         .filter(|(flag, _)| crate::cooling_test::has_parts(flag, number))
@@ -731,6 +806,9 @@ pub fn start(upkeep: &mut dyn FnMut()) {
     for (core, &affinity) in (1..).zip(wanted) {
         start_one(core, affinity, hvc, upkeep);
     }
+    if computing() < 2 {
+        say!("No further core computes. The answer stays on 1 core");
+    }
 }
 
 fn start_one(core: usize, affinity: u64, hvc: bool, upkeep: &mut dyn FnMut()) {
@@ -766,6 +844,10 @@ fn start_one(core: usize, affinity: u64, hvc: bool, upkeep: &mut dyn FnMut()) {
         record.set(word, 0);
     }
     AFFINITY[core].store(affinity, Relaxed);
+    // The heap has no lock and is the first core's. From here on it asks
+    // which core it is on, and a worker that asks for memory panics, which
+    // the first core reports.
+    smallaios_kernel::mem::global::forbid_where(Some(on_worker));
     POOL.starting(core);
     // The new core reads its record and its first code with the MMU and the
     // caches off, so both have to be in memory. QEMU has no caches: this is
@@ -804,9 +886,7 @@ fn start_one(core: usize, affinity: u64, hvc: bool, upkeep: &mut dyn FnMut()) {
         if now.wrapping_sub(began) >= frequency / 1000 * START_MS {
             // Give up, unless it came this very moment.
             if POOL.abandon(core) {
-                // A fault at EL2 is written with the caches off.
-                refresh(record as *const Record as u64 + (F_LEVEL * 8) as u64, 64);
-                if record.get(F_LEVEL) != 0 {
+                if fault_written(core) {
                     fatal_fault(core);
                 }
                 say!("Core {core} ({affinity:#x}) NOT STARTED: nothing from it in {START_MS} ms. Left out");
@@ -892,8 +972,12 @@ static ALONE: AtomicBool = AtomicBool::new(false);
 /// others left. `u32::MAX`: they did not.
 static STEP: AtomicU32 = AtomicU32::new(0);
 static ALONE_AT: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Products that were shared in this answer.
+/// Products that were shared in this answer, and products that were large
+/// enough to be.
 static SHARED: AtomicU32 = AtomicU32::new(0);
+static LARGE: AtomicU32 = AtomicU32::new(0);
+/// Rows of this answer's shared products that each core has written.
+static ROWS: [AtomicU32; MOST] = [const { AtomicU32::new(0) }; MOST];
 
 /// A new answer begins: the cores take part again, if they may.
 pub fn begin_answer() {
@@ -901,6 +985,10 @@ pub fn begin_answer() {
     STEP.store(0, Relaxed);
     ALONE_AT.store(u32::MAX, Relaxed);
     SHARED.store(0, Relaxed);
+    LARGE.store(0, Relaxed);
+    for rows in &ROWS {
+        rows.store(0, Relaxed);
+    }
 }
 
 /// The answer is at this step: 0 for the prompt.
@@ -908,11 +996,55 @@ pub fn at_step(step: u32) {
     STEP.store(step, Relaxed);
 }
 
-/// How many products of this answer were shared, and the step from which on
-/// the first core computed alone, if it did.
-pub fn shared() -> (u32, Option<u32>) {
+/// What the cores did in this answer, counted where it was done.
+pub struct Shared {
+    /// Products that were worked out by several cores.
+    pub products: u32,
+    /// Products that were large enough for that.
+    pub large: u32,
+    /// The step from which on the first core computed alone, if it did.
+    pub alone_at: Option<u32>,
+    /// Rows of the shared products that each core wrote.
+    pub rows: [u32; MOST],
+}
+
+impl Shared {
+    /// How many cores wrote a row of a shared product; 1 if none was shared.
+    /// This, not the number of cores that were started, is on how many cores
+    /// the answer was worked out.
+    pub fn cores(&self) -> usize {
+        self.rows.iter().filter(|&&rows| rows > 0).count().max(1)
+    }
+}
+
+/// See [`Shared`].
+pub fn shared() -> Shared {
     let at = ALONE_AT.load(Relaxed);
-    (SHARED.load(Relaxed), (at != u32::MAX).then_some(at))
+    Shared {
+        products: SHARED.load(Relaxed),
+        large: LARGE.load(Relaxed),
+        alone_at: (at != u32::MAX).then_some(at),
+        rows: core::array::from_fn(|core| ROWS[core].load(Relaxed)),
+    }
+}
+
+/// Say how many rows of this answer's shared products each core wrote. Every
+/// core that serves is named, also one that wrote none.
+pub fn say_rows() {
+    uart::puts("[smp]  Rows of shared products by core:");
+    let rows = shared().rows;
+    let mut first = true;
+    for (core, rows) in rows.iter().enumerate() {
+        if core == 0 || POOL.state(core) == State::Online {
+            let _ = write!(
+                crate::llm::Console,
+                "{} {core}: {rows}",
+                if first { "" } else { "," }
+            );
+            first = false;
+        }
+    }
+    uart::puts("\n");
 }
 
 struct FirstCore {
@@ -928,7 +1060,14 @@ impl Host for FirstCore {
         work_gate::refused()
     }
 
+    /// About once a millisecond while the first core waits for the others.
     fn boundary(&mut self) -> Result<(), Reason> {
+        // A fault at EL2 is written with that core's caches off, so its
+        // "faulted" may never reach this core's cache. Its record is looked
+        // for in memory. Does not return if there is one.
+        if let Some(core) = (1..MOST).find(|&core| fault_written(core)) {
+            fatal_fault(core);
+        }
         self.work.boundary()
     }
 
@@ -941,11 +1080,58 @@ impl Host for FirstCore {
     }
 }
 
+/// Whether this core's vectors have written a fault, as memory says it.
+///
+/// Its state says so too, but a core that faults at EL2 writes with its
+/// caches off, and then this core may go on reading the old state from its
+/// own cache. The fault's part of the record is a cache line that this core
+/// never writes after it cleaned it, so it can be read again from memory.
+/// QEMU has no caches: there the state is always seen first.
+fn fault_written(core: usize) -> bool {
+    if POOL.state(core) == State::Off {
+        return false;
+    }
+    let record = &RECORDS[core];
+    refresh(record as *const Record as u64 + (F_LEVEL * 8) as u64, 64);
+    record.get(F_LEVEL) != 0
+}
+
+/// A core that failed, by its state or by its record: the lowest, and
+/// whether it panicked.
+fn failed() -> Option<(usize, bool)> {
+    match POOL.failed() {
+        Some((core, state)) => Some((core, state == State::Panicked)),
+        None => (1..MOST)
+            .find(|&core| fault_written(core))
+            .map(|core| (core, false)),
+    }
+}
+
+/// Report a core that failed, and end. Returns if there is none.
+fn fatal_if_failed() {
+    match failed() {
+        Some((core, true)) => fatal_panic(core),
+        Some((core, false)) => fatal_fault(core),
+        None => {}
+    }
+}
+
 /// The session's way to the other cores.
 pub struct Lender;
 
 impl Helpers for Lender {
+    /// The session asks this once for each product that is large enough to
+    /// share, so here they are counted, and here a core that failed since
+    /// the last product is found: it may have had no job then, and no
+    /// hand-over follows if the first core is alone by now.
     fn cores(&self) -> usize {
+        if let Some((core, state)) = POOL.failed() {
+            match state {
+                State::Panicked => fatal_panic(core),
+                _ => fatal_fault(core),
+            }
+        }
+        LARGE.fetch_add(1, Relaxed);
         if ALONE.load(Relaxed) {
             1
         } else {
@@ -977,6 +1163,10 @@ impl Helpers for Lender {
             Lent::Done => {
                 check_stacks();
                 SHARED.fetch_add(1, Relaxed);
+                // What each core counted in this product, row by row.
+                for (core, rows) in ROWS.iter().enumerate() {
+                    rows.fetch_add(POOL.rows(core), Relaxed);
+                }
                 Ok(true)
             }
             Lent::Alone(Alone::Refused(reason)) => {
@@ -1011,11 +1201,7 @@ impl Helpers for Lender {
                 waited_us,
             } => {
                 // It may have faulted at EL2, where it writes with its caches off.
-                refresh(
-                    &RECORDS[core] as *const Record as u64 + (F_LEVEL * 8) as u64,
-                    64,
-                );
-                if RECORDS[core].get(F_LEVEL) != 0 {
+                if fault_written(core) {
                     fatal_fault(core);
                 }
                 fatal(format_args!(
@@ -1056,6 +1242,11 @@ fn test_before_part(lane: &Lane<'_>) {
     if test & wrong::PANIC != 0 {
         panic!("asked for by the device tree");
     }
+    if test & wrong::ALLOC != 0 && jobs == 3 {
+        // What no worker may do: the heap is the first core's.
+        let boxed = alloc::boxed::Box::new(core::hint::black_box(jobs));
+        core::hint::black_box(&boxed);
+    }
     if test & wrong::STUCK != 0 && jobs == 3 {
         loop {
             core::hint::spin_loop();
@@ -1070,7 +1261,7 @@ fn test_before_part(lane: &Lane<'_>) {
     }
 }
 
-/// The lowest words of every worker's stack must be as the first core left
+/// The lowest 16 KiB of every worker's stack must be as the first core left
 /// them. There is no guard page, so this is looked at after every product.
 fn check_stacks() {
     for (core, affinity) in AFFINITY.iter().enumerate().skip(1) {
@@ -1081,8 +1272,9 @@ fn check_stacks() {
         // worker writes just now is still not the pattern.
         if (0..MARGIN).any(|word| unsafe { stack_word(core, word).read_volatile() } != UNUSED) {
             fatal(format_args!(
-                "core {core} ({:#x}) has used its stack down to the last page",
-                affinity.load(Relaxed)
+                "core {core} ({:#x}) has used its stack down to the last {} KiB",
+                affinity.load(Relaxed),
+                MARGIN * 8 / 1024
             ));
         }
     }
@@ -1103,6 +1295,8 @@ fn fatal(what: core::fmt::Arguments) -> ! {
 
 fn fatal_fault(core: usize) -> ! {
     let record = &RECORDS[core];
+    // From memory: see `fault_written`.
+    refresh(record as *const Record as u64 + (F_LEVEL * 8) as u64, 64);
     let esr = record.get(F_ESR);
     fatal(format_args!(
         "core {core} ({:#x}) faulted at EL{}, slot {}: esr={esr:#x} ({}) elr={:#x} far={:#x} \
@@ -1157,6 +1351,12 @@ pub fn stop_for_fatal() {
         }
         give_way();
     };
+    // A core that faulted at EL2 has stopped too, though this core may still
+    // read "online" for it from its own cache.
+    let unseen = (1..MOST)
+        .filter(|&core| POOL.state(core) == State::Online && fault_written(core))
+        .count();
+    let stopped = stopped + unseen;
     let dropped = if ANSWER_DROPPED.load(Relaxed) {
         "The answer is not used. "
     } else {
@@ -1189,6 +1389,11 @@ pub fn retire(why: &str) {
             give_way();
         }
     }
+    // A core that failed while it had no job is said now at the latest: it
+    // is not one that left when told to.
+    #[cfg(feature = "cooling-test")]
+    test_before_retiring();
+    fatal_if_failed();
     POOL.retire(&Waker);
     let began = cooling::counter();
     let (came, stopped) = loop {
@@ -1198,6 +1403,8 @@ pub fn retire(why: &str) {
         }
         give_way();
     };
+    fatal_if_failed();
+    smallaios_kernel::mem::global::forbid_where(None);
     if came == 0 {
         return;
     }

@@ -37,7 +37,9 @@
 //! | `smp-lost@N`, `smp-late@N` | core N never reports; reports after 3 s |
 //! | `smp-fault@N`, `smp-hvc@N`, `smp-panic@N` | core N reads an unmapped address in its third product; calls `hvc`; panics |
 //! | `smp-slow@N`, `smp-stuck@N` | core N waits 3 s before its third part, or until told to stop; never returns from it |
-//! | `smp-stack@N`, `smp-fpcr@N` | core N writes into the last page of its stack; rounds another way |
+//! | `smp-stack@N`, `smp-fpcr@N` | core N writes into the band at the end of its stack that must stay unused; rounds another way |
+//! | `smp-idle-fault@N`, `smp-end-fault@N` | core N reads an unmapped address while it has no job: 2 ms after its third product or a later one; after the answer, before the cores are sent away |
+//! | `smp-alloc@N` | core N asks the heap for memory in its third product |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -154,7 +156,7 @@ fn temperature() -> Option<(i32, u32)> {
     // of the answer: the answer before it is repeated.
     if words.clone().nth(asked) == Some("cores") {
         #[cfg(feature = "more-cores")]
-        let computing = crate::cores::shared().0 > 0;
+        let computing = crate::cores::shared().products > 0;
         #[cfg(not(feature = "more-cores"))]
         let computing = true;
         if computing {
