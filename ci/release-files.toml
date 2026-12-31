@@ -1,0 +1,57 @@
+# The files of a SmallAIOS release.
+#
+# Spec: release-process, "Nothing is silently missing" and "Checksums for
+# every file". `.github/workflows/release.yml` builds the kernels of this
+# list, and `scripts/release_files.py assemble` stops the workflow before a
+# draft exists if one listed file, the release notes or a test result is
+# missing. `SHA256SUMS` is written by that script and is not listed here.
+#
+# To add or remove a release file, change this list and nothing else.
+#
+# Open entries (change release-v0-3-0-readiness-v1):
+# - task 5.1 adds the Orin NX archive;
+# - task 5.2 removes `smallaios-x86_64`, which has no recorded boot.
+
+# The release notes, written by hand. `{version}` is the version without "v".
+notes = "docs/releases/v{version}.md"
+
+# Bare-metal kernels. `name` is the name of the built binary, of the CI
+# artifact and of the release file.
+[[kernel]]
+name = "smallaios-x86_64"
+target = "x86_64-unknown-none"
+package = "smallaios-arch-x86_64"
+rustflags = "-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel"
+
+[[kernel]]
+name = "smallaios-aarch64"
+target = "aarch64-unknown-none"
+package = "smallaios-arch-aarch64"
+rustflags = "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+
+[[kernel]]
+name = "smallaios-riscv64"
+target = "riscv64gc-unknown-none-elf"
+package = "smallaios-arch-riscv64"
+rustflags = "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
+
+# The container image is not a release file: it goes to the registry when the
+# owner publishes the draft. It is listed here so that the licence list covers
+# its binaries.
+[container]
+image = "ghcr.io/smallaios/smallaios"
+package = "smallaios-container"
+platforms = ["linux/amd64", "linux/arm64"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+
+# Files that a job of the release workflow writes.
+[[generated]]
+name = "THIRD-PARTY-LICENSES.md"
+
+# Test results that must be there, each for the released commit. They are
+# checked and not shipped.
+[[test_result]]
+name = "test-result-linux.txt"
+
+[[test_result]]
+name = "test-result-macos.txt"
