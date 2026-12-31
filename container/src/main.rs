@@ -272,6 +272,10 @@ fn main() {
 
 /// How long `--health-check` waits for the server, from connecting to
 /// the end of the answer. The compose file gives the check 5 seconds.
+///
+/// The server answers one request at a time (`server.rs`), so a check
+/// that arrives during a long answer fails here although the server
+/// works. `docs/getting-started.rst` and the compose file say so.
 const HEALTH_CHECK_BUDGET: Duration = Duration::from_secs(3);
 
 /// Asks the server on this machine's `port` for `/healthz`.

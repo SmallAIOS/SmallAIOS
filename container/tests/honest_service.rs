@@ -7,9 +7,10 @@
 //! what it answers or prints:
 //!
 //! - `/metrics` gives the number of models that can answer and the
-//!   number of inference requests received.
+//!   number of requests handed to an inference handler.
 //! - `--health-check` asks the running server at `/healthz` and ends
-//!   with an error when there is no good answer.
+//!   with an error when there is no good answer. That includes a server
+//!   that is busy with another request.
 //! - With `SMALLAIOS_BUS_BACKEND=can` the log says that no CAN message
 //!   reaches a model.
 //!
@@ -222,6 +223,38 @@ fn health_check_passes_while_the_server_runs() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+}
+
+/// A known limit, written down in `docs/getting-started.rst` and in the
+/// compose file: the server answers one request at a time, so the check
+/// fails while another client keeps it busy, although the server works.
+/// When `/healthz` is answered beside a running request, this test and
+/// those two texts change together.
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn health_check_fails_while_another_client_holds_the_server() {
+    let models = tempfile::tempdir().unwrap();
+    let server = Server::start(models.path(), &[]);
+
+    // Half a request: the server waits for the rest of it.
+    let mut busy = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    busy.write_all(b"POST /v1/inference HTTP/1.1\r\n").unwrap();
+
+    let output = health_check(server.port);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "nothing may look like success");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no full answer"), "{stderr}");
+
+    // The server was alive all the time: with the other client gone, the
+    // same check passes.
+    drop(busy);
+    let output = health_check(server.port);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
