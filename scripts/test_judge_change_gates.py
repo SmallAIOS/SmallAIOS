@@ -263,7 +263,8 @@ class RealWorkflowTests(unittest.TestCase):
         self.assertIn("runs-on: macos-latest", self.text)
         self.assertNotIn("test-macos", self.wanted)
         # The matrix of the other groups must not bring the macOS group back.
-        self.assertIn("--except arch-apple", self.text)
+        self.assertIn("--except-runner macos", self.text)
+        self.assertIn("--run-runner macos", self.text)
 
     def test_required_checks_of_2026_12_31_are_all_in_the_gate(self):
         # The required status checks on `develop` and `main` when this job

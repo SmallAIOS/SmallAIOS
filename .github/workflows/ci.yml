@@ -274,9 +274,10 @@ jobs:
         run: python3 scripts/test_matrix.py --verify
       - id: emit
         # `default` runs as the long-standing required "Unit Tests" check
-        # below; the matrix job carries the remaining groups. `arch-apple`
-        # needs a macOS machine and has a job of its own, `test-macos`.
-        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default --except arch-apple)" >> "$GITHUB_OUTPUT"
+        # below; the matrix job carries the remaining groups. Groups for a
+        # macOS machine (today `arch-apple`) are left out by their runner,
+        # not by name: they have a job of their own, `test-macos`.
+        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default --except-runner macos)" >> "$GITHUB_OUTPUT"
 
   test:
     name: Unit Tests
@@ -324,7 +325,8 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src
-      - run: python3 scripts/test_matrix.py --run arch-apple
+      # Every group whose runner is a macOS machine, today only `arch-apple`.
+      - run: python3 scripts/test_matrix.py --run-runner macos
 
   cuda-check:
     name: CUDA Feature Check (cargo check --features cuda)
