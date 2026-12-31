@@ -177,11 +177,11 @@ GOOD_BOOT='  SmallAIOS 0.2.1
 [boot] Entered at EL1
 [boot] Exception vectors at 0x40080800
 [irq]  QEMU virt: expecting a GICv3
-[irq]  1/5 distributor on
-[irq]  2/5 redistributor awake, INTID 27 enabled in group 1
-[irq]  3/5 CPU interface on
-[irq]  4/5 virtual timer armed: counter 62500000 Hz, tick 1000 Hz, interval 62500
-[irq]  5/5 first tick taken
+[irq]  1/5 distributor ... on
+[irq]  2/5 redistributor ... awake, INTID 27 enabled
+[irq]  3/5 CPU interface ... on
+[irq]  4/5 virtual timer ... armed: counter 62500000 Hz, tick 1000 Hz, interval 62500
+[irq]  5/5 first tick ... taken
   SmallAIOS 0.2.1 ready'
 GOOD_BEATS='[tick] heartbeat 1 ticks=1000 irqs=984 uptime_ms=1001 spurious=0 unexpected=0
 [tick] heartbeat 2 ticks=2000 irqs=1968 uptime_ms=2000 spurious=0 unexpected=0

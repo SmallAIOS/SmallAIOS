@@ -49,11 +49,10 @@ What we have right now, on `origin/develop`:
   `unikernel-orin-bringup-v1` is **done** (1.1–1.8 checked).
 - **Unikernel UEFI USB boot:** Phase 2 of `unikernel-orin-bringup-v1` is
   ~55% done. UEFI entry, DTB discovery via `EFI_DTB_TABLE_GUID`, and
-  banner-via-`con_out` are landed. **Open blocker:** Tegra Combined UART
-  (TCU) post-`ExitBootServices` access faults (SError EC=0x2F / sync
-  translation fault) — we don't yet have the NVIDIA-side privileged
-  path. This blocker is on the critical path of every Q4 2026
-  Orin-unikernel item below.
+  banner-via-`con_out` are landed. The post-`ExitBootServices` serial
+  console, long the open blocker, was resolved on 2026-12-27: the driver
+  had been using the SPE's UART address instead of the CPU's mailbox.
+  Next: drop to EL1 and run the timer tick on hardware (2.15, 2.16).
 - **Formal verification scaffolding:** 25 TLA+ models (22 in CI),
   6 SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
@@ -233,28 +232,16 @@ sequencing decision is what keeps the team from forking the codebase.
 
 ## Critical Path Analysis
 
-The single highest-leverage unblock is **`unikernel-orin-bringup-v1`
-Phase 2 task 2.10/2.11** — the TCU post-`ExitBootServices` UART access
-that currently faults with SError EC=0x2F / sync translation fault.
-Until that is resolved, every kernel-mode ARM feature
-(`aarch64-mte-pac-hardening-v1`, `tegra-smmu-isolation-v1`,
-`op-tee-bridge-v1`, `watchdog-lockstep-v1` on the Orin Cortex-R52F)
-is gated by interim `con_out`-routed output that doesn't survive EBS.
-The likely resolution paths, in order of cost:
+**Resolved 2026-12-27.** The single highest-leverage unblock was
+`unikernel-orin-bringup-v1` tasks 2.10/2.11, serial output after
+`ExitBootServices`. It needed neither an SMC into TF-A nor our own page
+tables: the driver was writing to `0x0C28_0000`, the physical UART owned by
+the SPE, instead of the TCU mailbox at `0x0C16_8000`.
 
-1. **SMC into TF-A vendor namespace** — cheapest if NVIDIA exposes a
-   TCU-print SMC in their reference TF-A. 1–2 weeks to discover and
-   wire up.
-2. **DTB parse + our own page tables + TCU MMIO map** — full solution.
-   3–4 weeks. Path generalizes to every other Tegra234 MMIO peripheral.
-3. **Status-quo: keep `con_out` until EBS deferred indefinitely** —
-   not viable; UEFI services aren't allowed to persist into a DAL A
-   kernel. Rule it out.
-
-Phase 2 sub-PR 2e.1 (or whatever the follow-up labels it) is the gate
-on which Q4 2026's ARM critical path hinges. **Recommend dedicating one
-engineer to it for Q3 2026** without parallelizing onto adjacent
-proposals.
+The gate on the kernel-mode ARM features (`aarch64-mte-pac-hardening-v1`,
+`tegra-smmu-isolation-v1`, `op-tee-bridge-v1`, `watchdog-lockstep-v1`) is
+now down to task 2.16. EL1, our own exception vectors and the timer tick run
+on Orin hardware (2.15, 2026-12-27); a run of ten minutes or more is left.
 
 Items that **can** parallelize Q3:
 
@@ -327,7 +314,8 @@ that doesn't double-back.
 
 **Targets:**
 
-- **Unblock TCU post-ExitBootServices on Tegra234.** Complete
+- **Unblock TCU post-ExitBootServices on Tegra234** (serial half done
+  2026-12-27; timer and interrupts remain). Complete
   `unikernel-orin-bringup-v1` Phase 2 sub-PR 2e.1 + 2f (GICv3 + timer
   + minimal interrupt dispatch on real Orin hardware). **One engineer,
   full-time.** Acceptance: kernel banner from a kernel-side

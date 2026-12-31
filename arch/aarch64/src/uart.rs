@@ -5,20 +5,11 @@
 //!
 //! - **QEMU virt** (`qemu-virt`): PL011 UART @ 0x0900_0000
 //! - **Tegra X1** (`tegra-x1`): NS16550A UART-A @ 0x7000_6000 (reg-shift=2)
-//! - **Tegra234** (`tegra234`): TCU @ 0x0C28_0000 — **stub for now**, the
-//!   real driver lands in sub-PR 2d (`tegra234_uart.rs`). Until then, the
-//!   stub silently drops bytes. **Do not interpret missing serial output
-//!   under `--features tegra234` as a boot failure** — it's expected and
-//!   the kernel still reaches its idle loop. Use the QEMU virt or Tegra X1
-//!   feature flag if you need observable serial output for now.
+//! - **Tegra234** (`tegra234`): Tegra Combined UART, see [`crate::tegra234_uart`]
 //!
 //! On Tegra X1, U-Boot pre-initializes UART-A at 115200 8N1.
 //! The `init()` function is a no-op — only polled TX is needed.
 
-// `platform` is only referenced by the qemu-virt and tegra-x1 inner modules;
-// the tegra234 stub drops bytes and the future TCU driver will live in its own
-// `tegra234_uart.rs` (sub-PR 2d), so gate the import to avoid a dead-import
-// warning under `--features tegra234`.
 #[cfg(any(feature = "qemu-virt", feature = "tegra-x1"))]
 use crate::platform;
 
@@ -36,6 +27,7 @@ mod pl011 {
     const UARTCR: usize = 0x030;
     const UARTIMSC: usize = 0x038;
 
+    const FR_BUSY: u32 = 1 << 3;
     const FR_TXFF: u32 = 1 << 5;
 
     #[inline(always)]
@@ -72,6 +64,14 @@ mod pl011 {
             write_reg(UARTDR, byte as u32);
         }
     }
+
+    pub fn flush() {
+        unsafe {
+            while (read_reg(UARTFR) & FR_BUSY) != 0 {
+                core::hint::spin_loop();
+            }
+        }
+    }
 }
 
 // ─── NS16550A (Tegra X1) ────────────────────────────────────────────────────
@@ -103,19 +103,10 @@ mod ns16550a {
     }
 }
 
-// ─── Tegra Combined UART (TCU) — Tegra234 ───────────────────────────────────
-//
-// The real TCU driver lives at `crate::tegra234_uart`. The `tcu_stub` that
-// preceded it (sub-PR 2b) has been removed — `tegra234_uart::putc` now
-// drives MMIO directly, and `--features tegra234` post-`ExitBootServices`
-// kernel output reaches the J-carrier UART header.
-
 // ─── Public API (platform-independent) ───────────────────────────────────────
 
-/// Initialize the UART. No-op on Tegra X1 (U-Boot pre-inits), on
-/// Tegra234 (NVIDIA's UEFI pre-inits, and the firmware's settings
-/// persist across `ExitBootServices`), and (trivially) on QEMU virt
-/// where `pl011::init` does the real work.
+/// Initialize the UART. Only QEMU virt needs it: U-Boot has already set up
+/// the Tegra X1's, and the SPE firmware the Tegra234's.
 pub fn init() {
     #[cfg(feature = "qemu-virt")]
     pl011::init();
@@ -133,6 +124,30 @@ pub fn putc(byte: u8) {
     ns16550a::putc(byte);
     #[cfg(feature = "tegra234")]
     crate::tegra234_uart::putc(byte);
+}
+
+/// Wait until everything written so far has left the machine, as far as
+/// that can be known. Call it before a step that might hang: output still
+/// queued at that moment may never be seen.
+pub fn flush() {
+    #[cfg(feature = "qemu-virt")]
+    pl011::flush();
+    #[cfg(feature = "tegra234")]
+    crate::tegra234_uart::flush();
+}
+
+/// Write one byte with a single store: no wait, no state, no other call.
+/// For the first instruction after a risky step. Follows a [`flush`].
+///
+/// # Safety
+/// The console registers must be mapped as device memory.
+#[cfg(target_os = "uefi")]
+pub unsafe fn breadcrumb(byte: u8) {
+    #[cfg(feature = "tegra234")]
+    let word = crate::tegra234_uart::message(byte);
+    #[cfg(not(feature = "tegra234"))]
+    let word = byte as u32;
+    core::ptr::write_volatile(crate::platform::UART_BASE as *mut u32, word);
 }
 
 /// Write a string to UART, converting `\n` to `\r\n`.

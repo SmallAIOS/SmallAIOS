@@ -1,19 +1,18 @@
 # Jetson Orin UEFI USB-boot quickstart (Phase 2)
 
-> **Status:** Phase 2 of `unikernel-orin-bringup-v1`. The current Tegra234
-> path runs end-to-end on real Orin hardware in **interim mode** —
-> `efi_main` skips `ExitBootServices` and the kernel uses UEFI's `con_out`
-> for serial output. The full memory map (16 GB on an Orin NX 16 GB) is
-> harvested from UEFI and the kernel reaches its idle loop. The remaining
-> work to make this a "real" kernel boot — post-EBS UART driver — is
-> tracked as a follow-up sub-PR. See `arch/aarch64/src/tegra234_uart.rs`
-> for the bring-up notes.
+> **Status:** Phase 2 of `unikernel-orin-bringup-v1`. On a real Orin NX the
+> kernel leaves UEFI (`ExitBootServices`), prints through its own serial
+> driver, drops from EL2 to EL1, installs its own exception vectors and runs
+> a 1000 Hz timer tick. It still uses UEFI's page tables. The longest run so
+> far is a little over four minutes; ten or more is still to do (task 2.16).
 
 This document covers booting the SmallAIOS unikernel directly from a USB
 stick on a Jetson Orin family devkit. The Orin's UEFI firmware loads the
-PE32+ `.efi` artifact, hands control to `efi_main`, which then either
-hands off to `kernel_main` (interim mode, current default) or stays in
-UEFI services until you explicitly exit them (future).
+PE32+ `.efi` artifact and hands control to `efi_main`, which moves the
+console to the kernel's own driver, exits UEFI's boot services, moves to EL1
+and calls `kernel_main`. If the device tree does not describe a Tegra234, or the
+serial mailbox does not work, it says why and calls `kernel_main` with boot
+services still running, printing through UEFI.
 
 **Distinct from `docs/jetson-kvm-quickstart.md`** — that doc covers the
 KVM-on-L4T smoke path (Phase 1), which keeps L4T running and exercises
@@ -28,7 +27,7 @@ hardware, no L4T involvement.
 
 - Jetson Orin family devkit. Tested on Orin NX 16 GB (P3767-0000 + P3768-0000 carrier, JetPack 6.2.1 / L4T R36.4.7).
 - USB stick, ≥ 256 MB. The image we produce is fixed at 256 MB by default; the actual `.efi` is ~1.9 MB.
-- USB-to-TTL serial cable connected to the J-class carrier's UART header. The Phase 2 kernel's only output channel is the TTL serial — there's no on-screen output until later sub-PRs add framebuffer support.
+- USB-to-TTL serial cable connected to the J-class carrier's UART header. **HDMI shows only the first few lines**, up to `Console continues on serial only`: those are printed through UEFI, and the kernel has no display driver. Everything after that is on the serial port.
 - A way to read the TTL on your build host: `picocom` or `screen` at **115200 8N1**.
 
 ### Build host
@@ -101,7 +100,9 @@ UEFI boot menu" below.
 
 ---
 
-## Expected serial output (interim mode)
+## Expected serial output
+
+Captured on an Orin NX 16 GB (firmware 36.4.7) on 2026-12-27:
 
 ```
 ========================================
@@ -109,7 +110,46 @@ UEFI boot menu" below.
 ========================================
 [boot] DTB at 0x000000046799D000
 [boot] EFI memory map: 12 conventional region(s)
-[boot] skipping ExitBootServices (interim mode); calling kernel_main
+[uart] TCU mailbox @ 0xC168000: console no longer uses UEFI
+[boot] Console continues on serial only (115200 8N1)
+[boot] Calling ExitBootServices
+[boot] UEFI boot services exited: 12 conventional region(s)
+[el1] DAIF on entry=0x3C0
+[el1] 1 state: HCR=0x88000000 SCTLR=0x30C5183D TCR=0x80853510 TTBR0=0x4723DC000 MAIR=0xFFBB4400 VBAR=0x46B8C0800
+[el1]   CNTHCTL=0x3 CNTVOFF=0x0 CPTR=0x32FF MDCR=0x6 CNTFRQ=0x1DCD650 SCTLR_EL1=0x30D00800
+[el1]   MIDR=0x410FD421 MPIDR=0x81000000 PFR0=0x1100000011111112 PFR1=0x10 MMFR0=0x101125 MMFR1=0x10212122
+[el1] 2 interrupt controller, from EL2
+[el1]    GICD va=0xF400000 par=0xF400B00 ok
+[el1]    GICR va=0xF440000 par=0xF440B00 ok
+[el1]    GICR+64K va=0xF450000 par=0xF450B00 ok
+>> [el1] 2a reading the distributor
+[el1]    GICD_CTLR=0x10 TYPER=0x79041E IIDR=0x300443B
+>> [el1] 2b reading the redistributor
+[el1]    GICR_TYPER=0x20
+>> [el1] 2c trying the timer interrupts
+[el1]    wanted=0x48000000 ours=0x48000000
+>> [el1] 3a walking the page tables, read only
+[el1]    63 tables, 17706 leaves, 12909 to change
+>> [el1] 3b patching them
+[el1]    code va=0x45E428360 leaf=0x45E42878F
+[el1]    vectors va=0x45E429800 leaf=0x45E42978F
+[el1]    EL2 vectors va=0x45E428800 leaf=0x45E42878F
+>> [el1] 4 programming EL2 controls and the EL1 regime
+[el1]    HCR=0x30080000000 SCTLR_EL1=0x30D0180D TCR_EL1=0x580903510 VBAR_EL1=0x45E429800 VBAR_EL2=0x45E428800
+>> [el1] 5 checking EL1's view
+[el1]    code va=0x45E428360 par=0xFF0000045E428B80 ok
+[el1]    vectors va=0x45E429800 par=0xFF0000045E429B80 ok
+[el1]    device tree va=0x46799D000 par=0xFF0000046799DB80 ok
+[el1]    stack va=0x4723FE5A0 par=0xFF000004723FEB80 ok
+[el1]    data va=0x45E5FD8B2 par=0xFF0000045E5FDB80 ok
+[el1]    heap va=0x81000000 par=0xFF00000081000B80 ok
+[el1]    console va=0xC168000 par=0xC168B00 ok
+[el1]    GICD va=0xF400000 par=0xF400B00 ok
+[el1]    GICR va=0xF440000 par=0xF440B00 ok
+[el1]    GICR+64K va=0xF450000 par=0xF450B00 ok
+>> [el1] 6 eret
+1
+[el1] 7 running at EL1
 
 ========================================
   SmallAIOS 0.2.1
@@ -118,27 +158,57 @@ UEFI boot menu" below.
 
 [boot] Stage 1: Early initialization
 [boot] BSS cleared, stack initialized
-[boot] Running at EL2
+[boot] Running at EL1
+[boot] Entered at EL2
+[boot] Exception vectors at 0x45E429800
+[boot] Exception vectors: system call and back ... ok
 [boot] DTB address: 0x46799D000
+[spec-exec-aarch64] CSV2=1 CSV3=1 profile=hardware-mitigated
 
 [boot] Stage 2: Memory detection
-[mem]  DTB parsed: 12 region(s), 15915 MiB usable RAM
+[mem]  DTB parsed: 12 region(s), 15906 MiB usable RAM
 
 [boot] Stage 2.5: Heap allocator
 [heap] Initialized: 976 MiB
 
 [boot] Stage 3: Interrupt controller
-[irq]  Interrupts stay off: UEFI still owns the exception vectors
+[irq]  1/5 distributor ... on
+[irq]  2/5 redistributor ... awake, INTID 27 enabled
+[irq]  3/5 CPU interface ... on
+[irq]  4/5 virtual timer ... armed: counter 31250000 Hz, tick 1000 Hz, interval 31250
+[irq]  5/5 first tick ... taken
 
 ========================================
   SmallAIOS 0.2.1 ready
 ========================================
+
+[tick] heartbeat 1 ticks=1000 irqs=989 uptime_ms=1001 early=0 spurious=0 unexpected=0
+[tick] heartbeat 2 ticks=2000 irqs=1989 uptime_ms=2001 early=0 spurious=0 unexpected=0
+[tick] heartbeat 3 ticks=3000 irqs=2989 uptime_ms=3001 early=0 spurious=0 unexpected=0
 ```
 
-The `[irq]` line was added on 2026-12-24 and has not been captured on
-hardware yet; the rest of the block is the captured output.
+Addresses vary from boot to boot. The lone `1` is the first thing printed
+from EL1, written with a single store so that it appears even if nothing
+after it works.
 
-After the `ready` line the kernel parks in `wfi`. To return to L4T,
+A line starting `>>` or ending in `...` is printed before the step it names.
+If the boot stops, the last such line is the step that hung.
+
+| Line | Meaning |
+|------|---------|
+| `[el1] Staying at EL2: reason=…` | A check before the move to EL1 failed. The kernel carries on at EL2 without a tick |
+| `[el2] FATAL …` | Something trapped to EL2: a mistake in the move, or an `hvc` |
+| `[exc] FATAL …` | A fault at EL1, with the syndrome and addresses |
+| `[lost]` | The serial mailbox was full for a while and output is missing here |
+
+After `ready` the kernel sleeps between timer interrupts and prints one
+heartbeat a second. `docs/jetson-kvm-quickstart.md` explains the fields.
+`irqs` trails `ticks` by a constant here (11), the periods that passed during
+start-up before interrupts were let in.
+
+**Do not leave the board running unattended.** The kernel has no fan control
+and does not read the temperature. The fan was seen standing still while the
+kernel ran. To return to L4T,
 power-cycle the Orin with the USB stick removed (UEFI falls through to
 the eMMC/NVMe boot entry).
 
@@ -174,7 +244,7 @@ console — no USB keyboard required.
 ## Recovery / unbricking
 
 The USB-boot path is non-destructive: it only loads from the USB stick
-and runs at EL2. **It does not modify NVRAM, eMMC, NVMe, or any
+into memory. **It does not modify NVRAM, eMMC, NVMe, or any
 persistent state.** Pull the USB stick, power-cycle, you're back in
 L4T.
 
@@ -217,9 +287,9 @@ something more invasive.
 
 You're seeing this from UEFI's exception handler. Most commonly means:
 
-1. The kernel post-EBS path is hitting an MMIO firewall (this is the
-   known interim-mode issue documented in
-   `arch/aarch64/src/tegra234_uart.rs`).
+1. The kernel touched an address that is firewalled or not mapped. Many
+   Tegra234 devices belong to another processor: UARTC at `0x0C28_0000`
+   is the SPE's, for example, and the CPU must use the mailbox instead.
 2. The DTB pointer is garbage (UEFI reported it at an unmapped address).
 3. ABI mismatch on `efi_main`.
 
@@ -263,14 +333,10 @@ above is the acceptance evidence.
 
 ## What this does NOT do
 
-- No interrupts or scheduler tick on the Orin yet. The GICv3 driver, the
-  exception vectors and the 1000 Hz tick exist and run under QEMU
-  (`docs/jetson-kvm-quickstart.md`), but this UEFI build does not use
-  them: it runs at EL2 with UEFI's vector table still installed. Turning
-  them on here needs the kernel to leave boot services and drop to EL1
-  first (tasks 2.15–2.16).
-- No post-EBS UART (TTL output goes silent the moment `ExitBootServices`
-  is called from EL2 — this is the open follow-up sub-PR after 2e-output).
+- No fan control and no temperature reading. See the warning above.
+- No page tables of its own: EL1 runs on UEFI's, with execute permission
+  removed from data and device memory.
+- One core. The other seven are never started.
 - No GPU / display / camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
