@@ -74,6 +74,17 @@ Every DMA-capable peripheral driver in SmallAIOS SHALL, on `smmu`-feature builds
 - **THEN** each driver SHALL call `smmu::attach_stream` with its corresponding Tegra234 stream ID(s) before enabling DMA in its engine
 - **AND** the stream-ID constants used SHALL come from `arch/aarch64/src/smmu/stream_id.rs` (the canonical Tegra234 TRM-derived constants) — drivers SHALL NOT hand-write stream-ID literals
 
+### Requirement: Display keeps its framebuffer
+When the kernel starts to deny unmapped streams and the device tree describes an enabled framebuffer, the kernel SHALL first map exactly that range, read-only, for the display's stream.
+
+#### Scenario: Picture stays
+- **WHEN** stream isolation is turned on with a picture on the screen
+- **THEN** the picture stays and the display raises no fault
+
+#### Scenario: Display reaches for other memory
+- **WHEN** the display reads an address outside its framebuffer
+- **THEN** the access is denied and reported like any other fault
+
 ### Requirement: SMMU fault handling and telemetry
 
 The SMMU global fault interrupt SHALL be routed to a structured fault handler that logs the offending stream, address, and syndrome, and SHALL increment per-stream fault counters surfaced via the kernel telemetry interface.

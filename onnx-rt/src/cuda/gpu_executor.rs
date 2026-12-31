@@ -43,6 +43,7 @@ use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
 use crate::operators::OpError;
 use crate::session::SessionError;
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 // ── DeviceTensor ────────────────────────────────────────────────────
 
@@ -308,7 +309,9 @@ pub fn execute_graph_gpu_with_weights_and_cache(
     });
 
     // Walk the graph in topological order.
+    let work = work_gate::join().map_err(SessionError::Stopped)?;
     for node_idx in graph.execution_order() {
+        work.boundary().map_err(SessionError::Stopped)?;
         let node = &graph.nodes[node_idx.index()];
         run_one_node(runtime, node, &mut value_map, cache_ctx.as_mut())?;
     }

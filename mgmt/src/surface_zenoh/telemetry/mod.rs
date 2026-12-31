@@ -20,8 +20,13 @@
 //! | `smallaios/metrics/cpu`              | 1 Hz    | `{ ts, per_core: [{ id, util_pct }] }`                                               |
 //! | `smallaios/metrics/mem`              | 1 Hz    | `{ ts, heap_used_bytes, heap_cap_bytes, page_alloc_count, page_free_count }`         |
 //! | `smallaios/metrics/inference`        | 1 Hz    | `{ ts, per_model: [{ name, qps, p50_us, p99_us, error_count }] }`                    |
+//! | `smallaios/metrics/thermal`          | 1 Hz    | `{ ts, state, temperature_millicelsius, reason, fan_duty_pct, fan_rpm, action, action_reason }` |
 //! | `smallaios/metrics/log`              | event   | `{ ts, level, target, msg, fields }`                                                 |
 //! | `smallaios/metrics/audit_fingerprint`| event   | `{ ts, hex_fingerprint, record_count, immudb_state }`                                |
+//!
+//! `thermal` (OpenSpec `orin-thermal-fan-v1`) is published only where the
+//! kernel watches the temperature. Elsewhere, as in the container,
+//! [`MetricsSource::thermal`] returns `None` and the key stays silent.
 //!
 //! ## Module map
 //!
@@ -57,7 +62,8 @@ pub use publisher::{
     MetricKey, PublishRecord, PublishSink, TelemetryError, TelemetryPublisher, METRIC_KEYS,
 };
 pub use schema::{
-    AuditFingerprint, CpuStat, ImmudbState, InferenceStat, LogLevel, LogRecord, MemStat, PerCpuUtil,
+    AuditFingerprint, CpuStat, ImmudbState, InferenceStat, LogLevel, LogRecord, MemStat,
+    PerCpuUtil, ThermalStat,
 };
 pub use source::{MetricsSource, StubMetricsSource};
 
@@ -83,6 +89,7 @@ pub fn config_interval_ms(key: MetricKey, config: &MetricsConfig) -> u32 {
         MetricKey::Cpu => config.cpu_interval_ms,
         MetricKey::Mem => config.memory_interval_ms,
         MetricKey::Inference => config.inference_interval_ms,
+        MetricKey::Thermal => config.thermal_interval_ms,
         // Event-driven keys ignore periodic cadence — but the
         // publisher still uses the value as a sanity floor when the
         // caller asks for periodic publication on those keys (used
@@ -116,14 +123,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_interval_resolves_cpu_mem_inference() {
+    fn config_interval_resolves_every_periodic_key() {
         let mut c = MetricsConfig::v1_defaults();
         c.cpu_interval_ms = 500;
         c.memory_interval_ms = 750;
         c.inference_interval_ms = 250;
+        c.thermal_interval_ms = 2000;
         assert_eq!(config_interval_ms(MetricKey::Cpu, &c), 500);
         assert_eq!(config_interval_ms(MetricKey::Mem, &c), 750);
         assert_eq!(config_interval_ms(MetricKey::Inference, &c), 250);
+        assert_eq!(config_interval_ms(MetricKey::Thermal, &c), 2000);
     }
 
     #[test]

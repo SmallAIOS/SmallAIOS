@@ -20,8 +20,40 @@
 // target `aarch64-unknown-uefi`) enters via `boot_uefi::efi_main` instead.
 #[cfg(target_os = "none")]
 pub mod boot;
+/// The SmallAIOS picture on an attached screen.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub mod boot_screen;
 pub mod console;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+pub mod contained;
+/// The Orin's fan, and switching the board off when it cannot be cooled.
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
+pub mod cooling;
+/// Status, uptime, temperature and fan on that picture, after leaving UEFI.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub mod live_panel;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+use contained as cooling;
+#[cfg(all(feature = "contained", target_os = "uefi"))]
+use contained as heat;
+#[cfg(all(feature = "cooling-test", target_os = "uefi"))]
+mod cooling_test;
 pub mod el2;
+/// Watching the Orin's temperature, and stopping work or the board in time.
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
+pub mod heat;
+#[cfg(all(
+    any(
+        feature = "cooling-test",
+        feature = "heat-board-test",
+        feature = "heat-silent-test",
+        feature = "soak-board-test"
+    ),
+    target_os = "uefi"
+))]
+mod heat_test;
+#[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
+pub mod one_page;
 // Exception vectors. In the UEFI builds they are installed only after the
 // kernel has left UEFI.
 #[cfg(any(target_os = "none", target_os = "uefi"))]
@@ -36,12 +68,16 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
+#[cfg(all(not(feature = "contained"), target_os = "uefi"))]
+pub(crate) mod mmio;
 pub mod paging;
 pub mod platform;
 /// Speculative-execution silicon detection + profile selection
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
 pub mod syscall;
+#[cfg(all(feature = "thermal-probe", target_os = "uefi"))]
+pub mod thermal_probe;
 /// Timer interrupt and idle-loop heartbeat (QEMU `virt` on bare metal, and
 /// the UEFI builds).
 #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
@@ -143,6 +179,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     uart::put_hex(dtb_addr);
     uart::puts("\n");
 
+    // Before anything that takes time or could go wrong: leaving UEFI
+    // stopped the fan.
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    cooling::start(vectors_installed);
+
     // Speculative-execution silicon detection + profile selection.
     // OpenSpec `spec-exec-mitigations-v1` (Phase 3 — aarch64). Runs before
     // the syscall path is reachable so the dispatch barrier profile is
@@ -231,6 +272,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         uart::puts("[irq]       Interrupts stay off.\n");
         false
     };
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    let tick_running = cooling::after_timer(tick_running);
     #[cfg(feature = "tegra-x1")]
     {
         uart::puts("[irq]  GICv2 GICD @ 0x");
@@ -383,6 +426,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     console::puts("========================================\n");
     console::puts("\n");
 
+    #[cfg(all(feature = "thermal-probe", target_os = "uefi"))]
+    if vectors_installed && boot_uefi::boot_services_exited() {
+        // SAFETY: `dtb_addr` is the device tree UEFI published.
+        unsafe { thermal_probe::after_exit(dtb_addr as *const core::ffi::c_void) };
+    }
+
     // A console that lost output looks like a kernel that skipped steps.
     #[cfg(feature = "tegra234")]
     if tegra234_uart::dropped() > 0 {
@@ -393,8 +442,22 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
 
     #[cfg(any(all(feature = "qemu-virt", target_os = "none"), target_os = "uefi"))]
     if tick_running {
+        // With a running tick UEFI is gone and faults are caught. The fan
+        // runs, too, if that is our job.
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        live_panel::start();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
+        #[cfg(all(
+            any(
+                feature = "cooling-test",
+                feature = "heat-board-test",
+                feature = "heat-silent-test",
+                feature = "soak-board-test"
+            ),
+            target_os = "uefi"
+        ))]
+        heat_test::run();
         #[cfg(not(feature = "irq-selftest"))]
         tick::idle_loop();
     }
@@ -462,5 +525,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         uart::put_dec(location.line() as u64);
     }
     uart::puts("\n");
+    // Where the kernel has a fan to look after, that comes first.
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    cooling::end_fatal();
+    #[cfg(not(all(feature = "uefi", target_os = "uefi")))]
     halt_loop();
 }

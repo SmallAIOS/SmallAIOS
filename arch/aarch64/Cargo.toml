@@ -53,6 +53,41 @@ tegra234 = ["uefi"]
 uefi = []
 # QEMU `virt` booted through UEFI. Exists to test the Tegra234 path.
 uefi-virt-test = ["qemu-virt", "uefi"]
+# Bring-up only: print what the firmware leaves behind for the fan, the
+# temperature sensors and the screen, before and after leaving UEFI. Reads
+# and asks, changes nothing; the kernel around it still starts the fan. See
+# `thermal_probe.rs`.
+thermal-probe = ["uefi"]
+# Also ask the power controller through UEFI. That call has no time limit,
+# so it can be left out if it ever hangs.
+thermal-probe-bpmp = ["thermal-probe"]
+# QEMU only: a stand-in for the Orin's power controller and fan, with faults
+# chosen by flags in the device tree. See `cooling_test.rs`.
+cooling-test = ["uefi-virt-test"]
+# Board tests of the fan, with someone watching. Never for normal use:
+# the first measures the power controller and runs the fan at 100, 50 and
+# 100 %; the second pretends the power controller is silent, so the board
+# counts down and switches itself off.
+fan-board-test = ["tegra234"]
+fan-silent-test = ["tegra234"]
+# Board tests of the temperature limits, with someone watching. The first
+# warms the chip a little and then uses limits just below idle, so the board
+# warns, stops work and switches itself off; the second pretends for 45 s
+# that the sensor is gone. For the temperature before the handover, build the
+# first with `thermal-probe-bpmp` too. See `heat_test.rs`.
+heat-board-test = ["tegra234"]
+heat-silent-test = ["tegra234"]
+# Half an hour idle, half an hour with one core busy, with someone watching.
+soak-board-test = ["tegra234"]
+# For running under something more trusted that owns the board's fan, power
+# controller and power switch: leaves all code for them out. Goes with
+# `tegra234` or `uefi-virt-test`. Refuses to leave UEFI if nothing is above
+# it, because that would stop the fan. See `contained.rs`.
+contained = ["uefi"]
+# Our logo and a few facts on an attached screen, drawn through UEFI before
+# leaving it, and then kept up to date in display memory. On in the normal Orin image; leave it out for a build that
+# must not touch the display. See `boot_screen.rs` and `live_panel.rs`.
+boot-screen = ["uefi"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

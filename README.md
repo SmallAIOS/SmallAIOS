@@ -1,5 +1,10 @@
 # SmallAIOS
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-dark.svg">
+  <img src="assets/brand/logo-light.svg" alt="SmallAIOS" height="100">
+</picture>
+
 **A minimal, secure, Rust-based operating system kernel purpose-built for AI inference workloads.**
 
 [![CI](https://github.com/SmallAIOS/SmallAIOS/actions/workflows/ci.yml/badge.svg)](https://github.com/SmallAIOS/SmallAIOS/actions/workflows/ci.yml)

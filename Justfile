@@ -72,7 +72,7 @@ build-kernel-tegra234:
 # (no ExitBootServices yet). Sub-PR 2d adds the real ExitBootServices +
 # kernel_main handoff alongside the TCU UART driver. See task 2.9.
 build-kernel-uefi:
-    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234 {{build_std}}
+    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen {{build_std}}
 
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
@@ -376,7 +376,7 @@ fmt-check:
 # === TLA+ Formal Verification ===
 
 tla_dir := "formal/tla"
-tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport"
+tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport BpmpChannel"
 
 # Verify all TLA+ models with TLC
 tla-verify:

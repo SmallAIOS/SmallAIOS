@@ -56,6 +56,7 @@
 - [ ] 3.3 USB XHCI — attach `StreamId::USB` from the `smallaios-usb` crate's controller init. This is the highest-impact non-GPU stream: USB is the easiest physical attack surface.
 - [ ] 3.4 SDMMC — attach `StreamId::SDMMC_*` from the eMMC/SD driver init.
 - [ ] 3.5 Document in `docs/architecture.md` (Layer 2 section) the SMMU-enforced DMA isolation model with a table of stream-ID → driver mappings.
+- [ ] 3.6 Keep the display running: the firmware leaves the display controller reading the framebuffer named by the `simple-framebuffer` node of the device tree (on Orin NX, 8 MiB at `0x47DE00000`). Before denying unmapped streams, map that range read-only for the display's stream, or the picture of `boot-splash-branding-v1` goes blank and every refresh raises a fault. In a `contained` build the display belongs to what is above the kernel. Verify on the board with a screen attached.
 
 ## 4. Phase 4 — Fault handler + telemetry
 

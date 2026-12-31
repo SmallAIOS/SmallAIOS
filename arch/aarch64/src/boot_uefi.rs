@@ -11,6 +11,7 @@
 //! 2. Find the DTB in `system_table.configuration_table[]`.
 //! 3. If the DTB says this is a Tegra234, move console output to the TCU
 //!    mailbox (`tegra234_uart`), which does not depend on UEFI.
+//!    With the `boot-screen` feature, then draw our picture (`boot_screen`).
 //! 4. Leave UEFI: `GetMemoryMap` + `ExitBootServices`.
 //! 5. Drop from EL2 to EL1 (`uefi_el1`).
 //! 6. Jump to `kernel_main(dtb_addr)`.
@@ -39,7 +40,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// # Safety
 /// Only written from `efi_main`, only once, while still under UEFI's
 /// boot-services environment (single-threaded, identity-mapped).
-static mut DTB_PTR: *const c_void = core::ptr::null();
+pub(crate) static mut DTB_PTR: *const c_void = core::ptr::null();
 
 /// System-table pointer captured during `efi_main`, used by
 /// `crate::tegra234_uart` to print through `con_out`.
@@ -206,7 +207,7 @@ static mut MEMORY_MAP_BUF: MemoryMapBuf = MemoryMapBuf([0; MEMORY_MAP_BUF_SIZE])
 const EFI_INVALID_PARAMETER: usize = 0x8000_0000_0000_0002;
 
 /// `EFI_UNSUPPORTED`.
-#[cfg(not(feature = "tegra234"))]
+#[cfg(any(not(feature = "tegra234"), feature = "contained"))]
 const EFI_UNSUPPORTED: usize = 0x8000_0000_0000_0003;
 
 /// Leave UEFI: `GetMemoryMap` then `ExitBootServices`, retrying once if the
@@ -235,6 +236,10 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
             // handle one yet.
             unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
             unsafe { record_regions(&map) };
+            #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+            unsafe {
+                FINAL_MAP = Some(map)
+            };
             return status;
         }
         if status.0 != EFI_INVALID_PARAMETER {
@@ -255,20 +260,39 @@ const MACHINE: &str = "linux,dummy-virt";
 /// # Safety
 /// `dtb` must be null or the device tree UEFI published.
 unsafe fn is_our_machine(dtb: *const c_void) -> bool {
+    unsafe { dtb_blob(dtb) }
+        .is_some_and(|blob| smallaios_kernel::fdt::root_is_compatible(blob, MACHINE))
+}
+
+/// What the device tree calls this machine.
+///
+/// # Safety
+/// As for [`is_our_machine`].
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+unsafe fn model(dtb: *const c_void) -> Option<&'static str> {
+    let fdt = smallaios_kernel::fdt::Fdt::new(unsafe { dtb_blob(dtb) }?)?;
+    let name = fdt.root()?.property("model")?.split(|&b| b == 0).next()?;
+    core::str::from_utf8(name).ok().filter(|n| !n.is_empty())
+}
+
+/// The device tree as bytes, if it looks like one.
+///
+/// # Safety
+/// As for [`is_our_machine`], and nothing may write to it afterwards.
+pub(crate) unsafe fn dtb_blob(dtb: *const c_void) -> Option<&'static [u8]> {
     /// Larger than any real device tree.
     const MAX_DTB: usize = 16 * 1024 * 1024;
     if dtb.is_null() {
-        return false;
+        return None;
     }
     // The header gives the size, so read that much first.
     let header = unsafe { core::slice::from_raw_parts(dtb as *const u8, 8) };
     let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if magic != smallaios_kernel::fdt::FDT_MAGIC || size > MAX_DTB {
-        return false;
+        return None;
     }
-    let blob = unsafe { core::slice::from_raw_parts(dtb as *const u8, size) };
-    smallaios_kernel::fdt::root_is_compatible(blob, MACHINE)
+    Some(unsafe { core::slice::from_raw_parts(dtb as *const u8, size) })
 }
 
 /// UEFI image entry point. Called by the firmware after `LoadImage` +
@@ -287,6 +311,18 @@ pub unsafe extern "efiapi" fn efi_main(
     image_handle: Handle,
     system_table: *const SystemTable,
 ) -> Status {
+    // UEFI's console also writes on the screen, over the firmware's logo. So
+    // take that away first, and say so on serial alone, where possible.
+    // SAFETY: boot services are running.
+    #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+    unsafe {
+        DTB_PTR = find_dtb(system_table);
+        if serial_already_ours(is_our_machine(DTB_PTR)) {
+            uart::puts("\n>> [scrn] Clearing the screen\n");
+            uart::flush();
+        }
+        crate::boot_screen::blank(system_table);
+    }
     unsafe {
         print(
             system_table,
@@ -347,6 +383,16 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe { print(system_table, "TEST BUILD - QEMU ONLY: wrong machine\r\n") };
         return Status(EFI_UNSUPPORTED);
     }
+    #[cfg(all(feature = "contained", target_os = "uefi"))]
+    if !crate::contained::may_leave_uefi() {
+        unsafe {
+            print(
+                system_table,
+                "[boot] CONTAINED BUILD, but nothing is above it (EL2): back to UEFI\r\n",
+            )
+        };
+        return Status(EFI_UNSUPPORTED);
+    }
     if unsafe { take_console(ours) } {
         // `con_out` also drives the HDMI console, which gets nothing after
         // this. Say so, or the screen looks like a hang.
@@ -356,6 +402,16 @@ pub unsafe extern "efiapi" fn efi_main(
                 "[boot] Console continues on serial only (115200 8N1)\r\n",
             );
         }
+        // SAFETY: boot services are running and the console is our own.
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        unsafe {
+            crate::boot_screen::picture(system_table, model(dtb))
+        };
+        // SAFETY: as above.
+        #[cfg(feature = "thermal-probe")]
+        unsafe {
+            crate::thermal_probe::before_exit(system_table, dtb)
+        };
         uart::puts("[boot] Calling ExitBootServices\n");
         let status = unsafe { exit_boot_services(image_handle, system_table) };
         if !status.is_success() {
@@ -364,9 +420,22 @@ pub unsafe extern "efiapi" fn efi_main(
             uart::puts("[boot] FATAL: could not leave UEFI, status=0x");
             uart::put_hex(status.0 as u64);
             uart::puts("\n");
+            // UEFI may already have stopped the fan.
+            #[cfg(target_os = "uefi")]
+            {
+                // SAFETY: `dtb` is what UEFI published.
+                unsafe { crate::cooling::take_charge(dtb) };
+                crate::cooling::end_fatal();
+            }
+            #[cfg(not(target_os = "uefi"))]
             crate::halt_loop();
         }
         BOOT_SERVICES_EXITED.store(true, Ordering::Relaxed);
+        // SAFETY: `dtb` is what UEFI published.
+        #[cfg(target_os = "uefi")]
+        unsafe {
+            crate::cooling::take_charge(dtb)
+        };
         uart::puts("[boot] UEFI boot services exited: ");
         uart::put_dec(efi_memory_region_count() as u64);
         uart::puts(" conventional region(s)\n");
@@ -379,6 +448,24 @@ pub unsafe extern "efiapi" fn efi_main(
     }
 
     crate::kernel_main(dtb as u64);
+}
+
+/// Whether [`uart`] can print without UEFI's console, before the kernel
+/// moves to it for good in [`take_console`]. Says nothing.
+///
+/// # Safety
+/// `ours` must be the result of [`is_our_machine`].
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+unsafe fn serial_already_ours(ours: bool) -> bool {
+    #[cfg(feature = "tegra234")]
+    return ours && unsafe { crate::tegra234_uart::enable_mailbox() }.is_ok();
+    #[cfg(not(feature = "tegra234"))]
+    {
+        if ours {
+            uart::init();
+        }
+        ours
+    }
 }
 
 /// Move the console off UEFI. Returns whether it is independent now.
@@ -412,6 +499,11 @@ unsafe fn take_console(ours: bool) -> bool {
         uart::init();
         uart::puts("[boot] TEST BUILD - QEMU ONLY\n");
     }
+    // A console that needs UEFI, as on a Jetson with a different firmware.
+    #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
+    if crate::cooling_test::has("stay-in-uefi") {
+        return false;
+    }
     ours
 }
 
@@ -432,10 +524,32 @@ pub fn boot_services_exited() -> bool {
 }
 
 /// What `GetMemoryMap` returned. The descriptors are in `MEMORY_MAP_BUF`.
+#[derive(Clone, Copy)]
 struct MemoryMap {
     size: usize,
     key: usize,
     desc_size: usize,
+}
+
+/// The map UEFI left behind. Nothing writes to its buffer after this is set.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+static mut FINAL_MAP: Option<MemoryMap> = None;
+
+/// All of the memory map as UEFI left it: type, first address and number of
+/// pages. Empty while UEFI is running.
+#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+pub fn final_memory_map() -> impl Iterator<Item = (u32, u64, u64)> {
+    // SAFETY: set once, before anything calls this.
+    let (count, step) = match unsafe { FINAL_MAP } {
+        Some(map) => (map.size / map.desc_size, map.desc_size),
+        None => (0, 0),
+    };
+    let buffer = (&raw const MEMORY_MAP_BUF) as *const u8;
+    (0..count).map(move |i| {
+        // SAFETY: as in `record_regions`; the buffer does not change now.
+        let entry = unsafe { &*(buffer.add(i * step) as *const MemoryDescriptor) };
+        (entry.typ, entry.physical_start, entry.number_of_pages)
+    })
 }
 
 /// Fetch UEFI's memory map into `MEMORY_MAP_BUF`.

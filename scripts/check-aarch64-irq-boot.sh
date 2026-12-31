@@ -16,7 +16,9 @@
 #   tick      A machine with a GICv3. All five bring-up steps, the ready
 #             banner, and at least three heartbeats that are numbered in
 #             order, agree with the hardware counter, and show at least
-#             one timer interrupt for every four ticks.
+#             one timer interrupt for every four ticks. Where the kernel
+#             watches a temperature, every heartbeat must show one, or say
+#             why there is none.
 #   no-gic    A machine without a GICv3. The kernel must say it is
 #             skipping interrupts, still reach the ready banner, and print
 #             no heartbeat.
@@ -121,6 +123,30 @@ check_tick() { # <log> <entry el or empty>
             if (spurious + 0 != 0) bad("spurious interrupts")
             if (unexpected + 0 != 0) bad("interrupts from a source nothing enabled")
             last_ticks = ticks
+            # Only boards that cool themselves show these, and then always.
+            temp = field("temp_c"); fan = field("fan"); work = field("work")
+            if (beats == 1) watched = temp != ""
+            if (watched != (temp != "") || watched != (fan != "") || watched != (work != ""))
+                bad("temperature, fan and work do not appear together on every line")
+            if (watched) {
+                if (temp ~ /^-?[0-9]+\.[0-9]$/) {
+                    if (temp + 0 < -40 || temp + 0 > 125) bad("impossible temperature")
+                    if (temp + 0 >= 85 && work == "accepted") bad("work accepted on a hot chip")
+                } else if (temp !~ /^unknown:[a-z-]+$/) bad("not a temperature")
+                if (work !~ /^(accepted|firmware-in-charge|not-cooled|too-hot|temperature-unknown|fan-stopped|powering-off)$/)
+                    bad("no such state of work")
+                # New work must be refused after 3 s without a reading.
+                unknown = temp ~ /^unknown/ ? unknown + 1 : 0
+                if (unknown >= 6 && work == "accepted") bad("work accepted without a temperature")
+                # A contained kernel has no fan, and then no temperature.
+                if (fan == "not-ours") {
+                    if (temp != "unknown:not-supplied" || work == "accepted") bad("contained, but with a temperature or work")
+                } else if (fan != "full") bad("the fan is not at full speed")
+                rotation = field("rotation"); rpm = field("rpm")
+                if (rotation !~ /^(not-checked|turning|stopped)$/) bad("no such state of rotation")
+                if (rotation != "not-checked" && rpm !~ /^[0-9]+$/) bad("rotation without a speed")
+                if (rotation == "stopped" && work == "accepted") bad("work accepted with a stopped fan")
+            }
         }
         END {
             if (failed) exit 1
@@ -230,6 +256,54 @@ self_test() {
 $GOOD_BEATS"
     expect pass "good boot, entry EL checked" tick "$GOOD_BOOT
 $GOOD_BEATS" --entry-el 1
+    local cool=' temp_c=40.2 fan=full rotation=not-checked work=accepted'
+    expect pass "with temperature" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/")"
+    expect pass "temperature below zero" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/40.2/-0.5}/")"
+    expect pass "temperature unknown for a while" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/unknown:timeout/")"
+    expect fail "temperature missing on one line" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "1,2s/\$/$cool/")"
+    expect fail "unknown without a reason" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/unknown/")"
+    expect fail "impossible temperature" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/200.0/")"
+    expect pass "hot, no work" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/86.0/; 2s/accepted/too-hot/")"
+    expect pass "nearly hot" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/84.9/")"
+    expect fail "hot, work accepted" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/40.2/85.0/")"
+    expect fail "no such state of work" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/accepted/banana}/")"
+    local blind state
+    for state in accepted temperature-unknown; do
+        blind=$(for i in 1 2 3 4 5 6; do
+            echo "[tick] heartbeat $i ticks=${i}000 irqs=${i}000 uptime_ms=${i}000 spurious=0 unexpected=0 temp_c=unknown:timeout fan=full rotation=not-checked work=$state"
+        done)
+        expect "$([ $state = accepted ] && echo fail || echo pass)" "six seconds without a temperature, work=$state" tick "$GOOD_BOOT
+$blind"
+    done
+    expect fail "fan not at full speed" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/fan=full/fan=off/")"
+    expect pass "fan turning" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/not-checked/turning rpm=5000}/")"
+    expect pass "fan stopped, no work" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/not-checked work=accepted/stopped rpm=0 work=fan-stopped/")"
+    expect fail "fan stopped, work accepted" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$cool/; 2s/not-checked/stopped rpm=0/")"
+    expect fail "turning, but no speed" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/not-checked/turning}/")"
+    expect fail "no such state of rotation" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${cool/not-checked/perhaps}/")"
+    local contained=" temp_c=unknown:not-supplied fan=not-ours rotation=not-checked work=temperature-unknown"
+    expect pass "contained" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/$contained/")"
+    expect fail "contained, but accepts work" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${contained/temperature-unknown/accepted}/")"
+    expect fail "contained, but has a temperature" tick "$GOOD_BOOT
+$(printf '%s\n' "$GOOD_BEATS" | sed "s/\$/${contained/unknown:not-supplied/40.2}/")"
     expect fail "wrong entry EL" tick "$GOOD_BOOT
 $GOOD_BEATS" --entry-el 2
     expect fail "no heartbeat at all" tick "$GOOD_BOOT"

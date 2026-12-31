@@ -139,6 +139,15 @@ transport Y."
   authenticated root session. (2) RISC-V SBI path is QEMU-only;
   documented as such.
 
+## Relation to `orin-thermal-fan-v1`
+
+On the Orin the kernel can already switch the board off by itself: too hot, or not cooled. That path is `cooling::power_off` in `arch/aarch64`.
+
+- Both use the same firmware call, `interrupts::psci_system_off`. There is one wrapper, and it takes `smc` or `hvc` from the device tree: the Orin's firmware answers `smc`, not `hvc` as written above.
+- A safety power-off has no requester, so the Root rule and the confirmation nonce do not apply to it. It writes its audit record within half a second or goes on without one.
+- `system_status()` also reports the temperature (known, or unknown with a reason), the fan state and whether work is accepted, from the same source as `smallaios/metrics/thermal`.
+- In a build for contained use neither path may exist: the power of the board belongs to the trusted side.
+
 ## Open Questions
 
 1. Should `system_power` block until the inference scheduler has

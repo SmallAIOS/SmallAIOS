@@ -20,9 +20,15 @@ pub mod hal;
 pub mod mem;
 pub mod safety;
 pub mod sched;
+pub mod screen;
 pub mod spec_exec;
 pub mod state;
 pub mod syscall;
+pub mod tegra234;
+pub mod thermal;
+/// Whether inference work may run. Lives in `sched-types`, because the ONNX
+/// runtime asks it and must not depend on the kernel.
+pub use smallaios_sched_types::work_gate;
 
 #[cfg(feature = "verified-boot")]
 pub mod boot_integrity;
