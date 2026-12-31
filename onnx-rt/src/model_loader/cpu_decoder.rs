@@ -290,6 +290,11 @@ impl CpuDecoderSession {
         self.threshold = multiply_adds;
     }
 
+    /// From how many multiply-adds on a product is shared.
+    pub fn parallel_threshold(&self) -> usize {
+        self.threshold
+    }
+
     /// Number of tokens the model has seen since the last reset.
     pub fn position(&self) -> usize {
         self.position

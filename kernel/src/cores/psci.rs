@@ -112,7 +112,9 @@ impl Cpus {
 }
 
 /// List the enabled children of `/cpus` with `device_type = "cpu"` and
-/// `enable-method = "psci"`. The core that asks must be among them.
+/// `enable-method = "psci"`. The core that asks must be among the enabled
+/// ones; it runs already, so its own `enable-method` is not asked for (QEMU
+/// gives a machine with one core none).
 pub fn cpus(fdt: &Fdt<'_>, own_mpidr: u64) -> Result<Cpus, Refusal> {
     let own = affinity(own_mpidr);
     let not_listed = Refusal::NotListed(own);
@@ -132,17 +134,22 @@ pub fn cpus(fdt: &Fdt<'_>, own_mpidr: u64) -> Result<Cpus, Refusal> {
         if !node.is_child_of("/cpus")
             || !node.is_enabled()
             || node.property("device_type") != Some(b"cpu\0")
-            || !node.has_string("enable-method", "psci")
         {
             return false;
         }
         let Some(reg) = node.number("reg", cells) else {
             return false;
         };
-        found.listed += 1;
         if reg == own {
             own_seen = true;
-        } else if found.count < MOST - 1 {
+            found.listed += 1;
+            return false;
+        }
+        if !node.has_string("enable-method", "psci") {
+            return false;
+        }
+        found.listed += 1;
+        if found.count < MOST - 1 {
             found.others[found.count] = reg;
             found.count += 1;
         }
@@ -314,8 +321,14 @@ mod tests {
         let fdt = Fdt::new(&blob).unwrap();
         let found = cpus(&fdt, 0).unwrap();
         assert_eq!((found.listed, found.others()), (2, &[3u64][..]));
-        // This core is there but cannot be started by PSCI: not listed.
-        assert_eq!(cpus(&fdt, 2), Err(Refusal::NotListed(2)));
+        // This core runs, however it was started. A disabled one is not listed.
+        let found = cpus(&fdt, 2).unwrap();
+        assert_eq!((found.listed, found.others()), (3, &[0u64, 3][..]));
+        assert_eq!(cpus(&fdt, 1), Err(Refusal::NotListed(1)));
+        // QEMU's machine with one core: no `enable-method` at all.
+        let blob = tree(Some((V1, b"smc\0")), 1, &[(0, None, b"\0")]);
+        let found = cpus(&Fdt::new(&blob).unwrap(), 0).unwrap();
+        assert_eq!((found.listed, found.count), (1, 0));
         // Alone.
         let blob = tree(Some((V1, b"smc\0")), 1, &cpus_in[..1]);
         let found = cpus(&Fdt::new(&blob).unwrap(), 0).unwrap();

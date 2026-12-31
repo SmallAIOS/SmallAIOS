@@ -4,7 +4,9 @@
 //! Answer a prompt with the model `model` left in memory (OpenSpec
 //! `orin-baremetal-llm-cpu-v1`).
 //!
-//! Runs once after boot, on one core, in the main flow. All of it, loading
+//! Runs once after boot, on one core, in the main flow. If the stage file asks
+//! for more cores (`cores.rs`), the same question is then answered once more
+//! on all of them, and the logits of the two answers are compared. All of it, loading
 //! included, is one piece of work for the work gate. Its monitor, which the
 //! runtime calls before every operator, also prints the heartbeat and keeps
 //! the panel going.
@@ -385,10 +387,14 @@ fn answer() -> Result<(), Failure> {
         stop_sequences: Vec::new(),
         sampling: SamplingParams::greedy(),
     };
+    #[cfg(feature = "more-cores")]
+    let again = crate::cores::asked() > 1;
+    #[cfg(not(feature = "more-cores"))]
+    let again = false;
     let mut measured = Measured {
         decoder: &mut session,
         speed,
-        logits: wants_answer().then(Vec::new),
+        logits: (wants_answer() || again).then(Vec::new),
     };
     let output = GenerationLoop::new(&mut measured, &tokenizer).generate(
         &prompt,
@@ -400,8 +406,9 @@ fn answer() -> Result<(), Failure> {
         },
     )?;
     let speed = measured.speed;
-    #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
     let logits = measured.logits.take();
+    // Used by the answer on more cores and by the GPU's, if either is built.
+    let _ = &logits;
     say!(
         "End of answer: {}",
         match output.finish_reason {
@@ -441,8 +448,20 @@ fn answer() -> Result<(), Failure> {
             speed.prompt_ms() % 1000 / 100
         ),
     );
+    #[cfg(feature = "more-cores")]
+    if again {
+        let first = First {
+            tokens: &output.tokens,
+            logits: logits.as_deref().unwrap_or(&[]),
+            speed,
+        };
+        let asked = (&prompt[..], &config);
+        if let Err(failure) = on_all_cores(&mut session, &tokenizer, asked, &first, &work) {
+            say_end(&failure);
+        }
+    }
     #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
-    if let Some(logits) = logits {
+    if let Some(logits) = logits.filter(|_| wants_answer()) {
         let kept = Kept {
             tokenizer,
             session,
@@ -457,6 +476,205 @@ fn answer() -> Result<(), Failure> {
         unsafe { KEPT = Some(kept) };
     }
     Ok(())
+}
+
+/// The answer on one core, for the one on all cores to be compared with.
+#[cfg(feature = "more-cores")]
+struct First<'a> {
+    tokens: &'a [u32],
+    logits: &'a [Vec<f32>],
+    speed: Speed,
+}
+
+/// Tells the other cores' lender at which step the answer is.
+#[cfg(feature = "more-cores")]
+struct Counted<'a, D> {
+    decoder: &'a mut D,
+    step: u32,
+}
+
+#[cfg(feature = "more-cores")]
+impl<D: DecoderStep> DecoderStep for Counted<'_, D> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.step = 0;
+        crate::cores::at_step(0);
+        self.decoder.prefill(tokens)
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+        self.step += 1;
+        crate::cores::at_step(self.step);
+        self.decoder.step(token)
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+/// The SHA-256 of logits, as text: of every number's four bytes, lowest first.
+#[cfg(feature = "more-cores")]
+fn sha256_of(logits: &[Vec<f32>], work: &work_gate::Work<'_>) -> alloc::string::String {
+    use smallaios_kernel::model_files::Sha256;
+    let mut sum = Sha256::default();
+    for row in logits {
+        for numbers in row.chunks(4096) {
+            let mut bytes = [0u8; 4096 * 4];
+            for (to, from) in bytes.chunks_exact_mut(4).zip(numbers) {
+                to.copy_from_slice(&from.to_le_bytes());
+            }
+            sum.update(&bytes[..numbers.len() * 4]);
+        }
+        // The heartbeat goes on. Whether work must stop is asked elsewhere.
+        let _ = work.boundary();
+    }
+    let mut text = alloc::string::String::new();
+    for byte in sum.finalize() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Start the cores that were asked for, answer the same question on all of
+/// them, and compare every logit with the answer on one core.
+#[cfg(feature = "more-cores")]
+fn on_all_cores(
+    session: &mut CpuDecoderSession,
+    tokenizer: &Tokenizer,
+    (prompt, config): (&[u32], &GenerationConfig),
+    first: &First<'_>,
+    work: &work_gate::Work<'_>,
+) -> Result<(), Failure> {
+    use crate::cores;
+    cores::start(&mut || {
+        // Whether work must stop is asked below.
+        let _ = work.boundary();
+    });
+    let count = cores::computing();
+    if count < 2 {
+        return Ok(());
+    }
+    work.boundary().map_err(Failure::Stopped)?;
+    #[cfg(feature = "cooling-test")]
+    if crate::cooling_test::has("smp-all") {
+        session.set_parallel_threshold(0);
+    }
+    cores::announce(session.parallel_threshold());
+    say!("Logits sha256 on 1 core: {}", sha256_of(first.logits, work));
+
+    session.reset();
+    session.set_helpers(Some(alloc::sync::Arc::new(cores::Lender)));
+    cores::begin_answer();
+    let mut counted = Counted {
+        decoder: session,
+        step: 0,
+    };
+    let mut measured = Measured {
+        decoder: &mut counted,
+        speed: Speed {
+            ticks_per_second: first.speed.ticks_per_second,
+            ..Speed::default()
+        },
+        logits: Some(Vec::new()),
+    };
+    let result =
+        GenerationLoop::new(&mut measured, tokenizer).generate(prompt, config, &mut |_| true);
+    let speed = measured.speed;
+    let logits = measured.logits.take().unwrap_or_default();
+    session.set_helpers(None);
+    let output = result?;
+
+    let (shared, alone_at) = cores::shared();
+    let on = match alone_at {
+        None => alloc::format!("on {count} cores"),
+        Some(step) => alloc::format!("on {count} cores until step {step}, then on 1 core"),
+    };
+    say!("Answer tokens on {count} cores: {:?}", output.tokens);
+    say!(
+        "Prompt on {count} cores: {} tokens in {} ms, {} tokens/s",
+        speed.prompt_tokens,
+        speed.prompt_ms(),
+        Rate(speed.prompt_rate())
+    );
+    say!(
+        "Answer: {} tokens, {} steps in {} ms, {} tokens/s, {on}",
+        output.completion_tokens,
+        speed.steps,
+        speed.step_ms(),
+        Rate(speed.step_rate())
+    );
+    say!("Products shared with other cores: {shared}");
+    say!(
+        "Logits sha256 on {count} cores: {}",
+        sha256_of(&logits, work)
+    );
+    let wrong = compare(first, &output.tokens, &logits, count);
+    match &wrong {
+        None => say!(
+            "Logits: {} positions have the bits of the answer on 1 core",
+            logits.len()
+        ),
+        Some(wrong) => say!("{wrong}"),
+    }
+    show(
+        Voice::Kernel,
+        &alloc::format!(
+            "\n{} tokens/s, {on} (1 core: {}). The prompt took {}.{} s",
+            Rate(speed.step_rate()),
+            Rate(first.speed.step_rate()),
+            speed.prompt_ms() / 1000,
+            speed.prompt_ms() % 1000 / 100
+        ),
+    );
+    if let Some(wrong) = wrong {
+        show(Voice::Kernel, "\n");
+        show(Voice::Kernel, &wrong);
+    }
+    Ok(())
+}
+
+/// Where the answer on `count` cores is not the one on one core, in words.
+#[cfg(feature = "more-cores")]
+fn compare(
+    first: &First<'_>,
+    tokens: &[u32],
+    logits: &[Vec<f32>],
+    count: usize,
+) -> Option<alloc::string::String> {
+    if tokens != first.tokens {
+        return Some(alloc::format!(
+            "WRONG: the tokens on {count} cores are not those on 1 core"
+        ));
+    }
+    if logits.len() != first.logits.len() || logits.is_empty() {
+        return Some(alloc::format!(
+            "WRONG: {} positions of logits on {count} cores, {} on 1 core",
+            logits.len(),
+            first.logits.len()
+        ));
+    }
+    for (position, (ours, theirs)) in logits.iter().zip(first.logits).enumerate() {
+        if ours.len() != theirs.len() {
+            return Some(alloc::format!(
+                "WRONG: position {position} has {} logits on {count} cores and {} on 1 core",
+                ours.len(),
+                theirs.len()
+            ));
+        }
+        let unequal = ours
+            .iter()
+            .zip(theirs)
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        if let Some(logit) = unequal {
+            return Some(alloc::format!(
+                "WRONG: logit {logit} at position {position} is {:#010x} on {count} cores and \
+                 {:#010x} on 1 core",
+                ours[logit].to_bits(),
+                theirs[logit].to_bits()
+            ));
+        }
+    }
+    None
 }
 
 fn say_end(failure: &Failure) {

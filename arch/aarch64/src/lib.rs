@@ -38,6 +38,9 @@ use contained as cooling;
 use contained as heat;
 #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
 mod cooling_test;
+// Further cores that only compute. See the file.
+#[cfg(all(feature = "more-cores", target_os = "uefi"))]
+pub mod cores;
 pub mod el2;
 /// Watching the Orin's temperature, and stopping work or the board in time.
 #[cfg(all(feature = "uefi", not(feature = "contained"), target_os = "uefi"))]
@@ -488,6 +491,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         live_panel::start();
         #[cfg(all(feature = "llm", target_os = "uefi"))]
         llm::run();
+        // One core while the GPU works, and from here on in any case.
+        #[cfg(all(feature = "more-cores", feature = "orin-gpu", target_os = "uefi"))]
+        cores::retire(": one core while the GPU works");
+        #[cfg(all(feature = "more-cores", not(feature = "orin-gpu"), target_os = "uefi"))]
+        cores::retire("");
         #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
         gpu::run();
         #[cfg(feature = "irq-selftest")]
@@ -562,6 +570,11 @@ pub fn halt_loop() -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // A core that only computes has no console: it leaves word for the first.
+    #[cfg(all(feature = "more-cores", target_os = "uefi"))]
+    if cores::on_worker() {
+        cores::worker_panicked(info);
+    }
     uart::puts("[SmallAIOS] PANIC: ");
     if let Some(location) = info.location() {
         uart::puts(location.file());

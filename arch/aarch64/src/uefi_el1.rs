@@ -62,7 +62,7 @@ use crate::{exceptions, gicv3, interrupts, platform, uart};
 
 /// `SCTLR_EL1` with the MMU and caches off: only the bits that are reserved
 /// as one on ARMv8.0.
-const SCTLR_EL1_MMU_OFF: u64 = 0x30D0_0800;
+pub(crate) const SCTLR_EL1_MMU_OFF: u64 = 0x30D0_0800;
 /// The same with `M`, `C`, `I` and `SA` (stack alignment check) on. `A` is
 /// off because the compiler may emit unaligned accesses for this target.
 const SCTLR_EL1_MMU_ON: u64 = SCTLR_EL1_MMU_OFF | (1 << 0) | (1 << 2) | (1 << 3) | (1 << 12);
@@ -70,7 +70,7 @@ const SCTLR_EL1_MMU_ON: u64 = SCTLR_EL1_MMU_OFF | (1 << 0) | (1 << 2) | (1 << 3)
 /// `HCR_EL2`: EL1 is AArch64, and pointer-authentication instructions and
 /// keys do not trap (`APK`, `API`). Everything else off, `TGE` and the
 /// interrupt routing bits in particular.
-const HCR_EL2_FOR_EL1: u64 = HCR_EL2_RW | (1 << 40) | (1 << 41);
+pub(crate) const HCR_EL2_FOR_EL1: u64 = HCR_EL2_RW | (1 << 40) | (1 << 41);
 
 const HCR_E2H: u64 = 1 << 34;
 

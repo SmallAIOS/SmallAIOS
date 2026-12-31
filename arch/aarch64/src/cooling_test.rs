@@ -33,12 +33,19 @@
 //! | `llm-tiny`, `llm-slow` | with `llm`: the prompt of the tiny test model; 20 ms more before every operator |
 //! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
 //! | `gpu-…` | with `orin-gpu`: see `gpu_test.rs` |
+//! | `smp-all` | with `more-cores`: every product is shared, however small |
+//! | `smp-lost@N`, `smp-late@N` | core N never reports; reports after 3 s |
+//! | `smp-fault@N`, `smp-hvc@N`, `smp-panic@N` | core N reads an unmapped address in its third product; calls `hvc`; panics |
+//! | `smp-slow@N`, `smp-stuck@N` | core N waits 3 s before its third part, or until told to stop; never returns from it |
+//! | `smp-stack@N`, `smp-fpcr@N` | core N writes into the last page of its stack; rounds another way |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
 //! `temperatures = "40000", "refuse", "silent", "86000";` in the same node are
 //! the answers to one temperature request after another. The last one stays.
-//! Without it the chip has 40.25 °C.
+//! Without it the chip has 40.25 °C. The word `cores` in the list holds it:
+//! the answer before it is repeated until further cores have worked out a
+//! product of an answer.
 
 #![cfg(all(feature = "cooling-test", target_os = "uefi"))]
 
@@ -131,7 +138,7 @@ pub fn open(verbose: bool) -> Result<(FakeBpmp, Fan), &'static str> {
     Ok((FakeBpmp, Fan))
 }
 
-/// How often the temperature was asked for.
+/// The place in the script of the next answer.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The next answer from the script: a temperature, an error, or nothing.
@@ -140,9 +147,27 @@ fn temperature() -> Option<(i32, u32)> {
         .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("temperatures"))
         .and_then(|bytes| core::str::from_utf8(bytes).ok())
         .unwrap_or("40250");
-    let asked = ASKED.fetch_add(1, Relaxed) as usize;
+    let mut asked = ASKED.load(Relaxed) as usize;
     let mut words = script.split('\0').filter(|word| !word.is_empty());
     let last = words.clone().next_back()?;
+    // `cores` holds the script until further cores have worked out a product
+    // of the answer: the answer before it is repeated.
+    if words.clone().nth(asked) == Some("cores") {
+        #[cfg(feature = "more-cores")]
+        let computing = crate::cores::shared().0 > 0;
+        #[cfg(not(feature = "more-cores"))]
+        let computing = true;
+        if computing {
+            asked += 1;
+        } else {
+            let before = asked.checked_sub(1).and_then(|at| words.clone().nth(at));
+            return Some((
+                0,
+                before.unwrap_or("40250").parse::<i32>().unwrap_or(0) as u32,
+            ));
+        }
+    }
+    ASKED.store(asked as u32 + 1, Relaxed);
     match words.nth(asked).unwrap_or(last) {
         "silent" => None,
         "refuse" => Some((-22, 0)),

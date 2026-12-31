@@ -93,6 +93,11 @@ boot-screen = ["uefi"]
 model-files = ["uefi"]
 # Then answer a prompt with it, on the CPU. See `llm.rs`.
 llm = ["model-files", "dep:smallaios-onnx-rt", "smallaios-onnx-rt/decoder"]
+# Start the cores that `\gpu\stages.txt` beside the kernel asks for with a
+# line `cores N`, and hand them rows of the model's products. Without that
+# line nothing changes. Tested in QEMU only so far: not for a board without
+# someone beside it. See `cores.rs`.
+more-cores = ["llm"]
 # The Orin's GPU, step by step, up to the number in `\gpu\step.txt` beside the
 # kernel; without that file the GPU stays untouched. With `tegra234`, for a
 # board with someone beside it, and never beside anything more critical. See

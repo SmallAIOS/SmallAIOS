@@ -413,6 +413,11 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::model::load(image_handle, system_table)
         };
         // SAFETY: as above.
+        #[cfg(all(feature = "more-cores", target_os = "uefi"))]
+        unsafe {
+            crate::cores::read_stages(image_handle, system_table)
+        };
+        // SAFETY: as above.
         #[cfg(all(feature = "orin-gpu", target_os = "uefi"))]
         unsafe {
             crate::gpu::read_limit(image_handle, system_table)

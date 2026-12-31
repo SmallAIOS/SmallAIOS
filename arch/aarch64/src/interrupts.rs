@@ -334,6 +334,30 @@ pub fn psci_system_off(hvc: bool) -> i64 {
     x0 as i64
 }
 
+/// Call the firmware by the device tree's method, with a function number and
+/// three arguments (Arm DEN0028, the SMC calling convention). Returns what the
+/// firmware leaves in `x0`.
+///
+/// # Safety
+/// The function and its arguments must be ones that the firmware of this
+/// machine takes, by this method, and that do nothing the caller does not
+/// mean: this can start a core or switch the machine off.
+#[cfg(not(feature = "contained"))]
+pub unsafe fn psci_call(hvc: bool, function: u64, arguments: [u64; 3]) -> i64 {
+    let mut x0 = function;
+    let [a1, a2, a3] = arguments;
+    // SAFETY: a firmware call, as the caller promises. By its calling
+    // convention it may change x0-x17 and keeps everything else.
+    unsafe {
+        if hvc {
+            asm!("hvc #0", inout("x0") x0, inout("x1") a1 => _, inout("x2") a2 => _, inout("x3") a3 => _, clobber_abi("C"), options(nostack));
+        } else {
+            asm!("smc #0", inout("x0") x0, inout("x1") a1 => _, inout("x2") a2 => _, inout("x3") a3 => _, clobber_abi("C"), options(nostack));
+        }
+    }
+    x0 as i64
+}
+
 /// Start an application processor using PSCI CPU_ON.
 ///
 /// # Safety

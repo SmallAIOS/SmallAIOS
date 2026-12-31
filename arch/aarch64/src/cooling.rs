@@ -341,6 +341,10 @@ static FAN_TOLD: AtomicBool = AtomicBool::new(false);
 pub fn end_fatal() -> ! {
     interrupts::irq_mask();
     crate::tick::stop();
+    // Cores that only compute stop with whatever failed. One load of a flag
+    // if none was ever started.
+    #[cfg(feature = "more-cores")]
+    crate::cores::stop_for_fatal();
     if !IN_CHARGE.load(Relaxed) {
         #[cfg(feature = "boot-screen")]
         crate::live_panel::stopped(false);
