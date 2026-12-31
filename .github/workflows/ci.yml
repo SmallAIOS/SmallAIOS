@@ -1785,33 +1785,36 @@ jobs:
           toolchain: nightly-2026-02-01
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
+      - name: Check the report judge against reports it must accept and reject
+        run: python3 scripts/test_judge_semver_report.py
       - name: Check for API breakage
-        id: semver
-        continue-on-error: true
+        # The tool's exit code does not tell a breaking change from a crate
+        # that does not compile, so scripts/judge_semver_report.py reads the
+        # report. A breaking change needs `!` in front of the colon of the
+        # title; a tool failure is red whatever the title says.
+        # Title and branch name come in through `env`: they are text from
+        # outside and must never be part of the script.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          crates=(
+            smallaios-kernel
+            smallaios-security
+            smallaios-onnx-rt
+            smallaios-net
+            smallaios-ipc
+            smallaios-posix
+            smallaios-container
+          )
+          rc=0
           cargo semver-checks check-release \
-            --baseline-rev origin/${{ github.base_ref }} \
-            -p smallaios-kernel \
-            -p smallaios-security \
-            -p smallaios-onnx-rt \
-            -p smallaios-net \
-            -p smallaios-ipc \
-            -p smallaios-posix \
-            -p smallaios-container \
-            2>&1 | tee semver-report.txt
-      - name: Gate or warn based on PR title
-        if: steps.semver.outcome == 'failure'
-        run: |
-          PR_TITLE="${{ github.event.pull_request.title }}"
-          if echo "$PR_TITLE" | grep -q '!'; then
-            echo "::warning::API breaking changes detected — allowed because PR title contains '!'"
-            echo "Breaking changes are intentional per semver convention."
-          else
-            echo "::error::API breaking changes detected but PR title does not contain '!'"
-            echo "Either fix the breaking change or add '!' to the PR title (e.g., feat!: rename API)"
-            cat semver-report.txt
-            exit 1
-          fi
+            --baseline-rev "origin/$BASE_REF" \
+            "${crates[@]/#/--package=}" \
+            2>&1 | tee semver-report.txt || rc=$?
+          echo "=== Judging the report (cargo semver-checks ended with $rc) ==="
+          python3 scripts/judge_semver_report.py \
+            --report semver-report.txt --exit-code "$rc" "${crates[@]}"
       - name: Upload semver report
         if: always()
         uses: actions/upload-artifact@v7
