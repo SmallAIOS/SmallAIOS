@@ -53,14 +53,15 @@ COMPILE_ERROR = (
 
 
 class JudgeTests(unittest.TestCase):
-    def judge(self, report, exit_code, title):
-        return judge_module.judge(report, exit_code, title, CRATES)
+    def judge(self, report, exit_code, title, crates=CRATES):
+        return judge_module.judge(report, exit_code, title, crates)
 
-    def assert_verdict(self, report, exit_code, title, accepted, text):
-        got, messages = self.judge(report, exit_code, title)
+    def assert_verdict(self, report, exit_code, title, accepted, *texts, crates=CRATES):
+        got, messages = self.judge(report, exit_code, title, crates)
         joined = "\n".join(messages)
         self.assertEqual(got, accepted, joined)
-        self.assertIn(text, joined)
+        for text in texts:
+            self.assertIn(text, joined)
 
     def test_clean_report_passes(self):
         self.assert_verdict(GOOD, 0, "fix: tidy", True, "No API change")
@@ -105,10 +106,15 @@ class JudgeTests(unittest.TestCase):
         self.assert_verdict(GOOD, 1, "feat!: x", False, "every summary is clean")
         self.assert_verdict(BREAKING, 0, "feat!: x", False, "exit code 0")
 
-    def test_addition_needs_feat(self):
-        self.assert_verdict(ADDITION, 100, "fix: x", False, "needs a `feat` title")
-        self.assert_verdict(ADDITION, 100, "feat(posix): x", True, "accepted")
-        self.assert_verdict(ADDITION, 100, "fix!: x", True, "accepted")
+    def test_addition_is_accepted_with_any_title(self):
+        for title in ("fix: x", "chore: bump", "feat(posix): x", "fix!: x"):
+            self.assert_verdict(ADDITION, 100, title, True, "API ADDITION in smallaios-posix",
+                                "accepted")
+
+    def test_addition_does_not_hide_a_breaking_change(self):
+        both = ADDITION + crate_block("smallaios-net", MAJOR)
+        self.assert_verdict(both, 100, "feat: x", False, "BREAKING CHANGE in smallaios-net",
+                            crates=CRATES + ["smallaios-net"])
 
     def test_colours_are_ignored(self):
         coloured = GOOD.replace("     Summary", "     \x1b[1m\x1b[32mSummary\x1b[0m")

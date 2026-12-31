@@ -17,8 +17,10 @@ and decides:
                   unless the pull request title announces it with `!`
                   directly in front of the colon (`feat!:`, `fix(net)!:`).
                   A `!` elsewhere in the title does not count.
-  * addition      A summary says "semver requires new minor version". Red
-                  unless the title is a `feat` or announces a breaking change.
+  * addition      A summary says "semver requires new minor version".
+                  Reported and accepted with any title: the plan (design
+                  decision 2) asks this job to stop unannounced breaking
+                  changes and failed tool runs, nothing else.
   * clean         Every summary says "no semver update required".
 
 The title comes from the environment variable PR_TITLE (or --title). It is
@@ -39,7 +41,6 @@ import sys
 TYPES = "feat|fix|docs|chore|ci|test|refactor|style|perf|build|revert"
 # The same shapes as the job "Semver PR Title Check".
 BREAKING_TITLE = re.compile(rf"^({TYPES})(\([a-z0-9_/ -]+\))?!:")
-FEAT_TITLE = re.compile(r"^feat(\([a-z0-9_/ -]+\))?!?:")
 
 CHECKING = re.compile(r"^\s*Checking (\S+) v\S+ -> v\S+")
 SUMMARY = re.compile(r"^\s*Summary (.+?)\s*$")
@@ -124,14 +125,11 @@ def judge(report, exit_code, title, crates):
         )
         return False, messages
     if minor:
-        if announced or FEAT_TITLE.match(title):
-            messages.append("API ADDITION in " + ", ".join(minor) + ": accepted, the title is a `feat`.")
-            return True, messages
         messages.append(
             "API ADDITION in " + ", ".join(minor)
-            + ": rejected, it needs a `feat` title."
+            + ": accepted. An addition needs no announcement in the title."
         )
-        return False, messages
+        return True, messages
     messages.append("No API change that needs a new version.")
     return True, messages
 
