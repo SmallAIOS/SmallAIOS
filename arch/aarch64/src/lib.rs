@@ -499,6 +499,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         llm::run();
         #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
         gpu::run();
+        // A stage that changed a rate and did not end with the GPU's steps.
+        #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+        rates::work_ended();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
         #[cfg(all(

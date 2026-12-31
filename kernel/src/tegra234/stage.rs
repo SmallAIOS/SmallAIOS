@@ -19,7 +19,10 @@
 //!   back, by itself. After that no further answer or launch runs in the boot.
 //! - A stage is not started twice in one boot.
 //!
-//! Every later stage (T2 to T5, F1 to F5) is to be built on [`Run`].
+//! Stages T2 to T5 are built on [`Run`], one for each rate, and [`Readings`]
+//! says what a boot must have read itself before one of them may act. The
+//! full-performance stages F1 to F5 are refused by [`offer`], whatever an
+//! image holds: they wait for a reading of Linux in its 25W mode.
 
 use super::bpmp::Error;
 use super::power::{Limits, Look, Power, Sign, Verdict, Watch};
@@ -60,8 +63,6 @@ pub enum Stage {
     F3,
     F4,
     F5,
-    /// Test builds for QEMU only: the rules of [`Run`] against stand-ins.
-    Drill,
 }
 
 impl Stage {
@@ -78,11 +79,10 @@ impl Stage {
             Self::F3 => "f3",
             Self::F4 => "f4",
             Self::F5 => "f5",
-            Self::Drill => "drill",
         }
     }
 
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 11] = [
         Self::T0,
         Self::T1,
         Self::T2,
@@ -94,14 +94,13 @@ impl Stage {
         Self::F3,
         Self::F4,
         Self::F5,
-        Self::Drill,
     ];
 
     /// The stage that must be recorded as passed on the board before this
     /// one is offered.
     pub const fn before(&self) -> Option<Self> {
         match self {
-            Self::T0 | Self::Drill => None,
+            Self::T0 => None,
             Self::T1 => Some(Self::T0),
             Self::T2 => Some(Self::T1),
             Self::T3 => Some(Self::T2),
@@ -118,6 +117,87 @@ impl Stage {
     /// Whether it changes a rate, a number of units or a number of cores.
     pub const fn changes_a_rate(&self) -> bool {
         !matches!(self, Self::T0 | Self::T1)
+    }
+
+    /// A full-performance stage: above the target.
+    pub const fn is_full_performance(&self) -> bool {
+        matches!(self, Self::F1 | Self::F2 | Self::F3 | Self::F4 | Self::F5)
+    }
+}
+
+/// Said for every line that names a full-performance stage.
+pub const FULL_WAITS: &str = "the full-performance stages wait for a reading of Linux in its 25W \
+                              mode on this board, which is not recorded";
+
+/// What a boot has read itself, before a stage that changes something may
+/// act in it. A record in the repository says that a stage once passed; this
+/// says that the board answers the same way today.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readings {
+    /// The questions of stage T0 were asked in this boot.
+    pub asked: bool,
+    /// Stage T1's part: the pins are set, the sensor answers, and its first
+    /// look is within the limits.
+    pub sensor: bool,
+    /// The memory's table holds 2133 MHz.
+    pub memory_offers_target: bool,
+    /// The firmware knows message 83 and its command 2.
+    pub memory_floor_known: bool,
+    /// This kernel has a floor to send (task 8.6).
+    pub memory_floor_chosen: bool,
+    /// The CPU's limits and its rate register give the one number to write
+    /// and the one to write back.
+    pub cpu_number: bool,
+    /// The firmware knows message 68.
+    pub strap_known: bool,
+}
+
+impl Readings {
+    /// Whether this stage may act. The error is for serial; nothing is sent.
+    pub const fn permit(&self, stage: Stage) -> Result<(), &'static str> {
+        if stage.is_full_performance() {
+            return Err(FULL_WAITS);
+        }
+        if !stage.changes_a_rate() {
+            return Ok(());
+        }
+        if !self.asked {
+            return Err("stage T0's questions were not asked in this boot");
+        }
+        if !self.sensor {
+            return Err(
+                "the module's power sensor was not read within its limits in this boot, as stage \
+                 T1 reads it",
+            );
+        }
+        let (memory, cpu, gpu) = match stage {
+            Stage::T2 => (true, false, false),
+            Stage::T3 => (false, true, false),
+            Stage::T4 => (false, false, true),
+            _ => (true, true, true),
+        };
+        if memory && !self.memory_floor_chosen {
+            return Err(
+                "no memory request is chosen yet: its client, unit and figure are written down \
+                 only after stage T0 ran on the board (task 8.6)",
+            );
+        }
+        if memory && !self.memory_floor_known {
+            return Err("the power controller does not know the memory's floor request");
+        }
+        if memory && !self.memory_offers_target {
+            return Err(
+                "the memory's table holds no 2133 MHz: the target is not reachable, and no other \
+                 rate takes its place",
+            );
+        }
+        if cpu && !self.cpu_number {
+            return Err("the CPU's readings give no rate number that may be written");
+        }
+        if gpu && !self.strap_known {
+            return Err("the power controller does not know the strap message");
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +259,23 @@ impl Image<'_> {
     pub const READS: Image<'static> = Image {
         stages: &[(Stage::T0, &[]), (Stage::T1, &[])],
     };
+
+    /// The target stages as far as they are built. Only the tests and QEMU's
+    /// test image hold it: a kernel for the board holds [`Image::READS`]
+    /// until the loads of the real board are wired to these stages and the
+    /// stages before are recorded. Stage T4 has three lines: without a rate
+    /// (two units at 306 MHz), to 408 MHz, and to 612 MHz.
+    #[cfg(any(test, feature = "rates-stand-in"))]
+    pub const TARGET: Image<'static> = Image {
+        stages: &[
+            (Stage::T0, &[]),
+            (Stage::T1, &[]),
+            (Stage::T2, &[]),
+            (Stage::T3, &[]),
+            (Stage::T4, &[408, 612]),
+            (Stage::T5, &[]),
+        ],
+    };
 }
 
 /// Whether a line may run. `recorded` says whether the repository records a
@@ -188,12 +285,18 @@ pub fn offer(
     image: &Image<'_>,
     recorded: impl Fn(Stage) -> bool,
 ) -> Result<Stage, &'static str> {
+    if line.mhz == Some(NEVER_GPC_MHZ) {
+        return Err("1173 MHz is never asked for");
+    }
+    if line.stage.is_full_performance() {
+        return Err(FULL_WAITS);
+    }
     if let Some(mhz) = line.mhz {
         if mhz == NEVER_GPC_MHZ {
             return Err("1173 MHz is never asked for");
         }
         let above = match line.stage {
-            Stage::T4 | Stage::T5 | Stage::F2 | Stage::F4 | Stage::Drill => mhz > TARGET_GPC_MHZ,
+            Stage::T4 | Stage::T5 | Stage::F2 | Stage::F4 => mhz > TARGET_GPC_MHZ,
             Stage::T2 | Stage::F3 => mhz > TARGET_MEMORY_MHZ,
             Stage::T3 | Stage::F1 | Stage::F5 => mhz > TARGET_CPU_KHZ / 1000,
             Stage::T0 | Stage::T1 => false,
@@ -207,7 +310,10 @@ pub fn offer(
     };
     match line.mhz {
         Some(mhz) if !list.contains(&mhz) => return Err("the rate is not on the stage's list"),
-        None if !list.is_empty() => return Err("the stage needs the rate it is to end at"),
+        // Stage T4 without a rate is its first part: two units at 306 MHz.
+        None if !list.is_empty() && !matches!(line.stage, Stage::T4) => {
+            return Err("the stage needs the rate it is to end at")
+        }
         _ => {}
     }
     if let Some(before) = line.stage.before() {
@@ -281,6 +387,12 @@ pub trait Rate {
     fn set(&mut self, hz: u64) -> Result<u64, Error>;
     /// Ask for the rate before the stage.
     fn back(&mut self) -> Result<u64, Error>;
+    /// Whether a rate read is the rate without the stage, where `from` is
+    /// the rate the plan starts from. One rate, but for the memory, which
+    /// the power controller moves by itself while no floor holds it.
+    fn is_at_rest(&self, hz: u64, from: u64) -> bool {
+        hz == from
+    }
 }
 
 /// The rest of the board.
@@ -408,9 +520,50 @@ impl<'a> Run<'a> {
         })
     }
 
+    /// A further rate of the one stage that sets all three (T5). None unless
+    /// that stage has begun in this boot and nothing has gone wrong in it.
+    pub fn also(plan: Plan<'a>, limits: Limits, boot: &Boot) -> Option<Self> {
+        if !boot.started || boot.no_more_work {
+            return None;
+        }
+        Some(Self {
+            plan,
+            watch: Watch::new(limits),
+            reached: plan.from,
+            last_look: None,
+            last_told: None,
+            over: false,
+        })
+    }
+
     /// The highest look of the step that is held.
     pub fn highest(&self) -> Option<Power> {
         self.watch.highest()
+    }
+
+    /// Whether this rate was asked to change and is not yet asked back.
+    pub const fn is_raised(&self) -> bool {
+        !self.over && self.reached != self.plan.from
+    }
+
+    /// Another rate of the same stage fell back or stopped: this one goes
+    /// back as well. No further work runs in the boot.
+    pub fn abandon<R: Rate, B: Bench>(
+        &mut self,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        if !self.is_raised() {
+            self.over = true;
+            return End::NotRaised;
+        }
+        self.over = true;
+        boot.no_more_work = true;
+        if self.ask_back(rate, bench).is_err() {
+            return self.stop_now(Cause::BackNotAnswered, bench, boot);
+        }
+        End::FellBack
     }
 
     /// Go through the steps.
@@ -425,7 +578,7 @@ impl<'a> Run<'a> {
         }
         let before = rate.read();
         bench.tell(Event::Before(before));
-        if before != Ok(self.plan.from) {
+        if !matches!(before, Ok(hz) if rate.is_at_rest(hz, self.plan.from)) {
             self.over = true;
             return End::NotRaised;
         }
@@ -532,6 +685,32 @@ impl<'a> Run<'a> {
         {
             return None;
         }
+        self.look_at(now, rate, bench, boot)
+    }
+
+    /// One more look, due or not: the last one before the rate before is
+    /// asked for, so that no work ends without a look after it. `Some` means
+    /// that the stage is over.
+    pub fn look_now<R: Rate, B: Bench>(
+        &mut self,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> Option<End> {
+        if self.over {
+            return Some(End::FellBack);
+        }
+        let now = bench.now();
+        self.look_at(now, rate, bench, boot)
+    }
+
+    fn look_at<R: Rate, B: Bench>(
+        &mut self,
+        now: u64,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> Option<End> {
         self.last_look = Some(now);
         let look = bench.look();
         if self
@@ -577,7 +756,7 @@ impl<'a> Run<'a> {
         let seen = rate.back().and_then(|_| rate.read());
         bench.tell(Event::Back(seen));
         match seen {
-            Ok(hz) if hz == self.plan.from => Ok(hz),
+            Ok(hz) if rate.is_at_rest(hz, self.plan.from) => Ok(hz),
             _ => Err(()),
         }
     }
@@ -723,8 +902,10 @@ mod tests {
             ask(Stage::T4, Some(510)),
             Err("the rate is not on the stage's list")
         );
+        // Stage T4 without a rate is its first part: two units, no clock.
+        assert_eq!(ask(Stage::T4, None), Ok(Stage::T4));
         assert_eq!(
-            ask(Stage::T4, None),
+            ask(Stage::T2, None),
             Err("the stage needs the rate it is to end at")
         );
         assert_eq!(ask(Stage::T2, Some(2133)), Ok(Stage::T2));
@@ -744,6 +925,129 @@ mod tests {
             mhz: Some(2133),
         };
         assert_eq!(offer(line, &image, only_t1), Ok(Stage::T2));
+    }
+
+    /// The lines of the target stages, and no line of a stage above them:
+    /// whatever an image holds, and whatever the repository records.
+    #[test]
+    fn the_target_image_takes_its_lines_and_no_full_performance_line() {
+        let all = |_| true;
+        let ask = |text: &[u8]| offer(parse(text).unwrap().unwrap(), &Image::TARGET, all);
+        for (text, stage) in [
+            (&b"t2"[..], Stage::T2),
+            (b"t3", Stage::T3),
+            (b"t4", Stage::T4),
+            (b"t4 408", Stage::T4),
+            (b"t4 612", Stage::T4),
+            (b"t5", Stage::T5),
+        ] {
+            assert_eq!(ask(text), Ok(stage));
+        }
+        for text in [&b"t4 510"[..], b"t4 306", b"t2 2133", b"t3 1420", b"t5 612"] {
+            assert_eq!(ask(text), Err("the rate is not on the stage's list"));
+        }
+        for text in [&b"t4 613"[..], b"t4 918", b"t5 918", b"t2 3199", b"t3 1497"] {
+            assert_eq!(
+                ask(text),
+                Err("the rate is above the target, which is what Linux ran at")
+            );
+        }
+        assert_eq!(ask(b"t4 1173"), Err("1173 MHz is never asked for"));
+        // An image that held every stage with every rate would still refuse.
+        let everything: [(Stage, &[u32]); 11] =
+            Stage::ALL.map(|stage| (stage, &[408, 612, 918, 1173, 1420, 1497, 2133, 3199][..]));
+        let image = Image {
+            stages: &everything,
+        };
+        for stage in Stage::ALL.into_iter().filter(Stage::is_full_performance) {
+            for mhz in [
+                None,
+                Some(408),
+                Some(612),
+                Some(918),
+                Some(1497),
+                Some(3199),
+            ] {
+                assert_eq!(offer(Line { stage, mhz }, &image, all), Err(FULL_WAITS));
+                assert_eq!(
+                    offer(Line { stage, mhz }, &Image::TARGET, all),
+                    Err(FULL_WAITS)
+                );
+            }
+        }
+        // And the order: each needs the one before it in the record.
+        for (stage, before) in [
+            (Stage::T2, Stage::T1),
+            (Stage::T3, Stage::T2),
+            (Stage::T4, Stage::T3),
+            (Stage::T5, Stage::T4),
+        ] {
+            let line = Line { stage, mhz: None };
+            assert_eq!(
+                offer(line, &Image::TARGET, |recorded| recorded != before),
+                Err("the stage before it is not recorded as passed on the board")
+            );
+        }
+    }
+
+    #[test]
+    fn a_stage_acts_only_on_what_the_boot_has_read_itself() {
+        let all = Readings {
+            asked: true,
+            sensor: true,
+            memory_offers_target: true,
+            memory_floor_known: true,
+            memory_floor_chosen: true,
+            cpu_number: true,
+            strap_known: true,
+        };
+        for stage in Stage::ALL {
+            assert_eq!(
+                all.permit(stage).is_ok(),
+                !stage.is_full_performance(),
+                "{stage:?}"
+            );
+            assert_eq!(
+                Readings::default().permit(stage).is_ok(),
+                !stage.changes_a_rate(),
+                "{stage:?}"
+            );
+        }
+        // Each reading, and the stages that cannot do without it.
+        type Lose = fn(&mut Readings);
+        let cases: [(Lose, &[Stage]); 7] = [
+            (
+                |r| r.asked = false,
+                &[Stage::T2, Stage::T3, Stage::T4, Stage::T5],
+            ),
+            (
+                |r| r.sensor = false,
+                &[Stage::T2, Stage::T3, Stage::T4, Stage::T5],
+            ),
+            (|r| r.memory_offers_target = false, &[Stage::T2, Stage::T5]),
+            (|r| r.memory_floor_known = false, &[Stage::T2, Stage::T5]),
+            (|r| r.memory_floor_chosen = false, &[Stage::T2, Stage::T5]),
+            (|r| r.cpu_number = false, &[Stage::T3, Stage::T5]),
+            (|r| r.strap_known = false, &[Stage::T4, Stage::T5]),
+        ];
+        for (lose, refused) in cases {
+            let mut readings = all;
+            lose(&mut readings);
+            for stage in [
+                Stage::T0,
+                Stage::T1,
+                Stage::T2,
+                Stage::T3,
+                Stage::T4,
+                Stage::T5,
+            ] {
+                assert_eq!(
+                    readings.permit(stage).is_err(),
+                    refused.contains(&stage),
+                    "{stage:?} {readings:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1248,6 +1552,37 @@ mod tests {
     }
 
     #[test]
+    fn the_last_look_before_the_rate_goes_back_is_taken_whether_due_or_not() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut clock, &mut table, &mut boot),
+            End::Held(612 * MHZ)
+        );
+        // Work that was shorter than the time between two looks.
+        table.time += 200;
+        assert_eq!(run.look_now(&mut clock, &mut table, &mut boot), None);
+        let looked = table.looked;
+        assert_eq!(run.look_if_due(&mut clock, &mut table, &mut boot), None);
+        assert_eq!(table.looked, looked, "not due: no look");
+        table.always = Some(look(5_000, 2_500, 40_000));
+        assert_eq!(
+            run.look_now(&mut clock, &mut table, &mut boot),
+            Some(End::FellBack)
+        );
+        assert_eq!(clock.hz, 306 * MHZ);
+        assert!(!boot.may_work());
+        // Over: nothing more is looked at or asked for.
+        let asked = clock.log.len();
+        assert_eq!(
+            run.look_now(&mut clock, &mut table, &mut boot),
+            Some(End::FellBack)
+        );
+        assert_eq!(clock.log.len(), asked);
+    }
+
+    #[test]
     fn a_stage_that_does_not_start_from_its_rate_asks_for_nothing() {
         let (mut clock, mut table) = (Clock::new(), Table::new());
         clock.hz = 918 * MHZ;
@@ -1256,5 +1591,103 @@ mod tests {
         assert!(clock.log.is_empty() && table.loads == 0);
         assert_eq!(table.events, [Event::Before(Ok(918 * MHZ))]);
         assert!(boot.may_work());
+    }
+
+    /// The one stage that sets all three: a second rate joins the first, and
+    /// when one of them falls back the other goes back as well.
+    #[test]
+    fn a_second_rate_joins_only_a_stage_that_has_begun_and_goes_back_with_it() {
+        let mut boot = Boot::new();
+        assert!(Run::also(plan(), Limits::TARGET, &boot).is_none());
+        let (mut first, mut second, mut table) = (Clock::new(), Clock::new(), Table::new());
+        let mut one = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            one.raise(&mut first, &mut table, &mut boot),
+            End::Held(612 * MHZ)
+        );
+        assert!(one.is_raised());
+        let mut two = Run::also(plan(), Limits::TARGET, &boot).unwrap();
+        assert!(!two.is_raised());
+        // The second falls back at its first step: too much power.
+        table.phase = 0;
+        table.script = vec![(2, 5, look(5_000, 2_500, 40_000))];
+        assert_eq!(two.raise(&mut second, &mut table, &mut boot), End::FellBack);
+        assert_eq!(second.hz, 306 * MHZ);
+        assert!(one.is_raised() && !boot.may_work());
+        assert_eq!(
+            one.abandon(&mut first, &mut table, &mut boot),
+            End::FellBack
+        );
+        assert_eq!(first.hz, 306 * MHZ);
+        assert!(!one.is_raised());
+        // Once more changes nothing, and no rate joins a stage that fell back.
+        let before = first.log.len();
+        assert_eq!(
+            one.abandon(&mut first, &mut table, &mut boot),
+            End::NotRaised
+        );
+        assert_eq!(first.log.len(), before);
+        assert!(Run::also(plan(), Limits::TARGET, &boot).is_none());
+        // A rate that cannot be given back stops.
+        let (mut clock, mut table, mut boot) = (Clock::new(), Table::new(), Boot::new());
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        run.raise(&mut clock, &mut table, &mut boot);
+        clock.back_fails = true;
+        assert_eq!(run.abandon(&mut clock, &mut table, &mut boot), End::Stopped);
+    }
+
+    /// The memory: the power controller moves it by itself, so "the rate
+    /// before" is any rate up to the floor's.
+    struct Memory(Clock);
+
+    impl Rate for Memory {
+        fn read(&mut self) -> Result<u64, Error> {
+            self.0.read()
+        }
+        fn round(&mut self, hz: u64) -> Result<u64, Error> {
+            self.0.round(hz)
+        }
+        fn set(&mut self, hz: u64) -> Result<u64, Error> {
+            self.0.set(hz)
+        }
+        fn back(&mut self) -> Result<u64, Error> {
+            self.0.log.push(("back", 0));
+            // The floor is gone, and the rate is the power controller's.
+            self.0.hz = 665_600 * HZ;
+            Ok(self.0.hz)
+        }
+        fn is_at_rest(&self, hz: u64, _: u64) -> bool {
+            hz <= 2133 * MHZ
+        }
+    }
+
+    #[test]
+    fn a_rate_that_moves_by_itself_starts_and_ends_at_any_rate_at_rest() {
+        let steps = [2133 * MHZ];
+        let plan = Plan::new(204 * MHZ, &steps, &steps, 2133 * MHZ).unwrap();
+        let mut clock = Clock::new();
+        clock.hz = 665_600 * HZ;
+        clock.offered = vec![204 * MHZ, 665_600 * HZ, 2133 * MHZ, 3199 * MHZ];
+        let (mut memory, mut table, mut boot) = (Memory(clock), Table::new(), Boot::new());
+        let mut run = Run::begin(plan, Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut memory, &mut table, &mut boot),
+            End::Held(2133 * MHZ)
+        );
+        assert_eq!(
+            run.finish(None, &mut memory, &mut table, &mut boot),
+            End::Passed(665_600 * HZ)
+        );
+        assert!(boot.may_work());
+        // Above the floor's rate it is not at rest: nothing is asked for.
+        let mut clock = Clock::new();
+        clock.hz = 3199 * MHZ;
+        let (mut memory, mut table, mut boot) = (Memory(clock), Table::new(), Boot::new());
+        let mut run = Run::begin(plan, Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut memory, &mut table, &mut boot),
+            End::NotRaised
+        );
+        assert!(memory.0.log.is_empty());
     }
 }

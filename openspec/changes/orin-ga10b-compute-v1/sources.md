@@ -1064,3 +1064,29 @@ The kernel only reads registers 0 to 8. It writes none, so the sensor keeps the 
 | One step of the supply | 8 mV | same | | `INA_BUS_MILLIVOLTS` 8 |
 | Shunt | 5 mΩ | `tegra234-p3767.dtsi:98` | | `INA_SHUNT_MILLIOHMS` 5 |
 | Register that is never read: reading it clears the alarm flags | 0x0f | `ina:37`; TI data sheet, register 0x0F | cannot be named in `ina3221::Register` | `INA_MASK_ENABLE_NEVER_READ` 0x0f |
+
+## Target stages
+
+For `orin-llm-speed-v1`, stages T2 to T5 (its design decisions 13 and 15): the few requests that change something. The constants are in `kernel/src/tegra234/raise.rs` and exist only with the feature `orin-rates`; the test `every_constant_of_the_target_stages_has_its_row` compares this section with them. `abi`, `cpufreq` and `soc-dts` are the Linux v6.12 files named in the section before (GPL-2.0), read for numbers and layouts only. `driver` means NVIDIA's open GPU driver, `os/linux/platform_ga10b_tegra.c` (GPL-2.0 header; OE4T's mirror of `linux-nvgpu`, branch `l4t/l4t-r36.4`), read for facts only. `nvpmodel` means the copy of `/etc/nvpmodel.conf` from our board, as `orin-llm-speed-v1`'s design.md quotes it. No code was copied. Nothing in this section has been sent to our board: every row is a board task still, and no kernel for the board holds a stage that sends one of them.
+
+| Constant | Value | Primary | Also | In code, with `orin-rates` |
+|---|---|---|---|---|
+| Strap command "set a strap" | 1 | `abi:2936`; the request is three words, command, id and value, `abi:2942` to `:2949` | `driver:449`, with the id at `:450` | `STRAP_SET` 1 |
+| Strap of the TPCs of GPC 0 | 3 | `driver:60` to `:61` | sent in `driver:446` to `:458` | `STRAP_TPCS_OF_GPC0` 3 |
+| Its value in Linux's 15W mode: TPCs 2 and 3 off | 0xc | `nvpmodel`: `TPC_PG_MASK 252`, which is 0xfc; the low four bits are GPC 0's, `driver:651` to `:656` | the GPU showed two TPCs under Linux on our board (measured, L-units) | `STRAP_TWO_TPCS_OFF` 0xc |
+| Units the GPU must show before its clock goes above 306 MHz | 2 | measured under Linux on our board in the 15W mode | none of NVIDIA's modes with a power budget runs four TPCs above 408 MHz | `GPC_UNITS_WHEN_RAISED` 2 |
+| GPU core clock, the step between | 408 MHz | design decision 15 of `orin-llm-speed-v1`: a rate seen under Linux | asked with "round rate" at stage T0 | `GPC_STEP_MHZ` 408 |
+| GPU core clock, the target | 612 MHz | measured under Linux on our board; `nvpmodel`: `GPU MAX_FREQ 612000000` | | `GPC_TARGET_MHZ` 612 |
+| Memory, the target | 2133000 kHz | measured under Linux on our board, and on the bare board once by the power controller's own choice | the unit of the table of message 31, `abi:2085` to `:2101` | `MEMORY_TARGET_KHZ` 2133000 |
+| CPU, the target | 1420800 kHz | `nvpmodel`: `CPU_A78_0 MAX_FREQ 1420800`; measured under Linux on our board | | `CPU_TARGET_KHZ` 1420800 |
+| Unit of a memory floor: kB/s | 0 | `abi:2370` | what Linux sends, `drivers/memory/tegra/tegra234.c:1070` | `BWMGR_UNIT_KBPS` 0 |
+| Unit of a memory floor: kHz | 1 | `abi:2372` | no sender of it was read | `BWMGR_UNIT_KHZ` 1 |
+| Memory request "calculate and set", layout | command 2, then client, two bandwidths, the floor, and the floor's unit in one byte: 21 bytes | `abi:2379` to `:2399`, inside `abi:2425` to `:2432`; the answer is the memory's rate in Hz, `abi:2409` to `:2412` | `drivers/memory/tegra/tegra234.c:1038` to `:1097` | None: tested word by word in `raise.rs`. Client, unit and figure are not chosen: task 8.6 of `orin-llm-speed-v1` |
+| CPU rate, the write | the rate number alone, as the whole 32-bit register of each core of the cluster | `cpufreq:133` to `:140` | the register's place: the section before | None: `raise::CpuPlan`, tested there |
+| Strap, the answers a sender must expect | -22 wrong parameters, -19 not known, -13 not permitted | `driver:360` to `:367`; the numbers `abi:3937` to `:3947` | the driver goes on after the last two, `driver:484` to `:502` | None: printed as answered |
+
+**What the files say beyond the numbers** (for the independent reader of task 12.1 of `orin-llm-speed-v1`, who has not read this yet):
+
+- Linux's driver does not send one strap but four in a row: id 1 (the GPCs), id 2 (the FBPs), id 3 and id 4 (the TPCs of GPC 0 and of GPC 1), `driver:424` to `:458`, each with the mask it has computed, also when that mask is 0. Our kernel sends id 3 alone, as the owner's answer of 2026-12-31 permits: one message, one id, one value. So the FBP mask stays what the board starts with, where Linux had one FBP off.
+- It sends them at the start of its "unrailgate" routine and switches the GPU's clocks on after them (`driver:484`, then `:507`). Where the switching-on of the GPU's power domain lies relative to that was not read: under Linux that is done outside this file. Our kernel sends the strap before its own request for the power domain. On our board that domain's state has read "on" before our request at every start (the row "State on" above), so our order may not be the order the power controller needs. The first run on the board says: the kernel reads the GPU's mask afterwards and does not use the GPU unless it shows two TPCs.
+- A strap "is sampled by a hardware unit during the unit's startup process" and holds "until the unit is restarted" (`abi:2921` to `:2924`). Nothing in the two files says that it is stored anywhere.

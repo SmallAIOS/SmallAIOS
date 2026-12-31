@@ -1,15 +1,19 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The stages of OpenSpec `orin-llm-speed-v1` that only read: the board's
-//! rates (T0) and the module's power sensor (T1). This file is the board;
-//! what may be asked, how the sensor is read and what its readings mean is in
-//! `smallaios_kernel::tegra234::{rates, i2c, ina3221, power, stage}`.
+//! The stages of OpenSpec `orin-llm-speed-v1` on the board: the two that only
+//! read, T0 (the board's rates) and T1 (the module's power sensor), here; and
+//! in `rates/raise.rs` the target stages T2 to T5, which change a rate. This
+//! file is the board; what may be asked, how the sensor is read and what its
+//! readings mean is in
+//! `smallaios_kernel::tegra234::{rates, raise, i2c, ina3221, power, stage}`.
 //!
 //! Nothing here runs, and nothing is printed, unless the file
-//! `\gpu\stage.txt` beside the kernel names one stage. This image holds T0
-//! and T1 only, and no rate is on any of its lists: no line of that file can
-//! make it ask for a rate.
+//! `\gpu\stage.txt` beside the kernel names one stage. A kernel for the
+//! board holds T0 and T1 only ([`IMAGE`]), and no rate is on any of its
+//! lists: no line of that file can make it ask for a rate. T2 to T5 are held
+//! by QEMU's test image alone, until the loads of the real board are wired to
+//! them and the stages before are recorded.
 //!
 //! - T0 asks the power controller the questions of `rates::Read::ALL`, reads
 //!   the working core's rate number and its two counters, and reads the two
@@ -21,9 +25,6 @@
 //!   controller as Linux's driver does; sets the controller up; and then
 //!   reads the sensor at least four times a second for the rest of the boot.
 //!   It writes no register of the sensor and no pin register.
-//!
-//! With `rates-test`, on QEMU, there is one more stage, `drill`: the rules by
-//! which a later stage raises a rate (`stage::Run`), against stand-ins.
 
 #![cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
 
@@ -40,6 +41,9 @@ use smallaios_kernel::tegra234::ina3221::{self, Register};
 use smallaios_kernel::tegra234::power::{Limits, Look, Power, Verdict, Watch};
 use smallaios_kernel::tegra234::rates::{self, CpuLimits, Read, Reply};
 use smallaios_kernel::tegra234::stage::{self, Image, Stage, MAX_STAGE_FILE, TARGET_CPU_KHZ};
+
+mod raise;
+pub use raise::{after_gpu_steps, gpu_steps, units_shown, work_ended};
 
 use crate::cooling::{counter, frequency};
 use crate::uefi::{Handle, Status, SystemTable};
@@ -64,8 +68,10 @@ const IMAGE: Image<'static> = crate::rates_test::IMAGE;
 const NONE: u8 = 0;
 const T0: u8 = 1;
 const T1: u8 = 2;
-#[cfg(feature = "rates-test")]
-const DRILL: u8 = 3;
+const T2: u8 = 3;
+const T3: u8 = 4;
+const T4: u8 = 5;
+const T5: u8 = 6;
 
 /// The stage that the file names and that is offered.
 static STAGE: AtomicU8 = AtomicU8::new(NONE);
@@ -189,9 +195,11 @@ pub unsafe fn read_stage(image: Handle, system_table: *const SystemTable) {
                 match stage {
                     Stage::T0 => T0,
                     Stage::T1 => T1,
-                    #[cfg(feature = "rates-test")]
-                    Stage::Drill => DRILL,
-                    // `IMAGE` holds no other.
+                    Stage::T2 => T2,
+                    Stage::T3 => T3,
+                    Stage::T4 => T4,
+                    Stage::T5 => T5,
+                    // `stage::offer` refuses every other.
                     _ => NONE,
                 },
                 Relaxed,
@@ -206,12 +214,28 @@ pub unsafe fn read_stage(image: Handle, system_table: *const SystemTable) {
 
 /// Whether step 2 of the GPU also reads the two masks of units in force.
 pub(crate) fn reads_units() -> bool {
-    STAGE.load(Relaxed) == T0
+    matches!(STAGE.load(Relaxed), T0 | T4 | T5)
 }
 
 /// Whether an answer or a launch may still start in this boot.
 pub fn may_work() -> bool {
     !NO_MORE_WORK.load(Relaxed)
+}
+
+/// A fall back or a stop: nothing new starts in this boot, and an answer or
+/// the GPU's steps that are running end at their next boundary. The gate for
+/// work closes as it does before a power-off, which nothing opens again: the
+/// board now waits for its power to be cut. True the first time.
+fn no_more_work() -> bool {
+    let first = !NO_MORE_WORK.swap(true, Relaxed);
+    if first {
+        smallaios_kernel::work_gate::stop(smallaios_kernel::work_gate::Reason::PoweringOff);
+        say(format_args!(
+            "no work is accepted for the rest of this boot: the gate is closed as it is before a \
+             power-off. The kernel does not switch the board off"
+        ));
+    }
+    first
 }
 
 /// Let the temperature monitor and the heartbeat run.
@@ -224,7 +248,9 @@ fn breathe() {
 /// running, before any answer.
 pub fn run() {
     match STAGE.load(Relaxed) {
-        T0 => read_first(),
+        T0 => {
+            read_first();
+        }
         T1 => {
             say(format_args!(
                 "stage t1: the module's power sensor is read; no register of it is written"
@@ -244,8 +270,10 @@ pub fn run() {
                 )),
             }
         }
-        #[cfg(feature = "rates-test")]
-        DRILL => drill::run(u64::from(MHZ.load(Relaxed))),
+        T2 => raise::begin(Stage::T2, 0),
+        T3 => raise::begin(Stage::T3, 0),
+        T4 => raise::begin(Stage::T4, MHZ.load(Relaxed)),
+        T5 => raise::begin(Stage::T5, 0),
         _ => {}
     }
     #[cfg(feature = "rates-test")]
@@ -278,26 +306,62 @@ fn yes(value: bool) -> &'static str {
     }
 }
 
+/// What the answers of stage T0 mean for a stage that changes something.
+#[derive(Default, Clone, Copy)]
+struct Block {
+    limits: Option<CpuLimits>,
+    /// The working core's rate register, and where it is.
+    register: Option<(u64, u32)>,
+    /// Where its two counters are.
+    counters: Option<u64>,
+    /// The memory's table holds 2133 MHz.
+    memory_offers_target: bool,
+    /// The firmware knows message 83, and its command 2.
+    knows_memory: bool,
+    knows_floor: bool,
+    /// The firmware knows message 68.
+    knows_strap: bool,
+}
+
 /// Stage T0. Asks and reads; changes nothing.
-fn read_first() {
+fn read_first() -> Block {
     say(format_args!(
         "stage t0: questions and reads only, nothing is changed"
     ));
-    let mut limits = None;
+    let mut block = Block::default();
     for read in Read::ALL.into_iter().chain([Read::KNOWS_STRAP]) {
         let answer = heat::read_rates(read);
-        if let (Read::CpuLimits(_), Ok(reply)) = (read, &answer) {
-            limits = rates::cpu_limits(reply);
+        if let Ok(reply) = &answer {
+            match read {
+                Read::CpuLimits(_) => block.limits = rates::cpu_limits(reply),
+                Read::MemoryTable => {
+                    block.memory_offers_target =
+                        rates::memory_table(reply).is_some_and(|mut rows| {
+                            rows.any(|(khz, _)| {
+                                khz == smallaios_kernel::tegra234::raise::MEMORY_TARGET_KHZ
+                            })
+                        });
+                }
+                Read::MemoryCommand(rates::BWMGR_CALC_AND_SET) => block.knows_floor = true,
+                Read::Knows(rates::MRQ_BWMGR_INT) => {
+                    block.knows_memory = rates::knows(reply) == Ok(true);
+                }
+                Read::Knows(rates::MRQ_STRAP) => {
+                    block.knows_strap = rates::knows(reply) == Ok(true);
+                }
+                _ => {}
+            }
         }
         tell_answer(read, answer);
         breathe();
     }
-    tell_cpu(limits);
+    tell_cpu(&mut block);
     let _ = read_pins();
     say(format_args!(
         "stage t0: the block is complete but for the GPU's two masks of units, which step 2 of \
          the GPU reads if \\gpu\\step.txt permits it"
     ));
+    block
 }
 
 fn tell_answer(read: Read, answer: Result<Reply, Error>) {
@@ -442,12 +506,21 @@ fn tell_answer(read: Read, answer: Result<Reply, Error>) {
                 "cut-off temperature of zone {zone}: the answer is no temperature"
             )),
         },
-        Read::Knows(message) => say(format_args!("message {message}: known")),
+        // The question was taken. Whether the message is known is in the
+        // answer's first word.
+        Read::Knows(message) => match rates::knows(&reply) {
+            Ok(true) => say(format_args!("message {message}: known")),
+            Ok(false) => say(format_args!("message {message}: not known")),
+            Err(status) => say(format_args!(
+                "message {message}: the answer is status {status}, which is neither"
+            )),
+        },
     }
 }
 
 /// The working core's rate number and the rate that its two counters show.
-fn tell_cpu(limits: Option<CpuLimits>) {
+fn tell_cpu(block: &mut Block) {
+    let limits = block.limits;
     let mpidr: u64;
     // SAFETY: reading this register has no side effects.
     unsafe {
@@ -470,6 +543,7 @@ fn tell_cpu(limits: Option<CpuLimits>) {
     ));
     match hardware::read32(address) {
         Ok(value) => {
+            block.register = Some((address, value));
             let n = (value & rates::CPU_N_MASK) as u16;
             match limits {
                 Some(limits) => say(format_args!(
@@ -486,11 +560,19 @@ fn tell_cpu(limits: Option<CpuLimits>) {
     }
     let address = rates::CCPLEX_BASE + u64::from(counters);
     say_next(format_args!("reading the two counters at {address:#x}"));
+    if measure_cpu(address).is_some() {
+        block.counters = Some(address);
+    }
+}
+
+/// The rate in kHz that a core's two counters show, told on serial. None if
+/// they cannot be read or do not move.
+fn measure_cpu(address: u64) -> Option<u32> {
     let first = match hardware::read64(address) {
         Ok(first) => first,
         Err(why) => {
             say(format_args!("CPU: counters not read: {why}"));
-            return;
+            return None;
         }
     };
     let start = counter();
@@ -501,12 +583,14 @@ fn tell_cpu(limits: Option<CpuLimits>) {
     {
         second = hardware::read64(address).unwrap_or(first);
     }
-    match rates::cpu_khz(first, second) {
+    let khz = rates::cpu_khz(first, second);
+    match khz {
         Some(khz) => say(format_args!("CPU: rate from its two counters: {khz} kHz")),
         None => say(format_args!(
             "CPU: the counters did not move far enough in 10 ms: {first:#x}, then {second:#x}"
         )),
     }
+    khz
 }
 
 /// Read the two pin registers of the sensor's bus. `Ok` if both are set as
@@ -578,16 +662,24 @@ impl Sensor {
 }
 
 /// For one user at a time, like the temperature sensor's slot.
-struct Slot {
+struct Slot<T> {
     busy: AtomicBool,
-    sensor: UnsafeCell<Option<Sensor>>,
+    sensor: UnsafeCell<Option<T>>,
 }
 
-// SAFETY: `with` hands the contents to one caller at a time.
-unsafe impl Sync for Slot {}
+// SAFETY: `with` hands the contents to one caller at a time, and only the
+// one working core calls.
+unsafe impl<T> Sync for Slot<T> {}
 
-impl Slot {
-    fn with<R>(&self, use_it: impl FnOnce(&mut Option<Sensor>) -> R) -> Option<R> {
+impl<T> Slot<T> {
+    const fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            sensor: UnsafeCell::new(None),
+        }
+    }
+
+    fn with<R>(&self, use_it: impl FnOnce(&mut Option<T>) -> R) -> Option<R> {
         if self.busy.swap(true, core::sync::atomic::Ordering::Acquire) {
             return None;
         }
@@ -599,15 +691,12 @@ impl Slot {
         Some(result)
     }
 
-    fn put(&self, sensor: Sensor) {
+    fn put(&self, sensor: T) {
         let _ = self.with(|slot| *slot = Some(sensor));
     }
 }
 
-static SENSOR: Slot = Slot {
-    busy: AtomicBool::new(false),
-    sensor: UnsafeCell::new(None),
-};
+static SENSOR: Slot<Sensor> = Slot::new();
 
 fn ask_sensor_bus(what: &str, request: Request) -> Result<(), &'static str> {
     say_next(format_args!("asking the power controller: {what}"));
@@ -714,52 +803,63 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
 /// often. From the temperature monitor's poll: the idle loop and every
 /// operator boundary. Does nothing in a boot without the sensor.
 pub(crate) fn poll() {
+    // A stage that has changed a rate looks for itself, and acts on it.
+    if raise::poll() {
+        return;
+    }
     let _ = SENSOR.with(|slot| {
-        let Some(sensor) = slot else { return };
-        let now = counter();
-        if now.wrapping_sub(sensor.last_look) < frequency() / stage::LOOKS_PER_SECOND {
-            return;
+        if let Some(sensor) = slot {
+            look_and_tell(sensor);
         }
-        sensor.last_look = now;
-        let look = sensor.look();
-        if now.wrapping_sub(sensor.last_told) >= frequency() {
-            sensor.last_told = now;
+    });
+}
+
+/// One look if a fifth of a second has passed, told once a second, and a
+/// sign of the limits table told once. For a boot in which no rate is raised.
+fn look_and_tell(sensor: &mut Sensor) {
+    let now = counter();
+    if now.wrapping_sub(sensor.last_look) < frequency() / stage::LOOKS_PER_SECOND {
+        return;
+    }
+    sensor.last_look = now;
+    let look = sensor.look();
+    if now.wrapping_sub(sensor.last_told) >= frequency() {
+        sensor.last_told = now;
+        say(format_args!(
+            "VDD_IN: {}; {}",
+            Shown(look.power),
+            Degrees(look.millidegrees)
+        ));
+    }
+    // No rate is raised, so there is none to go back to: a sign of the
+    // table is told, once, and the stage is not within its limits.
+    let (sign, stops) = match sensor.watch.look(look, now, frequency()) {
+        Verdict::Within => return,
+        Verdict::FallBack(sign) => (sign, false),
+        Verdict::Stop(sign) => (sign, true),
+    };
+    let bit = if stops { 0x80 } else { 1 << (sign as u8) };
+    let news = sensor.told & bit == 0;
+    sensor.told |= bit;
+    if stops {
+        if no_more_work() || news {
             say(format_args!(
-                "VDD_IN: {}; {}",
-                Shown(look.power),
-                Degrees(look.millidegrees)
-            ));
-        }
-        // No rate was raised, so there is none to go back to: a sign of the
-        // table is told, once, and the stage is not within its limits.
-        let (sign, stops) = match sensor.watch.look(look, now, frequency()) {
-            Verdict::Within => return,
-            Verdict::FallBack(sign) => (sign, false),
-            Verdict::Stop(sign) => (sign, true),
-        };
-        let bit = if stops { 0x80 } else { 1 << (sign as u8) };
-        let news = sensor.told & bit == 0;
-        sensor.told |= bit;
-        if stops {
-            if !NO_MORE_WORK.swap(true, Relaxed) || news {
-                say(format_args!(
-                    "STOP, {}: {}; {}. No further answer or launch in this boot; the fan is at \
+                "STOP, {}: {}; {}. No further answer or launch in this boot; the fan is at \
                      full speed. Cut the power",
-                    sign.name(),
-                    Shown(look.power),
-                    Degrees(look.millidegrees)
-                ));
-            }
-        } else if news {
-            say(format_args!(
-                "outside the limits table, {}: {}; {}. No rate was raised, so none is taken \
-                 back; the stage is not within its limits",
                 sign.name(),
                 Shown(look.power),
                 Degrees(look.millidegrees)
             ));
         }
-    });
+    } else if news {
+        say(format_args!(
+            "outside the limits table, {}: {}; {}. No rate is raised, so none is taken \
+                 back; the stage is not within its limits",
+            sign.name(),
+            Shown(look.power),
+            Degrees(look.millidegrees)
+        ));
+    }
 }
 
 /// Beside an answer: the module's input since the answer before. Says
@@ -769,23 +869,41 @@ pub(crate) fn say_power() {
     if STAGE.load(Relaxed) == NONE {
         return;
     }
-    let told = SENSOR.with(|slot| {
-        let Some(sensor) = slot else { return false };
-        say(format_args!(
-            "power: VDD_IN at most {}, in {} looks of which {} failed, the longest gap {} ms",
-            Shown(sensor.highest),
-            sensor.looks,
-            sensor.failed,
-            sensor.watch.longest_gap() * 1000 / frequency().max(1)
-        ));
-        sensor.highest = None;
-        sensor.looks = 0;
-        sensor.failed = 0;
-        true
+    // A stage that holds a rate keeps the time between looks itself, and
+    // falls back if one comes late.
+    let raised = raise::with_sensor(|sensor| tell_power(sensor, false));
+    let told = raised.or_else(|| {
+        SENSOR
+            .with(|slot| slot.as_mut().map(|sensor| tell_power(sensor, true)))
+            .flatten()
     });
-    if told != Some(true) {
+    if told.is_none() {
         say(format_args!("power: not measured"));
     }
+}
+
+#[cfg(feature = "llm")]
+fn tell_power(sensor: &mut Sensor, with_gap: bool) {
+    struct Gap(Option<u64>);
+    impl fmt::Display for Gap {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self.0 {
+                Some(ms) => write!(f, ", the longest gap {ms} ms"),
+                None => Ok(()),
+            }
+        }
+    }
+    let gap = with_gap.then(|| sensor.watch.longest_gap() * 1000 / frequency().max(1));
+    say(format_args!(
+        "power: VDD_IN at most {}, in {} looks of which {} failed{}",
+        Shown(sensor.highest),
+        sensor.looks,
+        sensor.failed,
+        Gap(gap)
+    ));
+    sensor.highest = None;
+    sensor.looks = 0;
+    sensor.failed = 0;
 }
 
 /// The board's registers.
@@ -831,6 +949,24 @@ mod board {
         Ok(value)
     }
 
+    /// Write a core's rate register. Only `raise::Cpu` calls, with a value
+    /// of `CpuPlan`.
+    pub fn write32(address: u64, value: u32) -> Result<(), &'static str> {
+        reach(address)?;
+        // SAFETY: mapped as device memory just now; the register and the
+        // value are those of sources.md, "Target stages".
+        unsafe { core::ptr::write_volatile(address as *mut u32, value) };
+        finish();
+        Ok(())
+    }
+
+    /// A piece of the steady load after a step. Not wired to the board's
+    /// GPU and model yet, which is why no kernel for the board holds a stage
+    /// that raises a rate. An error ends such a stage at once.
+    pub fn load() -> Result<(), &'static str> {
+        Err("no load is wired to this board's stages yet")
+    }
+
     /// The sensor's bus controller. Made only after its clock runs and its
     /// reset is off.
     pub struct I2c(());
@@ -859,199 +995,5 @@ mod board {
         fn now(&mut self) -> u64 {
             counter()
         }
-    }
-}
-
-/// QEMU only: one rate raised and taken back by the rules of `stage::Run`,
-/// against the stand-ins of `rates_test.rs`. The rate is the GPC clock's, up
-/// to 408 MHz, which the power controller client has always permitted.
-#[cfg(feature = "rates-test")]
-mod drill {
-    use smallaios_kernel::tegra234::gpu::CLK_GPC0;
-    use smallaios_kernel::tegra234::stage::{
-        Bench, Boot, Cause, End, Event, Plan, Rate, Run, TARGET_GPC_MHZ,
-    };
-
-    use super::*;
-
-    const FROM_HZ: u64 = 306_000_000;
-
-    struct Gpc;
-
-    fn hz(answer: Result<[u32; 2], Error>) -> Result<u64, Error> {
-        answer.map(|[low, high]| u64::from(high) << 32 | u64::from(low))
-    }
-
-    impl Rate for Gpc {
-        fn read(&mut self) -> Result<u64, Error> {
-            hz(heat::ask_for_gpu(Request::ClockRate(CLK_GPC0)))
-        }
-        fn round(&mut self, rate: u64) -> Result<u64, Error> {
-            hz(heat::ask_for_gpu(Request::RoundClockRate(CLK_GPC0, rate)))
-        }
-        fn set(&mut self, rate: u64) -> Result<u64, Error> {
-            hz(heat::ask_for_gpu(Request::SetClockRate(CLK_GPC0, rate)))
-        }
-        fn back(&mut self) -> Result<u64, Error> {
-            self.set(FROM_HZ)
-        }
-    }
-
-    struct Table {
-        sensor: Sensor,
-    }
-
-    struct Told(Result<u64, Error>);
-
-    impl fmt::Display for Told {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self.0 {
-                Ok(hz) => write!(f, "{hz} Hz"),
-                Err(error) => write!(f, "{}", refusal(error)),
-            }
-        }
-    }
-
-    struct Why(Cause);
-
-    impl fmt::Display for Why {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self.0 {
-                Cause::Limit(sign, look) => write!(
-                    f,
-                    "{}: {}; {}",
-                    sign.name(),
-                    Shown(look.power),
-                    Degrees(look.millidegrees)
-                ),
-                Cause::Refused(error) => {
-                    write!(f, "the power controller: {}", refusal(error))
-                }
-                Cause::OtherRate { promised, reported } => write!(
-                    f,
-                    "the power controller reports {reported} Hz, and {promised} Hz was promised"
-                ),
-                Cause::WrongResult(what) => write!(f, "a wrong result: {what}"),
-                Cause::BackNotAnswered => {
-                    f.write_str("the request for the rate before was not answered or not held")
-                }
-            }
-        }
-    }
-
-    impl Bench for Table {
-        fn now(&mut self) -> u64 {
-            counter()
-        }
-        fn frequency(&self) -> u64 {
-            frequency()
-        }
-        fn look(&mut self) -> Look {
-            self.sensor.look()
-        }
-        fn load(&mut self) -> Result<(), &'static str> {
-            crate::cooling::wait(frequency() / 25);
-            breathe();
-            crate::rates_test::load()
-        }
-        fn fan_full(&mut self) {
-            say(format_args!(
-                "fan: at full speed, as it has been since the start"
-            ));
-        }
-        fn tell(&mut self, event: Event) {
-            match event {
-                Event::Before(rate) => say(format_args!("rate before the stage: {}", Told(rate))),
-                Event::Baseline => say(format_args!("load at the rate before, with looks")),
-                Event::Rounded(step, answer) => {
-                    say(format_args!("round rate for {step} Hz: {}", Told(answer)))
-                }
-                Event::NotAsked(step) => say(format_args!(
-                    "step to {step} Hz is not asked for: it would be rounded to another rate"
-                )),
-                Event::Asked(step, answer) => {
-                    say(format_args!("asked for {step} Hz: {}", Told(answer)))
-                }
-                Event::Seen(rate) => say(format_args!("rate read after it: {}", Told(rate))),
-                Event::Looked(look) => say(format_args!(
-                    "VDD_IN: {}; {}",
-                    Shown(look.power),
-                    Degrees(look.millidegrees)
-                )),
-                Event::Held(step, highest, looks, gap) => say(format_args!(
-                    "held {step} Hz: at most {}, in {looks} looks, the longest gap {gap} ms",
-                    Shown(highest)
-                )),
-                Event::FallBack(cause) => say(format_args!("FALL BACK, {}", Why(cause))),
-                Event::Back(rate) => say(format_args!(
-                    "asked for the rate before; read after it: {}",
-                    Told(rate)
-                )),
-                Event::Stop(cause) => say(format_args!("STOP, {}", Why(cause))),
-                Event::CutThePower => say(format_args!(
-                    "No further answer or launch in this boot. Cut the power"
-                )),
-            }
-        }
-    }
-
-    pub(super) fn run(mhz: u64) {
-        say(format_args!(
-            "stage drill, on QEMU only: the GPC clock from 306 MHz to {mhz} MHz and back"
-        ));
-        crate::rates_test::drill_begins();
-        let sensor = match begin_sensor() {
-            Ok(sensor) => sensor,
-            Err(why) => {
-                say(format_args!(
-                    "stage drill ends: {why}. Without the sensor no rate is raised"
-                ));
-                return;
-            }
-        };
-        let steps = [mhz * 1_000_000];
-        let target = u64::from(TARGET_GPC_MHZ) * 1_000_000;
-        let plan = match Plan::new(FROM_HZ, &steps, &crate::rates_test::LISTED_HZ, target) {
-            Ok(plan) => plan.with_seconds(crate::rates_test::LOAD_SECONDS),
-            Err(why) => {
-                say(format_args!(
-                    "stage drill ends: {why}. Nothing is asked for"
-                ));
-                return;
-            }
-        };
-        let mut boot = Boot::new();
-        let (mut rate, mut table) = (Gpc, Table { sensor });
-        let Some(mut run) = Run::begin(plan, Limits::TARGET, &mut boot) else {
-            return;
-        };
-        let mut end = run.raise(&mut rate, &mut table, &mut boot);
-        if let End::Held(_) = end {
-            end = run.finish(None, &mut rate, &mut table, &mut boot);
-        }
-        // A stage is not started twice in one boot.
-        if Run::begin(plan, Limits::TARGET, &mut boot).is_some() {
-            say(format_args!("ERROR: a second stage began in this boot"));
-        }
-        if !boot.may_work() {
-            NO_MORE_WORK.store(true, Relaxed);
-        }
-        say(format_args!(
-            "stage drill: {}",
-            match end {
-                End::Passed(_) => "passed, and the rate before is back",
-                End::Held(_) => "held",
-                End::NotRaised => "not raised; nothing was asked for",
-                End::FellBack => "not passed: it fell back",
-                End::Stopped => "not passed: it stopped",
-            }
-        ));
-        // The looks go on, as after stage T1, and begin anew.
-        let now = counter();
-        let mut sensor = table.sensor;
-        sensor.watch = Watch::new(Limits::TARGET);
-        sensor.watch.next_step(now);
-        sensor.last_look = now;
-        SENSOR.put(sensor);
     }
 }

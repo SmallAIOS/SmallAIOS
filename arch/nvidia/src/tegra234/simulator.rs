@@ -727,6 +727,9 @@ pub struct Orin {
     /// The reading stage of `orin-llm-speed-v1` was asked for.
     #[cfg(feature = "orin-rates")]
     pub reads_units: bool,
+    /// What step 2 told the board of the units in force.
+    #[cfg(feature = "orin-rates")]
+    pub units_told: Option<(Option<u32>, Option<u32>)>,
     pub chip: Shared,
     client: Client<Wire>,
     asked: u64,
@@ -852,6 +855,8 @@ impl Orin {
         Self {
             #[cfg(feature = "orin-rates")]
             reads_units: false,
+            #[cfg(feature = "orin-rates")]
+            units_told: None,
             client: Client::new(Wire(chip.clone()), BPMP_LIMIT),
             chip,
             asked: 0,
@@ -989,6 +994,10 @@ impl Board for Orin {
     #[cfg(feature = "orin-rates")]
     fn reads_units(&self) -> bool {
         self.reads_units
+    }
+    #[cfg(feature = "orin-rates")]
+    fn units_in_force(&mut self, tpcs_off: Option<u32>, fbps_off: Option<u32>) {
+        self.units_told = Some((tpcs_off, fbps_off));
     }
 
     type Registers = Gpu;

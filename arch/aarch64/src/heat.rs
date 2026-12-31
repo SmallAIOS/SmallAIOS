@@ -299,6 +299,17 @@ pub fn read_rates(
         .unwrap_or(Err(Error::NotPermitted))
 }
 
+/// One of the few requests of a stage that change something, through the one
+/// client there is.
+#[cfg(feature = "orin-rates")]
+pub fn change(
+    change: smallaios_kernel::tegra234::raise::Change,
+) -> Result<smallaios_kernel::tegra234::rates::Reply, Error> {
+    SENSOR
+        .with(|sensor| sensor.client.change(change))
+        .unwrap_or(Err(Error::NotPermitted))
+}
+
 /// Ask for the clock or the reset of the power sensor's bus, and nothing else.
 #[cfg(feature = "orin-rates")]
 pub fn ask_for_power_sensor(request: Request) -> Result<[u32; 2], Error> {

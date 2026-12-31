@@ -21,6 +21,8 @@ pub mod ina3221;
 #[cfg(feature = "orin-rates")]
 pub mod power;
 #[cfg(feature = "orin-rates")]
+pub mod raise;
+#[cfg(feature = "orin-rates")]
 pub mod rates;
 #[cfg(feature = "orin-rates")]
 pub mod stage;

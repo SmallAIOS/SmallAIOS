@@ -84,6 +84,12 @@ static GPC_HZ: AtomicU32 = AtomicU32::new(918_000_000);
 /// Whether the GPU's power was asked for.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the GPU's power was asked for.
+#[cfg(feature = "rates-test")]
+pub fn power_asked() -> bool {
+    ASKED.load(Relaxed)
+}
+
 /// Whether the power controller has this fault by now.
 pub fn since_power(flag: &str) -> bool {
     ASKED.load(Relaxed) && has(flag)
@@ -613,7 +619,7 @@ impl Registers for Gpu {
             // Read only in the stage that reads the units in force: no TPC
             // off, one FBP off.
             #[cfg(feature = "rates-test")]
-            0x82_0C38 => 0,
+            0x82_0C38 => crate::rates_test::tpcs_off(),
             #[cfg(feature = "rates-test")]
             0x82_0D38 => 2,
             0x12_004C => 4 * u32::from(ring),

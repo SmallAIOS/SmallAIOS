@@ -3,11 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # test-orin-rates.sh — boot the kernel in QEMU with stand-ins for the Orin's
-# power controller, its CPU rate registers and its power sensor, and check
-# the stages of OpenSpec orin-llm-speed-v1 that are built so far: T0 (reads
-# only), T1 (the module's power sensor), and the rules by which a later stage
-# raises a rate and takes it back (the stage `drill`, which exists in test
-# builds only). One thing goes wrong per boot.
+# power controller, its CPU rate registers, its GPU's unit masks and its power
+# sensor, and check the stages of OpenSpec orin-llm-speed-v1 that are built so
+# far: T0 (reads only), T1 (the module's power sensor), T2 (the memory's
+# floor), T3 (the CPU's rate number), T4 (the one strap for two of the GPU's
+# units, then its core clock in steps) and T5 (all three). The requests that
+# reach the power controller are compared word for word, and one thing goes
+# wrong per boot. The stages T2 to T5 exist in this test image only: no
+# kernel for the board holds them yet.
 #
 # Usage: test-orin-rates.sh <smallaios-uefi-virt-test.efi> [log directory] [the same with a language model]
 #
@@ -154,10 +157,11 @@ run() {
 beat='heartbeat 3 '
 t0_done='stage t0: the block is complete'
 t1_looks='stage t1: VDD_IN is looked at'
-ends='stage (t1|drill) ends:|No further answer'
-drill='drill 408\n'
-verdict='stage drill: '
+ends='stage t[1-5] ends:|No further answer'
+verdict='stage t[2-5]: (passed|not passed|ended with|two units)|stage t[2-5] ends:'
+gpu_done='GPU step 2 of 2 done|FAILED|stays untouched|is not started'
 t1=rate-trace,rate-recorded-t0
+all=rate-trace,rate-recorded-all
 
 run no-file         none       none   rate-trace "$beat"
 run t0              't0\n'     none   rate-trace "$t0_done"
@@ -168,11 +172,6 @@ run gpu-alone       none       '2'    rate-trace 'GPU step 2 of 2 done|FAILED' 3
 run two-stages      't0\nt1\n' none   rate-trace "$beat"
 run comment-only    '# t0\n\n' none   rate-trace "$beat"
 run no-such-stage   'full\n'   none   rate-trace "$beat"
-run not-held        't2 2133\n' none  rate-trace,rate-recorded-t0 "$beat"
-run above-target    'drill 918\n' none rate-trace "$beat"
-run never           'drill 1173\n' none rate-trace "$beat"
-run not-listed      'drill 510\n' none rate-trace "$beat"
-run no-rate         'drill\n'  none   rate-trace "$beat"
 run t1-not-recorded 't1\n'     none   rate-trace "$beat"
 run t1              't1\n'     none   $t1 "$t1_looks" 4
 run t1-clock-off    't1\n'     none   $t1,i2c-clock-off "$t1_looks"
@@ -185,31 +184,115 @@ run t1-empty        't1\n'     none   $t1,ina-empty "$ends"
 run t1-deaf         't1\n'     none   $t1,ina-deaf "$ends"
 run t1-high         't1\n'     none   $t1,power=5064/2400 'outside the limits table'
 run t1-stop         't1\n'     '2'    $t1,power=5400/4640 'the GPU stays untouched|GPU step'
-run drill-good      "$drill"   none   rate-trace "$verdict"
-run drill-power     "$drill"   none   rate-trace,power-raised=5064/2400 "$verdict"
-run drill-at-edge   "$drill"   none   rate-trace,power=5000/1904,power-raised=5000/2400 "$verdict"
-run drill-current   "$drill"   none   rate-trace,power-raised=4800/2456 "$verdict"
-run drill-rise      "$drill"   none   rate-trace,power-raised=5064/1656 "$verdict"
-run drill-voltage   "$drill"   none   rate-trace,power-raised=4744/1016 "$verdict"
-run drill-heat      "$drill"   none   rate-trace,heat-raised=70000 "$verdict"
-run drill-sensor    "$drill"   none   rate-trace,ina-absent-raised "$verdict"
-run drill-refuse    "$drill"   none   rate-trace,rate-refuse "$verdict"
-run drill-other     "$drill"   none   rate-trace,rate-other "$verdict"
-run drill-read      "$drill"   none   rate-trace,rate-read-other "$verdict"
-run drill-round-up  "$drill"   none   rate-trace,rate-round-up "$verdict"
-run drill-wrong     "$drill"   none   rate-trace,load-wrong "$verdict"
-run drill-silent    "$drill"   none   rate-trace,power-raised=5064/2400,rate-back-silent "$verdict"
-run drill-stop-w    "$drill"   none   rate-trace,power-raised=5400/4640 "$verdict"
-run drill-stop-a    "$drill"   none   rate-trace,power-raised=5000/4800 "$verdict"
-run drill-stop-heat "$drill"   none   rate-trace,heat-raised=85000 "$verdict"
-run drill-no-sensor "$drill"   none   rate-trace,ina-absent "$ends"
-run drill-then-gpu  "$drill"   '2'    rate-trace,power-raised=5064/2400 'the GPU stays untouched|GPU step'
+
+# Lines that are refused before anything is asked.
+run line-t2-rate    't2 2133\n'  none $all "$beat"
+run line-t3-rate    't3 1420\n'  none $all "$beat"
+run line-t4-306     't4 306\n'   none $all "$beat"
+run line-t4-510     't4 510\n'   none $all "$beat"
+run line-t4-918     't4 918\n'   none $all "$beat"
+run line-t4-1173    't4 1173\n'  none $all "$beat"
+run line-t5-rate    't5 612\n'   none $all "$beat"
+run line-f0         'f0\n'       none $all "$beat"
+run line-f1         'f1\n'       none $all "$beat"
+run line-f2         'f2 408\n'   none $all "$beat"
+run line-f2-918     'f2 918\n'   none $all "$beat"
+run line-f4         'f4 1173\n'  none $all "$beat"
+run line-f5         'f5\n'       none $all "$beat"
+run line-then-gpu   't4 918\n'   '2'  $all 'GPU step 2 of 2 done|FAILED' 3
+run t2-not-recorded 't2\n'       none rate-trace,rate-recorded-t0 "$beat"
+run t3-not-recorded 't3\n'       none rate-trace,rate-recorded-t0,rate-recorded-t1 "$beat"
+run t4-not-recorded 't4 408\n'   none rate-trace,rate-recorded-t0,rate-recorded-t1,rate-recorded-t2 "$beat"
+run t5-not-recorded 't5\n'       none rate-trace,rate-recorded-t0,rate-recorded-t1,rate-recorded-t2,rate-recorded-t3 "$beat"
+
+# Stage T2: the memory's floor.
+run t2-good         't2\n'     none   $all "$verdict"
+run t2-moves        't2\n'     none   $all,memory-moves "$verdict"
+run t2-gpu          't2\n'     '2'    $all "$verdict"
+run t2-power        't2\n'     none   $all,power-raised=5064/2400 "$verdict"
+run t2-at-edge      't2\n'     none   $all,power=5000/1904,power-raised=5000/2400 "$verdict"
+run t2-current      't2\n'     none   $all,power-raised=4800/2456 "$verdict"
+run t2-rise         't2\n'     none   $all,power-raised=5064/1656 "$verdict"
+run t2-voltage      't2\n'     none   $all,power-raised=4744/1016 "$verdict"
+run t2-heat         't2\n'     none   $all,heat-raised=70000 "$verdict"
+run t2-sensor       't2\n'     none   $all,ina-absent-raised "$verdict"
+run t2-wrong        't2\n'     none   $all,load-wrong "$verdict"
+run t2-work         't2\n'     none   $all,power-at-work=5064/2400 "$verdict"
+run t2-stop-w       't2\n'     none   $all,power-raised=5400/4640 "$verdict"
+run t2-stop-a       't2\n'     none   $all,power-raised=5000/4800 "$verdict"
+run t2-stop-heat    't2\n'     none   $all,heat-raised=85000 "$verdict"
+run t2-refuse       't2\n'     none   $all,floor-refuse "$verdict"
+run t2-other        't2\n'     none   $all,floor-other "$verdict"
+run t2-not-held     't2\n'     none   $all,floor-not-held "$verdict"
+run t2-back-silent  't2\n'     none   $all,floor-back-silent "$verdict"
+run t2-fall-silent  't2\n'     none   $all,power-raised=5064/2400,floor-back-silent "$verdict"
+run t2-no-target    't2\n'     none   $all,memory-no-target "$verdict"
+run t2-no-floor     't2\n'     none   $all,rate-no-floor "$verdict"
+run t2-old          't2\n'     none   $all,rate-old-firmware "$verdict"
+run t2-no-sensor    't2\n'     none   $all,ina-absent "$verdict"
+run t2-high-before  't2\n'     none   $all,power=5064/2400 "$verdict"
+run t2-then-gpu     't2\n'     '2'    $all,power-raised=5064/2400 'the GPU stays untouched|GPU step'
+run t2-work-gpu     't2\n'     '2'    $all,power-at-work=5064/2400 "$verdict"
+
+# Stage T3: the CPU's rate number.
+run t3-good         't3\n'     none   $all "$verdict"
+run t3-old          't3\n'     none   $all,rate-old-firmware "$verdict"
+run t3-narrow       't3\n'     none   $all,cpu-narrow "$verdict"
+run t3-odd          't3\n'     none   $all,cpu-odd "$verdict"
+run t3-fast         't3\n'     none   $all,cpu-fast "$verdict"
+run t3-wide         't3\n'     none   $all,cpu-wide "$verdict"
+run t3-stuck        't3\n'     none   $all,cpu-stuck "$verdict"
+run t3-slow         't3\n'     none   $all,cpu-slow "$verdict"
+run t3-second-core  't3\n'     none   $all,cpu-second-core "$verdict"
+run t3-power        't3\n'     none   $all,power-raised=5064/2400 "$verdict"
+run t3-stop-heat    't3\n'     none   $all,heat-raised=85000 "$verdict"
+run t3-work         't3\n'     none   $all,power-at-work=4744/1016 "$verdict"
+run t3-two-fall     't3\n'     none   $all,cpu-second-core,power-at-work=5064/2400 "$verdict"
+
+# Stage T4: the one strap, and then the GPU's core clock.
+run t4-no-step      't4\n'     none   $all "$verdict"
+run t4-units        't4\n'     '2'    $all "$verdict"
+run t4-408          't4 408\n' '2'    $all "$verdict"
+run t4-612          't4 612\n' '2'    $all "$verdict"
+run t4-refuse       't4 408\n' '2'    $all,strap-refuse "$verdict"
+run t4-unknown      't4 408\n' '2'    $all,strap-unknown "$verdict"
+run t4-ignored      't4 408\n' '2'    $all,strap-ignored "$verdict"
+run t4-one          't4 408\n' '2'    $all,strap-one "$verdict"
+run t4-old          't4 408\n' '2'    $all,rate-old-firmware "$verdict"
+run t4-round-up     't4 612\n' '2'    $all,rate-round-up "$verdict"
+run t4-round-up-612 't4 612\n' '2'    $all,rate-round-up-612 "$verdict"
+run t4-rate-refuse  't4 408\n' '2'    $all,rate-refuse "$verdict"
+run t4-refuse-612   't4 612\n' '2'    $all,rate-refuse-612 "$verdict"
+run t4-other        't4 408\n' '2'    $all,rate-other "$verdict"
+run t4-read-other   't4 408\n' '2'    $all,rate-read-other "$verdict"
+run t4-back-silent  't4 408\n' '2'    $all,rate-back-silent "$verdict"
+run t4-power        't4 612\n' '2'    $all,power-gpu-raised=5064/2400 "$verdict"
+run t4-stop-w       't4 612\n' '2'    $all,power-gpu-raised=5400/4640 "$verdict"
+run t4-no-sensor    't4 408\n' '2'    $all,ina-absent "$verdict"
+
+# Stage T5: all three in one boot.
+run t5-good         't5\n'     '2'    $all "$verdict"
+run t5-no-step      't5\n'     none   $all "$verdict"
+run t5-second-core  't5\n'     '2'    $all,cpu-second-core "$verdict"
+run t5-floor-refuse 't5\n'     '2'    $all,floor-refuse "$verdict"
+run t5-cpu-stuck    't5\n'     '2'    $all,cpu-stuck "$verdict"
+run t5-strap-refuse 't5\n'     '2'    $all,strap-refuse "$verdict"
+run t5-ignored      't5\n'     '2'    $all,strap-ignored "$verdict"
+run t5-refuse-612   't5\n'     '2'    $all,rate-refuse-612 "$verdict"
+run t5-power-gpu    't5\n'     '2'    $all,power-gpu-raised=5064/2400 "$verdict"
+run t5-work         't5\n'     '2'    $all,power-at-work=5064/2400 "$verdict"
+run t5-back-silent  't5\n'     '2'    $all,power-gpu-raised=5064/2400,floor-back-silent "$verdict"
 if [ -n "$with_model" ]; then
     answer='Highest temperature'
-    answers=yes run answer-alone none      none llm-tiny,rate-trace "$answer"
-    answers=yes run answer-t0    't0\n'    none llm-tiny "$answer"
-    answers=yes run answer-t1    't1\n'    none llm-tiny,rate-recorded-t0 "$answer"
-    answers=yes run answer-after "$drill"  none llm-tiny,power-raised=5064/2400 'No answer|Highest temperature'
+    quiet=llm-tiny,rate-recorded-all
+    answers=yes run answer-alone none    none llm-tiny,rate-trace "$answer"
+    answers=yes run answer-t0    't0\n'  none llm-tiny "$answer"
+    answers=yes run answer-t1    't1\n'  none llm-tiny,rate-recorded-t0 "$answer"
+    answers=yes run answer-t2    't2\n'  none $quiet "$verdict"
+    answers=yes run answer-t3    't3\n'  none $quiet "$verdict"
+    answers=yes run answer-t5    't5\n'  '2'  $quiet "$verdict"
+    answers=yes run answer-after 't2\n'  none $quiet,power-raised=5064/2400 'No answer|Highest temperature'
+    answers=yes run answer-work  't3\n'  none $quiet,power-at-work=5064/2400 "$verdict"
 fi
 wait
 
@@ -241,21 +324,88 @@ t0_requests='22: 0x1000029
 t1_requests='22: 0x6000031
 22: 0x1000031
 20: 0x3 0x1d'
+# What every stage that changes a rate asks first: T0's block and T1's sensor.
+first="$t0_requests
+$t1_requests"
+# The memory's floor: message 83, command 2, client 77 (made up for the
+# test), no other figure, the floor of 2133000 in kHz (unit 1); and the same
+# with a floor of 0, which takes it back. The memory's rate is read before
+# and after each.
+floor='83: 0x2 0x4d 0x0 0x0 0x208c08 0x1'
+no_floor='83: 0x2 0x4d 0x0 0x0 0x0 0x1'
+memory_rate='22: 0x100001f'
+hold="$memory_rate
+$floor
+$memory_rate"
+release="$no_floor
+$memory_rate"
+# The strap: message 68, command 1, id 3, value 0xC, after the question for
+# the state of the GPU's power domain (message 66, command 2).
+strap='66: 0x2 0x23 0x0
+68: 0x1 0x3 0xc'
+# The GPU's steps 1 and 2, as in a boot without a stage. Its power is asked
+# for by "66: 0x1 0x23 0x1".
+gpu_steps='66: 0x2 0x23 0x0
+22: 0x6000130
+22: 0x1000130
+22: 0x6000029
+22: 0x1000029
+22: 0x60000ec
+22: 0x10000ec
+22: 0x6000028
+22: 0x1000028
+22: 0x600001f
+22: 0x100001f
+22: 0x3000029 0x0 0x123d3080 0x0
+66: 0x1 0x23 0x1
+22: 0x7000130
+22: 0x7000028
+22: 0x2000029 0x0 0x123d3080 0x0
+22: 0x1000029
+22: 0x7000029
+22: 0x1000029'
+gpc_rate='22: 0x1000029'
+round_408='22: 0x3000029 0x0 0x18519600 0x0'
 set_408='22: 0x2000029 0x0 0x18519600 0x0'
+round_612='22: 0x3000029 0x0 0x247a6100 0x0'
+set_612='22: 0x2000029 0x0 0x247a6100 0x0'
 set_306='22: 0x2000029 0x0 0x123d3080 0x0'
-raise="22: 0x1000029
-22: 0x3000029 0x0 0x18519600 0x0
-$set_408"
-back="$set_306
-22: 0x1000029"
+to_408="$gpc_rate
+$round_408
+$set_408
+$gpc_rate"
+to_612="$round_612
+$set_612
+$gpc_rate"
+to_306="$set_306
+$gpc_rate"
 no_set='!bpmp <- 22: 0x2000029'
+no_raise='!bpmp <- 22: 0x2000029 0x0 0x(18519600|247A6100)'
+no_floor_sent='!bpmp <- 83: 0x2'
+no_strap='!bpmp <- 68'
+no_write='!rate register <-'
+no_power='!bpmp <- 66: 0x1'
 no_rate='!^\[rate\]'
 no_stage='!\[rate\] stage'
+no_error='!\[test\] ERROR'
+
+# writes <name> <expected>   Every write to a core's rate register, as
+# "<core> <number>" lines in their order.
+writes() {
+    local name=$1 got
+    got=$(grep -a '^\[test\] CPU core ' "$logs/$name.log" | sed 's/.*core \([0-9]*\) rate register <- /\1 /')
+    if [ "$got" = "$2" ]; then
+        echo "PASS $name: writes to the CPU's rate registers"
+    else
+        fail "$name" "writes to the CPU's rate registers differ: $(echo "$got" | tr '\n' ';')"
+    fi
+}
 
 # Without the file: nothing of the stages is said or asked.
 expect no-file "$beat" "$no_rate" '!\[test\] A stand-in answers for the bus'
 requests no-file ''
 expect gpu-alone 'GPU step 2 of 2 done' "$no_rate" '!units in force'
+requests gpu-alone "$gpu_steps"
 
 expect t0 'Stage t0, from' 'stage t0: questions and reads only' \
     'clock 41 rate: 918000000 Hz' 'clock 41 state: ' \
@@ -282,10 +432,12 @@ expect t0 'Stage t0, from' 'stage t0: questions and reads only' \
     'CPU: rate from its two counters: 9(59|60)[0-9]{3} kHz' \
     'pin of the clock line: 0x440, set for the bus: yes' \
     'pin of the data line: 0x440, set for the bus: yes' "$t0_done" \
-    "$no_set" '!clock 49 switched on' '!reset 29' '!A stand-in answers for the bus' '!bpmp <- 68'
+    "$no_set" '!clock 49 switched on' '!reset 29' '!A stand-in answers for the bus' \
+    "$no_strap" "$no_floor_sent" "$no_write"
 requests t0 "$t0_requests"
 
-# A firmware that does not know a message: "not known", and nothing else changes.
+# A firmware that does not know a message says so in the first word of its
+# answer, without an error: "not known", and nothing else changes.
 expect t0-old 'clock 41 rate: 918000000 Hz' 'memory table \(message 31\): not known' \
     'message 83: not known' 'message 83, command 2: not known' 'message 83, command 3: not known' \
     'CPU cluster 0 limits' 'cut-off temperature of zone 8: 105.0 C' 'message 68: not known' \
@@ -301,20 +453,41 @@ requests t0-no-floor "$t0_requests"
 expect t0-gpu "$t0_done" 'units in force, TPCs of GPC 0 off: mask 0x0, so 0 off' \
     'units in force, FBPs off: mask 0x2, so 1 off' 'GPU step 2 of 2 done' '!FAILED'
 
-# A file that names no stage, two, one that this image does not hold, or a
-# rate that is not on the list: nothing is asked for.
+# A file that names no stage, two, one that no image holds, a rate that is
+# not on the stage's list or above the target, a full-performance line, or a
+# stage whose stage before is not recorded: nothing is asked for.
+waits='the full-performance stages wait for a reading of Linux in its 25W mode on this board, which is not recorded'
+unlisted='the rate is not on the stage.s list'
+unrecorded='the stage before it is not recorded as passed on the board'
 for case in two-stages:'two stages are named, so neither is run' \
             comment-only:'names no stage: no stage runs' \
             no-such-stage:'the line names no stage' \
-            not-held:'stage t2: this image does not hold that stage' \
-            above-target:'stage drill: the rate is above the target' \
-            never:'1173 MHz is never asked for' \
-            not-listed:'stage drill: the rate is not on the stage.s list' \
-            no-rate:'stage drill: the stage needs the rate' \
-            t1-not-recorded:'stage t1: the stage before it is not recorded as passed on the board'; do
+            line-t2-rate:"stage t2: $unlisted" \
+            line-t3-rate:"stage t3: $unlisted" \
+            line-t4-306:"stage t4: $unlisted" \
+            line-t4-510:"stage t4: $unlisted" \
+            line-t4-918:'stage t4: the rate is above the target, which is what Linux ran at' \
+            line-t4-1173:'1173 MHz is never asked for' \
+            line-t5-rate:"stage t5: $unlisted" \
+            line-f0:'the line names no stage' \
+            line-f1:"stage f1: $waits" \
+            line-f2:"stage f2: $waits" \
+            line-f2-918:"stage f2: $waits" \
+            line-f4:'1173 MHz is never asked for' \
+            line-f5:"stage f5: $waits" \
+            t1-not-recorded:"stage t1: $unrecorded" \
+            t2-not-recorded:"stage t2: $unrecorded" \
+            t3-not-recorded:"stage t3: $unrecorded" \
+            t4-not-recorded:"stage t4: $unrecorded" \
+            t5-not-recorded:"stage t5: $unrecorded"; do
     expect "${case%%:*}" "${case#*:}" "$beat" "$no_stage" '!Stage .*, from'
     requests "${case%%:*}" ''
 done
+# After a line that was refused the GPU's steps run as without the file: four
+# units, 306 MHz, no strap.
+expect line-then-gpu 'stage t4: the rate is above the target' 'GPU step 2 of 2 done' \
+    "$no_stage" "$no_strap" '!units in force' "$no_raise"
+requests line-then-gpu "$gpu_steps"
 
 # T1: the sensor is read, nothing of it is written, register 15 is never read.
 sensor='sensor: configuration 0x7127, critical limit of VDD_IN 0x7ff8, warning limit 0x7ff8; a limit is set in the sensor: no; all as after power on: yes'
@@ -351,80 +524,426 @@ expect t1-high "$t1_looks" 'outside the limits table, power at the module.s inpu
 expect t1-stop "$t1_looks" 'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W; 40.2 C. No further answer or launch in this boot; the fan is at full speed. Cut the power' \
     'the GPU stays untouched: a stage fell back or stopped in this boot' '!GPU step'
 
-# The drill: one rate raised in a listed step and taken back.
-before='rate before the stage: 306000000 Hz'
-held_306='held 306000000 Hz: at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks'
-rounded='round rate for 408000000 Hz: 408000000 Hz'
-asked='asked for 408000000 Hz: 408000000 Hz'
-seen='rate read after it: 408000000 Hz'
-is_back='asked for the rate before; read after it: 306000000 Hz'
-cut='No further answer or launch in this boot. Cut the power'
-fell='stage drill: not passed: it fell back'
-stopped='stage drill: not passed: it stopped'
-expect drill-good 'Stage drill, from' "$sensor" "$before" 'load at the rate before' "$held_306" \
-    "$rounded" "$asked" "$seen" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
-    'held 408000000 Hz: at most 5.064 V, 1.016 A, 5.145 W' "$is_back" \
-    'stage drill: passed, and the rate before is back' "$unwritten" \
-    '!FALL BACK' '!STOP' '!Cut the power' '!ERROR' '!outside the limits'
-requests drill-good "$t1_requests
-$raise
-22: 0x1000029
-$back"
-# Each row of the table, with the rate before asked for again and read back.
-row() { # <name> <what serial says of the cause>
-    expect "$1" "$before" "$held_306" "$rounded" "$asked" "$seen" "FALL BACK, $2" \
-        'fan: at full speed' "$is_back" "$cut" "$fell" '!STOP' '!held 408000000' '!ERROR'
-    requests "$1" "$t1_requests
-$raise
-22: 0x1000029
-$back"
+# What every stage that changes a rate shows first, and what its end says.
+begins() { # <stage>
+    echo "Stage $1, from"
+    echo "stage $1: first what stages t0 and t1 read, in this boot"
+    echo "$t0_done"
+    echo "$sensor"
+    echo 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C'
 }
-row drill-power   'power at the module.s input: 5.064 V, 2.400 A, 12.153 W'
-row drill-current 'current at the module.s input: 4.800 V, 2.456 A, 11.788 W'
-row drill-rise    'rise of power against the step before: 5.064 V, 1.656 A, 8.385 W'
-row drill-voltage 'voltage at the module.s input: 4.744 V, 1.016 A, 4.819 W'
-row drill-heat    'temperature: 5.064 V, 1.016 A, 5.145 W; 70.0 C'
-row drill-sensor  'two looks in a row failed, or none came in time: unknown; 40.2 C'
-row drill-wrong   'a wrong result: a compared result differs'
+goes_on='the boot goes on with what was changed, with looks'
+cut='No further answer or launch in this boot. Cut the power'
+fan_full='fan: at full speed'
+passed() { echo "stage $1: passed, and every rate before is back"; }
+fell() { echo "stage $1: not passed: it fell back"; }
+stopped() { echo "stage $1: not passed: it stopped"; }
+short() { echo "stage $1: not passed: it did not get to what the line asks for"; }
+quiet=('!FALL BACK' '!STOP' '!No further answer or launch' "$no_error" '!outside the limits')
+
+# Stage T2: the memory is held at 2133 MHz by a floor, and the floor is taken
+# back. The memory's rate before may be any that the power controller chose.
+m_before='memory: rate before: 204000000 Hz'
+m_base='memory: held 204000000 Hz: at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks'
+m_round='memory: what a request for 2133000000 Hz would give: 2133000000 Hz'
+m_floor='\[test\] memory floor now 2133000 kHz'
+m_asked='memory: asked for 2133000000 Hz: 2133000000 Hz'
+m_seen='memory: rate seen after it: 2133000000 Hz'
+m_held='memory: held 2133000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+m_at='memory: held at 2133000000 Hz, within the limits'
+m_free='\[test\] memory floor now 0 kHz'
+m_back='memory: asked for the rate before; seen after it: 204000000 Hz'
+m_up=("$m_before" 'memory: load at the rate before, with looks' "$m_base" "$m_round" "$m_floor" "$m_asked" "$m_seen")
+mapfile -t t2_begins < <(begins t2)
+expect t2-good "${t2_begins[@]}" "${m_up[@]}" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
+    "$m_held" "$m_at" "stage t2: $goes_on" "$unwritten" "$m_free" "$m_back" "$(passed t2)" \
+    "${quiet[@]}" "$no_set" "$no_strap" "$no_write" '!the strap'
+requests t2-good "$first
+$hold
+$release"
+writes t2-good ''
+expect t2-moves 'memory: rate before: 665600000 Hz' 'memory: held 665600000 Hz: at most' \
+    "$m_asked" "$m_seen" "$m_at" 'memory: asked for the rate before; seen after it: 665600000 Hz' \
+    "$(passed t2)" "${quiet[@]}"
+requests t2-moves "$first
+$hold
+$release"
+# The GPU's step 2 runs while the memory is held, and sees its rate.
+expect t2-gpu "$m_at" "stage t2: $goes_on" 'clock memory: 2133000000 Hz' 'GPU step 2 of 2 done' \
+    "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}" "$no_strap" "$no_raise" '!units in force'
+requests t2-gpu "$first
+$hold
+$gpu_steps
+$release"
+# Each row of the table, with the floor taken back and the rate read.
+row2() { # <name> <what serial says of the cause>
+    expect "$1" "${m_up[@]}" "memory: FALL BACK, $2" "$fan_full" "$m_free" "$m_back" "$cut" \
+        "$(fell t2)" '!STOP' '!memory: held 2133000000' "$no_error"
+    requests "$1" "$first
+$hold
+$release"
+}
+row2 t2-power   'power at the module.s input: 5.064 V, 2.400 A, 12.153 W'
+row2 t2-current 'current at the module.s input: 4.800 V, 2.456 A, 11.788 W'
+row2 t2-rise    'rise of power against the step before: 5.064 V, 1.656 A, 8.385 W'
+row2 t2-voltage 'voltage at the module.s input: 4.744 V, 1.016 A, 4.819 W'
+row2 t2-heat    'temperature: 5.064 V, 1.016 A, 5.145 W; 70.0 C'
+row2 t2-sensor  'two looks in a row failed, or none came in time: unknown; 40.2 C'
+row2 t2-wrong   'a wrong result: a compared result differs'
 # Exactly at a limit is within it: 12.000 W and 2.400 A.
-expect drill-at-edge 'held 306000000 Hz: at most 5.000 V, 1.904 A, 9.520 W' "$seen" \
-    'held 408000000 Hz: at most 5.000 V, 2.400 A, 12.000 W' "$is_back" 'stage drill: passed' '!FALL BACK'
-# The power controller refuses: not asked twice. Or it gives another rate.
-expect drill-refuse "$rounded" 'asked for 408000000 Hz: refused, error -22' \
-    'FALL BACK, the power controller: refused, error -22' "$is_back" "$cut" "$fell" '!rate read after it'
-requests drill-refuse "$t1_requests
-$raise
-$back"
-expect drill-other "$rounded" 'asked for 408000000 Hz: 400000000 Hz' \
-    'FALL BACK, the power controller reports 400000000 Hz, and 408000000 Hz was promised' \
-    "$is_back" "$cut" "$fell"
-expect drill-read "$asked" 'rate read after it: 402000000 Hz' \
-    'FALL BACK, the power controller reports 402000000 Hz, and 408000000 Hz was promised' \
-    "$is_back" "$cut" "$fell"
-# A rounding answer above the step: the step is not asked for.
-expect drill-round-up "$before" "$held_306" 'round rate for 408000000 Hz: 612000000 Hz' \
-    'step to 408000000 Hz is not asked for' 'stage drill: not raised; nothing was asked for' \
-    "$no_set" '!FALL BACK' '!asked for 408000000'
-# The stop rows, and a fall back that gets no answer.
-expect drill-stop-w "$seen" 'asked for the rate before; read after it: 306000000 Hz' \
-    'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W' 'fan: at full speed' "$cut" "$stopped"
-expect drill-stop-a "$seen" "$is_back" 'STOP, current at the module.s input: 5.000 V, 4.800 A, 24.000 W' "$cut" "$stopped"
-expect drill-stop-heat "$seen" "$is_back" 'STOP, temperature: .*; 85.0 C' "$cut" "$stopped"
-expect drill-silent "$seen" 'FALL BACK, power at the module.s input' \
-    'asked for the rate before; read after it: no answer, timeout' \
-    'STOP, the request for the rate before was not answered or not held' "$cut" "$stopped"
-# Without the sensor no rate is raised.
-expect drill-no-sensor 'stage drill ends: the sensor does not answer. Without the sensor no rate is raised' \
-    "$no_set" '!rate before the stage'
+expect t2-at-edge 'memory: held 204000000 Hz: at most 5.000 V, 1.904 A, 9.520 W' "$m_seen" \
+    'memory: held 2133000000 Hz: at most 5.000 V, 2.400 A, 12.000 W' "$m_back" "$(passed t2)" '!FALL BACK'
+# Outside the table once the stage has raised its rate and the boot's work
+# has begun: back as well, and the work that was to follow does not start.
+expect t2-work "$m_at" "stage t2: $goes_on" 'memory: FALL BACK, power at the module.s input: 5.064 V, 2.400 A' \
+    "$m_free" "$m_back" "$cut" "$(fell t2)"
+requests t2-work "$first
+$hold
+$release"
+expect t2-work-gpu "$m_at" "stage t2: $goes_on" 'memory: FALL BACK, power at the module.s input' \
+    "$m_free" "$m_back" "$cut" "$(fell t2)" "$no_power" '!GPU step 2'
+# The power controller refuses the floor: not asked twice. Or it reports
+# another rate, or the memory does not show the rate afterwards.
+expect t2-refuse "$m_round" 'memory: asked for 2133000000 Hz: refused, error -22' \
+    'memory: FALL BACK, the request was not done: refused, error -22' "$m_back" "$cut" "$(fell t2)" \
+    '!rate seen after it'
+requests t2-refuse "$first
+$memory_rate
+$floor
+$release"
+expect t2-other "$m_round" 'memory: asked for 2133000000 Hz: 665600000 Hz' \
+    'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
+    "$m_free" "$m_back" "$cut" "$(fell t2)"
+expect t2-not-held "$m_asked" 'memory: rate seen after it: 665600000 Hz' \
+    'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
+    "$m_free" "$m_back" "$cut" "$(fell t2)"
+# The stop rows, and a taking back that gets no answer.
+expect t2-stop-w "$m_seen" "$m_back" 'memory: STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W' \
+    "$fan_full" "$cut" "$(stopped t2)"
+expect t2-stop-a "$m_seen" "$m_back" 'memory: STOP, current at the module.s input: 5.000 V, 4.800 A, 24.000 W' "$cut" "$(stopped t2)"
+expect t2-stop-heat "$m_seen" "$m_back" 'memory: STOP, temperature: .*; 85.0 C' "$cut" "$(stopped t2)"
+silent='memory: asked for the rate before; seen after it: no answer, timeout'
+unanswered='memory: STOP, the request for the rate before was not answered or not held'
+expect t2-back-silent "$m_at" "$silent" "$unanswered" "$cut" "$(stopped t2)"
+expect t2-fall-silent "$m_seen" 'memory: FALL BACK, power at the module.s input' "$silent" "$unanswered" \
+    "$cut" "$(stopped t2)"
+# What this boot read does not permit the stage: nothing is asked for.
+unchanged=("$no_floor_sent" "$no_strap" "$no_write" "$no_set" '!rate before')
+expect t2-no-target 'memory table \(message 31\): 2 rates' \
+    'stage t2 ends: the memory.s table holds no 2133 MHz: the target is not reachable, and no other rate takes its place. Nothing is asked for' \
+    "${unchanged[@]}"
+requests t2-no-target "$first"
+expect t2-no-floor 'message 83, command 2: not known' \
+    'stage t2 ends: the power controller does not know the memory.s floor request. Nothing is asked for' "${unchanged[@]}"
+requests t2-no-floor "$first"
+expect t2-old 'message 83: not known' \
+    'stage t2 ends: the power controller does not know the memory.s floor request' "${unchanged[@]}"
+requests t2-old "$first"
+expect t2-no-sensor 'stage t2 ends: the sensor does not answer. Without the sensor no rate is raised, and nothing is asked for' \
+    "${unchanged[@]}"
+requests t2-no-sensor "$first"
+expect t2-high-before 'VDD_IN: 5.064 V, 2.400 A, 12.153 W' \
+    'stage t2 ends: the module.s power sensor was not read within its limits in this boot, as stage T1 reads it. Nothing is asked for' \
+    "${unchanged[@]}"
+requests t2-high-before "$first"
 # After a fall back no launch runs in the boot.
-expect drill-then-gpu "$fell" 'the GPU stays untouched: a stage fell back or stopped in this boot' '!GPU step'
+expect t2-then-gpu "$cut" 'the GPU stays untouched: a stage fell back or stopped in this boot' \
+    "$(fell t2)" '!GPU step' "$no_power"
+
+# Stage T3: the working core's rate number, computed from the power
+# controller's answer, and the number read before written back.
+c_before='CPU: rate before: 960000000 Hz'
+c_base='CPU: held 960000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+c_round='CPU: what a request for 1420800000 Hz would give: 1420800000 Hz'
+c_write='>> \[rate\] writing N = 111 to the rate register of core 0 at 0xe002000'
+c_asked='CPU: asked for 1420800000 Hz: 1420800000 Hz'
+c_counted='CPU: rate from its two counters: 14(19|20|21)[0-9]{3} kHz'
+c_seen='CPU: rate seen after it: 1420800000 Hz'
+c_held='CPU: held 1420800000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+c_at='CPU: held at 1420800000 Hz, within the limits'
+c_old='>> \[rate\] writing N = 75 to the rate register of core 0 at 0xe002000'
+c_back='CPU: asked for the rate before; seen after it: 960000000 Hz'
+c_up=("$c_before" "$c_base" "$c_round" "$c_write" "$c_asked" "$c_counted" "$c_seen")
+one_core='0 111
+0 75'
+mapfile -t t3_begins < <(begins t3)
+expect t3-good "${t3_begins[@]}" 'CPU: rate register of core 0 reads 0x4b, N = 75, which is 960000 kHz' \
+    "${c_up[@]}" "$c_held" "$c_at" "stage t3: $goes_on" "$c_old" \
+    'CPU: rate from its two counters: 9(59|60)[0-9]{3} kHz' "$c_back" "$(passed t3)" \
+    "${quiet[@]}" "$no_set" "$no_strap" "$no_floor_sent" '!not confirmed'
+requests t3-good "$first"
+writes t3-good "$one_core"
+# The stage needs neither the memory's messages nor the strap's.
+expect t3-old 'message 68: not known' "$c_at" "$c_back" "$(passed t3)" "${quiet[@]}"
+writes t3-old "$one_core"
+# A number outside the firmware's range, a target that no number gives, a
+# boot that left the CPU faster, a register that holds more than a number:
+# nothing is written.
+no_number='stage t3 ends: the CPU.s readings give no rate number that may be written. Nothing is asked for'
+inexact='CPU: no rate number within the firmware.s limits and on a step that Linux uses gives exactly 1420800 kHz: nothing may be written'
+expect t3-narrow 'N from 9 to 105' "$inexact" "$no_number" "${unchanged[@]}"
+expect t3-odd 'reference 38000000 Hz' "$inexact" "$no_number" "${unchanged[@]}"
+expect t3-fast 'CPU: the boot left N = 117, which is 1497600 kHz: at or above the target. Lowering it is not built and waits for owner decision 12: nothing may be written' \
+    "$no_number" "${unchanged[@]}"
+expect t3-wide 'CPU: the rate register holds more than a rate number' "$no_number" "${unchanged[@]}"
+for name in t3-narrow t3-odd t3-fast t3-wide; do
+    writes $name ''
+    requests $name "$first"
+done
+# The register does not take the number, or the counters do not follow it.
+expect t3-stuck "$c_round" "$c_write" 'CPU: asked for 1420800000 Hz: 960000000 Hz' \
+    'CPU: FALL BACK, the rate reported is 960000000 Hz, and 1420800000 Hz was promised' \
+    "$c_old" "$c_back" "$cut" "$(fell t3)" '!CPU: held 1420800000'
+writes t3-stuck "$one_core"
+expect t3-slow "$c_asked" 'CPU: rate from its two counters: 9(59|60)[0-9]{3} kHz' \
+    'CPU: the counters show another rate than the number gives: the rate is not confirmed' \
+    'CPU: FALL BACK, the rate reported is 9(59|60)[0-9]{3}000 Hz, and 1420800000 Hz was promised' \
+    "$c_old" "$c_back" "$cut" "$(fell t3)" '!CPU: held 1420800000'
+writes t3-slow "$one_core"
+# A second core that starts gets the number before it computes, and both get
+# their old number back: at the stage's end, and after a fall back.
+two_cores='0 111
+1 111
+0 75
+1 75'
+second=('CPU: core 1 starts while the CPU is at the target: its rate number is written before it computes'
+        '>> \[rate\] writing N = 111 to the rate register of core 1 at 0xe002008'
+        'CPU: rate register of core 1 reads 0x6f, N = 111, which is 1420800 kHz' "$c_counted")
+expect t3-second-core "$c_held" "${second[@]}" "$c_old" \
+    '>> \[rate\] writing N = 75 to the rate register of core 1 at 0xe002008' "$c_back" "$(passed t3)" "${quiet[@]}"
+writes t3-second-core "$two_cores"
+expect t3-two-fall "$c_held" "${second[@]}" 'CPU: FALL BACK, power at the module.s input' "$c_old" \
+    '>> \[rate\] writing N = 75 to the rate register of core 1 at 0xe002008' "$c_back" "$cut" "$(fell t3)"
+writes t3-two-fall "$two_cores"
+expect t3-power "${c_up[@]}" 'CPU: FALL BACK, power at the module.s input: 5.064 V, 2.400 A, 12.153 W' \
+    "$fan_full" "$c_old" "$c_back" "$cut" "$(fell t3)" '!CPU: held 1420800000'
+writes t3-power "$one_core"
+expect t3-stop-heat "$c_seen" "$c_old" "$c_back" 'CPU: STOP, temperature: .*; 85.0 C' "$cut" "$(stopped t3)"
+writes t3-stop-heat "$one_core"
+expect t3-work "$c_at" "stage t3: $goes_on" 'CPU: FALL BACK, voltage at the module.s input: 4.744 V, 1.016 A' \
+    "$c_old" "$c_back" "$cut" "$(fell t3)"
+writes t3-work "$one_core"
+
+# Stage T4: the one strap before the GPU's power is asked for, what the GPU
+# then shows, and its core clock in steps.
+asks=('GPU power domain, as it was last asked to be: on \(answer 1\). This kernel has not asked for it yet'
+      '>> \[rate\] asking the power controller for the strap: TPCs 2 and 3 of the GPU off \(message 68, id 3, value 0xc\)')
+taken=("${asks[@]}" '\[test\] strap taken: TPCs 2 and 3 off' 'strap: taken. What the GPU shows is read in its step 2')
+shows=('ask the power controller to switch the GPU.s power on'
+       'units in force, TPCs of GPC 0 off: mask 0xc, so 2 off' 'units in force, FBPs off: mask 0x2, so 1 off'
+       'GPU step 2 of 2 done'
+       'the GPU shows two TPCs, 0 and 1 \(mask 0xc off\), as asked for; FBPs off: mask 0x2')
+stays='the strap is not taken back: it stays until the power is cut. The next start must be a cold one without the stage line, and must show four units again'
+g_before='GPU core clock: rate before: 306000000 Hz'
+g_base='GPU core clock: held 306000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+g_round='GPU core clock: what a request for 408000000 Hz would give: 408000000 Hz'
+g_asked='GPU core clock: asked for 408000000 Hz: 408000000 Hz'
+g_seen='GPU core clock: rate seen after it: 408000000 Hz'
+g_held='GPU core clock: held 408000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+g_408=("$g_before" "$g_base" "$g_round" "$g_asked" "$g_seen")
+g_612=('GPU core clock: what a request for 612000000 Hz would give: 612000000 Hz'
+       'GPU core clock: asked for 612000000 Hz: 612000000 Hz'
+       'GPU core clock: rate seen after it: 612000000 Hz'
+       'GPU core clock: held 612000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+       'GPU core clock: held at 612000000 Hz, within the limits')
+g_back='GPU core clock: asked for the rate before; seen after it: 306000000 Hz'
+mapfile -t t4_begins < <(begins t4)
+# Without the GPU's step 2 nobody sees what the strap did.
+expect t4-no-step "${t4_begins[@]}" "${taken[@]}" \
+    'stage t4: not passed: the GPU was not started in this boot, so nobody saw what the strap did' \
+    "$stays" "$no_error" "$no_power" "$no_set"
+requests t4-no-step "$first
+$strap"
+# Two units at 306 MHz: the line without a rate.
+expect t4-units "${t4_begins[@]}" "${taken[@]}" "stage t4: $goes_on" "${shows[@]}" \
+    'two units at 306 MHz: this line raises no clock' \
+    'stage t4: two units shown at 306 MHz. The GPU.s start with two units is not built, so nothing ran on them' \
+    "$stays" "${quiet[@]}" "$no_raise" "$no_floor_sent" "$no_write" '!GPU core clock'
+requests t4-units "$first
+$strap
+$gpu_steps"
+expect t4-408 "${taken[@]}" "${shows[@]}" "${g_408[@]}" "$g_held" \
+    'GPU core clock: held at 408000000 Hz, within the limits' "$g_back" "$(passed t4)" "$stays" \
+    "${quiet[@]}" '!GPU core clock: .*612000000'
+requests t4-408 "$first
+$strap
+$gpu_steps
+$to_408
+$to_306"
+expect t4-612 "${taken[@]}" "${shows[@]}" "${g_408[@]}" "$g_held" "${g_612[@]}" "$g_back" \
+    "$(passed t4)" "$stays" "${quiet[@]}"
+requests t4-612 "$first
+$strap
+$gpu_steps
+$to_408
+$to_612
+$to_306"
+# The power controller does not take the strap: the GPU is not started.
+for case in t4-refuse:'strap: refused, error -13' t4-unknown:'strap: not known'; do
+    name=${case%%:*}
+    expect $name "${asks[@]}" "${case#*:}. The GPU is not started in this boot" \
+        "The GPU is not started in this boot: stage t4 did not get its strap" "$(short t4)" \
+        "$no_power" '!GPU step' '!strap taken' '!the strap is not taken back' "$no_set"
+    requests $name "$first
+$strap"
+done
+# The strap is taken and the GPU does not show two units: it is not used,
+# and no clock is raised.
+expect t4-ignored "${taken[@]}" 'units in force, TPCs of GPC 0 off: mask 0x0, so 0 off' 'GPU step 2 of 2 done' \
+    'the GPU shows 4 TPCs \(mask 0x0 off\), not the two that were asked for: it is not used in this boot, and no clock is raised' \
+    "$(short t4)" "$stays" "$no_raise" '!GPU core clock'
+requests t4-ignored "$first
+$strap
+$gpu_steps"
+expect t4-one "${taken[@]}" 'units in force, TPCs of GPC 0 off: mask 0x8, so 1 off' \
+    'the GPU shows 3 TPCs \(mask 0x8 off\), not the two that were asked for' "$(short t4)" "$stays" \
+    "$no_raise" '!GPU core clock'
+# A firmware that does not know the strap, or no sensor: the stage does not
+# begin, and nothing is sent.
+expect t4-old 'message 68: not known' \
+    'stage t4 ends: the power controller does not know the strap message. Nothing is asked for' \
+    "$no_strap" "$no_raise"
+expect t4-no-sensor 'stage t4 ends: the sensor does not answer. Without the sensor no rate is raised' \
+    "$no_strap" "$no_raise"
+# The clock's steps. A rounding answer above the step: the step is not
+# asked for, and the stage is not at its rate.
+expect t4-round-up "$g_before" "$g_base" 'GPU core clock: what a request for 408000000 Hz would give: 612000000 Hz' \
+    'GPU core clock: the step to 408000000 Hz is not asked for: it would be rounded to another rate' \
+    'GPU core clock: not raised; nothing was asked for' "$(short t4)" "$stays" "$no_raise" '!FALL BACK'
+requests t4-round-up "$first
+$strap
+$gpu_steps
+$gpc_rate
+$round_408"
+expect t4-round-up-612 "${g_408[@]}" "$g_held" \
+    'GPU core clock: what a request for 612000000 Hz would give: 918000000 Hz' \
+    'GPU core clock: the step to 612000000 Hz is not asked for' \
+    'GPU core clock: held at 408000000 Hz, within the limits' "$g_back" \
+    'stage t4: ended with the GPU.s core clock held at 408000000 Hz at most, below the 612000000 Hz of the line: not at the target. Every rate before is back' \
+    "$stays" '!FALL BACK' '!passed'
+requests t4-round-up-612 "$first
+$strap
+$gpu_steps
+$to_408
+$round_612
+$to_306"
+# A refusal is not asked twice; a rate that was not promised falls back.
+refused='GPU core clock: FALL BACK, the request was not done: refused, error -22'
+expect t4-rate-refuse "$g_round" 'GPU core clock: asked for 408000000 Hz: refused, error -22' "$refused" \
+    "$g_back" "$cut" "$(fell t4)" "$stays" '!rate seen after it'
+requests t4-rate-refuse "$first
+$strap
+$gpu_steps
+$gpc_rate
+$round_408
+$set_408
+$to_306"
+expect t4-refuse-612 "${g_408[@]}" "$g_held" 'GPU core clock: asked for 612000000 Hz: refused, error -22' \
+    "$refused" "$g_back" "$cut" "$(fell t4)"
+requests t4-refuse-612 "$first
+$strap
+$gpu_steps
+$to_408
+$round_612
+$set_612
+$to_306"
+expect t4-other "$g_round" 'GPU core clock: asked for 408000000 Hz: 400000000 Hz' \
+    'GPU core clock: FALL BACK, the rate reported is 400000000 Hz, and 408000000 Hz was promised' \
+    "$g_back" "$cut" "$(fell t4)"
+expect t4-read-other "$g_asked" 'GPU core clock: rate seen after it: 402000000 Hz' \
+    'GPU core clock: FALL BACK, the rate reported is 402000000 Hz, and 408000000 Hz was promised' \
+    "$g_back" "$cut" "$(fell t4)"
+expect t4-back-silent "$g_held" 'GPU core clock: asked for the rate before; seen after it: no answer, timeout' \
+    'GPU core clock: STOP, the request for the rate before was not answered or not held' "$cut" "$(stopped t4)"
+expect t4-power "${g_408[@]}" 'GPU core clock: FALL BACK, power at the module.s input: 5.064 V, 2.400 A, 12.153 W' \
+    "$fan_full" "$g_back" "$cut" "$(fell t4)" "$stays" '!held 408000000' '!GPU core clock: .*612000000'
+requests t4-power "$first
+$strap
+$gpu_steps
+$to_408
+$to_306"
+expect t4-stop-w "$g_seen" "$g_back" 'GPU core clock: STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W' \
+    "$cut" "$(stopped t4)"
+
+# Stage T5: the memory, then the CPU, then the strap; the GPU's clock after
+# its step 2; and back in the opposite order.
+mapfile -t t5_begins < <(begins t5)
+all_back=("$g_back" "$c_old" "$c_back" "$m_free" "$m_back")
+expect t5-good "${t5_begins[@]}" "${m_up[@]}" "$m_held" "$m_at" "${c_up[@]}" "$c_held" "$c_at" \
+    "${taken[@]}" "stage t5: $goes_on" "${shows[@]}" "${g_408[@]}" "$g_held" "${g_612[@]}" \
+    "${all_back[@]}" "$(passed t5)" "$stays" "${quiet[@]}"
+requests t5-good "$first
+$hold
+$strap
+$gpu_steps
+$to_408
+$to_612
+$to_306
+$release"
+writes t5-good "$one_core"
+expect t5-second-core "$c_held" "${second[@]}" "$c_at" "${taken[@]}" "${g_612[@]}" "$g_back" "$c_old" \
+    '>> \[rate\] writing N = 75 to the rate register of core 1 at 0xe002008' "$c_back" "$m_back" "$(passed t5)"
+writes t5-second-core "$two_cores"
+expect t5-no-step "$m_at" "$c_at" "${taken[@]}" "$c_old" "$c_back" "$m_free" "$m_back" \
+    'stage t5: not passed: the GPU was not started in this boot' "$stays" "$no_power" "$no_set"
+# One part does not get there: what was raised before it goes back, and the
+# parts after it are not begun.
+expect t5-floor-refuse 'memory: asked for 2133000000 Hz: refused, error -22' "$m_back" "$cut" \
+    'the GPU stays untouched: a stage fell back or stopped in this boot' "$(fell t5)" \
+    "$no_write" "$no_strap" "$no_power" "$no_set"
+expect t5-cpu-stuck "$m_at" 'CPU: FALL BACK, the rate reported is 960000000 Hz' "$c_old" "$c_back" "$cut" \
+    "$m_free" "$m_back" 'the GPU stays untouched' "$(fell t5)" "$no_strap" "$no_power" "$no_set"
+writes t5-cpu-stuck "$one_core"
+expect t5-strap-refuse "$m_at" "$c_at" "${asks[@]}" 'strap: refused, error -13. The GPU is not started in this boot' \
+    "$c_old" "$c_back" "$m_free" "$m_back" 'the GPU stays untouched|The GPU is not started' "$(short t5)" \
+    "$no_power" "$no_set" '!the strap is not taken back'
+expect t5-ignored "${taken[@]}" 'the GPU shows 4 TPCs \(mask 0x0 off\), not the two that were asked for' \
+    "$c_old" "$c_back" "$m_free" "$m_back" "$(short t5)" "$stays" "$no_raise"
+expect t5-refuse-612 "$g_held" 'GPU core clock: asked for 612000000 Hz: refused, error -22' "$refused" \
+    "${all_back[@]}" "$(fell t5)" "$stays"
+requests t5-refuse-612 "$first
+$hold
+$strap
+$gpu_steps
+$to_408
+$round_612
+$set_612
+$to_306
+$release"
+expect t5-power-gpu "$m_at" "$c_at" "${g_408[@]}" 'GPU core clock: FALL BACK, power at the module.s input' \
+    "$g_back" "$cut" "$c_old" "$c_back" "$m_free" "$m_back" "$(fell t5)" "$stays" '!GPU core clock: .*612000000'
+writes t5-power-gpu "$one_core"
+# Outside the table while the GPU's steps run at the raised rates: all back,
+# and the GPU's power is not asked for.
+expect t5-work "${taken[@]}" "stage t5: $goes_on" 'CPU: FALL BACK, power at the module.s input' \
+    "$c_old" "$c_back" "$cut" "$m_free" "$m_back" "$(fell t5)" "$stays" "$no_power" "$no_raise" \
+    '!GPU step 2: power'
+expect t5-back-silent 'GPU core clock: FALL BACK' "$g_back" "$c_back" \
+    'memory: asked for the rate before; seen after it: no answer, timeout' "$unanswered" "$cut" "$(stopped t5)"
+# The strap never came after the GPU's power was asked for, and never with
+# another id or value: the stand-in would have said so.
+if grep -al '\[test\] ERROR' "$logs"/*.log | grep -q .; then
+    fail all "the stand-in saw a request that must not be sent: $(grep -al '\[test\] ERROR' "$logs"/*.log | tr '\n' ' ')"
+else
+    echo "PASS all: no request that the stand-in refuses as never to be sent"
+fi
 
 if [ -n "$with_model" ]; then
+    measured='\[rate\] power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed'
     expect answer-alone 'Highest temperature' "$no_rate"
     expect answer-t0 "$t0_done" 'Highest temperature' '\[rate\] power: not measured'
-    expect answer-t1 "$t1_looks" 'Highest temperature' \
-        '\[rate\] power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed'
-    expect answer-after "$fell" 'No answer: a stage fell back or stopped in this boot' '!Highest temperature'
+    expect answer-t1 "$t1_looks" 'Highest temperature' "$measured, the longest gap [0-9]+ ms"
+    # The answer runs at the raised rate, and the rate goes back after it.
+    expect answer-t2 "$m_at" "stage t2: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
+        'Highest temperature' "$measured" "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}"
+    expect answer-t3 "$c_at" "stage t3: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
+        "$measured" "$c_old" "$c_back" "$(passed t3)" "${quiet[@]}"
+    expect answer-t5 "$m_at" "$c_at" "${taken[@]}" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
+        "$measured" "${shows[@]}" "${g_612[@]}" "${all_back[@]}" "$(passed t5)" "${quiet[@]}"
+    expect answer-after 'memory: FALL BACK' "$m_back" "$cut" \
+        'No answer: a stage fell back or stopped in this boot' "$(fell t2)" '!Answer tokens' '!Prompt tokens'
+    expect answer-work "$c_at" 'CPU: FALL BACK, power at the module.s input' "$c_old" "$c_back" "$cut" \
+        "$(fell t3)" '!Answer tokens'
 fi
 
 aavmf_summary || echo firmware >> "$failures"
@@ -432,4 +951,4 @@ if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1
 fi
-echo "PASS: stages T0 and T1 and the drill, $(find "$logs" -name '*.log' | wc -l) boots"
+echo "PASS: stages T0 to T5 against the stand-ins, $(find "$logs" -name '*.log' | wc -l) boots"

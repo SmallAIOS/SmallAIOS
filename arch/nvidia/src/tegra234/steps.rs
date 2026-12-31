@@ -100,6 +100,11 @@ pub trait Board {
     fn reads_units(&self) -> bool {
         false
     }
+    /// What step 2 read of the units in force, if [`Board::reads_units`]:
+    /// the masks of the TPCs of GPC 0 and of the FBPs that are switched off.
+    /// None for a register that did not answer.
+    #[cfg(feature = "orin-rates")]
+    fn units_in_force(&mut self, _tpcs_off: Option<u32>, _fbps_off: Option<u32>) {}
     /// Called right before the first write that a power cycle alone can undo.
     /// From now on a crash of the kernel must switch the board off, too.
     fn changes_now(&mut self);
@@ -1469,20 +1474,25 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers
 /// is judged by it, and a register that does not answer ends nothing.
 #[cfg(feature = "orin-rates")]
 fn tell_units<B: Board>(window: &mut Window<B::Registers>, going: &mut Going<'_, B>) {
-    for (what, register) in [
+    let mut masks = [None; 2];
+    for (mask, (what, register)) in masks.iter_mut().zip([
         ("TPCs of GPC 0", regs::FUSE_TPCS_OFF),
         ("FBPs", regs::FUSE_FBPS_OFF),
-    ] {
+    ]) {
         match window.read(register, going) {
-            Ok(off) => going.board.say(format_args!(
-                "units in force, {what} off: mask {off:#x}, so {} off",
-                off.count_ones()
-            )),
+            Ok(off) => {
+                going.board.say(format_args!(
+                    "units in force, {what} off: mask {off:#x}, so {} off",
+                    off.count_ones()
+                ));
+                *mask = Some(off);
+            }
             Err(_) => going
                 .board
                 .say(format_args!("units in force, {what} off: not read")),
         }
     }
+    going.board.units_in_force(masks[0], masks[1]);
 }
 
 fn check_fuses<B: Board>(

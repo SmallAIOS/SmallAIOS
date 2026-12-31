@@ -144,6 +144,23 @@ fn every_constant_of_the_reading_stage_has_its_row() {
     assert_eq!(compare(&section, &changed).len(), 1);
 }
 
+/// And so has the section of the requests that change something.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn every_constant_of_the_target_stages_has_its_row() {
+    use smallaios_kernel::tegra234::raise;
+    let document = document();
+    let (_, section) = document.split_once("## Target stages").unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    assert!(section.contains("| In code, with `orin-rates` |"));
+    let section = section.replace("| In code, with `orin-rates` |", "| In code |");
+    assert!(raise::SOURCED.len() >= 10);
+    assert_eq!(compare(&section, raise::SOURCED), Vec::<String>::new());
+    let mut changed = raise::SOURCED.to_vec();
+    changed[2].1 ^= 1;
+    assert_eq!(compare(&section, &changed).len(), 1);
+}
+
 #[test]
 fn every_constant_has_its_row_and_every_row_its_constant() {
     assert_eq!(compare(&document(), &code()), Vec::<String>::new());

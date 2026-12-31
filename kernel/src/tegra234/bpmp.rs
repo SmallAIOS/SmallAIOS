@@ -28,13 +28,13 @@
 
 #[cfg(feature = "orin-gpu")]
 use super::gpu;
-#[cfg(feature = "orin-rates")]
-use super::rates;
 use super::{
     clk_command, ping_reply, CLK_ENABLE, CLK_GET_RATE, CLK_PWM3, CLK_PWM3_HZ, CLK_SET_RATE,
     CLK_TACH0, CLK_TACH0_HZ, MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3,
     RESET_TACH0, THERMAL_GET_TEMP, ZONE_TJ_MAX,
 };
+#[cfg(feature = "orin-rates")]
+use super::{raise, rates};
 
 /// Offsets in channel 0, the same in both pages. Each page's owner writes
 /// the first two and the message; the other side writes the read count.
@@ -255,6 +255,22 @@ pub struct Client<C> {
     /// not read back, because the BPMP can write to the shared pages.
     sent: u32,
     received: u32,
+    /// What the boot has done so far, for the requests of [`raise::Change`].
+    #[cfg(feature = "orin-rates")]
+    changes: Changes,
+}
+
+/// What a boot remembers for [`Client::change`].
+#[cfg(feature = "orin-rates")]
+#[derive(Debug, Clone, Copy)]
+struct Changes {
+    /// Whether this kernel has asked for the GPU's power.
+    gpu_power_asked: bool,
+    /// Whether the strap was sent, whatever the answer was.
+    strap_sent: bool,
+    /// The last rate that the power controller gave the GPU's core clock on
+    /// a request of a stage, or 0.
+    gpc_given: u64,
 }
 
 /// Wait for the answer to the request just sent, and take it. `$data` reads
@@ -306,6 +322,12 @@ impl<C: Channel> Client<C> {
             established: false,
             sent: 0,
             received: 0,
+            #[cfg(feature = "orin-rates")]
+            changes: Changes {
+                gpu_power_asked: false,
+                strap_sent: false,
+                gpc_given: 0,
+            },
         }
     }
 
@@ -365,6 +387,12 @@ impl<C: Channel> Client<C> {
         if !request.is_permitted() {
             return Err(Error::NotPermitted);
         }
+        // From here on the strap of the GPU's units is no longer sent: a
+        // strap counts when a unit starts.
+        #[cfg(feature = "orin-rates")]
+        if matches!(request, Request::SetPower(..)) {
+            self.changes.gpu_power_asked = true;
+        }
         let started = self.channel.now();
         if !self.is_idle() {
             self.established = false;
@@ -395,6 +423,62 @@ impl<C: Channel> Client<C> {
         let result = self.receive_all(started);
         if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
             self.established = false;
+        }
+        result
+    }
+
+    /// One of the few requests that change something for a stage (OpenSpec
+    /// `orin-llm-speed-v1`, T2 to T5), with its whole answer. Beyond what
+    /// [`raise::Change::is_listed`] says:
+    ///
+    /// - the strap is sent once in a boot, and not after this kernel has
+    ///   asked for the GPU's power;
+    /// - 612 MHz is asked for only when the request before it for the GPU's
+    ///   core clock was given 408 MHz.
+    #[cfg(feature = "orin-rates")]
+    pub fn change(&mut self, change: raise::Change) -> Result<rates::Reply, Error> {
+        if !change.is_listed() {
+            return Err(Error::NotPermitted);
+        }
+        match change {
+            raise::Change::TwoUnits => {
+                if self.changes.gpu_power_asked || self.changes.strap_sent {
+                    return Err(Error::NotPermitted);
+                }
+                self.changes.strap_sent = true;
+            }
+            raise::Change::Gpc { hz, .. } => {
+                if hz == raise::GPC_TARGET_HZ && self.changes.gpc_given != raise::GPC_STEP_HZ {
+                    return Err(Error::NotPermitted);
+                }
+                // Not known again until the answer is here.
+                self.changes.gpc_given = 0;
+            }
+            raise::Change::HoldMemory | raise::Change::ReleaseMemory => {}
+        }
+        let started = self.channel.now();
+        if !self.is_idle() {
+            self.established = false;
+            self.reset(started)?;
+        }
+        let (number, data, words) = change.encode();
+        self.channel.write(Page::Send, MESSAGE, number);
+        self.channel.write(Page::Send, FLAGS, FLAG_REPLY);
+        for (i, word) in data.iter().take(words).enumerate() {
+            self.channel.write(Page::Send, DATA + 4 * i, *word);
+        }
+        // The message must be complete before the count says it is there.
+        self.channel.barrier();
+        self.sent = self.sent.wrapping_add(1);
+        self.channel.write(Page::Send, WRITE_COUNT, self.sent);
+        self.channel.barrier();
+        self.channel.ring();
+        let result = self.receive_all(started);
+        if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
+            self.established = false;
+        }
+        if let (raise::Change::Gpc { .. }, Ok(reply)) = (change, &result) {
+            self.changes.gpc_given = rates::rate(reply).unwrap_or(0);
         }
         result
     }
@@ -541,6 +625,15 @@ pub(crate) mod tests {
         pub writes: usize,
         /// Messages the BPMP took, as raw words.
         pub log: Vec<[u32; 6]>,
+        /// The requests of the stages that change something, with all six
+        /// data words.
+        #[cfg(feature = "orin-rates")]
+        pub long_log: Vec<[u32; 8]>,
+        /// The error with which the strap is answered.
+        #[cfg(feature = "orin-rates")]
+        pub refuse_strap: Option<i32>,
+        #[cfg(feature = "orin-rates")]
+        last_long: [u32; 8],
     }
 
     impl Sim {
@@ -559,6 +652,12 @@ pub(crate) mod tests {
                 taken: None,
                 writes: 0,
                 log: Vec::new(),
+                #[cfg(feature = "orin-rates")]
+                long_log: Vec::new(),
+                #[cfg(feature = "orin-rates")]
+                refuse_strap: None,
+                #[cfg(feature = "orin-rates")]
+                last_long: [0; 8],
             }
         }
 
@@ -597,6 +696,16 @@ pub(crate) mod tests {
                 let mut request = [0; 6];
                 request.copy_from_slice(&self.send[word(MESSAGE)..word(MESSAGE) + 6]);
                 self.log.push(request);
+                #[cfg(feature = "orin-rates")]
+                {
+                    let mut long = [0; 8];
+                    long.copy_from_slice(&self.send[word(MESSAGE)..word(MESSAGE) + 8]);
+                    self.last_long = long;
+                    let set_gpc = long[0] == 22 && long[2] == 2 << 24 | 41;
+                    if long[0] == 68 || (long[0] == 83 && long[2] != 1) || set_gpc {
+                        self.long_log.push(long);
+                    }
+                }
                 self.send[word(READ_COUNT)] = self.send[word(READ_COUNT)].wrapping_add(1);
                 self.taken = Some((self.time.wrapping_add(self.think), request));
             }
@@ -635,6 +744,18 @@ pub(crate) mod tests {
                 }
                 #[cfg(feature = "orin-rates")]
                 (83, 0, 1) => error = if b == 2 { 0 } else { -19 },
+                // The floor: the answer is the memory's rate, which is the
+                // floor's while there is one.
+                #[cfg(feature = "orin-rates")]
+                (83, 0, 2) => {
+                    data[0] = if self.last_long[6] == 0 {
+                        204_000_000
+                    } else {
+                        2_133_000_000
+                    }
+                }
+                #[cfg(feature = "orin-rates")]
+                (68, ..) => error = self.refuse_strap.unwrap_or(0),
                 #[cfg(feature = "orin-rates")]
                 (67, ..) => data[..3].copy_from_slice(&[38_400_000, 3 << 16 | 1, 9 << 16 | 155]),
                 #[cfg(feature = "orin-rates")]
@@ -1055,6 +1176,9 @@ pub(crate) mod tests {
             assert_eq!(c.request_for_gpu(request), Err(Error::NotPermitted));
         }
         assert_eq!(c.sim().writes, 0);
+        // With the rate stages the GPU's own requests end at the first rate:
+        // `raise::tests` shows that, and what goes above it.
+        #[cfg(not(feature = "orin-rates"))]
         for clock in [41, 236] {
             assert!(Request::SetClockRate(clock, 408_000_000).is_permitted());
         }

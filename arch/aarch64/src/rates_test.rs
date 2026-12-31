@@ -2,38 +2,69 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! TEST BUILDS ON QEMU ONLY. Stands in for what the stages of `rates.rs`
-//! read: more answers of the power controller, the CPU's rate registers, the
-//! pins and the bus controller with the module's power sensor behind it. It
-//! is told what goes wrong by the flags of `cooling_test.rs`:
+//! read and change: more answers of the power controller, the CPU's rate
+//! registers, the pins and the bus controller with the module's power sensor
+//! behind it. It is told what goes wrong by the flags of `cooling_test.rs`:
 //!
 //! | Flag | Effect |
 //! |---|---|
 //! | `rate-trace` | every request that reaches the power controller is printed word for word, the temperature's apart |
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
-//! | `rate-recorded-t0` | as if the repository recorded stage T0 as passed on the board |
+//! | `rate-recorded-t0` … `-t4`, `rate-recorded-all` | as if the repository recorded that stage, or every stage, as passed on the board |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
 //! | `power=MV/MA` | what the module's input shows, in mV and mA; without it 5064 and 1016 |
 //!
-//! And for the stage `drill`, while the GPC clock is above 306 MHz:
+//! While a stage has something raised (the memory's floor held, the CPU's
+//! rate number changed, or the GPU's core clock above 306 MHz):
 //!
 //! | Flag | Effect |
 //! |---|---|
 //! | `power-raised=MV/MA`, `heat-raised=T` | the module's input; the chip's temperature in thousandths of a degree |
 //! | `ina-absent-raised` | the sensor stops answering |
 //! | `load-wrong` | a result of the load is wrong |
-//! | `rate-round-up` | 408 MHz is not offered: "round rate" answers 612 MHz |
-//! | `rate-refuse`, `rate-other`, `rate-read-other` | a rate above 306 MHz is refused; 400 MHz is set and reported instead; the rate read afterwards is 6 MHz lower |
-//! | `rate-back-silent` | the request to go back to 306 MHz is never answered |
+//! | `power-at-work=MV/MA` | the module's input from the moment the stage has raised its rates and the boot goes on with its work |
 //!
-//! Message 68, the strap, has no stand-in: no image can send it yet.
+//! The memory (stage T2):
+//!
+//! | Flag | Effect |
+//! |---|---|
+//! | `memory-no-target` | the table has no 2133 MHz |
+//! | `memory-moves` | the memory is at 665.6 MHz before the stage, by the power controller's own choice |
+//! | `floor-refuse`, `floor-other`, `floor-not-held` | the floor is refused; it is answered with 665.6 MHz; it is answered with 2133 MHz and the memory then reads 665.6 MHz |
+//! | `floor-back-silent` | the request that takes the floor back is never answered |
+//!
+//! The CPU (stage T3):
+//!
+//! | Flag | Effect |
+//! |---|---|
+//! | `cpu-narrow`, `cpu-odd` | the firmware's highest rate number is 105; its reference is 38 MHz, with which no number gives 1420.8 MHz |
+//! | `cpu-fast`, `cpu-wide` | the boot left the number 117, which is 1497.6 MHz; the register holds a bit above the number |
+//! | `cpu-stuck`, `cpu-slow` | the register does not take a write; it does, and the counters go on as before |
+//! | `cpu-second-core` | as if a second core started once the first is at the target |
+//!
+//! The GPU (stage T4):
+//!
+//! | Flag | Effect |
+//! |---|---|
+//! | `strap-refuse`, `strap-unknown` | the strap is answered with "not permitted"; with "not known" |
+//! | `strap-ignored`, `strap-one` | the strap is taken and the GPU shows four TPCs all the same; it shows three |
+//! | `rate-round-up`, `rate-round-up-612` | 408 MHz is not offered: "round rate" answers 612 MHz; 612 MHz is not offered: it answers 918 MHz |
+//! | `rate-refuse`, `rate-refuse-612` | a rate above 306 MHz is refused; only 612 MHz is |
+//! | `rate-other`, `rate-read-other` | 400 MHz is set and reported instead; the rate read afterwards is 6 MHz lower |
+//! | `rate-back-silent` | the request to go back to 306 MHz is never answered |
+//! | `power-gpu-raised=MV/MA` | the module's input while the GPU's core clock is above 306 MHz |
+//!
+//! The strap is checked word for word: one command, one id, one value. A
+//! strap that came after the GPU's power was asked for would be answered with
+//! an error and a line that begins `[test] ERROR`.
 
 #![cfg(all(feature = "rates-test", target_os = "uefi"))]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::tegra234::i2c::stand_in::{Mood, StandIn};
@@ -41,21 +72,24 @@ use smallaios_kernel::tegra234::i2c::{Registers, PIN_I2C2_SCL, PIN_I2C2_SDA};
 use smallaios_kernel::tegra234::rates::{CCPLEX_BASE, REPLY_WORDS};
 use smallaios_kernel::tegra234::stage::{Image, Stage};
 
-use crate::cooling_test::{has, value_of};
+use crate::cooling_test::{has, has_parts, value_of};
 use crate::{interrupts, uart};
 
-/// The two stages that read, and the drill with its one rate.
-pub const IMAGE: Image<'static> = Image {
-    stages: &[(Stage::T0, &[]), (Stage::T1, &[]), (Stage::Drill, &[408])],
-};
-pub const LISTED_HZ: [u64; 1] = [408_000_000];
+/// The stages that read, and the target stages as far as they are built.
+pub const IMAGE: Image<'static> = Image::TARGET;
 /// The load after each step: long enough for a few looks.
 pub const LOAD_SECONDS: u64 = 3;
 
 const FIRST_HZ: u64 = 306_000_000;
-/// The GPC clock's rate while the drill runs.
+const MEMORY_HZ: u64 = 2_133_000_000;
+const MEMORY_OTHER_HZ: u64 = 665_600_000;
+/// The GPC clock's rate once a stage has begun to change it.
 static GPC_HZ: AtomicU64 = AtomicU64::new(FIRST_HZ);
-static DRILL: AtomicBool = AtomicBool::new(false);
+static GPC: AtomicBool = AtomicBool::new(false);
+/// Whether the memory's floor is held, and whether the strap was taken.
+static FLOOR: AtomicBool = AtomicBool::new(false);
+static STRAP: AtomicBool = AtomicBool::new(false);
+static WORK: AtomicBool = AtomicBool::new(false);
 /// Whether the stage file names a stage that is offered. Without one the
 /// power controller's stand-in answers as it does in an image without the
 /// stages.
@@ -63,19 +97,42 @@ static STAGE: AtomicBool = AtomicBool::new(false);
 static I2C_ASKED_ON: AtomicBool = AtomicBool::new(false);
 
 pub fn recorded(stage: Stage) -> bool {
-    stage == Stage::T0 && has("rate-recorded-t0")
+    has("rate-recorded-all") || has_parts("rate-recorded-", stage.name())
 }
 
 pub fn stage_named() {
     STAGE.store(true, Relaxed);
 }
 
-pub fn drill_begins() {
-    DRILL.store(true, Relaxed);
+/// The stage begins with the GPU's core clock: from here on this stand-in
+/// answers for its rate.
+pub fn gpc_begins() {
+    GPC.store(true, Relaxed);
+}
+
+/// The stage has raised what it raises, and the boot's work begins.
+pub fn work_begins() {
+    WORK.store(true, Relaxed);
+}
+
+pub fn second_core_starts() -> bool {
+    has("cpu-second-core")
+}
+
+/// The mask of TPCs that the GPU shows as switched off.
+pub fn tpcs_off() -> u32 {
+    match STRAP.load(Relaxed) {
+        true if has("strap-ignored") => 0,
+        true if has("strap-one") => 0x8,
+        true => 0xC,
+        false => 0,
+    }
 }
 
 fn raised() -> bool {
-    DRILL.load(Relaxed) && GPC_HZ.load(Relaxed) > FIRST_HZ
+    FLOOR.load(Relaxed)
+        || CPU_N[0].load(Relaxed) != 0
+        || (GPC.load(Relaxed) && GPC_HZ.load(Relaxed) > FIRST_HZ)
 }
 
 /// A piece of load. Its result is wrong if a flag says so.
@@ -86,33 +143,80 @@ pub fn load() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The rate number of the working core: 75, which is 960 MHz with the limits
-/// below.
-const CPU_N: u32 = 75;
-const CPU_KHZ: u128 = 960_000;
+/// The rate number that the boot left in every core: 75, which is 960 MHz
+/// with the limits below, or 117 for 1497.6 MHz.
+fn boot_n() -> u32 {
+    if has("cpu-fast") {
+        117
+    } else {
+        75
+    }
+}
+
+/// What was written to each core's rate register, or 0 for nothing yet.
+static CPU_N: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+fn core_n(core: usize) -> u32 {
+    match CPU_N[core].load(Relaxed) {
+        0 => boot_n(),
+        written => written,
+    }
+}
+
+/// Which core's register this is.
+fn core_at(address: u64, first: u64) -> Option<usize> {
+    let offset = address.checked_sub(CCPLEX_BASE + first)?;
+    (offset % 8 == 0 && offset < 32).then_some((offset / 8) as usize)
+}
 
 pub fn read32(address: u64) -> Result<u32, &'static str> {
+    if let Some(core) = core_at(address, 0x2000) {
+        let wide = if has("cpu-wide") { 1 << 9 } else { 0 };
+        return Ok(core_n(core) | wide);
+    }
     match address {
         PIN_I2C2_SCL => Ok(0x440),
         PIN_I2C2_SDA if has("pins-unset") => Ok(0x450),
         PIN_I2C2_SDA => Ok(0x440),
-        _ if address == CCPLEX_BASE + 0x2000 => Ok(CPU_N),
         _ => Err("the stand-in has no such register"),
     }
 }
 
-/// A core's two counters: 408 MHz above, the core's clock below.
-pub fn read64(address: u64) -> Result<u64, &'static str> {
-    if address != CCPLEX_BASE + 0x39000 {
+pub fn write32(address: u64, value: u32) -> Result<(), &'static str> {
+    let Some(core) = core_at(address, 0x2000) else {
+        uart::puts("[test] ERROR: a write to a register that is no core's rate register\n");
         return Err("the stand-in has no such register");
+    };
+    uart::puts("[test] CPU core ");
+    uart::put_dec(core as u64);
+    uart::puts(" rate register <- ");
+    uart::put_dec(u64::from(value));
+    uart::puts("\n");
+    if !has("cpu-stuck") {
+        // The boot's own number again counts as nothing written.
+        CPU_N[core].store(if value == boot_n() { 0 } else { value }, Relaxed);
     }
+    Ok(())
+}
+
+/// A core's two counters: 408 MHz above, the core's clock below. The clock
+/// is what the rate number gives: 12.8 MHz for each.
+pub fn read64(address: u64) -> Result<u64, &'static str> {
+    let Some(core) = core_at(address, 0x39000) else {
+        return Err("the stand-in has no such register");
+    };
+    let n = if has("cpu-slow") {
+        boot_n()
+    } else {
+        core_n(core)
+    };
     let (now, second) = (
         u128::from(interrupts::vcounter()),
         u128::from(read_cntfrq()),
     );
     let reference = (now * 408_000_000 / second) as u32;
-    let core = (now * CPU_KHZ * 1000 / second) as u32;
-    Ok(u64::from(reference) << 32 | u64::from(core))
+    let clock = (now * u128::from(n) * 12_800_000 / second) as u32;
+    Ok(u64::from(reference) << 32 | u64::from(clock))
 }
 
 struct Controller(UnsafeCell<StandIn>);
@@ -144,8 +248,18 @@ fn controller() -> &'static mut StandIn {
     } else {
         Mood::Normal
     };
+    let at_work = if raised() && WORK.load(Relaxed) {
+        value_of("power-at-work=")
+    } else {
+        None
+    };
+    let gpc = if GPC.load(Relaxed) && GPC_HZ.load(Relaxed) > FIRST_HZ {
+        value_of("power-gpu-raised=")
+    } else {
+        None
+    };
     let raised = if raised() {
-        value_of("power-raised=")
+        at_work.or(gpc).or(value_of("power-raised="))
     } else {
         None
     };
@@ -204,7 +318,8 @@ fn trace(number: u32, word: &dyn Fn(usize) -> u32) {
     let command = word(2) >> 24;
     let words = match number {
         22 if matches!(command, 2 | 3) => 4,
-        66 => 3,
+        83 if word(2) == 2 => 6,
+        66 | 68 => 3,
         20 | 27 | 83 => 2,
         31 | 84 => 0,
         _ => 1,
@@ -292,28 +407,33 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
         }
         // Offered: 306, 408 and 612 MHz. Anything else goes up to the next.
         (22, 3, 41) => {
-            let offered = [FIRST_HZ, 408_000_000, 612_000_000];
-            let skip = usize::from(has("rate-round-up"));
+            let offered = [
+                (FIRST_HZ, ""),
+                (408_000_000, "rate-round-up"),
+                (612_000_000, "rate-round-up-612"),
+            ];
             let rounded = offered
                 .into_iter()
-                .enumerate()
-                .filter(|(i, _)| *i != skip || skip == 0)
-                .map(|(_, hz)| hz)
+                .filter(|(_, flag)| flag.is_empty() || !has(flag))
+                .map(|(hz, _)| hz)
                 .find(|hz| *hz >= asked)
-                .unwrap_or(612_000_000);
+                .unwrap_or(918_000_000);
             set_hz(&mut data, rounded);
             0
         }
-        (22, 1, 41) if DRILL.load(Relaxed) => {
+        (22, 1, 41) if GPC.load(Relaxed) => {
             let hz = GPC_HZ.load(Relaxed);
-            let other = raised() && has("rate-read-other");
+            let other = hz > FIRST_HZ && has("rate-read-other");
             set_hz(&mut data, if other { hz - 6_000_000 } else { hz });
             0
         }
-        (22, 2, 41) if DRILL.load(Relaxed) => {
-            if asked > FIRST_HZ && has("rate-refuse") {
+        (22, 2, 41) if GPC.load(Relaxed) => {
+            let above = GPC_HZ.load(Relaxed) > FIRST_HZ;
+            if asked > FIRST_HZ && has("rate-refuse")
+                || asked == 612_000_000 && has("rate-refuse-612")
+            {
                 -22
-            } else if asked == FIRST_HZ && raised() && has("rate-back-silent") {
+            } else if asked == FIRST_HZ && above && has("rate-back-silent") {
                 return Some(None);
             } else {
                 let given = if asked > FIRST_HZ && has("rate-other") {
@@ -329,17 +449,29 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
                 0
             }
         }
+        // The question is taken without an error. Whether the message is
+        // known is the answer's first word.
         (23, ..) if matches!(first, 68 | 83) => {
-            if old {
-                -19
-            } else {
-                0
-            }
+            data[0] = if old { -19i32 as u32 } else { 0 };
+            0
         }
         (31, ..) if old => -19,
         (31, ..) => {
-            data[0] = 3;
+            data[0] = if has("memory-no-target") { 2 } else { 3 };
             data[1..7].copy_from_slice(&[204_000, 100_000, 665_600, 90_000, 2_133_000, 80_000]);
+            if has("memory-no-target") {
+                data[5] = 0;
+                data[6] = 0;
+            }
+            0
+        }
+        (22, 1, 31) if FLOOR.load(Relaxed) => {
+            let held = !has("floor-not-held");
+            set_hz(&mut data, if held { MEMORY_HZ } else { MEMORY_OTHER_HZ });
+            0
+        }
+        (22, 1, 31) if has("memory-moves") => {
+            set_hz(&mut data, MEMORY_OTHER_HZ);
             0
         }
         (83, ..) if first == 1 => {
@@ -349,8 +481,62 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
                 0
             }
         }
+        // The floor, for the made-up client 77 in kHz, or its taking back.
+        (83, ..) if first == 2 => {
+            let (figure, unit) = (word(6), word(7) & 0xFF);
+            let known = (second, word(4), word(5), unit) == (77, 0, 0, 1)
+                && matches!(figure, 0 | 2_133_000);
+            if !known {
+                uart::puts("[test] ERROR: a memory request that is not the floor\n");
+                -22
+            } else if figure != 0 && has("floor-refuse") {
+                -22
+            } else if figure == 0 && has("floor-back-silent") {
+                return Some(None);
+            } else {
+                let held = figure != 0 && !has("floor-other");
+                FLOOR.store(held, Relaxed);
+                uart::puts("[test] memory floor now ");
+                uart::put_dec(u64::from(if held { figure } else { 0 }));
+                uart::puts(" kHz\n");
+                let moves = has("floor-other") || has("memory-moves");
+                set_hz(
+                    &mut data,
+                    match (held, moves) {
+                        (true, _) => MEMORY_HZ,
+                        (false, true) => MEMORY_OTHER_HZ,
+                        (false, false) => 204_000_000,
+                    },
+                );
+                0
+            }
+        }
+        // The strap: one command, one id, one value, before the GPU's power.
+        (68, ..) => {
+            if (first, second, word(4)) != (1, 3, 0xC) {
+                uart::puts("[test] ERROR: a strap that is not the one for two TPCs\n");
+                -22
+            } else if crate::gpu_test::power_asked() {
+                uart::puts("[test] ERROR: the strap came after the GPU's power was asked for\n");
+                -22
+            } else if has("strap-refuse") {
+                -13
+            } else if has("strap-unknown") {
+                -19
+            } else {
+                STRAP.store(true, Relaxed);
+                uart::puts("[test] strap taken: TPCs 2 and 3 off\n");
+                0
+            }
+        }
         (67, ..) if first == 0 => {
-            data[..3].copy_from_slice(&[38_400_000, 3 << 16 | 1, 9 << 16 | 155]);
+            let reference = if has("cpu-odd") {
+                38_000_000
+            } else {
+                38_400_000
+            };
+            let highest = if has("cpu-narrow") { 105 } else { 155 };
+            data[..3].copy_from_slice(&[reference, 3 << 16 | 1, 9 << 16 | highest]);
             0
         }
         (84, ..) => {

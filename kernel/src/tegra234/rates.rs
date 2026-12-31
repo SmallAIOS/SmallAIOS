@@ -208,6 +208,21 @@ pub const fn rate(reply: &Reply) -> Option<u64> {
     Some((reply[1] as u64) << 32 | reply[0] as u64)
 }
 
+/// The power controller's number for "there is no such thing": what the
+/// row "does the firmware know a message" of `sources.md` gives as -19.
+pub const NOT_KNOWN: i32 = -19;
+
+/// The answer to "do you know this message". The request's own error only
+/// says whether the question was taken; whether the message is known is the
+/// first word of the answer. `Err` holds a status that is neither.
+pub const fn knows(reply: &Reply) -> Result<bool, i32> {
+    match reply[0] as i32 {
+        0 => Ok(true),
+        NOT_KNOWN => Ok(false),
+        other => Err(other),
+    }
+}
+
 /// What "all info" says of a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockInfo {
@@ -614,6 +629,13 @@ mod tests {
         assert_eq!(cut_off(&c.read(Read::CutOff(8)).unwrap()), Some(105_000));
         assert_eq!(c.read(Read::Knows(68)).unwrap()[0] as i32, -19);
         assert_eq!(c.read(Read::Knows(83)).unwrap()[0], 0);
+        // The question is answered without an error either way: the word of
+        // the answer says which.
+        assert_eq!(knows(&c.read(Read::Knows(68)).unwrap()), Ok(false));
+        assert_eq!(knows(&c.read(Read::Knows(83)).unwrap()), Ok(true));
+        let mut odd = [0; REPLY_WORDS];
+        odd[0] = -22i32 as u32;
+        assert_eq!(knows(&odd), Err(-22));
         assert_eq!(c.read(Read::MemoryCommand(2)), Ok([0; REPLY_WORDS]));
         assert_eq!(c.read(Read::MemoryCommand(3)), Err(Error::Refused(-19)));
     }

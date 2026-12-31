@@ -945,6 +945,9 @@ fn the_reading_stage_also_reads_the_units_in_force_and_changes_nothing_else() {
         "units in force, TPCs of GPC 0 off: mask 0xc, so 2 off",
     );
     has(&board, "units in force, FBPs off: mask 0x2, so 1 off");
+    // And the board is told both, for the stage that asked for two units.
+    assert_eq!(board.units_told, Some((Some(0xc), Some(0x2))));
+    assert_eq!(plain.units_told, None);
     let mut wanted = tidy(plain.deeds());
     let at = wanted
         .iter()

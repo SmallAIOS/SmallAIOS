@@ -103,8 +103,9 @@ orin-gpu = ["uefi", "dep:smallaios-arch-nvidia", "smallaios-arch-nvidia/tegra234
 # `\gpu\stage.txt` beside the kernel. Without that file nothing of it runs
 # and nothing is printed. See `rates.rs`.
 orin-rates = ["orin-gpu", "smallaios-arch-nvidia/orin-rates"]
-# QEMU only: stand-ins for what those stages read, and a drill of the rules
-# by which a later stage raises a rate. See `rates_test.rs`.
+# QEMU only: stand-ins for what those stages read and change, and the stages
+# that change a rate (T2 to T5), which no kernel for the board holds yet. See
+# `rates_test.rs`.
 rates-test = ["orin-rates", "cooling-test", "smallaios-kernel/rates-stand-in"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.

@@ -170,6 +170,14 @@ pub fn run() {
         ));
         return;
     }
+    // A stage that asked for two of the GPU's units ends the steps early, or
+    // does not let the GPU start at all.
+    #[cfg(feature = "orin-rates")]
+    let limit = crate::rates::gpu_steps(limit);
+    #[cfg(feature = "orin-rates")]
+    if limit == 0 {
+        return;
+    }
     let start = counter();
     let work = loop {
         // Looks at the temperature first.
@@ -205,6 +213,10 @@ pub fn run() {
         limit,
     );
     let end = tegra234::run(&mut board, limit);
+    // A stage that changed a rate ends here, whatever follows: the rates
+    // before are asked for.
+    #[cfg(feature = "orin-rates")]
+    crate::rates::after_gpu_steps();
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::stack_ends();
     match end {
@@ -283,6 +295,11 @@ impl Board for Orin {
     #[cfg(feature = "orin-rates")]
     fn reads_units(&self) -> bool {
         crate::rates::reads_units()
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn units_in_force(&mut self, tpcs_off: Option<u32>, fbps_off: Option<u32>) {
+        crate::rates::units_shown(tpcs_off, fbps_off);
     }
 
     fn changes_now(&mut self) {
