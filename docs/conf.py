@@ -101,10 +101,15 @@ plantuml_output_format = "svg"
 # HTML output — Furo theme with dark mode
 html_theme = "furo"
 html_title = "SmallAIOS"
-html_static_path = ["_static"]
+html_static_path = ["_static", "../assets/brand"]
+html_favicon = "../assets/brand/mark-light.svg"
 html_css_files = ["css/glass-theme.css"]
 
 html_theme_options = {
+    # Furo swaps these with its own light/dark switch; html_logo has only one.
+    "light_logo": "logo-light.svg",
+    "dark_logo": "logo-dark.svg",
+    "sidebar_hide_name": True,
     "dark_css_variables": {
         "color-brand-primary": "#64ffda",
         "color-brand-content": "#64ffda",

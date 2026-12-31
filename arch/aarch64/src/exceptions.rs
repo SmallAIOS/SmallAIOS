@@ -425,6 +425,8 @@ extern "C" fn exc_fatal(slot: u64, frame: *const u64) -> ! {
     let lr = unsafe { frame.add(30).read() };
 
     uart::puts("\n[exc] FATAL slot=");
+    #[cfg(all(feature = "cooling-test", target_os = "uefi"))]
+    crate::cooling_test::point("in-report");
     uart::put_dec(slot);
     uart::puts(" (");
     uart::puts(slot_name(slot));
@@ -472,6 +474,14 @@ fn fault_registers() -> (u64, u64, u64, u64) {
     (esr, elr, far, spsr)
 }
 
+/// The end of a fatal error. Where the kernel has a fan to look after, that
+/// comes first.
+#[cfg(all(feature = "uefi", target_os = "uefi"))]
+fn stop() -> ! {
+    crate::cooling::end_fatal()
+}
+
+#[cfg(not(all(feature = "uefi", target_os = "uefi")))]
 fn stop() -> ! {
     loop {
         // SAFETY: interrupts are masked here. `wfi` idles the core until

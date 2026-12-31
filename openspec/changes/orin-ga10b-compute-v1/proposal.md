@@ -26,6 +26,10 @@ Explicitly not achievable on this hardware: running the GPU with no NVIDIA binar
 ### Modified Capabilities
 <!-- none at proposal stage -->
 
+## Relation to `orin-thermal-fan-v1`
+
+That change owns the only client for the Orin's power controller (`kernel/src/tegra234/bpmp.rs`): one channel, one request at a time, 100 ms at most for each, never from an interrupt handler. GPU power, clocks and resets go through that client, not a second one. Each new clock, reset or power domain number must be added to its list of permitted requests on purpose. GPU work must also ask the work gate (`sched-types`) before each launch, so that heat can stop it, and one launch must stay well below the 30 seconds after which the board switches off.
+
 ## Impact
 
 - **Code:** `arch/nvidia` (new `tegra234` module beside the existing T210 one), `arch/aarch64` (BPMP IPC, interrupts), `compute/`.

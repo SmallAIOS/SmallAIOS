@@ -16,6 +16,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use smallaios_kernel::thermal::{Action, Reading};
+
 use super::super::json::JsonValue;
 
 // ─── CPU ─────────────────────────────────────────────────────────────────────
@@ -147,6 +149,67 @@ pub fn inference_stats_to_json(ts_ns: u64, per_model: &[InferenceStat]) -> JsonV
     let arr: Vec<JsonValue> = per_model.iter().map(InferenceStat::to_json).collect();
     m.insert("per_model".to_string(), JsonValue::Array(arr));
     JsonValue::Object(m)
+}
+
+// ─── Thermal ─────────────────────────────────────────────────────────────────
+
+/// `smallaios/metrics/thermal` payload — `{ ts, state,
+/// temperature_millicelsius, reason, fan_duty_pct, fan_rpm, action,
+/// action_reason }`. All fields are always present; those that do not apply
+/// are `null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalStat {
+    /// When the temperature was read, on the same clock as the other
+    /// metrics. If it is unknown, when that was established.
+    pub ts_ns: u64,
+    /// The reading as it is now: take it from `Monitor::reading`, which
+    /// turns an old value into an unknown one. The time inside is a raw
+    /// counter value and is not published; `ts_ns` is.
+    pub reading: Reading,
+    /// What the fan was last told, in `0..=100` percent. No proof that it
+    /// turns.
+    pub fan_duty_pct: u32,
+    /// Measured fan speed, `None` where it is not measured.
+    /// Good only for telling whether the fan turns: the Orin's signal is known
+    /// to show up to twice the real speed.
+    pub fan_rpm: Option<u32>,
+    /// What the temperature limits currently demand, and why.
+    pub action: Action,
+}
+
+impl ThermalStat {
+    /// Project to JSON.
+    pub fn to_json(&self) -> JsonValue {
+        let (state, temperature, reason) = match self.reading {
+            Reading::Known(value, _) => ("known", JsonValue::Int(value.into()), JsonValue::Null),
+            Reading::Unknown(why) => ("unknown", JsonValue::Null, JsonValue::string(why.name())),
+        };
+        let (action, why) = match self.action {
+            Action::Normal => ("normal", None),
+            Action::RefuseNew(why) => ("refuse-new", Some(why)),
+            Action::StopWork(why) => ("stop-work", Some(why)),
+            Action::PowerOff(why) => ("power-off", Some(why)),
+        };
+        let mut m = BTreeMap::new();
+        m.insert("ts".to_string(), JsonValue::from(self.ts_ns));
+        m.insert("state".to_string(), JsonValue::string(state));
+        m.insert("temperature_millicelsius".to_string(), temperature);
+        m.insert("reason".to_string(), reason);
+        m.insert(
+            "fan_duty_pct".to_string(),
+            JsonValue::from(self.fan_duty_pct),
+        );
+        m.insert(
+            "fan_rpm".to_string(),
+            self.fan_rpm.map_or(JsonValue::Null, JsonValue::from),
+        );
+        m.insert("action".to_string(), JsonValue::string(action));
+        m.insert(
+            "action_reason".to_string(),
+            why.map_or(JsonValue::Null, |why| JsonValue::string(why.name())),
+        );
+        JsonValue::Object(m)
+    }
 }
 
 // ─── Logs ────────────────────────────────────────────────────────────────────
@@ -302,6 +365,7 @@ impl AuditFingerprint {
 mod tests {
     use super::super::super::json::{decode, encode};
     use super::*;
+    use smallaios_kernel::{tegra234::bpmp, thermal::Unknown, work_gate::Reason};
 
     fn round_trip(v: &JsonValue) -> JsonValue {
         let s = encode(v);
@@ -448,6 +512,103 @@ mod tests {
             _ => panic!("array expected"),
         };
         assert_eq!(arr.len(), 2);
+    }
+
+    /// The whole payload is compared as text, so that a renamed, missing or
+    /// additional field fails too.
+    #[test]
+    fn thermal_known_payload() {
+        let s = ThermalStat {
+            ts_ns: 7,
+            reading: Reading::new(Ok(48_500), 123),
+            fan_duty_pct: 100,
+            fan_rpm: Some(3200),
+            action: Action::Normal,
+        };
+        assert_eq!(
+            encode(&s.to_json()),
+            concat!(
+                r#"{"action":"normal","action_reason":null,"fan_duty_pct":100,"#,
+                r#""fan_rpm":3200,"reason":null,"state":"known","#,
+                r#""temperature_millicelsius":48500,"ts":7}"#
+            )
+        );
+    }
+
+    #[test]
+    fn thermal_unknown_payload_has_no_temperature() {
+        let stat = |reading| ThermalStat {
+            ts_ns: 7,
+            reading,
+            fan_duty_pct: 100,
+            fan_rpm: None,
+            action: Action::RefuseNew(Reason::TemperatureUnknown),
+        };
+        for (reading, reason) in [
+            (Reading::Unknown(Unknown::NoReadingYet), "no-reading-yet"),
+            (Reading::new(Err(bpmp::Error::Timeout), 0), "timeout"),
+            (Reading::new(Err(bpmp::Error::Refused(-14)), 0), "refused"),
+            (Reading::new(Ok(200_000), 0), "implausible"),
+            // Known once, but more than three seconds ago.
+            (Reading::new(Ok(48_500), 0).at(3001, 1000), "too-old"),
+        ] {
+            assert_eq!(
+                encode(&stat(reading).to_json()),
+                alloc::format!(
+                    concat!(
+                        r#"{{"action":"refuse-new","action_reason":"temperature-unknown","#,
+                        r#""fan_duty_pct":100,"fan_rpm":null,"reason":"{}","#,
+                        r#""state":"unknown","temperature_millicelsius":null,"ts":7}}"#
+                    ),
+                    reason
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn thermal_values_at_the_edges_survive_the_wire() {
+        for value in [-40_000, -1, 0, 125_000] {
+            let s = ThermalStat {
+                ts_ns: u64::MAX,
+                reading: Reading::new(Ok(value), 0),
+                fan_duty_pct: 0,
+                fan_rpm: Some(0),
+                action: Action::Normal,
+            };
+            let back = round_trip(&s.to_json());
+            assert_eq!(
+                back.get("temperature_millicelsius"),
+                Some(&JsonValue::Int(value.into()))
+            );
+            assert_eq!(back.get("ts").unwrap().as_u64(), Some(u64::MAX));
+            // A measured standstill is a number, not "not measured".
+            assert_eq!(back.get("fan_rpm"), Some(&JsonValue::Int(0)));
+        }
+    }
+
+    #[test]
+    fn thermal_names_every_action_and_its_reason() {
+        for (action, name, reason) in [
+            (Action::RefuseNew(Reason::TooHot), "refuse-new", "too-hot"),
+            (
+                Action::StopWork(Reason::FanStopped),
+                "stop-work",
+                "fan-stopped",
+            ),
+            (Action::PowerOff(Reason::TooHot), "power-off", "too-hot"),
+        ] {
+            let v = ThermalStat {
+                ts_ns: 0,
+                reading: Reading::Known(90_000, 0),
+                fan_duty_pct: 100,
+                fan_rpm: None,
+                action,
+            }
+            .to_json();
+            assert_eq!(v.get("action").unwrap().as_str(), Some(name));
+            assert_eq!(v.get("action_reason").unwrap().as_str(), Some(reason));
+        }
     }
 
     #[test]

@@ -1,0 +1,158 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How fast an answer was, from measured times.
+
+use core::fmt;
+
+/// Counts and times of one answer. Times are in ticks of a counter that runs
+/// at `ticks_per_second`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Speed {
+    /// Tokens of the prompt, and the time until the logits after it.
+    pub prompt_tokens: u64,
+    pub prompt_ticks: u64,
+    /// Tokens that went through the model one by one after that, and the time
+    /// for them. The first token of an answer comes from the prompt's logits
+    /// and costs no step, so there is one step less than tokens.
+    pub steps: u64,
+    pub step_ticks: u64,
+    pub ticks_per_second: u64,
+}
+
+impl Speed {
+    pub fn prompt_ms(&self) -> u64 {
+        self.milliseconds(self.prompt_ticks)
+    }
+
+    pub fn step_ms(&self) -> u64 {
+        self.milliseconds(self.step_ticks)
+    }
+
+    /// Prompt tokens per second, in hundredths. `None` without a measurement.
+    pub fn prompt_rate(&self) -> Option<u64> {
+        self.rate(self.prompt_tokens, self.prompt_ticks)
+    }
+
+    /// Generated tokens per second, in hundredths.
+    pub fn step_rate(&self) -> Option<u64> {
+        self.rate(self.steps, self.step_ticks)
+    }
+
+    /// `ticks` in milliseconds, rounded down.
+    pub fn milliseconds(&self, ticks: u64) -> u64 {
+        let ms = u128::from(ticks) * 1000 / u128::from(self.ticks_per_second.max(1));
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
+
+    fn rate(&self, tokens: u64, ticks: u64) -> Option<u64> {
+        if tokens == 0 || ticks == 0 {
+            return None;
+        }
+        let ticks = u128::from(ticks);
+        let hundredths =
+            (u128::from(tokens) * u128::from(self.ticks_per_second)).saturating_mul(100);
+        u64::try_from((hundredths + ticks / 2) / ticks).ok()
+    }
+}
+
+/// Text of unknown origin in one short line: at most [`Self::MOST`]
+/// characters, and `?` for each that is not printable ASCII.
+pub struct Foreign<'a>(pub &'a str);
+
+impl Foreign<'_> {
+    pub const MOST: usize = 300;
+}
+
+impl fmt::Display for Foreign<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write;
+        for c in self.0.chars().take(Self::MOST) {
+            let printable = c == ' ' || c.is_ascii_graphic();
+            f.write_char(if printable { c } else { '?' })?;
+        }
+        if self.0.chars().nth(Self::MOST).is_some() {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
+}
+
+/// A rate in hundredths as `12.34`, or `unknown`.
+pub struct Rate(pub Option<u64>);
+
+impl fmt::Display for Rate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(rate) => write!(f, "{}.{:02}", rate / 100, rate % 100),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    /// The Orin's counter.
+    const HZ: u64 = 31_250_000;
+
+    #[test]
+    fn foreign_text_stays_in_one_short_line() {
+        let show = |s: &str| Foreign(s).to_string();
+        assert_eq!(show("plain 'text' ~"), "plain 'text' ~");
+        assert_eq!(
+            show("a\r\n[tick]\u{1b}[2J\u{9b}\u{202e}\u{e9}\u{7f}"),
+            "a??[tick]?[2J????"
+        );
+        let most = "x".repeat(Foreign::MOST);
+        assert_eq!(show(&most), most);
+        assert_eq!(show(&(most.clone() + "y")), most + "...");
+    }
+
+    #[test]
+    fn rates_and_times() {
+        let speed = Speed {
+            prompt_tokens: 37,
+            prompt_ticks: 10 * HZ,
+            steps: 7,
+            step_ticks: 3 * HZ,
+            ticks_per_second: HZ,
+        };
+        assert_eq!(speed.prompt_ms(), 10_000);
+        assert_eq!(speed.step_ms(), 3_000);
+        assert_eq!(Rate(speed.prompt_rate()).to_string(), "3.70");
+        // 7 / 3 = 2.333…; 2 / 3 rounds up.
+        assert_eq!(Rate(speed.step_rate()).to_string(), "2.33");
+        let speed = Speed { steps: 2, ..speed };
+        assert_eq!(Rate(speed.step_rate()).to_string(), "0.67");
+        assert_eq!(Rate(Some(5)).to_string(), "0.05");
+        assert_eq!(speed.milliseconds(HZ / 1000 - 1), 0);
+        assert_eq!(speed.milliseconds(HZ / 1000), 1);
+    }
+
+    #[test]
+    fn nothing_measured_is_unknown_and_nothing_overflows() {
+        let none = Speed::default();
+        assert_eq!((none.prompt_rate(), none.step_rate()), (None, None));
+        assert_eq!(none.prompt_ms(), 0);
+        assert_eq!(Rate(none.step_rate()).to_string(), "unknown");
+        let huge = Speed {
+            prompt_tokens: u64::MAX,
+            prompt_ticks: 1,
+            steps: 1,
+            step_ticks: u64::MAX,
+            ticks_per_second: u64::MAX,
+        };
+        assert_eq!(huge.prompt_rate(), None);
+        assert_eq!(huge.step_rate(), Some(100));
+        assert_eq!(huge.step_ms(), 1000);
+        let slow = Speed {
+            ticks_per_second: 1,
+            ..huge
+        };
+        assert_eq!(slow.step_ms(), u64::MAX);
+        assert_eq!(slow.step_rate(), Some(0));
+    }
+}

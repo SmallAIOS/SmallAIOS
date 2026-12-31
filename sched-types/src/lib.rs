@@ -9,10 +9,14 @@
 //! and `OperatorBudget` would have to be duplicated, since `onnx-rt`
 //! cannot depend on `kernel` per the layered architecture.
 //!
-//! All types here are `Copy` and `no_std` / alloc-free.
+//! Everything here is `no_std` and alloc-free. The types are `Copy`, except
+//! for [`work_gate`], which holds the one state both sides share: whether
+//! inference work may run.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+pub mod work_gate;
 
 /// Operator category for budget lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

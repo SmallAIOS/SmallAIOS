@@ -11,7 +11,7 @@ use crate::chat_api::{run_chat, stream_chat, ChatError, ChatRegistry, WireFormat
 use crate::json::JsonValue;
 use crate::model_manager::{ModelInfo, ModelManager};
 use crate::server::{HttpRequest, HttpResponse};
-use smallaios_onnx_rt::session::{InferenceInput, Session};
+use smallaios_onnx_rt::session::{InferenceInput, Session, SessionError};
 use smallaios_onnx_rt::tensor::{DataType, Tensor, TensorShape};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -156,7 +156,9 @@ pub fn handle_inference_exec(
             // everything else as 500.
             let msg = format!("{}", e);
             let lower = msg.to_lowercase();
-            let status = if lower.contains("invalid")
+            let status = if matches!(e, SessionError::Refused(_) | SessionError::Stopped(_)) {
+                503
+            } else if lower.contains("invalid")
                 || lower.contains("shape")
                 || lower.contains("mismatch")
             {

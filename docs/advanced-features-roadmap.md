@@ -240,9 +240,9 @@ tables: the driver was writing to `0x0C28_0000`, the physical UART owned by
 the SPE, instead of the TCU mailbox at `0x0C16_8000`.
 
 The gate on the kernel-mode ARM features (`aarch64-mte-pac-hardening-v1`,
-`tegra-smmu-isolation-v1`, `op-tee-bridge-v1`, `watchdog-lockstep-v1`) is
-now down to task 2.16. EL1, our own exception vectors and the timer tick run
-on Orin hardware (2.15, 2026-12-27); a run of ten minutes or more is left.
+`tegra-smmu-isolation-v1`, `op-tee-bridge-v1`, `watchdog-lockstep-v1`) was
+task 2.16, which is done: EL1, our own exception vectors and the timer tick run
+on Orin hardware (2026-12-27), also for 64 minutes at a time (2026-12-28).
 
 Items that **can** parallelize Q3:
 

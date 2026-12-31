@@ -17,9 +17,11 @@ use core::fmt;
 
 pub mod config;
 pub mod cpu_decoder;
+mod dot;
 pub mod gemma;
 pub mod granite;
 pub mod graph_builder;
+mod math;
 pub mod safetensors;
 pub mod sharded;
 
@@ -28,8 +30,12 @@ pub use cpu_decoder::CpuDecoderSession;
 pub use gemma::build_gemma_graph;
 pub use granite::build_granite_graph;
 pub use graph_builder::{BuiltGraph, GraphBuilder};
-pub use safetensors::{SafetensorsFile, TensorEntry, TensorView};
+#[cfg(feature = "safetensors")]
+pub use safetensors::SafetensorsFile;
+pub use safetensors::{Safetensors, TensorEntry, TensorView};
+#[cfg(feature = "safetensors")]
 pub use sharded::MultiShardSafetensors;
+pub use sharded::ShardedSafetensors;
 
 /// Abstraction over single-file and sharded safetensors containers so
 /// that the Gemma graph builder (Section 7) can consume either without
@@ -43,15 +49,15 @@ pub trait WeightSource {
     fn tensor_view<'a>(&'a self, name: &str) -> Option<TensorView<'a>>;
 }
 
-impl WeightSource for SafetensorsFile {
+impl<B: AsRef<[u8]>> WeightSource for Safetensors<B> {
     fn tensor_view<'a>(&'a self, name: &str) -> Option<TensorView<'a>> {
-        SafetensorsFile::tensor_view(self, name)
+        Safetensors::tensor_view(self, name)
     }
 }
 
-impl WeightSource for MultiShardSafetensors {
+impl<B: AsRef<[u8]>> WeightSource for ShardedSafetensors<B> {
     fn tensor_view<'a>(&'a self, name: &str) -> Option<TensorView<'a>> {
-        MultiShardSafetensors::tensor_view(self, name)
+        ShardedSafetensors::tensor_view(self, name)
     }
 }
 
@@ -74,6 +80,8 @@ pub enum LoaderError {
     /// A HuggingFace `config.json` failed to parse or validate
     /// (missing required field, wrong type, or inconsistent values).
     InvalidConfig(String),
+    /// The caller of [`CpuDecoderSession::from_files_watched`] ended it.
+    Cancelled,
 }
 
 impl fmt::Display for LoaderError {
@@ -85,6 +93,7 @@ impl fmt::Display for LoaderError {
             LoaderError::TensorNotFound(name) => write!(f, "tensor not found: {name}"),
             LoaderError::MissingShard(name) => write!(f, "missing safetensors shard: {name}"),
             LoaderError::InvalidConfig(msg) => write!(f, "invalid config.json: {msg}"),
+            LoaderError::Cancelled => f.write_str("loading the model was cancelled"),
         }
     }
 }

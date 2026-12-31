@@ -60,6 +60,7 @@ cpu_interval_ms = 1000
 inference_interval_ms = 500
 memory_interval_ms = 5000
 network_interval_ms = 1000
+thermal_interval_ms = 1000
 
 [mgmt]
 token_two_tier = true

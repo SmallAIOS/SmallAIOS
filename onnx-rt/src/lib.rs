@@ -32,7 +32,7 @@ pub mod kv_compression;
 pub mod llm;
 pub mod memory_planner;
 pub mod metal_dispatch;
-#[cfg(feature = "safetensors")]
+#[cfg(feature = "decoder")]
 pub mod model_loader;
 #[cfg(feature = "formal-gate")]
 pub mod model_policy;

@@ -4,7 +4,7 @@
 > kernel leaves UEFI (`ExitBootServices`), prints through its own serial
 > driver, drops from EL2 to EL1, installs its own exception vectors and runs
 > a 1000 Hz timer tick. It still uses UEFI's page tables. The longest run so
-> far is just under six minutes; ten or more is still to do (task 2.16).
+> far is 64 minutes, with someone beside it (2026-12-28).
 
 This document covers booting the SmallAIOS unikernel directly from a USB
 stick on a Jetson Orin family devkit. The Orin's UEFI firmware loads the
@@ -21,13 +21,193 @@ hardware, no L4T involvement.
 
 ---
 
+## ⚠️ Stay with the board, and keep it away from other equipment
+
+**Never leave the board running this kernel unattended, and do not run it
+next to equipment that matters.** Leaving UEFI stops the fan. The kernel
+starts it again at full speed, but nothing recovers a kernel that hangs:
+
+- **A hang before the fan starts** leaves the board without cooling and
+  without a way to switch itself off.
+- **A hang at any later time** leaves the fan at full speed, and the board on.
+- **The temperature limits below need a running kernel.** If it hangs with
+  interrupts off, the firmware's own cut-off at 105 °C is the only protection
+  against heat, and it has not been tried under this kernel.
+
+This stays so until a hardware watchdog covers both start-up and run time.
+Stay within reach of the power plug and check that the fan turns.
+
+**With someone beside it, runs of about an hour are fine.** On 2026-12-28 an
+Orin NX ran for 64 minutes: 30 idle, 30 with one core busy, then idle again. No
+tick was lost, no temperature reading failed, and the chip never got above
+36.7 °C with the fan at full speed. That run used one CPU core and no GPU, so it
+says nothing about heavier loads. It does not change the rule above.
+
+What the kernel does by itself after leaving UEFI. The first two rows were
+tried on an Orin NX on 2026-12-27, the second with a build that pretends the
+power controller is silent. The others were tested only in QEMU, with a
+stand-in for the fan:
+
+| Situation | What happens |
+|---|---|
+| Normal boot | Fan at full speed right after the exception handlers work. It stays there: there is no quieter mode |
+| The fan does not start | No work is accepted. It tries again for 60 seconds, then switches the board off |
+| The kernel stays at EL2, or its timer does not start | No work is accepted. The board switches off after 60 seconds |
+| Fatal error, fan running | The error on serial, then full speed. Switch off by hand |
+| Fatal error, fan not running | The error on serial, then the board switches off after 10 seconds |
+| The kernel stays inside UEFI because its own serial console is not usable | UEFI keeps running the fan. No work is accepted |
+| UEFI refuses to let go (`FATAL: could not leave UEFI`) | The fan may have stopped. The board switches off after 10 seconds. *Not tested, not even in QEMU* |
+
+### Temperature
+
+Once a second, and between the operators of a model, the kernel asks for the
+temperature of the chip's hottest point. Every heartbeat shows it:
+
+```text
+[tick] heartbeat 12 ticks=12000 … temp_c=40.2 fan=full rotation=turning rpm=5000 work=accepted
+```
+
+If there is no current reading it says `temp_c=unknown:` and why. An old value
+is never shown.
+
+| Temperature | What happens |
+|---|---|
+| 85 °C or more | New inference is refused; what is running may finish |
+| 95 °C or more | Running inference ends at the next operator and is reported as failed |
+| 100 °C or more, three readings without a lower one between them | The board switches off |
+| Unknown for 3 s | New inference is refused |
+| Unknown for 30 s | Inference ends. The board also switches off if it was last at 95 °C or more, or if there never was a reading |
+| The fan does not turn for 5 s (`rotation=stopped`), noticed at the next operator | Inference ends and none is accepted until it has turned for 5 s. If the temperature is unknown as well, the board switches off after 30 s |
+| Inference does not end within 10 s, or nobody looked at the temperature for 30 s | The timer interrupt switches the board off |
+
+New inference is accepted again only below 80 °C. This table was tested in
+QEMU with made-up readings. On an Orin NX (2026-12-27) warning, stop and
+switching off were tried with limits lowered to idle temperature, and the rows
+about an unknown temperature with a sensor that was made silent.
+
+`rpm` only tells whether the fan turns. The signal is known to show up to
+twice the real speed. If the signal cannot be read, the heartbeat says
+`rotation=not-checked`, one `[fan]  Rotation not checked:` line says why, and
+the fan runs at full speed all the same.
+
+### Under something more trusted
+
+`--features tegra234,contained` builds a kernel for a board whose cooling and
+power switch belong to somebody else, such as a hypervisor beside other
+equipment. All code for the fan, the power controller and switching off is
+left out. The temperature reads `unknown:not-supplied` and no inference is
+accepted, because no way to supply one exists yet. Started directly on a
+board, this kernel returns to UEFI: leaving it would stop the fan.
+
+## What the screen shows
+
+With a screen connected at power-on:
+
+1. The firmware shows its own logo for a few seconds. We leave it alone.
+2. The screen goes black, with a few lines of text.
+3. The SmallAIOS picture: logo, version, the machine's name from the device
+   tree, `starting`, and `Console continues on serial, 115200 8N1`.
+
+4. Once the kernel has left UEFI, the fan runs and the timer ticks, it writes
+   the live panel into the picture: status, uptime, temperature and fan, once a
+   second, the same as in the serial heartbeat. Tried on
+   an Orin NX for ten minutes on 2026-12-28; `STOPPED` and the refusals below
+   only in QEMU.
+
+| Panel | Meaning |
+|---|---|
+| Status `running` | The kernel runs and accepts work |
+| Status `no work accepted` | It runs, but refuses work. The serial port says why |
+| Status `STOPPED` | A fatal error. The report is on the serial port |
+| Temperature `unknown` | The last reading failed or is too old |
+| Fan `NOT TURNING` | Its speed signal shows no rotation |
+| Fan `full, unchecked` | Told to run at full speed; nobody can read its speed signal, or nobody looks any more |
+| `not monitored` | This kernel does not look after the board's cooling |
+
+**Trust the uptime, not the word.** If it stands still, so does the kernel, or
+it has been busy with one piece of work for a long time. If the status is still
+`starting`, there is no live panel, and the picture says nothing about what came
+after it. Either way, look at the serial heartbeat.
+
+The serial port shows `>> [scrn] Clearing the screen` before the banner and
+`>> [scrn] Drawing the picture` before step 3. If the boot stops at one of
+them, the firmware did not come back from a graphics call. Step 3 ends with
+one of these:
+
+| Line | Meaning |
+|---|---|
+| `[scrn] SmallAIOS picture shown: 1280x1024 in 251 ms` | Drawn |
+| `[scrn] No picture: the firmware offers no graphics (no screen?)` | Usually no screen was connected at power-on |
+| `[scrn] No picture: cannot use a screen of …` | Smaller than 640x480, or a size that makes no sense |
+| `[scrn] No picture: a graphics call failed, status=…` | The firmware refused; the note about the serial console and part of the rest may be there |
+| `[scrn] No picture: drawing took too long` | Given up after 2 seconds |
+
+The live panel needs display memory that the device tree and UEFI's graphics
+service describe alike, that nothing else uses, and that is mapped uncached.
+The serial port shows both descriptions, then `>> [scrn] First write to display
+memory` and `[scrn] Live panel on, …`, or `[scrn] No live panel: …` with the
+reason; then nothing was written. If the serial port ends at the `>>` line, the
+first write hung the chip: build without `boot-screen` and report it.
+
+The boot goes on in every case. Only a graphics call that never returns would
+hold it up; the firmware offers no way to limit one, and it still runs the fan
+at that point. If the kernel stays inside UEFI (see above), there is no
+picture and the text goes on.
+
+Tested on an Orin NX on 2026-12-28, with and without a screen. A wide monitor
+may stretch the picture: the firmware chose 1280x1024 there. To build without it, leave out
+`boot-screen` from the features in `just build-kernel-uefi`; that kernel does
+not touch the display, and its text appears over the firmware's logo.
+
+---
+
+## Ask Granite a question
+
+This needs a kernel built with `llm` and a model beside it on the stick. The
+kernel reads the model through UEFI, checks it, leaves UEFI, and answers one
+question on one CPU core. No Linux is involved. The first answer on a board
+was on 2026-12-28: see `docs/benchmarks/granite-orin-bare-metal.md`.
+
+1. **Build the kernel:** `just build-kernel-uefi-llm`. The result is
+   `target/aarch64-unknown-uefi/release/smallaios-uefi.efi`.
+2. **Get the model**, 0.7 GB, once:
+   `scripts/make-model-dir.py 350m build/model`. It checks every file.
+3. **Copy both to a FAT32 stick** of 1 GB or more. The kernel becomes
+   `EFI/BOOT/BOOTAA64.EFI`, and the directory becomes `model` at the top.
+4. **Write your question**, if you like, into `model/prompt.txt` with any text
+   editor, as UTF-8. Without that file the kernel asks for the capital of
+   France. The first 2,000 bytes are used, less if they make more than 512
+   tokens. The screen shows letters outside ASCII as `?`; the model gets them
+   as they are.
+5. **Eject the stick, put it into the board, connect screen and serial, and
+   plug in the power.** Stay with the board: the rules above apply.
+
+What to expect: the logo, about 10 seconds for reading and checking the model,
+the fan at full speed, then the live panel and below it the question, the
+answer word by word, and its speed. Then the kernel idles until you pull the
+plug. For another question, switch off, change `prompt.txt` and start again.
+
+An answer ends after 128 tokens, so a long one stops in the middle. The 350M
+model is small: it is often wrong, and this shows that it runs, not that it
+is right. The same question always gets the same answer.
+
+| On screen or serial | Meaning |
+|---|---|
+| `No model: …` or `No directory 'model' …` | What is wrong with the files. The kernel runs without a model |
+| `prompt.txt: …; the usual question is asked` | The file is empty or not UTF-8 |
+| `No answer: refused, …` | Too hot, or the temperature or the fan is not known |
+| `Answer ended early: stopped, …` | The same, while it was working |
+| `No answer: needs … MiB of heap, …` | The model is too large for this kernel |
+
+---
+
 ## Prerequisites
 
 ### Hardware
 
 - Jetson Orin family devkit. Tested on Orin NX 16 GB (P3767-0000 + P3768-0000 carrier, JetPack 6.2.1 / L4T R36.4.7).
 - USB stick, ≥ 256 MB. The image we produce is fixed at 256 MB by default; the actual `.efi` is ~1.9 MB.
-- USB-to-TTL serial cable connected to the J-class carrier's UART header. **HDMI shows only the first few lines**, up to `Console continues on serial only`: those are printed through UEFI, and the kernel has no display driver. Everything after that is on the serial port.
+- USB-to-TTL serial cable connected to the J-class carrier's UART header. **The screen shows only a picture with a few facts** ([What the screen shows](#what-the-screen-shows)); everything the kernel has to say is on the serial port.
 - A way to read the TTL on your build host: `picocom` or `screen` at **115200 8N1**.
 
 ### Build host
@@ -199,6 +379,10 @@ If the boot stops, the last such line is the step that hung.
 | `[el1] Staying at EL2: reason=…` | A check before the move to EL1 failed. The kernel carries on at EL2 without a tick |
 | `[el2] FATAL …` | Something trapped to EL2: a mistake in the move, or an `hvc` |
 | `[exc] FATAL …` | A fault at EL1, with the syndrome and addresses |
+| `[fan]  Full speed: …` | The fan's clock runs and its register took the setting. **It does not prove that the fan turns**: look at it |
+| `[fan]  Not started: …` | What failed. The countdown follows |
+| `[power] …` | The countdown, and why the board switches off |
+| `[power] FAILED …`, `STILL ON` | The firmware did not switch the board off. Do it by hand |
 | `[lost]` | The serial mailbox was full for a while and output is missing here |
 
 After `ready` the kernel sleeps between timer interrupts and prints one
@@ -206,9 +390,10 @@ heartbeat a second. `docs/jetson-kvm-quickstart.md` explains the fields.
 `irqs` trails `ticks` by a constant here (11), the periods that passed during
 start-up before interrupts were let in.
 
-**Do not leave the board running unattended.** The kernel has no fan control
-and does not read the temperature. The fan was seen standing still while the
-kernel ran. To return to L4T,
+The log above was taken before the kernel started the fan or used the screen.
+The `[fan]` lines now follow `DTB address`. `>> [scrn] Clearing the screen` is
+now the very first line, before the banner, and `>> [scrn] Drawing the picture`
+with its result comes just before `Calling ExitBootServices`. To return to L4T,
 power-cycle the Orin with the USB stick removed (UEFI falls through to
 the eMMC/NVMe boot entry).
 
@@ -333,11 +518,11 @@ above is the acceptance evidence.
 
 ## What this does NOT do
 
-- No fan control and no temperature reading. See the warning above.
+- No recovery from a hang. See the warning at the top.
 - No page tables of its own: EL1 runs on UEFI's, with execute permission
   removed from data and device memory.
 - One core. The other seven are never started.
-- No GPU / display / camera / network — the Phase 2 milestone is "kernel
+- No GPU, no display driver (one still picture, drawn through UEFI), no camera / network — the Phase 2 milestone is "kernel
   runs and produces a banner." Hardware enablement past that is a
   separate change.
 - No persistent boot-entry modification — the kernel runs entirely from

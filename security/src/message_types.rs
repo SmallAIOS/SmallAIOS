@@ -370,7 +370,7 @@ static INFERENCE_REQUEST_INVARIANTS: &[Invariant] = &[
 
 static INFERENCE_RESPONSE_INVARIANTS: &[Invariant] = &[
     Invariant::MaxPayloadBytes(64 * 1024 * 1024),
-    Invariant::EnumMembership(6), // ResponseStatus has 6 variants (0-5)
+    Invariant::EnumMembership(7), // ResponseStatus has 7 variants (0-6)
 ];
 
 static BUS_SENSOR_INVARIANTS: &[Invariant] = &[

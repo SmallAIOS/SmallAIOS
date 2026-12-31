@@ -224,7 +224,7 @@ unsafe fn mailbox_putc(byte: u8) -> bool {
 ///
 /// Checks the translation first, so a mailbox UEFI did not map is an error
 /// and not a fault, then sends a newline and waits for the SPE to take it.
-/// On error, output stays where it was.
+/// On error, output stays where it was. Does nothing the second time.
 ///
 /// The check cannot tell whether anything answers at the address. Firmware
 /// may map a whole region as device memory (QEMU's does), and then the
@@ -234,6 +234,9 @@ unsafe fn mailbox_putc(byte: u8) -> bool {
 /// The machine must be a Tegra234. Elsewhere the address belongs to
 /// something else.
 pub unsafe fn enable_mailbox() -> Result<(), MailboxError> {
+    if MAILBOX_ENABLED.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     check_translation(translate_mailbox())?;
     // SAFETY: just checked that it is mapped as device memory.
     if !unsafe { mailbox_putc(b'\n') && wait_empty() } {
@@ -249,7 +252,12 @@ pub fn flush() {
     if !MAILBOX_ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: `enable_mailbox` checked the mapping.
+    // SAFETY: `enable_mailbox` checked the mapping. A mailbox that is known
+    // to be stuck gets no second long wait: a power-off may depend on this.
+    if STALLED.load(Ordering::Relaxed) && !unsafe { wait_empty() } {
+        return;
+    }
+    // SAFETY: as above.
     if !unsafe { wait_empty_for(counter_frequency() * FLUSH_TIMEOUT_SECONDS) } {
         return;
     }

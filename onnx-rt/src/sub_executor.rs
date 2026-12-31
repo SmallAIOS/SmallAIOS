@@ -46,6 +46,7 @@ use crate::onnx_types::TensorProto;
 use crate::operators::OpError;
 use crate::session::SessionError;
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 /// Hard upper bound on iterations for any `Loop` or `Scan` invocation.
 ///
@@ -146,9 +147,13 @@ pub fn run_sub_graph(
     mut value_map: BTreeMap<String, Tensor>,
     initializers: &[TensorProto],
 ) -> Result<BTreeMap<String, Tensor>, SessionError> {
+    let work = work_gate::join().map_err(SessionError::Stopped)?;
+    // Also here: a loop may run a graph without operators a million times.
+    work.boundary().map_err(SessionError::Stopped)?;
     seed_initializers(&mut value_map, initializers);
 
     for node_idx in graph.execution_order() {
+        work.boundary().map_err(SessionError::Stopped)?;
         let node = &graph.nodes[node_idx.index()];
         let outputs = if crate::executor::is_control_flow_op(&node.op_type) {
             crate::executor::dispatch_control_flow(node, &value_map, initializers)?

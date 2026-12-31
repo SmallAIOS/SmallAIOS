@@ -13,7 +13,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Maximum nesting depth accepted, to bound recursion on hostile input.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
+
+/// Values between two calls of a watcher.
+pub(crate) const WATCH_EVERY: usize = 4096;
+/// The message of a parse that its watcher ended.
+pub(crate) const CANCELLED: &str = "cancelled";
 
 /// A parsed JSON value. Objects keep insertion order.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,9 +49,20 @@ pub struct JsonError {
 impl Json {
     /// Parse a complete JSON document. Trailing non-whitespace is an error.
     pub fn parse(input: &str) -> Result<Json, JsonError> {
+        Self::parse_watched(input, &mut || true)
+    }
+
+    /// As [`Json::parse`], calling `go_on` once every [`WATCH_EVERY`] values.
+    /// Ends with [`CANCELLED`] when it returns `false`.
+    pub(crate) fn parse_watched(
+        input: &str,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Json, JsonError> {
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            values: 0,
+            go_on,
         };
         p.skip_ws();
         let v = p.value(0)?;
@@ -119,6 +135,8 @@ impl Json {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    values: usize,
+    go_on: &'a mut dyn FnMut() -> bool,
 }
 
 impl Parser<'_> {
@@ -151,6 +169,10 @@ impl Parser<'_> {
     fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
         if depth > MAX_DEPTH {
             return Err(self.err("nesting too deep"));
+        }
+        self.values += 1;
+        if self.values.is_multiple_of(WATCH_EVERY) && !(self.go_on)() {
+            return Err(self.err(CANCELLED));
         }
         match self.peek() {
             Some(b'{') => self.object(depth),

@@ -46,19 +46,24 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "safetensors")]
 use std::path::Path;
 
+use super::dot::dot;
 use super::granite::{
-    build_granite_graph, past_key_name, past_value_name, present_key_name, present_value_name,
-    FINAL_NORM, INPUT_IDS, LOGITS,
+    build_granite_graph_watched, past_key_name, past_value_name, present_key_name,
+    present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::{
-    BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, MultiShardSafetensors,
-    SafetensorsFile, TensorView, WeightSource,
+    BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
+    TensorView, WeightSource,
 };
+#[cfg(feature = "safetensors")]
+use super::{MultiShardSafetensors, SafetensorsFile};
 use crate::graph::ExecutionNode;
 use crate::llm::generation::{DecoderError, DecoderStep};
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 /// Architectures [`CpuDecoderSession::open`] can run.
 pub const SUPPORTED_ARCHITECTURES: &str =
@@ -66,6 +71,15 @@ pub const SUPPORTED_ARCHITECTURES: &str =
 
 /// Products below this size run on the calling thread.
 const PARALLEL_THRESHOLD: usize = 1 << 20;
+
+/// For which of its tokens a run computes the output head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    All,
+    Last,
+    /// For none: only the cache is wanted.
+    None,
+}
 
 type Weights = Box<dyn WeightSource + Send + Sync>;
 
@@ -85,6 +99,7 @@ pub struct CpuDecoderSession {
     vocab_size: usize,
     eos_token_id: Option<u32>,
     threads: usize,
+    prefill_chunk: usize,
 }
 
 impl CpuDecoderSession {
@@ -93,24 +108,13 @@ impl CpuDecoderSession {
     ///
     /// Fails for an architecture with no CPU decoder, naming it and
     /// listing the supported ones.
+    #[cfg(feature = "safetensors")]
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, LoaderError> {
         let dir = dir.as_ref();
         let config_path = dir.join("config.json");
         let config_json = std::fs::read_to_string(&config_path)
             .map_err(|e| LoaderError::Io(format!("{}: {e}", config_path.display())))?;
-        match ModelArchitecture::detect(&config_json)? {
-            ModelArchitecture::Granite => {}
-            other => {
-                let name = match other {
-                    ModelArchitecture::Unknown(name) => name,
-                    known => format!("{known:?}"),
-                };
-                return Err(LoaderError::InvalidConfig(format!(
-                    "architecture '{name}' has no CPU decoder; supported: {SUPPORTED_ARCHITECTURES}"
-                )));
-            }
-        }
-        let config = GraniteConfig::from_json(&config_json)?;
+        let config = granite_config(&config_json)?;
         let weights: Weights = if dir.join("model.safetensors.index.json").exists() {
             Box::new(MultiShardSafetensors::open_dir(dir)?)
         } else {
@@ -119,10 +123,83 @@ impl CpuDecoderSession {
         Self::from_granite(&config, weights)
     }
 
+    /// Load a model whose files are in memory already: the text of its
+    /// `config.json`, and every other file by name. Uses the same names as
+    /// a model directory and ignores files it does not need.
+    pub fn from_files(
+        config_json: &str,
+        files: &[(&str, &'static [u8])],
+    ) -> Result<Self, LoaderError> {
+        Self::from_files_watched(config_json, files, &mut || true)
+    }
+
+    /// Most bytes of a `config.json`, a shard index or the header of a shard
+    /// that [`Self::from_files_watched`] takes. Real ones have less than a
+    /// tenth of this, and parsing takes many times their size in memory.
+    pub const MAX_DESCRIPTION: usize = 1 << 20;
+
+    /// As [`Self::from_files`], for a caller with little memory and something
+    /// to look after meanwhile: refuses descriptions longer than
+    /// [`Self::MAX_DESCRIPTION`], calls `go_on` again and again, and ends with
+    /// [`LoaderError::Cancelled`] when it returns `false`.
+    pub fn from_files_watched(
+        config_json: &str,
+        files: &[(&str, &'static [u8])],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, LoaderError> {
+        let short = |what: &str, bytes: u64| {
+            if bytes > Self::MAX_DESCRIPTION as u64 {
+                return Err(LoaderError::InvalidHeader(format!(
+                    "{what} has {bytes} bytes, more than {}",
+                    Self::MAX_DESCRIPTION
+                )));
+            }
+            Ok(())
+        };
+        short("config.json", config_json.len() as u64)?;
+        let config = granite_config(config_json)?;
+        let find = |name: &str| {
+            let (_, bytes) = files.iter().find(|(n, _)| *n == name)?;
+            Some(*bytes)
+        };
+        let mut shard = |name: &str| {
+            let bytes = find(name).ok_or_else(|| LoaderError::MissingShard(name.to_string()))?;
+            if let Some(length) = bytes.first_chunk::<8>() {
+                short(
+                    &format!("the header of {name}"),
+                    u64::from_le_bytes(*length),
+                )?;
+            }
+            if !go_on() {
+                return Err(LoaderError::Cancelled);
+            }
+            Safetensors::from_bytes(bytes)
+        };
+        let weights: Weights = match find("model.safetensors.index.json") {
+            Some(index) => {
+                short("the index", index.len() as u64)?;
+                let index = core::str::from_utf8(index).map_err(|e| {
+                    LoaderError::InvalidHeader(format!("index not valid UTF-8: {e}"))
+                })?;
+                Box::new(ShardedSafetensors::from_index(index, &mut shard)?)
+            }
+            None => Box::new(shard("model.safetensors")?),
+        };
+        Self::from_granite_watched(&config, weights, go_on)
+    }
+
     /// Build a session from an already parsed Granite configuration
     /// and an open weight source.
     pub fn from_granite(config: &GraniteConfig, weights: Weights) -> Result<Self, LoaderError> {
-        let graph = build_granite_graph(config, weights.as_ref())?;
+        Self::from_granite_watched(config, weights, &mut || true)
+    }
+
+    fn from_granite_watched(
+        config: &GraniteConfig,
+        weights: Weights,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, LoaderError> {
+        let graph = build_granite_graph_watched(config, weights.as_ref(), go_on)?;
         let mut constants = BTreeMap::new();
         for init in &graph.initializers {
             if init.raw_data.is_empty() {
@@ -134,7 +211,10 @@ impl CpuDecoderSession {
             constants.insert(init.name.clone(), tensor);
         }
         let eos_token_id = config.eos_token_id.and_then(|id| u32::try_from(id).ok());
+        #[cfg(feature = "std")]
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(not(feature = "std"))]
+        let threads = 1;
         Ok(Self {
             graph,
             weights,
@@ -145,7 +225,16 @@ impl CpuDecoderSession {
             vocab_size: config.vocab_size,
             eos_token_id,
             threads,
+            prefill_chunk: usize::MAX,
         })
+    }
+
+    /// Feed a prompt at most `tokens` at a time. The answer is the same; each
+    /// operator then takes no longer than that many tokens need, however long
+    /// the prompt is, and so does the work gate wait no longer.
+    pub fn with_prefill_chunk(mut self, tokens: usize) -> Self {
+        self.prefill_chunk = tokens.max(1);
+        self
     }
 
     /// Number of tokens the model has seen since the last reset.
@@ -188,12 +277,8 @@ impl CpuDecoderSession {
     /// through [`DecoderStep::prefill`] and [`DecoderStep::step`], which
     /// compute the output head for the last token only.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
-        self.run(tokens, false)
-    }
-
-    /// Feed `tokens` and return the logits for the last one only.
-    fn last_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
-        self.run(tokens, true)
+        let _work = work_gate::begin().map_err(DecoderError::Refused)?;
+        self.run(tokens, Head::All)
     }
 
     /// Refuse input the graph cannot take when it starts at `start`
@@ -215,12 +300,15 @@ impl CpuDecoderSession {
     }
 
     /// Check `tokens`, run the graph and, only if all of it succeeded,
-    /// advance the cache. Returns one row of logits per token, or only
-    /// the last token's row when `last_only` is set.
-    fn run(&mut self, tokens: &[u32], last_only: bool) -> Result<Vec<f32>, DecoderError> {
+    /// advance the cache. Returns the rows of logits that `head` asks for.
+    fn run(&mut self, tokens: &[u32], head: Head) -> Result<Vec<f32>, DecoderError> {
         self.check_tokens(self.position, tokens)?;
-        let (logits, next_cache) = self.walk(tokens, last_only)?;
-        let rows = if last_only { 1 } else { tokens.len() };
+        let (logits, next_cache) = self.walk(tokens, head)?;
+        let rows = match head {
+            Head::All => tokens.len(),
+            Head::Last => 1,
+            Head::None => 0,
+        };
         let expected = rows * self.vocab_size * 4;
         if logits.data_type != DataType::Float || logits.raw_data.len() != expected {
             return Err(DecoderError::Backend(format!(
@@ -241,14 +329,16 @@ impl CpuDecoderSession {
     /// Run the graph on `tokens` against the current cache, returning
     /// the logits tensor and the extended cache without storing either.
     ///
-    /// With `last_only`, the hidden state is cut down to its last
+    /// With [`Head::Last`], the hidden state is cut down to its last
     /// position where the output head starts (the node reading
     /// [`FINAL_NORM`]), so the head is computed, and its logits exist,
     /// for one position instead of all of them. Every operator from
     /// there on works row by row, so that row is the same either way.
+    /// With [`Head::None`] the walk ends there, with empty logits.
     ///
     /// Each activation is dropped once its last consumer has run.
-    fn walk(&self, tokens: &[u32], last_only: bool) -> Result<(Tensor, KvCache), DecoderError> {
+    fn walk(&self, tokens: &[u32], head: Head) -> Result<(Tensor, KvCache), DecoderError> {
+        let work = work_gate::join().map_err(DecoderError::Stopped)?;
         let graph = &self.graph.graph;
         // Position in the walk of the last node to read each tensor.
         let mut last_use: BTreeMap<&str, usize> = BTreeMap::new();
@@ -271,10 +361,22 @@ impl CpuDecoderSession {
         values.insert(INPUT_IDS.to_string(), ids);
 
         for (step, &index) in graph.topological_order.iter().enumerate() {
+            work.boundary().map_err(DecoderError::Stopped)?;
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
-            if last_only && node.inputs.get(1).map(String::as_str) == Some(FINAL_NORM) {
+            let head_starts = node.inputs.get(1).map(String::as_str) == Some(FINAL_NORM);
+            if head_starts && head == Head::None {
+                // If a layer's cache came later, it would be missed below.
+                let empty = Tensor::new(
+                    DataType::Float,
+                    TensorShape::new(vec![0]),
+                    LOGITS.to_string(),
+                );
+                values.insert(LOGITS.to_string(), empty);
+                break;
+            }
+            if head_starts && head == Head::Last {
                 let name = &node.inputs[0];
                 if last_use.get(name.as_str()) != Some(&step) {
                     return Err(failed(
@@ -401,15 +503,27 @@ impl DecoderStep for CpuDecoderSession {
         // Checked as the start of a sequence, before the old one is
         // dropped: input that is refused leaves the session as it was.
         self.check_tokens(0, tokens)?;
+        let _work = work_gate::begin().map_err(DecoderError::Refused)?;
         self.reset();
-        self.last_logits(tokens)
+        let (first, last) = pieces(tokens, self.prefill_chunk);
+        for chunk in first {
+            if let Err(e) = self.run(chunk, Head::None) {
+                self.reset();
+                return Err(e);
+            }
+        }
+        let logits = self.run(last, Head::Last);
+        if logits.is_err() {
+            self.reset();
+        }
+        logits
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
         if self.position == 0 {
             return Err(DecoderError::EmptyPrompt);
         }
-        self.last_logits(&[token])
+        self.run(&[token], Head::Last)
     }
 
     fn reset(&mut self) {
@@ -418,6 +532,26 @@ impl DecoderStep for CpuDecoderSession {
             *slot = None;
         }
     }
+}
+
+/// Cut a prompt into pieces of at most `most` tokens; the last one is given
+/// apart.
+fn pieces(tokens: &[u32], most: usize) -> (core::slice::Chunks<'_, u32>, &[u32]) {
+    let last = tokens.len().saturating_sub(1) / most * most;
+    let (first, last) = tokens.split_at(last);
+    (first.chunks(most), last)
+}
+
+/// Parse `config.json`, if it is of an architecture that runs here.
+fn granite_config(json: &str) -> Result<GraniteConfig, LoaderError> {
+    let name = match ModelArchitecture::detect(json)? {
+        ModelArchitecture::Granite => return GraniteConfig::from_json(json),
+        ModelArchitecture::Unknown(name) => name,
+        known => format!("{known:?}"),
+    };
+    Err(LoaderError::InvalidConfig(format!(
+        "architecture '{name}' has no CPU decoder; supported: {SUPPORTED_ARCHITECTURES}"
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +661,58 @@ fn gather_rows(table: &TensorView<'_>, ids: &Tensor) -> Result<Tensor, String> {
     Ok(float_tensor(dims, &out))
 }
 
+/// Computes the outputs of `count` weight rows from the first one on, for every
+/// input row, into a buffer laid out `[input row][weight row]`.
+type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
+
+/// Split the weight rows across threads; each fills a private buffer that is
+/// then interleaved back into row order.
+#[cfg(feature = "std")]
+fn fill_in_parallel(
+    out: &mut [f32],
+    rows: usize,
+    out_width: usize,
+    workers: usize,
+    fill: &Fill<'_>,
+) {
+    let per = out_width.div_ceil(workers);
+    let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| (w * per, per.min(out_width.saturating_sub(w * per))))
+            .filter(|&(_, count)| count > 0)
+            .map(|(first, count)| {
+                scope.spawn(move || {
+                    let mut chunk = vec![0.0f32; rows * count];
+                    fill(first, count, &mut chunk);
+                    (first, count, chunk)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("projection worker panicked"))
+            .collect()
+    });
+    for (first, count, chunk) in parts {
+        for r in 0..rows {
+            out[r * out_width + first..r * out_width + first + count]
+                .copy_from_slice(&chunk[r * count..(r + 1) * count]);
+        }
+    }
+}
+
+/// One core only, until there are others to hand rows to.
+#[cfg(not(feature = "std"))]
+fn fill_in_parallel(
+    out: &mut [f32],
+    _rows: usize,
+    out_width: usize,
+    _workers: usize,
+    fill: &Fill<'_>,
+) {
+    fill(0, out_width, out);
+}
+
 /// `y = x · Wᵀ` with `W` stored `[out, in]`, as HuggingFace stores
 /// linear layers. Each output is the dot product of one input row with
 /// one contiguous weight row, so the weight is read in place with no
@@ -560,14 +746,13 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     // Fills `chunk`, the outputs for weight rows `first..` of every
     // input row laid out `[row][weight row - first]`.
     let fill = |first: usize, count: usize, chunk: &mut [f32]| {
-        for (r, x_row) in input.chunks_exact(in_width).enumerate() {
-            for o in 0..count {
-                let base = (first + o) * in_width;
-                let mut sum = 0.0f32;
-                for (j, &xv) in x_row.iter().enumerate() {
-                    sum += xv * element(weight.data, bf16, base + j);
-                }
-                chunk[r * count + o] = sum;
+        // One weight row for all input rows, so that a prompt fetches the
+        // weights from memory once and not once for each token.
+        let length = in_width * if bf16 { 2 } else { 4 };
+        for o in 0..count {
+            let weights = &weight.data[(first + o) * length..][..length];
+            for (r, x_row) in input.chunks_exact(in_width).enumerate() {
+                chunk[r * count + o] = dot(x_row, weights, bf16);
             }
         }
     };
@@ -576,33 +761,7 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     if workers == 1 || rows * out_width * in_width < PARALLEL_THRESHOLD {
         fill(0, out_width, &mut out);
     } else {
-        // Split the weight rows across threads; each fills a private
-        // buffer that is then interleaved back into row order.
-        let per = out_width.div_ceil(workers);
-        let parts: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|w| (w * per, per.min(out_width.saturating_sub(w * per))))
-                .filter(|&(_, count)| count > 0)
-                .map(|(first, count)| {
-                    let fill = &fill;
-                    scope.spawn(move || {
-                        let mut chunk = vec![0.0f32; rows * count];
-                        fill(first, count, &mut chunk);
-                        (first, count, chunk)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("projection worker panicked"))
-                .collect()
-        });
-        for (first, count, chunk) in parts {
-            for r in 0..rows {
-                out[r * out_width + first..r * out_width + first + count]
-                    .copy_from_slice(&chunk[r * count..(r + 1) * count]);
-            }
-        }
+        fill_in_parallel(&mut out, rows, out_width, workers, &fill);
     }
 
     let mut dims = x.shape.dims.clone();
@@ -610,7 +769,7 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     Ok(float_tensor(dims, &out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::granite::tests::{fixture, fixture_dir};
     use super::*;
@@ -643,6 +802,52 @@ mod tests {
             .zip(b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn files_in_memory_give_the_same_logits_as_files_on_disk() {
+        let read = |name: &str| -> &'static [u8] {
+            Box::leak(
+                std::fs::read(fixture_dir().join(name))
+                    .unwrap()
+                    .into_boxed_slice(),
+            )
+        };
+        let config = std::fs::read_to_string(fixture_dir().join("config.json")).unwrap();
+        let weights = read("model.safetensors");
+        let tokens = [1, 5, 3, 2];
+        let expected = CpuDecoderSession::open(fixture_dir())
+            .unwrap()
+            .forward(&tokens)
+            .unwrap();
+
+        let files = [
+            ("tokenizer.json", &b"{}"[..]),
+            ("model.safetensors", weights),
+        ];
+        let mut whole = CpuDecoderSession::from_files(&config, &files).unwrap();
+        assert_eq!(whole.forward(&tokens).unwrap(), expected);
+
+        // The same file, reached through an index.
+        let names = Safetensors::from_bytes(weights).unwrap();
+        let entries: Vec<String> = names
+            .tensor_names()
+            .map(|n| format!("\"{n}\": \"a.safetensors\""))
+            .collect();
+        let index = format!("{{\"weight_map\": {{{}}}}}", entries.join(","));
+        let index: &'static str = Box::leak(index.into_boxed_str());
+        let files = [
+            ("model.safetensors.index.json", index.as_bytes()),
+            ("a.safetensors", weights),
+        ];
+        let mut sharded = CpuDecoderSession::from_files(&config, &files).unwrap();
+        assert_eq!(sharded.forward(&tokens).unwrap(), expected);
+
+        assert!(matches!(
+            CpuDecoderSession::from_files(&config, &files[..1]).err(),
+            Some(LoaderError::MissingShard(name)) if name == "a.safetensors"
+        ));
+        assert!(CpuDecoderSession::from_files(&config, &[]).is_err());
     }
 
     #[test]
@@ -721,6 +926,97 @@ mod tests {
     }
 
     #[test]
+    fn loading_from_memory_can_be_watched_and_limits_descriptions() {
+        let dir = fixture_dir();
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let config = String::from_utf8(read("config.json")).unwrap();
+        let weights: &'static [u8] = read("model.safetensors").leak();
+        let load = |config: &str, files: &[(&str, &'static [u8])], end: usize| {
+            let mut calls = 0;
+            let result = CpuDecoderSession::from_files_watched(config, files, &mut || {
+                calls += 1;
+                calls != end
+            });
+            (calls, result.err())
+        };
+        let good = [("model.safetensors", weights)];
+        // One for the file and one for each of two layers. The tables of 64
+        // positions are too short for one; with 600 there are two.
+        assert_eq!(load(&config, &good, 0), (3, None));
+        let long = config.replace(
+            "\"max_position_embeddings\": 64",
+            "\"max_position_embeddings\": 600",
+        );
+        assert_eq!(load(&long, &good, 0), (5, None));
+        for end in 1..=5 {
+            assert_eq!(load(&long, &good, end), (end, Some(LoaderError::Cancelled)));
+        }
+
+        let refused = |config: &str, files: &[(&str, &'static [u8])], what: &str| {
+            let error = load(config, files, 0).1.expect(what).to_string();
+            assert!(
+                error.contains(what) && error.contains("more than"),
+                "{error}"
+            );
+        };
+        let most = CpuDecoderSession::MAX_DESCRIPTION;
+        let padded = |n: usize| format!("{config}{}", " ".repeat(n - config.len()));
+        assert_eq!(load(&padded(most), &good, 0).1, None);
+        refused(&padded(most + 1), &good, "config.json");
+        let index: &'static [u8] = vec![b' '; most + 1].leak();
+        refused(
+            &config,
+            &[("model.safetensors.index.json", index)],
+            "the index",
+        );
+        let mut header = vec![b' '; most + 20];
+        header[..8].copy_from_slice(&(most as u64 + 1).to_le_bytes());
+        refused(
+            &config,
+            &[("model.safetensors", header.leak())],
+            "the header of model.safetensors",
+        );
+        let empty: &'static [u8] = &[1, 2];
+        assert!(load(&config, &[("model.safetensors", empty)], 0)
+            .1
+            .is_some());
+    }
+
+    #[test]
+    fn no_piece_of_a_prompt_is_longer_than_asked() {
+        let tokens: Vec<u32> = (0..50).collect();
+        for n in 1..tokens.len() {
+            for most in [1, 2, 7, 16, 49, 50, usize::MAX] {
+                let (first, last) = pieces(&tokens[..n], most);
+                assert!((1..=most).contains(&last.len()), "{n} {most}");
+                let mut all = Vec::new();
+                for piece in first {
+                    assert_eq!(piece.len(), most, "{n}");
+                    all.extend_from_slice(piece);
+                }
+                all.extend_from_slice(last);
+                assert_eq!(all, tokens[..n], "{most}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_in_pieces_gives_the_same_logits() {
+        let tokens: Vec<u32> = (0..13).map(|i| (i * 7 + 3) % 64).collect();
+        let mut whole = session();
+        let expected = whole.prefill(&tokens).unwrap();
+        let next = whole.step(5).unwrap();
+        for chunk in [0, 1, 4, 12, 13, 14] {
+            let mut s = session().with_prefill_chunk(chunk);
+            assert_eq!(s.prefill(&tokens).unwrap(), expected, "{chunk}");
+            assert_eq!(s.position(), tokens.len());
+            assert_eq!(s.step(5).unwrap(), next, "{chunk}");
+            // A second prompt starts anew.
+            assert_eq!(s.prefill(&tokens).unwrap(), expected, "{chunk}");
+        }
+    }
+
+    #[test]
     fn reset_and_prefill_behave_like_a_fresh_session() {
         let tokens = ids(reference()
             .get("full_pass")
@@ -796,9 +1092,9 @@ mod tests {
         let vocab = s.vocab_size();
 
         // What the graph produces: one row of logits, not one per token.
-        let (all, _) = s.walk(&tokens, false).unwrap();
+        let (all, _) = s.walk(&tokens, Head::All).unwrap();
         assert_eq!(all.shape.dims, vec![1, tokens.len() as i64, vocab as i64]);
-        let (last, cache) = s.walk(&tokens, true).unwrap();
+        let (last, cache) = s.walk(&tokens, Head::Last).unwrap();
         assert_eq!(last.shape.dims, vec![1, 1, vocab as i64]);
         assert_eq!(last.raw_data.len(), vocab * 4);
         // The cache still covers every position.
@@ -836,7 +1132,7 @@ mod tests {
     fn walk_does_not_touch_the_session() {
         // Only `run` commits what a walk produced.
         let s = session();
-        s.walk(&[3, 4, 5], true).unwrap();
+        s.walk(&[3, 4, 5], Head::Last).unwrap();
         assert_eq!(s.position(), 0);
         assert!(s.cache.iter().all(Option::is_none));
     }
