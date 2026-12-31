@@ -1,14 +1,22 @@
 # SmallAIOS beside other LLM hosts on the Orin NX: method and expectations
 
-**OpenSpec change:** `llm-host-comparison-v1`, tasks 2.1 to 2.3
+**OpenSpec change:** `llm-host-comparison-v1`, tasks 2.1 to 2.6
 **Board:** Seeed reComputer J4012, Jetson Orin NX 16 GB on a J401 carrier, L4T 36.4.7
 **Model:** `ibm-granite/granite-4.0-350m`, revision `bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2` (Apache-2.0), BF16 weights
 **Written:** 2026-12-31, before the first counted run
+**Results added:** 2026-12-31, after method, margin and expectations were committed and pushed (`ad12081`)
 
-**There is no counted result yet.** This page fixes how the comparison is
-made, what makes a run count, and what we expect, so that none of it can be
-bent to fit a result later. Tables follow when the runs are made (tasks 2.6 and
-2.7 of the change).
+This page fixes how the comparison is made, what makes a run count, and what
+we expect, so that none of it can be bent to fit a result later. All of that
+was written and committed before the first counted run. The sections "The
+visit of 2026-12-31" and "First counted run" were added after it. Changed
+elsewhere for it: this paragraph, the page's head, one sentence of the trial's
+section, and the list of changes to the board with the state below it.
+
+**There is one counted result so far.** llama.cpp on the GPU, with Linux as
+found, gave the reference answer in 5 of 5 counted requests, at 17.77 tokens/s
+for the answer and 710 tokens/s for the prompt (engine times, medians). The
+table that sets it beside SmallAIOS comes with task 2.7 of the change.
 
 One thing must be said at once. **A trial of llama.cpp ran on the board before
 this page was written.** It does not count, and its figures are in a section
@@ -250,8 +258,9 @@ found.
 **It is a trial and no result**, because the spec wants the margin and the
 expectations committed before the first counted run, and neither was. The
 visit with the owner (task 2.4) had not been made either, and the memory's rate
-was not measured, since no logger with root rights ran. The counted run is
-task 2.6, and it will be made again from the start.
+was not measured, since no logger with root rights ran. The counted run was
+made later the same day, from the start; it is in the section "First counted
+run" below.
 
 What the trial showed:
 
@@ -290,6 +299,105 @@ on the GPU path, and its prompt rate about 66 times. **Not at equal clocks, and
 provisional:** both sides are single occasions, Linux ran the GPU at twice our
 clock with half the units, and the answer has 7 steps. That is enough to say
 which way it points, and not enough for a figure to quote.
+
+## The visit of 2026-12-31
+
+The owner was at the board for what was changed and for the counted run. Linux
+was left in the mode it was found in.
+
+**What `check` found at the first look** (15:40 UTC, before anything was
+changed and before the trial; report and system files are in
+`docs/benchmarks/data/llm-hosts-orin-nx/check-20261231T154000Z/`):
+
+| Looked at | Found |
+|---|---|
+| L4T | 36.4.7 |
+| Power mode | 15W, by the status file and by `nvpmodel -q` |
+| Modes of this board | MAXN, 10W, 15W, 25W. No 40W and no MAXN_SUPER: the flash is not a "Super" one |
+| Module input (`VDD_IN`) | 5.064 V, 1.016 A, so about 5.1 W idle |
+| Memory rate | not measured: the logger did not run with root rights yet |
+| Free disk | 17.5 GB |
+| Free memory | 13,123 MB |
+| Container runtime | version 29.4.2, with NVIDIA support |
+| Pinned images | neither was on the board |
+| CPU | 4 cores online, at 1420.8 MHz |
+| GPU | 306 MHz idle, at most 612 MHz, 2 of 4 units in use |
+| Chip temperature | 49.7 °C at most (`soc1-thermal`) |
+| Signs of throttling | none: 3 event counters and 11 cooling states at 0 |
+
+Every file the script looks for was there, and it read them without root
+rights. **The label of the carrier board was not read.** The task asks for it,
+so task 2.4 stays open until somebody reads it. What depends on the carrier
+here is the voltage at the module's input, and that was measured: 5.06 V.
+
+**The modes of this board**, from its `/etc/nvpmodel.conf` as read at the
+visit. NVIDIA's notice in that file forbids copies, so the repository holds
+only its headings, and the figures are given here:
+
+| Mode | Number | Cores online | CPU at most | GPU at most | GPU units | Memory at most |
+|---|---|---|---|---|---|---|
+| MAXN | 0 | 8 | no limit | no limit | 4 (mask 240) | no limit |
+| 10W | 1 | 4 | 1190.4 MHz | 612 MHz | 2 (mask 252) | 2133 MHz |
+| 15W, the default | 2 | 4 | 1420.8 MHz | 612 MHz | 2 (mask 252) | no limit |
+| 25W | 3 | 8 | 1497.6 MHz | 408 MHz | 4 (mask 240) | no limit |
+
+So settings 0 and A are what this page said of them. That a mask of 252
+means 2 of 4 units is read from the mask: one bit for each unit switched off.
+
+**What was settled with the owner, and done:**
+
+- Room on the disk. 17.5 GB were free and the script asks for 26 GB before
+  the llama.cpp image is fetched. The owner removed the container runtime's
+  build cache, which freed 20.65 GB. **That cannot be taken back.**
+- The llama.cpp image was fetched by its checksum, and IBM's GGUF file with
+  `curl`, into new directories of their own. The vLLM image was not fetched.
+- The owner started the logger with root rights before the counted run.
+- No package was installed, removed or upgraded: `/var/log/dpkg.log` has no
+  entry dated 2026-12-31. The power mode was not changed.
+
+**Checksums on the board** (task 2.5):
+
+| Fetched | Checksum |
+|---|---|
+| llama.cpp image | the digest that `docker pull` printed is the pinned `sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b`; 13,111,909,751 bytes unpacked |
+| `granite-4.0-350m-bf16.gguf` | `sha256sum` on the board gave the pinned `431e956cac90a7e4d36a9b37bb086c413491c598bb51f90ada8e0c75d0219645` |
+
+The script checked both again before it started the host, and would have
+started nothing otherwise. What was typed and printed at the board is not in
+a committed file; the result file shows that the script accepted both.
+
+## First counted run: llama.cpp on the GPU, Linux as found
+
+Setup `llama-gpu-0-recorded`, made on 2026-12-31 after `ad12081` was pushed,
+with the script, the config and the reference of that commit: llama.cpp b8708,
+IBM's GGUF file, the recorded question, the board in the 15 W mode it was found
+in. One request to warm up, then 5 that count, one after the other.
+
+| Measure | Counted run |
+|---|---|
+| Answer tokens | the 8 reference tokens in 6 of 6 requests; nothing differs, so nothing by rounding |
+| Answer rate, engine times, 5 counted requests | 17.77 tokens/s (17.60 to 17.78), 7 steps each |
+| Prompt rate, engine times, the same 5 | 710.21 tokens/s (708.01 to 728.93), 37 tokens each |
+| The same from the client's times | answer 17.79 tokens/s (17.63 to 17.81), prompt 681.67 tokens/s (674.62 to 702.45) |
+| First request (warm-up, not counted) | prompt 134.11 tokens/s, answer 15.92 tokens/s |
+| Runs left out | none |
+| Power mode | 15W: 4 cores online, 2 of 4 GPU units |
+| GPU clock | 612 MHz at every look during the 5 counted requests; 306 MHz idle and at the start of the warm-up |
+| Memory clock | 2133 MHz at every look, from the owner's logger |
+| CPU clock | 1420.8 MHz at every look during the 5; 1113.6 MHz was also seen in the warm-up |
+| GPU load | up to 999 of 1000 |
+| Module input | 5.06 V, at most 1.59 A and 8.04 W; the limits are 4.8 A and 25 W |
+| Chip temperature | 49.7 °C at most; the limit is 85 °C |
+| Signs of throttling | none: no event counter and no cooling state rose |
+| Limits passed, host stopped | no |
+| Process start to first token | 2905 ms |
+
+The file is `docs/benchmarks/data/llm-hosts-orin-nx/llama-gpu-0-recorded.json`.
+The script looked 14 times in the 6 seconds the host ran; all 14 rows are in
+the file.
+
+The counted run agrees with the trial (17.66 and 709 tokens/s). It adds the
+memory's rate, which the trial did not have.
 
 ## What is not comparable
 
@@ -339,11 +447,13 @@ is the account that runs the script.
 | Change | Needed for | Command | Way back |
 |---|---|---|---|
 | Container runtime with NVIDIA support | both hosts | none: it was on the board at the first look | none |
-| Right to start containers without a password, if missing. It is as strong as root | the script | `sudo usermod -aG docker <user>`, then log in again | `sudo gpasswd -d <user> docker` |
+| Right to start containers without a password. It is as strong as root | the script | none: the account had it at the first look. Elsewhere: `sudo usermod -aG docker <user>`, then log in again | none here. Elsewhere: `sudo gpasswd -d <user> docker` |
+| Build cache of the container runtime removed, 20.65 GB. **Done on 2026-12-31** | room for the llama.cpp image | `docker builder prune -f` | **none: it cannot be taken back.** The runtime fills the cache again when an image is built on the board |
+| Two new directories in the account's home: `smallaios-cmp` for the script and its results, `llm-models` for the model file. **Done on 2026-12-31** | the script, llama.cpp | `mkdir ~/smallaios-cmp ~/llm-models` | `rm -r` of both |
 | Logger with root rights; it only reads | memory rate in every run | `sudo tegrastats --interval 1000 --logfile <file>` in a second terminal | Ctrl-C there, then `rm <file>` |
-| llama.cpp image, 6.58 GB to download | llama.cpp | `docker pull ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b` | `docker image rm` with the same name |
+| llama.cpp image, 6.58 GB to download, 13.1 GB on the disk. **Done on 2026-12-31** | llama.cpp | `docker pull ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b` | `docker image rm` with the same name |
 | vLLM image, 9.08 GB to download | vLLM | `docker pull ghcr.io/nvidia-ai-iot/vllm@sha256:817f0f940d2d9c9067d861d2118d7bf58c40873598f0c35e19c8516269ebc4bd` | `docker image rm` with the same name |
-| Model files in a directory of their own, 0.7 GB each | each host | download the pinned files of `bench/configs/llm-hosts.json`; see below | `rm -r` of that directory |
+| Model files in a directory of their own, 0.7 GB each. **IBM's GGUF file: done on 2026-12-31** | each host | download the pinned files of `bench/configs/llm-hosts.json`; see below | `rm -r` of that directory |
 | 25 W mode; may need a restart | settings A and B | `sudo nvpmodel -m 3` | `sudo nvpmodel -m 2` for the 15 W mode it was found in; may need a restart |
 | Limits for GPU, CPU and memory rates | setting B | not settled; they are written here before that visit (task 4.3) | restart |
 
@@ -360,21 +470,24 @@ and starts nothing if one is not the pinned one.
 
 The mode numbers are those of this board's `/etc/nvpmodel.conf`: 0 MAXN, 1 10W,
 2 15W, 3 25W, with 2 as its default. They were read from a copy of that file
-taken at the first look on 2026-12-31. The copy is not in the repository yet;
-it comes with the report of task 2.4. `nvpmodel -q` shows the mode in use; note
-it before any change.
+taken at the first look on 2026-12-31. Its headings are in the repository with
+the report of that look, and its figures are in the section "The visit of
+2026-12-31". `nvpmodel -q` shows the mode in use; note it before any change.
 
 **No `apt upgrade`, and no upgrade of L4T.** It could replace the boot firmware
 that SmallAIOS starts from. `jetson_clocks` is not used: Linux's own control of
 its rates is part of "as delivered".
 
-State on 2026-12-31, as far as the files show it. The first look at the board
-found a container runtime with NVIDIA support (version 29.4.2), the 15 W mode
-and no pinned image. Had the runtime been missing, installing it would have been
-a change of L4T's packages and a decision for the owner. For the trial the llama.cpp image (13.1 GB unpacked) and
-IBM's GGUF file were on the board, and the script could start a container
-without a password. Whether that right was there before is not recorded. The
-power mode was not changed. Nothing here shows whether a package of L4T changed
-when the image was fetched; task 2.5 checks that. After the last run the list
-is taken back and `check` must show the mode and limits of the first look (task
-4.7).
+State after the visit of 2026-12-31. The first look found a container runtime
+with NVIDIA support (version 29.4.2), the 15 W mode, no pinned image, and an
+account that could start containers without a password already. Had the
+runtime been missing, installing it would have been a change of L4T's packages
+and a decision for the owner. Changed since: the build cache is gone for good;
+the llama.cpp image (13.1 GB unpacked) and IBM's GGUF file are on the board in
+the two new directories; the logger's file is there unless the owner has
+deleted it. The
+power mode is the 15 W mode it was found in, and no package changed. 25.0 GB
+of disk were free at the counted run. The vLLM image needs more than that by
+the script's rule (34 GB before it is fetched), so that is to settle before
+task 4.4. After the last run the list is taken back, as far as it can be, and
+`check` must show the mode and limits of the first look (task 4.7).

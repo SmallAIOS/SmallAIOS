@@ -70,8 +70,8 @@ Start when the bare board's GPU answer is recorded (`orin-ga10b-compute-v1` 9.3)
 - [x] 2.2 Let `granite_reference.py` record the two strongest logits at each step of the recorded question, and calculate the margin of design decision 3; verify the 8 tokens stay the same and the margin is in the fixture
 - [x] 2.3 Write `docs/benchmarks/llm-hosts-orin-nx.md` with method, margin, expectations of design decision 11, what is not comparable, and the list of changes to the board with the way back; verify it is committed before 2.6 and that the documentation builds
 - [ ] 2.4 **board** Start L4T, note carrier label, start the owner's logger, and run `check`; verify the report has L4T version, power mode, list of modes, voltage and current of `VDD_IN`, memory rate or "not measured", free disk and container runtime, and settle with the owner what may be downloaded
-- [ ] 2.5 **board** Fetch the pinned llama.cpp image and the file chosen in 2.1; verify both checksums, and that no L4T package changed
-- [ ] 2.6 **board** Run the recorded question on the GPU at setting 0; verify the 8 tokens by the spec's rule, 5 counted runs, and no limit or throttle sign
+- [x] 2.5 **board** Fetch the pinned llama.cpp image and the file chosen in 2.1; verify both checksums, and that no L4T package changed
+- [x] 2.6 **board** Run the recorded question on the GPU at setting 0; verify the 8 tokens by the spec's rule, 5 counted runs, and no limit or throttle sign
 - [ ] 2.7 Turn the bare board's log of 9.3 into result files, and publish the first table; verify `tables` makes it again, that single runs, clocks and units in use are marked, and that it says "not at equal clocks" and "provisional"
 
 Notes on group 2, 2026-12-31:
@@ -121,6 +121,40 @@ Notes on group 2, 2026-12-31:
   the memory rate of the bare board is given as recorded (204 and 665.6 MHz),
   and the page says that the board's mode table it quotes is not in the
   repository yet. A note in `trial-not-counted/` says what the file is.
+- 2.4, **open for one thing: the carrier's label was not read.** Everything
+  else of the task was done on 2026-12-31. L4T was started, the owner started
+  the logger with root rights, and `check --record` kept its report and 74
+  system files (`docs/benchmarks/data/llm-hosts-orin-nx/check-20261231T154000Z`).
+  The report has L4T 36.4.7, the 15W mode, the list MAXN, 10W, 15W, 25W, 5.064 V
+  and 1.016 A at `VDD_IN`, the memory rate as "not measured" (the logger ran
+  with root rights only later; the counted run has 2133 MHz), 17.5 GB of free
+  disk and the container runtime 29.4.2 with NVIDIA support; the account could
+  start containers already, which the note on 2.3 had left open. Settled with the
+  owner: removing the build cache, the llama.cpp image and IBM's GGUF file. So
+  the verify clause is met. But the task itself says "note carrier label",
+  nobody did, and it is not made up here. The voltage that the design wanted
+  the label for was measured. To close: read the label, put it on the page,
+  tick. The record was looked through before it was committed. Nothing in it
+  names the machine or its owner. One file was not committed as read:
+  NVIDIA's `/etc/nvpmodel.conf` forbids copies, so only its headings are kept,
+  and its figures are on the page.
+- 2.5, done on 2026-12-31. The digest that `docker pull` printed is the
+  pinned one, `sha256sum` of the GGUF file on the board gave the pinned
+  `431e956c...0219645`, and `/var/log/dpkg.log` has no entry of that day. These
+  three were read at the board and are in no committed file. What a file
+  shows: the script checks image and model again before every start and
+  starts nothing otherwise, and the counted result is there, with the image's
+  pinned name and 13,111,909,751 bytes. One change was agreed at the board
+  that the page's list did not have, and it cannot be taken back:
+  `docker builder prune -f`, 20.65 GB, to make room. It is on the list now.
+- 2.6, done on 2026-12-31 after `ad12081` was pushed, so after 2.3:
+  `docs/benchmarks/data/llm-hosts-orin-nx/llama-gpu-0-recorded.json`. One
+  warm-up and 5 counted requests, all 6 with the 8 reference tokens, none left
+  out. Answer 17.77 tokens/s (17.60 to 17.78), prompt 710.21 (708.01 to 728.93),
+  engine times. At most 1.59 A and 8.04 W against limits of 4.8 A and 25 W,
+  49.7 °C against 85 °C, no event counter and no cooling state rose, the host
+  was not stopped. GPU 612 MHz, memory 2133 MHz, CPU 1420.8 MHz, 2 of 4 GPU
+  units, 4 cores. The host's log of that run is not committed: it is no result.
 
 ## 3. Fair ground for the full comparison
 

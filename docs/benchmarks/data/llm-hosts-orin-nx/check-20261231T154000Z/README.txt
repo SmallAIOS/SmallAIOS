@@ -1,5 +1,5 @@
 The board as `llm_hosts.py check --record` read it on 2026-12-31, 15:40 UTC,
-at the start of the visit of task 2.4 of llm-host-comparison-v1: before the
+the first look of that day (task 2.4 of llm-host-comparison-v1): before the
 build cache was pruned, before image and model were fetched, and before the
 owner's logger ran with root rights (so the memory rate is "not measured").
 
