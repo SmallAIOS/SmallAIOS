@@ -9,6 +9,9 @@ qemu_x86 := "qemu-system-x86_64"
 qemu_arm := "qemu-system-aarch64"
 qemu_rv := "qemu-system-riscv64"
 
+# Printed by every recipe that starts the x86-64 kernel.
+x86_no_boot_note := "NOTE: no boot of the x86-64 kernel is recorded. Expect this to fail: QEMU's -kernel accepts a 64-bit file only with a PVH header, which this file does not have, and its entry code expects 64-bit mode. See docs/local-testing.md, 'QEMU Bare-Metal Boot'. The AArch64 kernel boots: just run-arm."
+
 # build-std flags for bare-metal targets (no_std needs core/alloc rebuilt)
 build_std := "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
@@ -151,9 +154,10 @@ build-kernel-riscv-debug:
 
 # === Run in QEMU ===
 
-# Boot x86-64 kernel in QEMU
+# Start the x86-64 kernel in QEMU. No boot of this kernel is recorded.
 run-x86: build-kernel-x86
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     {{qemu_x86}} -machine q35 -cpu max -m 512M -nographic \
         -kernel target/x86_64-unknown-none/release/smallaios-x86_64 \
         -serial stdio -serial file:build/serial.log \
@@ -178,6 +182,7 @@ run-riscv: build-kernel-riscv
 # Start x86-64 QEMU with GDB stub (paused, port 1234)
 debug-x86: build-kernel-x86-debug
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     @echo "Starting QEMU with GDB stub on port 1234 (paused)..."
     @echo "Connect GDB: gdb -x .gdbinit-x86 target/x86_64-unknown-none/debug/smallaios-x86_64"
     @echo "QEMU monitor: telnet localhost 4444"
@@ -190,6 +195,7 @@ debug-x86: build-kernel-x86-debug
 # Boot x86-64 with virtio-net (port 8080 forwarded)
 run-x86-net: build-kernel-x86
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     @echo "Starting QEMU with virtio-net (port 8080 forwarded)..."
     @echo "QEMU monitor: telnet localhost 4444"
     {{qemu_x86}} -machine q35 -cpu max -m 512M -nographic \

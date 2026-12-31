@@ -16,11 +16,10 @@ jobs:
       contents: read
     strategy:
       matrix:
+        # No x86-64 kernel: no boot of it is recorded, so it is not a
+        # release file (docs/local-testing.md, "QEMU Bare-Metal Boot").
+        # CI still builds it.
         include:
-          - target: x86_64-unknown-none
-            package: smallaios-arch-x86_64
-            binary: smallaios-x86_64
-            rustflags: "-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel"
           - target: aarch64-unknown-none
             package: smallaios-arch-aarch64
             binary: smallaios-aarch64
@@ -79,7 +78,7 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p release
-          for arch in x86_64 aarch64 riscv64; do
+          for arch in aarch64 riscv64; do
             bin="artifacts/smallaios-${arch}/smallaios-${arch}"
             if [ -f "$bin" ]; then
               size=$(stat --format=%s "$bin")

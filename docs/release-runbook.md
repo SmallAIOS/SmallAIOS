@@ -73,14 +73,14 @@ git push origin main --follow-tags
 ```
 
 This triggers `.github/workflows/release.yml` which:
-- Builds x86-64, AArch64, RISC-V kernels
+- Builds the AArch64 and RISC-V kernels. The x86-64 kernel is not a release file: no boot of it is recorded
 - Creates a GitHub Release with binary assets
 - Publishes Docker images to GHCR
 
 ## 6. Post-release verification
 
 - [ ] GitHub Release exists with correct version and release notes
-- [ ] Kernel binaries are attached (x86_64, aarch64, riscv64)
+- [ ] Kernel binaries are attached (aarch64, riscv64), and no `smallaios-x86_64`
 - [ ] Docker image is published: `docker pull ghcr.io/smallaios/smallaios:<version>`
 - [ ] The container answers. `--health-check` asks the running server, so start one first:
   ```bash
