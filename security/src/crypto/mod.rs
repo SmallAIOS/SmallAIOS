@@ -30,6 +30,8 @@ mod ecdsa_p256_test_vectors;
 pub mod ed25519;
 pub mod field25519;
 pub mod hybrid;
+#[cfg(test)]
+mod kat;
 pub mod key_manager;
 pub mod mgf1;
 pub mod ml_dsa;

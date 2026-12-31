@@ -1,0 +1,69 @@
+# SHA-256 of each data file, then its cases per group (T) and the cases that cannot run (S).
+# Made by tools/crypto-vectors/convert.py. Do not edit.
+0d442b26bbbe9a22c493b419de189f8b8bd1dd5c75d3ca7a4b0c22615f02ee3b  sha3.txt
+    T sha3-256-aft 151
+    T sha3-256-mct 1
+    T sha3-256-ldt 4
+    T sha3-512-aft 86
+    T sha3-512-mct 1
+    T sha3-512-ldt 4
+    T shake128-aft 174
+    T shake128-mct 1
+    T shake128-vot 512
+    T shake128-fips202-aft 269
+    T shake256-aft 143
+    T shake256-mct 1
+    T shake256-vot 512
+    T shake256-fips202-aft 237
+    S sha3-256-aft 1043 message-is-not-a-whole-number-of-bytes
+    S sha3-512-aft 596 message-is-not-a-whole-number-of-bytes
+    S shake128-aft 1218 message-is-not-a-whole-number-of-bytes
+    S shake256-aft 1005 message-is-not-a-whole-number-of-bytes
+8b4c4b7a58766603a12fa78b31bb0673db9c5848626d5078af9e9c53f011ecf0  ml_kem_768_acvp.txt
+    T keygen 25
+    T fips203-encaps 25
+    T fips203-decaps 10
+    T fips203-dk-check 10
+    T fips203-ek-check 10
+    T tr1-decaps 42
+    T tr1-encaps 25
+    T tr1-ek-check 10
+    T tr1-dk-check 10
+8c50b1b6055970b0b8cf9e885d84166df0bafc86322a02511dcd9cfadcd1f850  ml_kem_768_wycheproof.txt
+    T keygen 100
+    T encaps 265
+    T seed-decaps 201
+    T expanded-decaps 9
+d95c4c69efdc10903e61768e974408ebbd76bb999b5d3cf9b5ebedb42c1e8e7f  ml_dsa_65_acvp.txt
+    T keygen 25
+    T siggen-external 30
+    T siggen-internal 30
+    T siggen-tr1-external 60
+    T siggen-tr1-internal 60
+    T sigver-external 15
+    T sigver-internal 15
+    S siggen-external 30 HashML-DSA-is-not-offered
+    S siggen-internal 30 external-mu-is-not-offered
+    S siggen-tr1-external 60 HashML-DSA-is-not-offered
+    S siggen-tr1-internal 60 external-mu-is-not-offered
+    S sigver-external 15 HashML-DSA-is-not-offered
+    S sigver-internal 15 external-mu-is-not-offered
+96ca2496caf11eea3089ccca11bbc3e2254145cecfc1743e29181ebf485b0643  ml_dsa_65_wycheproof.txt
+    T sign-seed 88
+    T sign-noseed 68
+    T verify 210
+    S sign-seed 17 external-mu-is-not-offered
+    S sign-noseed 10 external-mu-is-not-offered
+de2e0639413ab11e51a54cf131296dd682e246ec217deaaab2ef9266d855db37  curve25519.txt
+    T ed25519-rfc8032 5
+    T ed25519-wycheproof 210
+    T x25519-wycheproof 518
+851a81bb3c876b37d8dc9de042a462e5e4944628dfb6ef651d10293a47e361f1  rsa_pss_wycheproof.txt
+    T 2048-sha256-salt32 108
+    T 2048-sha384-salt48 141
+    T 3072-sha256-salt32 108
+    T 4096-sha256-salt32 108
+    T 4096-sha384-salt48 141
+    T 4096-sha512-salt64 179
+    T misc 3
+    S misc 147 only-SHA-256/384/512-with-the-same-hash-in-MGF1-and-salt-length-equal-to-hash-length

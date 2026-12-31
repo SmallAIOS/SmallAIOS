@@ -347,6 +347,15 @@ test:
 test-all:
     python3 scripts/test_matrix.py --run-all
 
+# Hash 30 GiB for the eight largest NIST vectors, which are too slow for a
+# debug build. All other vectors run in `just test`.
+crypto-large-vectors:
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 {{cargo}} test --release -p smallaios-security --lib -- --ignored --nocapture acvp_sha3_large_data
+
+# Check that the cryptographic test vectors are the converted ones
+crypto-vectors-check:
+    python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+
 # Run one named test group, e.g. `just test-group fs-features`
 test-group group:
     python3 scripts/test_matrix.py --run {{group}}
