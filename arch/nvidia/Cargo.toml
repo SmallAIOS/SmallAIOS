@@ -15,6 +15,9 @@ default = []
 # X1-specific (Falcon ucode, GM20B GR engine, etc.) and remain gated
 # by this flag.
 tegra = ["cc_53"]
+# The Orin's GPU on the bare board (OpenSpec `orin-ga10b-compute-v1`):
+# `src/tegra234`. Used by `smallaios-arch-aarch64` with `orin-gpu`.
+tegra234 = ["smallaios-kernel/orin-gpu"]
 # `tegra-orin` is the container-side (CUDA via NGC L4T) target for the
 # Orin family — Nano Super 8 GB, NX 8 / 16 GB, AGX 32 / 64 GB. It does
 # NOT pull in the X1 bare-metal HAL — the Jetson container path uses
@@ -31,3 +34,7 @@ cc_100 = []   # Blackwell (B200, DGX Spark)
 [dependencies]
 smallaios-kernel = { path = "../../kernel" }
 smallaios-compute = { path = "../../compute" }
+
+# Tests run on a PC and need the PC's allocator.
+[dev-dependencies]
+smallaios-kernel = { path = "../../kernel", features = ["no-global-alloc"] }

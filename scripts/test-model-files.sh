@@ -23,6 +23,8 @@ logs=${3:-model-files-logs}
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+. "$(dirname "$0")/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
 
 # Make the directory entry of a file on a FAT image claim another size.
 cat > "$work/claim.py" <<'PY'
@@ -37,7 +39,7 @@ with open(path, "r+b") as f:
 PY
 
 # boot <name> <memory> <directory, or "none"> [command that changes the image]
-boot() {
+boot_once() {
     local name=$1 memory=$2 from=$3
     shift 3
     local d=$work/$name log=$logs/$name.log
@@ -65,6 +67,8 @@ boot() {
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
+# A boot in which the firmware never got to our image is repeated.
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
 
 fail() { echo "FAIL $1: $2"; touch "$work/failed"; }
 
@@ -167,5 +171,6 @@ PY
 done
 grep -aqE '^\[heap\] Initialized: 1024 MiB' "$logs/large.log" || fail large "the heap is not the 1 GiB it can be"
 
+aavmf_summary || touch "$work/failed"
 [ ! -e "$work/failed" ] || exit 1
 echo "PASS: model files, 12 boots"

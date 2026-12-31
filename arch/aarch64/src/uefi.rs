@@ -269,6 +269,8 @@ const _: () = {
 
 /// `AllocatePages`: wherever there is room.
 pub const ALLOCATE_ANY_PAGES: u32 = 0;
+/// `AllocateMaxAddress`: no byte above the address given.
+pub const ALLOCATE_BELOW: u32 = 1;
 /// `EfiLoaderData`: memory that belongs to the program UEFI started.
 pub const EFI_LOADER_DATA: u32 = 2;
 

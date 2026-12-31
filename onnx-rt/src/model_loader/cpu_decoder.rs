@@ -39,6 +39,13 @@
 //! vocabulary projection for that one position. A prompt costs one row
 //! of logits, not one per token. [`CpuDecoderSession::forward`] still
 //! returns every row, for comparison with reference logits.
+//!
+//! ## Another back end for the weights
+//!
+//! All products with a weight matrix go through one [`MatrixProduct`]. The
+//! session's own works them out here, on the CPU;
+//! [`CpuDecoderSession::through`] takes another one for as long as the caller
+//! likes.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -54,6 +61,8 @@ use super::granite::{
     build_granite_graph_watched, past_key_name, past_value_name, present_key_name,
     present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
+use super::panels::{PanelError, PanelLayout};
+use super::products::MatrixProduct;
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
     TensorView, WeightSource,
@@ -85,6 +94,11 @@ type Weights = Box<dyn WeightSource + Send + Sync>;
 
 /// Per layer: cached keys and values, `None` before the first call.
 type KvCache = Vec<Option<(Tensor, Tensor)>>;
+
+/// The session's own products: on the CPU, from the weights as stored.
+struct CpuProducts {
+    threads: usize,
+}
 
 /// A safetensors decoder model running on the CPU.
 pub struct CpuDecoderSession {
@@ -278,7 +292,69 @@ impl CpuDecoderSession {
     /// compute the output head for the last token only.
     pub fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
         let _work = work_gate::begin().map_err(DecoderError::Refused)?;
-        self.run(tokens, Head::All)
+        self.run(&mut self.cpu(), tokens, Head::All)
+    }
+
+    /// The same model and sequence, with every product with a weight matrix
+    /// worked out by `products` instead of the CPU's own code. If that fails,
+    /// so does the call: the CPU does not step in.
+    pub fn through<'a>(&'a mut self, products: &'a mut dyn MatrixProduct) -> Through<'a> {
+        Through {
+            session: self,
+            products,
+        }
+    }
+
+    /// The weights as they are stored.
+    pub fn weights(&self) -> &dyn WeightSource {
+        self.weights.as_ref()
+    }
+
+    /// The weight matrices that activations are multiplied with, in the order
+    /// in which a token needs them.
+    pub fn projections(&self) -> impl Iterator<Item = &str> {
+        let graph = &self.graph.graph;
+        let nodes = graph.topological_order.iter();
+        nodes
+            .map(|&index| &graph.nodes[index.index()])
+            .filter(|node| node.op_type == "Gemm")
+            .filter_map(|node| node.inputs.get(1).map(String::as_str))
+            .filter(|name| self.external(name).is_some())
+    }
+
+    /// Products for a prompt of so many tokens whose results reach no logit, of the
+    /// prompt or of any later token: two passes with equal logits say nothing about
+    /// them.
+    pub fn products_without_a_logit(&self, prompt: usize) -> usize {
+        let of_token = |token| {
+            let names = self.projections();
+            names
+                .filter(|name| !self.reaches_a_logit(name, token, prompt))
+                .count()
+        };
+        (0..prompt).map(of_token).sum()
+    }
+
+    /// Whether this matrix's product for token `token` of so many can change a logit.
+    /// In the last layer later tokens see only keys and values of the earlier ones.
+    /// And the first token attends to itself alone, whatever its query is.
+    fn reaches_a_logit(&self, name: &str, token: usize, prompt: usize) -> bool {
+        let is_query = name.contains(".q_proj.");
+        let last = format!("model.layers.{}.", self.cache.len().saturating_sub(1));
+        let is_seen = name.contains(".k_proj.") || name.contains(".v_proj.");
+        let is_unseen = name.starts_with(&last) && !is_seen && token + 1 < prompt;
+        !(is_unseen || is_query && token == 0)
+    }
+
+    /// A place for each of [`Self::projections`] in one copy for the GPU.
+    pub fn panel_layout(&self) -> Result<PanelLayout, PanelError> {
+        PanelLayout::new(self.projections(), self.weights())
+    }
+
+    fn cpu(&self) -> CpuProducts {
+        CpuProducts {
+            threads: self.threads,
+        }
     }
 
     /// Refuse input the graph cannot take when it starts at `start`
@@ -301,9 +377,14 @@ impl CpuDecoderSession {
 
     /// Check `tokens`, run the graph and, only if all of it succeeded,
     /// advance the cache. Returns the rows of logits that `head` asks for.
-    fn run(&mut self, tokens: &[u32], head: Head) -> Result<Vec<f32>, DecoderError> {
+    fn run(
+        &mut self,
+        products: &mut dyn MatrixProduct,
+        tokens: &[u32],
+        head: Head,
+    ) -> Result<Vec<f32>, DecoderError> {
         self.check_tokens(self.position, tokens)?;
-        let (logits, next_cache) = self.walk(tokens, head)?;
+        let (logits, next_cache) = self.walk(products, tokens, head)?;
         let rows = match head {
             Head::All => tokens.len(),
             Head::Last => 1,
@@ -337,7 +418,12 @@ impl CpuDecoderSession {
     /// With [`Head::None`] the walk ends there, with empty logits.
     ///
     /// Each activation is dropped once its last consumer has run.
-    fn walk(&self, tokens: &[u32], head: Head) -> Result<(Tensor, KvCache), DecoderError> {
+    fn walk(
+        &self,
+        products: &mut dyn MatrixProduct,
+        tokens: &[u32],
+        head: Head,
+    ) -> Result<(Tensor, KvCache), DecoderError> {
         let work = work_gate::join().map_err(DecoderError::Stopped)?;
         let graph = &self.graph.graph;
         // Position in the walk of the last node to read each tensor.
@@ -362,6 +448,7 @@ impl CpuDecoderSession {
 
         for (step, &index) in graph.topological_order.iter().enumerate() {
             work.boundary().map_err(DecoderError::Stopped)?;
+            products.between()?;
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
@@ -389,7 +476,13 @@ impl CpuDecoderSession {
                 let last = last_position(hidden).map_err(failed)?;
                 values.insert(name.clone(), last);
             }
-            let outputs = self.run_node(node, &values).map_err(failed)?;
+            let outputs = self
+                .run_node(products, node, &values)
+                .map_err(|error| match error {
+                    DecoderError::Backend(e) => failed(e),
+                    // From the work gate, which `products` may ask as well.
+                    other => other,
+                })?;
             for name in &node.inputs {
                 let name = name.as_str();
                 if last_use.get(name) == Some(&step)
@@ -441,28 +534,36 @@ impl CpuDecoderSession {
 
     fn run_node(
         &self,
+        products: &mut dyn MatrixProduct,
+        node: &ExecutionNode,
+        values: &BTreeMap<String, Tensor>,
+    ) -> Result<Vec<Tensor>, DecoderError> {
+        if node.op_type == "Gemm" {
+            if let Some(weight) = self.external(&node.inputs[1]) {
+                let x = self
+                    .owned_input(&node.inputs[0], values)
+                    .ok_or_else(|| DecoderError::Backend("missing input".to_string()))?;
+                return linear(products, &node.inputs[1], x, &weight).map(|t| vec![t]);
+            }
+        }
+        self.run_other_node(node, values)
+            .map_err(DecoderError::Backend)
+    }
+
+    /// Any operator but the product with a mapped weight.
+    fn run_other_node(
+        &self,
         node: &ExecutionNode,
         values: &BTreeMap<String, Tensor>,
     ) -> Result<Vec<Tensor>, String> {
-        // Operators that read a mapped weight.
-        match node.op_type.as_str() {
-            "Gather" => {
-                if let Some(table) = self.external(&node.inputs[0]) {
-                    let ids = self
-                        .owned_input(&node.inputs[1], values)
-                        .ok_or("missing indices")?;
-                    return gather_rows(&table, ids).map(|t| vec![t]);
-                }
+        // The other operator that reads a mapped weight.
+        if node.op_type == "Gather" {
+            if let Some(table) = self.external(&node.inputs[0]) {
+                let ids = self
+                    .owned_input(&node.inputs[1], values)
+                    .ok_or("missing indices")?;
+                return gather_rows(&table, ids).map(|t| vec![t]);
             }
-            "Gemm" => {
-                if let Some(weight) = self.external(&node.inputs[1]) {
-                    let x = self
-                        .owned_input(&node.inputs[0], values)
-                        .ok_or("missing input")?;
-                    return linear(x, &weight, self.threads).map(|t| vec![t]);
-                }
-            }
-            _ => {}
         }
 
         // Everything else: the ordinary CPU operator. An input that
@@ -496,10 +597,13 @@ impl CpuDecoderSession {
         }
         self.weights.tensor_view(name)
     }
-}
 
-impl DecoderStep for CpuDecoderSession {
-    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+    /// [`DecoderStep::prefill`] with these products.
+    fn prefill_with(
+        &mut self,
+        products: &mut dyn MatrixProduct,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, DecoderError> {
         // Checked as the start of a sequence, before the old one is
         // dropped: input that is refused leaves the session as it was.
         self.check_tokens(0, tokens)?;
@@ -507,23 +611,38 @@ impl DecoderStep for CpuDecoderSession {
         self.reset();
         let (first, last) = pieces(tokens, self.prefill_chunk);
         for chunk in first {
-            if let Err(e) = self.run(chunk, Head::None) {
+            if let Err(e) = self.run(products, chunk, Head::None) {
                 self.reset();
                 return Err(e);
             }
         }
-        let logits = self.run(last, Head::Last);
+        let logits = self.run(products, last, Head::Last);
         if logits.is_err() {
             self.reset();
         }
         logits
     }
 
-    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+    /// [`DecoderStep::step`] with these products.
+    fn step_with(
+        &mut self,
+        products: &mut dyn MatrixProduct,
+        token: u32,
+    ) -> Result<Vec<f32>, DecoderError> {
         if self.position == 0 {
             return Err(DecoderError::EmptyPrompt);
         }
-        self.run(&[token], Head::Last)
+        self.run(products, &[token], Head::Last)
+    }
+}
+
+impl DecoderStep for CpuDecoderSession {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.prefill_with(&mut self.cpu(), tokens)
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+        self.step_with(&mut self.cpu(), token)
     }
 
     fn reset(&mut self) {
@@ -531,6 +650,27 @@ impl DecoderStep for CpuDecoderSession {
         for slot in &mut self.cache {
             *slot = None;
         }
+    }
+}
+
+/// A session whose products another back end works out: see
+/// [`CpuDecoderSession::through`].
+pub struct Through<'a> {
+    session: &'a mut CpuDecoderSession,
+    products: &'a mut dyn MatrixProduct,
+}
+
+impl DecoderStep for Through<'_> {
+    fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
+        self.session.prefill_with(self.products, tokens)
+    }
+
+    fn step(&mut self, token: u32) -> Result<Vec<f32>, DecoderError> {
+        self.session.step_with(self.products, token)
+    }
+
+    fn reset(&mut self) {
+        self.session.reset();
     }
 }
 
@@ -663,12 +803,12 @@ fn gather_rows(table: &TensorView<'_>, ids: &Tensor) -> Result<Tensor, String> {
 
 /// Computes the outputs of `count` weight rows from the first one on, for every
 /// input row, into a buffer laid out `[input row][weight row]`.
-type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
+pub(super) type Fill<'a> = dyn Fn(usize, usize, &mut [f32]) + Sync + 'a;
 
 /// Split the weight rows across threads; each fills a private buffer that is
 /// then interleaved back into row order.
 #[cfg(feature = "std")]
-fn fill_in_parallel(
+pub(super) fn fill_in_parallel(
     out: &mut [f32],
     rows: usize,
     out_width: usize,
@@ -703,7 +843,7 @@ fn fill_in_parallel(
 
 /// One core only, until there are others to hand rows to.
 #[cfg(not(feature = "std"))]
-fn fill_in_parallel(
+pub(super) fn fill_in_parallel(
     out: &mut [f32],
     _rows: usize,
     out_width: usize,
@@ -713,24 +853,68 @@ fn fill_in_parallel(
     fill(0, out_width, out);
 }
 
+impl MatrixProduct for CpuProducts {
+    /// Each output is the dot product of one input row with one contiguous
+    /// weight row, so the weight is read in place with no packing or
+    /// transposition.
+    fn multiply(
+        &mut self,
+        _name: &str,
+        weight: &TensorView<'_>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), DecoderError> {
+        let bf16 = is_bf16(weight).map_err(DecoderError::Backend)?;
+        let (out_width, in_width) = (weight.shape[0] as usize, weight.shape[1] as usize);
+        let rows = input.len() / in_width;
+
+        // Fills `chunk`, the outputs for weight rows `first..` of every
+        // input row laid out `[row][weight row - first]`.
+        let fill = |first: usize, count: usize, chunk: &mut [f32]| {
+            // One weight row for all input rows, so that a prompt fetches the
+            // weights from memory once and not once for each token.
+            let length = in_width * if bf16 { 2 } else { 4 };
+            for o in 0..count {
+                let weights = &weight.data[(first + o) * length..][..length];
+                for (r, x_row) in input.chunks_exact(in_width).enumerate() {
+                    chunk[r * count + o] = dot(x_row, weights, bf16);
+                }
+            }
+        };
+
+        let workers = self.threads.min(out_width).max(1);
+        if workers == 1 || rows * out_width * in_width < PARALLEL_THRESHOLD {
+            fill(0, out_width, output);
+        } else {
+            fill_in_parallel(output, rows, out_width, workers, &fill);
+        }
+        Ok(())
+    }
+}
+
 /// `y = x · Wᵀ` with `W` stored `[out, in]`, as HuggingFace stores
-/// linear layers. Each output is the dot product of one input row with
-/// one contiguous weight row, so the weight is read in place with no
-/// packing or transposition. Leading dimensions of `x` are kept.
-fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor, String> {
-    let bf16 = is_bf16(weight)?;
+/// linear layers, worked out by `products`. Checks the sizes that a
+/// [`MatrixProduct`] may rely on. Leading dimensions of `x` are kept.
+fn linear(
+    products: &mut dyn MatrixProduct,
+    name: &str,
+    x: &Tensor,
+    weight: &TensorView<'_>,
+) -> Result<Tensor, DecoderError> {
+    let wrong = |why: String| Err(DecoderError::Backend(why));
+    let bf16 = is_bf16(weight).map_err(DecoderError::Backend)?;
     let [out_width, in_width] = weight.shape else {
-        return Err("projection weight must be rank 2".to_string());
+        return wrong("projection weight must be rank 2".to_string());
     };
     let (out_width, in_width) = (*out_width as usize, *in_width as usize);
     if in_width == 0 || !extent_matches(weight, bf16, out_width, in_width) {
-        return Err("projection weight data does not match its shape".to_string());
+        return wrong("projection weight data does not match its shape".to_string());
     }
     if x.data_type != DataType::Float {
-        return Err(format!("input is {}, expected float", x.data_type.name()));
+        return wrong(format!("input is {}, expected float", x.data_type.name()));
     }
     if x.shape.dims.last().copied() != Some(in_width as i64) {
-        return Err(format!(
+        return wrong(format!(
             "input shape {:?} does not end in the weight's input width {in_width}",
             x.shape.dims
         ));
@@ -743,26 +927,7 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
     let rows = input.len() / in_width;
     let mut out = vec![0.0f32; rows * out_width];
 
-    // Fills `chunk`, the outputs for weight rows `first..` of every
-    // input row laid out `[row][weight row - first]`.
-    let fill = |first: usize, count: usize, chunk: &mut [f32]| {
-        // One weight row for all input rows, so that a prompt fetches the
-        // weights from memory once and not once for each token.
-        let length = in_width * if bf16 { 2 } else { 4 };
-        for o in 0..count {
-            let weights = &weight.data[(first + o) * length..][..length];
-            for (r, x_row) in input.chunks_exact(in_width).enumerate() {
-                chunk[r * count + o] = dot(x_row, weights, bf16);
-            }
-        }
-    };
-
-    let workers = threads.min(out_width).max(1);
-    if workers == 1 || rows * out_width * in_width < PARALLEL_THRESHOLD {
-        fill(0, out_width, &mut out);
-    } else {
-        fill_in_parallel(&mut out, rows, out_width, workers, &fill);
-    }
+    products.multiply(name, weight, &input, &mut out)?;
 
     let mut dims = x.shape.dims.clone();
     *dims.last_mut().expect("checked non-empty above") = out_width as i64;
@@ -772,6 +937,8 @@ fn linear(x: &Tensor, weight: &TensorView<'_>, threads: usize) -> Result<Tensor,
 #[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::granite::tests::{fixture, fixture_dir};
+    use super::super::panels::{HostKernel, Launch, Launcher, PanelProducts};
+    use super::super::products::Checked;
     use super::*;
     use crate::llm::json::Json;
     use crate::llm::{
@@ -781,6 +948,10 @@ mod tests {
 
     fn session() -> CpuDecoderSession {
         CpuDecoderSession::open(fixture_dir()).unwrap()
+    }
+
+    fn on_cpu(x: &Tensor, w: &TensorView<'_>, threads: usize) -> Result<Tensor, DecoderError> {
+        linear(&mut CpuProducts { threads }, "w", x, w)
     }
 
     fn reference() -> Json {
@@ -1092,9 +1263,9 @@ mod tests {
         let vocab = s.vocab_size();
 
         // What the graph produces: one row of logits, not one per token.
-        let (all, _) = s.walk(&tokens, Head::All).unwrap();
+        let (all, _) = s.walk(&mut s.cpu(), &tokens, Head::All).unwrap();
         assert_eq!(all.shape.dims, vec![1, tokens.len() as i64, vocab as i64]);
-        let (last, cache) = s.walk(&tokens, Head::Last).unwrap();
+        let (last, cache) = s.walk(&mut s.cpu(), &tokens, Head::Last).unwrap();
         assert_eq!(last.shape.dims, vec![1, 1, vocab as i64]);
         assert_eq!(last.raw_data.len(), vocab * 4);
         // The cache still covers every position.
@@ -1132,7 +1303,7 @@ mod tests {
     fn walk_does_not_touch_the_session() {
         // Only `run` commits what a walk produced.
         let s = session();
-        s.walk(&[3, 4, 5], Head::Last).unwrap();
+        s.walk(&mut s.cpu(), &[3, 4, 5], Head::Last).unwrap();
         assert_eq!(s.position(), 0);
         assert!(s.cache.iter().all(Option::is_none));
     }
@@ -1161,7 +1332,8 @@ mod tests {
                 shape: &shape,
                 data: &full[..len],
             };
-            assert!(linear(&input, &view, 1).unwrap_err().contains("shape"));
+            let error = on_cpu(&input, &view, 1).unwrap_err();
+            assert!(matches!(error, DecoderError::Backend(why) if why.contains("shape")));
             assert!(gather_rows(&view, &ids).unwrap_err().contains("shape"));
         }
     }
@@ -1306,7 +1478,7 @@ mod tests {
                 data,
             };
             for threads in [1, 3, 16] {
-                let out = linear(&input, &view, threads).unwrap();
+                let out = on_cpu(&input, &view, threads).unwrap();
                 assert_eq!(out.shape.dims, vec![1, 3, 7]);
                 let got: Vec<f32> = out
                     .raw_data
@@ -1323,7 +1495,7 @@ mod tests {
             shape: &shape,
             data: &f32_bytes,
         };
-        assert!(linear(&narrow, &view, 1).is_err());
+        assert!(on_cpu(&narrow, &view, 1).is_err());
     }
 
     #[test]
@@ -1345,8 +1517,8 @@ mod tests {
         };
         let input = float_tensor(vec![rows as i64, in_w as i64], &x);
         assert!(rows * out_w * in_w >= PARALLEL_THRESHOLD);
-        let serial = linear(&input, &view, 1).unwrap();
-        let parallel = linear(&input, &view, 5).unwrap();
+        let serial = on_cpu(&input, &view, 1).unwrap();
+        let parallel = on_cpu(&input, &view, 5).unwrap();
         assert_eq!(serial, parallel);
     }
 
@@ -1419,5 +1591,182 @@ mod tests {
             chat.get("generated_text").unwrap().as_str().unwrap()
         );
         assert_eq!(output.finish_reason, FinishReason::MaxTokens);
+    }
+
+    /// The tiny model's weights in panels.
+    fn panels(s: &CpuDecoderSession) -> (PanelLayout, Vec<u8>) {
+        let layout = s.panel_layout().unwrap();
+        let mut copy = vec![0xa5; layout.bytes()];
+        layout.fill(s.weights(), &mut copy, &mut || true).unwrap();
+        layout.check(s.weights(), &copy, &mut || true).unwrap();
+        (layout, copy)
+    }
+
+    #[test]
+    fn every_product_goes_through_the_other_back_end() {
+        let reference = reference();
+        let chat = reference.get("chat").unwrap();
+        let prompt = ids(chat.get("prompt_ids").unwrap());
+        let expected = ids(chat.get("generated_ids").unwrap());
+
+        let mut cpu = session();
+        let names: Vec<_> = cpu.projections().map(str::to_string).collect();
+        // In this model the two ways into the MLP are apart.
+        assert_eq!(names.len(), 2 * 7 + 1);
+        assert_eq!(names[14], "model.embed_tokens.weight");
+        let (layout, copy) = panels(&cpu);
+        assert_eq!(layout.matrices(), names.len());
+
+        let mut session = session().with_prefill_chunk(5);
+        let mut products = Checked::new(
+            PanelProducts::new(&layout, HostKernel::new(&copy, 2)),
+            || Ok(()),
+        );
+        let mut through = session.through(&mut products);
+        let mut logits = through.prefill(&prompt).unwrap();
+        let mut on_cpu = cpu.prefill(&prompt).unwrap();
+        for &token in &expected {
+            assert!(max_abs_diff(&logits, &on_cpu) < 1e-4);
+            let best = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+            assert_eq!(best, Some(token as usize));
+            logits = through.step(token).unwrap();
+            on_cpu = cpu.step(token).unwrap();
+        }
+        // The head once for the prompt, and once for each step.
+        let vectors = prompt.len() * 14 + 1 + expected.len() * 15;
+        assert_eq!((products.count, products.equal), (vectors, vectors));
+        // The session's own products are as before.
+        assert_eq!(session.position(), cpu.position());
+        assert_eq!(session.step(3).unwrap().len(), session.vocab_size());
+    }
+
+    /// One result of this matrix is wrong for this vector.
+    struct Off<'a>(&'a str, usize);
+
+    impl MatrixProduct for Off<'_> {
+        fn multiply(
+            &mut self,
+            name: &str,
+            weight: &TensorView<'_>,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), DecoderError> {
+            CpuProducts { threads: 1 }.multiply(name, weight, input, output)?;
+            if name == self.0 {
+                output[self.1 * weight.shape[0] as usize] += 1.0;
+            }
+            Ok(())
+        }
+    }
+
+    /// Two passes with the same logits do not vouch for every product, and exactly
+    /// these are the ones.
+    #[test]
+    fn only_these_products_reach_no_logit() {
+        let mut session = session();
+        let names: Vec<_> = session.projections().map(str::to_string).collect();
+        let prompt = [3, 9, 27, 17];
+        let good = session.prefill(&prompt).unwrap();
+        let mut unseen = 0;
+        for name in &names[..14] {
+            for token in 0..prompt.len() {
+                let mut off = Off(name, token);
+                let logits = session.through(&mut off).prefill(&prompt).unwrap();
+                let reaches = session.reaches_a_logit(name, token, prompt.len());
+                assert_eq!(logits != good, reaches, "{name}, token {token}");
+                unseen += usize::from(!reaches);
+            }
+        }
+        // Five matrices of the last layer for three tokens, and one more query.
+        assert_eq!(unseen, 16);
+        assert_eq!(session.products_without_a_logit(prompt.len()), unseen);
+    }
+
+    /// Fails at product `at`, with this error.
+    struct Failing(usize, DecoderError);
+
+    impl MatrixProduct for Failing {
+        fn multiply(
+            &mut self,
+            name: &str,
+            weight: &TensorView<'_>,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), DecoderError> {
+            if self.0 == 0 {
+                return Err(self.1.clone());
+            }
+            self.0 -= 1;
+            CpuProducts { threads: 1 }.multiply(name, weight, input, output)
+        }
+    }
+
+    /// Counts operators, and stops before the last of so many.
+    struct Watching<'a> {
+        operators: &'a mut usize,
+        last: usize,
+    }
+
+    impl Launcher for Watching<'_> {
+        fn launch(&mut self, _: Launch, _: &[f32], y: &mut [f32]) -> Result<(), DecoderError> {
+            y.fill(1.0);
+            Ok(())
+        }
+
+        fn between(&mut self) -> Result<(), DecoderError> {
+            *self.operators += 1;
+            if *self.operators == self.last {
+                return Err(DecoderError::Stopped(work_gate::Reason::TooHot));
+            }
+            Ok(())
+        }
+    }
+
+    /// Also while the CPU works, a back end has its turn: before every operator,
+    /// through all layers of the boundary. It can end the answer there.
+    #[test]
+    fn a_back_end_is_asked_between_the_operators() {
+        let mut s = session();
+        let (layout, _) = panels(&s);
+        let operators = s.graph.graph.nodes.len();
+        assert!(operators > 2 * 15, "{operators}");
+        let stopped = DecoderError::Stopped(work_gate::Reason::TooHot);
+        for (last, wanted) in [(0, Ok(())), (1, Err(stopped.clone())), (20, Err(stopped))] {
+            let mut asked = 0;
+            s.prefill(&[4]).unwrap();
+            let watching = Watching {
+                operators: &mut asked,
+                last,
+            };
+            let mut products = PanelProducts::new(&layout, watching);
+            assert_eq!(s.through(&mut products).step(3).map(|_| ()), wanted);
+            let done = products.products;
+            match last {
+                0 => assert_eq!((asked, done), (operators, 15)),
+                1 => assert_eq!(done, 0),
+                _ => assert!(asked == 20 && done < 15),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_product_ends_the_call_and_the_cpu_does_not_step_in() {
+        let stopped = DecoderError::Stopped(work_gate::Reason::TooHot);
+        for at in [0, 6, 14] {
+            let mut s = session();
+            s.prefill(&[3, 4]).unwrap();
+            let mut failing = Failing(at, stopped.clone());
+            assert_eq!(s.through(&mut failing).step(5), Err(stopped.clone()));
+            // As every failed step: the cache is as it was.
+            assert_eq!(s.position(), 2);
+            let mut failing = Failing(at, DecoderError::Backend("no mark".to_string()));
+            let error = s.through(&mut failing).prefill(&[3, 4]);
+            assert!(
+                matches!(&error, Err(DecoderError::Backend(why))
+                    if why.contains("no mark") && why.contains("Gemm")),
+                "{error:?}"
+            );
+            assert_eq!(s.position(), 0);
+        }
     }
 }

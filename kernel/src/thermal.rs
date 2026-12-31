@@ -194,6 +194,9 @@ pub struct Monitor {
     known_at: u64,
     critical: u32,
     action: Action,
+    /// The GPU may have power: see [`Monitor::gpu_was_asked_for`].
+    #[cfg(feature = "orin-gpu")]
+    gpu: bool,
 }
 
 impl Monitor {
@@ -207,7 +210,17 @@ impl Monitor {
             known_at: now,
             critical: 0,
             action: Action::RefuseNew(Reason::TemperatureUnknown),
+            #[cfg(feature = "orin-gpu")]
+            gpu: false,
         }
+    }
+
+    /// Somebody asked for the GPU's power, whatever the answer. Nothing here
+    /// switches it off again, so from now on a temperature that stays unknown
+    /// switches the board off, also if it was cool before.
+    #[cfg(feature = "orin-gpu")]
+    pub fn gpu_was_asked_for(&mut self) {
+        self.gpu = true;
     }
 
     /// Take one answer from the sensor and say what to do.
@@ -242,6 +255,13 @@ impl Monitor {
             &self.limits,
             self.second,
         );
+        #[cfg(feature = "orin-gpu")]
+        let fresh = match fresh {
+            Action::StopWork(reason @ Reason::TemperatureUnknown) if self.gpu => {
+                Action::PowerOff(reason)
+            }
+            other => other,
+        };
         let cool = known.is_some_and(|t| t < self.limits.resume) && rotation != Rotation::Stopped;
         let final_word = matches!(self.action, Action::PowerOff(_));
         if (cool && !final_word) || fresh.severity() >= self.action.severity() {
@@ -670,6 +690,42 @@ mod tests {
                 .iter()
                 .all(|a| *a == RefuseNew(TemperatureUnknown)));
             assert_eq!(actions[30], PowerOff(TemperatureUnknown));
+        }
+    }
+
+    #[cfg(feature = "orin-gpu")]
+    #[test]
+    fn losing_the_sensor_with_the_gpu_on_switches_off() {
+        for start in [0, u64::MAX - 10 * S] {
+            for rotation in [NotChecked, Turning] {
+                let mut monitor = Monitor::new(L, S, start);
+                let mut look = |answer, t: u64, gpu| {
+                    if gpu {
+                        monitor.gpu_was_asked_for();
+                    }
+                    monitor.observe(answer, rotation, start.wrapping_add(t))
+                };
+                assert_eq!(look(Ok(40_000), 0, false), Normal);
+                // Asked for while the sensor is lost already: the time counts
+                // from the last reading.
+                assert_eq!(look(Err(Timeout), 2 * S, true), Normal);
+                for t in [3 * S, 30 * S - 1] {
+                    let action = look(Err(Timeout), t, false);
+                    assert_eq!(action, RefuseNew(TemperatureUnknown));
+                }
+                let action = look(Err(Timeout), 30 * S, false);
+                assert_eq!(action, PowerOff(TemperatureUnknown));
+            }
+        }
+        // With a temperature nothing is different.
+        let mut monitor = Monitor::new(L, S, 0);
+        monitor.gpu_was_asked_for();
+        for (t, expected) in [
+            (40_000, Normal),
+            (85_000, RefuseNew(TooHot)),
+            (95_000, StopWork(TooHot)),
+        ] {
+            assert_eq!(monitor.observe(Ok(t), Turning, 100 * S), expected);
         }
     }
 
