@@ -3,7 +3,7 @@
 This change closes three structural gaps in SmallAIOS verification + security evidence required for DO-178C DAL A traceability:
 1. Lean 4 proofs not type-checked in CI ("aspirational" rot).
 2. TLA+ corpus missing capability delegation monotonicity + scheduler state-machine fairness; zero SMT coverage.
-3. Threat model documented but unexercised — no syscall ABI fuzzer, no PQC NIST KAT, no adversarial test corpus.
+3. Threat model documented but unexercised — no syscall ABI fuzzer, no adversarial test corpus.
 
 The phased structure follows: each phase produces evidence the next builds on. Phase 1 adds the verification scaffolding; Phase 2 adds adversarial coverage of crypto + ABI; Phase 3 unifies it into a red-team gate.
 
@@ -69,9 +69,9 @@ The `formal-smt` feature is opt-in and never enabled by default, so the `std`-pu
 
 ---
 
-## Phase 2: Fuzzing expansion + crypto KAT — design decisions
+## Phase 2: Fuzzing expansion + side-channel guardrails — design decisions
 
-Phase 1 ships verification scaffolding. Two adversarial gaps remain: the **~65-syscall ABI surface** has no fuzzer, and PQC primitives (ML-KEM-768, ML-DSA-65) lack NIST KAT vectors and a differential check. Phase 2 closes both and adds a side-channel guardrail track. Effort: ~3 weeks.
+Phase 1 ships verification scaffolding. The **~65-syscall ABI surface** has no fuzzer. Phase 2 closes this gap and adds a side-channel guardrail track. The official vectors and the differential check of ML-KEM-768 and ML-DSA-65 moved to `pqc-fips-conformance-v1`. Effort: ~3 weeks.
 
 ### D2.1 Syscall ABI fuzzer
 
@@ -79,15 +79,9 @@ Phase 1 ships verification scaffolding. Two adversarial gaps remain: the **~65-s
 
 Per-syscall `Arbitrary` impls cover malformed length prefixes (zero, `usize::MAX`, off-by-one), alignment violations, forged capability handles (random `u64`, expired generation, wrong-type tag), and resource exhaustion (`sys_tensor_alloc(usize::MAX)`, IPC depth 1024). Pass criteria: no panics; `MockKernel` invariants hold; out-of-range numbers return `Err(ENOSYS)`. Lifetime: 60 s PR CI, 1 h nightly; corpus seeded from `kernel/tests/syscall_*.rs`.
 
-### D2.2 PQC differential fuzz
+### D2.2 and D2.3 PQC differential tests and vectors (moved)
 
-`fuzz/fuzz_targets/fuzz_pqc_mlkem768.rs` and `fuzz_pqc_mldsa65.rs` against **`pqcrypto-kyber = "0.8"`** and **`pqcrypto-dilithium = "0.5"`** as `fuzz/` dev-deps. Rationale: pure-Rust bindings to the official PQClean C reference, already used by rustls-post-quantum and rage; avoids adding `bindgen` + C toolchain.
-
-Equivalence: bit-for-bit on **deterministic** API — both algorithms expose `derand_keypair`, `derand_encapsulate`, `derand_sign`; same seeds → byte-equal outputs. Non-deterministic API uses **functional equivalence** (own encapsulate → ref decapsulate, and reverse). Divergence panics with hex-dumped seeds.
-
-### D2.3 KAT vector ingestion
-
-`security/tests/kat_mlkem768.rs` and `kat_mldsa65.rs`, gated by a new `pqc-kat` feature. Source: NIST `.rsp` files from FIPS 203 / 204 reference packages, vendored under `security/tests/kat-vectors/` (≤ 4 MiB) so CI is hermetic. Pinning: `SHA256SUMS` lockfile; `scripts/refresh-pqc-kats.sh` downloads from canonical NIST URLs and updates the lockfile; mismatched digests abort setup. Parser: ~100 LOC `kat_parser.rs` (line-oriented `KEY = HEX`). CI gate: new **blocking** `pqc-kat-verify` job.
+Moved to `pqc-fips-conformance-v1`, decisions D3 and D7. `pqcrypto-kyber` and `pqcrypto-dilithium` are out as oracles: they are bindings to C code, which `docs/crypto-validation.md` bans, and implement the drafts from before FIPS 203 and FIPS 204.
 
 ### D2.4 Side-channel scope
 
@@ -99,12 +93,10 @@ Stretch (advisory CI): `dudect-rs` tests, weekly `pqc-timing-leak` cron on `self
 
 | Risk | Mitigation |
 |------|-----------|
-| `pqcrypto-kyber` has a bug we duplicate | Cross-check vs NIST KAT — three independent oracles |
-| KAT files exceed repo size | `zstd -19`; uncompressed ≈ 3.2 MiB |
 | `MockKernel` drift masks real bugs | Phase 3 Kani on real `dispatch()`; Phase 2 fuzzer is coverage, not oracle |
 | `dudect` flakes on shared CI | Dedicated `self-hosted-isolated` runner; weekly cadence absorbs noise |
 
-Open questions: (1) vendor `.rsp` vs Git submodule? *Lean: vendor.* (2) Fuzz `verified-boot` syscalls? *Lean: no — measurement-log writes are idempotent.* (3) Use `arbitrary-derive`? *Lean: yes.*
+Open questions: (1) Fuzz `verified-boot` syscalls? *Lean: no — measurement-log writes are idempotent.* (2) Use `arbitrary-derive`? *Lean: yes.*
 
 ---
 

@@ -30,7 +30,8 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
   - Result: `fuzz/oracles`, a workspace of its own below `fuzz`, so that its `Cargo.lock` can be checked in and the other fuzz targets do not build these libraries. libcrux 0.0.13, ml-kem 0.3.8, ml-dsa 0.1.3, ed25519-dalek, x25519-dalek, p256, rsa. All agree, also with three seeds and ten times the inputs. Eight broken copies of the crate (one or two per primitive) are all reported with their input; the first run missed a broken RSA-PSS, which led to another case. `Cargo.lock` of the product has none of the libraries, and CI checks that. `cargo deny check bans licenses sources` accepts them
 - [x] 4.3 (old 2.12) Test the TLS client with `require_pqc = true` against an independent TLS 1.3 server that supports X25519MLKEM768, run as a separate program in CI; verify that the handshake completes and data is exchanged
   - Result: `scripts/tls_interop.sh`: server of the Go 1.24.11 library that accepts only `X25519MLKEM768`, data in both directions, in CI. By hand also with OpenSSL 3.5.5 (`s_server`, container image), which reports "Peer Temp Key: X25519MLKEM768". CI does not use OpenSSL, because Ubuntu 24.04 has 3.0
-- [ ] 4.4 (old 1.6, first part) Update `formal-proving-and-redteam-v1` with the `openspec-update-change` skill: its vectors and oracles (tasks 2.2 and 2.3) move here; verify with `openspec validate --strict` and note any error that existed before
+- [x] 4.4 (old 1.6, first part) Update `formal-proving-and-redteam-v1` with the `openspec-update-change` skill: its vectors and oracles (tasks 2.2 and 2.3) move here; verify with `openspec validate --strict` and note any error that existed before
+  - Result: proposal, design, tasks and two spec deltas changed; valid with `--strict`. Two notes existed before: its deltas for `12-safety-critical` and `13-formal-verification` modify specs that do not exist, so it cannot be archived as it is
 
 ## 5. Documents
 

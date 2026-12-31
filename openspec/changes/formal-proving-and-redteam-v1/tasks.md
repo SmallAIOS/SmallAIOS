@@ -55,7 +55,7 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 
 ---
 
-## Phase 2: Fuzzing expansion + crypto KAT (~3 weeks)
+## Phase 2: Fuzzing expansion + side-channel guardrails (~3 weeks)
 
 ### 2.1 Syscall ABI fuzzer
 
@@ -69,28 +69,9 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 - [ ] 2.1.8 Add to `.github/workflows/ci.yml` fuzz matrix: 60 s PR CI, 1 h nightly cron
 - [ ] 2.1.9 Document harness + `MockKernel` limitations in `fuzz/README.md`
 
-### 2.2 PQC differential fuzz
+### 2.2 and 2.3 PQC differential tests and NIST vectors (moved)
 
-- [ ] 2.2.1 Add `pqcrypto-kyber = "0.8"` and `pqcrypto-dilithium = "0.5"` to `fuzz/Cargo.toml` `[dev-dependencies]`
-- [ ] 2.2.2 Create `fuzz/fuzz_targets/fuzz_pqc_mlkem768.rs` — seeded keygen + encapsulate; assert bit-for-bit `ct` + `ss` equality vs `pqcrypto-kyber`
-- [ ] 2.2.3 Round-trip path: own-impl encapsulate → ref decapsulate, and reverse; assert shared secrets match
-- [ ] 2.2.4 Create `fuzz/fuzz_targets/fuzz_pqc_mldsa65.rs` — seeded keygen + sign; assert byte-equal signatures vs `pqcrypto-dilithium` derand path
-- [ ] 2.2.5 Cross-verify: own-impl sign → ref verify, ref sign → own-impl verify
-- [ ] 2.2.6 Surface failures with hex-dumped seeds, `pk`, `sk`, message, expected/actual output
-- [ ] 2.2.7 Coverage target: every path in `security/src/crypto/{mlkem768,mldsa65}.rs` reached within 2^16 iterations; archive `cargo-fuzz coverage` HTML as a nightly CI artifact
-- [ ] 2.2.8 Document differential model in `docs/pqc-differential-fuzz.md`
-
-### 2.3 NIST KAT vectors
-
-- [ ] 2.3.1 Add `pqc-kat` feature to `security/Cargo.toml` (test-only)
-- [ ] 2.3.2 Vendor `.rsp` files from FIPS 203 / 204 reference packages under `security/tests/kat-vectors/{mlkem768,mldsa65}/`
-- [ ] 2.3.3 Add `security/tests/kat-vectors/SHA256SUMS`; harness rejects mismatched digests at setup
-- [ ] 2.3.4 Add `scripts/refresh-pqc-kats.sh` — downloads from canonical NIST URLs, updates `SHA256SUMS`, requires manual review before commit
-- [ ] 2.3.5 Implement shared `security/tests/kat_parser.rs` — `KEY = HEX` parser yielding `Iterator<Item = KatVector>`
-- [ ] 2.3.6 Implement `security/tests/kat_mlkem768.rs` — drive `keypair_from_seed`, `encapsulate_derand`, `decapsulate`; assert byte-exact `pk`, `sk`, `ct`, `ss`
-- [ ] 2.3.7 Implement `security/tests/kat_mldsa65.rs` — drive `keypair_from_seed`, `sign_derand`, `verify`; assert byte-exact `pk`, `sk`, `sig`
-- [ ] 2.3.8 Add CI job `pqc-kat-verify` (`cargo test -p smallaios-security --features pqc-kat`); **required check** on `develop` and `main`
-- [ ] 2.3.9 Document harness, refresh procedure, version pinning in `docs/pqc-kat.md`
+Moved to `pqc-fips-conformance-v1` (its tasks 1.1 to 4.2) on 2026-12-30: official ACVP and Wycheproof vectors, and comparison with libcrux and RustCrypto. The `pqcrypto-*` crates planned here are out: they wrap C code and implement the drafts from before FIPS 203 and FIPS 204. The two coverage-guided fuzz targets with a coverage report are not planned any more; the comparison runs on random and damaged inputs instead.
 
 ### 2.4 Side-channel guardrails (stretch — advisory)
 
@@ -103,18 +84,15 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 
 ### 2.5 CI integration & docs
 
-- [ ] 2.5.1 Update `.github/workflows/ci.yml` fuzz matrix: add `fuzz_syscall_abi`, `fuzz_pqc_mlkem768`, `fuzz_pqc_mldsa65`
-- [ ] 2.5.2 Wire `pqc-kat-verify` into the `change-gates` meta-job as a blocking gate
+- [ ] 2.5.1 Update `.github/workflows/ci.yml` fuzz matrix: add `fuzz_syscall_abi`
 - [ ] 2.5.3 Add `pqc-timing-leak` as an advisory weekly job
-- [ ] 2.5.4 Update `CLAUDE.md` "CI/CD" section with the three new jobs and the `pqc-kat` feature
+- [ ] 2.5.4 Update `CLAUDE.md` "CI/CD" section with the new jobs
 - [ ] 2.5.5 Update `fuzz/README.md` with new target descriptions, corpus locations, reproduction commands
-- [ ] 2.5.6 Cross-link `docs/pqc-side-channel.md`, `docs/pqc-kat.md`, `docs/pqc-differential-fuzz.md` from `docs/security.md`
+- [ ] 2.5.6 Cross-link `docs/pqc-side-channel.md` from `docs/security.md`
 
 ### 2.6 Phase 2 exit criteria
 
 - [ ] 2.6.1 Syscall ABI fuzz target runs 60 s in PR CI without panics or invariant violations
-- [ ] 2.6.2 PQC differential fuzz targets pass bit-for-bit on deterministic API and round-trip on non-deterministic API
-- [ ] 2.6.3 NIST KAT verification is a blocking CI gate for ML-KEM-768 and ML-DSA-65
 - [ ] 2.6.4 PQC side-channel invariants documented; equality-on-secret uses `subtle::ConstantTimeEq` everywhere
 - [ ] 2.6.5 `dudect`-style timing-leak job runs weekly as advisory
 
