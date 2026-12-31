@@ -788,6 +788,36 @@ The reason on serial was `its mark is 0x5a082400, wanted 0x5a082431`. The report
 
 **What the log did not say:** how long nobody had looked after the PMU, since that came only after a pass. A failure of step 10 tells it as well now, up to its last look. And the time of the looks at all memory, which come every 5 s and before a launch, was counted as the CPU's own work; it no longer is.
 
+**The second run on the board,** 2026-12-31, about 06:52 to 06:57 EST, commit c5e1849, from a cold start, attended (`2026-12-31-gpu-step10-run2.log`). **Passed.** The image's SHA-256 was d59ffb8ffd136be23a168d106e7b935e70186e5e065299ccfaa556e24b8e063e, the checksum of the built file, as noted at the visit; the log does not carry it. Steps 1 to 8 and case 1 of step 9 passed as before, the latter with 41 of 41 products and equal bits.
+
+| Part | Seen |
+|---|---|
+| The CPU's answer, before the GPU is touched | "The capital of France is Paris.", tokens 791, 6864, 315, 9822, 374, 12366, 13 and then the end; prompt 12.39 tokens/s, answer 6.08, on one core |
+| Copy of the weights | 704,643,072 bytes filled and checked in 1967 ms; the window from 0x4094d1000; 10779 us for the tables with it |
+| The first token, compared | 169 of 169 within the bound, all bits equal, the largest error 0.0834 of the bound, 545 ms; 184 launches of 450 us in the mean and 1614 at most, 256 us beside each, 8.49 GB/s of weights, with the memory at 204 MHz |
+| The timed answer | the same 7 tokens and then the end, 7,400 products in 7,520 launches, 4334 ms in all |
+| Its speed | prompt 37 tokens in 3471 ms, 10.66 tokens/s; answer 7 steps in 824 ms, 8.49 tokens/s |
+| Its launches | 244 us each in the mean, 1597 at most, 230 us beside each; 12.86 GB/s of weights |
+| Its logits | 0.000046, 0.000056, 0.000082, 0.000055, 0.000061, 0.000037, 0.000076 and 0.000055 at most from the CPU's, after the prompt and after each step |
+| The second pass | 7,400 of 7,400 products compared in 17398 ms, all within the bound, all with the CPU's bits, the largest error 0.0834 of the bound. 17413 ms in all; 7,520 launches of 241 us in the mean and 728 at most, 233 us beside each; 12.98 GB/s of weights. Its logits have the bits of the timed answer's at all 8 positions |
+| After it | the channel off after 221 us; the weights in the window as written, looked at in 208 ms; method buffer, the memory of step 6, the context's memory, code, constants, inputs, results and guard bands as they must be; error words not seen: 0 |
+| Looks after the PMU | at most 23432 us between two, and that while the CPU worked for itself: between looks 5 and 6 after launch 7946, in the answer |
+| The channel's page | says it has read 108 entries of its ring |
+| Rates | GPC 306 MHz and GPUSYS 918 MHz throughout. Memory 204 MHz after step 9 and after the first token, 665.6 MHz after the answer and at all looks in the second pass, 204 MHz again in the watch |
+| Temperature | 32.8 °C at most in the CPU's answer, 35.4 °C at most in step 10, 37.8 °C at most in the whole log. Fan at full speed, 6,184 rpm or more. 279 heartbeats, none missing |
+| The watch of 120 s | guard bands and the 4 MiB behind unchanged at each of 12 looks; PMU boot ROM 0x3, FECS ready word 0x1 and error word 0x0 at its start and its end; then `DONE` |
+
+**Proven by this run:** what the first run left open. All 7,400 products of a pass have the CPU's bits, the pass's logits have the bits of the timed answer's, the checks after a complete pass hold, and nothing changes in 120 s after it. Step 10 waited for 15,224 launches without a torn mark. That fits the fix and does not prove it: the old code was caught once in about 129,200 launches.
+
+**Not shown by it:**
+
+- **The whole model on the GPU.** Embedding, norms, rotary positions, attention, activation, cache and the choice of each token ran on the CPU.
+- **The products of the timed answer themselves.** Nobody compared them. Equal logits speak against any fault that changes a logit; a very small one can be rounded away before, and 171 products reach no logit at all.
+- **Power.** Nothing was measured. Task 8.1 stays open.
+- **The GPU at more than 306 MHz,** of the 918 that the clock allows. The memory rate was not ours either: the power controller chose 204 and 665.6 MHz.
+- **More than one run, prompt or model.** One boot, one question, 8 positions.
+- **The tree as it is now.** The board ran the image of c5e1849. The merge after it changed how `uefi_files.rs` takes a pointer from UEFI, with the same results, and that code has run in QEMU only.
+
 *Alternatives:* norms, attention and activation on the GPU as well: seven more kernels, and at this context they are about a tenth of the time. The weights in the file's order: needs a cached input and `shfl`, both new on the board.
 
 ## Risks / Trade-offs

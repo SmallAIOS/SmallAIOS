@@ -1596,7 +1596,9 @@ is the capital of France?" in one boot first on the CPU, as on 2026-12-28, then 
 every product with a weight matrix worked out by the GPU, whose time is taken, and
 then once more in the same way, while the CPU compares every product.
 
-**It has run on the board once, on 2026-12-30, and has not passed yet.** The first
+**It has run on the board twice, and passed on 2026-12-31:** 7400 of 7400 products of
+the second pass with the CPU's bits, 8.49 tokens/s for the answer, the CPU alone 6.08.
+See `docs/benchmarks/granite-orin-ga10b.md`. On 2026-12-30 the first
 token's 169 products had the CPU's bits, and the timed answer was right: 8.22 tokens/s,
 the CPU alone 6.12. The second pass ended after 1312 of 7400 products, all with equal
 bits, at launch 9265: `its mark is 0x5a082400, wanted 0x5a082431`. That was a mistake in
@@ -1687,7 +1689,7 @@ Then, with the times to expect:
 | `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2. On 2026-12-30 it was 665600000 |
 | `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
 | `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
-| `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure. On 2026-12-30: 10.46 for the prompt and 8.22 for the answer |
+| `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure. On 2026-12-30: 10.46 for the prompt and 8.22 for the answer; on 2026-12-31: 10.66 and 8.49 |
 | `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** 0.00004 to 0.00008 each in QEMU and on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
 | `[gpu]  the answer is there: 7400 products in 7520 launches, and its words are the CPU's. Nobody has compared these products yet`, `[gpu]  the answer: … ms in all, …` | **The timed answer is complete.** These lines stay, whatever comes after them. **Note the second one** |
 | `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **About 16 to 19 seconds, by the pace of 2026-12-30, with little on serial but the heartbeat and, every 5 seconds, the clocks.** With the memory at 204 MHz some 5 more. 4 minutes at most, then the board ends it |
