@@ -91,14 +91,14 @@ Beside each answer the kernel SHALL print, for each kind of operator, whether th
 - **THEN** the stage is not offered, and nothing runs on the CPU under the stage's name
 
 ### Requirement: More load on a board waits for a power measurement
-A stage that puts more CPU cores to work, or that raises a clock or a memory rate, SHALL run on a board only after the power of the load before it was measured and recorded, and only with a stated limit and a stated way back. Up to the rates and the number of cores that were measured under Linux on the same board, the measurement MAY be the module's own sensor, read on the bare board. Above them it SHALL be a meter at the supply. A stage that does neither SHALL NOT wait for a measurement.
+A stage that puts more CPU cores to work, or that raises a clock or a memory rate, SHALL run on a board only after the power of the load before it was measured and recorded, and only with a stated limit and a stated way back. Up to the rates and cores measured under Linux on the same board in a power mode with a stated budget, the measurement MAY be the module's own sensor. Above them it SHALL be a meter at the supply as well. A stage that does neither SHALL NOT wait.
 
 #### Scenario: More cores, nothing measured
 - **WHEN** no power figure is recorded for the answer on one core
 - **THEN** the answer on more cores is not run on the board
 
 #### Scenario: More cores than Linux had
-- **WHEN** the answer would use more cores than the recorded Linux run had online, and no meter's reading is recorded
+- **WHEN** the answer would use more cores than any recorded Linux run had at work in such a mode
 - **THEN** it is not run on the board
 
 #### Scenario: Stage at today's clocks on one core
