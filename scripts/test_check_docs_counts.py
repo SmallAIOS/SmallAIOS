@@ -45,22 +45,22 @@ pub mod nr {
     table[nr::MEM_ALLOC] = memory::sys_mem_alloc as SyscallHandler;
 ''',
     ".github/workflows/ci.yml": '''jobs:
-  tla-verify:
-          models=(
-            Alpha
-            Beta
-          )
-          done
   coverage:
         run: cargo llvm-cov --fail-under-lines 85
-  spin-verify:
-          for model in formal/spin/*.pml formal/promela/*.pml; do
-          done
   coverage-threshold:
         run: cargo llvm-cov --fail-under-lines 93
   change-gates:
 ''',
     "formal/README.md": "",
+    "formal/models.toml": '''[tla]
+models = [
+    "Alpha",
+    "Beta",
+]
+
+[spin]
+folders = ["formal/spin", "formal/promela"]
+''',
     "formal/tla/Alpha.tla": "",
     "formal/tla/Alpha.cfg": "",
     "formal/tla/Beta.tla": "",
@@ -220,8 +220,11 @@ class CheckerTests(unittest.TestCase):
              '("Add", OperatorStatus::Planned(Phase::P2))', "lookup and inventory differ"),
             ("kernel/src/syscall/mod.rs", "table[nr::MEM_ALLOC]", "table[nr::MEM_FREE]",
              "numbers and dispatch table differ"),
-            (".github/workflows/ci.yml", "            Beta\n", "            Gone\n",
+            ("formal/models.toml", '    "Beta",\n', '    "Gone",\n',
              "formal/tla/Gone.tla is missing"),
+            ("formal/models.toml", "[tla]", "[tlc]", "no list tla.models"),
+            ("formal/models.toml", "[spin]", "[spin", "formal/models.toml:"),
+            ("formal/models.toml", "folders =", "folder =", "no list spin.folders"),
             ("Cargo.toml", "members = [", "packages = [", "Cargo.toml: no block"),
             (".github/workflows/ci.yml", "--fail-under-lines 93", "", "no --fail-under-lines"),
         )

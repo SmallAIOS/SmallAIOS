@@ -1016,7 +1016,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -1028,79 +1027,17 @@ jobs:
           mkdir -p /tmp/tla
           curl -sSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      # One list of models for this job and `just tla-verify`:
+      # formal/models.toml. scripts/tla_verify.py runs TLC and judges the
+      # result. A model that fails or reaches the 5-minute limit is not
+      # verified, and the job is red.
+      - name: Check the runner against results it must accept and reject
+        env:
+          TLA2TOOLS: /tmp/tla/tla2tools.jar
+          REQUIRE_TLC: "1"
+        run: python3 scripts/test_tla_verify.py
       - name: Run TLC on all protocol models
-        run: |
-          models=(
-            CanArbitration
-            Arinc429Scheduler
-            AfdxVirtualLink
-            Mil1553Protocol
-            SpaceWireLink
-            DdsReliableDelivery
-            DdsDiscovery
-            QuicFlowControl
-            QuicMigration
-            BuddyAllocator
-            Scheduler
-            I2CArbitration
-            SPIProtocol
-            GPIOInterrupt
-            UARTFlowControl
-            CSIFrameBuffer
-            I2SRingBuffer
-            SecurityGate
-            PolicyUpdate
-            USBEnumeration
-            XhciTransferRing
-            IQRingBuffer
-            AuditExport
-            BpmpChannel
-          )
-          failed=()
-          timed_out=()
-          for model in "${models[@]}"; do
-            echo "=== Verifying $model ==="
-            set +e
-            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
-              formal/tla/${model}.tla \
-              -config formal/tla/${model}.cfg \
-              -workers auto \
-              -deadlock
-            rc=$?
-            set -e
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $model timed out (5 min limit) — state space too large for CI"
-              timed_out+=("$model")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $model verification failed (exit code $rc)"
-              failed+=("$model")
-            else
-              echo "OK: $model verified"
-            fi
-          done
-          echo ""
-          # Each of these leaves one rule out. TLC must find what goes wrong
-          # (exit code 12), or the model proves nothing about the rule.
-          for cfg in BpmpChannelNoReset BpmpChannelNoWithdraw; do
-            rc=0
-            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
-              formal/tla/BpmpChannel.tla -config "formal/tla/$cfg.cfg" \
-              -workers auto -deadlock -noGenerateSpecTE > /dev/null 2>&1 || rc=$?
-            if [ "$rc" -eq 12 ]; then
-              echo "OK: $cfg goes wrong, as it must"
-            else
-              echo "FAIL: $cfg should have violated an invariant (exit code $rc)"
-              failed+=("$cfg")
-            fi
-          done
-          echo "=== TLA+ Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "FAIL: ${#failed[@]} model(s) had verification errors"
-            exit 1
-          fi
-          echo "All TLA+ models verified or bounded by timeout."
+        run: python3 scripts/tla_verify.py --jar /tmp/tla/tla2tools.jar
 
   coverage:
     name: Code Coverage

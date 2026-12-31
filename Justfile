@@ -377,21 +377,11 @@ fmt-check:
 
 # === TLA+ Formal Verification ===
 
-tla_dir := "formal/tla"
-tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport BpmpChannel"
-
-# Verify all TLA+ models with TLC
-tla-verify:
-    @echo "Verifying TLA+ models with TLC..."
-    @for model in {{tla_models}}; do \
-        echo "--- Checking $model ---"; \
-        java -cp ${TLA2TOOLS:-/usr/local/lib/tla2tools.jar} \
-            tlc2.TLC {{tla_dir}}/$model.tla \
-            -config {{tla_dir}}/$model.cfg \
-            -workers auto \
-            -deadlock || exit 1; \
-    done
-    @echo "All TLA+ models verified."
+# Verify all TLA+ models with TLC, as the CI job does. The list of models
+# is formal/models.toml. `just tla-verify --time-limit 0` runs without a
+# time limit.
+tla-verify *args:
+    python3 scripts/tla_verify.py --jar "${TLA2TOOLS:-/usr/local/lib/tla2tools.jar}" {{args}}
 
 # Verify SPIN/Promela models
 spin-verify:
