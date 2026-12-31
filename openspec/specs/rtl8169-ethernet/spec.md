@@ -1,4 +1,12 @@
-## ADDED Requirements
+# rtl8169-ethernet Specification
+
+## Purpose
+Drives the Realtek RTL8168/8169 Gigabit Ethernet controller of the Jetson Nano
+and offers it to the network stack as a `NetworkDevice`. The driver is in
+`net/src/rtl8169.rs` behind the `rtl8169` feature; no boot path claims the
+PCIe device or starts the driver.
+
+## Requirements
 
 ### Requirement: RTL8169/8168 NIC driver
 The system SHALL include a driver for the Realtek RTL8169/8168/8111 family of Gigabit Ethernet controllers, supporting TX and RX of Ethernet frames.

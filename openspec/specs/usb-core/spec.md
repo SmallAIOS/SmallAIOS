@@ -1,6 +1,12 @@
-# Delta for USB Core Protocol Stack
+# usb-core Specification
 
-## ADDED Requirements
+## Purpose
+Provides the USB host functions that device drivers share: descriptor parsing,
+enumeration, control and bulk transfers, endpoint state and a device registry.
+The logic is in the `usb` crate; it runs only in tests, because the controller
+driver below it does not reach hardware (see `xhci-host`).
+
+## Requirements
 
 ### Requirement: USB Device Descriptor Parsing
 The USB core SHALL parse USB device descriptors from raw byte buffers using zero-copy views, extracting vendor ID, product ID, device class, and number of configurations per USB 2.0 specification chapter 9.

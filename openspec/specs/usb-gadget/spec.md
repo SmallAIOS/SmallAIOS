@@ -1,6 +1,12 @@
-# Delta for USB Device/Gadget Controller Framework
+# usb-gadget Specification
 
-## ADDED Requirements
+## Purpose
+Lets SmallAIOS act as a USB device towards a host computer, with one or more
+functions behind a common framework. `usb/src/gadget.rs` builds descriptors
+and answers standard requests; no driver implements the `UsbDeviceController`
+trait, so no hardware is supported yet.
+
+## Requirements
 
 ### Requirement: USB Device Controller HAL Trait
 The USB gadget framework SHALL define a `UsbDeviceController` HAL trait abstracting platform-specific USB device controller hardware.

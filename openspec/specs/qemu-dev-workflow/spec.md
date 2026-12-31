@@ -1,4 +1,12 @@
-## ADDED Requirements
+# qemu-dev-workflow Specification
+
+## Purpose
+Gives developers ready commands to run, debug and network-test the x86-64
+kernel in QEMU, with serial logs and monitor access. The requirements name
+Makefile targets; the same names are now `just` recipes (see the
+`just-task-runner` spec).
+
+## Requirements
 
 ### Requirement: QEMU GDB debugging mode
 The Makefile SHALL provide a `debug-x86` target that builds the debug kernel and launches QEMU with GDB stub support.

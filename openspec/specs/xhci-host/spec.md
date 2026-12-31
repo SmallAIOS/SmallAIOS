@@ -1,6 +1,12 @@
-# Delta for xHCI Host Controller Driver
+# xhci-host Specification
 
-## ADDED Requirements
+## Purpose
+Drives an xHCI USB 3 host controller found on the PCIe bus. The code in
+`usb/src/xhci/` models rings, transfer blocks and device slots in memory only:
+it does not search the PCIe bus, touch controller registers or move data, and
+transfers report success without a device.
+
+## Requirements
 
 ### Requirement: xHCI Controller Discovery via PCIe
 The xHCI driver SHALL discover xHCI host controllers by scanning the PCIe bus for devices with class code 0x0C, subclass 0x03, programming interface 0x30.

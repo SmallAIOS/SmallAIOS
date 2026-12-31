@@ -1,4 +1,15 @@
-## ADDED Requirements
+# boot-integrity Specification
+
+## Purpose
+Defines how the kernel and the ONNX runtime check what they load: a
+measurement log, a signed kernel hash and signed models, each with a
+configurable policy. Only partly implemented: the log and the kernel hash
+check in `kernel/src/boot_integrity.rs` are not called by any boot path, and
+the model check in `onnx-rt/src/model_verify.rs` accepts any file that carries
+the signature marker without checking a signature. Do not rely on it for
+protection yet.
+
+## Requirements
 
 ### Requirement: Boot measurement log records component hashes
 The kernel SHALL maintain a boot measurement log that records the SHA-3-256 hash of every component loaded during boot. Each measurement entry SHALL contain: a component identifier (up to 64 bytes), the SHA-3-256 digest, a monotonic timestamp, and a verification status (Verified, Unverified, Failed). The log SHALL have a fixed capacity of 32 entries and SHALL be immutable after boot completes (no entries can be added or removed post-boot).

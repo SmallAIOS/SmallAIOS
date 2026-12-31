@@ -1,4 +1,11 @@
-## ADDED Requirements
+# gicv2-interrupt-controller Specification
+
+## Purpose
+Drives the GICv2 interrupt controller of the Tegra X1. The register functions
+are in `arch/aarch64/src/gicv2.rs`, but no code calls them: the Tegra X1 build
+runs with interrupts off.
+
+## Requirements
 
 ### Requirement: GICv2 Distributor initialization
 The GICv2 driver SHALL initialize the distributor at the platform-configured GICD base address, enabling interrupt forwarding to the CPU interface.

@@ -1,4 +1,12 @@
-## ADDED Requirements
+# static-ip-config Specification
+
+## Purpose
+Gives a network interface a fixed address, gateway and DNS server instead of
+using DHCP. `net/src/static_ip.rs` only stores the values and chooses between
+static and DHCP; nothing applies them to an interface, and no kernel or
+container code uses the module.
+
+## Requirements
 
 ### Requirement: Compiled-in static IP configuration
 The `net` crate SHALL support a compiled-in static IPv4 configuration as an alternative to DHCP, configured via Cargo feature flags or constants.

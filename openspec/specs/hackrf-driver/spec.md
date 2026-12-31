@@ -1,6 +1,12 @@
-# Delta for HackRF One SDR Driver
+# hackrf-driver Specification
 
-## ADDED Requirements
+## Purpose
+Controls a HackRF One software-defined radio over USB: detection, radio
+settings, sample streaming, sweep and reset. `sdr/src/hackrf.rs` encodes the
+requests, parses samples and tracks the device state; it does not send
+anything over USB.
+
+## Requirements
 
 ### Requirement: HackRF One Device Detection
 The HackRF driver SHALL detect HackRF One devices by matching USB vendor ID `0x1D50` and product ID `0x6089` during enumeration.

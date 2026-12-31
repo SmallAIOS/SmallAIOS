@@ -1,4 +1,11 @@
-## ADDED Requirements
+# vmware-image Specification
+
+## Purpose
+Builds a bootable VMware disk image and virtual machine file with the x86-64
+kernel. Implemented by `scripts/make-vmware-x86.sh`; the command is now `just
+vmware-x86`.
+
+## Requirements
 
 ### Requirement: VMware VMDK image builder
 The repository SHALL provide a script `scripts/make-vmware-x86.sh` that creates a VMware-compatible VMDK disk image containing the bare-metal x86 SmallAIOS kernel with a GRUB2 bootloader.

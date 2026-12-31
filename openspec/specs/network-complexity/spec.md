@@ -1,4 +1,13 @@
-## ADDED Requirements
+# network-complexity Specification
+
+## Purpose
+Keeps TCP segment handling, QUIC long header decoding and NDP option parsing
+in the `net` crate simple enough to review and test, with a cognitive
+complexity of at most 15. The number is a target: no check in this repository
+enforces it (`clippy.toml` sets 25, and the lint it belongs to is not switched
+on).
+
+## Requirements
 
 ### Requirement: TcpConnection on_segment cognitive complexity ≤ 15
 The `TcpConnection::on_segment()` function in `net/src/tcp.rs` SHALL have cognitive complexity ≤ 15. Each TCP state's segment handling SHALL be extracted into a per-state method (e.g., `handle_listen()`, `handle_syn_sent()`, `handle_established()`). All existing TCP tests SHALL continue to pass.

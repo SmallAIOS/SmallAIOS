@@ -1,4 +1,12 @@
-## ADDED Requirements
+# dhcp-client Specification
+
+## Purpose
+Obtains an IPv4 address, subnet mask, gateway and DNS server from a DHCP
+server. `net/src/dhcp.rs` implements the messages and the client state
+machine; sending them over UDP and configuring an interface are missing, and
+no kernel or container code uses the client.
+
+## Requirements
 
 ### Requirement: DHCPv4 client implementation
 The `net` crate SHALL provide a DHCPv4 client (RFC 2131) capable of obtaining an IPv4 address, subnet mask, default gateway, and DNS server from a DHCP server.

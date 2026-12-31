@@ -1,4 +1,11 @@
-## ADDED Requirements
+# sdcard-image-builder Specification
+
+## Purpose
+Builds a microSD card image that starts SmallAIOS on a Jetson Nano without
+user action. Implemented by `scripts/make-sdcard-jetson.sh`; the command is
+now `just sdcard-jetson`.
+
+## Requirements
 
 ### Requirement: SD card image build target
 The build system SHALL provide a `make sdcard-jetson` target that produces a bootable microSD card image for the Jetson Nano.

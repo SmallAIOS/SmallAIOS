@@ -1,4 +1,12 @@
-## ADDED Requirements
+# tegra-x1-platform Specification
+
+## Purpose
+Lets the AArch64 kernel be built for the Jetson Nano (Tegra X1) as well as for
+the QEMU virt machine, with the right addresses, linker script, early serial
+output and exception level. Selected with the `tegra-x1` feature of
+`arch/aarch64`.
+
+## Requirements
 
 ### Requirement: Tegra X1 platform feature flag
 The `arch/aarch64` crate SHALL provide a `tegra-x1` Cargo feature flag that selects Tegra X1 SoC-specific constants (UART base, GIC base, memory map). The `qemu-virt` feature SHALL remain the default.

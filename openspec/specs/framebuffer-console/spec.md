@@ -1,4 +1,12 @@
-## ADDED Requirements
+# framebuffer-console Specification
+
+## Purpose
+Shows boot messages on an HDMI screen as well as on the serial port, using a
+built-in 8x16 font. Implemented for the `tegra-x1` build in
+`arch/aarch64/src/fb_console.rs` and `console.rs`; other builds print to the
+serial port only.
+
+## Requirements
 
 ### Requirement: Framebuffer initialization
 

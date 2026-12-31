@@ -1,4 +1,11 @@
-## ADDED Requirements
+# arm64-image-header Specification
+
+## Purpose
+Lets U-Boot start the Jetson Nano (Tegra X1) kernel with `booti` by putting
+the 64-byte ARM64 Image header in front of the kernel. Implemented in
+`arch/aarch64/src/image_header.rs`; the image size field is left at zero.
+
+## Requirements
 
 ### Requirement: ARM64 Image header in binary
 The Tegra kernel binary SHALL include a 64-byte ARM64 Image header at the start of the `.text.boot` section, conforming to the Linux ARM64 boot protocol.

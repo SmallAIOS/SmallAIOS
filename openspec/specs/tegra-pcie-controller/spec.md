@@ -1,4 +1,12 @@
-## ADDED Requirements
+# tegra-pcie-controller Specification
+
+## Purpose
+Starts the Tegra X1 PCIe controller and finds the devices behind it, mainly
+the Ethernet controller of the Jetson Nano. `arch/aarch64/src/tegra_pcie.rs`
+does this at boot; it reads the base address registers of the devices but does
+not assign addresses.
+
+## Requirements
 
 ### Requirement: Tegra X1 PCIe root complex initialization
 The system SHALL initialize the Tegra X1 PCIe root complex (AFI at `0x01003000`, pads at `0x01003200`, RPx config at `0x01000000`) to enable PCIe device enumeration.

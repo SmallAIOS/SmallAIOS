@@ -1,6 +1,11 @@
-# Delta for ADALM-PLUTO SDR Driver
+# pluto-sdr-driver Specification
 
-## ADDED Requirements
+## Purpose
+Controls an ADALM-PLUTO software-defined radio through its IIOD text protocol
+over USB. `sdr/src/pluto.rs` encodes the commands, parses responses and
+samples and tracks the device state; it does not send anything over USB.
+
+## Requirements
 
 ### Requirement: ADALM-PLUTO Device Detection
 The PlutoSDR driver SHALL detect ADALM-PLUTO devices by matching USB vendor ID `0x0456` (Analog Devices) and product ID `0xb673` during enumeration.

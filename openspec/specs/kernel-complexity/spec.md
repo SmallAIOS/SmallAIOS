@@ -1,4 +1,13 @@
-## ADDED Requirements
+# kernel-complexity Specification
+
+## Purpose
+Keeps device tree parsing, the kernel allocator and the trace status check in
+the `kernel` crate simple enough to review and test, with a cognitive
+complexity of at most 15. The number is a target: no check in this repository
+enforces it (`clippy.toml` sets 25, and the lint it belongs to is not switched
+on).
+
+## Requirements
 
 ### Requirement: parse_dtb cognitive complexity ≤ 15
 The `parse_dtb()` function in `kernel/src/mem/phys.rs` SHALL have cognitive complexity ≤ 15. DTB token handling SHALL be extracted into per-token helper functions (`handle_begin_node()`, `handle_prop()`, `handle_end_node()`). Memory node detection and register property parsing SHALL be extracted into predicate helpers. All existing DTB parsing tests SHALL continue to pass.

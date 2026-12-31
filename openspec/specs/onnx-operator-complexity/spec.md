@@ -1,4 +1,12 @@
-## ADDED Requirements
+# onnx-operator-complexity Specification
+
+## Purpose
+Keeps the named operator, graph, session and memory planner functions of the
+`onnx-rt` crate simple enough to review and test, with a cognitive complexity
+of at most 15. The number is a target: no check in this repository enforces it
+(`clippy.toml` sets 25, and the lint it belongs to is not switched on).
+
+## Requirements
 
 ### Requirement: op_conv cognitive complexity ≤ 15
 The `op_conv()` function in `onnx-rt/src/operators.rs` SHALL have cognitive complexity ≤ 15 as measured by SonarCloud rule `rust:S3776`. The inner convolution kernel (input_channels × kernel_h × kernel_w summation) SHALL be extracted into a `convolve_at()` helper function. All existing convolution tests SHALL continue to pass.

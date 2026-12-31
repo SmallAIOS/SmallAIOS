@@ -1,4 +1,12 @@
-## ADDED Requirements
+# posix-complexity Specification
+
+## Purpose
+Keeps path lookup in the `posix` crate's virtual file system simple enough to
+review and test, with a cognitive complexity of at most 15. The number is a
+target: no check in this repository enforces it (`clippy.toml` sets 25, and
+the lint it belongs to is not switched on).
+
+## Requirements
 
 ### Requirement: VfsTree lookup cognitive complexity ≤ 15
 The `VfsTree::lookup()` function in `posix/src/vfs.rs` SHALL have cognitive complexity ≤ 15. Path traversal logic SHALL be simplified by extracting component resolution into a helper. All existing VFS tests SHALL continue to pass.

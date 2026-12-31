@@ -1,4 +1,11 @@
-## ADDED Requirements
+# tegra-dc Specification
+
+## Purpose
+Sets up the Tegra X1 display controller so that it reads the framebuffer and
+sends the picture to the HDMI output. Implemented in
+`arch/aarch64/src/tegra_dc.rs`.
+
+## Requirements
 
 ### Requirement: DC clock and reset initialization
 

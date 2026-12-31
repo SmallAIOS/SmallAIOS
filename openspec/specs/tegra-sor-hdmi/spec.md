@@ -1,4 +1,11 @@
-## ADDED Requirements
+# tegra-sor-hdmi Specification
+
+## Purpose
+Sets up the Tegra X1 serial output (SOR0) and its clock so that the display
+controller's picture leaves the board as an HDMI signal. Implemented in
+`arch/aarch64/src/tegra_sor.rs`.
+
+## Requirements
 
 ### Requirement: SOR clock and reset initialization
 

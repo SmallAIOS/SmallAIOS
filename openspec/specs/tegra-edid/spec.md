@@ -1,4 +1,11 @@
-## ADDED Requirements
+# tegra-edid Specification
+
+## Purpose
+Asks the HDMI monitor for its preferred video mode and falls back to 1080p
+when there is no usable answer. Implemented for the Tegra X1 in
+`arch/aarch64/src/tegra_edid.rs`.
+
+## Requirements
 
 ### Requirement: DPAUX DDC initialization
 

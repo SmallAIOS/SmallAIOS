@@ -1,4 +1,13 @@
-## ADDED Requirements
+# bus-complexity Specification
+
+## Purpose
+Keeps three functions of the `bus` crate (MIL-STD-1553 mode codes, ARINC 429
+scheduler, CAN adapter) simple enough to review and test, with a cognitive
+complexity of at most 15. The number is a target: no check in this repository
+enforces it (`clippy.toml` sets 25, and the lint it belongs to is not switched
+on).
+
+## Requirements
 
 ### Requirement: ModeCodeProcessor process cognitive complexity ≤ 15
 The `ModeCodeProcessor::process()` function in `bus/src/mil1553/mode_code.rs` SHALL have cognitive complexity ≤ 15. The repeated broadcast/unicast response pattern SHALL be extracted into a `broadcast_response()` helper. All existing MIL-STD-1553 mode code tests SHALL continue to pass.

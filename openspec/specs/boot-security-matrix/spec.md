@@ -1,4 +1,11 @@
-## ADDED Requirements
+# boot-security-matrix Specification
+
+## Purpose
+Keeps a comparison of the boot protection that x86-64, AArch64 and RISC-V
+hardware and firmware offer, with trust boundaries, accepted risks and
+deployment advice. The document is `docs/boot-security-matrix.md`.
+
+## Requirements
 
 ### Requirement: Platform boot security comparison matrix
 The project SHALL maintain a cross-platform comparison of boot security capabilities documenting the hardware-assisted and firmware-level protections available on each supported architecture: x86-64 (UEFI Secure Boot, TPM, Intel Boot Guard), AArch64 (ARM Trusted Firmware, TrustZone, Secure Boot), and RISC-V (OpenSBI, PMP, vendor-specific secure boot). The matrix SHALL identify what SmallAIOS can leverage on each platform and what remains as accepted risk.

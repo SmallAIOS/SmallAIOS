@@ -1,6 +1,11 @@
-# Delta for USB Inference Gadget
+# usb-inference-gadget Specification
 
-## ADDED Requirements
+## Purpose
+Lets a host computer send inference requests to SmallAIOS over a USB cable.
+`usb/src/inference_gadget.rs` implements the message format and the request
+limit; the USB data path, the link to Zenoh and the model call are missing.
+
+## Requirements
 
 ### Requirement: USB Inference Device Presentation
 The USB inference gadget SHALL present SmallAIOS as a vendor-class USB device (class 0xFF) with bulk IN and bulk OUT endpoints for inference request/response.

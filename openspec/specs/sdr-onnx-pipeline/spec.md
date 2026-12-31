@@ -1,6 +1,12 @@
-# Delta for SDR-to-ONNX Inference Pipeline
+# sdr-onnx-pipeline Specification
 
-## ADDED Requirements
+## Purpose
+Turns the sample stream of a software-defined radio into input tensors for an
+ONNX model and publishes the results. `sdr/src/pipeline.rs` implements
+buffering, windowing, FFT and tensor formatting; the ONNX call, the Zenoh
+publishing and the connection to a radio are missing.
+
+## Requirements
 
 ### Requirement: IQ Sample Ring Buffer
 The SDR pipeline SHALL provide a lock-free ring buffer for decoupling USB IQ streaming rate from ONNX inference rate.
