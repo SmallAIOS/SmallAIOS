@@ -1,7 +1,12 @@
 # mgmt-zenoh-admin Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines remote administration over Zenoh: the request format and verbs, the
+lifetime of login tokens, the binding of a session to its peer, and the limits
+on concurrent sessions. The `mgmt` crate implements the dispatcher as a
+library; no network transport uses it yet, and the user-management verbs are
+not finished.
+
 ## Requirements
 ### Requirement: Admin keyspace contract
 The kernel SHALL expose a Zenoh queryable namespace `smallaios/admin/<verb>` for management operations. v1 verbs SHALL include `login`, `logout`, `whoami`, `passwd`, `users/add`, `users/list`, `heartbeat`. Request and response payloads SHALL be JSON with the canonical shape:

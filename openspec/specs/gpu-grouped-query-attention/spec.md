@@ -1,7 +1,12 @@
 # gpu-grouped-query-attention Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+Defines how `GroupQueryAttention` runs on NVIDIA GPUs through batched cuBLAS
+matrix products and custom softmax and head-expansion kernels, how much
+scratch memory it may use, and which inputs it refuses. Implemented in the
+`cuda` code of `onnx-rt`; the scratch limit is a fixed cap checked on each
+call, not at session creation.
+
 ## Requirements
 ### Requirement: GPU grouped-query attention via decomposed cuBLAS
 The runtime SHALL provide a GPU implementation of `GroupQueryAttention` that composes `cublasGemmStridedBatchedEx` calls with custom softmax and head-expansion kernels, producing attention output in device memory.

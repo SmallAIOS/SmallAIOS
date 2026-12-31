@@ -1,7 +1,11 @@
 # gpu-rotary-embedding Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+Defines the GPU kernel that applies rotary position embeddings to the query
+and key tensors from precomputed cosine and sine tables, and the inputs it
+refuses. The proportional variant (p-RoPE) is not implemented: the loader
+always builds the standard tables.
+
 ## Requirements
 ### Requirement: GPU rotary position embedding
 The runtime SHALL provide a GPU implementation of `RotaryEmbedding` that applies rotary position embeddings to Q and K tensors using precomputed cos/sin tables, supporting BF16 and F32.
