@@ -4,10 +4,10 @@
 """Tests for llm_hosts.py: no board, no GPU and no container are needed.
 
 The script runs against a directory of made-up system files and a made-up
-container runtime that starts a made-up host (llm_hosts_fakes/). The system
-files are built here from the formats that L4T 36 documents. They are NOT
-recordings from the board: `check --record` on the board makes those
-(task 2.4 of llm-host-comparison-v1), and they replace the guesses here.
+container runtime that starts a made-up host (llm_hosts_fakes/). Most tests
+build their system files here from the formats that L4T 36 documents.
+RecordedBoardTests runs `check` on the files that `check --record` kept on
+the board on 2026-12-31 (task 2.4 of llm-host-comparison-v1).
 
     python3 bench/scripts/test_llm_hosts.py
 """
@@ -529,6 +529,207 @@ class CheckTests(Sandbox):
         runtime.own = None
         with self.assertRaises(AssertionError):
             runtime.call("kill", "anything")
+
+
+RECORD = REPO / "docs/benchmarks/data/llm-hosts-orin-nx/check-20261231T154000Z"
+
+
+class RecordedBoardTests(Sandbox):
+    """Task 1.2 on the board's own files, as `check --record` kept them on 2026-12-31.
+
+    Each test changes one thing of the record and nothing else. What the
+    record cannot hold is made up as before: the free disk, which is asked
+    of the file system, the container runtime, and the model files. The
+    program `nvpmodel` is not recorded, so the mode is read from the status
+    file alone.
+    """
+
+    def board(self, mode, tool=False, status=True):
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        shutil.copytree(RECORD / "files", self.root)
+        self.put("/test/disk_free_bytes", 17_500_000_000)
+        if mode != "15W" or not status or tool:
+            self.mode(mode, tool, status)
+
+    def mode(self, name, tool=False, status=True):
+        """Another mode of the board's own list, by its number in the status file."""
+        modes = {found: number for number, found in llm_hosts.power_modes(
+            self.recorded_board(), self.config["system_files"]).items()}
+        (self.root / "var/lib/nvpmodel/status").unlink(missing_ok=True)
+        if status:
+            self.put("/var/lib/nvpmodel/status", "pmode:{:04d}\n".format(modes[name]))
+        self.assertFalse(tool, "the record has no nvpmodel program")
+
+    def recorded_board(self):
+        os.environ["LLM_HOSTS_TEST_ROOT"] = str(self.root)
+        self.addCleanup(os.environ.pop, "LLM_HOSTS_TEST_ROOT", None)
+        return llm_hosts.Board()
+
+    def add_mode(self, number, name):
+        """A mode that this board's list does not have, in the list's own form."""
+        path = self.root / "etc/nvpmodel.conf"
+        path.write_text(path.read_text().replace(
+            "< PM_CONFIG", "< POWER_MODEL ID={} NAME={} >\n< PM_CONFIG".format(number, name)))
+        self.put("/var/lib/nvpmodel/status", "pmode:{:04d}\n".format(number))
+
+    def test_record_is_whole_and_names_nobody(self):
+        files = tree(RECORD / "files")
+        self.assertEqual(len(files), 74)
+        for path in sorted(files) + ["../report.json"]:
+            text = (RECORD / "files" / path).read_text()
+            self.assertEqual(llm_hosts.private_parts(text), [], path)
+            self.assertIsNone(re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b|serial", text, re.I), path)
+            self.assertEqual(llm_hosts.text_for_record("/" + path, text, self.config["system_files"]), text, path)
+
+    def test_report_from_the_recorded_files_is_the_one_made_on_the_board(self):
+        recorded = json.loads((RECORD / "report.json").read_text())
+        self.assertEqual(recorded["refusals"], [])
+        report, refusals = llm_hosts.board_report(self.recorded_board(), self.config, None)
+        self.assertEqual(refusals, [])
+        for key in ("l4t", "power_mode", "power_modes", "input_millivolt", "input_milliamp", "temperature_c",
+                    "gpu", "cpu", "memory_free_mb", "throttle"):
+            self.assertEqual(report[key], recorded["report"][key], key)
+        self.assertEqual(report["power_mode_read_from"], {"status file": "15W"})
+        # What task 2.4 wants of the report, as the board gave it.
+        told = recorded["report"]
+        self.assertEqual((told["l4t"], told["power_mode"], told["power_modes"]),
+                         ("36.4.7", "15W", ["MAXN", "10W", "15W", "25W"]))
+        self.assertEqual((told["input_millivolt"], told["input_milliamp"]), (5064, 1016))
+        self.assertEqual((told["memory_mhz"], told["disk_free_gb"]), ("not measured", 17.5))
+        self.assertEqual(told["runtime"], {"nvidia": True, "version": "29.4.2"})
+        self.assertEqual((told["gpu"]["units_in_use"], told["cpu"]["online"]), (2, 4))
+
+    def test_check_reports_the_board_as_found(self):
+        done = self.check()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for word in ("l4t: 36.4.7", "power_mode: 15W", "['MAXN', '10W', '15W', '25W']", "input_millivolt: 5064",
+                     "input_milliamp: 1016", "memory_mhz: not measured", "disk_free_gb: 17.5", "nvidia: True",
+                     "units_in_use: 2", "hz_max: 612000000", "khz_max: 1984000", "online: 4",
+                     "tj-thermal: 49.343", "cv0-thermal: 46.906", "soc1-thermal: 49.718", "oc3_event_cnt: 0",
+                     "cooling cooling_device4 gpu-throttle-alert: 0", "memory_free_mb: 13123"):
+            self.assertIn(word, done.stdout)
+        self.assertNotIn("pwm-fan", done.stdout, "the fan's state is no sign of throttling")
+
+    def test_logger_line_gives_the_memory_rate(self):
+        self.fresh_logger()
+        self.assertIn("memory_mhz: 2133", self.check().stdout)
+
+    def test_modes_of_the_boards_list_up_to_25_watts_may_start_a_host(self):
+        for mode in ("10W", "15W", "25W"):
+            with self.subTest(mode=mode):
+                self.mode(mode)
+                self.assert_host_allowed()
+
+    def test_maxn_of_the_boards_list_starts_no_host(self):
+        self.mode("MAXN")
+        self.assert_no_host("the board is in the MAXN mode", "no power budget")
+
+    def test_40_watts_and_maxn_super_start_no_host(self):
+        # This board's list has neither; its flash is not a "Super" one. So a
+        # heading of the list's form is added to the record for each.
+        for number, (mode, why) in enumerate((("40W", "above 25 W"), ("MAXN_SUPER", "no power budget")), 4):
+            with self.subTest(mode=mode):
+                self.add_mode(number, mode)
+                self.assert_no_host("the board is in the {} mode".format(mode), why)
+
+    def test_unknown_mode_starts_no_host(self):
+        self.put("/var/lib/nvpmodel/status", "pmode:0004\n")
+        self.assert_no_host("mode 4 of an unknown list")
+        self.add_mode(4, "30W")
+        self.assert_no_host("the mode '30W', which is unknown here")
+        (self.root / "var/lib/nvpmodel/status").unlink()
+        self.assert_no_host("the power mode is unknown: it cannot be read")
+        self.board("15W")
+        (self.root / "etc/nvpmodel.conf").unlink()
+        self.assert_no_host("mode 2 of an unknown list")
+
+    def test_current_that_cannot_be_read_starts_no_host(self):
+        for name in ("curr1_input", "in1_input", "in1_label"):
+            with self.subTest(file=name):
+                self.board("15W")
+                (self.root / "sys/class/hwmon/hwmon1" / name).unlink()
+                self.assert_no_host("input current or voltage (VDD_IN) cannot be read")
+        for text in ("", "not a number\n", "0\n", "-1016\n"):
+            with self.subTest(text=text):
+                self.board("15W")
+                self.put("/sys/class/hwmon/hwmon1/curr1_input", text)
+                self.assert_no_host("input current or voltage (VDD_IN) cannot be read")
+        self.board("15W")
+        self.assert_host_allowed()
+
+    def test_too_little_disk_starts_no_host(self):
+        self.put("/test/disk_free_bytes", 1_900_000_000)
+        self.assert_no_host("too little disk: 1.9 GB free, 2 GB are needed")
+        # As on the visit: 17.5 GB free and no image yet. The owner made room before the image was fetched.
+        self.board("15W")
+        self.images({})
+        self.assert_no_host("too little disk: 17.5 GB free, 26 GB are needed before the image is fetched",
+                            "the image is not on the board")
+
+    def test_wrong_image_checksum_starts_no_host(self):
+        image = self.config["hosts"]["llama.cpp-b8708"]["image"]
+        other = image.split("@")[0] + "@sha256:" + "0" * 64
+        self.images({image: {"RepoDigests": [other], "Size": 13_111_909_751}})
+        self.assert_no_host("the image on the board has another checksum than the pinned")
+
+    def test_wrong_model_checksum_starts_no_host(self):
+        name = "granite-4.0-350m-bf16.gguf"
+        good = (self.models / name).read_bytes()
+        (self.models / name).write_bytes(good[:-1] + b"X")
+        self.assert_no_host("model file {} has another checksum than the pinned one".format(name))
+        (self.models / name).write_bytes(good)
+        self.assert_host_allowed()
+
+    def test_check_writes_nothing_outside_its_result_directory(self):
+        self.fresh_logger()
+        for words, code in (((), 0), ((self.setup,), 0), (("--record",), 0), ((self.setup, "--record"), 0)):
+            with self.subTest(words=words):
+                before = tree(self.box)
+                done = self.check(*words)
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                after = tree(self.box)
+                new = sorted(set(after) - set(before) - {"runtime/calls.jsonl", "runtime/sessions.jsonl"})
+                self.assertTrue(all(path.startswith("out/check-") for path in new), new)
+                self.assertEqual(bool(new), "--record" in words)
+                for log in ("runtime/calls.jsonl", "runtime/sessions.jsonl"):
+                    after.pop(log, None)
+                    before.pop(log, None)
+                self.assertEqual({k: v for k, v in after.items() if k in before}, before)
+                if new:
+                    shutil.rmtree(self.out)
+        self.mode("MAXN")
+        before = tree(self.box)
+        self.assertEqual(self.check(self.setup).returncode, 1)
+        self.assertEqual({k: v for k, v in tree(self.box).items() if not k.startswith("runtime/")},
+                         {k: v for k, v in before.items() if not k.startswith("runtime/")})
+        self.assertEqual(tree(RECORD), self.record_before, "the test changed the committed record")
+
+    def setUp(self):
+        self.record_before = tree(RECORD)
+        super().setUp()
+
+    def test_record_of_the_record_is_the_record(self):
+        done = self.check("--record")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        again = next(self.out.glob("check-*"))
+        kept = tree(again / "files")
+        kept.pop("test/disk_free_bytes")  # the test's stand-in for the question to the file system
+        self.assertEqual(kept, tree(RECORD / "files"))
+
+    def test_file_whose_notice_forbids_copies_is_not_recorded_whole(self):
+        notice = "# Copyright (c) 2021, SOMEBODY.  All rights reserved.\n# Any reproduction is strictly prohibited.\n"
+        modes = (self.root / "etc/nvpmodel.conf").read_text().split("\n", 2)[2]
+        self.put("/etc/nvpmodel.conf", notice + "# < POWER_MODEL ID=id_num NAME=mode_name >\n"
+                 + modes.replace(">\n", ">\nCPU_ONLINE CORE_0 1\nGPU MAX_FREQ 612000000\n"))
+        self.put("/etc/nv_tegra_release", notice + (self.root / "etc/nv_tegra_release").read_text())
+        done = self.check("--record")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("not recorded, its notice forbids copies: /etc/nv_tegra_release", done.stdout)
+        again = next(self.out.glob("check-*"))
+        self.assertFalse((again / "files/etc/nv_tegra_release").exists())
+        self.assertEqual((again / "files/etc/nvpmodel.conf").read_text(), (RECORD / "files/etc/nvpmodel.conf").read_text())
+        self.assertIn("power_mode: 15W", done.stdout)
 
 
 class LimitTests(unittest.TestCase):

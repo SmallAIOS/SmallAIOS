@@ -6,22 +6,30 @@ script or a file.
 ## 1. Script for the Linux side
 
 - [x] 1.1 Write `bench/configs/llm-hosts.json` with images, model files, options and setups of design decisions 1, 2, 4, 5 and 6; verify each checksum against registry and model page
-- [ ] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
+- [x] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
 - [x] 1.3 Write `run`: start, warm-up, repeats, the client with its times, looks at rates, power and heat every second, stop at the limits; verify with a made-up host: empty first event, wrong token, close second choice, end token counted, engine times missing, rate from counts and times, each limit passed, logger's file missing or old, host that dies, and that only its own container is stopped
 - [ ] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
 - [ ] 1.5 Run the script's test in CI; verify the job fails when a test fails
 
 Notes on group 1, 2026-12-31:
 
-- 1.2 and 1.4 are written and tested, and stay open for one word of their verify
-  clauses: "recorded". The system files and the serial log in the script's test
-  are built from the formats that L4T documents and from the kernel's own format
-  strings. None is a recording from the board, and no recording was found on the
-  PC. What remains: run the test's refusals on the files that `check --record`
-  keeps in task 2.4 (power mode list, status file, `VDD_IN`, temperatures), and
-  `serial` on a real log of the bare board (`orin-ga10b-compute-v1` 9.3). A format
-  that was guessed wrong shows there. Until then a file the script cannot read
-  makes it refuse, never start.
+- 1.2, done on 2026-12-31 with the files that `check --record` kept on the
+  board that day (`docs/benchmarks/data/llm-hosts-orin-nx/check-20261231T154000Z`).
+  `RecordedBoardTests` in the script's test runs `check` on them, changes one
+  thing at a time, and sees each refusal of the verify clause. No format was
+  guessed wrong: the script's report from the files is the report made on the
+  board. Three things are not from the board, and cannot be: MAXN is in the
+  board's list, but the 40 W and MAXN_SUPER modes are not (its flash is no
+  "Super" one), so a heading of the list's own form is added for each; the free
+  disk is asked of the file system, which a file cannot record, so the test
+  gives the figure; and the program `nvpmodel` is not recorded, so the mode comes
+  from the status file alone. The board's `/etc/nvpmodel.conf` forbids copies:
+  the record keeps its headings only, and `check --record` now does that itself.
+- 1.4 is written and tested, and stays open for one word of its verify clause:
+  "recorded". The serial log in the script's test is built from the kernel's
+  format strings and is no recording. What remains: `serial` on a real log of
+  the bare board (`orin-ga10b-compute-v1` 9.3). A format that was guessed wrong
+  shows there.
 - Review of 2026-12-31 added refusals and stops that the verify clauses do not
   name: a voltage or current of zero or less is no reading; the second between
   two looks cannot be stretched by the config; a power mode that changes during a

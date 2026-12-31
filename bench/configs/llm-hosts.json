@@ -23,7 +23,7 @@
     "request_timeout_seconds": 300
   },
   "system_files": {
-    "about": "Where the script looks. All are read, none is written. Patterns are shell globs; the first that matches is used. Not confirmed on the board yet (task 2.4).",
+    "about": "Where the script looks. All are read, none is written. Patterns are shell globs; the first that matches is used. Confirmed on the board on 2026-12-31: every file was there, and the script read it without root rights (docs/benchmarks/data/llm-hosts-orin-nx/check-20261231T154000Z).",
     "l4t_release": "/etc/nv_tegra_release",
     "power_modes": "/etc/nvpmodel.conf",
     "power_mode_now": "/var/lib/nvpmodel/status",
