@@ -22,7 +22,7 @@
 //! treated as [`OperatorStatus::Implemented`]. Any op neither in the
 //! registry nor the roadmap is [`OperatorStatus::Unrecognized`].
 
-use smallaios_onnx_rt::operators::OperatorRegistry;
+use smallaios_onnx_rt::operators::{OperatorRegistry, SUPPORTED_OPS_INVENTORY};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -200,135 +200,17 @@ impl Inventory {
 
 /// Collects the canonical names of every op in `OperatorRegistry::new()`.
 ///
-/// Instead of re-deriving the list from `OpKind`, we probe the registry
-/// for every ONNX op we know the name of. This keeps the probe working
-/// even as the registry grows — it just needs the probing list to stay
-/// reasonably comprehensive (expanded when new ops are added).
+/// The names come from `SUPPORTED_OPS_INVENTORY`, the runtime's own list
+/// of operators; a test in `smallaios-onnx-rt` keeps that list equal to the
+/// dispatch registry. Each name is still checked against the registry, so
+/// an op counts only when the runtime accepts it.
 fn all_registered_op_names() -> Vec<String> {
     let reg = OperatorRegistry::new();
-    // Baseline candidate set. When new ops are added to `OpKind` in
-    // `smallaios-onnx-rt`, they should be added here as well. This list
-    // is intentionally a superset of the current `OpKind` enum.
-    const CANDIDATES: &[&str] = &[
-        // Arithmetic / elementwise
-        "Add",
-        "Sub",
-        "Mul",
-        "Div",
-        "MatMul",
-        "Mod",
-        "Pow",
-        "Neg",
-        "Abs",
-        "Reciprocal",
-        "Sqrt",
-        "Sign",
-        "Sum",
-        "Mean",
-        "Max",
-        "Min",
-        "And",
-        "Or",
-        "Xor",
-        "Not",
-        "Equal",
-        "Greater",
-        "Less",
-        "GreaterOrEqual",
-        "LessOrEqual",
-        // Trig / exponential
-        "Exp",
-        "Log",
-        "Sin",
-        "Cos",
-        "Tan",
-        "Sinh",
-        "Cosh",
-        "Tanh",
-        "Asin",
-        "Acos",
-        "Atan",
-        "Asinh",
-        "Acosh",
-        "Atanh",
-        "Erf",
-        // Activations
-        "Relu",
-        "Sigmoid",
-        "Softmax",
-        "LogSoftmax",
-        "PRelu",
-        "LeakyRelu",
-        "Elu",
-        "Gelu",
-        "HardSigmoid",
-        "HardSwish",
-        "Selu",
-        "Celu",
-        "Softplus",
-        "Softsign",
-        "ThresholdedRelu",
-        // Convolution / pooling
-        "Conv",
-        "ConvTranspose",
-        "MaxPool",
-        "AveragePool",
-        "GlobalAveragePool",
-        "GlobalMaxPool",
-        "BatchNormalization",
-        "InstanceNormalization",
-        "GroupNormalization",
-        // Shape manipulation
-        "Reshape",
-        "Transpose",
-        "Flatten",
-        "Squeeze",
-        "Unsqueeze",
-        "Expand",
-        "Tile",
-        "Identity",
-        "Shape",
-        "Size",
-        // Data movement
-        "Concat",
-        "Gather",
-        "GatherElements",
-        "GatherND",
-        "Scatter",
-        "ScatterElements",
-        "ScatterND",
-        "Slice",
-        "Pad",
-        "Where",
-        "Split",
-        // Linear algebra / normalization
-        "Gemm",
-        "LayerNormalization",
-        "LpNormalization",
-        "MeanVarianceNormalization",
-        // Type / reduction
-        "Cast",
-        "Clip",
-        "ReduceMean",
-        "ReduceSum",
-        "ReduceMax",
-        "ReduceMin",
-        "ReduceProd",
-        "ArgMax",
-        "ArgMin",
-        "TopK",
-        // Random / constants
-        "Constant",
-        "ConstantOfShape",
-        "Range",
-        // Quantization
-        "DequantizeLinear",
-        "QuantizeLinear",
-    ];
-    CANDIDATES
+    SUPPORTED_OPS_INVENTORY
         .iter()
+        .map(|(name, _)| *name)
         .filter(|name| reg.is_supported(name))
-        .map(|n| (*n).to_string())
+        .map(str::to_string)
         .collect()
 }
 
@@ -495,23 +377,42 @@ mod tests {
 
     #[test]
     fn inventory_records_planned_op_not_in_registry() {
-        // Pick an op genuinely not yet in the runtime registry. Phase 1
-        // (Sin/Cos/etc.) and Phase 2 building blocks (Gelu/Pow/etc.) are
-        // already implemented in develop, so they would be overridden by
-        // the registry to `Implemented`. `Bernoulli` is a Phase 2
-        // generative op still listed as Planned-P2.
-        let src = "| Bernoulli | Planned-P2 | stochastic masking |";
+        // The name is invented, so the runtime registry can never take it
+        // over and the roadmap row stays the only source of its status.
+        let src = "| TestOnlyPlannedOp | Planned-P2 | not a real operator |";
         let inv = Inventory::from_roadmap_str(src);
         assert_eq!(
-            inv.status_of("Bernoulli"),
+            inv.status_of("TestOnlyPlannedOp"),
             OperatorStatus::Planned(Phase::P2)
         );
     }
 
     #[test]
+    fn registered_ops_are_the_runtime_inventory() {
+        // The probe must see every operator the runtime dispatches, not a
+        // hand-kept subset: one name per registry entry.
+        let inv = Inventory::from_roadmap_str("");
+        assert_eq!(
+            inv.registered_ops().len(),
+            OperatorRegistry::new().supported_count()
+        );
+        for (name, status) in SUPPORTED_OPS_INVENTORY {
+            let implemented = matches!(
+                status,
+                smallaios_onnx_rt::operators::OperatorStatus::Implemented
+            );
+            assert_eq!(
+                inv.registered_ops().iter().any(|n| n == name),
+                implemented,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_real_roadmap_file() {
-        // Test that the actual roadmap file parses without panicking
-        // and produces a non-trivial inventory.
+        // The roadmap file parses, and it agrees with the runtime. The
+        // checks name no operator that can move from planned to implemented.
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/onnx-coverage-roadmap.md"
@@ -522,13 +423,18 @@ mod tests {
             "expected roadmap to contribute >30 ops, got {}",
             inv.len()
         );
-        // Known Phase 2 planned ops (not yet implemented in develop).
-        assert_eq!(
-            inv.status_of("Bernoulli"),
-            OperatorStatus::Planned(Phase::P2)
+        // Every operator the runtime dispatches is implemented, whatever the
+        // document says.
+        for op in inv.registered_ops() {
+            assert_eq!(inv.status_of(op), OperatorStatus::Implemented, "{op}");
+        }
+        // The document does not call a dispatched operator planned or skipped.
+        assert!(
+            inv.drifts().is_empty(),
+            "docs/onnx-coverage-roadmap.md disagrees with the runtime: {:?}",
+            inv.drifts()
         );
-        assert_eq!(inv.status_of("Loop"), OperatorStatus::Planned(Phase::P2));
-        // Known deprecated skip.
+        // A deprecated operator stays skipped.
         assert_eq!(inv.status_of("Affine"), OperatorStatus::SkippedDeprecated);
     }
 }
