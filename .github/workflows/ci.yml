@@ -804,6 +804,11 @@ jobs:
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cores.efi
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,boot-screen,llm,more-cores \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen-cores.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features cooling-test,orin-gpu,boot-screen,model-files $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu.efi
           cargo build --release --target aarch64-unknown-uefi \
@@ -826,14 +831,20 @@ jobs:
       - name: Answer a prompt with a tiny Granite, and stop when it gets hot
         run: scripts/test-llm.sh tiny build/llm.efi build/tiny build/llm-logs
       # Three boots at a time, each machine on one host thread whatever its
-      # number of cores: the runner has four. The 26 boots took 95 s on a PC
+      # number of cores: the runner has four. The 31 boots took 110 s on a PC
       # of 20 cores, the one with eight cores 9 s when run alone.
       - name: The same answer on 2, 4 and 8 cores, entered at EL2 and at EL1, and cores that fail
         if: success() || failure()
         run: scripts/test-llm-cores.sh tiny build/cores.efi build/tiny build/cores-logs
+      # On one host thread the cores take turns, and no two ever run at the
+      # same time. So one boot more, alone, with a host thread for each of its
+      # four cores: one for each core of the runner.
+      - name: The same answer on 4 cores that run at the same time
+        if: success() || failure()
+        run: THREAD=multi JOBS=1 scripts/test-llm-cores.sh tiny build/cores.efi build/tiny build/cores-threads-logs el2-4
       - name: Show the logs of a failed model test
         if: failure()
-        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log build/cores-logs/*.log || true
+        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log build/cores-logs/*.log build/cores-threads-logs/*.log || true
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
@@ -904,7 +915,7 @@ jobs:
         run: scripts/test-orin-gpu-baseline.sh
       - name: Boot screen, compared pixel by pixel
         if: success() || failure()
-        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny
+        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny build/screen-cores.efi
       - name: Show the logs of a failed boot screen test
         if: failure()
         run: tail -n 40 screen-logs/*.log
@@ -1697,7 +1708,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [kernel, security, ipc, net, posix, bus, bench]
+        crate: [kernel, security, sched-types, ipc, net, posix, bus, bench]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly

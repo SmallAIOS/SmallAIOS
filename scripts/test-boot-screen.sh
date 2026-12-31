@@ -10,10 +10,13 @@
 # what it shows after a fatal error.
 #
 # Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory] [model directory]
+#                            [image with more cores]
 #
 # The image must be built with `--features cooling-test,boot-screen`. If it has
 # `llm` too, give the tiny test model with a SHA256SUMS: one more boot then
-# checks that the panel goes on while the kernel answers a prompt.
+# checks that the panel goes on while the kernel answers a prompt. With an
+# image that has `more-cores` as well, a boot with two cores checks that the
+# panel says on how many cores the answer was worked out.
 # `boot_picture` is the example program of the kernel crate:
 #   cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3.
@@ -25,6 +28,7 @@ efi=$1
 picture=$2
 logs=${3:-boot-screen-logs}
 model=${4:-}
+cores_efi=${5:-}
 [ -f "$efi" ] && [ -x "$picture" ] || { echo "FAIL: $efi or $picture is missing"; exit 1; }
 mkdir -p "$logs"
 work=$(mktemp -d)
@@ -62,14 +66,22 @@ PY
 #      [display memory for the device tree: address, width, height, bytes per
 #      line] [temperatures] [fan speeds]
 # A second screenshot, <name>-later, is taken at the end if there is one.
+# SMP=<cores of the machine> STAGE=<line for \gpu\stages.txt> IMAGE=<disk>
+# before the call give another machine, a stage file and another kernel.
 boot() {
     local name=$1 device=$2 flags=$3 shoot=$4 until=${5:-heartbeat 3 }
     local memory=${6:-} temperatures=${7:-40250} speeds=${8:-5000} orin=', "nvidia,tegra234"'
     [ "$flags" = "${flags#-}" ] || { orin=''; flags=${flags#-}; }
-    local d=$work/$name log=$logs/$name.log
+    local d=$work/$name log=$logs/$name.log smp=${SMP:-1} tree=$work/virt.dts
     mkdir -p "$d"
+    if [ "$smp" != 1 ]; then
+        tree=$d/virt.dts
+        qemu-system-aarch64 -M "$machine,dumpdtb=$d/virt.dtb" -cpu cortex-a72 -smp "$smp" -m 1G \
+            -display none -nic none >/dev/null 2>&1
+        dtc -q -I dtb -O dts "$d/virt.dtb" > "$tree"
+    fi
     sed 's/compatible = "linux,dummy-virt";/compatible = "linux,dummy-virt"'"$orin"';/
-         $d' "$work/virt.dts" > "$d/test.dts"
+         $d' "$tree" > "$d/test.dts"
     printf 'smallaios-test { flags = "%s"; temperatures = "%s"; speeds = "%s"; };\n' \
         "${flags//,/\", \"}" "${temperatures//,/\", \"}" "${speeds//,/\", \"}" >> "$d/test.dts"
     if [ -n "$memory" ]; then
@@ -81,12 +93,19 @@ boot() {
     echo '};' >> "$d/test.dts"
     dtc -q -I dts -O dtb "$d/test.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
-    cp "$img" "$d/img"
+    cp "${IMAGE:-$img}" "$d/img"
     case $flags in *llm-tiny*) mcopy -s -i "$d/img" "$model" ::/model ;; esac
+    if [ -n "${STAGE:-}" ]; then
+        printf '%s\r\n' "$STAGE" > "$d/stages.txt"
+        mmd -i "$d/img" ::/gpu
+        mcopy -i "$d/img" "$d/stages.txt" ::/gpu/stages.txt
+    fi
     : > "$log"
     rm -f "$logs/$name.ppm" "$logs/$name-later.ppm"
     local screen=()
     [ "$device" = none ] || screen=(-device "$device")
+    # More cores on one host thread: an idle core spins in QEMU.
+    [ "$smp" = 1 ] || screen+=(-smp "$smp" -accel tcg,thread=single)
     timeout 60 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m 1G \
         -display none -nic none -vga none -monitor "unix:$d/monitor,server,nowait" \
         -dtb "$d/test.dtb" "${screen[@]}" \
@@ -316,6 +335,32 @@ if [ -n "$model" ]; then
     panel refuse refuse-later - '4|5'
     printf 'kprompt.txt: empty; the usual question is asked\nk\nkNo answer: refused, too-hot\n' > "$work/said"
     panel badprompt badprompt-later - '4|5'
+fi
+
+# The answer once more on two cores: the panel says on how many it was worked
+# out, and how fast that was on one.
+if [ -n "$model" ] && [ -n "$cores_efi" ]; then
+    boots=$((boots + 1))
+    cp "$img" "$work/cores.img"
+    mdel -i "$work/cores.img" ::/EFI/BOOT/BOOTAA64.EFI
+    mcopy -i "$work/cores.img" "$cores_efi" ::/EFI/BOOT/BOOTAA64.EFI || exit 1
+    SMP=2 STAGE='cores 2' IMAGE=$work/cores.img \
+        boot cores ramfb screen-uncached,llm-tiny,llm-slow,smp-all none 'Highest temperature' "$good"
+    in_order cores 'Live panel on' '^\[llm\]  Prompt: ' '^\[smp\]  Core 1 \(0x1\) runs' '^\[smp\]  2 cores compute: 0, 1\.' \
+        '^\[llm\]  Answer: .* tokens/s, on 2 cores$' '^\[smp\]  Rows of shared products by core: 0: [1-9][0-9]*, 1: [1-9][0-9]*$' \
+        'bits of the answer on 1 core' 'Highest temperature'
+    answer=$(sed -n '/End of answer/,$p' "$logs/cores.log" | sed -n 's/^\[llm\] | //p' | head -1)
+    rate=$(sed -nE 's/.* steps in .* ms, ([0-9.]+) tokens\/s, on 1 core$/\1/p' "$logs/cores.log")
+    ms=$(sed -nE 's/^\[llm\]  Prompt: [0-9]+ tokens in ([0-9]+) ms.*/\1/p' "$logs/cores.log")
+    rate2=$(sed -nE 's/.* steps in .* ms, ([0-9.]+) tokens\/s, on 2 cores$/\1/p' "$logs/cores.log")
+    ms2=$(sed -nE 's/^\[llm\]  Prompt on 2 cores: [0-9]+ tokens in ([0-9]+) ms.*/\1/p' "$logs/cores.log")
+    [ -n "$answer" ] && [ -n "$rate" ] && [ -n "$ms" ] && [ -n "$rate2" ] && [ -n "$ms2" ] ||
+        fail cores "no complete answer on one core and on two on serial"
+    printf 'k> hi there\nm%s\nk%s tokens/s, on 1 core. The prompt took %d.%d s\nk%s tokens/s, on 2 cores (1 core: %s). The prompt took %d.%d s\n' \
+        "$answer" "$rate" $((ms / 1000)) $((ms % 1000 / 100)) "$rate2" "$rate" $((ms2 / 1000)) $((ms2 % 1000 / 100)) > "$work/said"
+    talk=(--talk "$work/said")
+    beat=$(sed -nE '/Highest temperature/q; s/^\[tick\] heartbeat ([0-9]+) .*/\1/p' "$logs/cores.log" | tail -1)
+    panel cores cores-later - "$beat|$((beat + 1))"
 fi
 
 [ $failed = 0 ] || exit 1
