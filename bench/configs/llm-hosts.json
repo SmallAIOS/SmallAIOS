@@ -1,0 +1,199 @@
+{
+  "format": 1,
+  "about": "Pins, options and setups for bench/scripts/llm_hosts.py. Method: openspec/changes/llm-host-comparison-v1/design.md. A new version of a host or model is a new entry, never a replacement.",
+  "board": "Seeed reComputer J4012: Jetson Orin NX 16 GB on a J401 carrier, L4T 36.4.7",
+  "limits": {
+    "about": "The script has the same figures built in and takes the stricter of the two, so this file can lower a limit and cannot raise one.",
+    "modes_allowed": ["10W", "15W", "25W"],
+    "modes_refused": {
+      "40W": "above 25 W",
+      "MAXN": "no power budget",
+      "MAXN_SUPER": "no power budget; Seeed warns that it can damage the module on this carrier"
+    },
+    "current_ma_max": 4800,
+    "power_mw_max": 25000,
+    "power_over_seconds": 5,
+    "temperature_mc_max": 85000,
+    "look_seconds": 1,
+    "logger_max_age_seconds": 5,
+    "memory_free_mb_min": 4096,
+    "disk_reserve_gb": 2,
+    "runs_counted": 5,
+    "start_timeout_seconds": 300,
+    "request_timeout_seconds": 300
+  },
+  "system_files": {
+    "about": "Where the script looks. All are read, none is written. Patterns are shell globs; the first that matches is used. Not confirmed on the board yet (task 2.4).",
+    "l4t_release": "/etc/nv_tegra_release",
+    "power_modes": "/etc/nvpmodel.conf",
+    "power_mode_now": "/var/lib/nvpmodel/status",
+    "power_mode_tool": "/usr/sbin/nvpmodel",
+    "sensor_labels": "/sys/class/hwmon/hwmon*/in*_label",
+    "sensor_name": "VDD_IN",
+    "temperatures": "/sys/class/thermal/thermal_zone*/temp",
+    "cooling_states": "/sys/class/thermal/cooling_device*/cur_state",
+    "throttle_counters": "/sys/class/hwmon/hwmon*/oc*_event_cnt",
+    "gpu_rate": ["/sys/class/devfreq/17000000.gpu", "/sys/class/devfreq/*gpu*", "/sys/class/devfreq/*.ga10b"],
+    "gpu_load": ["/sys/devices/platform/gpu.0/load", "/sys/devices/platform/bus@0/17000000.gpu/load", "/sys/devices/platform/17000000.gpu/load"],
+    "gpu_units_off": ["/sys/devices/platform/gpu.0/tpc_pg_mask", "/sys/devices/platform/bus@0/17000000.gpu/tpc_pg_mask", "/sys/devices/platform/17000000.gpu/tpc_pg_mask"],
+    "gpu_units": 4,
+    "cpus_online": "/sys/devices/system/cpu/online",
+    "cpu_rate": "/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq",
+    "cpu_rate_max": "/sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq",
+    "memory": "/proc/meminfo"
+  },
+  "hosts": {
+    "llama.cpp-b8708": {
+      "name": "llama.cpp",
+      "version": "b8708, CUDA 12.6, L4T r36.4",
+      "api": "llama.cpp",
+      "image": "ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b",
+      "image_download_bytes": 6575787303,
+      "image_checked": "2026-12-31: the registry's manifest for this name has this SHA-256; 48 layers, linux/arm64",
+      "disk_needed_gb_before_download": 26,
+      "port": 8080,
+      "health": "/health",
+      "environment": {"LLAMA_OFFLINE": "1", "HF_HUB_OFFLINE": "1"},
+      "command": ["llama-server", "--offline", "--no-webui", "--host", "127.0.0.1", "--port", "{port}", "-m", "/models/{model}", "-c", "1024", "-np", "1"],
+      "command_gpu": ["-ngl", "99"],
+      "command_cpu": ["--device", "none", "--no-op-offload", "-ngl", "0", "-t", "{threads}", "-tb", "{threads}"],
+      "request": {"n_predict": "{max_new_tokens}", "temperature": 0, "top_k": 1, "samplers": ["top_k"], "cache_prompt": false, "return_tokens": true, "stream": true}
+    },
+    "vllm-0.19.0": {
+      "name": "vLLM",
+      "version": "0.19.0, CUDA 12.6, L4T r36.4",
+      "api": "vllm",
+      "image": "ghcr.io/nvidia-ai-iot/vllm@sha256:817f0f940d2d9c9067d861d2118d7bf58c40873598f0c35e19c8516269ebc4bd",
+      "image_download_bytes": 9080002336,
+      "image_checked": "2026-12-31: the registry's manifest for this name has this SHA-256; 103 layers, linux/arm64",
+      "disk_needed_gb_before_download": 34,
+      "port": 8000,
+      "health": "/health",
+      "environment": {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1"},
+      "command": ["vllm", "serve", "/models/{model}", "--host", "127.0.0.1", "--port", "{port}", "--served-model-name", "granite", "--dtype", "bfloat16", "--max-model-len", "1024", "--max-num-seqs", "1", "--gpu-memory-utilization", "0.4", "--no-enable-prefix-caching"],
+      "command_gpu": [],
+      "request": {"model": "granite", "max_tokens": "{max_new_tokens}", "temperature": 0, "stream": true, "return_token_ids": true, "skip_special_tokens": false, "add_special_tokens": false}
+    }
+  },
+  "models": {
+    "granite-350m-bf16-gguf-ibm": {
+      "name": "granite-4.0-350m-bf16.gguf",
+      "dtype": "BF16",
+      "source": "https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF, revision e9eb7109c8415b16669bb0a2207c151babc4d18a",
+      "files": {
+        "granite-4.0-350m-bf16.gguf": {"bytes": 708439456, "sha256": "431e956cac90a7e4d36a9b37bb086c413491c598bb51f90ada8e0c75d0219645"}
+      },
+      "checked": "2026-12-31: size and SHA-256 as the model page lists them at that revision"
+    },
+    "granite-350m-bf16-gguf-own": {
+      "name": "granite-4.0-350m-bf16-own.gguf",
+      "dtype": "BF16",
+      "source": "our conversion of ibm-granite/granite-4.0-350m at bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2 (task 2.1). Used only if IBM's file differs in a tensor",
+      "files": {
+        "granite-4.0-350m-bf16-own.gguf": {"bytes": null, "sha256": null}
+      },
+      "checked": "not made yet"
+    },
+    "granite-350m-f16-gguf": {
+      "name": "granite-4.0-350m-f16.gguf",
+      "dtype": "F16",
+      "source": "made from the BF16 file with llama-quantize of the pinned image (task 4.2)",
+      "files": {
+        "granite-4.0-350m-f16.gguf": {"bytes": null, "sha256": null}
+      },
+      "checked": "not made yet"
+    },
+    "granite-350m-safetensors": {
+      "name": "granite-4.0-350m",
+      "dtype": "BF16",
+      "source": "https://huggingface.co/ibm-granite/granite-4.0-350m, revision bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2",
+      "files": {
+        "granite-4.0-350m/model.safetensors": {"bytes": 704786224, "sha256": "21bc1ccaf0eb6a8a503addd93cb7422df71129de0a641a5525e4a665813b6dfc"},
+        "granite-4.0-350m/config.json": {"bytes": 1764, "git_blob": "2cb1a8bd37fd1aa27ae6a799314e4a9374912691"},
+        "granite-4.0-350m/generation_config.json": {"bytes": 147, "git_blob": "2eed7ca2d26ec1a753b8800e0bae20c824e8b015"},
+        "granite-4.0-350m/tokenizer.json": {"bytes": 7153421, "git_blob": "d7e1714703eb97dcef3435aa50eb1de1cf241d62"},
+        "granite-4.0-350m/tokenizer_config.json": {"bytes": 17659, "git_blob": "7a6b382740c0c6587ae8af40aeb4b40f8fb8c431"},
+        "granite-4.0-350m/special_tokens_map.json": {"bytes": 579, "git_blob": "3f67e7c50d57b16925f4f15469a774e7bf439047"},
+        "granite-4.0-350m/vocab.json": {"bytes": 1612704, "git_blob": "4764ec73731a47701c2f49b01bb428342870f498"},
+        "granite-4.0-350m/merges.txt": {"bytes": 916646, "git_blob": "354558edcdbd64ca7abd407b8be3d5d09d39d781"},
+        "granite-4.0-350m/chat_template.jinja": {"bytes": 6418, "git_blob": "82e3ebf57b6de47c0c4e722dde0e33915f73bfe8"}
+      },
+      "checked": "2026-12-31: sizes, SHA-256 of the weights and git ids of the small files as the model page lists them at that revision"
+    }
+  },
+  "questions": {
+    "recorded": {
+      "reference": "onnx-rt/tests/fixtures/granite-4.0-350m/reference.json",
+      "max_new_tokens": 128,
+      "rule": "exact",
+      "end_token": 100257,
+      "mark": "provisional: 7 answer steps"
+    },
+    "longer": {
+      "reference": null,
+      "max_new_tokens": 128,
+      "rule": "position",
+      "end_token": 100257,
+      "mark": "",
+      "missing": "the longer question is not recorded yet (task 3.1)"
+    }
+  },
+  "settings": {
+    "0": {
+      "name": "Linux as found",
+      "modes": ["10W", "15W", "25W"],
+      "mark": "not at equal clocks"
+    },
+    "A": {
+      "name": "Linux in its 25 W mode",
+      "modes": ["25W"],
+      "expected": {"cpus_online": 8, "cpu_khz_max": 1497600, "gpu_hz_max": 408000000, "gpu_units": 4},
+      "mark": "the 25 W mode limits the GPU to 408 MHz of 918 MHz; a host would probably be faster in the standard MAXN mode, which was not run"
+    },
+    "B": {
+      "name": "Linux near SmallAIOS's clocks",
+      "modes": ["25W"],
+      "needs_memory_rate": true,
+      "expected": {"gpu_hz_max": 306000000, "cpu_khz_max": null, "memory_mhz": null},
+      "missing": "the bare board's CPU and memory rates are not recorded yet (tasks 3.2 and 3.5)",
+      "mark": ""
+    }
+  },
+  "serial": {
+    "about": "Lines of the bare board's serial log that 'serial' reads. The rate lines are a proposal for task 3.2; until the board prints them the rates are 'not measured'.",
+    "rates": {
+      "gpu_mhz": "GPU rate: ([0-9.]+) MHz",
+      "memory_mhz": "Memory rate: ([0-9.]+) MHz",
+      "cpu_mhz": "CPU rate: ([0-9.]+) MHz"
+    }
+  },
+  "setups": {
+    "smallaios-cpu-recorded": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "recorded"},
+    "smallaios-gpu-recorded": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "recorded"},
+    "smallaios-cpu-longer": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "CPU, 1 core", "dtype": "BF16", "question": "longer"},
+    "smallaios-gpu-longer": {"system": "SmallAIOS", "serial": true, "model": "granite-350m-safetensors", "path": "GPU for the weight matrices, 1 core for the rest", "dtype": "BF16", "question": "longer"},
+
+    "llama-gpu-0-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "0", "question": "recorded"},
+
+    "llama-gpu-A-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "A", "question": "recorded"},
+    "llama-gpu-A-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "A", "question": "longer"},
+    "llama-cpu1-A-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": 1, "setting": "A", "question": "recorded"},
+    "llama-cpu1-A-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": 1, "setting": "A", "question": "longer"},
+    "llama-cpuall-A-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": "all", "setting": "A", "question": "recorded"},
+    "llama-cpuall-A-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": "all", "setting": "A", "question": "longer"},
+    "llama-cpu1-f16-A-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-f16-gguf", "device": "cpu", "threads": 1, "setting": "A", "question": "recorded"},
+    "llama-cpu1-f16-A-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-f16-gguf", "device": "cpu", "threads": 1, "setting": "A", "question": "longer"},
+    "llama-cpuall-f16-A-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-f16-gguf", "device": "cpu", "threads": "all", "setting": "A", "question": "recorded"},
+    "llama-cpuall-f16-A-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-f16-gguf", "device": "cpu", "threads": "all", "setting": "A", "question": "longer"},
+
+    "llama-gpu-B-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "B", "question": "recorded"},
+    "llama-gpu-B-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "gpu", "setting": "B", "question": "longer"},
+    "llama-cpu1-B-recorded": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": 1, "setting": "B", "question": "recorded"},
+    "llama-cpu1-B-longer": {"host": "llama.cpp-b8708", "model": "granite-350m-bf16-gguf-ibm", "device": "cpu", "threads": 1, "setting": "B", "question": "longer"},
+
+    "vllm-gpu-A-recorded": {"host": "vllm-0.19.0", "model": "granite-350m-safetensors", "device": "gpu", "setting": "A", "question": "recorded"},
+    "vllm-gpu-A-longer": {"host": "vllm-0.19.0", "model": "granite-350m-safetensors", "device": "gpu", "setting": "A", "question": "longer"},
+    "vllm-gpu-B-recorded": {"host": "vllm-0.19.0", "model": "granite-350m-safetensors", "device": "gpu", "setting": "B", "question": "recorded"},
+    "vllm-gpu-B-longer": {"host": "vllm-0.19.0", "model": "granite-350m-safetensors", "device": "gpu", "setting": "B", "question": "longer"}
+  }
+}

@@ -151,6 +151,8 @@ jobs:
         run: |
           python3 scripts/test_check_openspec_layout.py
           python3 scripts/check_openspec_layout.py
+      - name: Test the script that measures LLM hosts on the board
+        run: python3 bench/scripts/test_llm_hosts.py
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
 

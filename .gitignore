@@ -32,6 +32,10 @@ states/
 # Compiled device tree blobs (built from dts/ sources)
 *.dtb
 
+# What an LLM host printed during a measurement (bench/scripts/llm_hosts.py).
+# It may name the machine, so it is not a result.
+*.host.log
+
 # Sphinx documentation build artifacts
 docs/_build/
 
