@@ -5,7 +5,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 ## 1. Inventory and ban list
 
 - [ ] 1.1 (old 1.1) Write `docs/crypto-inventory.md` with every use of cryptography, its location, algorithm, purpose, running state and protection period, and for each use that depends only on a classical public-key algorithm the planned replacement or the reason it stays; verify by comparing it with a search for all callers of `security::crypto` and all crypto code outside that crate, and add any further function that reports false success to group 2
-- [ ] 1.2 (old 1.7) Extend the ban list in `deny.toml` as the `crypto-validation-policy` delta names it; verify that `cargo deny check bans` passes and that a trial copy with one banned crate fails
+- [x] 1.2 (old 1.7) Extend the ban list in `deny.toml` as the `crypto-validation-policy` delta names it; verify that `cargo deny check bans` passes and that a trial copy with one banned crate fails
 
 ## 2. Refuse instead of pretending
 

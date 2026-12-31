@@ -52,6 +52,15 @@ deny = [
     { crate = "mbedtls-sys-auto", reason = "C crypto banned — docs/crypto-validation.md" },
     { crate = "libsodium-sys", reason = "C crypto banned — docs/crypto-validation.md" },
     { crate = "sodiumoxide", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "aws-lc-rs", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "aws-lc-sys", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "aws-lc-fips-sys", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "wolfssl-wolfcrypt", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "wolfcrypt", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "wolfcrypt-rs", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "mlkem-native", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "pqcrypto-kyber", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "pqcrypto-dilithium", reason = "C crypto banned — docs/crypto-validation.md" },
 ]
 
 # Sources — crates.io only for production deps
