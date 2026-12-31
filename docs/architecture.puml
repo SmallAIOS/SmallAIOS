@@ -1,57 +1,76 @@
 @startuml SmallAIOS Architecture
+' Keep this file small: README.md carries it inside a link.
+' All crates and arrows: docs/architecture/logical-view.puml
 skinparam componentStyle rectangle
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
-
 skinparam component {
-  BackgroundColor<<entry>> #D6EAF8
-  BorderColor<<entry>> #2980B9
-  BackgroundColor<<service>> #D5F5E3
-  BorderColor<<service>> #27AE60
-  BackgroundColor<<kernel>> #FEF9E7
-  BorderColor<<kernel>> #F1C40F
-  BackgroundColor<<arch>> #E5E8E8
-  BorderColor<<arch>> #7F8C8D
+  BackgroundColor<<works>> #D5F5E3
+  BorderColor<<works>> #27AE60
+  BackgroundColor<<library>> #FEF9E7
+  BorderColor<<library>> #F1C40F
+}
+hide stereotype
+
+package "Entry" {
+  [Container\n(Linux process)] <<works>> as CON
+  [Bare-metal kernels\nAArch64 | RISC-V: boot, then idle or halt\nx86-64: built, no recorded boot] <<works>> as BM
 }
 
-package "Entry Layer" <<entry>> {
-  [Container / Bare-Metal Entry] <<entry>>
+package "Services" {
+  [ONNX Runtime\n+ language models] <<works>> as ORT
+  [Audit export | TLS client\nLogin | Management\n(opt-in)] <<works>> as AUD
+  [IPC] <<library>> as IPC
+  [POSIX] <<library>> as PSX
+  [File systems] <<library>> as FS
+  [Net\nTCP/IP | HTTP/2\nQUIC (not secure)] <<library>> as NET
 }
 
-package "Services Layer" <<service>> {
-  [ONNX Runtime] <<service>>
-  [IPC (Zenoh)] <<service>>
-  [POSIX Compat] <<service>>
-  [Net (TCP/QUIC)] <<service>>
-  [Security] <<service>>
-  [USB / SDR / Bus] <<service>>
+package "Drivers" {
+  [Bus | USB | SDR\nPeripheral] <<library>> as DRV
+  [GPU crates\nNVIDIA | AMD\nIntel | Apple] <<library>> as GPU
 }
 
-package "Kernel Layer" <<kernel>> {
-  [Kernel\nScheduler | Memory | Syscalls | HAL] <<kernel>>
+package "Foundation" as FND {
+  [Kernel\nMemory | Timer\n(scheduler, syscalls: library only)] <<works>> as KER
+  [Security\nCryptography\n(capabilities: library only)] <<works>> as SEC
+  [Scheduler types] <<works>> as SCH
+  [Compute] <<library>> as CMP
+  KER --> SEC
+  KER --> SCH
 }
 
-package "Architecture / Hardware Layer" <<arch>> {
-  [x86-64] <<arch>>
-  [AArch64] <<arch>>
-  [RISC-V] <<arch>>
-  [GPU\nNVIDIA | AMD | Intel] <<arch>>
-}
+CON --> ORT
+CON ..> AUD
+CON --> IPC
+CON --> PSX
+CON --> NET
+CON --> DRV
+CON ..> GPU
+CON --> FND
+BM ..> ORT
+BM ..> FS
+BM ..> GPU
+BM --> FND
+ORT ..> GPU
+ORT --> FND
+IPC ..> ORT
+IPC --> FND
+PSX ..> FS
+PSX --> FND
+FS --> AUD
+FS --> FND
+AUD --> FND
+NET --> FND
+DRV --> FND
+GPU --> FND
 
-[Container / Bare-Metal Entry] -down-> [ONNX Runtime]
-[Container / Bare-Metal Entry] -down-> [IPC (Zenoh)]
-[Container / Bare-Metal Entry] -down-> [POSIX Compat]
-
-[ONNX Runtime] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-[IPC (Zenoh)] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-[POSIX Compat] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-[Net (TCP/QUIC)] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-[Security] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-[USB / SDR / Bus] -down-> [Kernel\nScheduler | Memory | Syscalls | HAL]
-
-[Kernel\nScheduler | Memory | Syscalls | HAL] -down-> [x86-64]
-[Kernel\nScheduler | Memory | Syscalls | HAL] -down-> [AArch64]
-[Kernel\nScheduler | Memory | Syscalls | HAL] -down-> [RISC-V]
-[Kernel\nScheduler | Memory | Syscalls | HAL] -down-> [GPU\nNVIDIA | AMD | Intel]
-
+legend right
+  <back:#D5F5E3> green </back> works today
+  <back:#FEF9E7> yellow </back> library only: built and tested,
+  but no program does its real work with it yet
+  Arrow: depends on (Cargo). Dashed: optional.
+  NVIDIA GPUs work in the container through
+  the CUDA code inside ONNX Runtime.
+endlegend
 @enduml

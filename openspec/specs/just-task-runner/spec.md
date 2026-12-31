@@ -1,7 +1,9 @@
 # just-task-runner Specification
 
 ## Purpose
-TBD - created by archiving change make-to-just-migration-v1. Update Purpose after archive.
+Defines the `Justfile` as the single place for build, test, analysis,
+deployment and release commands, in place of the former Makefile.
+
 ## Requirements
 ### Requirement: All Make targets have equivalent Just recipes
 The Justfile SHALL contain a recipe for every target currently in the Makefile. Recipe names SHALL match existing target names for continuity.

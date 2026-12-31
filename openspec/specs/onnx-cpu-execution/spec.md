@@ -53,7 +53,28 @@ The executor's `dispatch_node` function SHALL check for an available GPU backend
 - **AND** the final graph outputs MUST be identical (within floating-point tolerance) to a pure-CPU execution of the same graph
 
 ### Requirement: Node Attribute Propagation
-The ONNX runtime SHALL propagate operator attributes from the ONNX protobuf `NodeProto` through to operator dispatch. For the Conv, BatchNormalization, pooling (`MaxPool` / `AveragePool` / `GlobalAveragePool`), and activation (`Relu` / `Clip` / `LeakyRelu`) operators, the runtime SHALL parse attributes once via a shared parser (`ConvAttrs::from_attributes`, `BatchNormAttrs::from_attributes`, `PoolAttrs::from_attributes`, or direct attribute lookup for activations) and pass the parsed result to both the CPU and CUDA dispatch paths. For the Conv operator specifically, the runtime SHALL parse `strides`, `pads`, `dilations`, and `group` with ONNX-default fallbacks (`strides = [1, 1]`, `pads = [0, 0, 0, 0]`, `dilations = [1, 1]`, `group = 1`), expose them to both the CPU and CUDA dispatch paths via a single shared `ConvAttrs` value, and honor every attribute in the executed kernel. Unknown or unsupported attribute values (for example an `auto_pad` mode the runtime does not handle) SHALL surface as `OpError::InvalidAttribute` rather than being silently dropped.
+The ONNX runtime SHALL propagate operator attributes from the ONNX protobuf `NodeProto` through to operator dispatch.
+
+#### Scenario: Softmax operator receives axis attribute
+- **WHEN** a Softmax node specifies an `axis` attribute
+- **THEN** the executor MUST pass the axis value to `op_softmax`
+- **AND** softmax normalization MUST be computed along the specified axis
+
+### Requirement: Shared Attribute Parsers for CPU and CUDA Dispatch
+For the Conv, BatchNormalization, pooling (`MaxPool` / `AveragePool` / `GlobalAveragePool`), and activation (`Relu` / `Clip` / `LeakyRelu`) operators, the runtime SHALL parse attributes once via a shared parser (`ConvAttrs::from_attributes`, `BatchNormAttrs::from_attributes`, `PoolAttrs::from_attributes`, or direct attribute lookup for activations) and pass the parsed result to both the CPU and CUDA dispatch paths.
+
+#### Scenario: BatchNormalization operator receives epsilon and momentum attributes
+- **WHEN** a `BatchNormalization` node specifies `epsilon` or `momentum`
+- **THEN** the executor MUST construct a `BatchNormAttrs` value via `BatchNormAttrs::from_attributes`
+- **AND** MUST pass this `BatchNormAttrs` to both the CPU and CUDA dispatch paths
+
+#### Scenario: Pool operators receive kernel_shape / pads / strides attributes
+- **WHEN** a `MaxPool` or `AveragePool` node specifies `kernel_shape`, `pads`, or `strides`
+- **THEN** the executor MUST construct a `PoolAttrs` value via `PoolAttrs::from_attributes`
+- **AND** MUST pass this `PoolAttrs` to both the CPU and CUDA dispatch paths
+
+### Requirement: Conv Attribute Propagation
+For the Conv operator specifically, the runtime SHALL parse `strides`, `pads`, `dilations`, and `group` with ONNX-default fallbacks (`strides = [1, 1]`, `pads = [0, 0, 0, 0]`, `dilations = [1, 1]`, `group = 1`), expose them to both the CPU and CUDA dispatch paths via a single shared `ConvAttrs` value, and honor every attribute in the executed kernel.
 
 #### Scenario: Conv operator receives padding, stride, dilation, and group attributes
 - **WHEN** a Conv node specifies any combination of `pads`, `strides`, `dilations`, and `group` attributes
@@ -78,25 +99,13 @@ The ONNX runtime SHALL propagate operator attributes from the ONNX protobuf `Nod
 - **THEN** `ConvAttrs::from_attributes` MUST produce `group = 1`, `strides = [1, 1]`, `pads = [0, 0, 0, 0]`, `dilations = [1, 1]`
 - **AND** the resulting output tensor MUST be byte-identical to the pre-change behavior of `op_conv`
 
+### Requirement: Unsupported Attribute Values Are Rejected
+Unknown or unsupported attribute values (for example an `auto_pad` mode the runtime does not handle) SHALL surface as `OpError::InvalidAttribute` rather than being silently dropped.
+
 #### Scenario: Unsupported attribute surfaces a loud error
 - **WHEN** a Conv, BatchNormalization, or pooling node carries an attribute value the runtime does not yet support (for example `auto_pad = "SAME_UPPER"` when explicit `pads` is expected)
 - **THEN** the corresponding attribute parser MUST return `OpError::InvalidAttribute` with the offending attribute name and value
 - **AND** MUST NOT silently fall back to a default
-
-#### Scenario: BatchNormalization operator receives epsilon and momentum attributes
-- **WHEN** a `BatchNormalization` node specifies `epsilon` or `momentum`
-- **THEN** the executor MUST construct a `BatchNormAttrs` value via `BatchNormAttrs::from_attributes`
-- **AND** MUST pass this `BatchNormAttrs` to both the CPU and CUDA dispatch paths
-
-#### Scenario: Pool operators receive kernel_shape / pads / strides attributes
-- **WHEN** a `MaxPool` or `AveragePool` node specifies `kernel_shape`, `pads`, or `strides`
-- **THEN** the executor MUST construct a `PoolAttrs` value via `PoolAttrs::from_attributes`
-- **AND** MUST pass this `PoolAttrs` to both the CPU and CUDA dispatch paths
-
-#### Scenario: Softmax operator receives axis attribute
-- **WHEN** a Softmax node specifies an `axis` attribute
-- **THEN** the executor MUST pass the axis value to `op_softmax`
-- **AND** softmax normalization MUST be computed along the specified axis
 
 ### Requirement: Pooling Attribute Parser Is the Single Source of Truth
 The runtime SHALL expose `PoolAttrs::from_attributes(&[AttributeProto]) -> Result<PoolAttrs, OpError>` and call it from both the CPU dispatch path (`dispatch_node` for `MaxPool` / `AveragePool` / `GlobalAveragePool`) and the CUDA dispatch path. The CPU and CUDA paths SHALL NOT contain independent pool attribute parsers.

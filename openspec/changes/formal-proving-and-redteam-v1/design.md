@@ -110,7 +110,7 @@ Open questions: (1) vendor `.rsp` vs Git submodule? *Lean: vendor.* (2) Fuzz `ve
 
 ## Phase 3: Red-team / adversarial — design decisions
 
-Effort: ~3-4 weeks. Drives adversarial evidence for the threat model in `openspec/smallaios-kernel/specs/06-security-model.md` and the DAL A audit trail required by `openspec/smallaios-kernel/specs/12-safety-critical.md`.
+Effort: ~3-4 weeks. Drives adversarial evidence for the threat model in `docs/design-history/2026-02-original-design/specs/06-security-model.md` and the DAL A audit trail required by `openspec/specs/safety-critical/spec.md`.
 
 ### D3.1 Test crate structure
 

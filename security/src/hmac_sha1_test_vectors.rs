@@ -7,7 +7,7 @@
 //! are NOT credentials. Imported solely as oracle inputs for the
 //! regression suite.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 2202 §3 KAT vectors
+// RFC 2202 §3 KAT vectors
 
 #![allow(dead_code)]
 
@@ -18,7 +18,7 @@
 
 /// RFC 2202 §3 Test Case 1: 20-byte key of repeated 0x0b.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 2202 KAT
+// RFC 2202 KAT
 pub const RFC2202_KEY_1: &[u8] = &[
     0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
     0x0b, 0x0b, 0x0b, 0x0b,
@@ -58,7 +58,7 @@ pub const RFC2202_TAG_3_HEX: &str = "125d7342b9ac11cd91a39af48aa17b4f63f175d3";
 
 /// RFC 2202 §3 Test Case 4: 25-byte ascending key.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 2202 KAT
+// RFC 2202 KAT
 pub const RFC2202_KEY_4: &[u8] = &[
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
     0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,

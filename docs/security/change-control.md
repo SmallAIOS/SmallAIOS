@@ -16,7 +16,7 @@ A configuration baseline is established at each tagged release and consists of:
 |--------------|-----------|----------|
 | Source code | Git tag (e.g., `v0.1.0`) + commit SHA | `SmallAIOS/SmallAIOS-Design` repository |
 | Rust toolchain | Version in `rust-toolchain.toml` | `nightly-2026-02-01` |
-| SBOM | CycloneDX JSON attached to release | OCI image label + build artifact |
+| SBOM | CycloneDX JSON (planned; releases carry no SBOM today) | — |
 | Formal verification models | Git-tracked in `formal/` | TLA+ (`.tla`), Lean 4 (`.lean`), SPIN (`.pml`) |
 | Documentation | Git-tracked in `docs/` and `openspec/` | Sphinx RST, Markdown |
 | Build configuration | `.cargo/config.toml`, `Makefile`, `Cargo.toml` | Repository root |
@@ -160,11 +160,11 @@ Required when expected to affect system latency, throughput, or resource utiliza
 1. Identify previous model version in OCI registry (tag-based)
 2. Update deployment configuration to reference previous model tag
 3. Trigger model reload (container restart or API call)
-4. Verify model signature and inference output correctness
+4. Verify the hash of the model file and the inference output (signature checks are planned)
 
 **Constraints:**
 - Rollback within RTO: datacenter 30s, edge 5s, safety-critical 100ms
-- Model integrity verified (SHA-256 hash check) before loading
+- Model integrity verified (SHA-256 hash check) before loading, by hand today
 
 ### 4.3 Configuration Changes
 

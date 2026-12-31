@@ -1,7 +1,11 @@
 # onnx-quantized-operators Specification
 
 ## Purpose
-TBD - created by archiving change generative-llm-v1. Update Purpose after archive.
+Defines integer arithmetic for the 8-bit quantized ONNX operators, so that
+results stay within one quantized step of the reference runtime.
+`QLinearMatMul` uses the integer kernel; `QLinearConv` still converts to `f32`
+and back.
+
 ## Requirements
 ### Requirement: Real Int8 GEMM Kernel
 The ONNX runtime SHALL implement `op_qlinear_matmul` and `op_qlinear_conv` using a tiled int8 kernel that accumulates in `i32`, folds zero-points at the edges, and saturates on store, rather than the dequantize-compute-requantize approximation shipped in the Tier 2 quantized operators.

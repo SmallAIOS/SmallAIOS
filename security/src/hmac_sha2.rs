@@ -34,12 +34,12 @@ use crate::sha2::{Sha256, Sha384, BLOCK_LEN, DIGEST_LEN, SHA384_BLOCK_LEN, SHA38
 
 /// HMAC inner-padding byte (RFC 2104 §2).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 2104 §2 ipad, public constant
+// RFC 2104 §2 ipad, public constant
 const IPAD: u8 = 0x36;
 
 /// HMAC outer-padding byte (RFC 2104 §2).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 2104 §2 opad, public constant
+// RFC 2104 §2 opad, public constant
 const OPAD: u8 = 0x5C;
 
 /// Generate a streaming HMAC context + one-shot helper for one

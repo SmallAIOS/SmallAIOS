@@ -1,8 +1,9 @@
 # TLS Client — Operator Setup Guide
 
 `tls-client` is SmallAIOS's clean-room TLS 1.3 client: `#![no_std]`
-core, zero C dependencies, every primitive validated against
-official vectors (see `docs/crypto-validation.md`). The audit
+core, zero C dependencies. Most primitives replay official
+vectors; ML-KEM-768 and Ed25519 do not yet (see
+`docs/crypto-validation.md`). The audit
 exporter uses it for the immudb connection; this guide covers the
 operator-facing knobs. Design decisions live in
 `openspec/changes/tls-tcp-client-v1/design.md`.
@@ -165,5 +166,5 @@ retried".
 
 - `docs/verifiable-audit-log.md` — the exporter this client ships
   with, including the TLS prerequisites checklist.
-- `docs/crypto-validation.md` — how every primitive underneath is
-  validated against official vectors.
+- `docs/crypto-validation.md` — which primitives underneath are
+  validated against official vectors, and which are not yet.

@@ -76,7 +76,7 @@ impl fmt::Display for ShadowProviderError {
 /// The [`Self::stable_user_id`] field carries the slot index assigned by
 /// the loader at boot — the kernel uses it as a stable handle that
 /// outlives username changes (Phase 10).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShadowProviderEntry {
     /// Stable user identifier — the loader assigns this when the
     /// shadow file is parsed. The kernel session table refers to
@@ -100,6 +100,25 @@ pub struct ShadowProviderEntry {
     /// Whether `auth_login` SHALL require a `factor2` TOTP code for
     /// this user. Mirrors `smallaios_auth::shadow::ShadowEntry::totp_required`.
     pub totp_required: bool,
+}
+
+/// Leaves out the password hash and the TOTP secret.
+impl fmt::Debug for ShadowProviderEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowProviderEntry")
+            .field("stable_user_id", &self.stable_user_id)
+            .field("username", &self.username)
+            .field("phc", &"<redacted>")
+            .field("role", &self.role)
+            .field("flags", &self.flags)
+            .field("lockout_until_unix", &self.lockout_until_unix)
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("totp_required", &self.totp_required)
+            .finish()
+    }
 }
 
 // ─── Trait ───────────────────────────────────────────────────────────────────
@@ -382,7 +401,7 @@ mod tests {
         ShadowProviderEntry {
             stable_user_id: 0, // overwritten by seed
             username: name.to_string(),
-            // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+            // Synthetic test fixture, not a real credential
             phc: "$argon2id$v=19$m=8192,t=3,p=1$YWFhYWFhYWFhYWFhYWFhYQ$YWJjZGVmZ2hpamtsbW5vcA"
                 .to_string(),
             role: Role::Operator,
@@ -509,5 +528,26 @@ mod tests {
             p.create_user("anyone", "$argon2id$...", Role::Viewer),
             Err(ShadowProviderError::NotImplemented)
         );
+    }
+
+    #[test]
+    fn debug_output_hides_hash_and_totp_secret() {
+        let entry = ShadowProviderEntry {
+            stable_user_id: 1,
+            username: "root".to_string(),
+            phc: "hidden-hash".to_string(),
+            role: Role::Root,
+            flags: 0,
+            lockout_until_unix: 0,
+            totp_secret: Some(alloc::vec![199u8; 20]),
+            totp_required: true,
+        };
+        let text = alloc::format!("{entry:?}");
+        assert!(
+            text.contains("root") && text.contains("<redacted>"),
+            "{text}"
+        );
+        assert!(!text.contains("hidden-hash"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

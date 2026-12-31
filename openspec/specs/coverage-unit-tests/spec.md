@@ -1,7 +1,13 @@
 # coverage-unit-tests Specification
 
 ## Purpose
-TBD - created by archiving change test-coverage-v1. Update Purpose after archive.
+
+Defines the unit test coverage expected of the peripheral drivers for UART,
+GPIO, SPI, I2C and cameras, including their error paths, using simulated
+registers on the host. Several memory-mapped drivers have no simulated
+registers yet: their register access always returns an error, so their tests
+reach only the logic around it.
+
 ## Requirements
 ### Requirement: UART Driver Unit Test Coverage
 All UART driver files (ns16550a.rs, sifive.rs, pl011.rs, axi_uart_lite.rs) SHALL have at least 90% line coverage via mock-register-based unit tests.

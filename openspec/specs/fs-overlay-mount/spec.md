@@ -1,7 +1,12 @@
 # fs-overlay-mount Specification
 
 ## Purpose
-TBD - created by archiving change embedded-overlay-v1. Update Purpose after archive.
+
+Defines how `/models/` combines the read-only model partition with a
+writable layer on `/data/`, so that added models appear, replace or hide the
+shipped ones without changing the partition. The `fs` crate implements the
+lookup rules behind a feature flag.
+
 ## Requirements
 ### Requirement: Two-layer merged mount at /models/
 When the `fs-overlay-mounts` cargo feature is enabled, `/models/` SHALL present a merged view of two underlying mounts: a read-only **lower** layer backed by the active squashfs slot (per `embedded-filesystem-v1`'s `fs-squashfs-readonly`) and a read-write **upper** layer backed by `/data/models-upper/` on F2FS (per `embedded-filesystem-v1`'s `fs-f2fs-readwrite`). When the feature is disabled, `/models/` SHALL continue to be a direct squashfs mount with no upper layer.

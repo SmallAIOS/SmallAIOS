@@ -83,7 +83,7 @@ impl fmt::Display for AesGcmError {
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-/// AES-256 encryption key (zeroized on drop in production).
+/// AES-256 encryption key. The key bytes are **not** zeroized on drop yet.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AesKey {
     bytes: [u8; AES256_KEY_LEN],

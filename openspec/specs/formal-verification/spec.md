@@ -1,7 +1,14 @@
 # formal-verification Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+
+Defines the formal models of the scheduler, the memory allocator, IPC, TCP and
+type-level invariants, written for TLA+, SPIN and Lean 4, and how they are to
+be checked in continuous integration. The models check small, bounded versions
+of the design, not the Rust code itself. Continuous integration runs only the
+TLA+ and SPIN models, and a failure there does not stop a merge; the Lean
+proofs are not run.
+
 ## Requirements
 ### Requirement: TLA+ Scheduler Concurrency Model
 The project SHALL maintain TLA+ models for the cooperative async scheduler proving absence of deadlock, starvation, and ensuring fairness.

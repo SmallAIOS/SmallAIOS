@@ -1,7 +1,9 @@
 # safetensors-loader Specification
 
 ## Purpose
-TBD - created by archiving change safetensors-model-loader-v1. Update Purpose after archive.
+Defines how model weights are read from `.safetensors` files, including models
+split over several files, and which data types are accepted.
+
 ## Requirements
 ### Requirement: Parse safetensors binary format
 The runtime SHALL parse `.safetensors` files containing the JSON header and tensor data sections according to the safetensors format specification.

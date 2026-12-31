@@ -1,7 +1,12 @@
 # auth-shadow Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+
+Defines how local user accounts are stored: the format of
+`/data/auth/shadow`, the Argon2id password hashing and the choice of hashing
+cost by available memory. The code is in the `auth` crate and is used today
+by the container management console; no kernel boot path uses it yet.
+
 ## Requirements
 ### Requirement: Shadow file record format
 The shadow file at `/data/auth/shadow` SHALL store one user per line in colon-separated extensible format with a PHC-encoded Argon2id hash and append-only trailing fields. The canonical form is:

@@ -29,7 +29,7 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 - [ ] 1.2.7 Add LTL liveness property: `[]<>(t \in ReadyTasks => <>(t \in RunningTasks))` under weak fairness on the dispatch action
 - [ ] 1.2.8 Create `formal/tla/SchedStateMachine.cfg` bounded at `N_CORES = 3`, `N_TASKS = 6`
 - [ ] 1.2.9 Wire `SchedStateMachine` into `.github/workflows/ci.yml` `tla-verify` matrix (the existing 22-model job — bumps to 23)
-- [ ] 1.2.10 Update `openspec/smallaios-kernel/specs/13-formal-verification.md` to list both extensions and the new `SchedStateMachine` model
+- [ ] 1.2.10 Update `openspec/specs/formal-verification/spec.md` to list both extensions and the new `SchedStateMachine` model
 - [ ] 1.2.11 **Verification:** TLC reports zero counterexamples for all new invariants and the LTL property; total `tla-verify` job wall time stays under the 5-minute budget
 
 ### 1.3 SMT solver scaffolding
@@ -42,7 +42,7 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 - [ ] 1.3.6 Prove pointer monotonicity over `N = 8` bounded sequential allocations: `current_after >= current_before` and `current_after <= end` for all reachable states; assert via `solver.check_assumptions(...) == Unsat` on the negation
 - [ ] 1.3.7 Add a `smt-verify` advisory job to `.github/workflows/ci.yml` running `cargo test -p smallaios-kernel --features formal-smt --test bump_allocator_smt`
 - [ ] 1.3.8 Cache the bundled-Z3 build artifact in CI (target/release/build/z3-sys-*) keyed on `z3-sys` version
-- [ ] 1.3.9 Update `openspec/smallaios-kernel/specs/13-formal-verification.md` with a new "SMT (Z3)" section listing the feature flag, first proof, and CI job
+- [ ] 1.3.9 Update `openspec/specs/formal-verification/spec.md` with a new "SMT (Z3)" section listing the feature flag, first proof, and CI job
 - [ ] 1.3.10 **Verification:** `smt-verify` CI job succeeds, prints the SAT/UNSAT result for the monotonicity query, and fails fast on a deliberately mutated post-condition (smoke-test the negative path locally before merge)
 
 ### 1.4 Phase 1 exit criteria
@@ -125,9 +125,9 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 ### 3.1 Adversarial corpus, playbook, and attack-surface docs
 
 - [ ] 3.1.1 Create `docs/red-team-playbook.md` with sections: Scope, Scenario Catalog, Gating Policy, Gating History, Reporting
-- [ ] 3.1.2 Populate Scenario Catalog with 5 categories (capability, ONNX, IPC, boot, network), each row mapping to threat-model line(s) in `openspec/smallaios-kernel/specs/06-security-model.md` and to a test module name in `crates/red-team-tests/`
+- [ ] 3.1.2 Populate Scenario Catalog with 5 categories (capability, ONNX, IPC, boot, network), each row mapping to threat-model line(s) in `docs/design-history/2026-02-original-design/specs/06-security-model.md` and to a test module name in `crates/red-team-tests/`
 - [ ] 3.1.3 Create `docs/attack-surface.md` per design §D3.4 — table of all external interfaces with adversarial coverage status
-- [ ] 3.1.4 Cross-link `docs/red-team-playbook.md` from `docs/security/security-governance.md` (CCB review duty) and from `openspec/smallaios-kernel/specs/12-safety-critical.md` (DAL A audit evidence)
+- [ ] 3.1.4 Cross-link `docs/red-team-playbook.md` from `docs/security/security-governance.md` (CCB review duty) and from `openspec/specs/safety-critical/spec.md` (DAL A audit evidence)
 - [ ] 3.1.5 Add `just red-team` recipe stub to `Justfile` (runs the crate test once the scaffold lands in 3.2)
 
 ### 3.2 Adversarial test crate scaffold
