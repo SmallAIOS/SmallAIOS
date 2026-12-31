@@ -55,9 +55,12 @@ Start after merge group 3 (6.3), because the Orin branches change the same file.
 
 ## 3. Dependencies
 
-- [ ] 3.1 [PC] Prepare #287 (`serde`, replaces a withdrawn version), #288 (`libc`) and #269 (`toml`): add the `cargo-vet` entries after looking at the differences. Done when all jobs including "Dependency Audit" are green on the three
-- [ ] 3.2 [PC] Rebase #266 (`memmap2`) and see whether `cargo-deny` still reports RUSTSEC-2026-0385. Done when it is green, or closed with the reason
-- [ ] 3.3 [OWNER] Merge them between the merge groups, and leave #286 open with a note that it follows v0.3.0 (O8). Done when only #286 is left of the five
+- [x] 3.1 [PC] Prepare #287 (`serde`, replaces a withdrawn version), #288 (`libc`) and #269 (`toml`): add the `cargo-vet` entries after looking at the differences. Done when all jobs including "Dependency Audit" are green on the three
+  - Done on 2026-12-31, not as planned: the three updates were not prepared on their own pull requests but made together in #304 (`ed9249c`: `serde` 1.0.230, `libc` 0.2.192, `toml` 1.2.3, and `memmap2` of 3.2), with 54 new lines in `supply-chain/audits.toml`. On #304 all 69 jobs that ran passed, "Dependency Audit (cargo-vet)" among them. #287, #288 and #269 are closed. So "green on the three" is met on the one pull request that replaced the three, not on each of them
+- [x] 3.2 [PC] Rebase #266 (`memmap2`) and see whether `cargo-deny` still reports RUSTSEC-2026-0385. Done when it is green, or closed with the reason
+  - Done on 2026-12-31: #266 was not rebased but closed with the reason "Replaced by #304", which carries `memmap2` 0.9.12. "Supply Chain Security (cargo-deny)" passed on #304, so RUSTSEC-2026-0385 is no longer reported
+- [x] 3.3 [OWNER] Merge them between the merge groups, and leave #286 open with a note that it follows v0.3.0 (O8). Done when only #286 is left of the five
+  - Done on 2026-12-31: of the five, only #286 is open; #266, #269, #287 and #288 are closed, their updates merged as #304 between merge groups 4 and 5. Missing: #286 carries no note that it follows v0.3.0. Its comments are from tools only. Writing it changes GitHub and needs the owner
 
 ## 4. Release mechanics
 
@@ -91,17 +94,22 @@ Start after merge group 3 (6.3), because the Orin branches change the same file.
 
 - [ ] 6.1 [OWNER] Give the go to push all local branches as a backup, first the 14 commits of `change/orin-ga10b-granite`. No new pull request. Done when `git log --branches --not --remotes=origin` shows nothing except `backup/` branches
   - State on 2026-12-31, after `git fetch`: not done. Three commits are on no remote branch: one on `change/pqc-foundation` and two merge commits on `change/orin-ga10b-granite`. Other jobs are still working on both. The six commits of `backup/first-kernel-c29b333` are also only local, which this task allows
+  - State on 2026-12-31, evening, after `git fetch`: still not done. `git log --branches --not --remotes=origin --oneline` shows 16 commits. Six are on `backup/first-kernel-c29b333`, which this task allows. Ten are not: one on `change/orin-llm-speed-v1` (`729304e`), six more on `change/orin-rate-target` (up to `e7a30d6`), and the three of `change/release-v0.3.0-orin-archive`, the branch of tasks 5.1 and 5.5, made after the push of that day. The two branches of the note above are pushed now. Tick this when these three branches are pushed, with the owner's go, and the command shows only `backup/` commits
 - [x] 6.2 [OWNER] Groups 1 and 2: #290, #291, then #295; close #292, #293 and #294 with a link. Done when `develop` is green and holds the fan control
   - Done on 2026-12-31, not as planned: #290 and #291 were not merged but closed like #292 to #294, each with the comment "Included in #295". #295 was merged as `3039bf0`. The CI run on that commit is green, and `arch/aarch64/src/cooling.rs` and `heat.rs` are on `develop`
 - [x] 6.3 [OWNER] Group 3: bring #296 up to date as in design decision 6, then merge. Done when the comparison shows only its own work and `develop` is green
   - Done on 2026-12-31: merged as `e938b9b`. Its last commit `9cfcd6b` contains `3039bf0`, and its tree equals the tree of `e938b9b`, so the 55 changed files between `3039bf0` and `e938b9b` are its own work. The CI run on `e938b9b` is green; the jobs "Change Gates" and "API Semver Check" do not run on a push
 - [x] 6.4 [PC] Group 5, preparation: bring this branch up to date with `develop`, solve the conflicts in favour of the newer board results, and write one pull request text for its five parts (O1). Done when `check_docs_counts.py`, `check_openspec_layout.py`, `just test` and Clippy pass
   - Done on 2026-12-31 against `develop` at `e938b9b`. Two conflicts: `ci.yml` (both new steps of "Format Check" kept) and the status line of the board guide (64 minutes taken). Status texts that merged without a conflict but were out of date were corrected by hand, and the TLA+ count went from 23 to 24 (`BpmpChannel` came with #295), so task 1.6 will see 24 models. All four checks pass; `just test` ran 7,320 tests. The pull request is not opened: that needs the owner's go
-- [ ] 6.5 [OWNER] Group 5: merge. Then look at CodeQL: alert 204 closes by itself, no dismissed alert returns. Done when both are recorded in `docs/codeql-dismissals.md`
+- [x] 6.5 [OWNER] Group 5: merge. Then look at CodeQL: alert 204 closes by itself, no dismissed alert returns. Done when both are recorded in `docs/codeql-dismissals.md`
+  - Done on 2026-12-31: #303 was merged as `25359eb`. Read from GitHub after the analysis of `develop` at `6a4bc30`: no alert is open; alert 204 is `fixed` since 20:18 UTC, by itself; the 32 dismissed alerts are the 32 of `docs/codeql-dismissals.md`, all still dismissed, and the nine Rust results on `develop` are the nine dismissed alerts whose places are still reported. Alert 249 appeared on the pull requests #303 and #305 only and is `fixed` there. Both points are recorded in `docs/codeql-dismissals.md`, section "State after the merge of #303"
 - [ ] 6.6 [OWNER] Group 6: merge the finished part of `change/pqc-foundation`, brought up to date by its own job. Done when groups 2 and 3 of `security-honest-refusal-v1` are on `develop`
-- [ ] 6.7 [BOARD] The run in which every GPU product is compared: task 9.3 of `orin-ga10b-compute-v1`, not repeated here. Done when that task is ticked with its record
-- [ ] 6.8 [PC] Group 4, preparation: merge `develop` into the branch of #301 and solve the conflicts as in design decision 6. Done when the comparison shows only its own work, and tests, Clippy and the QEMU boots of the GPU image pass
-- [ ] 6.9 [OWNER] Group 4: push, retarget #301 to `develop` with all of #297 to #301, with `!` in the title if the API check asks for it, merge, close the others with a link. Done when `develop` is green
+- [x] 6.7 [BOARD] The run in which every GPU product is compared: task 9.3 of `orin-ga10b-compute-v1`, not repeated here. Done when that task is ticked with its record
+  - Done on 2026-12-31: task 9.3 of `orin-ga10b-compute-v1` is ticked on `develop`, and its record is `docs/benchmarks/granite-orin-ga10b.md`: the reference's 7 tokens, 7,400 of 7,400 products of the second pass with the CPU's bits. A second boot the same afternoon passed too and has a short section in the record
+- [x] 6.8 [PC] Group 4, preparation: merge `develop` into the branch of #301 and solve the conflicts as in design decision 6. Done when the comparison shows only its own work, and tests, Clippy and the QEMU boots of the GPU image pass
+  - Done on 2026-12-31: the head of #301 (`d68bb3a`) contains `develop` as it was (`f14d192`), and its tree equals the tree of the merge commit `f68ea30`, so what `develop` gained is exactly the branch's own work. On #301, 68 jobs passed and none failed: "Unit Tests", "Clippy Lint", and "AArch64 UEFI Tick Smoke (advisory)", whose step "First look at the GPU, and getting ready for its firmware, with one failure per boot" and all other steps ended with success. That job ignores its errors, so its steps were read one by one
+- [x] 6.9 [OWNER] Group 4: push, retarget #301 to `develop` with all of #297 to #301, with `!` in the title if the API check asks for it, merge, close the others with a link. Done when `develop` is green
+  - Done on 2026-12-31: #301 was retargeted to `develop` and merged as `f68ea30`, without `!` in its title, and the API check passed on it. #297 to #300 are closed, each with the comment "Included in #301". The CI run on `f68ea30` is green
 
 ## 7. Release v0.3.0
 
