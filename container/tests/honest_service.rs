@@ -10,6 +10,8 @@
 //!   number of inference requests received.
 //! - `--health-check` asks the running server at `/healthz` and ends
 //!   with an error when there is no good answer.
+//! - With `SMALLAIOS_BUS_BACKEND=can` the log says that no CAN message
+//!   reaches a model.
 //!
 //! None of them can run under Miri, which cannot start a process.
 
@@ -295,4 +297,44 @@ fn health_check_gives_up_on_a_silent_server() {
     // The compose file allows the check 5 seconds.
     assert!(waited < Duration::from_secs(5), "waited {waited:?}");
     worker.join().unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn can_backend_says_that_the_routing_file_is_not_read() {
+    let models = tempfile::tempdir().unwrap();
+    let routes = models.path().join("can-routes.toml");
+    std::fs::write(&routes, "[[route]]\ncan_id = 0x100\n").unwrap();
+    let mut server = Server::start(
+        models.path(),
+        &[
+            ("SMALLAIOS_BUS_BACKEND", "can"),
+            ("SMALLAIOS_CAN_ROUTING", routes.to_str().unwrap()),
+        ],
+    );
+
+    let output = server.stop();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("routing file is not read yet, no CAN message reaches a model"))
+        .unwrap_or_else(|| panic!("the warning is missing in:\n{stderr}"));
+    assert!(line.contains(routes.to_str().unwrap()), "{line}");
+    // The path is not printed as if it were in use.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("routing="), "{stdout}");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn can_backend_without_a_routing_file_says_that_nothing_is_routed() {
+    let models = tempfile::tempdir().unwrap();
+    let mut server = Server::start(models.path(), &[("SMALLAIOS_BUS_BACKEND", "can")]);
+
+    let output = server.stop();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no routing table, no CAN message reaches a model"),
+        "{stderr}"
+    );
 }

@@ -804,7 +804,8 @@ fn start_can_dataflow_runner(
     let mut controller = init_mock_can_controller()?;
 
     // Hard-coded empty routing table — real routing-file loading is a
-    // follow-up (see task group 4.2 notes). With no routes, incoming
+    // follow-up (see task group 4.2 notes; `can_routing_warning` says so
+    // in the log). With no routes, incoming
     // frames are counted under `unrouted_frames_total` and no batches
     // are ever flushed, which is fine for the initial wire-up: the
     // goal is to prove the thread starts cleanly and observes shutdown.
@@ -861,15 +862,8 @@ fn enable_dataflow_runner(
             let device =
                 std::env::var("SMALLAIOS_CAN_DEVICE").unwrap_or_else(|_| String::from("loopback"));
             let routing = std::env::var("SMALLAIOS_CAN_ROUTING").unwrap_or_default();
-            println!(
-                "Bus: starting CAN dataflow runner: device={}, routing={}",
-                device,
-                if routing.is_empty() {
-                    "<none>"
-                } else {
-                    &routing
-                }
-            );
+            println!("Bus: starting CAN dataflow runner: device={}", device);
+            eprintln!("  {}", can_routing_warning(&routing));
             match parse_can_device(&device) {
                 Ok(spec) => {
                     println!("  CAN device parsed: {:?}", spec);
@@ -922,6 +916,20 @@ fn setup_signal_handler(shutdown: Arc<AtomicBool>) {
     #[cfg(not(unix))]
     {
         let _ = shutdown; // suppress unused-variable warning
+    }
+}
+
+/// What the log says about CAN routing. The routing table is always
+/// empty today (see [`start_can_dataflow_runner`]), so the path in
+/// `SMALLAIOS_CAN_ROUTING` must not look as if it were in use.
+fn can_routing_warning(routing: &str) -> String {
+    if routing.is_empty() {
+        String::from("WARNING: no routing table, no CAN message reaches a model")
+    } else {
+        format!(
+            "WARNING: SMALLAIOS_CAN_ROUTING={routing}: routing file is not read yet, \
+             no CAN message reaches a model"
+        )
     }
 }
 
@@ -1415,6 +1423,23 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(true));
         let handles = enable_dataflow_runner("dds", mgr, shutdown);
         assert!(handles.is_empty());
+    }
+
+    #[test]
+    fn can_routing_warning_names_the_unread_file() {
+        assert_eq!(
+            can_routing_warning("/etc/smallaios/can-routes.toml"),
+            "WARNING: SMALLAIOS_CAN_ROUTING=/etc/smallaios/can-routes.toml: \
+             routing file is not read yet, no CAN message reaches a model"
+        );
+    }
+
+    #[test]
+    fn can_routing_warning_without_a_file_says_nothing_is_routed() {
+        assert_eq!(
+            can_routing_warning(""),
+            "WARNING: no routing table, no CAN message reaches a model"
+        );
     }
 
     #[test]
