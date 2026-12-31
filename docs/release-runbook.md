@@ -1,118 +1,283 @@
 # Release Runbook
 
-Step-by-step guide for releasing a new version of SmallAIOS.
+How a version of SmallAIOS is released. The rules behind it are in the spec
+`release-process`.
 
-## Pre-release Checklist
+**The short form.** The version, the changelog and the notes are prepared on `develop`. A
+rehearsal builds and checks everything without publishing. After the owner's go, `develop` is
+merged into `main` with a merge commit and the tag is set on it. The tag gives a **draft**.
+The owner reads the draft and publishes it; only then the container image appears and
+`latest` moves. Last, `main` is merged back into `develop`.
 
-- [ ] CI is green on `develop` (all checks pass)
-- [ ] No open blockers or critical issues
-- [ ] All planned PRs for this release are merged to `develop`
-- [ ] Run `./scripts/suggest-release-bump.sh` and review the suggested bump level
-- [ ] Confirm the bump level matches expectations (review individual PR classifications)
+**Who may do what.** Steps marked **[OWNER]** need the owner's go for this version, or are a
+click that only the owner makes. Pushing a branch and opening a pull request need the owner's
+go as well.
 
-## 1. Create Release PR (develop → main)
+**A tag is never moved and never used twice.** If something is wrong after the tag, the
+repair is the next patch version. See [Withdraw](#withdraw).
+
+All commands run in the repository. Set the version once, without `v`:
 
 ```bash
-# Ensure develop is up to date
-git checkout develop && git pull origin develop
-
-# Create PR
-gh pr create --base main --head develop \
-  --title "chore: release develop to main" \
-  --body "Release PR. Squash-merge to main."
+V=0.3.0
 ```
 
-Wait for CI to pass on the PR.
-
-## 2. Squash-merge to main
-
-Use GitHub's **Squash and merge** button on the PR, or:
+## 0. Tools
 
 ```bash
-gh pr merge <PR_NUMBER> --squash --subject "chore: release develop to main"
+cargo install just --locked
+cargo install git-cliff --locked
+cargo install cargo-release --locked
+gh auth status          # the GitHub CLI, logged in
 ```
 
-## 3. Sync main back to develop
+## 1. Before you start
 
-**This step is critical.** Without it, develop and main histories diverge.
+- [ ] Everything planned for this version is merged into `develop`.
+- [ ] The newest CI run on `develop` is green:
+      `gh run list --workflow ci.yml --branch develop --limit 1`
 
-```bash
-git checkout main && git pull origin main
-git checkout develop && git pull origin develop
-git merge main
-git push origin develop
-```
-
-Verify sync: `git log develop..main` should return zero commits.
-
-## 4. Version bump and tag
+## 2. Release branch
 
 ```bash
-git checkout main && git pull origin main
-
-# Check suggested bump
+git fetch origin
+git switch -c "release/$V" origin/develop
 ./scripts/suggest-release-bump.sh
-
-# Dry run first
-just release-dry-run <patch|minor>
-
-# Execute (runs tests, generates changelog, bumps version, commits, tags)
-just release <patch|minor>
 ```
 
-Review the commit and tag:
+The script reads the commits since the last version tag and prints `minor`, `patch` or `none`.
+Before 1.0 a breaking change gives `minor`. If `$V` does not fit, stop and ask the owner. Run
+it on this branch only: on `main` it sees no commits.
+
+## 3. Version, changelog and notes
+
 ```bash
-git log -1
-git tag -l --sort=-v:refname | head -3
+just release-dry-run "$V"     # shows what would change
+just release "$V"             # asks once; with "y" it sets the version in every crate and commits
 ```
 
-## 5. Push to trigger release workflow
+`just release` makes no tag and pushes nothing (`release.toml`).
+
+Changelog. Normally:
 
 ```bash
-git push origin main --follow-tags
+just changelog "$V"
 ```
 
-This triggers `.github/workflows/release.yml` which:
-- Builds x86-64, AArch64, RISC-V kernels
-- Creates a GitHub Release with binary assets
-- Publishes Docker images to GHCR
-
-## 6. Post-release verification
-
-- [ ] GitHub Release exists with correct version and release notes
-- [ ] Kernel binaries are attached (x86_64, aarch64, riscv64)
-- [ ] Docker image is published: `docker pull ghcr.io/smallaios/smallaios:<version>`
-- [ ] Docker health check passes: `docker run --rm ghcr.io/smallaios/smallaios:<version> --health-check`
-
-## 7. Post-release sync back
-
-Merge the version bump commit back to develop:
+**For 0.3.0 only** name the first commit that v0.2.1 did not contain, because v0.2.1 was
+squashed into `main` and the tool cannot find the border by itself:
 
 ```bash
-git checkout develop && git pull origin develop
-git merge main
-git push origin develop
+just changelog 0.3.0 bf16d47
 ```
 
-## Rollback
-
-If a release needs to be reverted:
+Notes. `docs/releases/v$V.md` is written by hand and becomes the text of the release. It says
+what works and where it was seen, what is only a library, what is not protected, what was
+removed, what breaks, and which problems are known. A statement about speed or hardware names
+its record. No line may still say "to be confirmed". Check:
 
 ```bash
-# Delete the tag locally and remotely
-git tag -d v<version>
-git push origin :refs/tags/v<version>
-
-# Revert the version bump commit on main
-git checkout main
-git revert HEAD
-git push origin main
-
-# Sync to develop
-git checkout develop && git merge main && git push origin develop
+python3 scripts/release_files.py notes --version "$V"
 ```
 
-Then delete the GitHub Release manually via the web UI or:
+Commit and open the pull request to `develop`:
+
 ```bash
-gh release delete v<version> --yes
+git add CHANGELOG.md "docs/releases/v$V.md"
+git commit -m "docs: changelog and notes for v$V"
+git push -u origin "release/$V"
+gh pr create --base develop --head "release/$V" \
+  --title "chore: release v$V" \
+  --body "Version, changelog and notes for v$V. Nothing is tagged or published by this."
+```
+
+Merge it when CI is green. **From now until the tag, nothing else is merged into `develop`.**
+If something is merged, repeat step 4.
+
+## 4. Rehearsal
+
+The rehearsal runs the release workflow on `develop`. It builds every file, runs the tests on
+Linux and macOS, builds the container image for both architectures, checks the notes and
+writes `SHA256SUMS`. It creates no draft and pushes nothing.
+
+```bash
+gh workflow run release.yml --ref develop -f version="$V" -f leave_out=nothing
+sleep 10
+gh run list --workflow release.yml --limit 1      # shows the id of the run
+gh run watch <run id> --exit-status
+```
+
+If only the macOS job was cancelled, GitHub had no machine for it. Run it again:
+`gh run rerun <run id> --failed`.
+
+Fetch the files and check them:
+
+```bash
+gh run download <run id> --name "release-v$V" --dir "rehearsal-v$V"
+(cd "rehearsal-v$V" && sha256sum --check --strict SHA256SUMS && ls)
+```
+
+The folder must hold exactly the files of `ci/release-files.toml` and `SHA256SUMS`. Keep the
+folder: step 7 compares against it.
+
+Check the public interface against the last release. A step from 0.2 to 0.3 may break it;
+read what the tool reports and name each break in the notes:
+
+```bash
+cargo install cargo-semver-checks --locked
+cargo semver-checks check-release --baseline-rev v0.2.1 \
+  -p smallaios-kernel -p smallaios-security -p smallaios-onnx-rt -p smallaios-net \
+  -p smallaios-ipc -p smallaios-posix -p smallaios-container
+```
+
+The option `leave_out` exists to prove that the check stops a release. With `file`, `notes` or
+`test-result` the run must end red in the job "Check and collect the release files". Use it
+after every change to `release.yml`.
+
+## 5. Board check **[OWNER, with the board]**
+
+Only if `ci/release-files.toml` lists a board image. Take the image from the folder of the
+rehearsal and follow [docs/jetson-orin-uefi-boot.md](jetson-orin-uefi-boot.md): one boot
+without GPU settings, one with the reference question. Stay with the board.
+
+Write the SHA-256 of the booted kernel, the answer, speed and temperature into
+`docs/benchmarks/granite-orin-bare-metal.md`. Keep this change on a branch of its own; it goes
+to `develop` in step 9, after the tag.
+
+## 6. Release pull request and tag **[OWNER]**
+
+The owner reads `docs/releases/v$V.md` and gives the go for this version. Then:
+
+```bash
+gh pr create --base main --head develop \
+  --title "feat!: release v$V" \
+  --body "Release v$V. Merge with a merge commit, not squashed."
+```
+
+Use `feat:` or `fix:` without `!` if the version breaks nothing. When its checks are green,
+merge it **with a merge commit**. A squash would hide every commit from `main`, and the
+changelog and version tools would stop working:
+
+```bash
+gh pr merge <number> --merge
+git fetch origin
+git diff --stat origin/main origin/develop      # must print nothing
+```
+
+Set the tag on the merge commit and push it. Pushing the tag starts the release workflow:
+
+```bash
+git tag -a "v$V" -m "v$V" origin/main
+git push origin "v$V"
+```
+
+## 7. Check the draft **[OWNER]**
+
+The tag builds everything again and creates a draft. The draft is not public; the tag is.
+
+```bash
+gh run list --workflow release.yml --limit 1
+gh run watch <run id> --exit-status
+gh release view "v$V"
+gh release download "v$V" --dir "draft-v$V"
+(cd "draft-v$V" && sha256sum --check --strict SHA256SUMS)
+```
+
+If the run failed, no draft exists. If a job was only cancelled, run it again with
+`gh run rerun <run id> --failed`. Anything else: see [Withdraw](#withdraw).
+
+Board image: compare the kernel inside the draft's image with the one that was booted in
+step 5.
+
+```bash
+sha256sum "draft-v$V"/* "rehearsal-v$V"/*
+```
+
+Same SHA-256: no boot is needed. Different: repeat the two boots of step 5 with the draft's
+image, and write its SHA-256 into the record. The kernel in a published release must have a
+board record.
+
+## 8. Publish **[OWNER]**
+
+```bash
+gh release edit "v$V" --draft=false
+```
+
+Or press "Publish release" on the draft's page. Publishing starts the release workflow once
+more. This time it only pushes the container image for both architectures: `:$V`, the minor
+tag such as `:0.3`, and `latest`. A pre-release (a version with `-`, such as `0.3.0-rc1`) gets
+only its own tag.
+
+Check:
+
+```bash
+gh run list --workflow release.yml --limit 1
+docker run --rm -d --name smallaios-check -p 8080:8080 "ghcr.io/smallaios/smallaios:$V"
+curl -sf http://localhost:8080/healthz
+docker stop smallaios-check
+docker buildx imagetools inspect "ghcr.io/smallaios/smallaios:$V"      # lists linux/amd64 and linux/arm64
+```
+
+Run the three `docker run`, `curl`, `docker stop` lines on an x86-64 and on an ARM64 machine.
+Then download one file from the release page as a stranger would, and check it with the
+command in the notes.
+
+## 9. Merge `main` back into `develop`
+
+`main` now has one commit that `develop` lacks: the merge commit. Without this step the next
+release pull request cannot be merged. It must be a merge commit again.
+
+```bash
+git fetch origin
+git switch -c "chore/merge-back-v$V" origin/develop
+git merge --no-ff origin/main -m "chore: merge main back into develop after v$V"
+```
+
+If step 5 left a branch with the board record, merge it into this branch now. Then:
+
+```bash
+git push -u origin "chore/merge-back-v$V"
+gh pr create --base develop --head "chore/merge-back-v$V" \
+  --title "chore: merge main back into develop after v$V" \
+  --body "Merge with a merge commit, not squashed."
+gh pr merge <number> --merge
+git fetch origin
+git merge-base --is-ancestor origin/main origin/develop && echo "develop contains main"
+```
+
+## 10. After the release
+
+- [ ] The release page shows the notes, every file of `ci/release-files.toml` and `SHA256SUMS`.
+- [ ] The container answers on `/healthz` on both architectures (step 8).
+- [ ] The documentation site shows the new version. It is deployed from `main`:
+      `gh run list --workflow docs.yml --branch main --limit 1`. The `github-pages`
+      environment must allow `main` for this.
+- [ ] `develop` contains `main` (step 9).
+
+## Withdraw
+
+**Before the tag.** Nothing is public. Repair on `develop` through a normal pull request and
+repeat step 4.
+
+**After the tag, draft not published.** The tag stays where it is. Delete the draft, repair on
+`develop`, and release the next patch version from step 1:
+
+```bash
+gh release delete "v$V" --yes       # without --cleanup-tag: the tag stays
+```
+
+**After publishing.** Do not delete the release or the tag: people may have them already. Put
+a first line into the notes that says the version is withdrawn, why, and which version
+replaces it:
+
+```bash
+gh release edit "v$V" --notes-file "docs/releases/v$V.md"
+```
+
+Point `latest` back to the version before (this needs a login to ghcr.io that may write
+packages), then release the repair as the next patch version:
+
+```bash
+docker buildx imagetools create \
+  --tag ghcr.io/smallaios/smallaios:latest ghcr.io/smallaios/smallaios:<version before>
 ```
