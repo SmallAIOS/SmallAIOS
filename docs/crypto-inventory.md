@@ -92,6 +92,7 @@ No kernel image starts this code today.
 | F3 | `fs/src/overlay/integrity.rs` | SHA-3-256, ML-DSA-65 | Models in the overlay file system. No program calls the check; with `overlay.require_signed` the overlay writer therefore refuses every model | Library only | Years | Post-quantum (see P1) |
 | F4 | `fs/src/overlay/{conflict,conflict_scan,kernel_adapter,reserved,write}.rs` | SHA-3-256 | Compare and record file contents | Library only | Moment | – |
 | F5 | `fs/src/boot_config/mod.rs` | SHA-3-256 without key | Find a damaged boot record. No protection from an attacker | Library only | None | – |
+| F6 | `kernel/src/model_files.rs`, `arch/aarch64/src/model.rs` | SHA-256 without key | Compare each file of a model with the list `SHA256SUMS` that lies beside it. Finds damage. No protection from an attacker: whoever can change a file can change the list | Works in the Orin image with the feature `model-files` or `llm` | None | – |
 | M1 | `onnx-rt/src/model_verify.rs` | SHA-3-256; no signature | Signature trailer of a model: such a model is refused, one without it is "not verified". The hash functions have no caller | Refused (the signature part) | Years | Planned: ML-DSA, `pqc-cnsa2-migration-v1` |
 | M2 | `security/src/crypto/verify.rs` | SHA-3-256 with ML-DSA-65, or with Ed25519 and ML-DSA-65 | Signature over a model | Library only; no loader calls it | Years | Post-quantum or hybrid (see P1) |
 

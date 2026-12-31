@@ -170,7 +170,7 @@ State today:
 
 ### DO-178C DAL A Compliance Target
 
-Safety-critical aviation certification requires MC/DC 100% coverage on critical paths, formal verification (CI runs <!--count:tla-models-->23<!--/count--> TLA+ and <!--count:spin-models-->7<!--/count--> SPIN/Promela models), and traceability from requirements to tests. The `formal-gate` feature flag enables compile-time formal verification checks. This is a design target, not yet achieved.
+Safety-critical aviation certification requires MC/DC 100% coverage on critical paths, formal verification (CI runs <!--count:tla-models-->24<!--/count--> TLA+ and <!--count:spin-models-->7<!--/count--> SPIN/Promela models), and traceability from requirements to tests. The `formal-gate` feature flag enables compile-time formal verification checks. This is a design target, not yet achieved.
 
 ## Dependency Rules
 

@@ -48,7 +48,7 @@ A script takes these numbers from the source and CI compares them
 - **At least <!--count:test-floor-->7,200<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
   groups test optional features. A CI job also fails below <!--count:coverage-floor-->93<!--/count-->% line coverage; it does not block a merge.
 - **<!--count:workspace-members-->28<!--/count--> workspace members:** <!--count:product-crates-->26<!--/count--> SmallAIOS crates and <!--count:tool-crates-->2<!--/count--> developer tools.
-- **<!--count:tla-models-->23<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
+- **<!--count:tla-models-->24<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
   for what they do and do not show.
 - **Less than 15 MB** for each bare-metal kernel and for the container image; CI fails above this. The
   x86-64 container image had 555 KB on 2026-12-25.
@@ -197,11 +197,11 @@ See [docs/code-quality.md](docs/code-quality.md) for how to handle a CodeQL aler
 
 ## Formal Verification
 
-<!--count:tla-models-->23<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
+<!--count:tla-models-->24<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
 **small model**; it does not check the Rust code. In the run of 2026-12-25 on `develop` all of them passed. The job
 reports success even if a model fails, so read its log.
 
-- **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate
+- **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate, BpmpChannel
 - **Bus protocols**: CanArbitration, Arinc429Scheduler, AfdxVirtualLink, Mil1553Protocol, SpaceWireLink, DdsReliableDelivery, DdsDiscovery
 - **Networking**: QuicFlowControl, QuicMigration
 - **Peripherals**: I2CArbitration, SPIProtocol, GPIOInterrupt, UARTFlowControl, CSIFrameBuffer, I2SRingBuffer, USBEnumeration, XhciTransferRing, IQRingBuffer

@@ -6,7 +6,7 @@ This directory contains formal models for verifying safety and liveness properti
 
 | Tool | Property Type | Models | Location |
 |------|--------------|--------|----------|
-| **TLA+** (TLC) | Safety invariants, deadlock freedom, bounded state | <!--count:tla-models-->23<!--/count--> models in CI | `formal/tla/` |
+| **TLA+** (TLC) | Safety invariants, deadlock freedom, bounded state | <!--count:tla-models-->24<!--/count--> models in CI | `formal/tla/` |
 | **SPIN** (Promela) | Liveness (LTL), protocol conformance, fairness | <!--count:spin-models-->7<!--/count--> models | `formal/spin/`, `formal/promela/` |
 | **Lean 4** | Theorem proving (mathematical proofs) | Experimental | `formal/lean4/` |
 

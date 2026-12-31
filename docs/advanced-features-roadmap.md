@@ -54,7 +54,7 @@ What we have right now, on `origin/develop`:
   had been using the SPE's UART address instead of the CPU's mailbox.
   The timer tick at EL1 followed on the same day (2.15). Left: a run of ten
   minutes or more (2.16).
-- **Formal verification scaffolding:** CI runs <!--count:tla-models-->23<!--/count--> TLA+ models and
+- **Formal verification scaffolding:** CI runs <!--count:tla-models-->24<!--/count--> TLA+ models and
   <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
 - **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of

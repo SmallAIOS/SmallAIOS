@@ -123,7 +123,7 @@ just arch           # Full dependency analysis suite
 - **Post-quantum crypto default** — ML-KEM-768 + ML-DSA-65 hybrid mode (design goal; today only the outbound TLS client can use ML-KEM-768, with `require_pqc = true`)
 - **Clean-room crypto policy** — no C/C++ crypto libraries (cargo-deny enforced); every primitive must replay an official vector corpus; `docs/crypto-validation.md` lists the gaps
 - **DO-178C DAL A compliance target** — MC/DC 100% coverage on safety-critical paths
-- **Formal verification** — TLA+ (<!--count:tla-models-->23<!--/count--> protocol models run in CI, for concurrency/safety invariants)
+- **Formal verification** — TLA+ (<!--count:tla-models-->24<!--/count--> protocol models run in CI, for concurrency/safety invariants)
 - **Size goals** — <8 MB base, <15 MB container, <50ms container boot
 
 ## Build Configuration
@@ -247,7 +247,7 @@ gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_sta
 - **Image Size Check (<15 MB)** — binaries stay under budget
 - **RISC-V QEMU Smoke Test** — meant to boot the kernel in QEMU. **Required but toothless:** in the run
   of 2026-12-28 QEMU did not start (`No such file or directory`), and the job never checks the log
-- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->23<!--/count--> formal models. **Required but toothless:** the job sets
+- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->24<!--/count--> formal models. **Required but toothless:** the job sets
   `continue-on-error: true`, so it reports success even when TLC fails. Drop that flag to make it real.
 
 Branch protection also sets `strict: true` (branch must be current before merge). It does **not**
