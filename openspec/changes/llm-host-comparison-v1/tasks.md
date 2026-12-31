@@ -9,7 +9,7 @@ script or a file.
 - [x] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
 - [x] 1.3 Write `run`: start, warm-up, repeats, the client with its times, looks at rates, power and heat every second, stop at the limits; verify with a made-up host: empty first event, wrong token, close second choice, end token counted, engine times missing, rate from counts and times, each limit passed, logger's file missing or old, host that dies, and that only its own container is stopped
 - [x] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
-- [x] 1.5 Run the script's test in CI; verify the job fails when a test fails
+- [ ] 1.5 Run the script's test in CI; verify the job fails when a test fails
 
 Notes on group 1, 2026-12-31:
 
@@ -39,6 +39,17 @@ Notes on group 1, 2026-12-31:
   same result and is not in the repository. Tables got a column for CPU cores
   and GPU units in use, and a row without a rate no longer hides the rates of
   the other rows.
+- 1.4, second review of 2026-12-31. Two kinds of log reached the speed table
+  and no longer do. A damaged one: a time that lost a digit on the serial line
+  ("824 ms" as "24 ms") gave 292 tokens/s. And a failed one: the boot of
+  2026-12-30, whose timed answer was right and whose GPU step then failed and
+  switched the board off, got a row with the GPU. `serial` now reads the rate
+  that the kernel prints beside each time and fails the run if the two do not
+  fit to the millisecond; and an answer with the GPU counts only if the kernel
+  then says that its GPU step is done. Tried with 20 logs changed on purpose
+  and with that boot's log; the cases are in the script's test. Not caught: a
+  damaged line of clocks, which has nothing to be checked against. A result
+  with a network address other than 127.0.0.1 is refused as well.
 - Review of 2026-12-31 added refusals and stops that the verify clauses do not
   name: a voltage or current of zero or less is no reading; the second between
   two looks cannot be stretched by the config; a power mode that changes during a
@@ -52,15 +63,22 @@ Notes on group 1, 2026-12-31:
 - 1.1: the F16 file (task 4.2) and our own conversion (task 2.1) have no checksum
   yet. Their setups are refused until they have one. Setups with several
   requests at once (task 4.5) are not in the file yet.
-- 1.5: the step is in the "Format Check" job, which branch protection requires
-  on `develop`. Neither the step nor the job has `continue-on-error`. Shown on
-  the PC on 2026-12-31, in a clean copy of the committed tree with an empty
-  environment: the step's command, `python3 bench/scripts/test_llm_hosts.py`,
-  ends with 0 after 134 tests, and with 1 when one test is broken on purpose
-  (the test that MAXN starts no host was turned round; 1 failure). A step that
-  ends with 1 fails its job. **Not seen yet: the job itself on GitHub.** The
-  branch has no pull request, so the workflow has not run on it; the first run
-  is the one to look at. The PC has Python 3.12; the script asks for 3.10.
+- 1.5, **open: the job has never run.** The step is in the "Format Check"
+  job, which branch protection requires on `develop`. Neither the step nor the
+  job has `continue-on-error`. Shown on the PC on 2026-12-31, in a clean copy
+  of the committed tree with an empty environment: the step's command,
+  `python3 bench/scripts/test_llm_hosts.py`, ends with 0 when all tests pass,
+  and with 1 when one test is broken on purpose (the test that MAXN starts no
+  host was turned round; 1 failure). A second review did the same with another
+  test, and ran the tests under the user name `runner`, since the script looks
+  for the user's name in what it reads. But the verify clause speaks of the
+  job, and the workflow has not run on this branch: it runs for pull requests
+  and for `develop` and `main`, and the branch has no pull request. The task
+  was ticked for some hours on the PC's evidence and is unticked again, as the
+  first note on it had asked. To close: open the pull request, see the step
+  pass in "Format Check", and see the job fail for a commit with a broken test
+  on a branch that is thrown away afterwards. The PC has Python 3.12; the
+  script asks for 3.10.
 
 ## 2. First milestone: llama.cpp, recorded question, one evening
 
@@ -132,7 +150,8 @@ Notes on group 2, 2026-12-31:
   start containers already, which the note on 2.3 had left open. Settled with the
   owner: removing the build cache, the llama.cpp image and IBM's GGUF file. So
   the verify clause is met. But the task itself says "note carrier label",
-  nobody did, and it is not made up here. The voltage that the design wanted
+  nobody did, and it is not made up here. The second review of that day left
+  it so. The voltage that the design wanted
   the label for was measured. To close: read the label, put it on the page,
   tick. The record was looked through before it was committed. Nothing in it
   names the machine or its owner. One file was not committed as read:
@@ -170,6 +189,24 @@ Notes on group 2, 2026-12-31:
   branch, which is not merged; the page names it. The table's rates are
   rounded once from counts and milliseconds, so three of them are 0.01 above
   what the kernel prints, which cuts off.
+- 2.7, second review of 2026-12-31. Three things in the note above were wrong
+  and are put right. (1) The kernel does not cut its rates off. It cuts its
+  milliseconds off and rounds its rates from a finer counter, so its 12.39,
+  6.08 and 8.49 were the exact figures, and the table's 12.40, 6.09 and 8.50
+  were 0.01 in our own favour. The table now shows the kernel's rates, which
+  `serial` checks against counts and times; they are the figures of
+  `granite-orin-ga10b.md`. For this one sentence of the page's method was
+  changed after the counted run; the page says so at its head and at the
+  sentence. No figure of llama.cpp and no factor changed. (2) The log of
+  2026-12-30 is on the PC, outside the repository. It is no second boot: an
+  earlier commit (`c9d775a`), and its GPU step failed after the timed answer.
+  So there is still one boot, and the rows stay single runs. (3) Checked
+  again: every figure of the table was calculated from the three result files
+  apart from `tables`, the result of llama.cpp is the board's file byte for
+  byte, and the cut of the serial log was made again from the whole log with
+  the expression in its note. The page's factors (2.1, 67, 2.9, 57) are now
+  compared with the table by the script's test, and the page says that the
+  second digit of the answer's factor is not to be relied on.
 
 ## 3. Fair ground for the full comparison
 
