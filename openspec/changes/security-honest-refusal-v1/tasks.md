@@ -26,7 +26,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 
 - [x] 3.1 (old 1.5) Correct the claims in `README.md`, `CLAUDE.md`, `docs/architecture.md`, `docs/nist/*.rst`, `docs/security/nist-800-53-ssp.md`, `docs/requirements.rst`, `docs/boot-security-matrix.md`, `docs/tls-client.md`, `docs/advanced-features-roadmap.md`, `docs/crypto-validation.md`, the headers in `security/src` and the FIPS references in `security/src/compliance` and `security/src/supply_chain`, and replace "is being written" for the migration plan with the names of the three changes; verify with a table for the pull request that lists each claim, its evidence or its correction
 - [x] 3.2 (new) Correct the Purpose of `ipc-messaging`, `mgmt-audit-log` and `pqc-crypto` in `openspec/specs`, which a delta cannot change; verify with `scripts/check_openspec_layout.py` and `openspec validate --specs --strict` (15 specs fail it today, for long texts; no other may join them)
-- [ ] 3.3 (new) Check the whole change; verify that `just test-all`, `just clippy`, `just fmt-check` and the bare-metal builds for x86-64, AArch64 and RISC-V pass
+- [x] 3.3 (new) Check the whole change; verify that `just test-all`, `just clippy`, `just fmt-check` and the bare-metal builds for x86-64, AArch64 and RISC-V pass
 
 ## Workflow follow-up
 
