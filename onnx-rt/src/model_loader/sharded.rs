@@ -22,26 +22,33 @@
 //! lookup. Lookups first consult the manifest to find which shard owns
 //! the tensor, then delegate to that shard's [`SafetensorsFile`].
 
-use super::safetensors::{parse_json_object, JsonValue, SafetensorsFile, TensorView};
+use super::safetensors::{parse_json_object, JsonValue, Safetensors, TensorView};
 use super::LoaderError;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "safetensors")]
+use memmap2::Mmap;
+#[cfg(feature = "safetensors")]
+use std::{fs, path::Path};
+
+/// A sharded model whose shards are memory-mapped files.
+#[cfg(feature = "safetensors")]
+pub type MultiShardSafetensors = ShardedSafetensors<Mmap>;
 
 /// Fully-loaded multi-shard safetensors model.
 #[derive(Debug)]
-pub struct MultiShardSafetensors {
+pub struct ShardedSafetensors<B: AsRef<[u8]>> {
     /// Map from tensor name -> index into `shards`.
     weight_map: BTreeMap<String, usize>,
     /// Unique shard file names, in the order they were first encountered.
     shard_names: Vec<String>,
     /// Opened shards, indexed in parallel with `shard_names`.
-    shards: Vec<SafetensorsFile>,
+    shards: Vec<Safetensors<B>>,
 }
 
+#[cfg(feature = "safetensors")]
 impl MultiShardSafetensors {
     /// Open a sharded model given the path to its directory. The
     /// directory is expected to contain `model.safetensors.index.json`
@@ -58,6 +65,23 @@ impl MultiShardSafetensors {
     /// of its `model.safetensors.index.json`. Exposed separately so
     /// tests can inject an in-memory index.
     pub fn open_with_index(dir: &Path, index_json: &str) -> Result<Self, LoaderError> {
+        Self::from_index(index_json, |name| {
+            let path = dir.join(name);
+            if !path.exists() {
+                return Err(LoaderError::MissingShard(name.to_string()));
+            }
+            Safetensors::open(&path)
+        })
+    }
+}
+
+impl<B: AsRef<[u8]>> ShardedSafetensors<B> {
+    /// Build a sharded model from the text of its index. `open` gives the
+    /// shard of a name, once for each.
+    pub fn from_index(
+        index_json: &str,
+        mut open: impl FnMut(&str) -> Result<Safetensors<B>, LoaderError>,
+    ) -> Result<Self, LoaderError> {
         let top = parse_json_object(index_json)?;
         let weight_map_val = top
             .into_iter()
@@ -97,14 +121,9 @@ impl MultiShardSafetensors {
             weight_map.insert(tensor_name, idx);
         }
 
-        let mut shards: Vec<SafetensorsFile> = Vec::with_capacity(shard_names.len());
+        let mut shards = Vec::with_capacity(shard_names.len());
         for name in &shard_names {
-            let path: PathBuf = dir.join(name);
-            if !path.exists() {
-                return Err(LoaderError::MissingShard(name.clone()));
-            }
-            let file = SafetensorsFile::open(&path)?;
-            shards.push(file);
+            shards.push(open(name)?);
         }
 
         Ok(Self {
@@ -147,7 +166,7 @@ impl MultiShardSafetensors {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::super::safetensors::tests::build_safetensors;
     use super::*;

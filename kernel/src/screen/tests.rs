@@ -268,22 +268,30 @@ fn nothing_overlaps_or_leaves_the_screen() {
                 note: "",
             },
         ] {
-            let layout = Layout::new(width, height, &picture).unwrap();
             let screen = Area::new(0, 0, width as i32, height as i32);
-            let parts = layout.parts();
-            for (i, a) in parts.iter().enumerate() {
-                if a.width == 0 || a.height == 0 {
-                    continue;
+            let layouts = [
+                Layout::new(width, height, &picture).unwrap(),
+                Layout::with_talk(width, height, &picture).unwrap(),
+            ];
+            assert_eq!(layouts[0].talk.width, 0);
+            assert!(layouts[1].talk.width > 0);
+            for layout in layouts {
+                let [a, b, c, d] = layout.parts();
+                let parts = [a, b, c, d, layout.talk];
+                for (i, a) in parts.iter().enumerate() {
+                    if a.width == 0 || a.height == 0 {
+                        continue;
+                    }
+                    assert_eq!(a.within(&screen), Some(*a), "{width}x{height}");
+                    for b in &parts[i + 1..] {
+                        assert_eq!(a.within(b), None, "{width}x{height}: {a:?} {b:?}");
+                    }
+                    let left = a.x;
+                    let right = screen.width - a.right();
+                    assert!((left - right).abs() <= 1, "{width}x{height}: not centred");
                 }
-                assert_eq!(a.within(&screen), Some(*a), "{width}x{height}");
-                for b in &parts[i + 1..] {
-                    assert_eq!(a.within(b), None, "{width}x{height}: {a:?} {b:?}");
-                }
-                let left = a.x;
-                let right = screen.width - a.right();
-                assert!((left - right).abs() <= 1, "{width}x{height}: not centred");
+                assert_eq!(layout.mark.width, layout.mark.height);
             }
-            assert_eq!(layout.mark.width, layout.mark.height);
         }
     }
 }

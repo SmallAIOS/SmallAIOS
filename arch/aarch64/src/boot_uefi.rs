@@ -408,6 +408,11 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::boot_screen::picture(system_table, model(dtb))
         };
         // SAFETY: as above.
+        #[cfg(all(feature = "model-files", target_os = "uefi"))]
+        unsafe {
+            crate::model::load(image_handle, system_table)
+        };
+        // SAFETY: as above.
         #[cfg(feature = "thermal-probe")]
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
@@ -443,7 +448,7 @@ pub unsafe extern "efiapi" fn efi_main(
         // SAFETY: boot services are gone and the machine is the right one.
         #[cfg(target_os = "uefi")]
         unsafe {
-            crate::uefi_el1::enter(dtb as u64, first_heap_address());
+            crate::uefi_el1::enter(dtb as u64, heap_region().map(|heap| heap.base));
         }
     }
 
@@ -507,12 +512,24 @@ unsafe fn take_console(ours: bool) -> bool {
     ours
 }
 
-/// Where `kernel_main` will start the heap, if the first region has room.
-#[cfg(target_os = "uefi")]
-fn first_heap_address() -> Option<u64> {
-    let region = efi_memory_region(0)?;
-    let offset = crate::HEAP_OFFSET as u64;
-    (region.size > offset).then_some(region.base + offset)
+/// Where the heap goes: the largest region UEFI left free. Neither a model
+/// nor the kernel nor the display is in any of them.
+pub fn heap_region() -> Option<EfiMemRegion> {
+    (0..efi_memory_region_count())
+        .filter_map(efi_memory_region)
+        .max_by_key(|region| region.size)
+}
+
+/// How much memory the heap could have if the kernel left UEFI now.
+///
+/// # Safety
+/// As for [`get_memory_map`].
+#[cfg(all(feature = "model-files", target_os = "uefi"))]
+pub(crate) unsafe fn heap_after_exit(system_table: *const SystemTable) -> u64 {
+    if !unsafe { harvest_efi_memory_map(system_table) }.is_success() {
+        return 0;
+    }
+    heap_region().map_or(0, |heap| heap.size)
 }
 
 static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);

@@ -104,7 +104,7 @@ pub fn build_gemma_graph(
 
     // Gemma scales embeddings by sqrt(hidden_size). We register a
     // 1-element BF16 initializer and emit a broadcasting Mul.
-    let scale = (config.hidden_size as f32).sqrt();
+    let scale = super::math::sqrt(config.hidden_size as f64) as f32;
     register_bf16_scalar(&mut b, "embed_scale", scale)?;
     let scaled_embed = b.mul(&embedded, "embed_scale");
 
@@ -555,7 +555,7 @@ fn _attr_prope_shape_probe() -> AttributeProto {
 // Tests
 // ─────────────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "safetensors"))]
 mod tests {
     use super::*;
     use crate::model_loader::safetensors::tests::{build_safetensors, mmap_from_bytes};

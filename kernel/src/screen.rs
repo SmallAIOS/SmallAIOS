@@ -8,7 +8,7 @@
 //! ordinary memory. The caller copies finished tiles to the display. Display
 //! memory may be slow or unsafe to read, and smooth edges need to know the
 //! colour below them. [`picture`] is what the boot screen shows, [`panel`]
-//! the part of it that changes, and [`framebuffer`] decides whether that part
+//! the part of it that changes, [`talk`] a prompt and its answer, and [`framebuffer`] decides whether that part
 //! may be written.
 
 pub mod brand;
@@ -16,6 +16,7 @@ pub mod font;
 pub mod framebuffer;
 pub mod panel;
 pub mod picture;
+pub mod talk;
 
 /// A rectangle of pixels. `x` grows to the right and `y` downwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

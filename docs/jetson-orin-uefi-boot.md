@@ -161,6 +161,46 @@ not touch the display, and its text appears over the firmware's logo.
 
 ---
 
+## Ask Granite a question
+
+This needs a kernel built with `llm` and a model beside it on the stick. The
+kernel reads the model through UEFI, checks it, leaves UEFI, and answers one
+question on one CPU core. No Linux is involved. The first answer on a board
+was on 2026-12-28: see `docs/benchmarks/granite-orin-bare-metal.md`.
+
+1. **Build the kernel:** `just build-kernel-uefi-llm`. The result is
+   `target/aarch64-unknown-uefi/release/smallaios-uefi.efi`.
+2. **Get the model**, 0.7 GB, once:
+   `scripts/make-model-dir.py 350m build/model`. It checks every file.
+3. **Copy both to a FAT32 stick** of 1 GB or more. The kernel becomes
+   `EFI/BOOT/BOOTAA64.EFI`, and the directory becomes `model` at the top.
+4. **Write your question**, if you like, into `model/prompt.txt` with any text
+   editor, as UTF-8. Without that file the kernel asks for the capital of
+   France. The first 2,000 bytes are used, less if they make more than 512
+   tokens. The screen shows letters outside ASCII as `?`; the model gets them
+   as they are.
+5. **Eject the stick, put it into the board, connect screen and serial, and
+   plug in the power.** Stay with the board: the rules above apply.
+
+What to expect: the logo, about 10 seconds for reading and checking the model,
+the fan at full speed, then the live panel and below it the question, the
+answer word by word, and its speed. Then the kernel idles until you pull the
+plug. For another question, switch off, change `prompt.txt` and start again.
+
+An answer ends after 128 tokens, so a long one stops in the middle. The 350M
+model is small: it is often wrong, and this shows that it runs, not that it
+is right. The same question always gets the same answer.
+
+| On screen or serial | Meaning |
+|---|---|
+| `No model: …` or `No directory 'model' …` | What is wrong with the files. The kernel runs without a model |
+| `prompt.txt: …; the usual question is asked` | The file is empty or not UTF-8 |
+| `No answer: refused, …` | Too hot, or the temperature or the fan is not known |
+| `Answer ended early: stopped, …` | The same, while it was working |
+| `No answer: needs … MiB of heap, …` | The model is too large for this kernel |
+
+---
+
 ## Prerequisites
 
 ### Hardware

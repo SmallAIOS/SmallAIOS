@@ -30,7 +30,7 @@ use crate::graph::{topological_sort, ExecutionGraph, ExecutionNode, GraphError, 
 use crate::onnx_types::{AttributeProto, AttributeType, TensorProto};
 use crate::tensor::DataType;
 
-#[cfg(feature = "safetensors")]
+#[cfg(feature = "decoder")]
 use super::safetensors::TensorView;
 
 #[cfg(feature = "cuda")]
@@ -164,7 +164,7 @@ impl GraphBuilder {
     /// [`TensorView`]. Copies the bytes out of the mmap region into an
     /// owned `TensorProto` so the builder does not depend on the
     /// lifetime of the underlying file.
-    #[cfg(feature = "safetensors")]
+    #[cfg(feature = "decoder")]
     pub fn add_initializer_from_view(
         &mut self,
         name: String,

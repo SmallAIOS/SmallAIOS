@@ -74,6 +74,11 @@ build-kernel-tegra234:
 build-kernel-uefi:
     RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen {{build_std}}
 
+# The same with a language model on the CPU (OpenSpec
+# orin-baremetal-llm-cpu-v1). The runtime is built for speed, all else for size.
+build-kernel-uefi-llm:
+    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
+
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
 # override via `SIZE_MB=N`. Output: `build/smallaios-jetson-usb.img`.

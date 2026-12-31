@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::ops::Range;
 
-use super::json::Json;
+use super::json::{Json, CANCELLED, WATCH_EVERY};
 use super::unicode_letters::LETTER_RANGES;
 
 /// The SentencePiece word-boundary marker, U+2581.
@@ -62,6 +62,8 @@ pub enum TokenizerError {
     InvalidFormat(String),
     /// The tokenizer model type is not BPE.
     UnsupportedModel(String),
+    /// The caller of [`Tokenizer::from_json_watched`] ended it.
+    Cancelled,
 }
 
 impl core::fmt::Display for TokenizerError {
@@ -75,6 +77,7 @@ impl core::fmt::Display for TokenizerError {
                     "unsupported tokenizer model type '{m}' (only BPE is supported)"
                 )
             }
+            TokenizerError::Cancelled => f.write_str("loading the tokenizer was cancelled"),
         }
     }
 }
@@ -388,9 +391,28 @@ fn gpt2_split(text: &str) -> Vec<&str> {
 impl Tokenizer {
     /// Load a tokenizer from the contents of a `tokenizer.json` file.
     pub fn from_json(data: &str) -> Result<Self, TokenizerError> {
-        let root = Json::parse(data).map_err(|e| {
-            TokenizerError::InvalidJson(format!("{} at byte {}", e.message, e.offset))
+        Self::from_json_watched(data, &mut || true)
+    }
+
+    /// As [`Tokenizer::from_json`], for a caller with something to look after
+    /// meanwhile: calls `go_on` every few thousand entries, and ends with
+    /// [`TokenizerError::Cancelled`] when it returns `false`.
+    pub fn from_json_watched(
+        data: &str,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Self, TokenizerError> {
+        let root = Json::parse_watched(data, go_on).map_err(|e| match e.message {
+            CANCELLED => TokenizerError::Cancelled,
+            message => TokenizerError::InvalidJson(format!("{message} at byte {}", e.offset)),
         })?;
+        let mut entries = 0usize;
+        let mut watch = || {
+            entries += 1;
+            if entries.is_multiple_of(WATCH_EVERY) && !go_on() {
+                return Err(TokenizerError::Cancelled);
+            }
+            Ok(())
+        };
         let model = root
             .get("model")
             .ok_or_else(|| TokenizerError::InvalidFormat("missing 'model'".to_string()))?;
@@ -408,6 +430,7 @@ impl Tokenizer {
         let mut vocab = BTreeMap::new();
         let mut max_id = 0u32;
         for (token, id) in vocab_json {
+            watch()?;
             let id = id.as_u32().ok_or_else(|| {
                 TokenizerError::InvalidFormat(format!("vocab id for '{token}' is not a u32"))
             })?;
@@ -418,6 +441,7 @@ impl Tokenizer {
         let mut added = Vec::new();
         if let Some(list) = root.get("added_tokens").and_then(Json::as_array) {
             for entry in list {
+                watch()?;
                 let content = entry.get("content").and_then(Json::as_str).ok_or_else(|| {
                     TokenizerError::InvalidFormat("added token without 'content'".to_string())
                 })?;
@@ -450,6 +474,7 @@ impl Tokenizer {
         }
         let mut id_to_token: Vec<Option<String>> = alloc::vec![None; table_len];
         for (token, &id) in &vocab {
+            watch()?;
             id_to_token[id as usize] = Some(token.clone());
         }
         for a in &added {
@@ -462,6 +487,7 @@ impl Tokenizer {
         let mut merges = BTreeMap::new();
         if let Some(list) = model.get("merges").and_then(Json::as_array) {
             for (rank, entry) in list.iter().enumerate() {
+                watch()?;
                 let (left, right) = match entry {
                     Json::String(s) => s.split_once(' ').ok_or_else(|| {
                         TokenizerError::InvalidFormat(format!("merge '{s}' is not a pair"))
@@ -1600,6 +1626,39 @@ mod tests {
             Tokenizer::from_json(r#"{"model":{"type":"BPE","vocab":{"a":4000000000}}}"#),
             Err(TokenizerError::InvalidFormat(_))
         ));
+    }
+
+    #[test]
+    fn a_watcher_is_called_during_every_part_and_can_end_it() {
+        // Parsing sees each token and each merge, and then come three more
+        // passes: vocabulary, ids, merges.
+        let n = 5 * WATCH_EVERY;
+        let vocab: Vec<String> = (0..n).map(|i| format!("\"t{i}\":{i}")).collect();
+        let merges = vec!["\"t1 t2\""; n];
+        let mut vocab = vocab.join(",");
+        vocab.push_str(&format!(",\"t1t2\":{n}"));
+        let json = format!(
+            "{{\"model\":{{\"type\":\"BPE\",\"vocab\":{{{vocab}}},\"merges\":[{}]}}}}",
+            merges.join(",")
+        );
+        let mut calls = 0;
+        let load = |go_on: &mut dyn FnMut() -> bool| Tokenizer::from_json_watched(&json, go_on);
+        let watched = load(&mut || {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(watched.vocab_size(), n + 1);
+        assert_eq!(calls, 5 * n / WATCH_EVERY);
+        for end in 1..=calls {
+            let mut calls = 0;
+            let result = load(&mut || {
+                calls += 1;
+                calls < end
+            });
+            assert_eq!(result.err(), Some(TokenizerError::Cancelled), "{end}");
+            assert_eq!(calls, end);
+        }
     }
 
     #[test]

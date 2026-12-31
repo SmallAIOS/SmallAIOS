@@ -4,6 +4,7 @@
 //! The boot screen: the logo, the name, a few lines of facts and a note at
 //! the bottom.
 
+use super::talk::{MAX_COLUMNS, MAX_LINES};
 use super::{brand, font, Area, Shape, Tile, PIXEL};
 
 /// The colour of the empty screen.
@@ -43,6 +44,8 @@ pub struct Layout {
     pub wordmark: Area,
     pub rows: Area,
     pub note: Area,
+    /// For a prompt and its answer. Empty unless asked for.
+    pub talk: Area,
     /// Size of a font pixel.
     scale: i32,
 }
@@ -51,6 +54,16 @@ impl Layout {
     /// `None` if the screen is too small or its size makes no sense, or if
     /// there are too many rows.
     pub fn new(width: u32, height: u32, picture: &Picture) -> Option<Self> {
+        Self::arrange(width, height, picture, false)
+    }
+
+    /// As [`Self::new`], but with a smaller logo, and the space won by that
+    /// below the facts, for [`super::talk::Talk`].
+    pub fn with_talk(width: u32, height: u32, picture: &Picture) -> Option<Self> {
+        Self::arrange(width, height, picture, true)
+    }
+
+    fn arrange(width: u32, height: u32, picture: &Picture, talk: bool) -> Option<Self> {
         if !(MIN_WIDTH..=MAX_SIDE).contains(&width)
             || !(MIN_HEIGHT..=MAX_SIDE).contains(&height)
             || picture.rows.len() > MAX_ROWS
@@ -79,20 +92,32 @@ impl Layout {
         let rows_width = (LABEL_COLUMNS + value_columns) as i32 * column;
         let rows_height = picture.rows.len() as i32 * row_height(scale);
 
-        // The logo and the facts together sit in the middle of what the note
-        // leaves free.
-        let mark = part(330);
-        let word_height = part(75);
+        let (mark, gap, word_height, rows_gap) = if talk {
+            (part(170), part(20), part(60), part(30))
+        } else {
+            (part(330), part(35), part(75), part(60))
+        };
         let word_width = word_height * brand::WORDMARK_WIDTH / brand::WORDMARK_HEIGHT;
-        let stack = mark + part(35) + word_height + part(60) + rows_height;
-        let mark_y = (note_y - stack) / 2;
-        let word_y = mark_y + mark + part(35);
-        let rows_y = word_y + word_height + part(60);
+        let stack = mark + gap + word_height + rows_gap + rows_height;
+        // The logo and the facts together sit in the middle of what the note
+        // leaves free, or at the top if text follows.
+        let mark_y = if talk { part(40) } else { (note_y - stack) / 2 };
+        let word_y = mark_y + mark + gap;
+        let rows_y = word_y + word_height + rows_gap;
+        let talk = if talk {
+            let top = mark_y + stack + part(30);
+            let lines = ((note_y - part(25) - top) / talk_height(scale)).min(MAX_LINES as i32);
+            let columns = most_columns.min(MAX_COLUMNS) as i32;
+            centred(top, columns * column, lines * talk_height(scale))
+        } else {
+            Area::new(0, 0, 0, 0)
+        };
         Some(Self {
             mark: centred(mark_y, mark, mark),
             wordmark: centred(word_y, word_width, word_height),
             rows: centred(rows_y, rows_width, rows_height),
             note,
+            talk,
             scale,
         })
     }
@@ -115,7 +140,26 @@ impl Layout {
         )
     }
 
-    /// Draw one character at a place from [`Self::character`].
+    /// Columns and lines of [`Self::talk`], if there is one.
+    pub(super) fn talk_size(&self) -> Option<(usize, usize)> {
+        let columns = self.talk.width / (font::WIDTH * self.scale);
+        let lines = self.talk.height / talk_height(self.scale);
+        (columns > 0 && lines > 0).then_some((columns as usize, lines as usize))
+    }
+
+    /// The place of one character of a prompt or an answer.
+    pub(super) fn talk_character(&self, line: usize, column: usize) -> Area {
+        let (width, height) = (font::WIDTH * self.scale, font::HEIGHT * self.scale);
+        Area::new(
+            self.talk.x + column as i32 * width,
+            self.talk.y + line as i32 * talk_height(self.scale),
+            width,
+            height,
+        )
+    }
+
+    /// Draw one character at a place from [`Self::character`] or
+    /// [`Self::talk_character`].
     pub(super) fn letter(&self, tile: &mut Tile, place: Area, letter: u8, colour: u32) {
         let text = [letter];
         let text = core::str::from_utf8(&text).unwrap_or("?");
@@ -145,6 +189,10 @@ impl Layout {
 
 const fn row_height(scale: i32) -> i32 {
     (font::HEIGHT + 4) * scale
+}
+
+const fn talk_height(scale: i32) -> i32 {
+    (font::HEIGHT + 2) * scale
 }
 
 /// The first `columns` characters of a text.

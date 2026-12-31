@@ -9,9 +9,11 @@
 # leaving UEFI, that it is refused when anything is odd about that memory, and
 # what it shows after a fatal error.
 #
-# Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory]
+# Usage: test-boot-screen.sh <smallaios-uefi-virt-test.efi> <boot_picture> [log directory] [model directory]
 #
-# The image must be built with `--features cooling-test,boot-screen`.
+# The image must be built with `--features cooling-test,boot-screen`. If it has
+# `llm` too, give the tiny test model with a SHA256SUMS: one more boot then
+# checks that the panel goes on while the kernel answers a prompt.
 # `boot_picture` is the example program of the kernel crate:
 #   cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3.
@@ -22,6 +24,7 @@ set -uo pipefail
 efi=$1
 picture=$2
 logs=${3:-boot-screen-logs}
+model=${4:-}
 [ -f "$efi" ] && [ -x "$picture" ] || { echo "FAIL: $efi or $picture is missing"; exit 1; }
 mkdir -p "$logs"
 work=$(mktemp -d)
@@ -79,6 +82,7 @@ boot() {
     dtc -q -I dts -O dtb "$d/test.dts" > "$d/test.dtb"
     cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
     cp "$img" "$d/img"
+    case $flags in *llm-tiny*) mcopy -s -i "$d/img" "$model" ::/model ;; esac
     : > "$log"
     rm -f "$logs/$name.ppm" "$logs/$name-later.ppm"
     local screen=()
@@ -110,6 +114,16 @@ boot() {
     sed -i 's/\r$//' "$log"
 }
 
+# With `llm`, the picture has room for a prompt and its answer.
+# Without a model it says so there, once it has a live panel.
+silent=() talk=()
+if [ -n "$model" ]; then
+    : > "$work/nothing-said"
+    silent=(--talk "$work/nothing-said")
+    echo 'kNo model, no answer. The serial port says why' > "$work/no-model"
+    talk=(--talk "$work/no-model")
+fi
+
 failed=0
 fail() { echo "FAIL $1: $2"; failed=1; }
 
@@ -133,7 +147,7 @@ shows() {
     version=$(sed -nE 's/^  SmallAIOS ([0-9][^ ]*)$/\1/p' "$log")
     [ -z "${2:-}" ] || [ "$size" = "$2" ] || fail "$name" "screen is '$size', not '$2'"
     # shellcheck disable=SC2086 # two numbers
-    "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
+    "$picture" "${silent[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
         Machine linux,dummy-virt Status starting '' '' '' '' '' '' > "$logs/$name-expected.ppm" ||
         { fail "$name" "no expected picture"; return; }
     if cmp -s "$logs/$name.ppm" "$logs/$name-expected.ppm"; then
@@ -172,7 +186,7 @@ panel() {
             case $fan in full*) fan="full, unchecked" ;; esac
         fi
         # shellcheck disable=SC2086 # two numbers
-        "$picture" $size "Console continues on serial, 115200 8N1" Version "$version" \
+        "$picture" "${talk[@]}" $size "Console continues on serial, 115200 8N1" Version "$version" \
             Machine linux,dummy-virt Status "$state" Uptime "0:00:$(printf %02d "$beat")" \
             Temperature "$temperature" Fan "$fan" > "$work/$name.ppm"
         if cmp -s "$logs/$shot.ppm" "$work/$name.ppm"; then
@@ -275,5 +289,34 @@ refused cached 'a page is mapped as cached memory' && shows cached
 refused page 'a page is not mapped for writing' && shows page
 refused wrong 'device tree and graphics service disagree about the line length' && shows wrong
 
+boots=16
+if [ -n "$model" ]; then
+    boots=19
+    boot answer ramfb screen-uncached,llm-tiny,llm-slow none 'Highest temperature' "$good" &
+    boot refuse ramfb screen-uncached,llm-tiny none 'heartbeat 4 ' "$good" 90000 &
+    # The same with a prompt that cannot be used.
+    whole=$model
+    cp -rL "$model" "$work/bad-prompt" && : > "$work/bad-prompt/prompt.txt"
+    model=$work/bad-prompt
+    boot badprompt ramfb screen-uncached,llm-tiny none 'heartbeat 4 ' "$good" 90000 &
+    wait
+    model=$whole
+    in_order answer 'Live panel on' '^\[llm\]  Prompt: ' 'heartbeat 3 ' '^\[llm\] [|>] ' 'heartbeat 5 '
+    # What serial says, the screen must show: prompt, answer and speed.
+    answer=$(sed -n '/End of answer/,$p' "$logs/answer.log" | sed -n 's/^\[llm\] | //p' | head -1)
+    rate=$(sed -nE 's/.* steps in .* ms, ([0-9.]+) tokens.*/\1/p' "$logs/answer.log")
+    ms=$(sed -nE 's/^\[llm\]  Prompt: [0-9]+ tokens in ([0-9]+) ms.*/\1/p' "$logs/answer.log")
+    [ -n "$answer" ] && [ -n "$rate" ] && [ -n "$ms" ] || fail answer "no complete answer on serial"
+    printf 'k> hi there\nm%s\nk%s tokens/s, on 1 core. The prompt took %d.%d s\n' "$answer" "$rate" \
+        $((ms / 1000)) $((ms % 1000 / 100)) > "$work/said"
+    talk=(--talk "$work/said")
+    beat=$(sed -nE '/Highest temperature/q; s/^\[tick\] heartbeat ([0-9]+) .*/\1/p' "$logs/answer.log" | tail -1)
+    panel answer answer-later - "$beat|$((beat + 1))"
+    printf 'k\nkNo answer: refused, too-hot\n' > "$work/said"
+    panel refuse refuse-later - '4|5'
+    printf 'kprompt.txt: empty; the usual question is asked\nk\nkNo answer: refused, too-hot\n' > "$work/said"
+    panel badprompt badprompt-later - '4|5'
+fi
+
 [ $failed = 0 ] || exit 1
-echo "PASS: boot screen, 16 boots"
+echo "PASS: boot screen, $boots boots"

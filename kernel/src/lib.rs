@@ -18,6 +18,7 @@ pub mod boot_success;
 pub mod fdt;
 pub mod hal;
 pub mod mem;
+pub mod model_files;
 pub mod safety;
 pub mod sched;
 pub mod screen;
