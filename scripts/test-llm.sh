@@ -29,6 +29,8 @@ fixtures=$(dirname "$0")/../onnx-rt/tests/fixtures
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+. "$(dirname "$0")/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
 machine=virt,gic-version=3,acpi=off,virtualization=on
 qemu-system-aarch64 -M "$machine,dumpdtb=$work/virt.dtb" -cpu cortex-a72 -m 3G \
     -display none -nic none >/dev/null 2>&1
@@ -36,7 +38,7 @@ dtc -q -I dtb -O dts "$work/virt.dtb" > "$work/virt.dts"
 
 # boot <name> <model directory> <time limit in seconds> <text that ends the
 #      boot> [temperatures; without them the machine is no Orin] [more flags]
-boot() {
+boot_once() {
     local name=$1 from=$2 limit=$3 until=$4 temperatures=${5:-} more=${6:-}
     local d=$work/$name log=$logs/$name.log
     mkdir -p "$d"
@@ -74,6 +76,8 @@ boot() {
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
+# A boot in which the firmware never got to our image is repeated.
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
 
 fail() { echo "FAIL $1: $2"; touch "$work/failed"; }
 
@@ -136,6 +140,7 @@ if [ "$kind" = real ]; then
     # Heartbeats go on during the answer: at most one in a row is missing.
     grep -aoE 'heartbeat [0-9]+' "$logs/real.log" | awk '{ if ($2 > last + 2) gap = 1; last = $2 } END { exit gap }' ||
         fail real "heartbeats are missing"
+    aavmf_summary || touch "$work/failed"
     [ ! -e "$work/failed" ] || exit 1
     echo "PASS: the reference answer from the real model"
     exit
@@ -261,5 +266,6 @@ has huge 'No answer: needs [0-9]+ MiB of heap, [0-9]+ MiB are free' 'heartbeat' 
 has hot 'Work is accepted' 'WARNING: all work stops, too-hot' 'Answer ended early: stopped, too-hot' \
     'Highest temperature: 96\.0 C' 'heartbeat .*work=too-hot' '!End of answer'
 
+aavmf_summary || touch "$work/failed"
 [ ! -e "$work/failed" ] || exit 1
 echo "PASS: language model, 22 boots"

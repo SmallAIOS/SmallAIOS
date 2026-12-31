@@ -17,6 +17,8 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(feature = "orin-gpu")]
+use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::tegra234::tach::{self, Speed, StartError};
 use smallaios_kernel::tegra234::{bpmp::Client, ZONE_TJ_MAX};
 use smallaios_kernel::thermal::{
@@ -266,6 +268,21 @@ pub fn readings() -> Option<(Reading, Rotation, Option<u32>)> {
             sensor.fan.as_ref().and_then(|fan| fan.speed.rpm()),
         )
     })
+}
+
+/// Ask the power controller something about the GPU, through the one client
+/// there is. One request at a time: the caller lets [`poll`] run in between.
+#[cfg(feature = "orin-gpu")]
+pub fn ask_for_gpu(request: Request) -> Result<[u32; 2], Error> {
+    SENSOR
+        .with(|sensor| {
+            if matches!(request, Request::SetPower(..)) {
+                sensor.monitor.gpu_was_asked_for();
+            }
+            sensor.client.request_for_gpu(request)
+        })
+        // Nobody watches the temperature: then nobody may use the GPU.
+        .unwrap_or(Err(Error::NotPermitted))
 }
 
 /// The heartbeat's fields, if this board is ours to cool.
