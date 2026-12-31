@@ -26,6 +26,12 @@ A model signature that the build cannot verify SHALL lead to refusal of the mode
 - THEN the result MUST NOT be "verified"
 - AND the model MUST be rejected under every policy except "disabled"
 
+#### Scenario: Refused model in the container
+- WHEN the model directory holds no other model than a refused one
+- THEN the readiness probe MUST report "not ready"
+- AND the model list MUST show the model as not loaded, with the reason
+- AND an inference request for it MUST NOT be answered with success
+
 ## MODIFIED Requirements
 
 ### Requirement: TLS 1.3 with PQC Key Exchange

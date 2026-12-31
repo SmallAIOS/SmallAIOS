@@ -14,6 +14,11 @@ A security function that is not fully implemented SHALL return an error. It SHAL
 - **THEN** the caller SHALL receive an "unsupported" error
 - **AND** no data SHALL be sent or accepted as protected
 
+#### Scenario: Setting that cannot be honoured
+- **WHEN** a configuration asks for a protection that the build does not have, such as TLS, a signed policy file or signed overlay models
+- **THEN** the boot sequence or the protected operation SHALL fail with an error that names it
+- **AND** it SHALL NOT continue as if the protection were in place
+
 #### Scenario: Protection switched off on purpose
 - **WHEN** an operator or developer switches a check off
 - **THEN** the state SHALL be reported as "not verified" in the log and system status

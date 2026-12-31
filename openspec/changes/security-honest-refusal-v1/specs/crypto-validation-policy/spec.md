@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Ban List Follows New Binding Crates
-The ban list in `deny.toml` SHALL also name `aws-lc-rs`, `aws-lc-sys`, `aws-lc-fips-sys`, `wolfssl-wolfcrypt`, `wolfcrypt`, `wolfcrypt-rs`, `mlkem-native`, `pqcrypto-kyber` and `pqcrypto-dilithium`, and SHALL be extended when a further C or C++ crypto binding becomes known.
+The ban list in `deny.toml` SHALL also name `aws-lc-rs`, `aws-lc-sys`, `aws-lc-fips-sys`, `wolfssl-wolfcrypt`, `wolfcrypt`, `wolfcrypt-rs`, `mlkem-native`, `pqcrypto-kyber`, `pqcrypto-dilithium`, `pqcrypto-mlkem`, `pqcrypto-mldsa`, `pqcrypto-internals` and `oqs-sys`, and SHALL be extended when a further C or C++ crypto binding becomes known.
 
 #### Scenario: Newer binding crate added
 - **WHEN** a pull request adds `aws-lc-rs` to any workspace crate

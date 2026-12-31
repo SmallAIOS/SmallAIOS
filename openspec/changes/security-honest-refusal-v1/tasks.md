@@ -28,6 +28,16 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 - [x] 3.2 (new) Correct the Purpose of `ipc-messaging`, `mgmt-audit-log` and `pqc-crypto` in `openspec/specs`, which a delta cannot change; verify with `scripts/check_openspec_layout.py` and `openspec validate --specs --strict` (15 specs fail it today, for long texts; no other may join them)
 - [x] 3.3 (new) Check the whole change; verify that `just test-all`, `just clippy`, `just fmt-check` and the bare-metal builds for x86-64, AArch64 and RISC-V pass
 
+## 4. Findings of the review of 2026-12-31
+
+- [x] 4.1 Report a refused or failed model in the container as not loaded, with the reason, count only usable models for `/readyz`, and remove the inference handler that answers 200 without a session; verify with a test of a directory that holds only a signed model and with a run of the container
+- [x] 4.2 Refuse every model in the overlay writer while `require_signed` is set, and correct the comments in `mgmt` that promise a check; verify with refusal tests for junk and for a valid signature
+- [x] 4.3 Check the configuration in the first step of `BootSequence` and refuse a policy file there; verify with tests from outside the crate for TLS and for the policy file
+- [x] 4.4 Rename `is_verified` of message types to `has_proof_hash`; verify with a test that compares the hashes with the proof files
+- [x] 4.5 Correct the last wrong statements (`clean_room.rs`, `attack_surface.rs`, `net/Cargo.toml`, `docs/architecture.puml`) and ban `pqcrypto-mlkem`, `pqcrypto-mldsa`, `pqcrypto-internals` and `oqs-sys`; verify with a search and `cargo deny check bans`
+- [x] 4.6 Run the checks of task 3.3 again
+  - Result (2026-12-31): `just test-all`, 12 of 13 groups run and pass (7242 tests in `default`); `arch-apple` needs a macOS host. Clippy, the format check, the `formal-gate` and `verified-boot` sets, the bare-metal builds, Tegra234, UEFI and both containers pass. A release container with Granite and a signed model answered a chat request, listed the signed model as refused and stayed ready
+
 ## Workflow follow-up
 
 - Archive this change before `pqc-cnsa2-migration-v1`: it creates the spec `crypto-algorithm-policy`, to which the other one adds.

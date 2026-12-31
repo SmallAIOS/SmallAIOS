@@ -22,6 +22,10 @@ The search for the inventory (task 1.1) found more of the same kind:
 | `security/src/audit/batch_signing.rs`, `security/src/supply_chain/attestation.rs` | Any bytes of the right length count as a signature |
 | `kernel/src/syscall/mod.rs`, `dispatch` | The role check is off in every image, also for the calls that only Root may make |
 | `auth/src/presence` | Physical presence is the value that the constructor got; no hardware is read |
+| `container/src/main.rs`, `/readyz`, `/v1/models`, `/v1/inference` | Reported a refused model as loaded and ready, and answered requests for it with 200 when no model had a session (found by the review) |
+| `fs/src/overlay/write.rs`, `require_signed` | Any bytes counted as the required signature (found by the review) |
+| `container/src/boot.rs`, `BootSequence` | Reached `Ready` with TLS or a policy file in the configuration (found by the review) |
+| `security/src/message_types.rs`, `is_verified` | Any hash that is not zero counted as a completed proof (found by the review) |
 | `container/src/config.rs`, `enable_tls`; `container/src/boot.rs`, model whitelist | Settings that were accepted and had no effect. They are refused with tasks 2.4 and 2.8. |
 
 The TLS client in the container (`tls-client/src/std_io/mod.rs`) is the only running program that uses `seed_from_hardware`.
@@ -75,6 +79,14 @@ The seed stays at 32 bytes, and the generator stays as it is. Both change in a l
 ### D8. Only the Root calls of the kernel are refused
 
 No session can prove a role today, so a full role check would refuse every system call that needs a login. That would stop the paths that work. The three Root calls have no caller that works today; refusing them costs nothing and closes the largest hole. The check of the other roles stays off, and the comments and documents say so. Turning it on needs the session table in the kernel, which is work of its own.
+
+### D9. The overlay refuses every model under `require_signed`
+
+The writer has no key, so it cannot tell a signature from junk. Giving it the key and checking before the rename was the alternative. ML-DSA verification needs more stack than the kernel has, and the writer is meant for a system call; the signature format also changes with task 4.7 of `pqc-cnsa2-migration-v1`. That task adds the check. The setting stays on by default, because nothing uses the writer today and refusing is the safe side.
+
+### D10. "Loaded" means usable
+
+The container's `loaded` in `/v1/models` now says whether an endpoint can use the model, and `/readyz` counts only such models. Before, both meant "the scan found the file". The answer of the old metadata handler ("execution pending") is gone; a model without a session gives 404. This also corrects models that fail for reasons other than a signature.
 
 ## Who edits which file
 
