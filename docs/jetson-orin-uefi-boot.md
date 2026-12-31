@@ -1594,9 +1594,15 @@ serial log.
 For step 10 of OpenSpec `orin-ga10b-compute-v1`. IBM Granite 4.0 350M answers "What
 is the capital of France?" in one boot first on the CPU, as on 2026-12-28, then with
 every product with a weight matrix worked out by the GPU, whose time is taken, and
-then once more in the same way, while the CPU compares every product. **It has not run
-on a board yet.** Neither has this image, which has the GPU steps and the language
-model in one.
+then once more in the same way, while the CPU compares every product.
+
+**It has run on the board once, on 2026-12-30, and has not passed yet.** The first
+token's 169 products had the CPU's bits, and the timed answer was right: 8.22 tokens/s,
+the CPU alone 6.12. The second pass ended after 1312 of 7400 products, all with equal
+bits, at launch 9265: `its mark is 0x5a082400, wanted 0x5a082431`. That was a mistake in
+our kernel and no fault of the GPU: the CPU read the mark byte by byte while the GPU
+wrote it. **Use an image that was built with task 9.2e of the change in it:** an older one
+can fail in the same way at any launch. Step 10 has passed only when the second pass was complete.
 
 **It is a hybrid.** The GPU does the 169 matrix products of each token. Embedding,
 norms, attention and the choice of each word stay on the CPU, and serial says so. If
@@ -1676,13 +1682,13 @@ Then, with the times to expect:
 | `[gpu]  the first token's products: 169 of 169 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 169 … ms` | **Note both numbers.** 169 are expected. **And the time:** the second pass takes about 34 times as long, plus some seconds |
 | `[gpu]  one token, compared: … ms in all, …` | Launches and their times, right after each part |
 | `[gpu]  NOTE: … RESULTS HAVE OTHER BITS …` | No failure. **No further boot** until somebody has explained it |
-| `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2 |
+| `[gpu]  clocks: … memory … Hz` | After each part. **Note the memory's rate:** 204000000, or 2133000000 as in the minute of case 2. On 2026-12-30 it was 665600000 |
 | `>> [gpu]  ring the doorbell for the answer …`, then `[llm] \|` and the words | The answer. The first word comes after 2 to 8 seconds |
 | `[llm]  GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]` | The same as the CPU's |
-| `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure |
+| `[llm]  GPU for all matrix products, CPU for the rest: prompt … tokens/s; answer … tokens/s` | **The number this boot is for.** 4 to 5 tokens/s with the memory at 204 MHz, 8 to 15 at 2133. The CPU alone has 6. Slower is no failure. On 2026-12-30: 10.46 for the prompt and 8.22 for the answer |
 | `[llm]  Largest distance of a logit from the CPU's, after the prompt and after each step: …` | 8 numbers. **Note them.** 0.00004 to 0.00008 each in QEMU and on the PC. From 0.001 on a product of the answer may be wrong, although its words are right |
 | `[gpu]  the answer is there: 7400 products in 7520 launches, and its words are the CPU's. Nobody has compared these products yet`, `[gpu]  the answer: … ms in all, …` | **The timed answer is complete.** These lines stay, whatever comes after them. **Note the second one** |
-| `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **20 to 45 seconds with little on serial but the heartbeat and, every 5 seconds, the clocks.** 4 minutes at most, then the board ends it |
+| `>> [gpu]  ring the doorbell for a second pass over the prompt and the answer …` | **15 to 45 seconds with little on serial but the heartbeat and, every 5 seconds, the clocks.** 4 minutes at most, then the board ends it |
 | `[gpu]  the second pass's products: 7400 of 7400 compared, all within the bound. BITS EQUAL TO THE CPU'S IN … OF 7400. The largest error is … ms` | **Note all of it.** 7400 with equal bits, and 0.083 as the largest error, are expected |
 | `[gpu]  the weights in high memory are as they were written, looked at in … ms` | After the stop of the channel |
 | `[gpu]  at most … us between two looks after the PMU`, `at most … us of them while the CPU worked for itself: between looks … after launch …` | **Note both.** The second one should be 15000 to 35000, which is a long line on serial with a heartbeat. Above 35000 it is one of the CPU's operators, and the launch says about where; 87000 is the most known from the board. A NOTE behind the first one is no failure |
@@ -1711,6 +1717,7 @@ rose by less than 5 degrees.
 | `is infinite or no number` | Weights or a vector read from a wrong place | The matrix and the launch |
 | `the second pass has other logits than the answer` | One of the two passes got other numbers from the same launch. The pass ends there, so fewer than 7400 products were compared, unless it was the last position. If all of these were within the bound with equal bits, it was the timed answer: old memory, or a result that came late | The line `the model has ended early …`: position, both values, the distance. **No further run** before the cause is known |
 | A product outside its bound or a launch that fails, and only in the second pass | As in the answer. **For a product outside its bound it is not known whether the answer had the same fault:** nobody compared it there, and the logits of this position were not compared either. A hint are only the distances from the CPU in the line `Largest distance of a logit …`: 0.001 or more speaks for a fault in the answer, too. A launch that fails did not fail in the answer | The product, those distances, how long the GPU had waited before it, the temperature |
+| `its mark is 0x…, wanted 0x5a08…`, and the report's `Its mark:` is right | On 2026-12-30 it was the CPU, which read the word in four pieces. In an image after that it is something new | Both values, the launch, the time. **No further run** before the cause is known |
 | `its answer is not the CPU's`, and all products before were within the bound | A wrong product that nobody compared | The tokens. **No further run** before the cause is known |
 | `its mark did not come`, `THEY CAME LATE`, `the memory beside the products changed` | As on the sheet for step 9 | As there |
 | `something has failed on the CPU` | Not the GPU | The line `the model has ended early …` says what |

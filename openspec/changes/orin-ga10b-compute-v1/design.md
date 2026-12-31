@@ -605,7 +605,7 @@ So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 M
 
 ### 26. Step 10 gives the GPU all products with weights, and nothing else
 
-**What exists:** the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison, and the step for the board (2026-12-30). It has run in the simulator and in QEMU, **not yet on a board.** It uses what cases 2 and 3 of step 9 have shown there the same day: memory of launches used again, and the window for the weights.
+**What exists:** the boundary in the runtime, the weights in panels with their check, the kernel's stand-in on the CPU, the comparison, and the step for the board (2026-12-30). It has run in the simulator and in QEMU, and once on the board, where the second pass ended early by a mistake of ours: "The first run on the board" below. **Step 10 has not passed yet.** It uses what cases 2 and 3 of step 9 have shown there the same day: memory of launches used again, and the window for the weights.
 
 **Who knows what.** The steps in `arch/nvidia` know no model, and `onnx-rt` knows no GPU. `answer.rs` has the two traits between them: `Model` fills and checks the copy and answers, `Gpu` multiplies and gives the PMU its turn. `arch/aarch64/src/gpu_answer.rs` joins them. The step, `answer_run.rs`, keeps the first failure, rings no doorbell after it, and does not believe a model that says all went well.
 
@@ -696,7 +696,7 @@ With the runtime as built for the board, in QEMU, the 8 positions gave 0.000037 
 | A step | 167 ms, 5.99 tokens/s | 147 ms in kernels, about 20 on the CPU, 18 to 98 beside the kernels: 3.8 to 5.4 tokens/s |
 | Prompt, 37 tokens | about 3.2 s | 4.1 s in kernels, about 0.4 on the CPU, 0.6 to 3.3 beside them: 5 to 8 s |
 
-**The memory's rate decides, and it is not ours.** In case 2 of step 9 (2026-12-30) the power controller raised it by itself from 204 to 2133 MHz within the first 5 seconds of steady launches, and a token's 184 products then took 28 ms in kernels instead of 147. Here the CPU works between the launches, so nobody knows whether it does so again. If it does, a step takes about 28 ms in kernels and 65 to 120 in all: 8 to 15 tokens/s, faster than the CPU alone. Serial shows the rate after each part.
+**The memory's rate decides, and it is not ours.** In case 2 of step 9 (2026-12-30) the power controller raised it by itself from 204 to 2133 MHz within the first 5 seconds of steady launches, and a token's 184 products then took 28 ms in kernels instead of 147. Here the CPU works between the launches, so nobody knows whether it does so again. If it does, a step takes about 28 ms in kernels and 65 to 120 in all: 8 to 15 tokens/s, faster than the CPU alone. Serial shows the rate after each part. **On the board** it was 665.6 MHz after the first token and after the answer, a rate that we had not seen before. A step took 122 ms.
 
 `mv_panel` takes one vector and reads the weights again for each token of a prompt; the CPU reads them once for 16. A kernel for several vectors is what makes the prompt faster, and the memory's rate what makes the steps faster. Both belong to step 12.
 
@@ -714,7 +714,7 @@ With the runtime as built for the board, in QEMU, the 8 positions gave 0.000037 
 
 **The comparison had to become faster.** As it was, it took 5 ns for each multiplication on the PC, 65 s for the 11.8 thousand million of a pass, and would have taken the board minutes, not the 6 s of the CPU's own answer: that one is a plain sum in NEON, and this is the kernel's order with single roundings and two exact sums in `f64` beside it. `exact.rs` does the same three sums with NEON. Both versions give the same bits, tested under `qemu-aarch64`, and in the boots the NEON one is compared with the stand-in, which is other code. The exact sum now runs in four parts, which makes its own error smaller; the bound is the same.
 
-**How long it takes on the board, by calculation:** 5 s in kernels at 204 MHz and 1 to 4 beside them, as in the answer, and 10 to 30 s for the CPU: 2 to 4 cycles for a multiplication. All in all 20 to 45 s. **Not measured.**
+**How long it takes on the board, by calculation:** 5 s in kernels at 204 MHz and 1 to 4 beside them, as in the answer, and 10 to 30 s for the CPU: 2 to 4 cycles for a multiplication. All in all 20 to 45 s. The first run on the board points to about 16 s: 1,312 products in 2824 ms.
 
 **The real model with the second pass, in QEMU** (2026-12-30, by hand, with the window in its full size and hours for both limits): 7,400 of 7,400 products compared, every bit the CPU's in all of them, the largest error 0.0834 of the bound, all 8 positions with equal logits, the farthest logit 0.000082 from the CPU's. The pass took 1597 s there, of which 1290 were the stand-in's kernels and some 300 the CPU's comparison and operators. QEMU is 15 to 25 times slower than the board at the CPU's own answer, so this, too, points to 10 to 20 s for the CPU. Again after the reviews: the same counts, bits and distances, in 1838 s beside other work on the PC. On the PC the same with `mv_panel` on the RTX A2000: 7,400 of 7,400 and equal logits.
 
@@ -746,6 +746,43 @@ With the runtime as built for the board, in QEMU, the 8 positions gave 0.000037 
 UEFI gives the window the highest free place, so its address is a guess. In case 3, without a model, the window lay where the model's file will be, 0x433c46000 to 0x45df66000; the GPU has read all of that, and nothing below it yet. The kernel refuses a window below 0x280000000, and one that leaves the heap too little, and then step 9 is the last one.
 
 **After a failure in the middle of a token** serial has the matrix at work, the launch, its shape, the place of its weights in the copy and of its vector, its first results, and then everything of step 9's report. The board goes off.
+
+**The first run on the board,** 2026-12-30, commit c9d775a, from a cold start (`2026-12-30-gpu-step10-run1.log`). **Failed, in the second pass.** Steps 1 to 8 and case 1 of step 9 passed as before.
+
+| Part | Seen |
+|---|---|
+| Copy of the weights | 704,643,072 bytes filled and checked in 1961 ms; the window from 0x4094d1000; 10718 us for the tables with it |
+| The first token, compared | 169 of 169 within the bound, all bits equal, the largest error 0.0834 of the bound, 544 ms |
+| The timed answer | "The capital of France is Paris.", the 7 reference tokens and then the end, 7,400 products in 7,520 launches, 4429 ms in all |
+| Its speed | prompt 10.46 tokens/s, answer 8.22; the CPU alone, in the same boot, 12.39 and 6.12 |
+| Its launches | 242 us each in the mean, 728 at most, 244 us beside each; 12.96 GB/s of weights |
+| Its logits | at most 0.000082 from the CPU's, at all 8 positions |
+| The second pass | 1,312 of 7,400 products compared in 2824 ms, all bits equal, then the failure at launch 9265 |
+| Rates, temperature | memory 665.6 MHz after the first token and after the answer, GPC 306 MHz; 33.5 °C at most |
+
+The reason on serial was `its mark is 0x5a082400, wanted 0x5a082431`. The report read the same mark a little later: 0x5a082431, right. No error flag, the registers of the shader units 0, weights, guards and the memory between the results unchanged, the channel stopped after 22.8 ms, and the board switched itself off as intended.
+
+**The cause was ours: the CPU read the mark in four pieces.** `View::word` put a word together from four reads of a byte, the lowest first. Before the launch the word was 0. The GPU wrote it between the first and the second of these reads, so the CPU had one byte of the old word and three of the new one. The image shows the same: one loop with `ldrb`, and the look for the mark goes through it. 0x5a082400 is exactly that mix and was never in memory. The GPU did nothing wrong. No test could see it, since the simulator and the stand-in in QEMU write only while the CPU is inside a call to them, never between two reads.
+
+**Now a word is one read of 32 bits,** which for an aligned place gives the word before or after a write and nothing between (single-copy atomic on AArch64). There is no way left in `View` to read a word that is not aligned: it gives `None`, which a wait takes for a failure. **What a mark must be is as strict as before:** 0 means "not yet", the number means "ended", and everything else ends the step at once. It is not read again to see whether it gets better. A test lets a second thread switch a word between 0 and a mark while the first one reads; the old code failed it in 100 of 100 runs.
+
+**The same look at everything else that another processor may write** (2026-12-30):
+
+| What the CPU reads | Verdict |
+|---|---|
+| Marks of launches (`vector_run.rs`), marks A, B, C1, C2 (`channel_run.rs`), also in reports and in `marks_are_there` | Were torn. Whole now, all through `View::word` |
+| The channel's page: how far the ring was read, its other words | Were torn, and only told. Whole now |
+| The time in a launch's report, `time_of` | One read of 64 bits. But the CPU's copy of the line was the one of the last wait, in which the GPU may have been writing. The line is dropped before now. Only told |
+| Results, descriptors, banks, what is beside them | Read after the mark and the flushes. Results and descriptors go through `View::word`: whole now. `View::difference` read 8 bytes at once, but on a difference looked a second time byte by byte, and what was right by then counted as never wrong. It now judges what it read first |
+| Method buffer, images, instance blocks, the context's marks of FECS in them | Read after FECS answered or the channel is off. Words are whole now |
+| Commands and messages of the PMU in memory | Read after the queue's register says that they are there. The copy is made of whole words now; it was of bytes, and that did no harm |
+| Crash dump and trace of the PMU, first bytes of the target | Bytes, for a report only; no number is made of them |
+| Guards, memory behind what was handed out | 64 bits at once, judged by the first read |
+| Queues and log of the PMU, FECS and GPCCS mailboxes, GSP, error words of the shader units, faults, runlist | Registers, 32 bits at once (`Gpu::read`). There are no error notifiers in memory: decision 11 |
+| Memory shared with the power controller (fan, temperature, clocks) | 32 bits at once, count first, then a barrier, then the message (`cooling.rs`, `bpmp.rs`) |
+| Doorbell and fan registers, console mailbox | 32 bits at once |
+
+**Proven by this run:** the whole of a timed answer on the GPU with the reference's tokens and logits as near as in QEMU, 169 + 1,312 real products with the CPU's bits, results that feed the next launch, a channel that waits while the CPU compares, and the way out of a failure in the middle of a token. **Not proven:** the other 6,088 products of the second pass, that its logits have the bits of the timed answer's, the checksums after a complete pass, and the watch of 120 s. For all that the second pass must finish. At the pace of this run it takes about 16 s (calculated).
 
 *Alternatives:* norms, attention and activation on the GPU as well: seven more kernels, and at this context they are about a tenth of the time. The weights in the file's order: needs a cached input and `shfl`, both new on the board.
 

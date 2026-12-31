@@ -205,6 +205,10 @@ A launch SHALL count as finished only when the GPU kernel has ended and its writ
 - **WHEN** a kernel writes its result at the very end of a long run
 - **THEN** the CPU never sees the launch as finished with an old value in the buffer
 
+#### Scenario: Mark that is written while the CPU reads it
+- **WHEN** the GPU writes the mark of a launch at the moment when the CPU looks for it
+- **THEN** the CPU sees the word before or after that write, never bytes of both, and any value but 0 and the launch's number ends the step at the first look
+
 #### Scenario: Result that comes after the report
 - **WHEN** a result is wrong at the first look and right within 250 ms after it
 - **THEN** the step fails, and serial says that the kernel ended after its report
