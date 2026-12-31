@@ -352,6 +352,10 @@ test-all:
 crypto-large-vectors:
     CARGO_PROFILE_RELEASE_OPT_LEVEL=3 {{cargo}} test --release -p smallaios-security --lib -- --ignored --nocapture acvp_sha3_large_data
 
+# Check that the release code of ML-KEM and ML-DSA divides no secret value
+crypto-division-check:
+    python3 scripts/check_secret_division.py
+
 # Check that the cryptographic test vectors are the converted ones
 crypto-vectors-check:
     python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto

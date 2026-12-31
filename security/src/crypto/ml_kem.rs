@@ -796,8 +796,11 @@ fn k_pke_keygen(
 }
 
 /// K-PKE.Encrypt: Encrypt a 32-byte message using the public key.
+///
+/// The key is an array, not a slice, so that no division by the size of a
+/// polynomial is left in the machine code (`scripts/check_secret_division.py`).
 fn k_pke_encrypt(
-    pk_bytes: &[u8],
+    pk_bytes: &[u8; ML_KEM_768_PK_LEN],
     msg: &[u8; 32],
     random_coins: &[u8; 32],
 ) -> [u8; ML_KEM_768_CT_LEN] {
@@ -984,14 +987,14 @@ fn check_public_key(pk: &[u8]) -> Result<(), MlKemError> {
 /// The parts of a secret key: `dk_PKE || ek || H(ek) || z`.
 struct SecretKeyParts<'a> {
     pke: &'a [u8],
-    public_key: &'a [u8],
+    public_key: &'a [u8; ML_KEM_768_PK_LEN],
     public_key_hash: &'a [u8],
     z: &'a [u8],
 }
 
 fn split_secret_key(sk: &[u8; ML_KEM_768_SK_LEN]) -> SecretKeyParts<'_> {
     let (pke, rest) = sk.split_at(ML_KEM_768_K * POLY_BYTES);
-    let (public_key, rest) = rest.split_at(ML_KEM_768_PK_LEN);
+    let (public_key, rest) = rest.split_first_chunk().expect("fixed length");
     let (public_key_hash, z) = rest.split_at(32);
     SecretKeyParts {
         pke,
@@ -1020,7 +1023,7 @@ pub fn ml_kem_768_encaps(
     pk: &MlKemPublicKey,
     random_seed: &[u8; 32],
 ) -> Result<(MlKemCiphertext, MlKemSharedSecret), MlKemError> {
-    let pk_bytes = pk.as_bytes();
+    let pk_bytes = &pk.bytes;
     check_public_key(pk_bytes)?;
 
     let pk_hash = sha3_256(pk_bytes);

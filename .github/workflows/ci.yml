@@ -1267,6 +1267,32 @@ jobs:
           path: geiger-report.txt
           retention-days: 30
 
+  crypto-checks:
+    name: Crypto Checks
+    # What the Unit Tests job cannot show: the origin of the test vectors, the
+    # largest vectors, and the machine code of ML-KEM and ML-DSA.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none,aarch64-unknown-none,riscv64gc-unknown-none-elf
+      - name: Test vectors match their manifest
+        run: python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+      - name: No division of secret values in ML-KEM and ML-DSA
+        run: |
+          python3 scripts/test_check_secret_division.py
+          python3 scripts/check_secret_division.py
+      - name: NIST vectors for SHA-3 with messages of 1 to 8 GiB
+        run: cargo test --release -p smallaios-security --lib -- --ignored --exact --nocapture crypto::kat::hashes::acvp_sha3_large_data
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+
   spec-exec-disasm-audit:
     name: Spec-Exec Barrier Disasm Audit (advisory)
     runs-on: ubuntu-latest
@@ -1719,7 +1745,7 @@ jobs:
     name: Change Gates
     runs-on: ubuntu-latest
     permissions: {}
-    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
+    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold, crypto-checks]
     if: github.event_name == 'pull_request'
     steps:
       - name: All gates passed
