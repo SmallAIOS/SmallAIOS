@@ -972,6 +972,10 @@ jobs:
             target/x86_64-unknown-none/release/smallaios-x86_64 \
             target/aarch64-unknown-none/release/smallaios-aarch64 \
             target/riscv64gc-unknown-none-elf/release/smallaios-riscv64; do
+            if [ ! -f "$bin" ]; then
+              echo "FAIL: $bin is missing, so its size was not checked"
+              fail=1
+            fi
             if [ -f "$bin" ]; then
               size=$(stat --format=%s "$bin")
               kb=$((size / 1024))
@@ -1375,7 +1379,7 @@ jobs:
           arguments: --all-features
 
   cargo-geiger:
-    name: Unsafe Usage Report (cargo-geiger)
+    name: Unsafe Usage Report (cargo-geiger, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1459,7 +1463,7 @@ jobs:
         run: ./scripts/check-cycles.sh
 
   kani-verify:
-    name: Kani Model Checking
+    name: Kani Model Checking (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1512,7 +1516,7 @@ jobs:
         run: python3 scripts/spin_verify.py
 
   mutation-testing:
-    name: Mutation Testing (on-demand)
+    name: Mutation Testing (advisory, on-demand)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1610,7 +1614,7 @@ jobs:
           echo "All fuzz targets completed without crashes."
 
   bench:
-    name: Benchmark Regression Check
+    name: Benchmark Regression Check (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1634,7 +1638,7 @@ jobs:
           retention-days: 30
 
   dependency-analysis:
-    name: Dependency Analysis
+    name: Dependency Analysis (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1725,7 +1729,7 @@ jobs:
           retention-days: 30
 
   cargo-vet-check:
-    name: Dependency Audit (cargo-vet)
+    name: Dependency Audit (cargo-vet, advisory)
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
@@ -1741,7 +1745,7 @@ jobs:
         run: cargo vet check
 
   careful-test:
-    name: Careful UB Testing (cargo-careful)
+    name: Careful UB Testing (cargo-careful, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
