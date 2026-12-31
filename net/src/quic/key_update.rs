@@ -7,10 +7,11 @@
 //! Both peers can initiate a key update; the transition period
 //! allows packets encrypted with either old or new keys.
 //!
-//! **WARNING, NOT SECURE:** the state machine is real, but
-//! [`KeyUpdateManager::derive_next_keys`] is a stand-in, not HKDF.
+//! The state machine works on keys that the caller supplies.
+//! [`KeyUpdateManager::derive_next_keys`] would need HKDF and is refused.
 
 use super::protection::{CipherSuite, PacketProtectionKeys};
+use crate::NetError;
 
 /// Key update state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,10 +260,15 @@ impl KeyUpdateManager {
     ///
     /// In a real implementation this would use HKDF-Expand-Label with
     /// the "quic ku" label as specified in RFC 9001 Section 6.
+    ///
+    /// # Errors
+    ///
+    /// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
     pub fn derive_next_keys(
         current: &PacketProtectionKeys,
         cipher: CipherSuite,
-    ) -> PacketProtectionKeys {
+    ) -> Result<PacketProtectionKeys, NetError> {
+        super::require_crypto()?;
         // Stub: rotate each byte of the key material forward
         let mut new_key = current.key.clone();
         for (i, byte) in new_key.iter_mut().enumerate() {
@@ -274,7 +280,7 @@ impl KeyUpdateManager {
         }
         let mut keys = PacketProtectionKeys::new(&new_key, &new_iv, &current.hp_key, cipher);
         keys.key_phase = !current.key_phase;
-        keys
+        Ok(keys)
     }
 }
 
@@ -407,7 +413,7 @@ mod tests {
     #[test]
     fn test_derive_next_keys() {
         let current = test_keys(0xAA);
-        let next = KeyUpdateManager::derive_next_keys(&current, CipherSuite::Aes256Gcm);
+        let next = KeyUpdateManager::derive_next_keys(&current, CipherSuite::Aes256Gcm).unwrap();
         // Keys should differ
         assert_ne!(next.key, current.key);
         assert_ne!(next.iv, current.iv);

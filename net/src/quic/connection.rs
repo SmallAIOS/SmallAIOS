@@ -179,7 +179,13 @@ impl Connection {
     }
 
     /// Start the handshake (Idle -> Handshaking).
+    ///
+    /// # Errors
+    ///
+    /// Always [`NetError::CryptoUnavailable`] outside this crate's unit
+    /// tests: no handshake exists that could protect the connection.
     pub fn start_handshake(&mut self, now_us: u64) -> Result<(), NetError> {
+        super::require_crypto()?;
         if self.state != ConnectionState::Idle {
             return Err(NetError::InvalidProtocol);
         }
@@ -189,7 +195,12 @@ impl Connection {
     }
 
     /// Complete the handshake (Handshaking -> Connected).
+    ///
+    /// # Errors
+    ///
+    /// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
     pub fn complete_handshake(&mut self, now_us: u64) -> Result<(), NetError> {
+        super::require_crypto()?;
         if self.state != ConnectionState::Handshaking {
             return Err(NetError::InvalidProtocol);
         }

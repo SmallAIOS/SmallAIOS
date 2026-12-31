@@ -102,6 +102,8 @@ pub enum NetError {
     RingFull,
     /// No data available for the requested operation.
     NoData,
+    /// The operation needs cryptography that this crate does not have.
+    CryptoUnavailable,
 }
 
 impl fmt::Display for NetError {
@@ -120,6 +122,9 @@ impl fmt::Display for NetError {
             NetError::DeviceNotReady => write!(f, "device not ready"),
             NetError::RingFull => write!(f, "ring full"),
             NetError::NoData => write!(f, "no data"),
+            NetError::CryptoUnavailable => {
+                write!(f, "unsupported: QUIC has no cryptographic protection")
+            }
         }
     }
 }

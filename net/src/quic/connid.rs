@@ -3,7 +3,8 @@
 
 //! QUIC Connection ID management (RFC 9000 Section 5.1).
 //!
-//! Handles CID generation, retirement, rotation, and lookup.
+//! Handles CID retirement, rotation, and lookup. Generating a CID is refused:
+//! it needs a random reset token, and this crate has no random source.
 
 use super::packet::MAX_CID_LEN;
 use crate::NetError;
@@ -68,7 +69,7 @@ pub struct ConnectionIdManager {
     retire_prior_to: u64,
     /// CID length (fixed per connection).
     cid_length: usize,
-    /// Seed for deterministic CID generation (in lieu of real CSPRNG).
+    /// Fixed seed of the stand-in generator that unit tests use.
     gen_seed: u64,
 }
 
@@ -118,7 +119,13 @@ impl ConnectionIdManager {
     }
 
     /// Generate a new local CID. Returns the CID and its sequence number.
+    ///
+    /// # Errors
+    ///
+    /// Always [`NetError::CryptoUnavailable`] outside this crate's unit
+    /// tests: the reset token would be the same in every process.
     pub fn generate_local_cid(&mut self) -> Result<&ConnectionId, NetError> {
+        super::require_crypto()?;
         if self.local_cid_count() >= MAX_ACTIVE_CIDS {
             return Err(NetError::TableFull);
         }
