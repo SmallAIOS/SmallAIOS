@@ -58,14 +58,18 @@ A stage's figure on a bare board SHALL be the median of at least 3 boots, report
 - **THEN** its figure is marked as a single run
 
 ### Requirement: Rates, cores, heat and power belong to a figure
-Each recorded speed SHALL carry the GPU, memory and CPU rates seen during the run, the number of CPU cores that worked, the highest chip temperature, and the power at the supply. A value that was not measured SHALL be written as not measured.
+Each recorded speed SHALL carry the GPU, memory and CPU rates seen during the run, the number of CPU cores that worked, the highest chip temperature, and the power, named by where it was read: at the module's own sensor, at the supply, or both. A value that was not measured SHALL be written as not measured.
 
 #### Scenario: Memory rate moved
 - **WHEN** the memory rate was not the same at all looks of a run
 - **THEN** the record holds each rate seen
 
 #### Scenario: No meter
-- **WHEN** a run was made without a power measurement
+- **WHEN** a run was made with the module's sensor read and no meter at the supply
+- **THEN** its record gives the sensor's reading as the module's input, and says "at the supply: not measured"
+
+#### Scenario: Nothing read
+- **WHEN** a run was made without any power measurement
 - **THEN** its record says "power: not measured"
 
 ### Requirement: The parts of the time are measured, not guessed
@@ -87,11 +91,15 @@ Beside each answer the kernel SHALL print, for each kind of operator, whether th
 - **THEN** the stage is not offered, and nothing runs on the CPU under the stage's name
 
 ### Requirement: More load on a board waits for a power measurement
-A stage that puts more CPU cores to work, or that raises a clock or a memory rate, SHALL run on a board only after the power of the load before it was measured at the supply and recorded, and only with a stated limit and a stated way back. A stage that does neither SHALL NOT wait for a meter.
+A stage that puts more CPU cores to work, or that raises a clock or a memory rate, SHALL run on a board only after the power of the load before it was measured and recorded, and only with a stated limit and a stated way back. Up to the rates and the number of cores that were measured under Linux on the same board, the measurement MAY be the module's own sensor, read on the bare board. Above them it SHALL be a meter at the supply. A stage that does neither SHALL NOT wait for a measurement.
 
 #### Scenario: More cores, nothing measured
 - **WHEN** no power figure is recorded for the answer on one core
-- **THEN** the answer on more cores is not run on the board, unless the owner's dated decision says otherwise, and its record then says "power: not measured"
+- **THEN** the answer on more cores is not run on the board
+
+#### Scenario: More cores than Linux had
+- **WHEN** the answer would use more cores than the recorded Linux run had online, and no meter's reading is recorded
+- **THEN** it is not run on the board
 
 #### Scenario: Stage at today's clocks on one core
 - **WHEN** a stage changes neither cores nor rates

@@ -1,11 +1,11 @@
 # Tasks
 
-> Each task says where it is done: **PC** (build PC, simulator, QEMU, the PC's GPU), **Board** (attended, on the Orin, a person at the power) or **Owner**. "B-…" names a logged value in design.md, "The baseline". Stages are those of design.md, "The stages". No task before group 9 changes a clock, and no task writes anything that outlasts a power cut. "Second pass" and "compared pass" always include step 10's comparison of the timed answer's logits with the second pass's, bit for bit; a board task passes only with it.
+> Each task says where it is done: **PC** (build PC, simulator, QEMU, the PC's GPU), **Board** (attended, on the Orin, a person at the power) or **Owner**. "B-…" names a logged value in design.md, "The baseline". Stages are those of design.md, "The stages"; "V1" to "V8" are the visits of its decision 16, "L-…" the values measured under Linux. Groups 8 to 13 are the target stages: they do not wait for groups 3 to 7, and 8.4 can share the visit of 2.5. No task before 10.4 changes a rate, no task asks for a rate above what Linux ran at before group 14 has a meter's reading, and no task writes anything that outlasts a power cut. "Second pass" and "compared pass" always include step 10's comparison of the timed answer's logits with the second pass's, bit for bit; a board task passes only with it.
 
 ## 1. Owner decisions and housekeeping
 
-- [ ] 1.1 (Owner) Decide the eight points of design.md, "Owner decisions"; verify each has a dated answer in proposal.md's table
-- [ ] 1.2 (Owner) Get a meter for the 19 V side, or say that none will be bought; verify its type and where it reads are noted in the board guide. Needed for 7.3 and from group 8 on
+- [ ] 1.1 (Owner) Decide the open points of design.md, "Owner decisions" (1, 2, 4 to 15; the decision of 2026-12-31 is recorded); verify each has a dated answer in proposal.md's table. Points 9 to 12 are needed before 10.4, 11.3 and 12.5
+- [ ] 1.2 (Owner) Get a meter for the 19 V side, or say that none will be bought; verify its type and where it reads are noted in the board guide. Needed for groups 14 and 15 and for cores 5 to 8 in 7.3, not for groups 8 to 13
 - [ ] 1.3 (PC) Record the supply as 19 V 3.43 A in the board guide and in new benchmark pages, as the owner's stated rating and not a measurement; add a dated note beside the 2.34 A of `docs/benchmarks/granite-orin-ga10b.md`; verify no page of this change gives a power figure without "measured", "rated" or "calculated"
 - [ ] 1.4 (PC) Add the stage file on the stick beside the step file, with one line for each stage and nothing done without it; verify in the simulator and in QEMU that an image without the file gives the same events as step 10 does today
 
@@ -52,53 +52,92 @@
 
 ## 7. Stage S5: more CPU cores (tasks 5.3 and 5.4 of `orin-baremetal-llm-cpu-v1`, which stay there)
 
-- [ ] 7.1 (PC) Add to that change's task 5.4 that the board run follows P0 and S0's CPU rate with the meter read at each count, and to its task 5.3 that workers write their rows in place; verify that change's `openspec validate` still passes and that nothing else in it is edited
+- [ ] 7.1 (PC) Add to that change's task 5.4 that the board run follows T1 and T3 with the module's sensor read at each count, four cores at most before a meter, and to its task 5.3 that workers write their rows in place; verify that change's `openspec validate` still passes and that nothing else in it is edited
 - [ ] 7.2 (PC) When its task 5.3 is done: answer the recorded question in QEMU with 1, 2, 4 and 8 cores; verify all logits have the same bits in the four runs
-- [ ] 7.3 (Board) When its task 5.4 runs, and after 8.1 and 2.5 unless the owner decided otherwise in decision 5: one core more for each attended boot, GPU channel idle, the answer first on one core and then on all started ones; verify at each count the reference tokens, logits with the bits of the one-core answer of the same boot, and a meter reading at or below the ceiling of design decision 9; record both rates against B-cpu-prompt (12.39) and B-cpu-answer (6.08), the calculated 8 to 14 tokens/s for the answer, the CPU's and the memory's rate, the reading or "power: not measured", and the temperature against the 32.8 °C of run 2's CPU answer
+- [ ] 7.3 (Board, V8) When its task 5.4 runs, and after 9.5 and 11.3: one core more for each attended boot up to 4, GPU channel idle, the answer first on one core and then on all started ones; verify at each count the reference tokens, logits with the bits of the one-core answer of the same boot, and looks at `VDD_IN` within the limits of design decision 15; record both rates against B-cpu-prompt (12.39) and B-cpu-answer (6.08), the calculated 8 to 14 tokens/s for the answer, the CPU's and the memory's rate, the sensor's highest reading, and the temperature against the 32.8 °C of run 2's CPU answer. Cores 5 to 8 only after 14.1, with the meter read at each count and the ceiling of design decision 9
 
-## 8. Stage P0: measure power
+## 8. Stage T0: read first
 
-- [ ] 8.1 (Board) With the meter at the 19 V side and the image of the last passed stage: read idle, the CPU's answer, the GPU's answer and 60 s of case 2; verify each reading is at or below the ceiling of design decision 9, or stop and record that no rate stage may run; record the readings, the meter's type, the memory's rate in case 2 (2133 MHz on 2026-12-30), rates and temperature in `docs/benchmarks/granite-orin-speed.md`, each beside the 24 W that `orin-ga10b-compute-v1` calculated
-- [ ] 8.2 (PC) Close task 8.1 of `orin-ga10b-compute-v1` with a pointer to these readings; verify that change's power plan names the measured values instead of the calculated ones
-- [ ] 8.3 (Owner) Set the ceiling for the rate stages again with the readings of 8.1; verify the figure and its date are in design.md, decision 9
-- [ ] 8.4 (Board) Under Linux, at a visit of `llm-host-comparison-v1`, with the fan at full speed: read the meter beside the module's own input sensor, idle and under load; verify at least 3 pairs of readings; record the difference as the share that is not the module's, and that it was taken under Linux
+- [ ] 8.1 (PC) Give each message and number of design decision 13, "Read first", a row in `orin-ga10b-compute-v1`'s `sources.md`, and let the power controller client send exactly these beside what it sends today; verify each encoding word by word against its row, and with a test over all message numbers and clocks that nothing which sets a rate, a state, a limit or a trip can be encoded
+- [ ] 8.2 (PC) Print the T0 block: clocks 41, 304, 31 and 49, round rate for 408, 510 and 612 MHz, the memory's table, which commands of message 83 exist, the CPU's limits, the number in the working core's rate register and the rate from its two counters, the over-current status, the cut-off temperature; verify in QEMU with the extended stand-in, with a firmware that does not know a message (printed as "not known", nothing else changes), and that an image without the stage line prints none of it
+- [ ] 8.3 (PC) Independent review of 8.1 and 8.2 against the cited lines; verify findings are fixed before the visit
+- [ ] 8.4 (Board, V1) Cold start with the T0 line, then step 10 as today; verify the block is complete, the reference tokens, and that the rates after it are those before it; record every answer in `docs/benchmarks/granite-orin-speed.md`
+- [ ] 8.5 (Board, under Linux, at a visit of `llm-host-comparison-v1`, reading only) Record the CPU's and the GPU's lists of rates, the memory's table, channels 2 and 3 of the sensor and its configuration register, and the core rails if Linux shows them; verify nothing on the board changed, by `check` before and after
+- [ ] 8.6 (PC) Write T0's answers into design.md: each "assumed" and "not known" of decision 13 becomes "measured" or stays with its reason; set the number N for 1420.8 MHz, T4's steps and the memory request from them; verify each names the logged line it comes from, and that a target the firmware does not offer is recorded as not reachable instead of replaced by a higher one
 
-## 9. Stage R1: memory rate (was task 10.1 of `orin-ga10b-compute-v1`)
+## 9. Stage T1: the module's own sensor on the bare board
 
-- [ ] 9.1 (PC) Extend the power controller client for the memory rate message; first give the message and its rates a row in `orin-ga10b-compute-v1`'s `sources.md`; verify its encoding word by word against that row, and that only 2133 and 3199 MHz can be sent
-- [ ] 9.2 (PC) Add the rate stage lines to the stage file: one rate changed in a boot, a burst of at most 10 s first, the end at 85 °C, no second request after a refusal, the rate before asked for at the stage's end; verify in the simulator and in QEMU each of these, two rates named at once, and a rate that is not on the list
-- [ ] 9.3 (PC) Independent review of 9.1 and 9.2 and of the visit sheet; verify findings are fixed before the visit
-- [ ] 9.4 (Board) R1, memory at 2133 MHz, only if 8.1 is recorded at or below the ceiling: burst with the meter read, then the compared pass, then the timed answer; verify the reading is at or below the ceiling, the reference tokens, equal bits in the compared pass, the temperature below 85 °C, and that the power controller answers after the stage; after a reading above 32 W record that no further stage runs; record the rate that the power controller reports, the reading rate against B-stream (12.86 GB/s) and B-case2 (24.83 GB/s), and both token rates against the last stage's medians
-- [ ] 9.5 (Board) Cold start without a rate line after 9.4; verify serial shows GPC 306 MHz and memory 204 MHz at the start, as in B-rates
+- [ ] 9.1 (PC) Give the I2C controller at 0x0c240000 and the INA3221 their rows in `sources.md` (registers and sequence from Linux's driver and TI's data sheet, facts only); verify an independent reader checks each row against the cited line
+- [ ] 9.2 (PC) Write the reader: three registers of the sensor read, none written, every wait limited, a failed look is "unknown"; verify with host tests against a made-up controller the voltage and current for known register values (5.064 V and 1.016 A, as `check` read under Linux), a missing answer, a bus that stays busy, and that no write to a register of the sensor can be encoded
+- [ ] 9.3 (PC) Write the limits of design decision 15 as a pure function of looks and time, with "fall back" and "stop" as results; verify each row of its table at its edge, two failed looks in a row, and the rise against the step before
+- [ ] 9.4 (PC) Independent review of 9.2 and 9.3; verify findings are fixed before the visit
+- [ ] 9.5 (Board, V2) T1 at today's rates: idle, the CPU's answer, the GPU's answer, 60 s of case 2; verify a look at least four times a second, the reference tokens, and every reading within the limits; if the sensor does not answer, record that, change nothing, and take owner decision 10 back to the owner; record the readings beside L-power (1.0 A idle, 1.59 A and 8.04 W at most under Linux)
+- [ ] 9.6 (PC) Print `VDD_IN` with every answer from here on and give it to the record of each stage; verify in QEMU, and that a run without the sensor says "power: not measured"
 
-## 10. Stages R2 to R5: one rate for each visit
+## 10. Stage T2: memory held at 2133 MHz (was R1, and task 10.1 of `orin-ga10b-compute-v1`)
 
-- [ ] 10.1 (PC) Add 408, 612 and 918 MHz for the GPC clock to the list of the stage file, each with its row in `sources.md`, and a refusal of 1173 MHz; verify in the simulator that each is sent only when the stage before it has a recorded power reading
-- [ ] 10.2 (Board) R2, GPC at 408 MHz, as 9.4; verify as 9.4; record case 2's reading rate against the one of 9.4
-- [ ] 10.3 (Board) R3, memory at 3199 MHz, as 9.4; verify as 9.4, and that the power controller still answers after the stage; record against 10.2
-- [ ] 10.4 (Board) R4, GPC at 612 MHz, as 9.4, only with a dated owner decision taken after 10.3's reading, since the rate is outside NVIDIA's 25 W mode; verify as 9.4; record against 10.3
-- [ ] 10.5 (Board) R5, GPC at 918 MHz, only if the reading of 10.4 leaves room below the ceiling for the stage's allowance, and with the owner's decision as in 10.4; verify as 9.4, or record that it was not run and why
-- [ ] 10.6 (Board) Cold start without a rate line after each of 10.2 to 10.5; verify the rates of B-rates at the start
+- [ ] 10.1 (PC) Extend the power controller client for the memory request that 8.6 chose; first give it its row in `sources.md`; verify its encoding word by word against that row, and that only a floor of 2133 MHz, a cap of 2133 MHz and their taking back can be sent
+- [ ] 10.2 (PC) Add the target stage lines to the stage file: one stage for each boot, offered only if the stage before is recorded as passed, steps with 10 s of load, looks, the fall back and the stop of design decision 15, the rate before asked for at the stage's end; verify in the simulator and in QEMU each row of the fall-back table with the old rate asked for again, a refusal that is not asked twice, a rate reported that was not promised, a fall back that gets no answer, two stages named at once, and a rate above the target in the file
+- [ ] 10.3 (PC) Independent review of 10.1 and 10.2 and of the visit sheets of design decision 16; verify findings are fixed before the visit
+- [ ] 10.4 (Board, V3) T2, only with 9.5 recorded within its limits and owner decisions 10 and 11 answered: the floor, 10 s of case 2 with looks, the compared pass, the timed answer, the floor taken back; verify the looks stay within the limits, the reference tokens, equal bits in the compared pass, and that the power controller answers after the stage; record the rate that the power controller reports, the reading rate against B-stream (12.86 GB/s) and B-case2 (24.83 GB/s), the highest look, and both token rates against the last stage's medians
+- [ ] 10.5 (Board) Cold start without a stage line after 10.4; verify serial shows GPC 306 MHz and memory 204 MHz at the start, as in B-rates
 
-## 11. Stage S6: results stay on the GPU
+## 11. Stage T3: the CPU at 1420.8 MHz
 
-- [ ] 11.1 (PC) Write the way to add across threads without shared memory, a sum for each warp by shuffle and a second kernel for the sums, with its stand-in on the CPU and a proven bound for its order that is no wider than `llm-operator-contract-v1`'s tolerance; verify on the PC's GPU against the stand-in bit for bit, that the bound is committed, and that the bare launch still refuses a kernel with shared memory
-- [ ] 11.2 (PC) S6a: residual add and RMS norm as kernels whose results stay on the GPU, with the norm's bound committed first; verify on the PC's GPU the add's results bit for bit and each norm's result within the bound, the CPU computing from the inputs that the GPU had; the reference tokens; and in QEMU that a result outside the bound ends the compared pass
-- [ ] 11.3 (Board) S6a: compared pass, then timed answer, 3 boots; verify the reference tokens and every result within its bound; record the CPU operators' time against the sum of 2.5 and the largest logit distance against run 2's 0.000082
-- [ ] 11.4 (PC) S6b: the MLP's activation, as 11.2; verify as 11.2
-- [ ] 11.5 (Board) S6b, as 11.3; verify as 11.3
-- [ ] 11.6 (PC) S6c: rotary positions, attention and the key/value cache on the GPU, as 11.2, the cache registered as GPU memory with guards; verify as 11.2, and that the compared pass sets the GPU's cache against the CPU's at each step
-- [ ] 11.7 (PC) Independent reviews of 11.6, one of the memory the GPU may now write and one of what is judged; verify findings are fixed before the visit
-- [ ] 11.8 (Board) S6c, as 11.3; verify as 11.3
-- [ ] 11.9 (PC) S6d: embedding, head and the choice of the token on the GPU; verify on the PC's GPU that the choice equals the CPU's from the same logits, also with two equal largest logits
-- [ ] 11.10 (Board) S6d, as 11.3; verify as 11.3, and that serial names each kind of operator as the GPU's
-- [ ] 11.11 (PC) S6e: one submit for a token; verify in the simulator the command order, and in QEMU a failure in the middle of a token that ends the answer with no token from the CPU
-- [ ] 11.12 (Board) S6e: compared pass, then timed answer, 3 boots; verify the reference tokens and every kernel's result within its bound; record the whole pass against B-pass (4334 ms) and design.md's lower bound for the reading alone, which is no forecast, and both rates against the medians of the stage before
+- [ ] 11.1 (PC) Compute the number for 1420.8 MHz from the power controller's answer and write it for the working core only, and only if it lies within the answer's lowest and highest; write the number read before back at the stage's end; verify in QEMU with the made-up register page the number written, a number outside the range (nothing written), a target that is no whole number (the stage is not offered), and the writing back after a fall back
+- [ ] 11.2 (PC) Independent review of 11.1; verify findings are fixed before the visit
+- [ ] 11.3 (Board, V4) T3, only with 8.6 done and owner decision 12 answered: the rate measured before, the write, the rate measured after, 10 s of the CPU's answer with looks, then the CPU's and the GPU's answer; verify the rate measured after lies within 5 % of 1420.8 MHz, the looks within the limits, the reference tokens and equal bits; record both rates before and after, both answers' token rates, and the highest look
+- [ ] 11.4 (Board) Cold start without a stage line after 11.3; verify the CPU's number and measured rate are those of 8.4
 
-## 12. Record and finish
+## 12. Stage T4: the GPU's core clock to 612 MHz
 
-- [ ] 12.1 (PC) Give `llm-host-comparison-v1` the page's figures in its definitions, with rates, cores, temperature and power for each; verify each figure of `docs/benchmarks/granite-orin-speed.md` has starting, expected and measured value and the number of boots
-- [ ] 12.2 (PC) Write the section on larger models into a proposal of its own once S3, R1 and P0 have figures; verify every figure in it names a logged value or says "not measured"
-- [ ] 12.3 (PC) Update the board guide, `CLAUDE.md` and the roadmap; verify the documentation builds
-- [ ] 12.4 (PC) Run formatting, lints, the default test group and all QEMU boots; verify all pass
-- [ ] 12.5 (PC) Run `openspec validate orin-llm-speed-v1 --strict`; verify it reports valid
+- [ ] 12.1 (PC) Read in NVIDIA's open driver how TPCs are switched off, for facts only, and write them into `sources.md`; verify an independent reader confirms each row, and that design.md says whether our driver can do it with the two PMU commands it has
+- [ ] 12.2 (Owner) Answer owner decision 9 with 12.1's result; verify the dated answer is in proposal.md
+- [ ] 12.3 (PC) If the answer is two TPCs: start the GPU with two, by a line of the stage file; verify in the simulator the buffers and tables for two units, on the PC's GPU nothing changes, and plan the first board run as step 8's compared kernels at 306 MHz before any higher clock
+- [ ] 12.4 (PC) Raise the highest GPC rate in the code from 408 to 612 MHz with its row in `sources.md`, the steps that 8.6 set, and a refusal of anything above; have `orin-ga10b-compute-v1` change "Load stays within the power supply" as design decision 12 says, by its own update; verify in the simulator that 612 MHz is sent only as the last step of the T4 line, never with four TPCs unless owner decision 9 says so, that 918 and 1173 MHz cannot be sent, and that that change still validates
+- [ ] 12.5 (PC) Independent review of 12.3 and 12.4; verify findings are fixed before the visit
+- [ ] 12.6 (Board, V5) T4 to 408 MHz: the step, 10 s of case 2 with looks, the compared pass, the timed answer, 306 MHz again; verify the looks within the limits, the reference tokens, equal bits, and 306 MHz read back; record case 2's reading rate against the one of 10.4, the highest look, and both token rates
+- [ ] 12.7 (Board, V6) T4 to 612 MHz step by step, only with 12.6 passed, as 12.6 at each step; verify as 12.6, and that the rate seen at the last step lies within 5 % of 612 MHz; record each step's highest look beside L-power, and case 2's reading rate at each step
+- [ ] 12.8 (Board) Cold start without a stage line after 12.7; verify the rates of B-rates at the start
+
+## 13. Stage T5: at the target, for the comparison
+
+- [ ] 13.1 (Board, V7) All three rates at the target in one boot, the recorded question on the GPU path and on the CPU path, 3 boots; verify the reference tokens, equal bits in the compared pass, the looks within the limits, and each rate seen within 5 % of L-gpu, L-memory and L-cpu, or record which is not; record medians, rates, TPCs in use, cores, the highest look and temperature beside L-speed (17.77 and 710 tokens/s)
+- [ ] 13.2 (PC) Hand design decision 17 to `llm-host-comparison-v1` for its own update; verify that change then has the setting, the 5 % rule for it and the tasks (a) to (f), and still validates
+
+## 14. Stage P0: measure power with a meter (needed above the target only)
+
+- [ ] 14.1 (Board) With the meter at the 19 V side and the image of the last passed stage: read idle, the CPU's answer, the GPU's answer and 60 s of case 2, each beside the module's sensor; verify each reading is at or below the ceiling of design decision 9, or stop and record that no R stage may run; record the readings, the meter's type, the difference to the sensor, rates and temperature in `docs/benchmarks/granite-orin-speed.md`, each beside the 24 W that `orin-ga10b-compute-v1` calculated
+- [ ] 14.2 (PC) Close task 8.1 of `orin-ga10b-compute-v1` with a pointer to the readings of 9.5 and 14.1; verify that change's power plan names the measured values instead of the calculated ones
+- [ ] 14.3 (Owner) Set the ceiling for the stages above the target again with the readings of 14.1; verify the figure and its date are in design.md, decision 9
+- [ ] 14.4 (Board) Under Linux, at a visit of `llm-host-comparison-v1`, with the fan at full speed: read the meter beside the module's own input sensor, idle and under load; verify at least 3 pairs of readings; record the difference as the share that is not the module's, and that it was taken under Linux
+
+## 15. Stages R3 and R5: above the target, one rate for each visit, with the meter
+
+- [ ] 15.1 (PC) Add 3199 MHz for the memory and 918 MHz for the GPC clock to the list of the stage file, each with its row in `sources.md`, and keep the refusal of 1173 MHz; verify in the simulator that each is sent only when 14.1 and the stage before it have a recorded meter reading and a dated owner decision
+- [ ] 15.2 (Board) R3, memory at 3199 MHz, only with a dated owner decision taken after 14.1, since the rate is above what Linux ran at: burst of at most 10 s with the meter read, then the compared pass, then the timed answer; verify the reading is at or below the ceiling, the reference tokens, equal bits, the temperature below 85 °C, and that the power controller still answers after the stage; after a reading above 32 W record that no further stage runs; record against 13.1
+- [ ] 15.3 (Board) R5, GPC at 918 MHz, or four TPCs above 306 MHz, only if the reading before it leaves room below the ceiling for the stage's allowance, and with the owner's decision as in 15.2; verify as 15.2, or record that it was not run and why
+- [ ] 15.4 (Board) Cold start without a stage line after each of 15.2 and 15.3; verify the rates of B-rates at the start
+
+## 16. Stage S6: results stay on the GPU
+
+- [ ] 16.1 (PC) Write the way to add across threads without shared memory, a sum for each warp by shuffle and a second kernel for the sums, with its stand-in on the CPU and a proven bound for its order that is no wider than `llm-operator-contract-v1`'s tolerance; verify on the PC's GPU against the stand-in bit for bit, that the bound is committed, and that the bare launch still refuses a kernel with shared memory
+- [ ] 16.2 (PC) S6a: residual add and RMS norm as kernels whose results stay on the GPU, with the norm's bound committed first; verify on the PC's GPU the add's results bit for bit and each norm's result within the bound, the CPU computing from the inputs that the GPU had; the reference tokens; and in QEMU that a result outside the bound ends the compared pass
+- [ ] 16.3 (Board) S6a: compared pass, then timed answer, 3 boots; verify the reference tokens and every result within its bound; record the CPU operators' time against the sum of 2.5 and the largest logit distance against run 2's 0.000082
+- [ ] 16.4 (PC) S6b: the MLP's activation, as 16.2; verify as 16.2
+- [ ] 16.5 (Board) S6b, as 16.3; verify as 16.3
+- [ ] 16.6 (PC) S6c: rotary positions, attention and the key/value cache on the GPU, as 16.2, the cache registered as GPU memory with guards; verify as 16.2, and that the compared pass sets the GPU's cache against the CPU's at each step
+- [ ] 16.7 (PC) Independent reviews of 16.6, one of the memory the GPU may now write and one of what is judged; verify findings are fixed before the visit
+- [ ] 16.8 (Board) S6c, as 16.3; verify as 16.3
+- [ ] 16.9 (PC) S6d: embedding, head and the choice of the token on the GPU; verify on the PC's GPU that the choice equals the CPU's from the same logits, also with two equal largest logits
+- [ ] 16.10 (Board) S6d, as 16.3; verify as 16.3, and that serial names each kind of operator as the GPU's
+- [ ] 16.11 (PC) S6e: one submit for a token; verify in the simulator the command order, and in QEMU a failure in the middle of a token that ends the answer with no token from the CPU
+- [ ] 16.12 (Board) S6e: compared pass, then timed answer, 3 boots; verify the reference tokens and every kernel's result within its bound; record the whole pass against B-pass (4334 ms) and design.md's lower bound for the reading alone, which is no forecast, and both rates against the medians of the stage before
+
+## 17. Record and finish
+
+- [ ] 17.1 (PC) Give `llm-host-comparison-v1` the page's figures in its definitions, with rates, cores, temperature and power for each; verify each figure of `docs/benchmarks/granite-orin-speed.md` has starting, expected and measured value and the number of boots
+- [ ] 17.2 (PC) Write the section on larger models into a proposal of its own once S3, T2 and T1 have figures; verify every figure in it names a logged value or says "not measured"
+- [ ] 17.3 (PC) Update the board guide, `CLAUDE.md` and the roadmap; verify the documentation builds
+- [ ] 17.4 (PC) Run formatting, lints, the default test group and all QEMU boots; verify all pass
+- [ ] 17.5 (PC) Run `openspec validate orin-llm-speed-v1 --strict`; verify it reports valid
