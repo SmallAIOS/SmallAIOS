@@ -1,7 +1,12 @@
 # metal-gpu-inference Specification
 
 ## Purpose
-TBD - created by archiving change metal-operator-kernels-v1. Update Purpose after archive.
+Defines optional inference on Apple GPUs through Metal: which operators run
+there, how tensors move between host and device, and the fallback to the CPU
+for every other operator. It is chosen per session and needs the `metal` build
+feature on macOS; results are at present copied back to the host after every
+operator.
+
 ## Requirements
 ### Requirement: Metal GPU operator dispatch
 The ONNX runtime SHALL dispatch supported operators to the Apple Metal GPU when the `gpu` feature is enabled and a `MetalProvider` is available, with transparent fallback to the CPU implementation for unsupported operators.

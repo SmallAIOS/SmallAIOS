@@ -1,7 +1,9 @@
 # programmatic-graph-builder Specification
 
 ## Purpose
-TBD - created by archiving change safetensors-model-loader-v1. Update Purpose after archive.
+Defines the `GraphBuilder` interface, which builds an execution graph for a
+transformer directly from its configuration and weights, without an ONNX file.
+
 ## Requirements
 ### Requirement: Construct ExecutionGraph from architecture and weights
 The runtime SHALL provide a `GraphBuilder` API for constructing an `ExecutionGraph` programmatically without an ONNX intermediate.

@@ -1,7 +1,12 @@
 # fs-overlay-integrity Specification
 
 ## Purpose
-TBD - created by archiving change embedded-overlay-v1. Update Purpose after archive.
+
+Defines the integrity checks for models that an operator adds on top of the
+read-only model partition: a SHA-3-256 fingerprint file for each model and an
+optional ML-DSA-65 signature file. The checks are in the `fs` crate and only
+its tests call them so far.
+
 ## Requirements
 ### Requirement: SHA-3-256 fingerprint sidecar
 Every successful `model_add` SHALL produce a sidecar file `<name>.sha3` in the upper layer containing the hex-encoded SHA-3-256 of the model file's bytes. The sidecar SHALL be written atomically alongside the model file (staged + renamed in the same `model_add` transaction). Reads from `/models/` SHALL hash-verify the upper-layer file against the sidecar before bytes flow into ONNX runtime; mismatch SHALL fail closed with `-EIO`.

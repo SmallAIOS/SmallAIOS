@@ -1,7 +1,12 @@
 # dsm-export Specification
 
 ## Purpose
-TBD - created by archiving change dependency-analysis-v1. Update Purpose after archive.
+
+Defines the export of the crate dependencies as a design structure matrix
+(DSM) in JSON and CSV, for analysis of coupling and layering. The script
+`scripts/dsm-matrix.py` writes the matrix and the `tools/dsm` program
+analyses it.
+
 ## Requirements
 ### Requirement: DSM adjacency matrix generation
 The system SHALL provide a script `scripts/dsm-matrix.py` that reads `cargo metadata` and produces a Design Structure Matrix as both JSON and CSV, showing crate-to-crate dependencies for all workspace members.

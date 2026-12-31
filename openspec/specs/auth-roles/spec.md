@@ -1,7 +1,12 @@
 # auth-roles Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+
+Defines the three management roles (Root, Operator, Viewer) and which system
+calls each of them may use. The role types and the minimum-role table exist
+in the `auth` and `kernel` crates; the check in the system call dispatcher
+is switched off by default and has no session connected to it yet.
+
 ## Requirements
 ### Requirement: Three-role taxonomy
 The kernel SHALL recognize exactly three roles in v1: `Role::Root` (full access), `Role::Operator` (model lifecycle and read-only access), and `Role::Viewer` (read-only telemetry). Roles are encoded as a `u8` enum in the syscall ABI: 0 = `Root`, 1 = `Operator`, 2 = `Viewer`. Any other value SHALL be rejected with `-EINVAL`. Future roles MAY append (3, 4, ...) without breaking existing callers.

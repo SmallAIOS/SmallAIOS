@@ -1,10 +1,26 @@
 # fs-f2fs-readwrite Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines the clean-room F2FS filesystem used for the writable `/data/`
+partition: reading, writing, fsync and checkpoints, garbage collection and
+first-boot formatting. The code is in the `fs` crate and is tested on the
+host with synthetic images; formatting is not implemented and no boot path
+mounts it yet.
+
 ## Requirements
 ### Requirement: F2FS read path
-The `fs` crate SHALL provide a clean-room `#![no_std]` Rust reader for the F2FS on-disk format matching the Linux 6.6 LTS feature set. The reader SHALL parse the superblock, the checkpoint journal, the SIT (Segment Information Table), the NAT (Node Address Table), the SSA (Segment Summary Area), and the data area per the F2FS specification. The reader SHALL successfully mount images produced by `mkfs.f2fs` from the matching `f2fs-tools` release and SHALL `cmp`-equal a byte-stream produced by Linux's F2FS driver reading the same image.
+
+The `fs` crate SHALL provide a clean-room `#![no_std]` Rust reader for the F2FS on-disk format matching the Linux 6.6 LTS feature set. The reader SHALL parse the superblock, the checkpoint journal, the SIT (Segment Information Table), the NAT (Node Address Table), the SSA (Segment Summary Area), and the data area per the F2FS specification.
+
+#### Scenario: Unknown mandatory feature bit rejected
+- **WHEN** the F2FS superblock declares an unknown mandatory feature bit
+- **THEN** mount SHALL fail with `Err: F2FS mandatory feature <bit> unsupported`
+- **AND** SHALL NOT proceed to a partial mount
+
+### Requirement: F2FS read compatibility with Linux
+
+The reader SHALL successfully mount images produced by `mkfs.f2fs` from the matching `f2fs-tools` release and SHALL `cmp`-equal a byte-stream produced by Linux's F2FS driver reading the same image.
 
 #### Scenario: mkfs.f2fs image mounts
 - **WHEN** an image produced by `mkfs.f2fs` (from `f2fs-tools` matching Linux 6.6) is presented
@@ -13,11 +29,6 @@ The `fs` crate SHALL provide a clean-room `#![no_std]` Rust reader for the F2FS 
 #### Scenario: Linux-written file readable byte-for-byte
 - **WHEN** a file is created by Linux F2FS, then read by SmallAIOS
 - **THEN** the read bytes SHALL exactly match the bytes Linux wrote
-
-#### Scenario: Unknown mandatory feature bit rejected
-- **WHEN** the F2FS superblock declares an unknown mandatory feature bit
-- **THEN** mount SHALL fail with `Err: F2FS mandatory feature <bit> unsupported`
-- **AND** SHALL NOT proceed to a partial mount
 
 ### Requirement: F2FS write path
 The `fs` crate SHALL provide a clean-room `#![no_std]` Rust writer for F2FS. The writer SHALL implement: file creation, directory creation, writes that extend a file, writes that overwrite existing blocks, file deletion, directory deletion, atomic rename, and `truncate`. Writes SHALL go through the SIT/NAT update machinery and SHALL produce on-disk state that Linux 6.6 F2FS can mount and read.
@@ -79,15 +90,17 @@ The F2FS partition SHALL be mounted at `/data/` in the VFS. The mount SHALL happ
 - **AND** `auth_login` SHALL be able to read `/data/auth/shadow`
 
 ### Requirement: Format on first boot when physical presence asserted
-When the F2FS partition is unformatted and a `PhysicalPresenceProvider` indicator is asserted, the kernel SHALL run an in-process equivalent of `mkfs.f2fs` to format the partition, then SHALL append an audit record describing the format event (which provider asserted presence, the partition size, the resulting filesystem UUID).
 
-When the partition is unformatted and physical presence is **not** asserted, the kernel SHALL halt with a recovery hint pointing at the asserter mechanism for the current arch.
+When the F2FS partition is unformatted and a `PhysicalPresenceProvider` indicator is asserted, the kernel SHALL run an in-process equivalent of `mkfs.f2fs` to format the partition, then SHALL append an audit record describing the format event (which provider asserted presence, the partition size, the resulting filesystem UUID).
 
 #### Scenario: Format with presence asserted
 - **WHEN** the partition has no F2FS superblock and the GPIO presence pin is asserted
 - **THEN** the kernel SHALL format the partition, mount it, and append a `data_format` audit record
 
+### Requirement: Halt on unformatted partition without physical presence
+
+When the partition is unformatted and physical presence is **not** asserted, the kernel SHALL halt with a recovery hint pointing at the asserter mechanism for the current arch.
+
 #### Scenario: Halt without presence
 - **WHEN** the partition has no F2FS superblock and no presence provider asserts
 - **THEN** the kernel SHALL halt with `Err: /data/ unformatted; assert physical presence to format`
-

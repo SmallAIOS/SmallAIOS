@@ -1,7 +1,9 @@
 # mgmt-zenoh-telemetry Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines the runtime measurements published under `smallaios/metrics/`, their
+JSON fields and how often each is sent. The `mgmt` crate implements the
+publisher as a library; no running service sends these messages yet.
 
 ## Requirements
 

@@ -1,7 +1,13 @@
 # fs-ab-boot Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines how the device switches between two model partitions (slot A and
+slot B) without being left unbootable by a power loss: a double-buffered
+boot record, a watchdog, and a return to the previous slot when a new one
+fails. The record handling is in the `fs` crate; the bootloader side, the
+hardware watchdog and the UEFI variable store are not implemented yet.
+
 ## Requirements
 ### Requirement: A/B boot config layout
 A dedicated 8 MiB GPT partition (#5, type GUID `A3F7C2E0-FACE-4FFF-BBBB-000000000000`) SHALL hold the A/B boot pointer. The partition SHALL contain two double-buffered records (call them slot-X and slot-Y, each 4 KiB) at fixed offsets 0x000 and 0x1000. Each record SHALL have:

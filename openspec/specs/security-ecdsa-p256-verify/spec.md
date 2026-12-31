@@ -8,7 +8,7 @@ Verify-only ECDSA-P256 (ecdsa_secp256r1_sha256) signature verification primitive
 
 ### Requirement: ECDSA-P256 Verify Module Is a Verify-Only Layer-0 Primitive
 
-The `security` crate SHALL provide a `security::crypto::ecdsa_p256` module implementing ECDSA signature **verification** on NIST P-256 (secp256r1) paired with SHA-256, matching the TLS 1.3 `ecdsa_secp256r1_sha256` signature scheme. The module SHALL be `#![no_std]`, SHALL live at Layer 0 (`security/src/crypto/p256.rs` for curve/field/point operations, `security/src/crypto/ecdsa_p256.rs` for DER parse + verify), and SHALL be verify-only in v1: no key generation and no signing. SHA-256 SHALL be provided by the existing `security::sha2` (`security/src/sha2.rs`) module; the change SHALL add no new external production dependencies.
+The `security` crate SHALL provide a `security::crypto::ecdsa_p256` module implementing ECDSA signature **verification** on NIST P-256 (secp256r1) paired with SHA-256, matching the TLS 1.3 `ecdsa_secp256r1_sha256` signature scheme. The module SHALL be `#![no_std]`, SHALL live at Layer 0 (`security/src/crypto/p256.rs` for curve/field/point operations, `security/src/crypto/ecdsa_p256.rs` for DER parse + verify), and SHALL be verify-only in v1: no key generation and no signing.
 
 #### Scenario: Public API is verify-only
 
@@ -22,6 +22,10 @@ The `security` crate SHALL provide a `security::crypto::ecdsa_p256` module imple
 - **WHEN** a reviewer reads the public API of `security::crypto::ecdsa_p256` and `security::crypto::p256`
 - **THEN** only NIST P-256 (secp256r1) curve parameters SHALL be present
 - **AND** no P-384, P-521, brainpool, or secp256k1 support SHALL exist
+
+### Requirement: ECDSA-P256 Verification Adds No External Dependency
+
+SHA-256 for the `ecdsa_p256` module SHALL be provided by the existing `security::sha2` (`security/src/sha2.rs`) module; the ECDSA-P256 verify implementation SHALL add no new external production dependencies.
 
 #### Scenario: No new external dependencies
 
@@ -140,13 +144,17 @@ The module SHALL provide a DER parser that extracts a P-256 public key point fro
 
 ### Requirement: Wycheproof Corpus Replay
 
-The test suite SHALL replay the Wycheproof `ecdsa_secp256r1_sha256_test.json` corpus (C2SP testvectors_v1) against `ecdsa_p256::verify`, using the generated `security/src/crypto/ecdsa_p256_test_vectors.rs` module (484 cases across 113 key groups — satisfying the proposal's ≥150-vector floor, covering known-good signatures, malformed DER, edge-case `r`/`s` values, and the standard fault-injection scenarios). Every vector flagged `valid` SHALL verify; every vector flagged `invalid` SHALL be rejected; the generated corpus contains no `acceptable` results.
+The test suite SHALL replay the Wycheproof `ecdsa_secp256r1_sha256_test.json` corpus (C2SP testvectors_v1) against `ecdsa_p256::verify`, using the generated `security/src/crypto/ecdsa_p256_test_vectors.rs` module (484 cases across 113 key groups — satisfying the proposal's ≥150-vector floor, covering known-good signatures, malformed DER, edge-case `r`/`s` values, and the standard fault-injection scenarios).
 
 #### Scenario: Full corpus replays in the workspace test run
 
 - **WHEN** `just test` runs the `security` crate's test suite
 - **THEN** every `WpCase` in `ecdsa_p256_test_vectors.rs` SHALL be executed against `ecdsa_p256::verify`
 - **AND** no vector SHALL be skipped
+
+### Requirement: Wycheproof Verdicts Match
+
+In the Wycheproof corpus replay, every vector flagged `valid` SHALL verify; every vector flagged `invalid` SHALL be rejected; the generated corpus contains no `acceptable` results.
 
 #### Scenario: Valid vectors accept and invalid vectors reject
 

@@ -1,7 +1,11 @@
 # coverage-integration-tests Specification
 
 ## Purpose
-TBD - created by archiving change test-coverage-v1. Update Purpose after archive.
+
+Defines the tests that exercise several crates or the whole system together:
+booting the kernel in QEMU, the container over HTTP, and network, TLS and
+inference paths working as one.
+
 ## Requirements
 ### Requirement: Kernel-Security Integration Tests
 Integration tests SHALL validate that kernel syscall paths correctly invoke security capability checks.

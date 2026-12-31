@@ -1,7 +1,14 @@
 # pqc-crypto Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+
+Defines the cryptographic primitives of SmallAIOS: ML-KEM-768 and ML-DSA-65,
+their hybrids with X25519 and Ed25519, AES-256-GCM, the random number
+generator, and their use for TLS and model signatures. The primitives are
+implemented in portable software; hardware AES, automatic reseeding and the
+model signature check are not. ML-KEM-768 and ML-DSA-65 are not yet tested
+against official vectors.
+
 ## Requirements
 ### Requirement: ML-KEM-768 Key Encapsulation
 The cryptography subsystem SHALL implement ML-KEM-768 (Kyber) key encapsulation per FIPS 203.

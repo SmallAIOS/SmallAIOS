@@ -1,7 +1,11 @@
 # fs-delta-update Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines how a signed binary patch turns the current model partition into a
+new one in the inactive slot, with checks before and after writing. The
+update code is in the `fs` crate and has no caller outside it yet.
+
 ## Requirements
 ### Requirement: bsdiff delta applier
 The `fs` crate SHALL provide a clean-room `#![no_std]` Rust applier for the bsdiff binary-diff format. The applier SHALL accept a reference blob (the active squashfs) and a bsdiff patch payload, SHALL produce the new blob via the bsdiff streaming algorithm, and SHALL write the result to the inactive squashfs partition. No new external Rust crate dependencies SHALL be added in the production dep graph.
