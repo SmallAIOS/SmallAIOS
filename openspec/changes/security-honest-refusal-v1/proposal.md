@@ -8,7 +8,7 @@ This is phase 0A of the plan in `pqc-cnsa2-migration-v1`. It was split off so th
 
 ## What Changes
 
-- A security function without a complete implementation returns an error: model signature check, IPC TLS, DDS security, QUIC packet protection, audit checkpoint signer, signed policy file.
+- A security function without a complete implementation returns an error: model signature check, IPC TLS, DDS security, QUIC packet protection, audit checkpoint signer, signed policy file, image, audit batch and build record signatures, physical presence, and the Root calls of the kernel while no session can prove a role.
 - **BREAKING**: a model with a signature trailer is refused under both `Enforce` and `WarnOnly`. An unsigned model still loads in development mode, and is reported as "not verified".
 - **BREAKING**: signed audit checkpoints are off by default, because no signer exists. Asking for them is an error.
 - The random generator stays unusable if no source delivers a complete seed. In container mode the seed comes from the operating system on every processor architecture.
@@ -34,7 +34,7 @@ This is phase 0A of the plan in `pqc-cnsa2-migration-v1`. It was split off so th
 
 ## Impact
 
-- **Code:** `security/src/crypto/csprng.rs`, `security/src/policy.rs`, `security/src/compliance`, `security/src/supply_chain`, `onnx-rt/src/model_verify.rs`, `ipc/src/tls.rs`, `bus/src/dds/security.rs`, `net/src/quic`, `mgmt/src/{config,validate}.rs`, `mgmt/src/audit`, `container/src`, `deny.toml`.
+- **Code:** `security/src/crypto/csprng.rs`, `security/src/audit/batch_signing.rs`, `kernel/src/syscall`, `auth/src/presence`, `security/src/policy.rs`, `security/src/compliance`, `security/src/supply_chain`, `onnx-rt/src/model_verify.rs`, `ipc/src/tls.rs`, `bus/src/dds/security.rs`, `net/src/quic`, `mgmt/src/{config,validate}.rs`, `mgmt/src/audit`, `container/src`, `deny.toml`.
 - **Tests:** about a dozen existing tests check the false success and have to change with the code.
 - **Granite** is not affected: unsigned models still load, with a note that says so.
 - **Dependencies:** none.

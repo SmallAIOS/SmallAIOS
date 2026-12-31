@@ -14,6 +14,16 @@ Why this is needed is in `proposal.md`. The places below were read on the merged
 | `mgmt/src/audit/checkpoint.rs`, `NoopSigner` | Returns an empty signature. The ring then skips the checkpoint and says nothing. `AuditConfig::v1_defaults` has `signed_checkpoints: true`, although the comments call it off by default. |
 | `security/src/crypto/csprng.rs`, `seed_from_hardware` | Zeros after a failure of RDRAND or `getentropy`, without RNDR, and on RISC-V. No CPUID check and no RNDR status flag. |
 
+The search for the inventory (task 1.1) found more of the same kind:
+
+| Place | What it did |
+|---|---|
+| `container/src/deploy.rs`, `ImageSigningConfig` | The "signature" was the hash XOR the private key, so it gave the key away |
+| `security/src/audit/batch_signing.rs`, `security/src/supply_chain/attestation.rs` | Any bytes of the right length count as a signature |
+| `kernel/src/syscall/mod.rs`, `dispatch` | The role check is off in every image, also for the calls that only Root may make |
+| `auth/src/presence` | Physical presence is the value that the constructor got; no hardware is read |
+| `container/src/config.rs`, `enable_tls`; `container/src/boot.rs`, model whitelist | Settings that were accepted and had no effect. They are refused with tasks 2.4 and 2.8. |
+
 The TLS client in the container (`tls-client/src/std_io/mod.rs`) is the only running program that uses `seed_from_hardware`.
 
 ## Goals / Non-Goals
@@ -61,6 +71,10 @@ The seed stays at 32 bytes, and the generator stays as it is. Both change in a l
 ### D7. Claims describe the state on the day of the merge
 
 `feature/docs-current-state` already corrected many documents. The claims task starts from that text and does not repeat it. ML-KEM and ML-DSA are described as "fails the NIST vectors" until `pqc-fips-conformance-v1` changes the code, and that change updates the wording.
+
+### D8. Only the Root calls of the kernel are refused
+
+No session can prove a role today, so a full role check would refuse every system call that needs a login. That would stop the paths that work. The three Root calls have no caller that works today; refusing them costs nothing and closes the largest hole. The check of the other roles stays off, and the comments and documents say so. Turning it on needs the session table in the kernel, which is work of its own.
 
 ## Who edits which file
 

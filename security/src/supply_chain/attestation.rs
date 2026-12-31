@@ -1,15 +1,19 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Build attestation signing per NIST SP 800-53 SA-10.
+//! Build attestation records (NIST SP 800-53 SA-10 asks for such records).
 //!
-//! Provides structs for creating and verifying build attestation records.
-//! Each attestation signs: (binary_hash, sbom_hash, toolchain_version, build_timestamp)
-//! using ML-DSA-65.
+//! A record holds the hashes and the origin of a build and gives the bytes
+//! that a signature has to cover. No signer is connected and nothing checks
+//! a signature, so a record is never marked as signed:
+//! [`BuildAttestation::set_signature`] returns
+//! [`AttestationError::SigningUnsupported`]. The tests of this crate use a
+//! stand-in that takes any bytes of the right length.
 //!
-//! Also provides reproducible build verification (compare SHA-256 hashes of two builds).
+//! [`verify_reproducible_build`] compares the hashes of two builds.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// ML-DSA-65 signature size in bytes.
 const ML_DSA_65_SIGNATURE_SIZE: usize = 3309;
@@ -36,10 +40,10 @@ pub struct BuildAttestation {
     /// Builder identity (e.g., CI job ID or developer key fingerprint).
     pub builder_identity: String,
     /// ML-DSA-65 signature over the attestation fields.
-    /// Empty until `sign()` is called.
+    /// All zero in a product build.
     pub signature: [u8; ML_DSA_65_SIGNATURE_SIZE],
     /// Whether the signature field has been populated.
-    pub is_signed: bool,
+    pub(crate) is_signed: bool,
 }
 
 impl BuildAttestation {
@@ -62,6 +66,12 @@ impl BuildAttestation {
         }
     }
 
+    /// Whether the record carries a signature. Always `false` in a product
+    /// build.
+    pub fn is_signed(&self) -> bool {
+        self.is_signed
+    }
+
     /// Set the source commit hash.
     pub fn with_source_commit(mut self, commit: [u8; 20]) -> Self {
         self.source_commit = commit;
@@ -75,35 +85,37 @@ impl BuildAttestation {
     }
 
     /// Serialize the attestation fields for signing.
-    /// Returns the bytes that should be signed with ML-DSA-65.
     ///
-    /// Format: binary_hash || sbom_hash || toolchain_bytes || timestamp_be || source_commit
+    /// Format: binary_hash || sbom_hash || toolchain || timestamp_be ||
+    /// source_commit || builder_identity. The two texts carry a u32 length
+    /// in front (big endian).
     pub fn signing_payload(&self) -> SigningPayload {
-        let toolchain_bytes = self.toolchain_version.as_bytes();
-        let total_len = SHA256_HASH_SIZE * 2
-            + 4  // toolchain length prefix (u32 BE)
-            + toolchain_bytes.len()
-            + 8  // timestamp u64 BE
-            + 20; // source commit
-
-        let mut payload = SigningPayload::new(total_len);
-        payload.append(&self.binary_hash);
-        payload.append(&self.sbom_hash);
-        payload.append(&(toolchain_bytes.len() as u32).to_be_bytes());
-        payload.append(toolchain_bytes);
-        payload.append(&self.build_timestamp_ns.to_be_bytes());
-        payload.append(&self.source_commit);
-        payload
+        let mut data = Vec::new();
+        data.extend_from_slice(&self.binary_hash);
+        data.extend_from_slice(&self.sbom_hash);
+        append_text(&mut data, &self.toolchain_version);
+        data.extend_from_slice(&self.build_timestamp_ns.to_be_bytes());
+        data.extend_from_slice(&self.source_commit);
+        append_text(&mut data, &self.builder_identity);
+        SigningPayload { data }
     }
 
     /// Mark the attestation as signed with the given signature.
-    pub fn set_signature(&mut self, sig: &[u8]) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// `SigningUnsupported` in every product build, because nobody checks
+    /// that the bytes are a signature. `InvalidSignatureSize` in tests.
+    pub fn set_signature(&mut self, sig: &[u8]) -> Result<(), AttestationError> {
+        if !cfg!(test) {
+            return Err(AttestationError::SigningUnsupported);
+        }
         if sig.len() != ML_DSA_65_SIGNATURE_SIZE {
-            return false;
+            return Err(AttestationError::InvalidSignatureSize);
         }
         self.signature[..ML_DSA_65_SIGNATURE_SIZE].copy_from_slice(sig);
         self.is_signed = true;
-        true
+        Ok(())
     }
 
     /// Validate that all required fields are populated.
@@ -124,54 +136,43 @@ impl BuildAttestation {
     }
 }
 
-/// Errors in attestation validation.
+/// Errors in attestation validation and signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttestationError {
     MissingBinaryHash,
     MissingSbomHash,
     MissingToolchainVersion,
     MissingTimestamp,
+    /// Signature size does not match ML-DSA-65.
+    InvalidSignatureSize,
+    /// This build has no signer and cannot check a signature.
+    SigningUnsupported,
 }
 
-/// A buffer for holding the signing payload.
-///
-/// Uses a fixed-size stack buffer to avoid heap allocation for the
-/// common case of small payloads.
+fn append_text(data: &mut Vec<u8>, text: &str) {
+    data.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    data.extend_from_slice(text.as_bytes());
+}
+
+/// The bytes that a signature over a [`BuildAttestation`] has to cover.
 pub struct SigningPayload {
-    data: [u8; 256],
-    len: usize,
-    capacity: usize,
+    data: Vec<u8>,
 }
 
 impl SigningPayload {
-    fn new(capacity: usize) -> Self {
-        Self {
-            data: [0u8; 256],
-            len: 0,
-            capacity: capacity.min(256),
-        }
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        let end = (self.len + bytes.len()).min(self.capacity);
-        let copy_len = end - self.len;
-        self.data[self.len..end].copy_from_slice(&bytes[..copy_len]);
-        self.len = end;
-    }
-
     /// Get the payload bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.data[..self.len]
+        &self.data
     }
 
     /// Length of the payload.
     pub fn len(&self) -> usize {
-        self.len
+        self.data.len()
     }
 
     /// Whether the payload is empty.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.data.is_empty()
     }
 }
 
@@ -294,6 +295,23 @@ mod tests {
     }
 
     #[test]
+    fn signing_payload_covers_every_field_at_any_length() {
+        // The former buffer held 256 bytes and dropped the rest silently.
+        let long = "x".repeat(400);
+        let base = BuildAttestation::new(sample_hash(1), sample_hash(2), long, 1_000)
+            .with_source_commit([7; 20])
+            .with_builder_identity(String::from("ci-1"));
+        let payload = base.signing_payload();
+        assert_eq!(payload.len(), 32 + 32 + 4 + 400 + 8 + 20 + 4 + 4);
+
+        let other_commit = base.clone().with_source_commit([8; 20]);
+        let other_builder = base.clone().with_builder_identity(String::from("ci-2"));
+        for other in [other_commit, other_builder] {
+            assert_ne!(payload.as_bytes(), other.signing_payload().as_bytes());
+        }
+    }
+
+    #[test]
     fn set_signature_correct_size() {
         let mut att = BuildAttestation::new(
             sample_hash(1),
@@ -302,7 +320,7 @@ mod tests {
             1_000,
         );
         let sig = [0x42u8; ML_DSA_65_SIGNATURE_SIZE];
-        assert!(att.set_signature(&sig));
+        assert_eq!(att.set_signature(&sig), Ok(()));
         assert!(att.is_signed);
         assert_eq!(att.signature[0], 0x42);
     }
@@ -316,7 +334,10 @@ mod tests {
             1_000,
         );
         let sig = [0x42u8; 100];
-        assert!(!att.set_signature(&sig));
+        assert_eq!(
+            att.set_signature(&sig),
+            Err(AttestationError::InvalidSignatureSize)
+        );
         assert!(!att.is_signed);
     }
 

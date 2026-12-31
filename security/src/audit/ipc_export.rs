@@ -155,7 +155,7 @@ mod tests {
         let batch = chain.seal_batch(vec![make_entry(100), make_entry(200)]);
         let mut signed = SignedAuditBatch::new(batch);
         let sig = [0xBBu8; super::super::batch_signing::ML_DSA_65_SIG_SIZE];
-        signed.set_signature(&sig, [0x01u8; 16]);
+        signed.set_signature(&sig, [0x01u8; 16]).unwrap();
         signed
     }
 

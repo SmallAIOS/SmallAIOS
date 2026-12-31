@@ -17,6 +17,10 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 - [x] 2.6 (old 1.4) Make QUIC packet protection and its key schedule (`net/src/quic`) return "unsupported" outside tests, and remove the retired group number `0x6399`; verify with refusal tests, including one from another crate, and a search for the number
 - [x] 2.7 (old 1.4) Make the audit `NoopSigner` return "unsupported" outside tests, set `signed_checkpoints` to off by default, and refuse the setting when no signer exists; verify that the default configuration loads, that the refused one names the missing part, that no checkpoint without a signature is written, and that the container's audit log works as before
 - [x] 2.8 (new) Refuse signed policy files in `security/src/policy.rs` (`load_from_blob`, `remote_update`) while the signature is not checked; verify with refusal tests there and for `load_external_policy` in the container, and that the active policy stays in place
+- [x] 2.9 (found by 1.1) Refuse to sign and to check images in `container/src/deploy.rs`, whose signature was the hash XOR the private key, and switch signing off in the default build configurations; verify with refusal tests for signing, checking and a build that asks for a signature
+- [x] 2.10 (found by 1.1) Never mark an audit batch (`security/src/audit/batch_signing.rs`) or a build record (`security/src/supply_chain/attestation.rs`) as signed outside tests, and let the bytes to sign cover every field at any length; verify with refusal tests from another crate and that a refused batch stays pending
+- [x] 2.11 (found by 1.1) Check the role for the Root calls of the kernel (`kernel/src/syscall/mod.rs`) even while the role check is off; verify that `auth_create_user`, `sys_shutdown` and `sys_boot_success` are refused without a proven role
+- [x] 2.12 (found by 1.1) Let the providers for physical presence (`auth/src/presence`) report "not present" outside tests, because none reads its hardware signal; verify with a refusal test from another crate
 
 ## 3. Claims
 
