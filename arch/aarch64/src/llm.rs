@@ -553,6 +553,11 @@ pub(crate) fn on_own_stack(mut work: &mut dyn FnMut()) -> Option<usize> {
 /// Answer the prompt, if there is a model. Whatever fails, this returns;
 /// only running out of memory or stack is fatal.
 pub fn run() {
+    #[cfg(all(feature = "orin-rates", not(feature = "contained")))]
+    if !crate::rates::may_work() {
+        uart::puts("[llm]  No answer: a stage fell back or stopped in this boot\n");
+        return;
+    }
     if model::files().is_empty() {
         uart::puts("[llm]  No model, no answer\n");
         show(
@@ -591,4 +596,7 @@ pub(crate) fn say_highest_temperature() {
             say!("Highest temperature: {sign}{whole}.{tenth} C");
         }
     }
+    // Beside every answer, in a boot with a stage: the module's input.
+    #[cfg(all(feature = "orin-rates", not(feature = "contained")))]
+    crate::rates::say_power();
 }

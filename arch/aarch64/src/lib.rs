@@ -106,6 +106,11 @@ pub(crate) mod mmio;
 pub mod model;
 pub mod paging;
 pub mod platform;
+/// The stages that read the Orin's rates and its power sensor.
+#[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+pub mod rates;
+#[cfg(all(feature = "rates-test", target_os = "uefi"))]
+mod rates_test;
 /// Speculative-execution silicon detection + profile selection
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
@@ -486,6 +491,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         // runs, too, if that is our job.
         #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
         live_panel::start();
+        // Only with a line in `\gpu\stage.txt`; without one this does and
+        // says nothing.
+        #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+        rates::run();
         #[cfg(all(feature = "llm", target_os = "uefi"))]
         llm::run();
         #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]

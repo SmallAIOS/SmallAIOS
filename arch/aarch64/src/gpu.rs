@@ -163,6 +163,13 @@ pub fn run() {
     if limit == 0 {
         return;
     }
+    #[cfg(feature = "orin-rates")]
+    if !crate::rates::may_work() {
+        say(format_args!(
+            "Not started, the GPU stays untouched: a stage fell back or stopped in this boot"
+        ));
+        return;
+    }
     let start = counter();
     let work = loop {
         // Looks at the temperature first.
@@ -271,6 +278,11 @@ impl Board for Orin {
 
     fn may_begin(&mut self) -> Result<(), Reason> {
         work_gate::begin().map(drop)
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn reads_units(&self) -> bool {
+        crate::rates::reads_units()
     }
 
     fn changes_now(&mut self) {

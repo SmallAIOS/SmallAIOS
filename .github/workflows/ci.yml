@@ -834,6 +834,16 @@ jobs:
             --no-default-features --features cooling-test,orin-gpu,boot-screen,llm \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu-llm.efi
+          # orin-llm-speed-v1: the stages that read rates and power
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features rates-test,boot-screen,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features rates-test,boot-screen,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates-llm.efi
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -924,6 +934,13 @@ jobs:
       - name: Show the logs of a failed GPU test
         if: failure()
         run: tail -n 40 gpu-logs/*.log
+      # orin-llm-speed-v1
+      - name: Stages that read rates and power, and the rules for raising a rate, with one failure per boot
+        if: success() || failure()
+        run: scripts/test-orin-rates.sh build/rates.efi rates-logs build/rates-llm.efi
+      - name: Show the logs of a failed rates test
+        if: failure()
+        run: tail -n 40 rates-logs/*.log
       - name: The report from L4T and the copy of the firmware files
         if: success() || failure()
         run: scripts/test-orin-gpu-baseline.sh
@@ -998,6 +1015,14 @@ jobs:
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi \
             --no-default-features --features tegra234,boot-screen,orin-gpu,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          # orin-llm-speed-v1: with the stages that read rates and power.
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates $BUILD_STD
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates,llm \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"

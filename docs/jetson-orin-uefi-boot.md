@@ -1746,6 +1746,29 @@ above is the acceptance evidence.
 
 ---
 
+## Rates and power: the stage file
+
+For OpenSpec `orin-llm-speed-v1`. **Not run on a board yet**: what follows is
+built and tested on the PC and in QEMU only (`scripts/test-orin-rates.sh`). The
+visit sheets come with the board tasks of that change.
+
+A kernel built with `just build-kernel-uefi-rates-llm`
+(`build/smallaios-rates-llm.efi`) looks for one more file on the stick,
+`\gpu\stage.txt`, beside `\gpu\step.txt`. Without that file it does and says
+what `build/smallaios-gpu-llm.efi` does. The file holds one line that names
+one stage; lines that are empty or begin with `#` do not count, and two
+stages in one file mean that neither runs.
+
+| Line | What the kernel does | Offered |
+|---|---|---|
+| `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
+| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 400 kHz, or if the sensor does not answer | only once the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`) |
+
+No other line is taken by this kernel: it holds no stage that changes a rate,
+and no rate is on any of its lists. Every line that the kernel prints for a
+stage begins with `[rate]`, and each access that could stop the chip is
+announced first on a line that begins with `>> [rate]`.
+
 ## What this does NOT do
 
 - No recovery from a hang. See the warning at the top.

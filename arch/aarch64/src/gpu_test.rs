@@ -610,6 +610,12 @@ impl Registers for Gpu {
             0x82_0410 if has("gpu-ones") => u32::MAX,
             0x82_0434 | 0x82_0410 | 0x82_05EC => 1,
             0x82_0C1C => 2,
+            // Read only in the stage that reads the units in force: no TPC
+            // off, one FBP off.
+            #[cfg(feature = "rates-test")]
+            0x82_0C38 => 0,
+            #[cfg(feature = "rates-test")]
+            0x82_0D38 => 2,
             0x12_004C => 4 * u32::from(ring),
             0x12_0050 => u32::from(!has("gpu-ring-fails")),
             0x12_0058 => u32::from(ring || has("gpu-ring-fails")),
