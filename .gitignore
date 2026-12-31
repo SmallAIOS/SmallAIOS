@@ -62,3 +62,6 @@ tests/fixtures/onnx-models/
 # Local agent worktrees and MCP logs (session-local, never committed)
 .claude/worktrees/
 proxmox_mcp.log
+
+# Python bytecode
+__pycache__/

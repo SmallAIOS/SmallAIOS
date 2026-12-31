@@ -356,6 +356,18 @@ crypto-large-vectors:
 crypto-division-check:
     python3 scripts/check_secret_division.py
 
+# Compare the public-key code with libcrux, RustCrypto and dalek
+crypto-oracles:
+    {{cargo}} test --locked --manifest-path fuzz/oracles/Cargo.toml
+
+# Print the stack that ML-KEM and ML-DSA need in release builds
+crypto-stack-use:
+    python3 scripts/crypto_stack_use.py
+
+# Hybrid TLS handshake with the server of the Go library (GO=/path/to/go, 1.24+)
+tls-interop:
+    ./scripts/tls_interop.sh
+
 # Check that the cryptographic test vectors are the converted ones
 crypto-vectors-check:
     python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
