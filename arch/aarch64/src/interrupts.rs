@@ -37,9 +37,9 @@ pub use crate::gicv3::{icc_eoir, icc_iar, init_gicd, init_gicr, init_icc, send_s
 
 // ─── ARM64 Generic Timer (platform-independent) ─────────────────────────────
 //
-// EL1 physical timer helpers. Nothing calls them: the scheduler tick uses
-// the virtual timer further down. They are kept for the Tegra X1 GICv2
-// path, whose driver enables the physical timer's PPI.
+// EL1 physical timer helpers, for the Tegra X1 GICv2 path (not wired up)
+// and for the tick's fallback, see [`Timer`]. The tick prefers the virtual
+// timer further down.
 
 /// Initialize the EL1 physical timer with a periodic-like countdown.
 ///
@@ -152,6 +152,108 @@ pub fn vtimer_control() -> u64 {
         asm!("mrs {}, cntv_ctl_el0", out(reg) val, options(nomem, nostack));
     }
     val
+}
+
+// ─── Either timer, for the tick ─────────────────────────────────────────────
+
+/// Which EL1 timer drives the tick.
+///
+/// The virtual one is the normal choice (see above). The physical one is
+/// there for hardware whose secure firmware keeps the virtual timer's
+/// interrupt: UEFI on Tegra234 is known to use the physical timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timer {
+    Virtual,
+    Physical,
+}
+
+impl Timer {
+    /// The private interrupt the timer raises.
+    pub const fn irq(self) -> u32 {
+        match self {
+            Self::Virtual => VTIMER_IRQ,
+            Self::Physical => TIMER_IRQ,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Virtual => "virtual timer",
+            Self::Physical => "physical timer",
+        }
+    }
+
+    /// The counter this timer compares against.
+    pub fn counter(self) -> u64 {
+        match self {
+            Self::Virtual => vcounter(),
+            Self::Physical => {
+                let val: u64;
+                unsafe {
+                    asm!("mrs {}, cntpct_el0", out(reg) val, options(nomem, nostack));
+                }
+                val
+            }
+        }
+    }
+
+    pub fn deadline(self) -> u64 {
+        match self {
+            Self::Virtual => vtimer_deadline(),
+            Self::Physical => {
+                let val: u64;
+                unsafe {
+                    asm!("mrs {}, cntp_cval_el0", out(reg) val, options(nomem, nostack));
+                }
+                val
+            }
+        }
+    }
+
+    /// As [`vtimer_set_deadline`].
+    pub fn set_deadline(self, deadline: u64) {
+        match self {
+            Self::Virtual => vtimer_set_deadline(deadline),
+            Self::Physical => unsafe {
+                asm!("msr cntp_cval_el0, {}", in(reg) deadline, options(nomem, nostack));
+                asm!("isb", options(nomem, nostack));
+            },
+        }
+    }
+
+    /// Start the timer with its first interrupt at `deadline`.
+    ///
+    /// # Safety
+    /// As [`vtimer_start`].
+    pub unsafe fn start(self, deadline: u64) {
+        match self {
+            Self::Virtual => vtimer_start(deadline),
+            Self::Physical => {
+                self.set_deadline(deadline);
+                asm!("msr cntp_ctl_el0, {}", in(reg) CNTV_CTL_ENABLE, options(nomem, nostack));
+                asm!("isb", options(nomem, nostack));
+            }
+        }
+    }
+
+    /// Stop the timer and mask its interrupt.
+    pub fn stop(self) {
+        match self {
+            Self::Virtual => vtimer_stop(),
+            Self::Physical => {
+                timer_disable();
+                unsafe { asm!("isb", options(nomem, nostack)) };
+            }
+        }
+    }
+
+    /// The control register. Same bits for both timers.
+    pub fn control(self) -> u64 {
+        match self {
+            Self::Virtual => vtimer_control(),
+            Self::Physical => timer_status(),
+        }
+    }
 }
 
 // ─── CPU interrupt mask ─────────────────────────────────────────────────────
