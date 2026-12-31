@@ -487,14 +487,15 @@ fn use_hint_coeff(a: i32, hint: u8) -> i32 {
 // ─── Sampling ───────────────────────────────────────────────────────────────
 
 /// ExpandA (FIPS 204, algorithm 32): the matrix in the NTT domain.
-fn expand_a(rho: &[u8; 32]) -> [[Poly; L]; K] {
-    let mut a_hat = [[Poly::zero(); L]; K];
+///
+/// It writes to the caller's array: returning the 30 KiB would need them twice
+/// on the stack.
+fn expand_a(rho: &[u8; 32], a_hat: &mut [[Poly; L]; K]) {
     for (row, polys) in a_hat.iter_mut().enumerate() {
         for (column, poly) in polys.iter_mut().enumerate() {
             *poly = sample_uniform(rho, row as u8, column as u8);
         }
     }
-    a_hat
 }
 
 /// Sample the matrix entry `A[row][column]` in the NTT domain:
@@ -1135,7 +1136,8 @@ pub fn ml_dsa_65_keygen(seed: &[u8; 32]) -> Result<MlDsaKeyPair, MlDsaError> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&expanded[96..128]);
 
-    let a_hat = expand_a(&rho);
+    let mut a_hat = [[Poly::zero(); L]; K];
+    expand_a(&rho, &mut a_hat);
 
     // Generate secret vectors s1, s2
     let mut s1 = [Poly::zero(); L];
@@ -1227,7 +1229,8 @@ fn prepare_ntt_vectors(
         t0_hat[i].ntt();
     }
 
-    let a_hat = expand_a(rho);
+    let mut a_hat = [[Poly::zero(); L]; K];
+    expand_a(rho, &mut a_hat);
 
     (s1_hat, s2_hat, t0_hat, a_hat)
 }
@@ -1371,6 +1374,12 @@ fn pack_ml_dsa_signature(
 /// `context` separates uses of the same key; the verifier needs the same one.
 /// It has 0 to 255 bytes. `random_seed` comes from the CSPRNG (hedged
 /// signing); all zero bytes give the deterministic variant.
+///
+/// # Stack
+///
+/// Signing needs about 161 KB of stack in release builds
+/// (`scripts/crypto_stack_use.py`). The kernel stack has 64 KiB: do not call
+/// this on a kernel path.
 ///
 /// # Errors
 ///
@@ -1517,6 +1526,12 @@ fn reconstruct_and_check(
 ///
 /// `context` has to be the one that the signer used.
 ///
+/// # Stack
+///
+/// Verification needs about 76 KB of stack in release builds
+/// (`scripts/crypto_stack_use.py`). The kernel stack has 64 KiB: do not call
+/// this on a kernel path.
+///
 /// # Errors
 ///
 /// [`MlDsaError::ContextTooLong`] for more than 255 bytes of context, and
@@ -1545,7 +1560,8 @@ pub(super) fn verify_internal(
     // Unpack public key
     let (rho, t1) = unpack_pk(pk_bytes);
 
-    let a_hat = expand_a(&rho);
+    let mut a_hat = [[Poly::zero(); L]; K];
+    expand_a(&rho, &mut a_hat);
 
     // Unpack signature: c_tilde, z, h
     let mut c_tilde = [0u8; C_TILDE_LEN];

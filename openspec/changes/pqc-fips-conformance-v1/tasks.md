@@ -4,21 +4,23 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 
 ## 1. Vectors and hash functions
 
-- [ ] 1.1 (old 2.1) Add a converter that turns the ACVP and Wycheproof files into compact test data, with source commit, SHA-256 hashes and licence notices; check in the data for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE128/256, SHA3-256/512; verify that a second conversion gives identical files and record the added repository size
-- [ ] 1.2 (old 2.2) Replay the Ed25519, X25519, SHA3-256 and SHAKE256 vectors in the default test group; verify that all pass and that skipped cases are counted with a reason
-- [ ] 1.3 (old 2.3) Add SHAKE128 and SHA3-512 to `security/src/crypto/sha3.rs`; verify with their ACVP vectors
+- [x] 1.1 (old 2.1) Add a converter that turns the ACVP and Wycheproof files into compact test data, with source commit, SHA-256 hashes and licence notices; check in the data for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE128/256, SHA3-256/512; verify that a second conversion gives identical files and record the added repository size
+  - Result: `tools/crypto-vectors` (sources pinned by commit and SHA-256), data in `security/testdata/crypto`; a second conversion gives identical bytes; about 13 MB in the tree, 7.0 MB compressed. RSA-PSS vectors were added on request of the implementation task
+- [x] 1.2 (old 2.2) Replay the Ed25519, X25519, SHA3-256 and SHAKE256 vectors in the default test group; verify that all pass and that skipped cases are counted with a reason
+- [x] 1.3 (old 2.3) Add SHAKE128 and SHA3-512 to `security/src/crypto/sha3.rs`; verify with their ACVP vectors
 
 ## 2. ML-KEM-768
 
-- [ ] 2.1 (old 2.4) Correct ML-KEM hashing and matrix order (`ml_kem.rs`: SHAKE128 sampling, index order, `d‖k` seed, SHA3-512 as G, no extra key hash); verify that all vectors with a computed result pass; the key checks follow in the next task
-- [ ] 2.2 (old 2.5) Add the ML-KEM checks of encapsulation key, decapsulation key and ciphertext length; verify that all "bad key" vectors are refused
-- [ ] 2.3 (old 2.6) Replace divisions of secret values in ML-KEM with multiplication and shift; verify against the old formula for every coefficient value and every compression width, and check in CI that the release assembly for x86-64, AArch64 and RISC-V has no divide instruction with a secret operand in the functions of ML-KEM and ML-DSA; divisions of public data, such as `use_hint_coeff` in ML-DSA, stay allowed
+- [x] 2.1 (old 2.4) Correct ML-KEM hashing and matrix order (`ml_kem.rs`: SHAKE128 sampling, index order, `d‖k` seed, SHA3-512 as G, no extra key hash); verify that all vectors with a computed result pass; the key checks follow in the next task
+- [x] 2.2 (old 2.5) Add the ML-KEM checks of encapsulation key, decapsulation key and ciphertext length; verify that all "bad key" vectors are refused
+- [x] 2.3 (old 2.6) Replace divisions of secret values in ML-KEM with multiplication and shift; verify against the old formula for every coefficient value and every compression width, and check in CI that the release assembly for x86-64, AArch64 and RISC-V has no divide instruction with a secret operand in the functions of ML-KEM and ML-DSA; divisions of public data, such as `use_hint_coeff` in ML-DSA, stay allowed
 
 ## 3. ML-DSA-65
 
-- [ ] 3.1 (old 2.7) Correct ML-DSA (`ml_dsa.rs`: SHAKE128 sampling in the NTT domain, `seed‖k‖l`, 48-byte challenge, packed w1, context prefix); verify that all key generation, signing and verification vectors pass
-- [ ] 3.2 (old 2.8) Add the ML-DSA input checks (hint encoding, secret key ranges, context length, signing-loop limit of at least 821 from NIST's list of potential corrections of 2026-07-31; the published FIPS 204 says 814); verify with the Wycheproof rejection cases and a test that flips every byte of a signature
-- [ ] 3.3 (old 2.9) Measure the peak stack of ML-DSA-65 verification in release builds for the three architectures; verify that the numbers are recorded, and that no kernel path calls it while it needs more than the kernel stack allows (the `fs-block-virtio` feature links `smallaios-fs`, which checks squashfs footers, into the x86-64 and AArch64 kernels)
+- [x] 3.1 (old 2.7) Correct ML-DSA (`ml_dsa.rs`: SHAKE128 sampling in the NTT domain, `seed‖k‖l`, 48-byte challenge, packed w1, context prefix); verify that all key generation, signing and verification vectors pass
+- [x] 3.2 (old 2.8) Add the ML-DSA input checks (hint encoding, secret key ranges, context length, signing-loop limit of at least 821 from NIST's list of potential corrections of 2026-07-31; the published FIPS 204 says 814); verify with the Wycheproof rejection cases and a test that flips every byte of a signature
+- [x] 3.3 (old 2.9) Measure the peak stack of ML-DSA-65 verification in release builds for the three architectures; verify that the numbers are recorded, and that no kernel path calls it while it needs more than the kernel stack allows (the `fs-block-virtio` feature links `smallaios-fs`, which checks squashfs footers, into the x86-64 and AArch64 kernels)
+  - Result: bytes on x86-64 / AArch64 / RISC-V: verify 76,064 / 76,208 / 76,256; sign 161,232 / 161,328 / 161,504; key generation 82,928 / 83,056 / 83,104 (`scripts/crypto_stack_use.py`; a host thread with 80 KiB passes, one with 78 KiB overflows). The kernel stack has 64 KiB. The release images of the three kernels have no ML-DSA or ML-KEM symbol. With `fs-block-virtio` neither image builds, also before this change, because `smallaios-auth` switches on `no-global-alloc`; with that taken out for a trial, both images build and have no ML-DSA symbol. `arch` only uses `smallaios_fs::block`
 
 ## 4. Independent evidence and users of the code
 
