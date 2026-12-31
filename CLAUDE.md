@@ -276,7 +276,7 @@ Check**) fails when a job has none or two:
 current before merge). It does **not** require approving reviews, and `enforce_admins` is off.
 
 **Change Gates** — the one job that is meant to decide a merge. It runs with `always()` for pull
-requests and pushes, and `scripts/judge_change_gates.py` fails it unless each of the 31 jobs in its
+requests and pushes, and `scripts/judge_change_gates.py` fails it unless each of the 32 jobs in its
 `needs` succeeded. A failed, cancelled or skipped job fails it; a job may be skipped only when its
 own `if:` says that it does not run for the event. **It is not a required check yet** (owner task
 1.10 of `release-v0-3-0-readiness-v1`), so today it reports and blocks nothing. Before it is made
@@ -298,6 +298,10 @@ required, these fail the workflow run without stopping a merge:
   directly in front of the colon of the title, a crate that does not compile is red whatever the title
 - **CUDA Feature Check** (with `safetensors`), **AArch64 QEMU Smoke Test**, **Docker Build (ARM64)**
 - **NEON Kernel Tests**, **Contained Kernel Image Check**
+- **Orin Archive** — builds the release archive for the Jetson Orin NX with
+  `scripts/orin_archive.py` (the release workflow calls the same script; `just orin-archive
+  <version>` locally), unpacks it and fails if it holds anything but the kernel, a README and
+  licences: no GPU firmware of NVIDIA, no compiled GPU kernel, no model
 - **SPIN Model Verification** — <!--count:spin-models-->7<!--/count--> SPIN models (`scripts/spin_verify.py`). Two are verified; the
   other five fail and are named in `formal/known-failures.toml`. The job fails when the run and
   that list differ in either direction
@@ -326,7 +330,7 @@ required, these fail the workflow run without stopping a merge:
 - **Jetson Image Build**, **Build Jetson Orin UEFI**, **Jetson Orin OVMF Smoke**, **AArch64 UEFI Tick Smoke**
 - **Spec-Exec Barrier Disasm Audit**, **Spec-Exec Default-On Smoke**
 
-> **Known gap:** GitHub's required list and the `needs` of Change Gates still differ. 16 mandatory
+> **Known gap:** GitHub's required list and the `needs` of Change Gates still differ. 17 mandatory
 > jobs — including `cargo-deny`, `Cyclic Dependency Check`, `API Semver Check`, `Coverage Threshold
 > (93%)` and `SPIN Model Verification` — are not required checks on `develop`, so none of them can
 > stop a merge yet. The repair is one setting by the owner: make **Change Gates** a required check

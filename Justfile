@@ -95,6 +95,19 @@ build-kernel-uefi-gpu-llm:
     RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu-llm.efi
 
+# The release archive for the Jetson Orin NX: the kernel of
+# `build-kernel-uefi-gpu-llm` as EFI/BOOT/BOOTAA64.EFI, a README and the
+# licences. The script builds the kernel, packs it and fails if the archive
+# holds anything else (GPU firmware, a compiled GPU kernel, a model). CI and
+# the release workflow call the same script (ci/release-files.toml).
+# Output: build/orin-archive/smallaios-orin-nx-v<VERSION>.zip
+orin-archive VERSION:
+    python3 scripts/orin_archive.py build --version {{VERSION}}
+
+# Check an Orin NX archive from anywhere, for example a downloaded one.
+orin-archive-check ARCHIVE:
+    python3 scripts/orin_archive.py check {{ARCHIVE}}
+
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
 # override via `SIZE_MB=N`. Output: `build/smallaios-jetson-usb.img`.

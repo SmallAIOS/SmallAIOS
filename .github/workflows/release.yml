@@ -149,6 +149,40 @@ jobs:
           path: target/${{ matrix.target }}/release/${{ matrix.name }}
           if-no-files-found: error
 
+  # The archive for the Jetson Orin NX: one kernel, a README and licences.
+  # The same script makes and checks it in ci.yml (job "Orin Archive"). It
+  # fails if the archive holds anything else: NVIDIA's GPU firmware, a
+  # compiled GPU kernel or a model may not be passed on.
+  orin-archive:
+    name: Build the Orin NX archive
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: |
+          scripts/test-check-no-gpu-firmware.sh
+          python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: python3 scripts/orin_archive.py build --version "$VERSION" --out orin-archive
+      - name: Name of the archive
+        id: archive
+        run: echo "name=$(python3 scripts/orin_archive.py name --version "$VERSION")" >> "$GITHUB_OUTPUT"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.archive.outputs.name }}
+          path: orin-archive/${{ steps.archive.outputs.name }}
+          if-no-files-found: error
+
   test-linux:
     name: Pre-release Tests
     needs: plan
@@ -258,7 +292,7 @@ jobs:
 
   assemble:
     name: Check and collect the release files
-    needs: [plan, build-kernels, test-linux, test-macos, licences, container-build]
+    needs: [plan, build-kernels, orin-archive, test-linux, test-macos, licences, container-build]
     if: needs.plan.outputs.mode != 'publish'
     runs-on: ubuntu-latest
     env:
@@ -298,6 +332,12 @@ jobs:
         run: |
           sha256sum --check --strict SHA256SUMS
           cat SHA256SUMS
+      # Once more on the file that will be published: no GPU firmware, no
+      # compiled GPU kernel and no model in the Orin NX archive.
+      - name: The Orin NX archive holds only what may be passed on
+        run: >
+          python3 scripts/orin_archive.py check
+          "release/$(python3 scripts/orin_archive.py name --version "$VERSION")"
       # The notes link to files of the repository with relative paths. On the
       # release page those lead nowhere, so each becomes a full link at the tag.
       - name: Write the text of the release page

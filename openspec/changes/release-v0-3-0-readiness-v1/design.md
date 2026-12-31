@@ -185,6 +185,8 @@ Contents: `EFI/BOOT/BOOTAA64.EFI` from `just build-kernel-uefi-gpu-llm`, a one-p
 
 Supported and tested: Orin NX 16 GB, firmware 36.4.7. Other Orins are "not tried".
 
+**As built (task 5.1, 2026-12-31).** `scripts/orin_archive.py` makes and checks the archive; the CI job "Orin Archive" and `release.yml` call it, and `ci/release-files.toml` names the archive and the build of its kernel in an `[[archive]]` entry. The archive has five files and no top folder, so that the folder `EFI` can be copied straight to a stick: `EFI/BOOT/BOOTAA64.EFI`, `README.txt`, `LICENSE.txt` (Apache-2.0), `LICENSES/Inter-OFL-1.1.txt`, `LICENSES/MIT-nvgpu.txt`. The kernel links no third-party crate, and the build fails if that changes. The scripts that fetch the model, copy the firmware and build the GPU kernels are not in the archive: they come from the source at the tag, and the guide of task 5.3 must say so. The check cannot find a firmware file that is built into the kernel, because only the checksums of the firmware are known; it limits the kernel to 16 MiB and looks for the start of a compiled GPU kernel at every place of every file.
+
 **What may be shipped** (reading of the texts, not legal advice):
 
 | Part | Licence as read | v0.3.0 |

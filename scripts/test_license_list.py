@@ -63,6 +63,18 @@ class LicenceListTests(unittest.TestCase):
             ("container (linux/arm64)", "pkg-c", "aarch64-musl"),
         ])
 
+    def test_the_kernel_of_an_archive_is_listed_with_its_features(self):
+        archive = {"name": "board-v{version}.zip", "package": "pkg-b", "target": "b-uefi",
+                   "bin": "kernel-uefi", "features": "board,gpu"}
+        release_list = dict(RELEASE_LIST, archives=[archive])
+        binary = "kernel-uefi in board-v*.zip"
+        self.assertEqual(license_list.builds(release_list)[1], (binary, "pkg-b", "b-uefi"))
+        self.assertEqual(license_list.feature_options(release_list), {
+            binary: (["--no-default-features", "--features", "board,gpu"],
+                     ["--bin", "kernel-uefi"]),
+        })
+        self.assertEqual(license_list.feature_options(RELEASE_LIST), {})
+
     def test_render_names_every_crate_once(self):
         binaries = ["kernel-a", "container (linux/amd64)"]
         table = {

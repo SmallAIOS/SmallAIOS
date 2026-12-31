@@ -46,9 +46,21 @@ class WorkflowTests(unittest.TestCase):
     def test_the_check_comes_before_the_draft(self):
         self.assertIn("needs: [plan, assemble]", self.job("draft"))
         assemble = self.job("assemble")
-        for job in ("build-kernels", "test-linux", "test-macos", "licences", "container-build"):
+        for job in ("build-kernels", "orin-archive", "test-linux", "test-macos", "licences",
+                    "container-build"):
             self.assertIn(job, assemble.split("needs: [")[1].split("]")[0])
         self.assertIn("release_files.py assemble", assemble)
+
+    def test_the_orin_archive_is_checked_before_the_draft(self):
+        build = self.job("orin-archive")
+        self.assertIn("python3 scripts/orin_archive.py build --version \"$VERSION\"", build)
+        self.assertIn("python3 scripts/test_orin_archive.py", build)
+        assemble = self.job("assemble")
+        self.assertIn("python3 scripts/orin_archive.py check", assemble)
+        self.assertLess(assemble.index("release_files.py assemble"),
+                        assemble.index("orin_archive.py check"))
+        self.assertLess(assemble.index("orin_archive.py check"),
+                        assemble.index("Upload the release files"))
 
     def test_a_tag_gives_a_draft_only_on_main(self):
         plan = self.job("plan")
