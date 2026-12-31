@@ -560,11 +560,15 @@ fn on_all_cores(
         session.set_parallel_threshold(0);
     }
     cores::announce(session.parallel_threshold());
-    say!("Logits sha256 on 1 core: {}", sha256_of(first.logits, work));
+    // The sum first: it gives way to the heartbeat, which must not land
+    // inside the line.
+    let sum = sha256_of(first.logits, work);
+    say!("Logits sha256 on 1 core: {sum}");
 
     session.reset();
     session.set_helpers(Some(alloc::sync::Arc::new(cores::Lender)));
     cores::begin_answer();
+    longest_absence();
     let mut counted = Counted {
         decoder: session,
         step: 0,
@@ -605,9 +609,11 @@ fn on_all_cores(
     );
     say!("Products shared with other cores: {shared}");
     say!(
-        "Logits sha256 on {count} cores: {}",
-        sha256_of(&logits, work)
+        "Longest time between two checks on {count} cores: {} ms",
+        speed.milliseconds(longest_absence())
     );
+    let sum = sha256_of(&logits, work);
+    say!("Logits sha256 on {count} cores: {sum}");
     let wrong = compare(first, &output.tokens, &logits, count);
     match &wrong {
         None => say!(

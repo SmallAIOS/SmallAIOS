@@ -784,6 +784,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "waits for real time")]
     fn a_stop_from_the_gate_ends_every_part_within_a_row() {
         let (pool, threads) = start(3);
         let mut host = TestHost::new();
@@ -828,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "waits for real time")]
     fn a_core_that_overruns_and_stops_ends_the_sharing() {
         let (pool, threads) = start(2);
         let mut host = TestHost::new();
@@ -858,6 +860,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "waits for real time")]
     fn a_core_that_does_not_stop_is_named() {
         let (pool, threads) = start(2);
         let mut host = TestHost::new();
@@ -895,6 +898,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "waits for real time")]
     fn a_core_that_faults_is_named_at_once() {
         let (pool, threads) = start(3);
         let mut host = TestHost::new();

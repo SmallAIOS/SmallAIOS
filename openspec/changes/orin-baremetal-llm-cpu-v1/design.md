@@ -87,7 +87,7 @@ CI uses the tiny Granite from the test fixtures. The real 350M model runs in QEM
 
 ### 9. More cores: started by PSCI, handed whole rows, and nothing else
 
-Written 2026-12-31 for task 5.3, before any of its code. It fills in step 3 of decision 7 and is the plan for stage S5 of `orin-llm-speed-v1` (its decision 8). Tested in QEMU only until task 5.4.
+Written 2026-12-31 for task 5.3, before any of its code. Built the same day; where the code is not what the plan below says, **As built** near the end of this decision says so, and counts. It fills in step 3 of decision 7 and is the plan for stage S5 of `orin-llm-speed-v1` (its decision 8). Tested in QEMU only until task 5.4.
 
 **What the code is today** (paths from the repository root)
 
@@ -288,6 +288,98 @@ Host tests, no QEMU: the in-place kernel against the plain loop for 1, 2, 3, 4, 
 | Speed. By the calculation of `orin-llm-speed-v1`, stage S5, memory may give all cores together only about 1.3 to 2.7 times what one core reads today | Task 5.4 |
 | Power and heat with each core more | Task 5.4, after that change's P0 |
 | Whether a parked or idle core should be switched off (`CPU_OFF`) instead | Power readings; not planned |
+
+**As built** (2026-12-31, feature `more-cores` of `arch/aarch64`, off by default)
+
+Where things are:
+
+| Part | File |
+|---|---|
+| The hand-over: `Pool`, `Lane`, `lend`, `serve`, the split | `sched-types/src/handover.rs`. Not in the kernel crate as planned: `onnx-rt` must use it, and a host program that links the kernel crate gets the kernel's allocator. It sits beside the work gate, and is the one module of that crate with `unsafe` |
+| The device tree's and the firmware's part, the stage file's line | `kernel/src/cores/psci.rs`, `stages.rs` |
+| The trait for a session, the in-place kernel | `onnx-rt/src/model_loader/products.rs` (`Helpers`), `cpu_decoder.rs` (`fill_in_place`, `set_helpers`, `set_parallel_threshold`) |
+| Registers, entry code, vectors, records, the words | `arch/aarch64/src/cores.rs` |
+| The second answer and the comparison | `arch/aarch64/src/llm.rs` (`on_all_cores`, `compare`) |
+| The QEMU tests | `scripts/test-llm-cores.sh` |
+
+Decisions made while building, which the plan did not make or made otherwise:
+
+1. **The stage file is `\gpu\stages.txt`**, also for an image without the GPU part: "beside the step file" taken at its word. `cores.rs` reads it and knows the one line `cores N`; other lines are left for task 1.4 of `orin-llm-speed-v1`, which may take the reader over. A line `cores` that is not a number from 1 to 8 is said and means one core.
+2. **The core that asks need not have `enable-method`.** QEMU gives a machine with one core none. It runs already, so only the others are asked for `psci`.
+3. **The record is words, and the state is not in it.** The states are the hand-over's own (`Pool`), 128 bytes apart there; the record holds the address of its state word for the vectors. The start part also carries the EL2 control values and the "MMU off" value of `SCTLR_EL1`, so the entry code holds no constant but the masks. `FPCR` is set by the entry code, before any Rust runs.
+4. **The first core gives way while it waits** (`yield`), in `lend`, while a core starts and in the fatal path. On a real core that is nothing. In QEMU with one host thread for all cores it runs the next core at once; without it the first core would spin through its whole time slice and every limit would be eaten by the emulator.
+5. **`ICC_SRE_EL2` is not written for a worker.** It uses no interrupt, so nothing of the interrupt controller is touched.
+6. **A fault at EL2 is looked for a second time.** The EL2 vectors write with the caches off, so on the board the first core may not see the state they store. Before it says "nothing from it" or "did not stop", it throws its copy of the fault record away (`dc civac`) and reads it again. QEMU has no caches; a build whose vectors do not store the state at all was reported through this path (see the table of broken builds).
+7. **The second answer is not printed as text.** Its lines are `Answer tokens on N cores`, `Prompt on N cores`, `Answer: … on N cores`, `Products shared with other cores`, `Longest time between two checks on N cores`, `Logits sha256 on N cores`, and the comparison. There is no second "End of answer". The sum of the one-core answer is printed only in a boot that asks for cores, so a one-core boot's log stays as it was.
+8. **"All work stops" names the cores only inside a product.** If the order comes between two products, the session's own check ends the answer as today and no core has a part, so there is nothing to say. Inside a product the line is `[smp]  All work stops: 3 cores idle after 410 us`.
+9. **An overrun says rows of the product, not "row 17 of 128"**: `overran 2000 ms and stopped after 0 rows of model.layers.0.self_attn.v_proj.weight`. The lender is not told how many rows a part has.
+10. **The cores are retired after the answer in every image**, not only before a GPU step: nothing else lends. `[smp]  3 cores retired`, with `: one core while the GPU works` in an image with the GPU part. A core that does not leave within 100 ms is fatal.
+11. **The fatal line is in two parts.** `[smp]  FATAL: …` by whoever found it, then from `end_fatal` itself `[smp]  The answer is not used. 3 of 3 other cores stopped`, or without the first sentence when the first core failed.
+12. **Test flags act where a part begins, not at a row.** `smp-fault@N` reads an unmapped address before core N's third part, `smp-slow@N` waits up to 3 s there and listens, `smp-stuck@N` never returns. New: `smp-all` (threshold 0), `smp-fpcr@N` (another rounding mode, to see a core left out), and the word `cores` in the stand-in's list of temperatures, which holds the list until the cores have worked out a product.
+13. **Not built: `smp-alloc`.** The heap has no question for a worker. A worker that allocated would use the heap without a lock; nothing it runs allocates (`dot`, one closure, the wait), and that is read from the code, not tested.
+14. **Not tested in QEMU: the refusals of `/psci`.** QEMU writes that node itself, whatever tree it is given (`hw/arm/boot.c`: seen as "PSCI 1.1 by smc" after `method` was changed in the tree). `hvc` with nothing above, no node and version 0.1 are tested on the host only.
+
+Host tests: `sched-types` (10: every part once and on its own core, 20 000 jobs that borrow and return, one of "online" and "abandoned", a stop within a row, an overrun, a core that does not stop, a core that faults, when nothing is handed out, the split), `kernel` (7: the method, versions, the list of cores, the stage file's line), `onnx-rt` with `safetensors` (5: rows in place against the plain loop for 1, 2, 3, 4, 7 and 8 cores through the real hand-over and 16 parts through plain threads, 1 and 16 input rows, widths that do not divide, fewer rows than cores, BF16 and `f32`; the threshold; a stop within a row; the tiny Granite's logits with the same bits on 1, 2, 4 and 8 cores, equal to the recorded ones within their tolerance and with the recorded answer; a missing part that shows in the logits).
+
+QEMU, `scripts/test-llm-cores.sh tiny`, 26 boots, all passing, 95 s with three at a time:
+
+| Boots | Machine | Shown |
+|---|---|---|
+| `one`, `one-of-8` | 1 and 8 cores, no line | the reference answer, no `[smp]` line, no sum |
+| `alone` | 1 core, `cores 4` | "Device tree: 1 core. The answer stays on 1 core" |
+| `el2-2`, `el2-4`, `el2-8` | entered at EL2 | "PSCI 1.1 by smc", every core "entered at EL2", every logit equal |
+| `el1-2`, `el1-8` | entered at EL1 | "PSCI 1.1 by hvc", "entered at EL1", every logit equal |
+| `more`, `fewer` | 4 cores and `cores 8`; 8 cores and `cores 3` | 4 and 3 cores compute |
+| `refused` | a `cpu@9` in the tree | "the firmware answered -2, invalid parameters", the others compute |
+| `not-a-number` | `cores many` | said, one core |
+| `lost`, `late` | `smp-lost@2`, `smp-late@2` | "nothing from it in 2000 ms. Left out", cores 0, 1 and 3 compute; the late one is never heard of |
+| `rounding` | `smp-fpcr@2` | "LEFT OUT: FPCR 0xc00000 is not core 0's 0x0" |
+| `fault`, `fault-el1`, `fault-el2` | `smp-fault@1` at EL2 entry with the Orin's stand-in, `smp-fault@3` at EL1 entry, `smp-hvc@1` | "FATAL: core 1 (0x1) faulted at EL1, slot 4: esr=0x96000004 (data-abort) … far=0x800000000000", "faulted at EL2, slot 8 … (hvc)", "The answer is not used. 3 of 3 other cores stopped", the fan's last line, no heartbeat afterwards |
+| `panic`, `stack` | `smp-panic@2`, `smp-stack@1` | "core 2 (0x2) panicked at arch/aarch64/src/cores.rs:…", "has used its stack down to the last page" |
+| `slow` | `smp-slow@1` | "overran 2000 ms and stopped", "No answer: … core 1 overran", heartbeats without a gap |
+| `stuck` | `smp-stuck@1` | "did not stop within 2100 ms", "2 of 3 other cores stopped" |
+| `first` | `brk@shared` | the first core's own `[exc] FATAL`, "3 of 3 other cores stopped" |
+| `hot`, `hot-between`, `warm` | 96 °C inside a product, 96 °C between two, 86 °C | "All work stops: 3 cores idle after … us"; the answer ends early; "the rest of this answer on 1 core", "on 4 cores until step 0, then on 1 core", every logit equal |
+
+Every sum of logits in the suite is the same one, `58b1fb86…f00a`: 34 lines in 22 boots, 12 of them from answers on 2, 3, 4 and 8 cores. With a host thread for each core (`THREAD=multi`, one boot at a time) `el2-2`, `el2-4`, `el2-8`, `el1-2` and `el1-8` pass with the same sum.
+
+Each check was also seen to fail, in a copy with one thing broken:
+
+| Broken | Boot | What the log said |
+|---|---|---|
+| A worker sums in another order | `el2-4`, `el1-2` | `WRONG: logit 0 at position 0 is 0x3d23cdf5 on 4 cores and 0x3d23cdf6 on 1 core` |
+| A part leaves its last row out | the same | `WRONG: the tokens on 4 cores are not those on 1 core` |
+| No FP for a worker (`CPACR_EL1` 0) | the same | `FATAL: core 1 (0x1) faulted at EL1, slot 4: esr=0x1fe00000 (fp-simd-access-trap)` |
+| `HCR_EL2` 0 for a worker | `el2-4` | `faulted at EL2, slot 4: esr=0x3a000000 (illegal-execution-state)` |
+| No time limit for a start | `lost` | no "NOT STARTED" until the boot's own limit |
+| The vectors do not store "faulted" | `fault` | found by the second look after 2100 ms; "2 of 3 other cores stopped" |
+| A stop does not reach the workers | `hot` | `FATAL: core 1 (0x1) did not stop within 2101 ms` |
+| Refused work is handed out | `warm` | no "the rest of this answer on 1 core" |
+| No limit for a product | `slow` | no "overran" |
+| Cores without being asked | `one` | an `[smp]` line |
+| Always `smc` | `el1-2` | the first core's `[exc] FATAL … (unknown-instruction)` |
+| A fatal error leaves the others running | `fault`, `first` | no "3 of 3 other cores stopped" |
+| The stacks are not looked at | `stack` | no fatal line |
+| A core of another kind computes | `rounding` | 4 cores compute, not 3 |
+| An abandoned core may come online | `late` | not "2 cores retired" |
+
+Granite 4.0 350M, `scripts/test-llm-cores.sh real`, the recorded question, one boot at a time, the real threshold of 2^20 (1296 products shared in an answer). These are figures of an emulator and say nothing about the board:
+
+| Cores asked | Host threads | Answer on 1 core, tokens/s | Answer on all cores, tokens/s | Prompt on all cores, tokens/s | Longest time between two checks on all cores | SHA-256 of the logits |
+|---|---|---|---|---|---|---|
+| 1 | one | 0.43 | - | - | - (646 ms on 1 core) | none printed |
+| 2 | one | 0.42 | 0.46 | 0.66 | 616 ms | `a676da5e…5a2e`, both answers |
+| 4 | one | 0.42 | 0.44 | 0.66 | 646 ms | the same |
+| 8 | one | 0.44 | 0.42 | 0.64 | 651 ms | the same |
+| 2 | one for each core | 0.44 | 0.77 | 1.22 | 341 ms | the same |
+| 4 | one for each core | 0.44 | 1.25 | 2.11 | 184 ms | the same |
+| 8 | one for each core | 0.43 | 1.22 | 2.33 | 157 ms | the same |
+
+The four boots on one host thread took 9 min 56 s together; the one with 8 cores ran 153 s of its own time. A worker used 1 KiB of its 64 KiB of stack. With one host thread the cores take turns, so no gain can show; with a host thread for each core the gain shows up to 4 cores on this PC, which ran other work at the time.
+
+The first boot with 8 cores and a host thread for each failed its check, and rightly: the heartbeat was printed inside the line of the sum (`[llm]  [tick] heartbeat 99 …` and the sum on the next line), because the sum was worked out, giving way to the heartbeat, after the line's start was written. The sum is now worked out first. The three boots with a host thread for each core were then run again, on a PC under load (load 17 of 20), and passed with the same sum; their speeds (0.29, 0.41 and 0.49 tokens/s, and 0.15 to 0.22 on 1 core) show the load, not the cores. In that run the longest time between two checks on 1 core was 2201 ms, above the 2000 ms a product may take on a worker: on an emulator under load that limit can be reached by a healthy core. No boot ended that way.
+
+Deviations of the tests from the plan: the three `/psci` boots (decision 14 above), `smp-alloc` (13), and "300 ms for each row" (12).
 
 **Alternatives not taken**
 

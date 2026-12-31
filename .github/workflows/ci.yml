@@ -799,6 +799,11 @@ jobs:
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/llm.efi
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,llm,more-cores \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cores.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
             --no-default-features --features cooling-test,orin-gpu,boot-screen,model-files $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu.efi
           cargo build --release --target aarch64-unknown-uefi \
@@ -820,9 +825,15 @@ jobs:
           scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
       - name: Answer a prompt with a tiny Granite, and stop when it gets hot
         run: scripts/test-llm.sh tiny build/llm.efi build/tiny build/llm-logs
+      # Three boots at a time, each machine on one host thread whatever its
+      # number of cores: the runner has four. The 26 boots took 95 s on a PC
+      # of 20 cores, the one with eight cores 9 s when run alone.
+      - name: The same answer on 2, 4 and 8 cores, entered at EL2 and at EL1, and cores that fail
+        if: success() || failure()
+        run: scripts/test-llm-cores.sh tiny build/cores.efi build/tiny build/cores-logs
       - name: Show the logs of a failed model test
         if: failure()
-        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log || true
+        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log build/cores-logs/*.log || true
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail

@@ -187,9 +187,11 @@ else:
     positions = int(re.search(r"^\[llm\]  Logits: (\d+) positions have the bits of the answer on 1 core$", log, re.M).group(1))
     assert positions == min(8, len(expected) + 1), positions
     assert int(re.search(r"^\[llm\]  Products shared with other cores: (\d+)$", log, re.M).group(1)) > 0
+    away = int(re.search(rf"^\[llm\]  Longest time between two checks on {cores} cores: (\d+) ms$", log, re.M).group(1))
+    assert 0 < away <= limit, ("longest on all cores", away)
     assert "WRONG" not in log
     print(f"  sha256 {sums[1][1]}")
-print("  " + "\n  ".join(l for l in log.splitlines() if re.match(r"\[llm\]  (Prompt( on \d+ cores)?: \d|Answer: )|\[smp\]  (Core|\d+ cores|Most)", l)))
+print("  " + "\n  ".join(l for l in log.splitlines() if re.match(r"\[llm\]  (Prompt( on \d+ cores)?: \d|Answer: |Longest)|\[smp\]  (Core|\d+ cores|Most)", l)))
 PY
 }
 
@@ -212,7 +214,7 @@ if [ "$kind" = real ]; then
         [ "$n" != 1 ] || stage=
         boot "$n" "$n" on "$stage" "${LIMIT:-2400}"
         has "$n" 'Model in memory' 'End of answer: the model ended it' 'Highest temperature: not known' 'heartbeat' '!WRONG|FATAL|PANIC'
-        answers "$n" "$reference" "$n" 20000
+        answers "$n" "$reference" "$n" 10000
     done
     sums=$(grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs"/[1-8].log | awk '{ print $NF }' | sort -u | wc -l)
     echo "Different sums of logits in all boots with more cores than one: $sums"
@@ -288,7 +290,7 @@ equal el1-8 8 8 hvc 1
 equal more  4 4 smc 2
 equal fewer 8 3 smc 2
 # All of these computed the same answer: one sum of logits in all of them.
-if wanted el2-2 && wanted el1-8; then
+if [ "$only" = "  " ]; then
     sums=$(grep -ahoE 'Logits sha256 on [0-9]+ cores?: [0-9a-f]{64}' "$logs"/{el2-2,el2-4,el2-8,el1-2,el1-8,more,fewer}.log | awk '{ print $NF }' | sort | uniq -c)
     [ "$(echo "$sums" | wc -l)" = 1 ] && [ "$(echo "$sums" | awk '{ print $1 }')" = 14 ] ||
         fail sums "not one sum of logits in seven boots: $sums"

@@ -318,7 +318,7 @@ Each is an unknown with the measurement that resolves it. None changes the order
 | Whether the three flushes are needed after a launch | Decision 3's pair of runs |
 | Whether a second core starts at EL2 | The first start in task 5.3's board run |
 | Whether the device tree that UEFI publishes on the board lists the eight cores with `enable-method = "psci"`, and whether UEFI leaves them off | The first lines of S5's first board boot; `orin-baremetal-llm-cpu-v1`, decision 9 |
-| Where the stage file lies for an image without the GPU part | Task 1.4 |
+| Where the stage file lies for an image without the GPU part | Task 1.4. S5 reads its line `cores N` from `\gpu\stages.txt` in every image with `more-cores` (`arch/aarch64/src/cores.rs`, `read_stages`), with or without the GPU part; task 1.4 may keep or move that place |
 | Whether an answer should end, and not go on with one core, when new work is refused in its middle | The owner; until then it goes on, as an answer on one core does today |
 | What an idle core in `wfe` draws, and how long a core should look before it sleeps | S5's board run, with the meter |
 | Granite 350M's number of key/value heads | Read from the model's configuration in S4 |
