@@ -52,7 +52,7 @@ impl fmt::Display for Refusal {
             Self::HvcWithNothingAbove => {
                 f.write_str("the device tree says hvc, but nothing is above this kernel")
             }
-            Self::Version(answer) => write!(f, "PSCI answers version {:#x}", *answer as u64),
+            Self::Version(answer) => write!(f, "PSCI answers version {:#x}", *answer as u32),
             Self::NotListed(own) => {
                 write!(f, "the device tree does not list this core ({own:#x})")
             }
@@ -79,10 +79,15 @@ pub fn method(fdt: &Fdt<'_>, entered_at_el2: bool) -> Result<Method, Refusal> {
 
 /// Major and minor version from the answer to `PSCI_VERSION`, if it is 0.2 or
 /// later. A firmware without the call answers -1, not supported.
+///
+/// `answer` is all of `x0`. The call is a 32-bit one, so only `w0` is the
+/// answer: what is above it is not to be relied on (Arm DEN0028, results of
+/// SMC32 calls), and a -1 comes with zeros there.
 pub fn version(answer: i64) -> Result<(u32, u32), Refusal> {
+    let answer = answer as u32 as i32;
     let (major, minor) = ((answer >> 16) as u32 & 0x7FFF, answer as u32 & 0xFFFF);
-    if answer < 0 || answer > i64::from(u32::MAX) || (major, minor) < (0, 2) {
-        return Err(Refusal::Version(answer));
+    if answer < 0 || (major, minor) < (0, 2) {
+        return Err(Refusal::Version(i64::from(answer)));
     }
     Ok((major, minor))
 }
@@ -267,12 +272,38 @@ mod tests {
         assert_eq!(version(0x0001_0001), Ok((1, 1)));
         assert_eq!(version(2), Ok((0, 2)));
         assert_eq!(version(0x0001_0000), Ok((1, 0)));
-        for bad in [-1, 0, 1, i64::MIN, 1 << 32] {
+        for bad in [-1, 0, 1, -2, i64::from(i32::MIN)] {
             assert_eq!(version(bad), Err(Refusal::Version(bad)));
         }
+        // Only the lower half is looked at: these are version 0.0.
+        for bad in [i64::MIN, 1 << 32] {
+            assert_eq!(version(bad), Err(Refusal::Version(0)));
+        }
+    }
+
+    /// `PSCI_VERSION` is a 32-bit call: its answer is `w0`, and the upper
+    /// half of `x0` says nothing (Arm DEN0028, results of SMC32 calls).
+    #[test]
+    fn the_version_is_read_from_the_lower_half_alone() {
+        // "Not supported", -1 in `w0`, with nothing or anything above it.
+        for refusal in [0xFFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFF, 0x1234_5678_FFFF_FFFF] {
+            assert_eq!(
+                version(refusal as i64),
+                Err(Refusal::Version(-1)),
+                "{refusal:#x}"
+            );
+        }
+        assert_eq!(
+            version(0x8000_0000),
+            Err(Refusal::Version(i64::from(i32::MIN)))
+        );
+        // A good answer, whatever the firmware left above it.
+        assert_eq!(version(0xDEAD_BEEF_0001_0001u64 as i64), Ok((1, 1)));
+        assert_eq!(version(0xFFFF_FFFF_0000_0002u64 as i64), Ok((0, 2)));
+        assert_eq!(version(0x7FFF_FFFF), Ok((0x7FFF, 0xFFFF)));
         assert_eq!(
             format!("{}", Refusal::Version(-1)),
-            "PSCI answers version 0xffffffffffffffff"
+            "PSCI answers version 0xffffffff"
         );
     }
 
