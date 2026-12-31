@@ -210,7 +210,8 @@ pub enum Lent {
         rows: u32,
         waited_us: u64,
     },
-    /// This core faulted or panicked. Others may still use the job.
+    /// This core faulted or panicked, in this job or before it. Others may
+    /// still use the job.
     Failed { core: usize, state: State },
 }
 
@@ -278,7 +279,18 @@ impl Pool {
     }
 
     /// How many cores a job can be cut for, the first one included.
+    ///
+    /// A core that faulted or panicked still counts, whatever else is so: the
+    /// caller then comes to [`Self::lend`] with two parts or more, and is
+    /// told [`Lent::Failed`]. Left out, a failure of the only other core
+    /// would make this 1, and nobody would ever ask again.
     pub fn cores(&self) -> usize {
+        let failed = (1..MOST)
+            .filter(|&core| matches!(self.state(core), State::Faulted | State::Panicked))
+            .count();
+        if failed > 0 {
+            return 1 + failed;
+        }
         if self.retire.load(Relaxed) || !self.trusted.load(Relaxed) {
             return 1;
         }
@@ -288,6 +300,14 @@ impl Pool {
     /// The numbers of the cores that take part, the first one (0) included.
     pub fn taking_part(&self) -> impl Iterator<Item = usize> + '_ {
         (0..MOST).filter(|&core| core == 0 || self.takes_part(core))
+    }
+
+    /// The first core that faulted or panicked, and which of the two.
+    pub fn failed(&self) -> Option<(usize, State)> {
+        (1..MOST).find_map(|core| match self.state(core) {
+            state @ (State::Faulted | State::Panicked) => Some((core, state)),
+            _ => None,
+        })
     }
 
     /// Rows that a core has counted in the job it last had a part of.
@@ -344,6 +364,11 @@ impl Pool {
         host: &mut impl Host,
         limits: Limits,
     ) -> Lent {
+        // First of all, and whatever was asked for: a core may have failed
+        // while it had no job, where no hand-over was there to notice.
+        if let Some((core, state)) = self.failed() {
+            return Lent::Failed { core, state };
+        }
         if self.retire.load(Relaxed) {
             return Lent::Alone(Alone::Retired);
         }
@@ -606,11 +631,12 @@ mod tests {
     };
 
     /// Threads stand in for cores 1 to `workers`.
-    fn start(workers: usize) -> (&'static Pool, Vec<std::thread::JoinHandle<()>>) {
-        let pool: &'static Pool = std::boxed::Box::leak(std::boxed::Box::new(Pool::new()));
+    fn start(workers: usize) -> (Arc<Pool>, Vec<std::thread::JoinHandle<()>>) {
+        let pool = Arc::new(Pool::new());
         let threads = (1..=workers)
             .map(|core| {
                 pool.starting(core);
+                let pool = Arc::clone(&pool);
                 std::thread::spawn(move || {
                     assert!(pool.arrive(core));
                     pool.serve(core, &mut Yield);
@@ -623,11 +649,14 @@ mod tests {
         (pool, threads)
     }
 
-    fn end(pool: &Pool, threads: Vec<std::thread::JoinHandle<()>>) {
+    /// Retire the cores and wait for their threads. With the last of them the
+    /// pool is freed: nothing of a test stays behind for a leak checker.
+    fn end(pool: &Arc<Pool>, threads: Vec<std::thread::JoinHandle<()>>) {
         pool.retire(&TestHost::new());
         for thread in threads {
             thread.join().unwrap();
         }
+        assert_eq!(Arc::strong_count(pool), 1, "a thread still holds the pool");
     }
 
     #[test]
@@ -690,7 +719,7 @@ mod tests {
                 assert_eq!(distinct.len(), parts);
                 assert_eq!(pool.rows(0), 1);
             }
-            end(pool, threads);
+            end(&pool, threads);
         }
     }
 
@@ -721,7 +750,7 @@ mod tests {
                 assert_eq!(cell.load(Relaxed), seed * 8 + part as u64 + 1);
             }
         }
-        end(pool, threads);
+        end(&pool, threads);
     }
 
     #[test]
@@ -758,7 +787,7 @@ mod tests {
         assert_eq!(pool.state(5), State::Abandoned);
         assert_eq!(unsafe { pool.lend(2, &job, &mut host, LIMITS) }, Lent::Done);
         // Retired.
-        end(pool, threads);
+        end(&pool, threads);
         assert_eq!(pool.cores(), 1);
         assert_eq!(lend(2, &mut host), Lent::Alone(Alone::Retired));
         assert_eq!(pool.stopped(), (2, 2));
@@ -821,7 +850,7 @@ mod tests {
             unsafe { pool.lend(4, &again, &mut host_ok(), LIMITS) },
             Lent::Done
         );
-        end(pool, threads);
+        end(&pool, threads);
     }
 
     fn host_ok() -> TestHost {
@@ -856,7 +885,7 @@ mod tests {
         assert_eq!(pool.cores(), 1);
         let lent = unsafe { pool.lend(2, &job, &mut host, limits) };
         assert_eq!(lent, Lent::Alone(Alone::NotTrusted));
-        end(pool, threads);
+        end(&pool, threads);
     }
 
     #[test]
@@ -894,7 +923,60 @@ mod tests {
         assert!(waited_us >= 30_000);
         assert_eq!(pool.cores(), 1);
         release.store(true, Relaxed);
-        end(pool, threads);
+        end(&pool, threads);
+    }
+
+    /// A core that fails while it has no job: there is no product to notice
+    /// it in. With one worker the job could then be cut for one core only,
+    /// and nothing would ever be said.
+    #[test]
+    fn a_core_that_fails_without_a_job_is_named_at_the_next_one() {
+        for (workers, failing, state) in [
+            (1, 1, State::Faulted),
+            (1, 1, State::Panicked),
+            (3, 2, State::Faulted),
+        ] {
+            let (pool, threads) = start(workers);
+            let mut host = TestHost::new();
+            let ran = AtomicUsize::new(0);
+            let job = |_: usize, _: &Lane<'_>| {
+                ran.fetch_add(1, Relaxed);
+            };
+            // SAFETY (both calls): the test's thread is the first core.
+            assert_eq!(
+                unsafe { pool.lend(workers + 1, &job, &mut host, LIMITS) },
+                Lent::Done
+            );
+            assert_eq!(pool.failed(), None);
+            // What its vectors or its panic path do, between two jobs.
+            pool.state_word(failing).store(state as u32, Release);
+            let failed = Lent::Failed {
+                core: failing,
+                state,
+            };
+            assert_eq!(pool.failed(), Some((failing, state)));
+            // More than one, so the caller comes to `lend`.
+            assert_eq!(pool.cores(), 2);
+            ran.store(0, Relaxed);
+            for parts in 1..=workers + 1 {
+                assert_eq!(unsafe { pool.lend(parts, &job, &mut host, LIMITS) }, failed);
+            }
+            assert_eq!(ran.load(Relaxed), 0, "no part of a job after a failure");
+            // Not hidden by what else ends the sharing.
+            pool.leave_out(failing);
+            host.refused = Some(Reason::TooHot);
+            assert_eq!(pool.cores(), 2);
+            assert_eq!(unsafe { pool.lend(2, &job, &mut host, LIMITS) }, failed);
+            // The others leave; the failed one keeps its state.
+            pool.stop_all();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(pool.cores(), 2, "also when retired");
+            assert_eq!(unsafe { pool.lend(2, &job, &mut host, LIMITS) }, failed);
+            assert_eq!(pool.state(failing), state);
+            assert_eq!(pool.stopped(), (workers, workers));
+        }
     }
 
     #[test]
@@ -904,11 +986,12 @@ mod tests {
         let mut host = TestHost::new();
         let release: &'static AtomicBool =
             std::boxed::Box::leak(std::boxed::Box::new(AtomicBool::new(false)));
+        let faulting = Arc::clone(&pool);
         let job: &'static Job<'static> =
             std::boxed::Box::leak(std::boxed::Box::new(move |part: usize, _: &Lane<'_>| {
                 if part == 2 {
                     // What its vectors do, and then it never comes back.
-                    pool.state_word(2).store(State::Faulted as u32, Release);
+                    faulting.state_word(2).store(State::Faulted as u32, Release);
                     while !release.load(Relaxed) {
                         std::thread::yield_now();
                     }
