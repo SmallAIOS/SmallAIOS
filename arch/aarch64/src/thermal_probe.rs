@@ -24,6 +24,7 @@
 
 use core::arch::asm;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::boot_uefi::dtb_blob;
@@ -318,19 +319,25 @@ unsafe fn show_graphics_outputs(bs: &BootServices) {
         return;
     }
     for i in 0..count {
-        let mut interface: *mut c_void = core::ptr::null_mut();
+        // None is the null pointer, so UEFI can fill this in.
+        let mut interface: Option<NonNull<GraphicsOutput>> = None;
         // SAFETY: UEFI filled `handles` with `count` handles. The buffer is
         // UEFI's memory and disappears with it.
-        let status =
-            unsafe { (bs.handle_protocol)(*handles.add(i), &GRAPHICS_OUTPUT_GUID, &mut interface) };
+        let status = unsafe {
+            (bs.handle_protocol)(
+                *handles.add(i),
+                &GRAPHICS_OUTPUT_GUID,
+                (&raw mut interface).cast(),
+            )
+        };
         uart::puts("[probe] graphics output ");
         uart::put_dec(i as u64);
-        if !status.is_success() || interface.is_null() {
+        let Some(interface) = interface.filter(|_| status.is_success()) else {
             uart::puts(": not available\n");
             continue;
-        }
+        };
         // SAFETY: the interface has this layout (UEFI 2.10 §12.9).
-        let mode = unsafe { (*(interface as *const GraphicsOutput)).mode };
+        let mode = unsafe { interface.as_ref().mode };
         if mode.is_null() || unsafe { (*mode).info }.is_null() {
             uart::puts(": no mode set\n");
             continue;
@@ -447,18 +454,24 @@ unsafe fn ask_bpmp(bs: &BootServices, phandle: Option<u32>) {
         line("BPMP not asked: its node has no phandle");
         return;
     };
-    let mut interface: *mut c_void = core::ptr::null_mut();
-    let status = unsafe { (bs.locate_protocol)(&BPMP_IPC_GUID, core::ptr::null(), &mut interface) };
+    let mut interface: Option<NonNull<BpmpIpc>> = None;
+    let status = unsafe {
+        (bs.locate_protocol)(
+            &BPMP_IPC_GUID,
+            core::ptr::null(),
+            (&raw mut interface).cast(),
+        )
+    };
     #[cfg(not(feature = "tegra234"))]
-    if interface.is_null() {
+    if interface.is_none() {
         line("QEMU TEST: a stand-in answers for the BPMP");
-        interface = (&raw mut fake_bpmp::SERVICE) as *mut c_void;
+        interface = NonNull::new(&raw mut fake_bpmp::SERVICE);
     }
-    if interface.is_null() || !(status.is_success() || cfg!(not(feature = "tegra234"))) {
+    let is_offered = status.is_success() || cfg!(not(feature = "tegra234"));
+    let Some(ipc) = interface.filter(|_| is_offered).map(NonNull::as_ptr) else {
         line("BPMP not asked: UEFI does not offer the service");
         return;
-    }
-    let ipc = interface as *mut BpmpIpc;
+    };
 
     // The answer's first two words, or `None` after printing the error.
     let ask = |what: &str, message: u32, tx: &[u32], rx_words: usize| -> Option<[u32; 2]> {
