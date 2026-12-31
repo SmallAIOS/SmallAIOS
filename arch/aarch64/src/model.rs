@@ -13,39 +13,18 @@
 
 #![cfg(all(feature = "model-files", target_os = "uefi"))]
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
+use smallaios_kernel::model_files::{self, Entry, MANIFEST, MAX_FILES, MAX_MANIFEST};
 
-use smallaios_kernel::model_files::{self, Entry, Sha256, MANIFEST, MAX_FILES, MAX_MANIFEST};
-use smallaios_kernel::sched::timer::read_cntfrq;
-
-use crate::boot_uefi::heap_after_exit;
-use crate::uefi::{
-    BootServices, File, FileInfo, Handle, LoadedImage, SimpleFileSystem, Status, SystemTable,
-    ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, FILE_INFO_GUID, LOADED_IMAGE_GUID, OPEN_READ,
-    SIMPLE_FILE_SYSTEM_GUID,
+use crate::boot_uefi::{heap_after_exit, HEAP_AT_LEAST};
+use crate::uefi::{BootServices, Handle, Status, SystemTable};
+use crate::uefi_files::{
+    milliseconds, put, Bytes, CallError, FileError, Files, Loaded, Opened, Print,
 };
 use crate::{interrupts, uart};
 
-/// One call has no time limit, so none asks for more than this.
-const PIECE: usize = 16 * 1024 * 1024;
-/// UEFI resets the board if this much time passes in one piece.
-const WATCHDOG_SECONDS: usize = 300;
-const PROGRESS_SECONDS: u64 = 5;
-/// Free memory in one region that a model must leave for the heap.
-const HEAP_AT_LEAST: u64 = 256 * 1024 * 1024;
-const PAGE: usize = 4096;
+const TAG: &str = "[model] ";
 
-type Bytes = &'static [u8];
-
-struct Files {
-    files: [(&'static str, Bytes); MAX_FILES],
-    count: usize,
-}
-static mut FILES: Files = Files {
-    files: [("", &[]); MAX_FILES],
-    count: 0,
-};
+static mut FILES: Files = Files::NONE;
 static mut MANIFEST_TEXT: [u8; MAX_MANIFEST + 1] = [0; MAX_MANIFEST + 1];
 
 /// Name and content of every file of the model, all of them checked. Empty if
@@ -54,7 +33,7 @@ pub fn files() -> &'static [(&'static str, Bytes)] {
     // SAFETY: written only by `load`, before anything calls this.
     let all = &raw const FILES;
     let all = unsafe { &*all };
-    &all.files[..all.count]
+    all.all()
 }
 
 /// The owner's prompt, if there is one, and whether it was cut.
@@ -120,207 +99,30 @@ unsafe fn read_prompt(directory: &Opened) {
 enum Failure {
     /// Nothing there, and nothing wrong with that.
     NoModel,
-    Call(&'static str, Status),
+    File(FileError),
     List(&'static str),
-    TooLarge(u64),
-    NoMemory(u64),
     NoHeap,
-    EndsEarly,
-    Damaged,
 }
 
-/// An open file or directory.
-struct Opened(*mut File);
-
-impl Drop for Opened {
-    fn drop(&mut self) {
-        // SAFETY: open, and boot services are running: see `load`.
-        unsafe { ((*self.0).close)(self.0) };
+impl From<FileError> for Failure {
+    fn from(error: FileError) -> Self {
+        Self::File(error)
     }
 }
 
-impl Opened {
-    unsafe fn open(&self, name: &str) -> Result<Self, Status> {
-        let mut wide = [0u16; model_files::MAX_NAME + 1];
-        for (to, from) in wide.iter_mut().zip(name.bytes()) {
-            *to = u16::from(from);
-        }
-        // None is the null pointer, so UEFI can fill this in.
-        let mut found: Option<NonNull<File>> = None;
-        let status = unsafe {
-            ((*self.0).open)(self.0, (&raw mut found).cast(), wide.as_ptr(), OPEN_READ, 0)
-        };
-        match found.filter(|_| status.is_success()) {
-            Some(found) => Ok(Self(found.as_ptr())),
-            None => Err(status),
-        }
-    }
-
-    unsafe fn size(&self) -> Result<u64, Failure> {
-        // The fixed part and the name, which is at most 255 characters.
-        let mut info = [0u64; 80];
-        let mut length = size_of_val(&info);
-        let status = unsafe {
-            ((*self.0).get_info)(
-                self.0,
-                &FILE_INFO_GUID,
-                &mut length,
-                info.as_mut_ptr() as *mut c_void,
-            )
-        };
-        if !status.is_success() || length < size_of::<FileInfo>() {
-            return Err(Failure::Call("asking for the size", status));
-        }
-        Ok(unsafe { (*(info.as_ptr() as *const FileInfo)).file_size })
-    }
-
-    /// Up to `buffer.len()` bytes; fewer only where the file ends.
-    unsafe fn read(&self, buffer: &mut [u8]) -> Result<usize, Failure> {
-        let mut length = buffer.len();
-        let status =
-            unsafe { ((*self.0).read)(self.0, &mut length, buffer.as_mut_ptr() as *mut c_void) };
-        if status.is_success() {
-            Ok(length.min(buffer.len()))
-        } else {
-            Err(Failure::Call("reading", status))
-        }
+impl From<CallError> for Failure {
+    fn from(error: CallError) -> Self {
+        Self::File(error.into())
     }
 }
 
-/// Pages from UEFI. Given back when dropped.
-struct Pages<'a> {
-    services: &'a BootServices,
-    start: u64,
-    count: usize,
-}
-
-impl<'a> Pages<'a> {
-    unsafe fn new(services: &'a BootServices, bytes: u64) -> Result<Self, Failure> {
-        let count = usize::try_from(bytes.div_ceil(PAGE as u64))
-            .map_err(|_| Failure::TooLarge(bytes))?
-            .max(1);
-        let mut start = 0;
-        let status = unsafe {
-            (services.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, count, &mut start)
-        };
-        if !status.is_success() || start == 0 {
-            return Err(Failure::NoMemory(bytes));
-        }
-        Ok(Self {
-            services,
-            start,
-            count,
-        })
-    }
-
-    /// The first `length` bytes.
-    fn bytes(&mut self, length: usize) -> &mut [u8] {
-        assert!(length <= self.count * PAGE);
-        // SAFETY: ours alone, mapped at its own address, and any content is
-        // a valid byte.
-        unsafe { core::slice::from_raw_parts_mut(self.start as *mut u8, length) }
-    }
-}
-
-impl Drop for Pages<'_> {
-    fn drop(&mut self) {
-        // SAFETY: allocated by `new`, and boot services are running.
-        unsafe { (self.services.free_pages)(self.start, self.count) };
-    }
-}
-
-fn milliseconds(ticks: u64) -> u64 {
-    ticks.saturating_mul(1000) / read_cntfrq().max(1)
-}
-
-unsafe fn feed_watchdog(services: &BootServices) {
-    // A firmware without this service has no watchdog to feed.
-    unsafe { (services.set_watchdog_timer)(WATCHDOG_SECONDS, 0, 0, core::ptr::null()) };
-}
-
-/// Read one file and compare its checksum.
-unsafe fn read_checked<'a>(
-    services: &'a BootServices,
-    directory: &Opened,
-    entry: &Entry,
-) -> Result<(Pages<'a>, usize), Failure> {
-    let file = unsafe { directory.open(entry.name) }.map_err(|s| Failure::Call("opening", s))?;
-    let size = unsafe { file.size()? };
-    let length = usize::try_from(size).map_err(|_| Failure::TooLarge(size))?;
-    say(&[&entry.name, &": ", &size, &" bytes\n"]);
-    let mut pages = unsafe { Pages::new(services, size)? };
-    let buffer = pages.bytes(length);
-    let mut hash = Sha256::new();
-    let (mut reading, mut hashing, mut done) = (0, 0, 0);
-    let mut told = interrupts::vcounter();
-    while done < length {
-        unsafe { feed_watchdog(services) };
-        let end = length.min(done + PIECE);
-        let start = interrupts::vcounter();
-        let got = unsafe { file.read(&mut buffer[done..end])? };
-        let between = interrupts::vcounter();
-        if got == 0 {
-            return Err(Failure::EndsEarly);
-        }
-        hash.update(&buffer[done..done + got]);
-        let now = interrupts::vcounter();
-        reading += between.wrapping_sub(start);
-        hashing += now.wrapping_sub(between);
-        done += got;
-        if now.wrapping_sub(told) >= PROGRESS_SECONDS * read_cntfrq() && done < length {
-            told = now;
-            say(&[
-                &"  ",
-                &(done as u64 >> 20),
-                &" of ",
-                &(size >> 20),
-                &" MiB\n",
-            ]);
-        }
-    }
-    if hash.finalize() != entry.sha256 {
-        return Err(Failure::Damaged);
-    }
-    say(&[
-        &"  read in ",
-        &milliseconds(reading),
-        &" ms, checksum right, computed in ",
-        &milliseconds(hashing),
-        &" ms, at 0x",
-    ]);
-    uart::put_hex(pages.start);
-    uart::puts("\n");
-    Ok((pages, length))
-}
-
-/// Where the kernel itself was started from.
+/// The directory with the model.
 unsafe fn open_directory(services: &BootServices, image: Handle) -> Result<Opened, Failure> {
-    let protocol = |handle, guid, what| {
-        let mut found: Option<NonNull<c_void>> = None;
-        let status = unsafe { (services.handle_protocol)(handle, guid, (&raw mut found).cast()) };
-        found
-            .filter(|_| status.is_success())
-            .ok_or(Failure::Call(what, status))
-    };
-    let loaded = protocol(image, &LOADED_IMAGE_GUID, "asking where we started from")?;
-    let device = unsafe { loaded.cast::<LoadedImage>().as_ref().device_handle };
-    let volume = protocol(
-        device,
-        &SIMPLE_FILE_SYSTEM_GUID,
-        "looking for a file system",
-    )?
-    .cast::<SimpleFileSystem>()
-    .as_ptr();
-    let mut root: Option<NonNull<File>> = None;
-    let status = unsafe { ((*volume).open_volume)(volume, (&raw mut root).cast()) };
-    let Some(root) = root.filter(|_| status.is_success()) else {
-        return Err(Failure::Call("opening the volume", status));
-    };
-    unsafe { Opened(root.as_ptr()).open("model") }.map_err(|status| {
+    unsafe { Opened::root(services, image)?.open("model") }.map_err(|status| {
         if status == Status::NOT_FOUND {
             Failure::NoModel
         } else {
-            Failure::Call("opening the directory", status)
+            ("opening the directory", status).into()
         }
     })
 }
@@ -336,12 +138,12 @@ unsafe fn load_files(
     let services = unsafe { &*(*system_table).boot_services };
     let directory = unsafe { open_directory(services, image)? };
     *current = MANIFEST;
-    let list = unsafe { directory.open(MANIFEST) }.map_err(|s| Failure::Call("opening", s))?;
+    let list = unsafe { directory.open(MANIFEST) }.map_err(|s| ("opening", s))?;
     // SAFETY: used only here, once; shared from here on.
     let text = &raw mut MANIFEST_TEXT;
     let length = unsafe { list.read(&mut *text)? };
     if length > MAX_MANIFEST {
-        return Err(Failure::TooLarge(length as u64));
+        return Err(FileError::TooLarge(length as u64).into());
     }
     let text: &'static [u8] = unsafe { &(&*text)[..length] };
     let mut entries = [Entry {
@@ -350,31 +152,15 @@ unsafe fn load_files(
     }; MAX_FILES];
     let count = model_files::parse(text, &mut entries).map_err(Failure::List)?;
 
-    // Dropped, and so given back, if any file fails.
-    let mut loaded: [Option<(Pages, usize)>; MAX_FILES] = [const { None }; MAX_FILES];
-    let mut total = 0;
-    for (entry, slot) in entries[..count].iter().zip(&mut loaded) {
-        *current = entry.name;
-        let (pages, length) = unsafe { read_checked(services, &directory, entry)? };
-        total += length as u64;
-        *slot = Some((pages, length));
-    }
-    *current = "";
+    // Dropped, and so given back, if anything fails.
+    let wanted = entries[..count].iter().map(|entry| (*entry, None));
+    let loaded = unsafe { Loaded::read(services, &directory, wanted, TAG, current)? };
+    let total = loaded.total;
     if unsafe { heap_after_exit(system_table) } < HEAP_AT_LEAST {
         return Err(Failure::NoHeap);
     }
     // SAFETY: nothing reads it yet.
-    let all = &raw mut FILES;
-    let all = unsafe { &mut *all };
-    for (i, slot) in loaded.iter_mut().enumerate() {
-        if let Some((pages, length)) = slot.take() {
-            // SAFETY: never given back, and never written again.
-            let content = unsafe { core::slice::from_raw_parts(pages.start as *const u8, length) };
-            core::mem::forget(pages);
-            all.files[i] = (entries[i].name, content);
-        }
-    }
-    all.count = count;
+    unsafe { FILES = loaded.keep() };
     #[cfg(feature = "llm")]
     unsafe {
         read_prompt(&directory)
@@ -420,45 +206,18 @@ pub unsafe fn load(image: Handle, system_table: *const SystemTable) {
     }
     match failure {
         Failure::NoModel => {}
-        Failure::Call(what, status) => {
-            put(&[&what, &" failed, status=0x"]);
-            uart::put_hex(status.0 as u64);
-        }
+        Failure::File(error) => error.print(),
         Failure::List(why) => uart::puts(why),
-        Failure::TooLarge(size) => put(&[&"too large, ", &size, &" bytes"]),
-        Failure::NoMemory(size) => put(&[&"UEFI has no room for ", &size, &" bytes"]),
         Failure::NoHeap => put(&[
             &"it leaves less than ",
             &(HEAP_AT_LEAST >> 20),
             &" MiB for the heap",
         ]),
-        Failure::EndsEarly => uart::puts("ends before its stated size"),
-        Failure::Damaged => uart::puts("damaged, the checksum differs"),
     }
     uart::puts("; boot goes on without a model\n");
 }
 
-trait Print {
-    fn print(&self);
-}
-impl Print for &str {
-    fn print(&self) {
-        uart::puts(self);
-    }
-}
-impl Print for u64 {
-    fn print(&self) {
-        uart::put_dec(*self);
-    }
-}
-
-fn put(parts: &[&dyn Print]) {
-    for part in parts {
-        part.print();
-    }
-}
-
 fn say(parts: &[&dyn Print]) {
-    uart::puts("[model] ");
+    uart::puts(TAG);
     put(parts);
 }

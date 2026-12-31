@@ -1,7 +1,8 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! How fast an answer was, from measured times.
+//! How fast an answer was, from measured times, and how near another one's
+//! logits are.
 
 use core::fmt;
 
@@ -53,6 +54,68 @@ impl Speed {
         let hundredths =
             (u128::from(tokens) * u128::from(self.ticks_per_second)).saturating_mul(100);
         u64::try_from((hundredths + ticks / 2) / ticks).ok()
+    }
+}
+
+/// Two back ends with the same weights should not differ by more in any logit of
+/// Granite 4.0 350M. Its usual answer came to 0.00008 at most, and one product
+/// of zeros in the prompt to 0.0028 at least.
+pub const USUAL_DISTANCE: f32 = 0.001;
+
+/// The largest distance of two numbers at the same place. Infinite if they cannot
+/// be compared: different lengths, or one that is no number.
+pub fn farthest(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    a.iter().zip(b).fold(0.0, |most, (a, b)| {
+        let off = (a - b).abs();
+        if off.is_nan() {
+            f32::INFINITY
+        } else {
+            most.max(off)
+        }
+    })
+}
+
+/// Where two runs of the same computation differ.
+#[derive(Debug, Clone, Copy)]
+pub struct Unlike {
+    /// How many numbers, and the first of them.
+    pub count: usize,
+    pub first: usize,
+    /// Its value in each run. None: that run has fewer numbers.
+    pub values: [Option<f32>; 2],
+}
+
+/// Compares every bit: 0 is not -0 here, and a number that is none is equal to
+/// itself. `None` if all are equal.
+pub fn unlike(a: &[f32], b: &[f32]) -> Option<Unlike> {
+    let bits = |at: usize| [a, b].map(|all| all.get(at).map(|x| x.to_bits()));
+    let mut others = (0..a.len().max(b.len())).filter(|&at| bits(at)[0] != bits(at)[1]);
+    let first = others.next()?;
+    Some(Unlike {
+        count: 1 + others.count(),
+        first,
+        values: bits(first).map(|x| x.map(f32::from_bits)),
+    })
+}
+
+impl fmt::Display for Unlike {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} have other bits, first number {}: ",
+            self.count, self.first
+        )?;
+        for (value, before) in self.values.into_iter().zip(["", " and then "]) {
+            f.write_str(before)?;
+            match value {
+                Some(x) => write!(f, "{:#010x} ({x:e})", x.to_bits())?,
+                None => f.write_str("nothing")?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -109,6 +172,41 @@ mod tests {
         let most = "x".repeat(Foreign::MOST);
         assert_eq!(show(&most), most);
         assert_eq!(show(&(most.clone() + "y")), most + "...");
+    }
+
+    #[test]
+    fn what_cannot_be_compared_is_far_away() {
+        assert_eq!(farthest(&[1.0, -2.0, 3.0], &[1.0, 2.0, 3.5]), 4.0);
+        assert_eq!(farthest(&[], &[]), 0.0);
+        for (a, b) in [
+            (&[1.0, f32::NAN, 1.0][..], &[1.0, 1.0, 1.0][..]),
+            (&[f32::INFINITY, 1.0], &[f32::INFINITY, 1.0]),
+            (&[1.0, 2.0], &[1.0]),
+            (&[], &[1.0]),
+        ] {
+            assert_eq!(farthest(a, b), f32::INFINITY, "{a:?} {b:?}");
+            assert_eq!(farthest(b, a), f32::INFINITY, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn every_other_bit_is_found() {
+        assert!(unlike(&[], &[]).is_none());
+        assert!(unlike(&[1.0, f32::NAN], &[1.0, f32::NAN]).is_none());
+        let found = |a: &[f32], b: &[f32]| unlike(a, b).unwrap().to_string();
+        assert_eq!(
+            found(&[1.0, 1.0, 2.0], &[1.0, 1f32.next_up(), 3.0]),
+            "2 have other bits, first number 1: 0x3f800000 (1e0) and then 0x3f800001 \
+             (1.0000001e0)"
+        );
+        assert_eq!(
+            found(&[0.0], &[-0.0]),
+            "1 have other bits, first number 0: 0x00000000 (0e0) and then 0x80000000 (-0e0)"
+        );
+        assert_eq!(
+            found(&[1.0], &[1.0, 2.0]),
+            "1 have other bits, first number 1: nothing and then 0x40000000 (2e0)"
+        );
     }
 
     #[test]

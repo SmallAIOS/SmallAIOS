@@ -341,22 +341,22 @@ mod tests {
 
     #[test]
     fn markdown_contains_verdict_and_breakdown() {
-        // Bernoulli is Phase 2 generative, not yet in develop registry.
-        let inv = Inventory::from_roadmap_str("| Bernoulli | Planned-P2 | x |");
-        let m = model_with_ops(&["MatMul", "Bernoulli"]);
+        // An invented name: the runtime registry can never take it over.
+        let inv = Inventory::from_roadmap_str("| TestOnlyP2Op | Planned-P2 | x |");
+        let m = model_with_ops(&["MatMul", "TestOnlyP2Op"]);
         let report = walk_model(&m, "m.onnx", &inv).unwrap();
         let md = report.to_markdown(false);
         assert!(md.contains("# ONNX Coverage Report"));
         assert!(md.contains("MatMul"));
-        assert!(md.contains("Bernoulli"));
+        assert!(md.contains("TestOnlyP2Op"));
         assert!(md.contains("Phase 2"));
     }
 
     #[cfg(feature = "json")]
     #[test]
     fn json_round_trip_contains_verdict_tag() {
-        let inv = Inventory::from_roadmap_str("| Bernoulli | Planned-P2 | x |");
-        let m = model_with_ops(&["MatMul", "Bernoulli"]);
+        let inv = Inventory::from_roadmap_str("| TestOnlyP2Op | Planned-P2 | x |");
+        let m = model_with_ops(&["MatMul", "TestOnlyP2Op"]);
         let report = walk_model(&m, "m.onnx", &inv).unwrap();
         let json = report.to_json();
         assert!(json.contains("\"verdict\""));
@@ -366,9 +366,10 @@ mod tests {
     #[test]
     fn status_counts_verdict_precedence() {
         // P3 beats P2; unrecognized beats everything.
-        let inv =
-            Inventory::from_roadmap_str("| Bernoulli | Planned-P2 | |\n| STFT | Planned-P3 | |");
-        let m = model_with_ops(&["MatMul", "Bernoulli", "STFT"]);
+        let inv = Inventory::from_roadmap_str(
+            "| TestOnlyP2Op | Planned-P2 | |\n| TestOnlyP3Op | Planned-P3 | |",
+        );
+        let m = model_with_ops(&["MatMul", "TestOnlyP2Op", "TestOnlyP3Op"]);
         let r = walk_model(&m, "m.onnx", &inv).unwrap();
         assert_eq!(r.verdict, Verdict::LoadableAfterPhase3);
         assert_eq!(r.counts.planned_p2, 1);
