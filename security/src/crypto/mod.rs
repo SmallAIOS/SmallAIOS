@@ -7,9 +7,10 @@
 //! - SHA-3-256 and SHAKE256 (FIPS 202)
 //! - Blake2b (RFC 7693) — backend for Argon2id's variable-length hash
 //! - AES-256-GCM (FIPS 197 + SP 800-38D)
-//! - CSPRNG (SHAKE256-based, seeded from RDRAND/RNDR)
-//! - ML-KEM-768 (FIPS 203) — key encapsulation
-//! - ML-DSA-65 (FIPS 204) — digital signatures
+//! - CSPRNG (SHAKE256-based; see `csprng` for its sources)
+//! - ML-KEM-768 — key encapsulation; meant to follow FIPS 203, but fails the
+//!   NIST vectors until `pqc-fips-conformance-v1`
+//! - ML-DSA-65 — digital signatures; the same for FIPS 204
 //! - ECDSA-P256/SHA-256 signature verification (X9.62, verify-only)
 //! - Hybrid modes (classical + PQC)
 //! - Constant-time utilities

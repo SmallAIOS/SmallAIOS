@@ -5,7 +5,8 @@
 //!
 //! This module provides the infrastructure for verifying the authenticity
 //! and integrity of ONNX models before they are loaded for inference.
-//! Every model loaded by SmallAIOS MUST have a valid signature.
+//! **No model loader calls it yet**: the runtime refuses a model that carries
+//! a signature and reports every other one as "not verified".
 //!
 //! # Signature Format
 //!
@@ -25,8 +26,7 @@
 //!
 //! # Trust Model
 //!
-//! Public keys are provisioned at build time or via secure boot.
-//! The set of trusted signing keys is immutable at runtime.
+//! The caller provides the trusted keys. No build contains any today.
 //!
 //! # Implementation
 //!

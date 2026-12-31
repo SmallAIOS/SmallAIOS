@@ -12,7 +12,7 @@
 //! `Config`.
 //!
 //! `mgmt` also owns the in-kernel audit ring with its SHA-3-256 hash
-//! chain and optional ML-DSA-65 signed checkpoints (per
+//! chain; signed checkpoints are refused until a signer exists (per
 //! `management-login-v1` Q24) — that submodule is filled by Phase 10.
 //!
 //! ## Layer
@@ -73,8 +73,8 @@ pub mod loader_toml;
 pub mod surface_zenoh;
 
 /// In-kernel audit ring with SHA-3-256 hash chain, hybrid rotation,
-/// rate-limited denial audit, and optional ML-DSA-65 signed
-/// checkpoints. Phase 10 of `management-login-v1`.
+/// and rate-limited denial audit. Signed checkpoints are refused: no
+/// signer exists. Phase 10 of `management-login-v1`.
 pub mod audit;
 
 // ─── Re-exports ──────────────────────────────────────────────────────────────

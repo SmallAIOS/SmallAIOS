@@ -1,13 +1,12 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! CI integration test stubs for supply chain tooling.
+//! Result types for supply chain checks in CI.
 //!
-//! Provides test infrastructure for verifying:
-//! - SBOM generation produces valid CycloneDX
-//! - cargo-audit runs clean (no CVSS >= 7.0)
-//! - Build attestation signature is verifiable
-//! - Reproducible builds produce identical hashes
+//! The categories name the checks that a CI job should make: a valid CycloneDX
+//! SBOM, a clean cargo-audit run, a valid signature of the build record, and
+//! equal hashes of two builds. None of them is connected here; the stand-ins
+//! below exist only in the tests.
 
 /// CI test categories for supply chain verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

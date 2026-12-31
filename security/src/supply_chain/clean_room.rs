@@ -147,7 +147,9 @@ impl Default for CleanRoomRegistry {
 
 /// Well-known SmallAIOS clean-room attestation entries.
 ///
-/// These represent the major modules and their development provenance.
+/// These represent the major modules and their development provenance: the
+/// document that the code was written from. An entry does not say that the
+/// code passes the tests of that document; ML-KEM and ML-DSA do not yet.
 pub const KNOWN_ATTESTATIONS: &[(&str, &str, &str)] = &[
     ("smallaios-security", "crypto::sha3", "FIPS 202"),
     (
