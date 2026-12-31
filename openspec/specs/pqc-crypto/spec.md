@@ -6,8 +6,8 @@ Defines the cryptographic primitives of SmallAIOS: ML-KEM-768 and ML-DSA-65,
 their hybrids with X25519 and Ed25519, AES-256-GCM, the random number
 generator, and their use for TLS and model signatures. The primitives are
 implemented in portable software; hardware AES, automatic reseeding and the
-model signature check are not. ML-KEM-768 and ML-DSA-65 do not follow FIPS 203
-and FIPS 204 yet: they fail the NIST vectors and work only with themselves.
+model signature check are not. ML-KEM-768 and ML-DSA-65 pass the official NIST
+and Wycheproof vectors. They are not FIPS validated and are below CNSA 2.0.
 
 ## Requirements
 ### Requirement: ML-KEM-768 Key Encapsulation

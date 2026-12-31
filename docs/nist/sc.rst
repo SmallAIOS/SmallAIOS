@@ -16,7 +16,7 @@ System and Communications Protection (SC)
    :implements: tls-client/src/handshake/key_schedule.rs, security/src/crypto/key_manager.rs
 
    The TLS client agrees on keys with X25519, or with X25519 and ML-KEM-768 when
-   ``require_pqc`` is set (only with our own test server today, see SC-13), and derives session keys with HKDF. The key manager
+   ``require_pqc`` is set, and derives session keys with HKDF. The key manager
    (rotation, zeroization) is library only.
 
 .. nist_control:: SC-13
@@ -35,11 +35,10 @@ System and Communications Protection (SC)
    - **CSPRNG**: SHAKE256-based, not a NIST design. Containers seed it from the
      operating system; no kernel seeds it
 
-   ML-KEM-768 and ML-DSA-65 do not follow FIPS 203 and FIPS 204 yet: they fail the
-   NIST vectors and work only with themselves. The change ``pqc-fips-conformance-v1``
-   repairs this. Ed25519, SHAKE256 and RSA-PSS have no official vectors in the
-   repository yet. ML-KEM-768 and ML-DSA-65 are also below CNSA 2.0; the change
-   ``pqc-cnsa2-migration-v1`` plans larger parameter sets. Nothing is FIPS validated.
+   The primitives replay official vectors in CI; ``docs/crypto-validation.md``
+   lists them and the gaps. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; the
+   change ``pqc-cnsa2-migration-v1`` plans larger parameter sets. Nothing is FIPS
+   validated.
 
 .. nist_control:: SC-23
    :title: Session Authenticity

@@ -20,9 +20,9 @@ pub enum ApprovedAlgorithm {
     Shake256 = 1,
     /// AES-256-GCM authenticated encryption (FIPS 197 + SP 800-38D).
     Aes256Gcm = 2,
-    /// ML-KEM-768 key encapsulation (FIPS 203 is the goal).
+    /// ML-KEM-768 key encapsulation (FIPS 203).
     MlKem768 = 3,
-    /// ML-DSA-65 digital signature (FIPS 204 is the goal).
+    /// ML-DSA-65 digital signature (FIPS 204).
     MlDsa65 = 4,
     /// HKDF-SHA3-256 key derivation (SP 800-56C). The crate has HKDF with
     /// SHA-2 only.
@@ -69,12 +69,14 @@ impl ApprovedAlgorithm {
 
     /// Whether this crate implements the algorithm as its standard defines it.
     ///
-    /// ML-KEM-768 and ML-DSA-65 fail the NIST vectors. They become `true` with
-    /// `pqc-fips-conformance-v1`.
+    /// `true` needs a replay of the official vectors (`crypto::kat`,
+    /// `docs/crypto-validation.md`). It says nothing about FIPS validation.
     pub fn is_implemented(&self) -> bool {
         match self {
-            Self::Sha3_256 | Self::Shake256 | Self::Aes256Gcm => true,
-            Self::MlKem768 | Self::MlDsa65 | Self::HkdfSha3 => false,
+            Self::Sha3_256 | Self::Shake256 | Self::Aes256Gcm | Self::MlKem768 | Self::MlDsa65 => {
+                true
+            }
+            Self::HkdfSha3 => false,
         }
     }
 
@@ -216,8 +218,8 @@ mod tests {
     #[test]
     fn implementation_status_count() {
         let (implemented, missing) = implementation_status();
-        assert_eq!(implemented, 3); // SHA-3-256, SHAKE256, AES-256-GCM
-        assert_eq!(missing, 3); // ML-KEM, ML-DSA, HKDF-SHA3
+        assert_eq!(implemented, 5);
+        assert_eq!(missing, 1); // HKDF-SHA3
         assert_eq!(implemented + missing, ALL_APPROVED.len());
     }
 

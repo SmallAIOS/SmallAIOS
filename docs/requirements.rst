@@ -626,8 +626,7 @@ Implementation Traceability — Scheduler, ONNX, Security
    :links: REQ_030
 
    Key generation, encapsulation, decapsulation and a hybrid mode with X25519.
-   Does not meet REQ_030 yet: it fails the NIST vectors for FIPS 203. The change
-   ``pqc-fips-conformance-v1`` repairs this.
+   Replays the NIST and Wycheproof vectors for FIPS 203 (``crypto/kat/ml_kem.rs``).
 
 .. impl:: security/src/capability/
    :id: IMPL_031

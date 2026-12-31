@@ -1,9 +1,8 @@
 # TLS Client — Operator Setup Guide
 
 `tls-client` is SmallAIOS's clean-room TLS 1.3 client: `#![no_std]`
-core, zero C dependencies. Most primitives replay official
-vectors; Ed25519 and RSA-PSS do not yet, and ML-KEM-768 fails them (see
-`docs/crypto-validation.md`). The audit
+core, zero C dependencies. Its primitives replay official
+vectors (see `docs/crypto-validation.md`). The audit
 exporter uses it for the immudb connection; this guide covers the
 operator-facing knobs. Design decisions live in
 `openspec/changes/tls-tcp-client-v1/design.md`.
@@ -14,7 +13,7 @@ operator-facing knobs. Design decisions live in
 |---|---|
 | TLS 1.3 only | TLS 1.2 and below, anywhere in the handshake |
 | `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` | `TLS_AES_128_GCM_SHA256` (design D2) |
-| X25519; hybrid X25519+ML-KEM-768 with our own test server only (see `require_pqc`) | Other groups, HelloRetryRequest |
+| X25519; hybrid `X25519MLKEM768` (see `require_pqc`) | Other groups, HelloRetryRequest |
 | Ed25519, ECDSA-P256, RSA-PSS certificate signatures | RSA PKCS#1 v1.5, SHA-1-signed certs |
 | X.509 v3 with SAN | v1/v2 certs, missing SAN on the leaf |
 
@@ -94,9 +93,9 @@ server_pubkey_fingerprint = "<64 hex chars — SHA-256 of anchor DER>"
 trust_store_path = "/data/audit_export/anchors.pem"
 ```
 
-- **Leave `require_pqc` off today.** Our ML-KEM-768 does not follow
-  FIPS 203 yet, so a hybrid handshake with any other TLS server fails.
-  The change `pqc-fips-conformance-v1` repairs this.
+- **Set `require_pqc = true` only if your server supports
+  `X25519MLKEM768`** (for example OpenSSL from 3.5, Go from 1.24).
+  Tested with both; CI runs `scripts/tls_interop.sh` with Go.
 - `require_pqc = true` offers hybrid X25519+ML-KEM-768 **first**
   and hard-fails (`PqcDowngrade`) if the server picks a classical
   group. With it on, a
@@ -169,4 +168,4 @@ retried".
 - `docs/verifiable-audit-log.md` — the exporter this client ships
   with, including the TLS prerequisites checklist.
 - `docs/crypto-validation.md` — which primitives underneath are
-  validated against official vectors, and which are not yet.
+  validated against official vectors, and which gaps remain.

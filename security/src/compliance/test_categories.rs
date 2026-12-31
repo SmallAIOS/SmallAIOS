@@ -148,13 +148,13 @@ pub const SECURITY_TEST_REQUIREMENTS: &[SecurityTestRequirement] = &[
     SecurityTestRequirement {
         category: SecurityTestCategory::CryptoValidation,
         target: "crypto-ml-kem",
-        description: "ML-KEM-768 NIST test vectors (fail until pqc-fips-conformance-v1)",
+        description: "ML-KEM-768 NIST test vectors",
         mcdc_required: true,
     },
     SecurityTestRequirement {
         category: SecurityTestCategory::CryptoValidation,
         target: "crypto-ml-dsa",
-        description: "ML-DSA-65 NIST test vectors (fail until pqc-fips-conformance-v1)",
+        description: "ML-DSA-65 NIST test vectors",
         mcdc_required: true,
     },
     // Timing side-channel tests

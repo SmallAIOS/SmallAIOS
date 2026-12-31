@@ -16,10 +16,9 @@
 >   in front of it.
 > - QUIC, DDS security and TLS in the `ipc` crate have **no cryptography** and
 >   return an error. No program uses them.
-> - ML-KEM-768 and ML-DSA-65 **do not follow FIPS 203 and FIPS 204 yet**: they
->   fail the NIST vectors and work only with themselves. The change
->   `pqc-fips-conformance-v1` repairs this. They are also below the CNSA 2.0
->   parameter sets (ML-KEM-1024, ML-DSA-87), which `pqc-cnsa2-migration-v1` plans.
+> - ML-KEM-768 and ML-DSA-65 pass the official NIST vectors but are **not FIPS
+>   validated and below the CNSA 2.0 parameter sets** (ML-KEM-1024, ML-DSA-87),
+>   which `pqc-cnsa2-migration-v1` plans.
 > - The role check of the kernel syscalls is **off**. Only the three calls for the
 >   role Root are refused, because no session can prove a role yet.
 > - No bare-metal kernel starts networking, tasks or the security subsystem yet.
@@ -218,7 +217,7 @@ enforced in the kernel syscalls only; the container does not use it.
 | SC-7 | Boundary Protection | Library only | Trust boundary definitions exist as a table. The container has no packet filter of its own; use the network rules of the host | `security/src/boundary/trust_boundaries.rs`, `net/src/firewall.rs` |
 | SC-8 | Transmission Confidentiality and Integrity | Partial | Works: outbound audit export over TLS 1.3 (feature `audit-export`). **Not protected:** all inbound traffic, which is plain HTTP. The QUIC code has no cryptography and refuses to connect | `tls-client/`, `container/src/server.rs`, `net/src/quic/tls.rs` |
 | SC-12 | Cryptographic Key Establishment and Management | Partial | TLS session keys of the audit export are derived with HKDF. The key manager for generation, rotation and zeroization is library only | `tls-client/src/handshake/key_schedule.rs`, `security/src/crypto/key_manager.rs` |
-| SC-13 | Cryptographic Protection | Partial | SHA-2, SHA-3-256, AES-256-GCM, X25519, ECDSA-P256 and others replay official vectors. Ed25519, SHAKE256 and RSA-PSS do not yet. ML-KEM-768 and ML-DSA-65 fail the NIST vectors and work only with themselves (`pqc-fips-conformance-v1`), and are below CNSA 2.0. Containers seed the random generator from the operating system. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md`, `docs/crypto-inventory.md` |
+| SC-13 | Cryptographic Protection | Partial | The primitives replay official vectors in CI, some only a few, HKDF-SHA-384 none (`docs/crypto-validation.md`). ML-KEM-768 and ML-DSA-65 are below CNSA 2.0. Containers seed the random generator from the operating system. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md`, `docs/crypto-inventory.md` |
 | SC-23 | Session Authenticity | Partial | Only the outbound audit export: the server is authenticated by certificate and pin, SmallAIOS by a bearer token. Inbound sessions are plain HTTP. No mutual TLS | `tls-client/`, `container/src/server.rs` |
 | SC-28 | Protection of Information at Rest | Planned | Model weights and configuration encryption at rest | — |
 
@@ -290,7 +289,7 @@ enforced in the kernel syscalls only; the container does not use it.
 
 | ID | Control | Weakness | Remediation | Responsible | Target Date | Risk | Status |
 |----|---------|----------|-------------|-------------|-------------|------|--------|
-| 1 | SC-13 | ML-KEM-768 and ML-DSA-65 fail the NIST vectors and are below CNSA 2.0; Ed25519, SHAKE256 and RSA-PSS are not checked against official vectors in the repository | Repair the two and replay the NIST ACVP and RFC 8032 vectors (`pqc-fips-conformance-v1`); replay NIST CAVP for RSA-PSS; larger parameter sets (`pqc-cnsa2-migration-v1`) | Security Lead | Q3 2026 (missed) | High | In Progress |
+| 1 | SC-13 | ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; SHA-2, AES-256-GCM and ChaCha20-Poly1305 replay only a few official vectors | Done: ML-KEM and ML-DSA repaired, official vectors for them, Ed25519, SHAKE256 and RSA-PSS (`pqc-fips-conformance-v1`). Open: larger parameter sets and more vectors (`pqc-cnsa2-migration-v1`) | Security Lead | Q3 2026 (missed) | High | In Progress |
 | 2 | SC-28 | No encryption at rest for model weights | Implement AES-256-GCM encryption for stored model files | Security Lead | Q4 2026 | Medium | Not Started |
 | 3 | CA-8 | No formal penetration testing completed | Execute pen test program per defined test categories | Security Lead | Q3 2026 | Medium | Not Started |
 | 4 | CP-4 | Quarterly recovery testing not yet executed | Execute first quarterly test cycle | Ops Lead | Q2 2026 | Low | Not Started |

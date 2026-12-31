@@ -5,12 +5,11 @@
 //!
 //! Defense-in-depth security with:
 //! - Capability-based access control (no ambient authority)
-//! - Post-quantum cryptography. **It does not follow FIPS 203 and FIPS 204
-//!   yet**: it fails the NIST vectors and works only with itself (repair:
-//!   `pqc-fips-conformance-v1`). It is also below the CNSA 2.0 parameter sets
+//! - Post-quantum cryptography. It passes the official vectors for FIPS 203 and
+//!   FIPS 204, is not FIPS validated, and is below the CNSA 2.0 parameter sets
 //!   (ML-KEM-1024, ML-DSA-87):
-//!   - ML-KEM-768 (Kyber) for key encapsulation
-//!   - ML-DSA-65 (Dilithium) for digital signatures
+//!   - ML-KEM-768 for key encapsulation
+//!   - ML-DSA-65 for digital signatures
 //!   - Hybrid mode: classical + PQC combined
 //! - AES-256-GCM symmetric encryption (portable software)
 //! - SHA-3 / SHAKE256 hashing

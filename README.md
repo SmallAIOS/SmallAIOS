@@ -40,7 +40,7 @@ A script takes these numbers from the source and CI compares them
   operator accepts every data type. The [coverage roadmap](docs/onnx-coverage-roadmap.md) lists what is missing.
 - **<!--count:syscalls-->73<!--/count--> syscall numbers.** Some handlers still only return "not supported", among them all
   that load or run a model and all for messages between tasks.
-- **At least <!--count:test-floor-->5,000<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
+- **At least <!--count:test-floor-->7,200<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
   groups test optional features. A CI job also fails below <!--count:coverage-floor-->93<!--/count-->% line coverage; it does not block a merge.
 - **<!--count:workspace-members-->28<!--/count--> workspace members:** <!--count:product-crates-->26<!--/count--> SmallAIOS crates and <!--count:tool-crates-->2<!--/count--> developer tools.
 - **<!--count:tla-models-->23<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
@@ -58,10 +58,10 @@ SmallAIOS is a prototype. Before you deploy it, know what is **not** protected t
   Put a proxy that ends TLS and checks clients in front of it.
 - **QUIC and HTTP/3 have no cryptography.** The code in `net/src/quic/` handles the framing only and
   refuses every connection. The same holds for DDS security and for TLS in `ipc`: they return an error.
-- **ML-KEM-768 and ML-DSA-65 do not follow their standards yet** (FIPS 203 and FIPS 204). They fail the
-  test vectors of NIST and work only with themselves. The change `pqc-fips-conformance-v1` repairs this.
-  They are also below the parameter sets of CNSA 2.0 (ML-KEM-1024, ML-DSA-87); the change
-  `pqc-cnsa2-migration-v1` plans the larger ones.
+- **The post-quantum algorithms are below CNSA 2.0 and not FIPS validated.** ML-KEM-768 and ML-DSA-65 pass
+  the official vectors of NIST (ACVP) and Wycheproof since 2026-12-30; keys and signatures made before that are
+  invalid. CNSA 2.0 asks for ML-KEM-1024 and ML-DSA-87, which `pqc-cnsa2-migration-v1` plans. ML-KEM-768 is used
+  only by the outbound TLS client, and only when you switch it on. No program uses ML-DSA-65.
 - **No model is verified.** The container cannot check a model signature. It refuses a model that carries
   one, loads a model without one, and reports it as "not verified" in the log and under `/v1/models`.
 
@@ -179,7 +179,7 @@ See:
 The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on every push to `develop` and `main`:
 
 - Format check (`cargo fmt`) and Clippy lint
-- Unit tests: the default group (at least <!--count:test-floor-->5,000<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
+- Unit tests: the default group (at least <!--count:test-floor-->7,200<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
 - QEMU boot test for AArch64. A RISC-V job exists, but in the run of 2026-12-28 QEMU did not start and the job still passed
 - TLA+ and SPIN models

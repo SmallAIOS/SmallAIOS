@@ -13,9 +13,9 @@ This is phase 0B of the plan in `pqc-cnsa2-migration-v1`. It was split off so th
 - ML-KEM-768 and ML-DSA-65 follow FIPS 203 and FIPS 204, including the checks of keys, ciphertext lengths and hints.
 - **BREAKING**: every existing ML-KEM and ML-DSA key, ciphertext and signature becomes invalid. The sizes stay the same.
 - **BREAKING**: signing and verifying take a context string, as FIPS 204 defines it.
-- NIST ACVP and Wycheproof vectors run in the required Unit Tests job, for these two and for Ed25519, X25519, SHA-3 and SHAKE.
+- NIST ACVP and Wycheproof vectors run in the required Unit Tests job, for these two and for Ed25519, X25519, RSA-PSS, SHA-3 and SHAKE.
 - ML-KEM no longer divides secret values, and CI checks the release assembly for this.
-- Independent Rust implementations act as test oracles in the separate `fuzz` workspace. They never reach a product.
+- Independent Rust implementations act as test oracles in the separate workspace `fuzz/oracles`. They never reach a product.
 - The TLS client completes a hybrid handshake with an independent server in CI.
 
 **Not part of this change**
@@ -37,7 +37,7 @@ None.
 ## Impact
 
 - **Code:** `security/src/crypto/{ml_kem,ml_dsa,sha3,hybrid,verify}.rs`; callers and tests in `fs`, `mgmt` and `tls-client`; `fuzz`; `ci/test-matrix.toml`; `ci.yml`.
-- **Corpora:** NIST ACVP for ML-KEM-768, ML-DSA-65, SHAKE128/256 and SHA3-256/512; Wycheproof for ML-KEM-768, ML-DSA-65, Ed25519 and X25519; RFC 8032 for Ed25519.
-- **Dependencies:** none in production. New test-only crates in the separate `fuzz` workspace.
-- **Repository size:** the raw vector files are about 47 MB for all parameter sets; only the parts we use are checked in, in compact form.
+- **Corpora:** NIST ACVP for ML-KEM-768, ML-DSA-65, SHAKE128/256 and SHA3-256/512; Wycheproof for ML-KEM-768, ML-DSA-65, Ed25519, X25519 and RSA-PSS; RFC 8032 for Ed25519.
+- **Dependencies:** none in production. New test-only crates in the separate workspace `fuzz/oracles`.
+- **Repository size:** the raw vector files are about 47 MB for all parameter sets; only the parts we use are checked in, in compact form: 13 MB, or 7 MB compressed.
 - **Other changes:** tasks 2.2 and 2.3 of `formal-proving-and-redteam-v1` move here.

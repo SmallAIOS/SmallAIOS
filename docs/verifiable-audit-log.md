@@ -253,10 +253,9 @@ checklist:
    `endpoint` (DNS name or IP literal, RFC 6125 rules), and the
    chain must be Ed25519 / ECDSA-P256 / RSA-PSS signed —
    PKCS#1 v1.5 and SHA-1 are refused.
-5. Keep `tls.require_pqc = false`. The hybrid key exchange works
-   only with our own test server until `pqc-fips-conformance-v1`
-   repairs ML-KEM-768. With `true`, classical fallback is refused
-   and the export stops.
+5. Set `tls.require_pqc = true` only if the TLS end of the server
+   supports `X25519MLKEM768`. With `true`, classical fallback is
+   refused and the export stops.
 
 The native transport offers and requires ALPN `h2` before sending HTTP/2
 bytes. A valid initial CertificateRequest receives an empty Certificate;

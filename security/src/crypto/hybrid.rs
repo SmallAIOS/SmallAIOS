@@ -20,8 +20,8 @@
 //!
 //! Hybrid mode ensures that if either the classical or post-quantum algorithm
 //! is broken, the combined scheme remains secure. The parameter sets used here
-//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0 and are not yet checked against
-//! official test vectors.
+//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0. The combinations are formats of
+//! this project; TLS uses its own (`X25519MLKEM768`).
 //!
 //! # Implementation
 //!

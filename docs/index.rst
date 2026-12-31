@@ -20,7 +20,7 @@ Key Features
 - **Clean-room ONNX runtime** — written in Rust, |count-onnx-operators| operators, runs on the
   CPU, and on NVIDIA GPUs through CUDA
 - **Post-quantum cryptography** (library) — ML-KEM-768 and ML-DSA-65; they
-  fail the NIST vectors until ``pqc-fips-conformance-v1`` is merged
+  pass the official NIST vectors, are not FIPS validated and are below CNSA 2.0
 - **Multi-architecture** — container for x86-64 and AArch64; kernels boot on
   AArch64 (QEMU, Jetson Orin NX) and RISC-V (QEMU); the x86-64 kernel only builds
 - **Safety-critical** — DO-178C DAL A is the target, not reached; TLA+, SPIN and

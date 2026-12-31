@@ -58,11 +58,10 @@ What we have right now, on `origin/develop`:
   <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
 - **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of
-  the `security` crate. Both fail the NIST vectors and work only with
-  themselves; `pqc-fips-conformance-v1` repairs them and adds the vectors to
-  CI. Only the outbound TLS client can use ML-KEM-768, and QUIC in `net` has no
-  cryptography and refuses to connect. No differential fuzz vs `pqcrypto-{kyber,dilithium}` —
-  also tracked under `formal-proving-and-redteam-v1` Phase 2.
+  the `security` crate. Both pass the official NIST and Wycheproof vectors in
+  CI and agree with libcrux and RustCrypto (`pqc-fips-conformance-v1`).
+  Only the outbound TLS client can use ML-KEM-768, and QUIC in `net` has no
+  cryptography and refuses to connect.
 - **22 active OpenSpec changes:** see Proposal Inventory below.
   Notable: `unikernel-orin-bringup-v1` (in flight), `embedded-overlay-v1`
   Phase 5 landed PR #185 (library code for ML-DSA-65 signatures on models; no
@@ -290,7 +289,7 @@ in this table.
 | Certification claim | Evidence proposal(s) | Status today | DO-178C objective |
 |---|---|---|---|
 | **Kernel binary integrity at boot** | `boot-root-of-trust-v1` (TPM2 PCR extend + ML-DSA-65 self-hash). The Cargo feature `verified-boot` has functions for a self-check that no kernel calls; this extends the chain to firmware-side measurement. | None: the functions are library only | A-3.5 (executable object code conforms to source) |
-| **Model artifact integrity at load** | `embedded-overlay-v1` Phase 5 (landed, PR #185 — ML-DSA-65 over model upload) | Library only: no program checks a model signature, and ML-DSA-65 fails the NIST vectors until `pqc-fips-conformance-v1` | A-3.5 |
+| **Model artifact integrity at load** | `embedded-overlay-v1` Phase 5 (landed, PR #185 — ML-DSA-65 over model upload) | Library only: no program checks a model signature | A-3.5 |
 | **Memory-safety bounds checking** | `aarch64-mte-pac-hardening-v1` (synchronous MTE on heap allocs, PAC on return addresses), `cheri-capability-v1` (research-grade pointer-capability bounds — Morello only) | Rust type system + miri only | A-3.6 (verification of executable code) |
 | **Transient-execution side-channel mitigation** | `spec-exec-mitigations-v1` (Spectre v1 LFENCE/CSDB, Spectre v2 retpolines, KPTI on x86, BHB clear on ARM) | None | A-3.7 (test coverage of high-level requirements) |
 | **Memory ECC fault detection** | `ecc-scrubbing-v1` (LPDDR5 ECC scrubber driver + uncorrectable-error → safe-state transition) | None | A-3.7 + A-3.10 (executable code complete and correct) |

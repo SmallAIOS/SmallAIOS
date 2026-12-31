@@ -35,8 +35,10 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 
 ## 5. Documents
 
-- [ ] 5.1 (old 2.13) Update `docs/crypto-validation.md` (gap table, the 2026-12 failure and its cause, the renewed build-or-adopt decision, allowed wording); verify that each corpus row names the test that replays it and that remaining gaps are listed as gaps
-- [ ] 5.2 (new) Replace "not yet checked against official vectors" in `README.md`, `CLAUDE.md`, `docs`, and in the Purpose of `pqc-crypto` and `crypto-validation-policy` in `openspec/specs`, with what is true after groups 1 to 4; verify with a search and `openspec validate --specs --strict` (15 specs fail it today, for long texts; no other may join them)
+- [x] 5.1 (old 2.13) Update `docs/crypto-validation.md` (gap table, the 2026-12 failure and its cause, the renewed build-or-adopt decision, allowed wording); verify that each corpus row names the test that replays it and that remaining gaps are listed as gaps
+  - Result: the table names the test for each corpus. Counting again also showed gaps that were not listed before: HKDF with SHA-384 has no official vector, and AES-256-GCM, ChaCha20-Poly1305, HKDF and SHA-2 have only the examples of their standards. Stack numbers are there too
+- [x] 5.2 (new) Replace "not yet checked against official vectors" in `README.md`, `CLAUDE.md`, `docs`, and in the Purpose of `pqc-crypto` and `crypto-validation-policy` in `openspec/specs`, with what is true after groups 1 to 4; verify with a search and `openspec validate --specs --strict` (15 specs fail it today, for long texts; no other may join them)
+  - Result: the search finds no old claim any more; the same 15 specs fail `--specs --strict`
 - [ ] 5.3 (new) Check the whole change; verify that `just test-all`, `just clippy`, `just fmt-check` and the bare-metal builds for x86-64, AArch64 and RISC-V pass
 
 ## Workflow follow-up

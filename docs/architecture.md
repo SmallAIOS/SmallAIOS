@@ -162,11 +162,11 @@ This is a design goal. The `security` crate contains ML-KEM-768 (key encapsulati
 
 State today:
 
-- **Works only with our own test server:** the outbound TLS 1.3 client (`tls-client`) can use X25519 with ML-KEM-768. This is off by default (`require_pqc = false`).
+- **Works, off by default:** the outbound TLS 1.3 client (`tls-client`) can use X25519 with ML-KEM-768 (`require_pqc = true`). CI tests it against the TLS server of the Go library.
 - **Library only:** ML-DSA-65 signature checks (`fs`, `security`). No program calls them.
 - **Refused:** QUIC in `net/src/quic/`. It has no key derivation, packet encryption or transcript hash, so it returns an error.
 - **No protection for inbound traffic:** the container serves plain HTTP.
-- **Not conformant:** ML-KEM-768 and ML-DSA-65 fail the NIST vectors and work only with themselves; `pqc-fips-conformance-v1` repairs this. They are also below the CNSA 2.0 parameter sets (ML-KEM-1024, ML-DSA-87); `pqc-cnsa2-migration-v1` plans the larger ones.
+- **Limits:** ML-KEM-768 and ML-DSA-65 pass the official NIST and Wycheproof vectors, but are not FIPS validated. They are below the CNSA 2.0 parameter sets (ML-KEM-1024, ML-DSA-87); `pqc-cnsa2-migration-v1` plans the larger ones.
 
 ### DO-178C DAL A Compliance Target
 

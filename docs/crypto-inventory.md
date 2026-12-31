@@ -41,7 +41,7 @@ The container uses this client for the audit export, with `audit-export`.
 | Id | Location | Algorithm | Purpose | State | Period | Public key |
 |---|---|---|---|---|---|---|
 | T1 | `handshake/driver.rs` | X25519 | Key agreement; the default | Works with `audit-export` | Years (recorded traffic holds audit records and the access token) | **Classical** |
-| T2 | `handshake/driver.rs` | X25519 with ML-KEM-768 | Key agreement with `require_pqc = true` | Works only with our own test server: this ML-KEM-768 does not follow FIPS 203 yet | Years | Hybrid |
+| T2 | `handshake/driver.rs` | X25519 with ML-KEM-768 | Key agreement with `require_pqc = true` | Works with `audit-export` when switched on; tested against the Go library and OpenSSL 3.5 | Years | Hybrid |
 | T3 | `cert/verify.rs` | Ed25519, ECDSA P-256 with SHA-256, RSA-PSS with SHA-256 | Signatures in the certificate chain | Works with `audit-export` | Moment | **Classical** |
 | T4 | `handshake/certificate_msg.rs` | The same three | The server proves that it owns its certificate | Works with `audit-export` | Moment | **Classical** |
 | T5 | `handshake/key_schedule.rs`, `handshake/finished.rs` | HKDF, HMAC, SHA-256, SHA-384 | Session keys, transcript, Finished message | Works with `audit-export` | As T1 | – |
@@ -120,10 +120,9 @@ The algorithms themselves are in `security/src/crypto/`, `sha1.rs`, `sha2.rs`,
 `totp.rs`. [crypto-validation.md](crypto-validation.md) lists the test vectors of
 each one.
 
-**P1.** ML-KEM-768 and ML-DSA-65 in this crate do not follow FIPS 203 and
-FIPS 204 yet and fail the vectors of NIST. They work only with themselves. The
-change `pqc-fips-conformance-v1` repairs them. Every existing key and signature
-then becomes invalid. No program has made one so far.
+**P1.** ML-DSA-65 follows FIPS 204 since 2026-12-30 and passes the official
+vectors. Every key and signature made before that is invalid; no program has made
+one. ML-DSA-65 is below CNSA 2.0 and needs more stack than the kernel has.
 
 ## Uses that depend only on classical public-key cryptography
 

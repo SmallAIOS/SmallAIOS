@@ -55,17 +55,17 @@ The signing loop is limited. FIPS 204 as published says at least 814 rounds; NIS
 
 ### D6. Division by 3329 becomes multiplication and shift
 
-The size-optimised build emits real divide instructions for `compress` in ML-KEM (known attack: KyberSlash). The new formula is compared with the old one for every coefficient and every width. The CI check reads the release assembly of the three architectures. Divisions of public data stay allowed, for example in `use_hint_coeff` of ML-DSA. The check therefore works with a list of functions and needs a test that shows it can fail.
+The size-optimised build emits real divide instructions for `compress` in ML-KEM (known attack: KyberSlash). The new formula is compared with the old one for every coefficient and every width. The CI check reads the release assembly of the three architectures. Divisions of public data stay allowed, for example in `use_hint_coeff` of ML-DSA. The check therefore works with a list of functions and needs a test that shows it can fail. Today the list is empty: the compiler turns every remaining division into a multiplication.
 
 ### D7. Oracles only in `fuzz`
 
-libcrux and the RustCrypto crates go into the separate `fuzz` workspace. The spec asks for an independent check of *every* public-key primitive written here, so ECDSA-P256, RSA-PSS, Ed25519 and X25519 are compared as well. `pqcrypto-kyber` and `pqcrypto-dilithium`, which `formal-proving-and-redteam-v1` planned to use, are out: they wrap C code and implement the old drafts.
+libcrux and the RustCrypto crates go into `fuzz/oracles`, a workspace of its own below `fuzz`. Its `Cargo.lock` is checked in, and the other fuzz targets do not have to build these libraries. The comparison is an ordinary test with random inputs, not a coverage-guided target; the seed is fixed for local runs and new in each CI run. The spec asks for an independent check of *every* public-key primitive written here, so ECDSA-P256, RSA-PSS, Ed25519 and X25519 are compared as well. `pqcrypto-kyber` and `pqcrypto-dilithium`, which `formal-proving-and-redteam-v1` planned to use, are out: they wrap C code and implement the old drafts.
 
-The existing fuzz job is not a required check. The vectors are what blocks a merge.
+The existing fuzz job is not a required check. The vectors are what blocks a merge: they are in the required check "Unit Tests". The new job "Crypto Checks" (origin of the vectors, large vectors, divisions, comparison, TLS) is not a required check; making it one is a setting of the repository.
 
 ### D8. The independent TLS server runs as a separate program
 
-It must support `X25519MLKEM768`. OpenSSL can do that from version 3.5; the 3.0 in Ubuntu 24.04 cannot. The version is pinned and its origin recorded. It is a test tool in CI and is never linked, so the rule against C libraries is not affected.
+It must support `X25519MLKEM768`. OpenSSL can do that from version 3.5; the 3.0 in Ubuntu 24.04 cannot. CI uses the TLS server of the Go library, version 1.24.11 from go.dev by way of `actions/setup-go`. The same test passed by hand against OpenSSL 3.5.5. It is a test tool in CI and is never linked, so the rule against C libraries is not affected.
 
 ## Who edits which file
 
@@ -78,16 +78,16 @@ See the table in `security-honest-refusal-v1`, `design.md`. In short: this chang
 - Open: **decision 6**, the TLS default. This change tests with `require_pqc = true` and leaves the default as it is.
 - Open and not touched: decisions 2, 3, 4, 7, 8, 9. No text may claim CNSA 2.0 support.
 
-## Known gap that stays
+## Known gaps that stay
 
-RSA-PSS has cases made with LibreSSL and no official corpus. The first plan did not include it, and this change does not add it silently. The gap stays listed in `docs/crypto-validation.md`; whether to close it here is a question to the owner. SHA-384 and SHA-512 keep their few FIPS vectors until the full set in `pqc-cnsa2-migration-v1`, task 3.4.
+The first version of this design left the missing official corpus of RSA-PSS as a question to the owner. The implementation task of 2026-12-30 asked for it, so the 788 Wycheproof cases are in this change. SHA-384 and SHA-512 keep their few FIPS vectors until the full set in `pqc-cnsa2-migration-v1`, task 3.4.
 
 ## Risks / Trade-offs
 
 - [Our own code hides another error] → Official vectors, two oracles and an independent TLS server.
 - [ACVP sample files contain an error or change] → Pinned commit and file hashes; Wycheproof as a second source.
-- [Verification needs more stack than the kernel has] → The arrays add up to about 70 KiB, the kernel stack has 64 KiB. This change measures it and makes sure that no kernel path calls it. The reduction comes with ML-DSA-87.
-- [Vector tests make the test job slow] → Measured and recorded; no sampling as a remedy.
+- [Verification needs more stack than the kernel has] → Measured: about 76 KB; the kernel stack has 64 KiB. No kernel path calls it: the kernel images have no ML-DSA symbol. The reduction comes with ML-DSA-87.
+- [Vector tests make the test job slow] → All vectors need about 15 seconds in a debug build. The eight SHA-3 cases with 1 to 8 GiB do not fit there; they run in a release build in the CI job "Crypto Checks".
 
 ## Migration Plan
 
