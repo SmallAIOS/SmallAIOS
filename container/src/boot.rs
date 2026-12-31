@@ -263,8 +263,9 @@ impl BootSequence {
 
     /// Load an external policy blob, verify it, and swap it in.
     ///
-    /// Returns `Ok(())` if the blob is valid and the policy was swapped,
-    /// or an error if the blob is invalid.
+    /// Every blob is refused today, because its signature cannot be checked
+    /// (`PolicyError::SignatureUnsupported`). After an error the active
+    /// policy and gate stay as they were.
     #[cfg(feature = "formal-gate")]
     pub fn load_external_policy(&mut self, blob: &[u8]) -> Result<(), ContainerError> {
         let policy = self.security_policy.as_ref().ok_or_else(|| {
@@ -272,7 +273,7 @@ impl BootSequence {
         })?;
 
         let new_policy = policy.remote_update(blob).map_err(|e| {
-            ContainerError::BootFailed(alloc::format!("policy blob invalid: {:?}", e))
+            ContainerError::BootFailed(alloc::format!("policy blob refused: {:?}", e))
         })?;
 
         // Update gate with the new policy's modes
@@ -290,11 +291,10 @@ impl BootSequence {
 
     /// Validate loaded models against the active policy whitelist.
     ///
-    /// In a full implementation, this would iterate over all loaded ONNX
-    /// sessions, compute their hashes, and check against the policy's
-    /// model whitelist. Non-compliant models would be unloaded.
-    ///
-    /// Currently a placeholder — records an error if models would fail.
+    /// An empty whitelist allows every model. Nothing hashes the loaded models
+    /// here yet, so a whitelist with entries is an error: the boot must not
+    /// go on as if it had been applied. [`Self::validate_model_hash`] checks
+    /// a single model.
     #[cfg(feature = "formal-gate")]
     fn validate_models_against_policy(&mut self) -> Result<(), ContainerError> {
         if !self.config.formal_gate_enabled {
@@ -314,9 +314,9 @@ impl BootSequence {
             return Ok(());
         }
 
-        // In a real implementation we'd iterate loaded models here.
-        // The validate_model_hash() method is available for each model.
-        Ok(())
+        Err(ContainerError::BootFailed(String::from(
+            "the policy lists allowed models, but checking loaded models is not supported",
+        )))
     }
 
     /// Validate a single model hash against the active policy.
@@ -576,16 +576,27 @@ mod tests {
 
     #[cfg(feature = "formal-gate")]
     #[test]
-    fn test_boot_with_valid_external_blob() {
+    fn test_boot_refuses_policy_with_unchecked_signature() {
         let mut seq = default_seq();
         // Advance to SecurityReady
         while *seq.phase() != BootPhase::SecurityReady {
             seq.advance().unwrap();
         }
 
-        // Now load an external policy blob
-        let blob = make_valid_blob(&[1]); // Permissive
-        assert!(seq.load_external_policy(&blob).is_ok());
+        // Well-formed, asks for Enforcing, signed by nobody.
+        let blob = make_valid_blob(&[0]);
+        match seq.load_external_policy(&blob) {
+            Err(ContainerError::BootFailed(reason)) => {
+                assert!(reason.contains("SignatureUnsupported"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let active = seq.security_policy().unwrap();
+        assert_eq!(
+            active.global_mode,
+            smallaios_security::enforcement::EnforcementMode::Permissive,
+            "the active policy must stay in place"
+        );
 
         // Finish booting
         while !seq.is_ready() {
@@ -633,6 +644,10 @@ mod tests {
         // Model in whitelist should pass
         let good_hash = [0xAA; 32];
         assert!(seq.validate_model_hash(&good_hash));
+
+        // Nothing applies the list to the loaded models, so boot stops.
+        assert!(seq.run_all().is_err());
+        assert!(!seq.is_ready());
     }
 
     #[cfg(feature = "formal-gate")]

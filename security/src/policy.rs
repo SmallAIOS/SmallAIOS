@@ -8,12 +8,12 @@
 //! - Model hash whitelist
 //! - Per-boundary enforcement modes
 //! - Global enforcement mode
-//! - Policy hash and ML-DSA-65 signature
+//! - Policy hash
 //!
-//! Policy lifecycle:
-//! 1. Compiled-in default at boot (all Permissive)
-//! 2. Optionally overridden by signed blob at SecurityReady phase
-//! 3. Remotely updateable via signed blob over mTLS
+//! **Only the compiled-in default (all Permissive) can be used today.** A
+//! policy blob has a signature field, but nothing can check it, and 64 bytes
+//! are too few for an ML-DSA signature. So [`SecurityPolicy::load_from_blob`]
+//! and [`SecurityPolicy::remote_update`] refuse every blob.
 
 use crate::enforcement::EnforcementMode;
 use crate::labels::MessageTypeId;
@@ -28,9 +28,8 @@ pub const POLICY_VERSION: u32 = 1;
 /// Maximum number of model hashes in the whitelist.
 pub const MAX_MODEL_WHITELIST: usize = 32;
 
-/// ML-DSA-65 signature size placeholder (actual: 3293 bytes).
-/// Using a smaller size for the fixed-size struct; real implementation
-/// would reference the crypto module's constant.
+/// Size of the signature field in the current blob format. No signature
+/// scheme is assigned to it, and none is checked.
 pub const POLICY_SIG_SIZE: usize = 64;
 
 /// Number of trust boundaries.
@@ -103,8 +102,10 @@ pub enum PolicyError {
     InvalidMagic,
     /// Unsupported policy version.
     UnsupportedVersion,
-    /// ML-DSA-65 signature verification failed.
+    /// The signature does not match. Reserved: nothing checks one yet.
     SignatureInvalid,
+    /// This build cannot check the signature of a policy blob.
+    SignatureUnsupported,
     /// Internal consistency check failed.
     InconsistentPolicy,
     /// Attempted to demote a type from Enforcing to Permissive.
@@ -143,7 +144,8 @@ impl SecurityPolicy {
         }
     }
 
-    /// Parse and validate a signed policy blob.
+    /// Parse and validate a signed policy blob. **Refuses every blob** until
+    /// its signature can be checked.
     ///
     /// Blob format:
     /// - Bytes 0..4: magic (0x53504F4C)
@@ -151,8 +153,10 @@ impl SecurityPolicy {
     /// - Bytes 8..8+POLICY_SIG_SIZE: signature
     /// - Bytes 8+POLICY_SIG_SIZE..: payload
     ///
-    /// In this implementation, signature verification is stubbed
-    /// (the real implementation would call into crypto::ml_dsa).
+    /// # Errors
+    ///
+    /// A malformed header is reported as such. A blob with a correct header
+    /// is [`PolicyError::SignatureUnsupported`].
     pub fn load_from_blob(blob: &[u8]) -> Result<Self, PolicyError> {
         let header_size = 8 + POLICY_SIG_SIZE;
         if blob.len() < header_size {
@@ -171,18 +175,20 @@ impl SecurityPolicy {
             return Err(PolicyError::UnsupportedVersion);
         }
 
-        // Signature verification (stub — real impl uses crypto::ml_dsa)
-        let _signature = &blob[8..8 + POLICY_SIG_SIZE];
-        // In production: verify_ml_dsa_65(policy_pubkey, &blob[8+POLICY_SIG_SIZE..], signature)?
-
-        let payload = &blob[header_size..];
+        let (signature, payload) = blob[8..].split_at(POLICY_SIG_SIZE);
+        Self::check_signature(signature, payload)?;
         Self::deserialize_payload(payload, version)
     }
 
-    /// Validate and apply a remote policy update.
+    /// Check who wrote the payload. Nothing can do that yet.
+    fn check_signature(_signature: &[u8], _payload: &[u8]) -> Result<(), PolicyError> {
+        Err(PolicyError::SignatureUnsupported)
+    }
+
+    /// Validate a remote policy update. **Refuses every blob**, as
+    /// [`Self::load_from_blob`] does.
     ///
-    /// Enforces:
-    /// - Signature verification
+    /// Once signatures can be checked it enforces:
     /// - No enforcement demotion (Enforcing→Permissive blocked)
     /// - No duplicate type IDs
     ///
@@ -190,8 +196,12 @@ impl SecurityPolicy {
     /// retaining the old policy for rollback.
     pub fn remote_update(&self, blob: &[u8]) -> Result<Self, PolicyError> {
         let new_policy = Self::load_from_blob(blob)?;
+        self.check_no_demotion(&new_policy)?;
+        Ok(new_policy)
+    }
 
-        // Validate: no enforcement demotion
+    /// Refuse a policy that turns an Enforcing type into a Permissive one.
+    fn check_no_demotion(&self, new_policy: &Self) -> Result<(), PolicyError> {
         for existing_type in self.type_registry.iter() {
             if existing_type.mode == EnforcementMode::Enforcing {
                 if let Some(new_type) = new_policy.type_registry.lookup(existing_type.type_id) {
@@ -205,7 +215,7 @@ impl SecurityPolicy {
             }
         }
 
-        Ok(new_policy)
+        Ok(())
     }
 
     /// Check whether a model hash is allowed by this policy.
@@ -373,17 +383,25 @@ mod tests {
     }
 
     #[test]
-    fn load_valid_blob() {
-        let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[1]); // Permissive
-        let policy = SecurityPolicy::load_from_blob(&blob).unwrap();
-        assert_eq!(policy.global_mode, EnforcementMode::Permissive);
+    fn blob_refused_because_its_signature_cannot_be_checked() {
+        for payload in [&[0][..], &[1], &[99], &[]] {
+            let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, payload);
+            assert_eq!(
+                SecurityPolicy::load_from_blob(&blob).err(),
+                Some(PolicyError::SignatureUnsupported)
+            );
+        }
     }
 
     #[test]
-    fn load_enforcing_blob() {
-        let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[0]); // Enforcing
-        let policy = SecurityPolicy::load_from_blob(&blob).unwrap();
-        assert_eq!(policy.global_mode, EnforcementMode::Enforcing);
+    fn payload_mode_byte() {
+        let parse = |payload: &[u8]| {
+            SecurityPolicy::deserialize_payload(payload, POLICY_VERSION).map(|p| p.global_mode)
+        };
+        assert_eq!(parse(&[0]), Ok(EnforcementMode::Enforcing));
+        assert_eq!(parse(&[1]), Ok(EnforcementMode::Permissive));
+        assert_eq!(parse(&[]), Err(PolicyError::InconsistentPolicy));
+        assert_eq!(parse(&[99]), Err(PolicyError::InconsistentPolicy));
     }
 
     #[test]
@@ -413,36 +431,20 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn load_blob_empty_payload() {
-        let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[]);
-        assert!(matches!(
-            SecurityPolicy::load_from_blob(&blob),
-            Err(PolicyError::InconsistentPolicy)
-        ));
-    }
-
-    #[test]
-    fn load_blob_invalid_mode_byte() {
-        let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[99]);
-        assert!(matches!(
-            SecurityPolicy::load_from_blob(&blob),
-            Err(PolicyError::InconsistentPolicy)
-        ));
-    }
-
     // ── remote_update ──
 
     #[test]
-    fn remote_update_accepted() {
+    fn remote_update_refused_because_its_signature_cannot_be_checked() {
         let current = SecurityPolicy::default_policy();
         let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[0]); // Enforcing
-        let new_policy = current.remote_update(&blob).unwrap();
-        assert_eq!(new_policy.global_mode, EnforcementMode::Enforcing);
+        assert_eq!(
+            current.remote_update(&blob).err(),
+            Some(PolicyError::SignatureUnsupported)
+        );
     }
 
     #[test]
-    fn remote_update_demotion_rejected() {
+    fn enforcement_demotion_rejected() {
         // Create a policy with an Enforcing type
         let mut current = SecurityPolicy::default_policy();
         // Manually register an Enforcing type
@@ -460,13 +462,15 @@ mod tests {
         reg.register(enforcing_type);
         current.type_registry = reg;
 
-        // New policy blob has type 0x0001 as Permissive (demotion)
-        let blob = make_blob(POLICY_MAGIC, POLICY_VERSION, &[1]);
-        let result = current.remote_update(&blob);
-        assert!(matches!(
-            result,
-            Err(PolicyError::EnforcementDemotion { .. })
-        ));
+        // The new policy has type 0x0001 as Permissive (demotion)
+        let new_policy = SecurityPolicy::deserialize_payload(&[1], POLICY_VERSION).unwrap();
+        assert_eq!(
+            current.check_no_demotion(&new_policy),
+            Err(PolicyError::EnforcementDemotion {
+                type_id: MessageTypeId(0x0001)
+            })
+        );
+        assert_eq!(new_policy.check_no_demotion(&current), Ok(()));
     }
 
     #[test]
@@ -525,9 +529,9 @@ mod tests {
                 *b = (xorshift32(&mut rng_state) & 0xFF) as u8;
             }
 
-            // Should never panic — either returns Ok or Err
-            let result = SecurityPolicy::load_from_blob(&blob);
-            assert!(result.is_ok() || result.is_err());
+            // Never panics, and never accepts anything.
+            assert!(SecurityPolicy::load_from_blob(&blob).is_err());
+            let _ = SecurityPolicy::deserialize_payload(&blob, POLICY_VERSION);
         }
     }
 
@@ -546,8 +550,7 @@ mod tests {
                 }
             }
 
-            let result = SecurityPolicy::load_from_blob(&blob);
-            assert!(result.is_ok() || result.is_err());
+            assert!(SecurityPolicy::load_from_blob(&blob).is_err());
         }
     }
 
@@ -557,7 +560,7 @@ mod tests {
         let header_size = 8 + POLICY_SIG_SIZE;
         for len in 0..=header_size + 10 {
             let blob = alloc::vec![0u8; len];
-            let _ = SecurityPolicy::load_from_blob(&blob);
+            assert!(SecurityPolicy::load_from_blob(&blob).is_err());
         }
         // Also test with magic/version set correctly at various lengths
         for len in 4..=header_size + 10 {
@@ -566,7 +569,7 @@ mod tests {
             if len >= 8 {
                 blob[4..8].copy_from_slice(&POLICY_VERSION.to_le_bytes());
             }
-            let _ = SecurityPolicy::load_from_blob(&blob);
+            assert!(SecurityPolicy::load_from_blob(&blob).is_err());
         }
     }
 
@@ -581,7 +584,7 @@ mod tests {
             for b in blob.iter_mut() {
                 *b = (xorshift32(&mut rng_state) & 0xFF) as u8;
             }
-            let _ = policy.remote_update(&blob);
+            assert!(policy.remote_update(&blob).is_err());
         }
     }
 }
