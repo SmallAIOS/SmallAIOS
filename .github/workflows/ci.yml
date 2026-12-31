@@ -147,6 +147,10 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check the openspec layout
+        run: |
+          python3 scripts/test_check_openspec_layout.py
+          python3 scripts/check_openspec_layout.py
 
   clippy:
     name: Clippy Lint
