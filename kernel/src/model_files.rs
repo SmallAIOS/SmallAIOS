@@ -33,15 +33,7 @@ pub fn parse<'a>(text: &'a [u8], into: &mut [Entry<'a>; MAX_FILES]) -> Result<us
     let mut count = 0;
     for line in text.lines().filter(|l| !l.is_empty()) {
         let (digits, name) = line.split_at_checked(64).ok_or("a line is too short")?;
-        let mut sha256 = [0; 32];
-        for (byte, pair) in sha256.iter_mut().zip(digits.as_bytes().chunks(2)) {
-            let digit = |c: u8| {
-                (c as char)
-                    .to_digit(16)
-                    .ok_or("a checksum has a wrong digit")
-            };
-            *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
-        }
+        let sha256 = checksum(digits)?;
         let name = name
             .strip_prefix("  ")
             .or_else(|| name.strip_prefix(" *"))
@@ -65,8 +57,25 @@ pub fn parse<'a>(text: &'a [u8], into: &mut [Entry<'a>; MAX_FILES]) -> Result<us
     Ok(count)
 }
 
+/// A checksum from its 64 hexadecimal digits.
+pub fn checksum(digits: &str) -> Result<[u8; 32], &'static str> {
+    if digits.len() != 64 {
+        return Err("a checksum does not have 64 digits");
+    }
+    let mut sha256 = [0; 32];
+    for (byte, pair) in sha256.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        let digit = |c: u8| {
+            (c as char)
+                .to_digit(16)
+                .ok_or("a checksum has a wrong digit")
+        };
+        *byte = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+    }
+    Ok(sha256)
+}
+
 /// Whether `name` is a file in the same directory and nothing else.
-fn is_plain(name: &str) -> bool {
+pub fn is_plain(name: &str) -> bool {
     (1..=MAX_NAME).contains(&name.len())
         && !name.starts_with('.')
         && name
@@ -134,6 +143,20 @@ mod tests {
         hash.update(b"a");
         hash.update(b"bc");
         assert_eq!(entries[1].sha256, hash.finalize());
+    }
+
+    #[test]
+    fn a_checksum_has_64_digits() {
+        let known = checksum(ABC).unwrap();
+        assert_eq!((known[0], known[31]), (0xba, 0xad));
+        for bad in [
+            "",
+            &ABC[1..],
+            &format!("{ABC}0"),
+            &format!("{}x", &ABC[1..]),
+        ] {
+            assert!(checksum(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

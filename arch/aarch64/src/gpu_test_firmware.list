@@ -1,0 +1,13 @@
+# TEST BUILDS ON QEMU ONLY. Stand-ins for the firmware files of the GPU, made
+# by scripts/test-orin-gpu.sh. Format as in scripts/orin-gpu-firmware.list.
+e73a17de31de09b552a031bcbdbcf48c284231c7685652537bd18ad5a5025d29 136048 NETC_img_prod_encrypted.bin 3
+63320d6f4f8ac0fbf87565e43b39215fdee1b15e4474388942b5bbc7f4bc08e7 2048 acr-gsp.manifest.encrypt.bin.out.bin.prod 4
+e34a8ed814b6b0260c1dfe7ea428f96d9eee3fce87b67bc287c78fca78595043 28672 acr-gsp.text.encrypt.bin.prod 4
+a5a264ab3eb94f1ce3869b7ee482ad25bba7415d8ff811fd7c827baad5f2e2b9 9472 acr-gsp.data.encrypt.bin.prod 4
+0097c384fe9d983a6895988129d5594e5e5d58b94e679ec9355108efbdcaf90d 155648 gpmu_ucode_next_prod_image.bin 4
+0e9247007764e322b4d4827cb59b323e3194e7f766a6b7d766e301774939e7fc 76 gpmu_ucode_next_prod_desc.bin 4
+c5f594bc15ad5d077d6d75f821817b29bfaba4a7200c3d6f28b34ff114153153 2248 pmu_pkc_prod_sig.bin 4
+31771e9e07094951884a98851935b60540fc87b8efdc511483c8ca82f0c69336 272 fecs_encrypt_prod.bin 4
+121735ac9af9bf459739ca2aa1e6d0369d121e193473de3773efab9c30b67558 2248 fecs_pkc_sig_encrypt.bin 4
+28c4a72881a025ab713f5f861d6f9fa770f7afcebb7ada42a81748f7aa9e16db 272 gpccs_encrypt_prod.bin 4
+b3e05a9fbb2909d7c083c0e2f39063de8c41224e98713b1769fe16f79501cecf 2248 gpccs_pkc_sig_encrypt.bin 4

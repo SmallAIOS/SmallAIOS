@@ -29,6 +29,10 @@ states/
 *_TTrace_*.bin
 *_TTrace_*.tla
 
+# Compiled GPU kernels: NVIDIA's licence does not clearly allow passing them on
+*.cubin
+*.fatbin
+
 # Compiled device tree blobs (built from dts/ sources)
 *.dtb
 

@@ -29,6 +29,9 @@ compile_error!("Platform features are mutually exclusive — pick exactly one of
 ))]
 compile_error!("A `contained` build has no fan, power controller or power-off code to test");
 
+#[cfg(all(feature = "contained", feature = "orin-gpu"))]
+compile_error!("A `contained` build has no GPU: its power controller belongs to what is above it");
+
 #[cfg(all(feature = "contained", feature = "boot-screen"))]
 compile_error!("A `contained` build has no screen: the display belongs to what is above it");
 

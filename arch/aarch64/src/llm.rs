@@ -11,6 +11,9 @@
 //!
 //! The runtime gets a stack of its own. UEFI's is small, and nothing would
 //! notice if it overflowed. This one is checked before every operator.
+//!
+//! If the GPU steps may go up to the one in which this model answers once more
+//! (`gpu_answer.rs`), it stays in memory for that, with its answer.
 
 #![cfg(all(feature = "llm", target_os = "uefi"))]
 
@@ -20,6 +23,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::ffi::c_void;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
@@ -66,7 +70,7 @@ static LONGEST: AtomicU64 = AtomicU64::new(0);
 static HOTTEST: AtomicI32 = AtomicI32::new(i32::MIN);
 
 /// Text for the console, for `write!`.
-struct Console;
+pub(crate) struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
@@ -76,15 +80,18 @@ impl Write for Console {
 }
 
 /// A line of this module.
-macro_rules! say {
+macro_rules! say_llm {
     ($($arg:tt)*) => {{
         uart::puts("[llm]  ");
-        let _ = writeln!(Console, $($arg)*);
+        let _ = writeln!(crate::llm::Console, $($arg)*);
     }};
 }
+#[cfg(feature = "orin-gpu")]
+pub(crate) use say_llm;
+use say_llm as say;
 
 /// On the screen, if there is a live panel.
-fn show(voice: Voice, text: &str) {
+pub(crate) fn show(voice: Voice, text: &str) {
     #[cfg(feature = "boot-screen")]
     crate::live_panel::talk(voice, text);
     #[cfg(not(feature = "boot-screen"))]
@@ -113,23 +120,41 @@ fn monitor() {
 }
 
 /// The longest time without the monitor since the last call of this.
-fn longest_absence() -> u64 {
+pub(crate) fn longest_absence() -> u64 {
     LAST_SEEN.store(vcounter(), Relaxed);
     LONGEST.swap(0, Relaxed)
 }
 
 /// Measures the decoder it passes calls on to.
-struct Measured<'a> {
-    decoder: &'a mut CpuDecoderSession,
-    speed: Speed,
+pub(crate) struct Measured<'a, D> {
+    pub decoder: &'a mut D,
+    pub speed: Speed,
+    /// The logits after the prompt and after each step, if somebody wants them:
+    /// the first [`MOST_LOGITS`].
+    pub logits: Option<Vec<Vec<f32>>>,
 }
 
-impl DecoderStep for Measured<'_> {
+/// As many as the recorded answers have, of Granite and of the tiny model: each
+/// takes 0.4 MB with Granite.
+const MOST_LOGITS: usize = 8;
+
+impl<D> Measured<'_, D> {
+    fn keep(&mut self, result: &Result<Vec<f32>, DecoderError>) {
+        if let (Some(all), Ok(logits)) = (&mut self.logits, result) {
+            if all.len() < MOST_LOGITS {
+                all.push(logits.clone());
+            }
+        }
+    }
+}
+
+impl<D: DecoderStep> DecoderStep for Measured<'_, D> {
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, DecoderError> {
         let start = vcounter();
         let result = self.decoder.prefill(tokens);
         self.speed.prompt_ticks += vcounter().wrapping_sub(start);
         self.speed.prompt_tokens += tokens.len() as u64;
+        self.keep(&result);
         result
     }
 
@@ -138,12 +163,47 @@ impl DecoderStep for Measured<'_> {
         let result = self.decoder.step(token);
         self.speed.step_ticks += vcounter().wrapping_sub(start);
         self.speed.steps += 1;
+        self.keep(&result);
         result
     }
 
     fn reset(&mut self) {
         self.decoder.reset();
     }
+}
+
+/// A model that has answered, and what it needs to do so again.
+#[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+pub(crate) struct Kept {
+    pub tokenizer: Tokenizer,
+    pub session: CpuDecoderSession,
+    pub prompt: Vec<u32>,
+    pub config: GenerationConfig,
+    /// What it has said on the CPU, and the logits from which it took each token.
+    pub tokens: Vec<u32>,
+    pub finish: FinishReason,
+    pub logits: Vec<Vec<f32>>,
+    pub speed: Speed,
+}
+
+#[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+static mut KEPT: Option<Kept> = None;
+
+/// The model, once. None unless it stays for the GPU.
+#[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+pub(crate) fn take_kept() -> Option<Kept> {
+    let kept = &raw mut KEPT;
+    // SAFETY: one core, and `answer` has ended long before.
+    unsafe { (*kept).take() }
+}
+
+#[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+fn wants_answer() -> bool {
+    crate::gpu::wants_answer()
+}
+#[cfg(not(all(feature = "orin-gpu", not(feature = "contained"))))]
+const fn wants_answer() -> bool {
+    false
 }
 
 enum Failure {
@@ -328,6 +388,7 @@ fn answer() -> Result<(), Failure> {
     let mut measured = Measured {
         decoder: &mut session,
         speed,
+        logits: wants_answer().then(Vec::new),
     };
     let output = GenerationLoop::new(&mut measured, &tokenizer).generate(
         &prompt,
@@ -339,6 +400,8 @@ fn answer() -> Result<(), Failure> {
         },
     )?;
     let speed = measured.speed;
+    #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+    let logits = measured.logits.take();
     say!(
         "End of answer: {}",
         match output.finish_reason {
@@ -378,6 +441,21 @@ fn answer() -> Result<(), Failure> {
             speed.prompt_ms() % 1000 / 100
         ),
     );
+    #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
+    if let Some(logits) = logits {
+        let kept = Kept {
+            tokenizer,
+            session,
+            prompt,
+            config,
+            tokens: output.tokens,
+            finish: output.finish_reason,
+            logits,
+            speed,
+        };
+        // SAFETY: one core, and nothing has a reference to it.
+        unsafe { KEPT = Some(kept) };
+    }
     Ok(())
 }
 
@@ -399,7 +477,7 @@ fn say_end(failure: &Failure) {
     show(Voice::Kernel, &text);
 }
 
-extern "C" fn on_own_stack() {
+fn answer_and_say() {
     #[cfg(feature = "cooling-test")]
     if crate::cooling_test::has("llm-stack") {
         // As if the stack had grown to its last page.
@@ -416,8 +494,8 @@ extern "C" fn on_own_stack() {
 ///
 /// # Safety
 /// `top` must be the 16-byte aligned upper end of memory that nothing else
-/// uses, with room for `f` and for an interrupt.
-unsafe fn call_with_stack(top: *mut u8, f: extern "C" fn()) {
+/// uses, with room for `f` and for an interrupt, and `argument` what `f` wants.
+unsafe fn call_with_stack(top: *mut u8, f: extern "C" fn(*mut c_void), argument: *mut c_void) {
     unsafe {
         core::arch::asm!(
             "mov x21, sp",
@@ -427,8 +505,48 @@ unsafe fn call_with_stack(top: *mut u8, f: extern "C" fn()) {
             f = in(reg) f,
             in("x20") top,
             out("x21") _,
+            inout("x0") argument => _,
             clobber_abi("C"),
         );
+    }
+}
+
+extern "C" fn call_work(work: *mut c_void) {
+    // SAFETY: `on_own_stack` gives this pointer, and waits.
+    let work = unsafe { &mut *work.cast::<&mut dyn FnMut()>() };
+    work();
+}
+
+/// Do this work on a stack of its own, watched by [`monitor`]. Returns the bytes
+/// of the stack that it used, or `None` if there is no memory for one: then
+/// nothing was done.
+pub(crate) fn on_own_stack(mut work: &mut dyn FnMut()) -> Option<usize> {
+    // SAFETY: the size is not zero.
+    let stack = unsafe { alloc(STACK) };
+    if stack.is_null() {
+        return None;
+    }
+    let words = STACK.size() / 8;
+    // SAFETY: just allocated, and aligned to a page.
+    unsafe {
+        let end = stack as *mut u64;
+        for i in 0..words {
+            end.add(i).write_volatile(UNUSED);
+        }
+        STACK_END.store(end as u64, Relaxed);
+        longest_absence();
+        HOTTEST.store(i32::MIN, Relaxed);
+        work_gate::set_monitor(monitor);
+        let argument = (&raw mut work).cast();
+        call_with_stack(stack.add(STACK.size()), call_work, argument);
+        monitor();
+        work_gate::set_monitor(heat::poll);
+        STACK_END.store(0, Relaxed);
+        let unused = (0..words)
+            .take_while(|&i| end.add(i).read_volatile() == UNUSED)
+            .count();
+        dealloc(stack, STACK);
+        Some((words - unused) * 8)
     }
 }
 
@@ -448,32 +566,9 @@ pub fn run() {
         show(Voice::Kernel, &text);
     }
     let free = free_bytes();
-    // SAFETY: the size is not zero.
-    let stack = unsafe { alloc(STACK) };
-    if stack.is_null() {
+    let Some(used) = on_own_stack(&mut answer_and_say) else {
         uart::puts("[llm]  No answer: no memory for a stack\n");
         return;
-    }
-    let words = STACK.size() / 8;
-    // SAFETY: just allocated, and aligned to a page.
-    let used = unsafe {
-        let end = stack as *mut u64;
-        for i in 0..words {
-            end.add(i).write_volatile(UNUSED);
-        }
-        STACK_END.store(end as u64, Relaxed);
-        longest_absence();
-        HOTTEST.store(i32::MIN, Relaxed);
-        work_gate::set_monitor(monitor);
-        call_with_stack(stack.add(STACK.size()), on_own_stack);
-        monitor();
-        work_gate::set_monitor(heat::poll);
-        STACK_END.store(0, Relaxed);
-        let unused = (0..words)
-            .take_while(|&i| end.add(i).read_volatile() == UNUSED)
-            .count();
-        dealloc(stack, STACK);
-        (words - unused) * 8
     };
     // SAFETY: as in `free_bytes`.
     let lowest = unsafe { global_allocator().buddy() }.lowest_free_pages() * PAGE_SIZE_4K;
@@ -483,6 +578,11 @@ pub fn run() {
         used.div_ceil(1024),
         STACK.size() / 1024
     );
+    say_highest_temperature();
+}
+
+/// Since the last work on a stack of its own began.
+pub(crate) fn say_highest_temperature() {
     match HOTTEST.load(Relaxed) {
         i32::MIN => uart::puts("[llm]  Highest temperature: not known\n"),
         value => {

@@ -79,6 +79,19 @@ build-kernel-uefi:
 build-kernel-uefi-llm:
     RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
 
+# The same kernel with the first look at the Orin's GPU (orin-ga10b-compute-v1).
+# It touches the GPU only if `\gpu\step.txt` on the stick says so: see "First
+# look at the GPU" in docs/jetson-orin-uefi-boot.md. Output: build/smallaios-gpu.efi
+build-kernel-uefi-gpu:
+    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu {{build_std}}
+    mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu.efi
+
+# Both in one: the GPU steps up to 10, in which the language model on the stick
+# answers with its matrix products on the GPU. Output: build/smallaios-gpu-llm.efi
+build-kernel-uefi-gpu-llm:
+    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
+    mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu-llm.efi
+
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
 # override via `SIZE_MB=N`. Output: `build/smallaios-jetson-usb.img`.
@@ -352,6 +365,21 @@ test-all:
 # Run one named test group, e.g. `just test-group fs-features`
 test-group group:
     python3 scripts/test_matrix.py --run {{group}}
+
+# Our own GPU kernels for the Orin: build/gpu-kernels/ (needs ptxas 12.6.85).
+# Never commit or pass on the images: see gpu-kernels/README.md
+gpu-kernels *options:
+    python3 scripts/build_gpu_kernels.py {{options}}
+
+# Lint the GPU kernels and test their build. Needs no GPU, and no ptxas either
+test-gpu-kernels:
+    cd gpu-kernels && {{cargo}} fmt --check
+    cd gpu-kernels && {{cargo}} clippy --locked --release --target nvptx64-nvidia-cuda -Zbuild-std=core -- -D warnings
+    python3 scripts/test_build_gpu_kernels.py
+
+# Run the GPU kernels on this PC's GPU (sm_86) and compare with the CPU
+run-gpu-kernels *options:
+    python3 scripts/run_gpu_kernels.py {{options}}
 
 # List test groups, floors, and exclusions
 test-matrix:
