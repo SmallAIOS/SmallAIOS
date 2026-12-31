@@ -9,7 +9,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 
 ## 2. Refuse instead of pretending
 
-- [ ] 2.1 (old 1.2) Make `seed_from_hardware` (`security/src/crypto/csprng.rs`) return an error when a source is missing or fails, check the RNDR status flag, test for RDRAND with CPUID, and use the random source of the operating system in container mode on every architecture; verify with tests for each failure path that the generator stays unseeded, and that the x86-64 container no longer executes RDRAND for its seed
+- [x] 2.1 (old 1.2) Make `seed_from_hardware` (`security/src/crypto/csprng.rs`) return an error when a source is missing or fails, check the RNDR status flag, test for RDRAND with CPUID, and use the random source of the operating system in container mode on every architecture; verify with tests for each failure path that the generator stays unseeded, and that the x86-64 container no longer executes RDRAND for its seed
 - [ ] 2.2 (old 1.3) Make `verify_model_data` (`onnx-rt/src/model_verify.rs`) reject a model whose signature it cannot check; verify with a test that a file ending in `SAIOSMDL` is refused under Enforce and WarnOnly
 - [ ] 2.3 (new) Report "not verified" in the log and in the container's model information whenever a model was loaded without a successful check, including builds without `verified-boot`; verify with a test for each policy setting and that an unsigned Granite directory still loads
 - [ ] 2.4 (old 1.4) Make IPC TLS (`ipc/src/tls.rs`) return "unsupported" outside tests and never mark a peer as verified; verify with a refusal test for the start and for unchecked handshake messages

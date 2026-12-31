@@ -489,7 +489,7 @@ impl TcpTlsStream {
     }
 }
 
-/// Draw fresh handshake entropy from the hardware-seeded CSPRNG.
+/// Draw fresh handshake entropy from a CSPRNG seeded by the operating system.
 fn os_entropy() -> crate::Result<ClientEntropy> {
     use smallaios_security::crypto::csprng::Csprng;
     let mut rng = Csprng::new();
