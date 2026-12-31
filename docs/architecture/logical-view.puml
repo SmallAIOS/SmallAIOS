@@ -1,115 +1,130 @@
 @startuml SmallAIOS Logical View
+' State of the develop branch. Every workspace member is drawn.
+' Arrows and the marks K and S are the production dependencies in the
+' Cargo.toml files. `cargo metadata --no-deps` prints the same list.
+' "Works" was judged from container/src/main.rs and arch/*/src/lib.rs.
 !theme plain
-title SmallAIOS Logical View — Crate Decomposition
+title SmallAIOS Logical View — Crates and Dependencies
 
 skinparam componentStyle rectangle
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
-skinparam linetype ortho
+skinparam nodesep 28
+skinparam ranksep 75
 
 skinparam component {
-  BackgroundColor<<foundation>> #FEF9E7
-  BorderColor<<foundation>> #F1C40F
-  BackgroundColor<<service>> #D5F5E3
-  BorderColor<<service>> #27AE60
-  BackgroundColor<<hal>> #E8DAEF
-  BorderColor<<hal>> #8E44AD
-  BackgroundColor<<entry>> #D6EAF8
-  BorderColor<<entry>> #2980B9
-  BackgroundColor<<io>> #FADBD8
-  BorderColor<<io>> #E74C3C
+  BackgroundColor<<works>> #D5F5E3
+  BorderColor<<works>> #27AE60
+  BackgroundColor<<library>> #FEF9E7
+  BorderColor<<library>> #F1C40F
+  BackgroundColor<<tool>> #E5E8E8
+  BorderColor<<tool>> #7F8C8D
+}
+hide stereotype
+
+' === Layer 3 ===
+package "Layer 3 — Integration" {
+  [**container**  K S\nHTTP server, model loading,\nchat endpoints] <<works>> as CON
+  [**bench**  K\nbenchmarks] <<tool>> as BEN
 }
 
-' === Foundation Layer ===
-package "Foundation" {
-  [security] <<foundation>> as SEC
-  note right of SEC
-    PQC crypto (ML-KEM, ML-DSA)
-    Capability system
-    Formal gate
-  end note
-
-  [kernel] <<foundation>> as KER
-  note right of KER
-    Buddy/slab allocators
-    Cooperative scheduler
-    ~46 syscalls
-  end note
-
-  KER -down-> SEC : "capabilities,\ncrypto"
+' === CPU HALs: programs of their own, not started by the container ===
+package "Layer 2 — CPU (bare-metal kernels)" {
+  [**arch-aarch64**  K\nQEMU virt and Jetson Orin NX:\nheap, GICv3, tick] <<works>> as ARM
+  [**arch-x86_64**  K\nbuilt in CI,\nno recorded boot] <<library>> as X86
+  [**arch-riscv64**  K\nmemory map, then halt] <<works>> as RV
 }
 
-' === Service Layer ===
-package "Services" {
-  [onnx-rt] <<service>> as ORT
-  note bottom of ORT : ONNX parser + 6 operators
-
-  [ipc] <<service>> as IPC
-  note bottom of IPC : Zenoh pub/sub
-
-  [net] <<service>> as NET
-  note bottom of NET : IPv4/6, TCP, QUIC/H3
-
-  [posix] <<service>> as PSX
-
-  [bus] <<service>> as BUS
-  note bottom of BUS : CAN, ARINC, MIL-1553
-
-  [peripheral] <<service>> as PER
-  note bottom of PER : I2C, SPI, GPIO, UART
-
-  [usb] <<service>> as USB
-  note bottom of USB : xHCI host controller
-
-  [sdr] <<service>> as SDR
-  note bottom of SDR : HackRF, ADALM-Pluto
-
-  [bench] <<service>> as BEN
+' === Layer 1 ===
+package "Layer 1 — Services" {
+  [**ipc**  K S\npub/sub inside the process,\nno network transport] <<library>> as IPC
+  [**onnx-rt**  K (S)\nprotobuf parser, operators,\nCUDA code, language models] <<works>> as ORT
+  [**posix**  K\nfile and epoll calls] <<library>> as PSX
+  [**fs**  K S\nsquashfs, F2FS, littlefs] <<library>> as FS
+  [**mgmt**  K S\nconfiguration, audit ring] <<works>> as MGM
+  [**auth**  K S\naccounts, roles, login] <<works>> as AUT
+  [**audit-export**  S\nimmudb client] <<works>> as AUD
+  [**tls-client**  K S\nTLS 1.3, outbound] <<works>> as TLS
+  [**net**  K\nIPv4/6, TCP, HTTP/2 framing\nQUIC/H3 (stand-in crypto,\nnot secure)] <<library>> as NET
 }
 
-ORT -down-> KER
-ORT -down-> SEC
-IPC -down-> KER
-IPC -down-> SEC
-NET -down-> KER
-PSX -down-> KER
-PSX -down-> NET
-BUS -down-> KER
-PER -down-> KER
-PER -down-> SEC
-USB -down-> KER
-SDR -down-> USB
-BEN -down-> KER
-
-' === HAL Layer ===
-package "Hardware Abstraction" {
-  [arch-x86_64] <<hal>> as X86
-  [arch-aarch64] <<hal>> as ARM
-  [arch-riscv64] <<hal>> as RV
-  [arch-nvidia] <<hal>> as NV
-  [arch-intel-gpu] <<hal>> as INTEL
-  [arch-amd] <<hal>> as AMD
+' === Layer 2, devices ===
+package "Layer 2 — GPU" {
+  [**arch-nvidia**  K\nTegra start-up,\ndevice model] <<library>> as NV
+  [**arch-apple**\nMetal] <<library>> as APL
+  [**arch-amd**  K\ndevice model] <<library>> as AMD
+  [**arch-intel-gpu**  K\ndevice model] <<library>> as INTEL
 }
 
-X86 -down-> KER
-ARM -down-> KER
-ARM -down-> NV
-RV -down-> KER
-NV -down-> KER
-INTEL -down-> KER
-AMD -down-> KER
-
-' === Entry Point ===
-package "Entry" {
-  [container] <<entry>> as CON
+package "Devices — Layer 2 (usb: Layer 1)" {
+  [**bus**  K\nCAN, ARINC 429/664, 1553,\nSpaceWire, CCSDS, DDS] <<library>> as BUS
+  [**sdr**  K\nHackRF, ADALM-Pluto] <<library>> as SDR
+  [**peripheral**  K S\nI2C, SPI, GPIO, UART,\nCSI camera, I2S] <<library>> as PER
+  [**usb**  K\nxHCI host, gadget] <<library>> as USB
 }
 
-CON -down-> ORT
-CON -down-> IPC
-CON -down-> NET
-CON -down-> PSX
-CON -down-> SEC
-CON -down-> KER
-CON -down-> NV
+' === Layer 0 ===
+package "Layer 0 — Foundation" {
+  [**compute**\nback-end interface] <<library>> as CMP
+  [**kernel** = K\nmemory map, heap, timer: used by the kernels\nscheduler, syscall table: library only] <<works>> as KER
+  [**sched-types**\noperator classes, budgets] <<works>> as SCH
+  [**security** = S\ncryptography: used by audit export\ncapabilities: library only] <<works>> as SEC
+}
+
+package "Tools" {
+  [**coverage-probe**] <<tool>> as COV
+  [**xtask**] <<tool>> as XTK
+}
+
+CON --> ORT
+CON --> IPC
+CON --> PSX
+CON --> NET
+CON --> BUS
+CON ..> NV
+CON ..> AUD
+CON ..> AUT
+CON ..> MGM
+CON ..> TLS
+
+ARM ..> ORT
+ARM ..> NV
+ARM ..> FS
+X86 ..> FS
+
+IPC ..> ORT
+ORT --> SCH
+ORT ..> CMP
+ORT ..> NV
+ORT ..> APL
+PSX ..> FS
+FS --> AUT
+MGM --> AUT
+
+NV --> CMP
+APL --> CMP
+AMD --> CMP
+INTEL --> CMP
+SDR --> USB
+
+KER --> SEC
+KER --> SCH
+COV --> ORT
+
+BEN -[hidden]-> ARM
+XTK -[hidden]-> COV
+
+legend right
+  |= Mark |= Meaning |
+  |<#D5F5E3> green | works: a program that runs today uses it |
+  |<#FEF9E7> yellow | library only: built and tested, but no program does its real work with it |
+  |<#E5E8E8> gray | developer tool |
+  | K, S | depends on **kernel**, on **security** (arrows left out); (S) is optional |
+  | arrow | depends on (Cargo) |
+  | dashed arrow | optional: only with a Cargo feature |
+  The container links ipc, posix, net and bus, but no request passes through them.
+  Audit export, login and management need the feature **audit-export**, which is off by default.
+  It is the only user of net today, for HTTP/2 framing.
+endlegend
 
 @enduml

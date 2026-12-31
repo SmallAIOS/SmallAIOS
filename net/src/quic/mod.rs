@@ -3,12 +3,20 @@
 
 //! QUIC v1 transport protocol (RFC 9000/9001/9002).
 //!
+//! # WARNING: library only, NOT SECURE
+//!
+//! **Do not use QUIC or HTTP/3 from this crate to protect data.** Key
+//! derivation ([`tls`]), packet encryption ([`protection`]) and key update
+//! ([`key_update`]) are XOR stand-ins, and [`endpoint`] calls none of them: it
+//! reports a connection as established when a Handshake packet arrives. No
+//! program in this repository uses this module.
+//!
 //! Implements:
 //! - Packet header encoding/decoding (Initial, Handshake, 0-RTT, 1-RTT)
 //! - Frame encoding/decoding (all QUIC frame types)
 //! - Connection ID management (generation, retirement, rotation)
 //! - Packet number encoding/decoding (RFC 9000 Appendix A)
-//! - Packet protection (AEAD stub)
+//! - Packet protection (interface with a stand-in, no real encryption)
 //! - Packet number spaces (Initial, Handshake, Application)
 //! - Connection state machine (Idle -> Handshaking -> Connected -> Draining -> Closed)
 //! - Stream management (bidirectional/unidirectional, flow control)
@@ -16,7 +24,7 @@
 //! - Congestion control (NewReno) and RTT estimation
 //! - Connection migration and path validation
 //! - Retry tokens, version negotiation, 0-RTT session tickets
-//! - Key update mechanism (RFC 9001 Section 6)
+//! - Key update state machine (RFC 9001 Section 6, stand-in key derivation)
 //! - Standalone endpoint API (server + client)
 //! - Zenoh session transport adapter (quic:// locator)
 //! - Minimal HTTP/3 framing (RFC 9114)

@@ -9,7 +9,7 @@
 //! - Queryable for request/reply patterns
 //! - Shared memory transport (intra-kernel, zero-copy)
 //! - TCP transport (external clients, Zenoh wire protocol compatible)
-//! - TLS 1.3 with post-quantum key exchange (ML-KEM-768 hybrid)
+//! - TLS 1.3 with post-quantum key exchange: planned, this crate has no TLS
 //! - Built-in endpoints: health, metrics, inference, logs
 
 #![no_std]

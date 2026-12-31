@@ -6,8 +6,8 @@ This directory contains formal models for verifying safety and liveness properti
 
 | Tool | Property Type | Models | Location |
 |------|--------------|--------|----------|
-| **TLA+** (TLC) | Safety invariants, deadlock freedom, bounded state | 22 models | `formal/tla/` |
-| **SPIN** (Promela) | Liveness (LTL), protocol conformance, fairness | 6 models | `formal/spin/`, `formal/promela/` |
+| **TLA+** (TLC) | Safety invariants, deadlock freedom, bounded state | <!--count:tla-models-->23<!--/count--> models in CI | `formal/tla/` |
+| **SPIN** (Promela) | Liveness (LTL), protocol conformance, fairness | <!--count:spin-models-->7<!--/count--> models | `formal/spin/`, `formal/promela/` |
 | **Lean 4** | Theorem proving (mathematical proofs) | Experimental | `formal/lean4/` |
 
 ### When to Use TLA+
@@ -43,10 +43,13 @@ formal/
 │   ├── ipc_pubsub.pml
 │   ├── PubSubRouting.pml
 │   ├── TcpStateMachine.pml
-│   └── InferencePipeline.pml
+│   ├── InferencePipeline.pml
+│   └── lockout.pml
 ├── promela/          # SPIN/Promela models (new)
 │   ├── quic_handshake.pml
 │   └── scheduler_fairness.pml
+├── kani/             # Kani proof harnesses
+├── coq/              # Coq proof (experimental)
 └── lean4/            # Lean 4 proofs (experimental)
 ```
 
@@ -54,8 +57,10 @@ formal/
 
 ### TLA+
 ```bash
-make tla-verify  # Runs TLC on all 22 models (5 min timeout each)
+just tla-verify  # Runs TLC on the models in the Justfile list, without a time limit
 ```
+
+CI has a list of its own in `.github/workflows/ci.yml` (job `tla-verify`), with 5 minutes for each model. The Justfile list is shorter. Some `.tla` files are in neither list; two of them have no `.cfg` file.
 
 ### SPIN
 ```bash
@@ -65,11 +70,12 @@ cc -o pan pan.c
 ./pan -a  # Check LTL properties
 
 # All models (CI)
-make spin-verify
+just spin-verify
 ```
 
 ## CI Integration
 
 - **TLA+**: Runs on every PR and push to main/develop (`.github/workflows/ci.yml`)
 - **SPIN**: Runs on every PR and push (`.github/workflows/ci.yml`)
+- Both jobs set `continue-on-error`, so a failed model does not fail the run. Read the job log for the result.
 - Both have 5-minute timeouts per model; timeouts are warnings, not failures

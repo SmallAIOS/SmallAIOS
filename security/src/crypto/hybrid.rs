@@ -19,8 +19,9 @@
 //! # Rationale
 //!
 //! Hybrid mode ensures that if either the classical or post-quantum algorithm
-//! is broken, the combined scheme remains secure. This follows NIST guidance
-//! and CNSA 2.0 transition recommendations.
+//! is broken, the combined scheme remains secure. The parameter sets used here
+//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0 and are not yet checked against
+//! official test vectors.
 //!
 //! # Implementation
 //!

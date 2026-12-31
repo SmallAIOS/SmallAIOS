@@ -4,6 +4,13 @@ Bare Metal Deployment Guide
 Deploying SmallAIOS to Raspberry Pi 4/5 and NVIDIA Jetson dev boards
 from a local Linux server with minimal manual steps.
 
+**State today:** the scripts below copy an image to a board, but not every board
+can run it. The default AArch64 kernel is built for the addresses of QEMU's
+``virt`` machine. There is no platform code for the Raspberry Pi, so the kernel
+is **not supported there yet**. On a Jetson Orin, use the way with a USB stick
+and UEFI in ``docs/jetson-orin-uefi-boot.md``; the U-Boot steps below are for
+older boards. No bare-metal kernel serves inference or uses the network yet.
+
 .. contents:: Table of Contents
    :depth: 3
 
@@ -34,15 +41,21 @@ Architecture Overview
 
 ::
 
-    ┌──────────────────┐         ┌──────────────────────┐
-    │  Linux Server    │  LAN    │  Dev Board           │
-    │                  │◄───────►│  (RPi 4/5 / Jetson)  │
-    │  - Cross-compile │  ETH    │                      │
-    │  - TFTP server   │         │  Boots via:          │
-    │  - DHCP (opt)    │         │  1. Network (TFTP)   │
-    │  - Serial console│  USB/   │  2. SD card          │
-    │    viewer        │  UART   │  3. USB flash        │
-    └──────────────────┘         └──────────────────────┘
+    ┌──────────────────┐         ┌───────────────────────────────┐
+    │  Linux Server    │  USB    │  Jetson Orin                  │
+    │                  │  stick  │  UEFI from USB: works, timer  │
+    │  - Cross-compile │────────►│  tick; no inference           │
+    │  - TFTP server   │         ├───────────────────────────────┤
+    │  - DHCP (opt)    │  LAN /  │  Jetson Nano                  │
+    │  - Serial console│  SD card│  U-Boot: built in CI,         │
+    │    viewer        │────────►│  not booted by a test         │
+    │                  │         ├───────────────────────────────┤
+    │                  │  LAN /  │  Raspberry Pi 4/5             │
+    │                  │  SD card│  planned: the image is copied,│
+    │                  │┄┄┄┄┄┄┄┄►│  but the kernel has no        │
+    │                  │         │  platform code for it         │
+    └──────────────────┘         └───────────────────────────────┘
+      Serial console: USB to UART, from every board to the server
 
 Three deployment methods are provided, ordered by automation level:
 
@@ -54,7 +67,7 @@ Three deployment methods are provided, ordered by automation level:
 Method 1: Network Boot (Recommended for Development)
 -----------------------------------------------------
 
-This is the fastest iteration loop: ``make deploy-netboot`` on the server,
+This is the fastest iteration loop: ``just deploy-netboot`` on the server,
 reboot the board, and it picks up the new kernel automatically.
 
 One-Time Server Setup
@@ -115,7 +128,7 @@ Deploy Loop (Automated)
 After one-time setup, the development cycle is::
 
     # Build + deploy in one command
-    make deploy-netboot
+    just deploy-netboot
 
     # Or manually:
     cargo build --release --target aarch64-unknown-none \
@@ -129,7 +142,7 @@ After one-time setup, the development cycle is::
     # Or physically press reset
 
     # Watch serial console
-    make serial DEV=/dev/ttyUSB0
+    just serial /dev/ttyUSB0
 
 The board fetches the new kernel from TFTP and boots in seconds.
 
@@ -145,7 +158,7 @@ Create a Bootable SD Card
 ::
 
     # Build and write to SD card in one step
-    make deploy-rpi-sdcard DEV=/dev/sdX
+    just deploy-rpi-sdcard /dev/sdX
 
     # Or manually:
     ./scripts/deploy-rpi-sdcard.sh full /dev/sdX
@@ -163,7 +176,7 @@ Update Kernel Only (Fast Path)
 If the SD card already has UEFI firmware::
 
     # Just update the kernel binary
-    make deploy-rpi-sdcard-update DEV=/dev/sdX
+    just deploy-rpi-sdcard-update /dev/sdX
 
     # Or:
     ./scripts/deploy-rpi-sdcard.sh update /dev/sdX
@@ -241,7 +254,7 @@ Pin   Function   Wire Color
 Connect a USB-to-UART adapter (3.3V logic — **not** 5V RS-232) to these
 pins, then::
 
-    make serial DEV=/dev/ttyUSB0
+    just serial /dev/ttyUSB0
 
     # Or directly:
     picocom -b 115200 /dev/ttyUSB0
@@ -261,7 +274,7 @@ micro-USB (Jetson Nano) or USB-C debug port (Orin Nano) to your server::
     ls /dev/ttyACM* /dev/ttyUSB*
 
     # Connect
-    make serial DEV=/dev/ttyACM0
+    just serial /dev/ttyACM0
 
     # Default baud rate for Jetson is 115200
 
@@ -321,21 +334,21 @@ Development Workflow Summary
 Fastest iteration loop (network boot)::
 
     # Terminal 1: Serial console (leave open)
-    make serial DEV=/dev/ttyUSB0
+    just serial /dev/ttyUSB0
 
     # Terminal 2: Build and deploy
-    make deploy-netboot     # Builds + copies to TFTP
+    just deploy-netboot     # Builds + copies to TFTP
     # Press reset on the board (or `reboot` via serial if OS supports it)
     # Watch Terminal 1 — SmallAIOS boots in seconds
 
 Pre-flight check with QEMU before hardware::
 
-    make run-arm            # Test in emulator first
-    make deploy-netboot     # Then push to hardware
+    just run-arm            # Test in emulator first
+    just deploy-netboot     # Then push to hardware
 
 Build + SD card for field deployment::
 
-    make deploy-rpi-sdcard DEV=/dev/sdX
+    just deploy-rpi-sdcard /dev/sdX
     # Eject, insert into RPi, power on
 
 
@@ -367,7 +380,7 @@ Kernel loads but crashes immediately
 
 1. Verify the kernel was built for the correct target (``aarch64-unknown-none``)
 2. Check linker script load address matches the bootloader's expectation
-3. Run in QEMU first: ``make run-arm`` — if it works in QEMU but not on
+3. Run in QEMU first: ``just run-arm`` — if it works in QEMU but not on
    hardware, the issue is likely device-tree or hardware-specific init
 4. Enable JTAG for hardware-level single-stepping
 

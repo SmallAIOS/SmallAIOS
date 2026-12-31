@@ -11,7 +11,7 @@
 //! | Slot | Exception                | Handling                                   |
 //! |------|--------------------------|--------------------------------------------|
 //! | 4    | synchronous, EL1 on SP_EL1 | `svc` goes to the syscall handler; anything else is fatal |
-//! | 5    | IRQ, EL1 on SP_EL1       | interrupt dispatch (`qemu-virt` only)      |
+//! | 5    | IRQ, EL1 on SP_EL1       | interrupt dispatch (where the tick is built) |
 //! | rest | everything else          | fatal: print what happened and stop        |
 //!
 //! Before this table existed `VBAR_EL1` was never written, so any fault
@@ -43,8 +43,9 @@
 //! Handlers run with interrupts masked (the CPU sets `PSTATE.I` on entry
 //! and nothing clears it), so interrupts do not nest.
 //!
-//! This module is for bare-metal builds only. The Tegra234 build is a UEFI
-//! application that runs while UEFI still owns the vectors.
+//! In the UEFI builds the table must not be installed while boot services
+//! are running: the firmware takes its own interrupts through `VBAR_EL1`
+//! when it runs at EL1.
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -240,7 +241,7 @@ irq_exception_entry:
     fatal = sym exc_fatal,
     svc = sym crate::syscall::svc_handler,
     irq = sym exc_irq_dispatch,
-    irq_live = const cfg!(feature = "qemu-virt") as u32,
+    irq_live = const cfg!(any(feature = "qemu-virt", target_os = "uefi")) as u32,
     selftest = const cfg!(feature = "irq-selftest") as u32,
 );
 
@@ -281,7 +282,7 @@ pub const fn fp_enabled(cpacr_el1: u64) -> bool {
     (cpacr_el1 >> 20) & 0b11 == 0b11
 }
 
-const _: () = assert!(fp_enabled(crate::boot::CPACR_EL1_FPEN));
+const _: () = assert!(fp_enabled(crate::el2::CPACR_EL1_FPEN));
 const _: () = assert!(!fp_enabled(0) && !fp_enabled(1 << 20) && !fp_enabled(1 << 21));
 
 /// Point `VBAR_EL1` at the vector table and return the table's address.
@@ -295,7 +296,7 @@ pub unsafe fn install() -> Result<u64, InstallError> {
     if crate::interrupts::current_el() != 1 {
         return Err(InstallError::NotEl1);
     }
-    let table = core::ptr::addr_of!(EXCEPTION_VECTORS) as u64;
+    let table = table_address();
     if !is_valid_vbar(table) {
         return Err(InstallError::Misaligned);
     }
@@ -308,6 +309,29 @@ pub unsafe fn install() -> Result<u64, InstallError> {
     Ok(table)
 }
 
+/// Where the linker put the vector table.
+pub fn table_address() -> u64 {
+    core::ptr::addr_of!(EXCEPTION_VECTORS) as u64
+}
+
+/// Make a system call that does not exist and return the answer, which
+/// should be the kernel's "no such system call". This goes through the vector table, the entry
+/// code, the handler and the return, without needing an interrupt.
+///
+/// # Safety
+/// The table must be installed.
+#[cfg(target_os = "uefi")]
+pub unsafe fn svc_round_trip() -> i64 {
+    let result: i64;
+    core::arch::asm!(
+        "svc #0",
+        in("x8") u64::MAX,
+        inlateout("x0") 0i64 => result,
+        clobber_abi("C"),
+    );
+    result
+}
+
 /// Whether `addr` can be written to `VBAR_EL1`: the low 11 bits are reserved.
 pub const fn is_valid_vbar(addr: u64) -> bool {
     addr.is_multiple_of(VECTOR_TABLE_SIZE as u64)
@@ -318,7 +342,7 @@ const _: () = assert!(!is_valid_vbar(0x4008_0400) && !is_valid_vbar(0x4008_0804)
 
 /// Interrupt entry point, called from the vector table with the saved frame.
 extern "C" fn exc_irq_dispatch(_frame: *mut u64) {
-    #[cfg(feature = "qemu-virt")]
+    #[cfg(any(feature = "qemu-virt", target_os = "uefi"))]
     crate::tick::on_irq();
 }
 
@@ -358,6 +382,7 @@ pub const fn class_name(ec: u64) -> &'static str {
         0x07 => "fp-simd-access-trap",
         0x0E => "illegal-execution-state",
         0x15 => "svc",
+        0x16 => "hvc",
         0x18 => "system-register-trap",
         0x20 => "instruction-abort-lower-el",
         0x21 => "instruction-abort",
@@ -423,8 +448,8 @@ extern "C" fn exc_fatal(slot: u64, frame: *const u64) -> ! {
     // A running tick timer keeps its interrupt pending, and a pending
     // interrupt wakes `wfi` even while it is masked: without this the
     // halt loop below would spin at full speed instead of idling.
-    #[cfg(feature = "qemu-virt")]
-    crate::interrupts::vtimer_stop();
+    #[cfg(any(feature = "qemu-virt", target_os = "uefi"))]
+    crate::tick::stop();
     stop();
 }
 

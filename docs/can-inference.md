@@ -4,6 +4,13 @@ SmallAIOS can serve ONNX inference directly over a CAN bus, enabling
 real-time AI for automotive ADAS, industrial robotics, drones, and
 avionics.
 
+**State today:** library only. The parts below exist and are tested, but
+the container is not yet connected to a real bus. It always uses an
+in-process stand-in controller, also for `mcp2515` and `axi`, and prints a
+warning for these two. It does not read the routing file: the routing table is
+empty, so no received frame starts an inference
+(`start_can_dataflow_runner` in `container/src/main.rs`).
+
 ## Architecture
 
 ```
@@ -65,7 +72,7 @@ Set environment variables in your container:
 |----------|-------------|---------|
 | `SMALLAIOS_BUS_BACKEND` | Set to `can` to enable | `can` |
 | `SMALLAIOS_CAN_DEVICE` | CAN controller spec | `loopback`, `mcp2515:/dev/spidev0.0`, `axi:0x40000000` |
-| `SMALLAIOS_CAN_ROUTING` | Path to routing TOML | `/etc/smallaios/can-routes.toml` |
+| `SMALLAIOS_CAN_ROUTING` | Path to routing TOML (printed, not read yet) | `/etc/smallaios/can-routes.toml` |
 
 ## Routing Table Format
 
@@ -78,9 +85,9 @@ Topics use the standard SmallAIOS pattern:
 
 | Driver | Status | Use case |
 |--------|--------|----------|
-| `loopback` | Production | Testing, simulation |
-| `mcp2515` | Production | SPI-attached CAN (Raspberry Pi, embedded Linux) |
-| `axi_can` | Production | Xilinx FPGA AXI CAN IP |
+| `loopback` | Works, inside the process only | Testing, simulation |
+| `mcp2515` | Driver is library only; the container uses the stand-in | SPI-attached CAN (Raspberry Pi, embedded Linux) |
+| `axi_can` | Driver is library only; the container uses the stand-in | Xilinx FPGA AXI CAN IP |
 
 ## CANaerospace (ARINC 825)
 

@@ -124,23 +124,15 @@ pub const GPU_IRQ_NONSTALL: u32 = 190;
 // `EFI_DTB_TABLE_GUID` — see `boot_uefi.rs` (sub-PR 2c) — so the kernel
 // doesn't bundle its own DTS.
 
-/// **Tegra Combined UART (TCU)** mailbox at `0x0C28_0000`. NVIDIA's
-/// UEFI on Jetson Orin sends `con_out` through this mailbox; the
-/// SCE/RCE/BPMP firmware drains the FIFO and routes bytes to the
-/// physical UART pin wired to the J-class carrier's debug header.
-/// The mailbox stays alive across `ExitBootServices` because the
-/// firmware draining it is independent of UEFI's lifecycle.
+/// The **Tegra Combined UART (TCU)** transmit mailbox: shared mailbox 1 of
+/// the always-on HSP block. The block is at `0x0C15_0000`; its mailboxes
+/// start 64 KiB in and are 32 KiB apart.
 ///
-/// Earlier iterations tried UART_1 at `0x0310_0000` directly, but
-/// NVIDIA's UEFI gates UART_1's clock before exit, producing an SError
-/// (EC=0x2F) on register access from EL1 post-EBS. The TCU mailbox
-/// is the path that survives.
-///
-/// The TCU is *not* NS16550-compatible — it's a write-only mailbox
-/// with a 1-byte payload + a "last in transaction" header bit. See
-/// `tegra234_uart::putc` for the protocol.
+/// Not a UART register block: see `tegra234_uart` for the protocol. The
+/// physical UART behind it is UARTC at `0x0C28_0000`, which belongs to the
+/// SPE and must not be touched from the CPU.
 #[cfg(feature = "tegra234")]
-pub const UART_BASE: usize = 0x0C28_0000;
+pub const UART_BASE: usize = 0x0C15_0000 + 0x1_0000 + 0x8000;
 
 /// GICv3 Distributor base (Tegra234 puts the GIC at the Tegra-family
 /// SCF address; same for Orin Nano / NX / AGX).
@@ -244,7 +236,7 @@ mod tests {
     #[cfg(feature = "tegra234")]
     #[test]
     fn test_tegra234_addresses() {
-        assert_eq!(UART_BASE, 0x0C28_0000);
+        assert_eq!(UART_BASE, 0x0C16_8000);
         assert_eq!(GICD_BASE, 0x0F40_0000);
         assert_eq!(GICR_BASE, 0x0F44_0000);
         assert_eq!(DRAM_BASE, 0x8000_0000);

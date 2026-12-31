@@ -51,7 +51,7 @@ The repository SHALL produce a UEFI-bootable USB image (`build-jetson-usb.img`) 
 
 - **GIVEN** a J4012 booted from the USB stick image with a USB-to-TTL serial cable connected to the Tegra234 UART header
 - **WHEN** the SmallAIOS unikernel reaches its main entry point
-- **THEN** the boot banner SHALL appear over the Tegra Combined UART (TCU) at the documented MMIO base (`0x0c280000`) at the documented baud rate
+- **THEN** the boot banner SHALL appear over the Tegra Combined UART (TCU) through its mailbox (`0x0c168000`) at the documented baud rate
 - **AND** the GICv3 distributor + redistributor init SHALL log success
 - **AND** the cooperative scheduler SHALL reach its idle loop and emit at least one heartbeat tick that is observable on the serial console
 

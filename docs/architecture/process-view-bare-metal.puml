@@ -1,0 +1,71 @@
+@startuml SmallAIOS Process View Bare Metal
+' State of the develop branch.
+' Sources: kernel_main in arch/{x86_64,aarch64,riscv64}/src/lib.rs,
+'          efi_main in arch/aarch64/src/boot_uefi.rs,
+'          docs/jetson-orin-uefi-boot.md (serial log of the board),
+'          .github/workflows/ci.yml (which target a job boots).
+!theme plain
+title SmallAIOS Process View — Bare-Metal Kernels\neach column shows how far kernel_main gets today
+
+skinparam defaultFontName "Segoe UI"
+skinparam shadowing false
+skinparam ActivityBackgroundColor #D5F5E3
+skinparam ActivityBorderColor #27AE60
+
+start
+split
+  #D6EAF8:**x86-64**\nMultiboot2 loader;
+  #FEF9E7:Serial console;
+  #FEF9E7:Speculative-execution\nprotections;
+  #FEF9E7:Read the memory map;
+  #FEF9E7:Print "Boot complete.\nHalting.";
+  #E5E8E8:CI builds it, no recorded boot.\nThe entry code expects 64-bit mode,\na Multiboot2 loader starts it in 32-bit;
+  kill
+split again
+  #D6EAF8:**RISC-V**\nQEMU virt, OpenSBI;
+  :Serial console;
+  :Read the device tree\nand the memory map;
+  :Print "Boot complete.\nHalting.";
+  #E5E8E8:Boots in QEMU by hand.\nThe CI job did not start QEMU\n(log of 2026-12-28);
+  kill
+split again
+  #D6EAF8:**AArch64**\nQEMU virt,\nalso with KVM on Orin;
+  :Drop from EL2 to EL1\nif needed;
+  :Exception vectors;
+  :Memory map, heap;
+  :GICv3 and\n1000 Hz timer tick;
+  :Idle loop with a\nheartbeat every second;
+  #E5E8E8:CI boots it in QEMU\nand checks the tick;
+  kill
+split again
+  #D6EAF8:**Jetson Nano**\n(Tegra X1), U-Boot;
+  #FEF9E7:Exception vectors,\nmemory map, heap;
+  #FEF9E7:PCIe scan, HDMI console;
+  #FEF9E7:Small demo on the CPU:\nMatMul, ReLU, Softmax;
+  #FEF9E7:GPU power and clocks,\nno GPU work;
+  #FEF9E7:Halt;
+  #E5E8E8:CI builds it,\nbut does not boot it;
+  kill
+split again
+  #D6EAF8:**Jetson Orin NX**\n(Tegra234), UEFI;
+  :Device tree, UEFI memory map,\nown serial console;
+  :Leave UEFI;
+  :Drop from EL2 to EL1;
+  :Exception vectors, heap;
+  :GICv3 and\n1000 Hz timer tick;
+  :Idle loop with a\nheartbeat every second;
+  #E5E8E8:Longest run on the board:\njust under six minutes.\nStill uses UEFI's page tables.\nStays inside UEFI if the\nserial mailbox does not work;
+  kill
+end split
+
+legend bottom
+  |= Color |= Meaning |
+  |<#D5F5E3> green | works today |
+  |<#FEF9E7> yellow | built, no recorded boot |
+  |<#E5E8E8> gray | remark |
+  **Planned for bare metal, called by no kernel today:** scheduler, capabilities, verified boot, network,
+  IPC, file systems, device drivers, and inference beyond the Jetson Nano demo.
+  The next steps on the Orin are in **orin-path.puml** (in progress, not merged).
+endlegend
+
+@enduml

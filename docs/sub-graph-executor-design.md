@@ -1,7 +1,8 @@
 # Sub-Graph Executor Design
 
 > Status: Design document for Phase 2 of the ONNX coverage roadmap (`generative-llm-v1`).
-> Implementation lives in `onnx-rt/src/sub_executor.rs` (to be created).
+> Implemented in `onnx-rt/src/sub_executor.rs`; `dispatch_if`, `dispatch_loop` and
+> `dispatch_scan` in `onnx-rt/src/executor.rs` call it.
 > This document is the authoritative reference for that module and will be referenced
 > from the OpenSpec change and by future implementers.
 
@@ -418,6 +419,9 @@ Phase 2 extends this with the following rules:
    own limit.
 
 ### 6.1 Diagram: Profile Row Structure for a Nested Dispatch
+
+Planned, not implemented: `onnx-rt/src/profile.rs` has no `parent_index` and no
+rows for each iteration.
 
 ```
 InferenceProfile.operators: Vec<OperatorMeasurement>

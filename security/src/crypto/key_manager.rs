@@ -397,7 +397,10 @@ impl KeyManager {
     ///
     /// Executes Known Answer Tests (KATs) for:
     /// - SHA-3-256 (production implementation)
-    /// - AES-256-GCM (stub — always passes)
+    ///
+    /// Not covered yet: AES-256-GCM, ML-KEM-768, ML-DSA-65 and the other
+    /// algorithms. They are implemented, but this function does not test
+    /// them. No program calls this function at start-up.
     ///
     /// Returns `Ok(())` if all tests pass, `Err(SelfTestFailed)` otherwise.
     /// The crypto module MUST NOT perform operations if self-test fails.
@@ -428,9 +431,8 @@ impl KeyManager {
             return Err(KeyManagerError::SelfTestFailed);
         }
 
-        // KAT 3: AES-256-GCM (stub - other crypto is not yet implemented)
-        // When AES-GCM is implemented, this will use a NIST test vector.
-        // For now, this is a placeholder that passes.
+        // Missing: known-answer tests for AES-256-GCM, ML-KEM-768 and
+        // ML-DSA-65. The algorithms exist in this crate, the tests do not.
 
         self.self_test_passed = true;
         Ok(())

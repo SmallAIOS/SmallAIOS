@@ -1,79 +1,78 @@
 @startuml SmallAIOS Physical View
+' State of the develop branch.
+' Sources: Dockerfile*, docker-compose.yml, .github/workflows/release.yml,
+'          arch/*/src/lib.rs, docs/jetson-*.md, .github/workflows/ci.yml.
 !theme plain
-title SmallAIOS Physical View — Deployment Targets
+title SmallAIOS Physical View — Where It Runs Today
 
+left to right direction
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
+skinparam nodesep 14
+skinparam ranksep 60
 skinparam node {
   BackgroundColor #FDEBD0
   BorderColor #E67E22
 }
 skinparam artifact {
-  BackgroundColor #D5F5E3
-  BorderColor #27AE60
+  BackgroundColor<<works>> #D5F5E3
+  BorderColor<<works>> #27AE60
+  BackgroundColor<<library>> #FEF9E7
+  BorderColor<<library>> #F1C40F
 }
+hide stereotype
 
-' === Bare Metal / VM Targets ===
-frame "Bare Metal / VM" {
-  node "x86-64 Server\n(QEMU / VMware)" as x86 {
-    artifact "smallaios-x86_64" as kx86
-    note bottom: GDT, IDT, APIC\nPCI, VirtIO-net
+actor "HTTP client" as client
+database "immudb server" as immudb
+
+' === Container: a Linux process ===
+frame "Container (Linux process, needs a Linux host)" {
+  node "x86-64 or ARM64 host" as hcpu {
+    artifact "Dockerfile\nstatic program, CPU,\npublished on ghcr.io" <<works>> as ccpu
   }
-
-  node "AArch64 Board\n(RPi4 / Generic)" as arm {
-    artifact "smallaios-aarch64" as karm
-    note bottom: GICv3, PSCI\nDeviceTree
+  node "Jetson Orin NX with L4T Linux" as hjet {
+    artifact "Dockerfile.jetson\nDockerfile.jetson.slim\nCPU and CUDA" <<works>> as cjet
   }
-
-  node "Jetson Nano\n(Tegra X1)" as jetson {
-    artifact "smallaios-aarch64\n(tegra-x1)" as kjetson
-    note bottom: Tegra PCIe, GPU\nDisplay, HDMI
-  }
-
-  node "RISC-V Board\n(QEMU virt)" as riscv {
-    artifact "smallaios-riscv64" as krv
-    note bottom: SBI, PLIC, CLINT\nVirtIO
+  node "x86-64 host with NVIDIA card" as hgpu {
+    artifact "Dockerfile.cuda\nCPU and CUDA,\nCI builds the image,\nno recorded run" <<library>> as cgpu
   }
 }
 
-' === Container Targets ===
-frame "Container" {
-  node "Docker / K8s\nx86-64 Host" as dx86 {
-    artifact "smallaios-container\n(musl)" as cx86
-    note bottom: 594 KB image\nfrom scratch
+client --> ccpu : "plain HTTP,\nport 8080"
+client --> cjet : "plain HTTP,\nport 8080"
+client --> cgpu : "plain HTTP,\nport 8080"
+ccpu ..> immudb : "TLS 1.3, only in your own build\nwith feature audit-export"
+
+' === Bare metal / VM: kernels of their own ===
+frame "Kernel (no Linux, no network, serial console only)" {
+  node "QEMU virt, AArch64\n(emulated, or KVM on a Jetson Orin)" as qarm {
+    artifact "smallaios-aarch64\nheap, GICv3, 1000 Hz tick,\nidle loop" <<works>> as karm
   }
-
-  node "Docker / K8s\nARM64 Host" as darm {
-    artifact "smallaios-container\n(musl)" as carm
+  node "QEMU virt, RISC-V" as qrv {
+    artifact "smallaios-riscv64\nmemory map, halt" <<works>> as krv
+  }
+  node "Jetson Orin NX (Tegra234)\nUEFI, from a USB stick" as orin {
+    artifact "smallaios-uefi.efi\nleaves UEFI, EL1, 1000 Hz tick,\nlongest run under six minutes" <<works>> as korin
+  }
+  node "x86-64 machine or VM\n(Multiboot2)" as x86 {
+    artifact "smallaios-x86_64\nbuilt in CI,\nno recorded boot" <<library>> as kx86
+  }
+  node "Jetson Nano (Tegra X1)\nU-Boot" as nano {
+    artifact "smallaios-aarch64, tegra-x1\nPCIe, HDMI, small CPU demo,\nno boot test in CI" <<library>> as knano
   }
 }
 
-' === Network ===
-cloud "Network" as net {
-  [QUIC/H3 + TLS 1.3]
-  [TCP/UDP]
-  [DHCP / Static IP]
-}
+ccpu -[hidden]-> karm
+cjet -[hidden]-> karm
 
-x86 -- net
-arm -- net
-jetson -- net
-riscv -- net
-dx86 -- net
-darm -- net
-
-' === Peripherals ===
-frame "Peripheral I/O" as periph {
-  [I2C / SPI / GPIO]
-  [UART Serial]
-  [USB (xHCI)]
-  [CAN / ARINC 429]
-  [CSI Camera]
-  [SDR (HackRF)]
-}
-
-arm -- periph
-jetson -- periph
-riscv -- periph
+legend right
+  |= Color |= Meaning |
+  |<#D5F5E3> green | works today |
+  |<#FEF9E7> yellow | built, no recorded run |
+  |<#FDEBD0> orange | machine |
+  **Library only, connected to no program:** TCP/IP and QUIC, DHCP,
+  I2C, SPI, GPIO, UART, CSI camera, USB, SDR and all bus controllers.
+  **In progress, not merged:** Granite on the bare Orin, see orin-path.puml.
+endlegend
 
 @enduml
