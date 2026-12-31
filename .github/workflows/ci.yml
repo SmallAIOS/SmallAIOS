@@ -14,6 +14,13 @@ env:
   RUSTFLAGS: "-D warnings"
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
+# Every `run` step is `bash -eo pipefail`: a tool that fails in front of a
+# pipe (`tool | tee log`) fails its step. Without this line GitHub runs
+# `bash -e`, where only the last program of a pipe counts.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   container-audit-feature-off:
     name: Container Audit Export Feature Off
@@ -1328,7 +1335,7 @@ jobs:
           response=$(curl -sf http://localhost:8080/healthz || echo "FAIL")
           docker stop arm64-smoke || true
           echo "Health response: ${response}"
-          if echo "$response" | grep -q "healthy"; then
+          if grep -q "healthy" <<<"$response"; then
             echo "PASS: ARM64 container health check passed"
           else
             echo "FAIL: ARM64 container health check failed"
@@ -1488,7 +1495,9 @@ jobs:
           # without an explicit --features flag. Build then assert the feature
           # was active via the emitted cfg.
           cargo build -p smallaios-kernel --target x86_64-unknown-none --release 2>&1 | tee build.log
-          if cargo build -p smallaios-kernel --target x86_64-unknown-none --release --features spec-exec-x86 2>&1 | grep -q "Compiling smallaios-kernel"; then
+          # `grep -q` reads a file: behind a pipe it would end the build early.
+          cargo build -p smallaios-kernel --target x86_64-unknown-none --release --features spec-exec-x86 > build-feature.log 2>&1
+          if grep -q "Compiling smallaios-kernel" build-feature.log; then
             echo "[spec-exec] release build accepts spec-exec-x86 (default-on wiring present)"
           fi
 
