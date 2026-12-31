@@ -247,11 +247,17 @@ def verify(groups, exclusions):
 # Emitters
 # ---------------------------------------------------------------------------
 
-def emit_gha(groups, except_groups=()):
+def on_runner(group, prefixes):
+    """Does this group's runner label begin with one of the prefixes?"""
+    return group.get("runner", "ubuntu-latest").startswith(tuple(prefixes)) if prefixes else False
+
+
+def emit_gha(groups, except_groups=(), except_runners=()):
     include = [
         {"group": name, "runner": g.get("runner", "ubuntu-latest")}
         for name, g in sorted(groups.items())
         if g.get("ci", True) and name not in except_groups
+        and not on_runner(g, except_runners)
     ]
     print(json.dumps({"include": include}))
 
@@ -318,6 +324,24 @@ def run_all(groups):
     return worst
 
 
+def run_runner(groups, prefix, dry_run=False):
+    """Run every ci group whose runner label begins with `prefix`.
+
+    The job for such a runner (macOS in ci.yml) calls this, so that a new
+    group for the same runner is run there without a change to ci.yml.
+    No such group is an error: the job would otherwise test nothing.
+    """
+    names = [name for name, group in sorted(groups.items())
+             if group.get("ci", True) and on_runner(group, [prefix])]
+    if not names:
+        print(f"[test-matrix] FAIL: no ci group has a runner that begins with {prefix!r}")
+        return 1
+    worst = 0
+    for name in names:
+        worst = worst or run_group(groups, name, dry_run=dry_run)
+    return worst
+
+
 def emit_clippy_args(groups):
     crates = []
     features = []
@@ -355,7 +379,12 @@ def main(argv=None):
     parser.add_argument("--emit", choices=["gha", "clippy-args", "cov-args"])
     parser.add_argument("--except", dest="except_groups", action="append", default=[],
                         metavar="GROUP", help="omit GROUP from --emit gha output")
+    parser.add_argument("--except-runner", dest="except_runners", action="append", default=[],
+                        metavar="PREFIX", help="omit groups whose runner label begins with "
+                        "PREFIX from --emit gha output")
     parser.add_argument("--run", metavar="GROUP")
+    parser.add_argument("--run-runner", metavar="PREFIX",
+                        help="run every ci group whose runner label begins with PREFIX")
     parser.add_argument("--run-all", action="store_true",
                         help="run every host-compatible ci group (skips print loudly)")
     parser.add_argument("--dry-run", action="store_true")
@@ -365,7 +394,7 @@ def main(argv=None):
 
     groups, exclusions = load_matrix(args.matrix)
     if args.emit == "gha":
-        emit_gha(groups, except_groups=args.except_groups)
+        emit_gha(groups, except_groups=args.except_groups, except_runners=args.except_runners)
         return 0
     if args.emit == "clippy-args":
         emit_clippy_args(groups)
@@ -375,6 +404,8 @@ def main(argv=None):
         return 0
     if args.run_all:
         return run_all(groups)
+    if args.run_runner:
+        return run_runner(groups, args.run_runner, dry_run=args.dry_run)
     if args.run:
         return run_group(groups, args.run, dry_run=args.dry_run)
     if args.verify:

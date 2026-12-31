@@ -37,6 +37,7 @@ import binascii
 import os
 import re
 import sys
+import tomllib
 import zlib
 
 from test_matrix import load_matrix
@@ -46,6 +47,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 README = "README.md"
 DIAGRAM = "docs/architecture.puml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
+FORMAL_MODELS = "formal/models.toml"
 OPERATORS = "onnx-rt/src/operators.rs"
 SYSCALLS = "kernel/src/syscall/mod.rs"
 
@@ -138,11 +140,21 @@ def syscall_numbers(root):
     return names
 
 
+def formal_lists(root):
+    """The lists of formal models that CI and the `just` recipes run."""
+    try:
+        return tomllib.loads(read(root, FORMAL_MODELS))
+    except tomllib.TOMLDecodeError as err:
+        raise CheckError(f"{FORMAL_MODELS}: {err}") from err
+
+
 def tla_models(root):
-    """Models in the list of the CI job `tla-verify`."""
-    job = section(read(root, CI_WORKFLOW), "\n  tla-verify:", "\n          done",
-                  CI_WORKFLOW)
-    names = unique(section(job, "models=(", ")", CI_WORKFLOW).split(), "TLA+ models")
+    """Models that scripts/tla_verify.py runs in the CI job `tla-verify`."""
+    try:
+        listed = formal_lists(root)["tla"]["models"]
+    except (KeyError, TypeError):
+        raise CheckError(f"{FORMAL_MODELS}: no list tla.models") from None
+    names = unique(listed, "TLA+ models")
     for name in names:
         for suffix in ("tla", "cfg"):
             if not os.path.isfile(os.path.join(root, "formal/tla", f"{name}.{suffix}")):
@@ -151,10 +163,11 @@ def tla_models(root):
 
 
 def spin_models(root):
-    """Files matched by the loop of the CI job `spin-verify`."""
-    job = section(read(root, CI_WORKFLOW), "\n  spin-verify:", "\n          done",
-                  CI_WORKFLOW)
-    folders = re.findall(r"(\S+)/\*\.pml", job)
+    """Files that scripts/spin_verify.py runs in the CI job `spin-verify`."""
+    try:
+        folders = formal_lists(root)["spin"]["folders"]
+    except (KeyError, TypeError):
+        raise CheckError(f"{FORMAL_MODELS}: no list spin.folders") from None
     found = []
     for folder in folders:
         try:

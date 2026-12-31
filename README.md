@@ -166,7 +166,7 @@ docker compose --profile jetson up --build         # Jetson Orin (full JetPack b
 | Surface | Build / run | Hardware | Status |
 |---------|-------------|----------|--------|
 | QEMU ARM64 | `just run-arm` | Any host with QEMU | Works: runs a timer tick; no inference |
-| QEMU RISC-V | The command under [Quick Start](#quick-start). `just run-riscv` fails today: it connects the terminal twice | Any host with QEMU | Works: boots and halts; no inference |
+| QEMU RISC-V | `just run-riscv`, or the command under [Quick Start](#quick-start) | Any host with QEMU | Works: boots and halts; no inference |
 | QEMU x86-64 | `just run-x86` | Any host with QEMU | Builds; no recorded boot (see [What runs today](#what-runs-today)) |
 | Jetson Orin under KVM (smoke test) | `just run-jetson-kvm SSH_HOST=user@orin` | Jetson Orin (any carrier) on JetPack 6 / L4T R36.4+ | Phase 1 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) |
 | Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — leaves UEFI, drops from EL2 to EL1 and runs a 1000 Hz tick on real hardware; a run of ten minutes or more is still to do |
@@ -182,7 +182,7 @@ The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on ev
 - Format check (`cargo fmt`) and Clippy lint
 - Unit tests: the default group (at least <!--count:test-floor-->5,000<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
-- QEMU boot test for AArch64. A RISC-V job exists, but in the run of 2026-12-28 QEMU did not start and the job still passed
+- QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed on a PC, not yet in a CI run
 - TLA+ and SPIN models
 - Code coverage (Codecov) and static analysis (SonarCloud)
 
@@ -194,8 +194,8 @@ See [docs/code-quality.md](docs/code-quality.md) for how to handle a CodeQL aler
 ## Formal Verification
 
 <!--count:tla-models-->24<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
-**small model**; it does not check the Rust code. In the run of 2026-12-31 on `develop` (`e938b9b`) all of them passed. The job
-reports success even if a model fails, so read its log.
+**small model**; it does not check the Rust code. In the run of 2026-12-31 on `develop` (`e938b9b`) all of them passed. A model
+that fails or reaches its time limit fails the job. No model is checked for deadlocks: TLC runs with that check switched off.
 
 - **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate
 - **Bus protocols**: CanArbitration, Arinc429Scheduler, AfdxVirtualLink, Mil1553Protocol, SpaceWireLink, DdsReliableDelivery, DdsDiscovery
@@ -204,9 +204,11 @@ reports success even if a model fails, so read its log.
 - **Audit export**: AuditExport
 - **Jetson Orin**: BpmpChannel
 
-<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. In the log of the run of 2026-12-25, two
-finished without an error (`TcpStateMachine`, `ipc_pubsub`). In three the checker found an error and the job still printed
-"OK" (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`). `PubSubRouting` ran out of memory and `lockout` gave no result.
+<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. Two are verified (`TcpStateMachine`,
+`ipc_pubsub`). In three the checker finds an error (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`),
+`PubSubRouting` runs out of memory and `lockout` does not run. [formal/known-failures.toml](formal/known-failures.toml)
+names these five with the reason. The job fails when the result of any model differs from that list (Spin 6.5.4 on a PC,
+2026-12-31).
 
 The Lean 4 proofs in `formal/lean4/` are experimental; CI does not check them.
 
