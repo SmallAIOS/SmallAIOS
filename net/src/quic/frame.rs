@@ -160,12 +160,25 @@ pub struct AckFrame {
 }
 
 /// CRYPTO frame data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CryptoFrame {
     /// Byte offset in the crypto stream.
     pub offset: u64,
     /// Crypto data.
     pub data: Vec<u8>,
+}
+
+/// Leaves out the handshake bytes, which can be a session ticket.
+impl fmt::Debug for CryptoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CryptoFrame")
+            .field("offset", &self.offset)
+            .field(
+                "data",
+                &format_args!("<redacted, {} bytes>", self.data.len()),
+            )
+            .finish()
+    }
 }
 
 /// STREAM frame data.
@@ -976,6 +989,17 @@ mod tests {
         };
         let text = alloc::format!("{frame:?}");
         assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
+    }
+
+    #[test]
+    fn debug_output_hides_handshake_bytes() {
+        let frame = CryptoFrame {
+            offset: 1,
+            data: vec![199u8; 5],
+        };
+        let text = alloc::format!("{frame:?}");
+        assert!(text.contains("<redacted, 5 bytes>"), "{text}");
         assert!(!text.contains("199"), "{text}");
     }
 }

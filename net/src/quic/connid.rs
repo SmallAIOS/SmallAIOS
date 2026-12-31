@@ -57,7 +57,6 @@ impl ConnectionId {
 }
 
 /// Connection ID manager — tracks local and remote CIDs.
-#[derive(Debug)]
 pub struct ConnectionIdManager {
     /// Local CIDs (we generated these, remote sends to us using them).
     local_cids: Vec<ConnectionId>,
@@ -71,6 +70,20 @@ pub struct ConnectionIdManager {
     cid_length: usize,
     /// Seed for deterministic CID generation (in lieu of real CSPRNG).
     gen_seed: u64,
+}
+
+/// Leaves out the generator state: the newest reset token follows from it.
+impl fmt::Debug for ConnectionIdManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionIdManager")
+            .field("local_cids", &self.local_cids)
+            .field("remote_cids", &self.remote_cids)
+            .field("next_local_seq", &self.next_local_seq)
+            .field("retire_prior_to", &self.retire_prior_to)
+            .field("cid_length", &self.cid_length)
+            .field("gen_seed", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ConnectionIdManager {
@@ -399,5 +412,17 @@ mod tests {
         let text = alloc::format!("{cid:?}");
         assert!(text.contains("<redacted>"), "{text}");
         assert!(!text.contains("199"), "{text}");
+    }
+
+    #[test]
+    fn debug_output_hides_generator_state() {
+        let mut manager = ConnectionIdManager::new(8).unwrap();
+        manager.generate_local_cid().unwrap();
+        let text = alloc::format!("{manager:?}");
+        assert!(text.contains("gen_seed: \"<redacted>\""), "{text}");
+        assert!(
+            !text.contains(&alloc::format!("{}", manager.gen_seed)),
+            "{text}"
+        );
     }
 }

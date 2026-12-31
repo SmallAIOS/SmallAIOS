@@ -8,6 +8,7 @@
 
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// QUIC v1 version number.
 pub const QUIC_VERSION_1: u32 = 0x00000001;
@@ -89,7 +90,7 @@ impl PacketType {
 }
 
 /// QUIC long header (Initial, Handshake, 0-RTT, Retry).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LongHeader {
     /// Packet type.
     pub packet_type: PacketType,
@@ -107,6 +108,25 @@ pub struct LongHeader {
     pub token: Vec<u8>,
     /// Payload length (including packet number).
     pub payload_length: usize,
+}
+
+/// Leaves out the address validation token.
+impl fmt::Debug for LongHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LongHeader")
+            .field("packet_type", &self.packet_type)
+            .field("version", &self.version)
+            .field("dcid", &self.dcid)
+            .field("scid", &self.scid)
+            .field("packet_number", &self.packet_number)
+            .field("pn_length", &self.pn_length)
+            .field(
+                "token",
+                &format_args!("<redacted, {} bytes>", self.token.len()),
+            )
+            .field("payload_length", &self.payload_length)
+            .finish()
+    }
 }
 
 impl LongHeader {
@@ -853,5 +873,14 @@ mod tests {
             let bits = pt.to_type_bits();
             assert_eq!(PacketType::from_type_bits(bits), pt);
         }
+    }
+
+    #[test]
+    fn debug_output_hides_address_validation_token() {
+        let mut header = LongHeader::new(PacketType::Initial, &[1], &[2]).unwrap();
+        header.token = vec![199u8; 5];
+        let text = alloc::format!("{header:?}");
+        assert!(text.contains("<redacted, 5 bytes>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

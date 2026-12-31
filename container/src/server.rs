@@ -69,13 +69,19 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
-/// Leaves out header values (`Authorization`, cookies) and the body (prompts).
+/// Leaves out the query string, header values (`Authorization`, cookies) and
+/// the body (prompts).
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        let (path, query) = match self.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (self.path.as_str(), None),
+        };
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
-            .field("path", &self.path)
+            .field("path", &path)
+            .field("has_query", &query.is_some())
             .field("header_names", &names)
             .field(
                 "body",
@@ -799,16 +805,18 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_hides_header_values_and_body() {
+    fn debug_output_hides_query_header_values_and_body() {
         let request = HttpRequest {
             method: "POST".into(),
-            path: "/v1/messages".into(),
+            path: "/v1/messages?key=hidden-query".into(),
             headers: vec![("authorization".into(), "Bearer hidden-token".into())],
             body: vec![199u8; 3],
         };
         let text = format!("{request:?}");
         assert!(text.contains("authorization"), "{text}");
         assert!(text.contains("<redacted, 3 bytes>"), "{text}");
+        assert!(text.contains("\"/v1/messages\""), "{text}");
+        assert!(!text.contains("hidden-query"), "{text}");
         assert!(!text.contains("hidden-token"), "{text}");
         assert!(!text.contains("199"), "{text}");
     }

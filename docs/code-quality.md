@@ -20,7 +20,8 @@ GitHub shows two different things under "Security and quality":
 
 - **The Code Quality view** shows findings about maintainability and
   reliability. It has its own settings and findings. Dismissing a code scanning
-  alert does not change it.
+  alert does not change it. GitHub does not list Rust among the languages it
+  covers, so expect no CodeQL findings there for the Rust code.
 
 ## Suppression Policy
 
@@ -31,7 +32,8 @@ Use the first step that applies:
    unexpected value prints its kind (`type_tag()`) instead.
 2. **Move test vectors** into a test-vector module (next section).
 3. **Ask for a recorded dismissal.** Only for a false positive, such as a public
-   constant of a standard. Add an entry to
+   constant of a standard, or for a made-up value in test code (reason
+   `used in tests`). Add an entry to
    [codeql-dismissals.md](codeql-dismissals.md) with the exact comment and the
    state "waiting for the owner's go". The repository owner decides on each
    alert. After the dismissal, update the state.
@@ -65,8 +67,11 @@ they must hold data only. Code in them would not be scanned.
 Do not derive `Debug` for a type that holds a password, password hash, TOTP
 secret, session token, traffic key, private key, or hash state over such data.
 Write the implementation by hand, print `<redacted>` for the secret, and add a
-test that the secret is absent from the text. `assert_eq!` and `panic!` print
-`Debug` text too, also in CI logs.
+test that the secret is absent from the text. The same holds for types that carry such
+data in a request, a response or a command line. `assert_eq!` and `panic!` print
+`Debug` text too, also in CI logs. In tests, do not put a variable
+named like a secret (`secret`, `password`, `token`) into an assertion message:
+CodeQL judges by the name and raises an alert.
 
 ## Triage Checklist
 

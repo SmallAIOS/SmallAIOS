@@ -7,7 +7,7 @@ CodeQL reports three open alerts on `develop`: a test that prints a configuratio
 ## What Changes
 
 - Configuration diagnostics name the kind of an unexpected value, not its content (closes alert 204 in code).
-- Types that hold passwords, password hashes, TOTP secrets, session tokens, traffic keys or private keys print a redacted `Debug`, with a test for each.
+- Types that hold passwords, password hashes, TOTP secrets, session tokens, traffic keys or private keys, or that carry them in a request, response or kernel command line, print a redacted `Debug`, with a test for each.
 - The SHA-2 start values are recomputed from their FIPS 180-4 definition in a unit test.
 - The suppression policy changes to what works: fix the code first, then the test-vector convention, then a dismissal on GitHub after the owner's explicit go, recorded in the repository.
 - `lgtm` comments and the CodeQL query filter that never took effect are removed; their reasons stay as plain comments.
@@ -29,4 +29,4 @@ None.
 - Code: `mgmt`, `auth`, `kernel` (auth), `net` (QUIC), `container`, `security`, `audit-export`. Only `Debug` text and two error texts change; no API or wire format does.
 - Comments only: `fs` and test-vector files.
 - `.github/codeql/codeql-config.yml` loses one filter without effect.
-- Alerts 197 and 198 were dismissed on GitHub under the owner's account on 2026-12-31, while this change was in work and not by it. The record holds the facts.
+- Alerts 197 and 198 were dismissed on GitHub under the owner's account on 2026-12-31, while this change was in work and not by it. The record holds the facts; the owner still has to confirm that this was his go.

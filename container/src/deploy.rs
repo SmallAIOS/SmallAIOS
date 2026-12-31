@@ -166,7 +166,7 @@ pub struct DhcpOption {
 }
 
 /// PXE/iPXE network boot provisioning configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PxeBootConfig {
     /// PXE protocol variant.
     pub protocol: PxeProtocol,
@@ -186,6 +186,27 @@ pub struct PxeBootConfig {
     pub ipxe_script_url: Option<String>,
     /// Target architecture.
     pub architecture: Architecture,
+}
+
+/// Leaves out the kernel command line, which can hold a password hash
+/// (`auth.skip-firstboot=`).
+impl fmt::Debug for PxeBootConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PxeBootConfig")
+            .field("protocol", &self.protocol)
+            .field("server_address", &self.server_address)
+            .field("kernel_path", &self.kernel_path)
+            .field("initrd_path", &self.initrd_path)
+            .field(
+                "cmdline",
+                &format_args!("<redacted, {} bytes>", self.cmdline.len()),
+            )
+            .field("verify_signature", &self.verify_signature)
+            .field("dhcp_options", &self.dhcp_options)
+            .field("ipxe_script_url", &self.ipxe_script_url)
+            .field("architecture", &self.architecture)
+            .finish()
+    }
 }
 
 impl PxeBootConfig {
@@ -281,7 +302,7 @@ pub enum PartitionTable {
 }
 
 /// VM image generation configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct VmImageConfig {
     /// Output image format.
     pub format: VmImageFormat,
@@ -301,6 +322,27 @@ pub struct VmImageConfig {
     pub initrd_path: Option<String>,
     /// Kernel command line.
     pub cmdline: String,
+}
+
+/// Leaves out the kernel command line, which can hold a password hash
+/// (`auth.skip-firstboot=`).
+impl fmt::Debug for VmImageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VmImageConfig")
+            .field("format", &self.format)
+            .field("architecture", &self.architecture)
+            .field("disk_size_mb", &self.disk_size_mb)
+            .field("partition_table", &self.partition_table)
+            .field("include_esp", &self.include_esp)
+            .field("compress", &self.compress)
+            .field("kernel_path", &self.kernel_path)
+            .field("initrd_path", &self.initrd_path)
+            .field(
+                "cmdline",
+                &format_args!("<redacted, {} bytes>", self.cmdline.len()),
+            )
+            .finish()
+    }
 }
 
 impl VmImageConfig {
@@ -913,5 +955,17 @@ mod tests {
         let text = alloc::format!("{config:?}");
         assert!(text.contains("<redacted, 4 bytes>"), "{text}");
         assert!(!text.contains("199"), "{text}");
+    }
+
+    #[test]
+    fn debug_output_hides_kernel_command_line() {
+        let mut pxe = PxeBootConfig::new_legacy("10.0.0.1", "/kernel", Architecture::Amd64);
+        pxe.cmdline = String::from("auth.skip-firstboot=hidden-hash");
+        let mut vm = VmImageConfig::qcow2(Architecture::Amd64);
+        vm.cmdline = pxe.cmdline.clone();
+        for text in [alloc::format!("{pxe:?}"), alloc::format!("{vm:?}")] {
+            assert!(text.contains("<redacted, 31 bytes>"), "{text}");
+            assert!(!text.contains("hidden-hash"), "{text}");
+        }
     }
 }

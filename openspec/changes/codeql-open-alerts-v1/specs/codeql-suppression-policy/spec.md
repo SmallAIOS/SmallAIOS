@@ -16,7 +16,7 @@ A CodeQL alert SHALL be handled by the first of these steps that applies:
 
 1. Change the code, if the alert is right or if a small change makes the code clearer or safer.
 2. Move known-answer test data into a test-vector module.
-3. Dismiss the alert on GitHub as a recorded false positive.
+3. Dismiss the alert on GitHub and record the dismissal.
 
 #### Scenario: Alert on test code that prints a value
 
@@ -40,13 +40,18 @@ A CodeQL alert SHALL be handled by the first of these steps that applies:
 
 ### Requirement: Recorded Dismissal of False Positives
 
-An alert SHALL be dismissed only when it is a false positive, such as a public constant of a standard, and only after the repository owner has explicitly allowed the dismissal of that alert. The dismissal SHALL give the reason `false positive` and a comment that points to the standard or to the code that proves the claim.
+An alert SHALL be dismissed only when it is a false positive, such as a public constant of a standard, or when it reports a made-up value in test code, and only after the repository owner has explicitly allowed the dismissal of that alert. The dismissal SHALL give the reason `false positive`, or `used in tests` for a value in test code, and a comment that points to the standard or to the code that proves the claim.
 
 #### Scenario: Public constant of a standard
 
 - **WHEN** CodeQL reports a constant that a standard publishes
 - **THEN** an entry with the state "waiting for the owner's go" SHALL be added to the record
 - **AND** the alert SHALL stay open until the owner allows the dismissal
+
+#### Scenario: Made-up password in a unit test
+
+- **WHEN** CodeQL reports a literal password in a unit test, and neither a code change nor a test-vector module fits
+- **THEN** the dismissal SHALL give the reason `used in tests`
 
 #### Scenario: Dismissed alert comes back
 

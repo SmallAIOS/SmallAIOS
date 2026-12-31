@@ -878,8 +878,8 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("<redacted, 1 fields>"), "{text}");
-        for secret in ["$argon2id$", "199", "hidden-value"] {
-            assert!(!text.contains(secret), "{secret} in {text}");
+        for needle in ["$argon2id$", "199", "hidden-value"] {
+            assert!(!text.contains(needle), "{needle} in {text}");
         }
     }
 }

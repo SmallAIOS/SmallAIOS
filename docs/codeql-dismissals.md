@@ -12,8 +12,12 @@ None.
 
 | Alert | File | Constant | Standard | Reason | State |
 |---|---|---|---|---|---|
-| 197 | `security/src/sha2.rs` | `H0_384` | FIPS 180-4 §5.3.4 | False positive: public start value of SHA-384, the same in every implementation. | Dismissed 2026-12-31 by `montge` |
-| 198 | `security/src/sha2.rs` | `H0_512` | FIPS 180-4 §5.3.5 | False positive: public start value of SHA-512, the same in every implementation. | Dismissed 2026-12-31 by `montge` |
+| 197 | `security/src/sha2.rs` | `H0_384` | FIPS 180-4 §5.3.4 | False positive: public start value of SHA-384, the same in every implementation. | Dismissed 2026-12-31 by `montge`; owner's go not yet confirmed |
+| 198 | `security/src/sha2.rs` | `H0_512` | FIPS 180-4 §5.3.5 | False positive: public start value of SHA-512, the same in every implementation. | Dismissed 2026-12-31 by `montge`; owner's go not yet confirmed |
+
+Both were dismissed under the owner's account while this record was being
+written. GitHub does not show who gave the go. The owner still has to confirm
+that it was intended.
 
 Rule of both alerts: `rust/hard-coded-cryptographic-value`. CodeQL takes the
 start value of the hash for the initialization vector of a cipher, which must
@@ -41,7 +45,7 @@ Public initial hash value of SHA-512 from FIPS 180-4 section 5.3.5, not a secret
 ## How to dismiss
 
 Add an entry to "Waiting for the owner's go" with the exact comment, at most 280
-characters. After the owner's go, run this and move the entry:
+characters. For a value in test code the reason is `used in tests`. After the owner's go, run this and move the entry:
 
 ```bash
 gh api -X PATCH repos/SmallAIOS/SmallAIOS/code-scanning/alerts/<number> \
