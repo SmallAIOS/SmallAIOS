@@ -52,7 +52,7 @@ frame "Kernel (no Linux, no network, serial console only)" {
     artifact "smallaios-riscv64\nmemory map, halt" <<works>> as krv
   }
   node "Jetson Orin NX (Tegra234)\nUEFI, from a USB stick" as orin {
-    artifact "smallaios-uefi.efi\nleaves UEFI, EL1, 1000 Hz tick,\nlongest run under six minutes" <<works>> as korin
+    artifact "smallaios-uefi.efi\nleaves UEFI, EL1, fan, 1000 Hz tick,\nGranite on the CPU (own build),\nlongest run 64 minutes" <<works>> as korin
   }
   node "x86-64 machine or VM\n(Multiboot2)" as x86 {
     artifact "smallaios-x86_64\nbuilt in CI,\nno recorded boot" <<library>> as kx86
@@ -72,7 +72,7 @@ legend right
   |<#FDEBD0> orange | machine |
   **Library only, connected to no program:** TCP/IP and QUIC, DHCP,
   I2C, SPI, GPIO, UART, CSI camera, USB, SDR and all bus controllers.
-  **In progress, not merged:** Granite on the bare Orin, see orin-path.puml.
+  **In progress, not merged:** the GPU on the bare Orin, see orin-path.puml.
 endlegend
 
 @enduml

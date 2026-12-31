@@ -17,7 +17,7 @@ What is only planned is named in the legends and not drawn as if it ran.
 | **Logical** | `logical-view.puml` | All crates in four layers, with their Cargo dependencies |
 | **Process, container** | `process-view.puml` | From start to answer: models, HTTP server, inference and chat |
 | **Process, bare metal** | `process-view-bare-metal.puml` | How far each kernel gets today |
-| **Process, Orin (not merged)** | `orin-path.puml` | Granite on the bare Jetson Orin, in progress |
+| **Process, Orin** | `orin-path.puml` | Granite on the bare Jetson Orin: the CPU path works, the GPU steps are not merged |
 | **Physical** | `physical-view.puml` | Machines, images and connections |
 | **Development** | `development-view.puml` | Branches, CI jobs by effect (required, runs, advisory), releases |
 | **Scenarios** | `scenarios.puml` | Container start to first inference (works), QUIC handshake (library only, stand-in crypto), kernel tensor pool (library only) |

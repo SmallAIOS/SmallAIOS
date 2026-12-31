@@ -31,8 +31,9 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | RISC-V kernel in QEMU | works | Boots, prints the memory map and halts; no inference |
 | x86-64 kernel | builds in CI | No recorded boot. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts |
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
-| Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI and runs a 1000 Hz timer tick on the board; the longest run was just under six minutes. No fan control, so do not leave it alone; no inference |
-| Granite and the GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #290 to #301): fan control, Granite on the CPU, a GPU driver of our own |
+| Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI, runs the fan at full speed, watches the temperature, shows a boot screen and runs a 1000 Hz timer tick on the board; the longest run was 64 minutes, with someone beside it. Nothing recovers a kernel that hangs, so do not leave it alone |
+| IBM Granite on the bare Jetson Orin NX, on the CPU | works, own build only | Kernel feature `llm`: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
+| The GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #297 to #301): a GPU driver of our own |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
@@ -48,7 +49,7 @@ A script takes these numbers from the source and CI compares them
 - **At least <!--count:test-floor-->5,000<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
   groups test optional features. A CI job also fails below <!--count:coverage-floor-->93<!--/count-->% line coverage; it does not block a merge.
 - **<!--count:workspace-members-->28<!--/count--> workspace members:** <!--count:product-crates-->26<!--/count--> SmallAIOS crates and <!--count:tool-crates-->2<!--/count--> developer tools.
-- **<!--count:tla-models-->23<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
+- **<!--count:tla-models-->24<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
   for what they do and do not show.
 - **Less than 15 MB** for each bare-metal kernel and for the container image; CI fails above this. The
   x86-64 container image had 555 KB on 2026-12-25.
@@ -192,8 +193,8 @@ See [docs/code-quality.md](docs/code-quality.md) for how to handle a CodeQL aler
 
 ## Formal Verification
 
-<!--count:tla-models-->23<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
-**small model**; it does not check the Rust code. In the run of 2026-12-25 on `develop` all of them passed. The job
+<!--count:tla-models-->24<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
+**small model**; it does not check the Rust code. In the run of 2026-12-31 on `develop` (`e938b9b`) all of them passed. The job
 reports success even if a model fails, so read its log.
 
 - **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate
@@ -201,8 +202,9 @@ reports success even if a model fails, so read its log.
 - **Networking**: QuicFlowControl, QuicMigration
 - **Peripherals**: I2CArbitration, SPIProtocol, GPIOInterrupt, UARTFlowControl, CSIFrameBuffer, I2SRingBuffer, USBEnumeration, XhciTransferRing, IQRingBuffer
 - **Audit export**: AuditExport
+- **Jetson Orin**: BpmpChannel
 
-<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. In the log of the same run, two
+<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. In the log of the run of 2026-12-25, two
 finished without an error (`TcpStateMachine`, `ipc_pubsub`). In three the checker found an error and the job still printed
 "OK" (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`). `PubSubRouting` ran out of memory and `lockout` gave no result.
 
