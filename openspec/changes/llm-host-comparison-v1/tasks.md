@@ -6,19 +6,32 @@ script or a file.
 ## 1. Script for the Linux side
 
 - [x] 1.1 Write `bench/configs/llm-hosts.json` with images, model files, options and setups of design decisions 1, 2, 4, 5 and 6; verify each checksum against registry and model page
-- [x] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
+- [ ] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
 - [x] 1.3 Write `run`: start, warm-up, repeats, the client with its times, looks at rates, power and heat every second, stop at the limits; verify with a made-up host: empty first event, wrong token, close second choice, end token counted, engine times missing, rate from counts and times, each limit passed, logger's file missing or old, host that dies, and that only its own container is stopped
-- [x] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
+- [ ] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
 - [ ] 1.5 Run the script's test in CI; verify the job fails when a test fails
 
 Notes on group 1, 2026-12-31:
 
-- The system files and the serial log in the script's test are built from the
-  formats that L4T documents and from the kernel's own format strings. None is a
-  recording from the board. `check --record` in task 2.4 keeps the files as the
-  board has them; the test then runs on those as well, and a format that was
-  guessed wrong shows there. Until then a file the script cannot read makes it
-  refuse, never start.
+- 1.2 and 1.4 are written and tested, and stay open for one word of their verify
+  clauses: "recorded". The system files and the serial log in the script's test
+  are built from the formats that L4T documents and from the kernel's own format
+  strings. None is a recording from the board, and no recording was found on the
+  PC. What remains: run the test's refusals on the files that `check --record`
+  keeps in task 2.4 (power mode list, status file, `VDD_IN`, temperatures), and
+  `serial` on a real log of the bare board (`orin-ga10b-compute-v1` 9.3). A format
+  that was guessed wrong shows there. Until then a file the script cannot read
+  makes it refuse, never start.
+- Review of 2026-12-31 added refusals and stops that the verify clauses do not
+  name: a voltage or current of zero or less is no reading; the second between
+  two looks cannot be stretched by the config; a power mode that changes during a
+  run stops the host; so does a failure of the looks themselves; a host that is
+  not gone is stopped again at each look; a second Ctrl-C does not leave the host
+  running; no file is written through a link; a model's directory holds no file
+  that is not pinned, and no link out of it; the test's made-up board is refused
+  with a real container runtime; a table marks a board that was not as its
+  setting says. A user name that is a word of the public config, such as
+  `nvidia`, no longer refuses every run.
 - 1.1: the F16 file (task 4.2) and our own conversion (task 2.1) have no checksum
   yet. Their setups are refused until they have one. Setups with several
   requests at once (task 4.5) are not in the file yet.
