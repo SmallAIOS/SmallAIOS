@@ -18,9 +18,10 @@
 //! - `Deferred-subsystem` (optionally `Deferred-subsystem:<name>`)
 //! - `Skipped-training`, `Skipped-deprecated`, `Skipped-vendor`
 //!
-//! Any op not named in the roadmap but recognized by the registry is
-//! treated as [`OperatorStatus::Implemented`]. Any op neither in the
-//! registry nor the roadmap is [`OperatorStatus::Unrecognized`].
+//! Any op recognized by the registry is [`OperatorStatus::Implemented`],
+//! whatever the roadmap says; a roadmap row cannot make an op implemented.
+//! Any op neither in the registry nor the roadmap is
+//! [`OperatorStatus::Unrecognized`].
 
 use smallaios_onnx_rt::operators::{OperatorRegistry, SUPPORTED_OPS_INVENTORY};
 use std::collections::BTreeMap;
@@ -153,6 +154,19 @@ impl Inventory {
                         ),
                     });
                 }
+                continue;
+            }
+            // The document cannot make an op loadable: only the registry
+            // can. A row that says `Implemented` for an op the runtime
+            // does not dispatch is drift, and the op stays unrecognized.
+            if matches!(status, OperatorStatus::Implemented) {
+                drifts.push(DocDrift {
+                    note: format!(
+                        "roadmap lists `{op}` as `Implemented` but the registry does not dispatch it"
+                    ),
+                    op,
+                    doc_status: status,
+                });
                 continue;
             }
             // Otherwise, record the roadmap status. Later duplicate
@@ -388,6 +402,20 @@ mod tests {
     }
 
     #[test]
+    fn roadmap_cannot_declare_an_undispatched_op_implemented() {
+        // The name is invented, so the registry does not dispatch it.
+        let src = "| TestOnlyClaimedOp | Implemented | not a real operator |";
+        let inv = Inventory::from_roadmap_str(src);
+        assert_eq!(
+            inv.status_of("TestOnlyClaimedOp"),
+            OperatorStatus::Unrecognized
+        );
+        assert_eq!(inv.drifts().len(), 1);
+        assert_eq!(inv.drifts()[0].op, "TestOnlyClaimedOp");
+        assert_eq!(inv.drifts()[0].doc_status, OperatorStatus::Implemented);
+    }
+
+    #[test]
     fn registered_ops_are_the_runtime_inventory() {
         // The probe must see every operator the runtime dispatches, not a
         // hand-kept subset: one name per registry entry.
@@ -428,7 +456,8 @@ mod tests {
         for op in inv.registered_ops() {
             assert_eq!(inv.status_of(op), OperatorStatus::Implemented, "{op}");
         }
-        // The document does not call a dispatched operator planned or skipped.
+        // The document does not call a dispatched operator planned or skipped,
+        // and does not call an operator implemented that the runtime lacks.
         assert!(
             inv.drifts().is_empty(),
             "docs/onnx-coverage-roadmap.md disagrees with the runtime: {:?}",
