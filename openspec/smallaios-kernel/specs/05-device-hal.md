@@ -1,3 +1,5 @@
+> **Original design, not the current state:** the drawings and file trees here are from February 2026. For what runs today see `docs/architecture.md`.
+
 # Spec 05: Device and Hardware Abstraction Layer
 
 ## Overview

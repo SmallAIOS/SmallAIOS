@@ -66,7 +66,7 @@ rustup target add x86_64-unknown-linux-musl --toolchain nightly-2026-02-01
 Build and run SmallAIOS as a container image (no GPU required):
 
 ```bash
-make docker-local
+just docker-local
 ```
 
 This runs `docker compose up --build`, which:
@@ -95,7 +95,7 @@ The image must be under 15 MB.
 To stop and clean up:
 
 ```bash
-make docker-local-clean
+just docker-local-clean
 ```
 
 ## Docker with NVIDIA GPU
@@ -103,7 +103,7 @@ make docker-local-clean
 Build and run with GPU acceleration:
 
 ```bash
-make docker-local-gpu
+just docker-local-gpu
 ```
 
 This runs `docker compose --profile gpu up --build`, which builds with `ENABLE_GPU=1` (enabling the `nvidia_gpu` feature) and starts with `runtime: nvidia`.
@@ -134,7 +134,7 @@ If `nvidia-smi` works on the host but Docker cannot see the GPU, ensure the NVID
 Boot the x86-64 kernel in QEMU:
 
 ```bash
-make run-x86
+just run-x86
 ```
 
 This builds the bare-metal kernel (`x86_64-unknown-none`) and launches QEMU with:
@@ -160,7 +160,7 @@ The kernel binary is at `target/x86_64-unknown-none/release/smallaios-x86_64`.
 Launch QEMU paused, waiting for a GDB connection:
 
 ```bash
-make debug-x86
+just debug-x86
 ```
 
 This builds a debug (unoptimized) kernel and starts QEMU with `-s -S`:
@@ -211,7 +211,7 @@ Breakpoint 1, kernel_main () at kernel/src/lib.rs:42
 Boot with a virtio-net NIC and host port forwarding:
 
 ```bash
-make run-x86-net
+just run-x86-net
 ```
 
 This adds to the base QEMU invocation:
@@ -232,7 +232,7 @@ Verify the PCI device is detected in serial output:
 Generate a VMDK disk image and VMX configuration:
 
 ```bash
-make vmware-x86
+just vmware-x86
 ```
 
 This runs `scripts/make-vmware-x86.sh`, which:
@@ -311,7 +311,7 @@ docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi
 
 ### QEMU Not Found
 
-**Symptom:** `make run-x86` fails with "qemu-system-x86_64: command not found".
+**Symptom:** `just run-x86` fails with "qemu-system-x86_64: command not found".
 
 **Fix:**
 
@@ -325,7 +325,7 @@ sudo dnf install -y qemu-system-x86
 
 ### GRUB Install Fails
 
-**Symptom:** `make vmware-x86` fails with "grub-install: command not found" or "cannot find a BIOS directory".
+**Symptom:** `just vmware-x86` fails with "grub-install: command not found" or "cannot find a BIOS directory".
 
 **Fix:** Install the BIOS version of GRUB (not EFI):
 
@@ -344,7 +344,7 @@ The script requires the i386-pc GRUB target. If you only have `grub-efi` install
 **Symptom:** `target remote :1234` fails with "Connection refused".
 
 **Causes and fixes:**
-1. QEMU is not running: Start it first with `make debug-x86` in another terminal
+1. QEMU is not running: Start it first with `just debug-x86` in another terminal
 2. QEMU was not started with `-s`: The `debug-x86` target includes this flag; do not use `run-x86` for debugging
 3. Port conflict: Another process is using port 1234. Check with `ss -tlnp | grep 1234`
 
@@ -353,6 +353,6 @@ The script requires the i386-pc GRUB target. If you only have `grub-efi` install
 **Symptom:** VMware shows "The file specified is not a virtual disk" or "Unsupported VMDK version".
 
 **Causes and fixes:**
-1. Corrupted VMDK: Re-run `make vmware-x86` to regenerate
+1. Corrupted VMDK: Re-run `just vmware-x86` to regenerate
 2. Wrong VMDK subformat: The build uses `qemu-img convert -O vmdk` which produces a monolithic sparse VMDK compatible with VMware Workstation 5+ and Fusion
 3. Path mismatch: The VMX file references a relative VMDK path. Ensure both `.vmdk` and `.vmx` are in the same `build/` directory

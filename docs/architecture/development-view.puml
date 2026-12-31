@@ -1,13 +1,25 @@
 @startuml SmallAIOS Development View
+' State of the develop branch. The three groups come from
+' .github/workflows/ci.yml and the branch protection of develop, read on
+' 2026-12-30. tools/ci/check-gate-parity.sh compares the two lists.
 !theme plain
-title SmallAIOS Development View — CI Pipeline & Build Matrix
+title SmallAIOS Development View — Branches and CI
 
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
+skinparam rectangle {
+  BackgroundColor<<required>> #D5F5E3
+  BorderColor<<required>> #27AE60
+  BackgroundColor<<runs>> #FEF9E7
+  BorderColor<<runs>> #F1C40F
+  BackgroundColor<<advisory>> #E5E8E8
+  BorderColor<<advisory>> #7F8C8D
+}
+hide stereotype
 
 ' === Source Control ===
 frame "Git (Gitflow)" as git {
-  rectangle "feature/*" as feat
+  rectangle "feature/*, fix/*,\nchange/*" as feat
   rectangle "develop" as dev
   rectangle "main" as main
   feat -right-> dev : "PR (squash)"
@@ -16,62 +28,37 @@ frame "Git (Gitflow)" as git {
 }
 
 ' === CI Pipeline ===
-frame "GitHub Actions CI" as ci {
-  rectangle "Format Check\n(cargo fmt)" as fmt
-  rectangle "Clippy Lint\n(-D warnings)" as clip
-  rectangle "Unit Tests\n(12 crates)" as test
-  rectangle "Formal-Gate\nTests" as fgate
-  rectangle "Verified-Boot\nTests" as vboot
+frame "GitHub Actions (ci.yml), on each pull request" as ci {
+  rectangle "**Required: a failure blocks the merge**\n\nFormat Check, Clippy Lint\nUnit Tests: default, formal-gate, verified-boot\nBuild x86-64, AArch64, RISC-V, Jetson Nano kernels\nRISC-V QEMU Smoke Test (1)\nDocker Build (Local)\nImage Size Check\nCode Coverage, SonarCloud Analysis\nTLA+ Formal Verification (1)" <<required>> as req
 
-  rectangle "Build Matrix" as build {
-    rectangle "x86-64\n(unknown-none)" as bx86
-    rectangle "AArch64\n(unknown-none)" as barm
-    rectangle "Jetson\n(tegra-x1)" as bjet
-    rectangle "RISC-V\n(none-elf)" as brv
-  }
+  rectangle "**Runs, but does not block a merge**\n\nChange Gates (collects the results of other jobs)\nTest Matrix Verify, Unit Tests of the other groups\nContainer Audit Export Off (2 jobs), ImmuDB Schema Pin\nCoverage Threshold\nAArch64 QEMU Smoke Test\nCUDA Feature Check, Docker Build (ARM64)\nSupply Chain Security, Cyclic Dependency Check\nSemver PR Title Check, API Semver Check\nFuzz Testing, Benchmark Regression Check\nDependency Analysis" <<runs>> as runs
 
-  rectangle "QEMU Smoke\n(RISC-V)" as qemu
-  rectangle "Image Size\n(<15 MB)" as size
-  rectangle "TLA+ Verify\n(22 models)" as tla
-  rectangle "SPIN Verify\n(Promela)" as spin
-  rectangle "Coverage\n(cargo-llvm-cov)" as cov
-  rectangle "SonarCloud\n(SAST)" as sonar
-  rectangle "CodeQL\n(security)" as codeql
-  rectangle "cargo-deny\n(supply chain)" as deny
-  rectangle "Docker Build\n(594 KB)" as docker
-  rectangle "Semver Check\n(PR title)" as semver
+  rectangle "**Advisory: always reports success**\n\nBuild Jetson Orin UEFI, Jetson Orin OVMF Smoke\nJetson Image Build\nSPIN Model Verification\ncargo-vet, cargo-geiger, cargo-careful\nSpec-Exec audits" <<advisory>> as adv
 
-  rectangle "Change Gates" as gates
-
-  fmt -[hidden]-> clip
-  test --> cov
-  cov --> sonar
-  build --> qemu
-  build --> size
+  req -[hidden]right- runs
+  runs -[hidden]right- adv
 }
 
-' === Dependencies ===
-git --> ci : "push / PR"
-
-test --> gates
-clip --> gates
-fmt --> gates
-build --> gates
-fgate --> gates
-docker --> gates
-semver --> gates
+frame "Other runs" as other {
+  rectangle "**Weekly or by hand (ci.yml)**\n\nMiri, Kani (advisory)\nDocker Build (GPU)\nMutation Testing (by hand only)" <<runs>> as weekly
+  rectangle "**Other workflows**\n\nCodeQL, FS Interop: pull requests\nAudit Export Live ImmuDB: nightly\nDocumentation: see docs.yml" <<runs>> as wf
+}
 
 ' === Outputs ===
-frame "Artifacts" as art {
-  rectangle "GitHub Release\n(kernel binaries)" as rel
-  rectangle "GHCR Docker\n(multi-arch)" as ghcr
-  rectangle "Codecov Report" as codecov
-  rectangle "Coverage Report" as covrep
+frame "Release (tag v*)" as art {
+  rectangle "GitHub Release:\nx86-64, AArch64 and\nRISC-V kernels" as rel
+  rectangle "ghcr.io image:\nx86-64 and ARM64" as ghcr
 }
 
-main --> rel : "v* tag"
-main --> ghcr : "v* tag"
-cov --> codecov
-sonar --> covrep
+git --> ci : "push / PR"
+main --> rel
+main --> ghcr
+req -[hidden]-> weekly
+runs -[hidden]-> wf
+
+legend bottom
+  (1) Required, but can hardly fail: the TLA+ job sets continue-on-error, and the RISC-V smoke test
+  prints the boot log without checking it.
+endlegend
 
 @enduml

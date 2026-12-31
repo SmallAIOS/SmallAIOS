@@ -1,45 +1,50 @@
-@startuml SmallAIOS Scenarios — Boot to Inference
+@startuml SmallAIOS Scenarios — Start to Inference
+' State of the develop branch. Sources: container/src/main.rs,
+' container/src/handlers.rs, onnx-rt/src/session.rs.
 !theme plain
-title Scenario 1: Boot to First Inference\ntarget design, no kernel runs the whole sequence today
+title Scenario 1: Container Start to First Inference\nworks today
 
 skinparam defaultFontName "Segoe UI"
 
-actor "Hardware" as HW
-participant "arch (HAL)" as ARCH
-participant "kernel" as KER
-participant "security" as SEC
-participant "container" as CON
-participant "onnx-rt" as ORT
-participant "net" as NET
+actor "HTTP client" as C
+participant "main()\n(container)" as M
+participant "HttpServer\n(container)" as H
+participant "ModelManager\n(container)" as MM
+participant "Session\n(onnx-rt)" as S
 
-HW -> ARCH : Reset vector
-activate ARCH
-ARCH -> ARCH : CPU init, enable MMU
-ARCH -> KER : kernel_main()
-deactivate ARCH
-activate KER
-KER -> KER : buddy_init(), slab_init()
-KER -> SEC : init_capabilities()
-activate SEC
-SEC -> SEC : seed CSPRNG
-SEC --> KER : ready
-deactivate SEC
-KER -> CON : container_init()
-deactivate KER
-activate CON
-CON -> NET : init_network()
-activate NET
-NET -> NET : ARP/NDP (planned: bind QUIC)
-NET --> CON : listening
-deactivate NET
-CON -> ORT : load_model("model.onnx")
-activate ORT
-ORT -> ORT : parse protobuf
-ORT -> KER : tensor_alloc()
-ORT --> CON : model ready
-deactivate ORT
-CON -> CON : enter inference loop
-deactivate CON
+activate M
+M -> MM : load_directory()
+activate MM
+MM --> M : models within the memory budget
+deactivate MM
+loop each .onnx file
+  M -> S : load_model(bytes)
+  M -> S : Session::new(), initialize(model)
+  activate S
+  S -> S : validate, build and\noptimize the graph
+  S --> M : session ready
+  deactivate S
+end
+M -> H : bind("0.0.0.0:8080")
+M -> H : route_fn("POST", "/v1/inference", ...)
+M -> H : run()
+activate H
+
+C -> H : POST /v1/inference\n(plain HTTP, JSON tensors)
+H -> H : handle_inference_exec()
+H -> S : run(inputs)
+activate S
+S -> S : dispatch each node\nin graph order
+S --> H : outputs
+deactivate S
+H --> C : 200, JSON tensors
+deactivate H
+deactivate M
+
+note over C, S
+  Bare-metal kernels do not use this path.
+  How far they get is in process-view-bare-metal.puml.
+end note
 
 @enduml
 
@@ -99,52 +104,39 @@ endlegend
 @enduml
 
 
-@startuml SmallAIOS Scenarios — Tensor Lifecycle
+@startuml SmallAIOS Scenarios — Tensor Pool
+' State of the develop branch. Source: kernel/src/mem/tensor.rs.
+' Only the syscall handlers in kernel/src/syscall/memory.rs, tests and a
+' benchmark use the pool.
 !theme plain
-title Scenario 3: Tensor Allocation and Lifecycle
+title Scenario 3: Tensor Pool of the Kernel\nlibrary only: ONNX Runtime does not use it, its tensors are on the normal heap
 
 skinparam defaultFontName "Segoe UI"
 
-participant "onnx-rt" as ORT
-participant "kernel::mem::tensor" as TP
-participant "kernel::mem::buddy" as BUD
-participant "kernel::sched" as SCHED
+participant "Caller\n(syscall handler, tests)" as C
+participant "TensorPool\n(kernel::mem::tensor)" as P
 
-ORT -> TP : tensor_alloc(shape=[1,3,224,224], f32)
-activate TP
-TP -> TP : check pool for cached tensor
-alt cache hit
-  TP --> ORT : TensorHandle (from pool)
-else cache miss
-  TP -> BUD : alloc_pages(ceil(602112 / 4096))
-  activate BUD
-  BUD -> BUD : find free block (order 8)
-  BUD -> BUD : split if needed
-  BUD --> TP : PhysAddr
-  deactivate BUD
-  TP -> TP : create TensorHandle
-  TP --> ORT : TensorHandle (fresh)
+C -> P : init(base, capacity)
+C -> P : allocate(602112)\n1 x 3 x 224 x 224, f32
+activate P
+P -> P : round the offset up to 64 bytes
+alt enough space and a free entry
+  P -> P : move the offset forward,\nreference count = 1
+  P --> C : TensorHandle, address
+else pool full
+  P --> C : TensorPoolExhausted
 end
-deactivate TP
+deactivate P
 
-ORT -> ORT : fill input data
-ORT -> SCHED : yield (cooperative)
-activate SCHED
-SCHED --> ORT : resume
-deactivate SCHED
-ORT -> ORT : execute Conv2D operator
-ORT -> SCHED : yield
-activate SCHED
-SCHED --> ORT : resume
-deactivate SCHED
-ORT -> ORT : execute MatMul operator
-ORT -> ORT : read output
+C -> P : retain(handle)
+note right: count + 1
+C -> P : release(handle)
+note right
+  count - 1. At 0 the entry is free again,
+  but its memory is not.
+end note
 
-ORT -> TP : tensor_free(handle)
-activate TP
-TP -> TP : return to pool (cached)
-note right: Pool keeps tensor for\nreuse on next inference
-deactivate TP
+C -> P : reset()
+note right: Between sessions: all memory\nis free again.
 
 @enduml
-

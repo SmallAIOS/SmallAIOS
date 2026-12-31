@@ -1,72 +1,49 @@
 Architecture
 ============
 
+These diagrams show the ``develop`` branch. Green parts work today. Yellow parts
+are library only: they are built and tested, but no program does its real work
+with them yet. Work that is in progress and not merged is blue.
+
 System Overview
 ---------------
 
-.. uml::
+An arrow means "depends on". The container and the bare-metal kernels are
+separate programs: a kernel does not start the container.
 
-   @startuml
-   skinparam componentStyle rectangle
+.. uml:: architecture.puml
 
-   package "SmallAIOS Unikernel" {
-     [ONNX Runtime] as onnx
-     [IPC (Zenoh-wire)] as ipc
-     [Kernel Core] as kernel
-     [Security / PQC] as security
-     [Networking (TCP/IP)] as net
+Crates and Dependencies
+-----------------------
 
-     package "Hardware Abstraction" {
-       [x86-64 HAL] as x86
-       [AArch64 HAL] as arm
-       [NVIDIA GPU HAL] as gpu
-     }
-   }
+.. uml:: architecture/logical-view.puml
 
-   cloud "External" {
-     [ONNX Model] as model
-     [IPC Clients] as clients
-   }
+Container: from Start to Answer
+-------------------------------
 
-   model --> onnx : load
-   clients --> ipc : pub/sub
-   onnx --> kernel : memory, scheduling
-   ipc --> kernel : syscalls
-   ipc --> net : TCP transport
-   kernel --> security : capabilities
-   kernel --> x86 : x86-64
-   kernel --> arm : AArch64
-   onnx --> gpu : CUDA execution
-   @enduml
+The container is a Linux process. It serves plain HTTP, without TLS and without
+a login.
 
-Boot Sequence
+.. uml:: architecture/process-view.puml
+
+Bare-Metal Kernels
+------------------
+
+.. uml:: architecture/process-view-bare-metal.puml
+
+Granite on the Bare Jetson Orin (in Progress, not Merged)
+---------------------------------------------------------
+
+This path exists only in draft pull requests. It is not part of ``develop``.
+
+.. uml:: architecture/orin-path.puml
+
+Where It Runs
 -------------
 
-.. uml::
+.. uml:: architecture/physical-view.puml
 
-   @startuml
-   |Firmware/Bootloader|
-   start
-   :Load ELF kernel;
-   :Jump to _start;
+Branches and CI
+---------------
 
-   |Assembly Entry|
-   :Clear BSS;
-   :Set up stack;
-   :Call kernel_main;
-
-   |Kernel Init|
-   :Initialize serial/UART;
-   :Print boot banner;
-   :Initialize memory allocator;
-   :Initialize scheduler;
-   :Initialize security subsystem;
-   :Initialize networking;
-   :Initialize IPC;
-
-   |Runtime|
-   :Load ONNX model;
-   :Start inference loop;
-   :Serve IPC requests;
-   stop
-   @enduml
+.. uml:: architecture/development-view.puml

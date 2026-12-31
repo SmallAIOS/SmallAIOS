@@ -1,0 +1,51 @@
+@startuml SmallAIOS Orin Path
+' NOT the state of the develop branch: draft pull requests #289 to #301.
+' Source: branch change/orin-ga10b-granite, efi_main and kernel_main in
+' arch/aarch64/src, and openspec/changes/orin-ga10b-compute-v1/tasks.md there.
+!theme plain
+title Granite on the bare Jetson Orin NX\n<color:#C0392B>in progress, not merged</color> (draft pull requests #289 to #301)
+
+skinparam defaultFontName "Segoe UI"
+skinparam shadowing false
+skinparam ActivityBackgroundColor #D6EAF8
+skinparam ActivityBorderColor #2980B9
+
+|UEFI|
+start
+:Start from the USB stick;
+:Take over the serial console;
+:Draw the boot screen;
+:Read the model from the stick,\ncheck its SHA-256;
+:ExitBootServices;
+
+|SmallAIOS|
+:Fan to full speed,\nwatch the temperature;
+:Drop from EL2 to EL1;
+:Exception vectors, heap,\n1000 Hz timer tick;
+:Granite 350M answers a prompt\non the CPU, one core;
+note right
+  Done on the board on 2026-12-28,
+  see docs/benchmarks/
+  granite-orin-bare-metal.md
+  in that branch.
+end note
+
+|GPU|
+if (step number on the stick?) then (yes)
+  :Start the GPU without Linux,\nrun matrix products\n(steps 1 to 9);
+  note right: Done on the board\nby 2026-12-30.
+  :Granite answers again, with its\nmatrix products on the GPU\n(step 10);
+  note right: Tested in QEMU. The branch\nhas no board result yet.
+else (no)
+endif
+
+|SmallAIOS|
+:Idle loop, or power off\nif something is wrong;
+stop
+
+legend bottom
+  No network, no container and no Linux on this path.
+  What develop does on this board is in **process-view-bare-metal.puml**.
+endlegend
+
+@enduml

@@ -54,10 +54,10 @@ git checkout main && git pull origin main
 ./scripts/suggest-release-bump.sh
 
 # Dry run first
-make release-dry-run BUMP=<patch|minor>
+just release-dry-run <patch|minor>
 
 # Execute (runs tests, generates changelog, bumps version, commits, tags)
-make release BUMP=<patch|minor>
+just release <patch|minor>
 ```
 
 Review the commit and tag:

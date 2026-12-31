@@ -4,16 +4,12 @@ This is the canonical plan for SmallAIOS's ONNX operator coverage. Every
 future operator-coverage OpenSpec change must slot into a tier defined
 here. Cite this document from each tier proposal.
 
-**Last reviewed:** 2026-04-11
-**Current coverage in `develop`:** 29 / ~190 standard ops (~15%)
-**Coverage after Phase 1 PRs (#74, #76, #77) merge:** 109 / ~190 (~57%)
+**Last reviewed:** 2026-12-30 (statuses, phase table; the plan text is from April 2026)
+**Current coverage in `develop`:** <!--count:onnx-operators-->136<!--/count--> operator names in the runtime, a few of them outside the ONNX standard. `SUPPORTED_OPS_INVENTORY` in `onnx-rt/src/operators.rs` is the source of truth.
 **Owning OpenSpec change:** `onnx-full-coverage-roadmap-v1`
 
-> The "Implemented" section below lists ops that are *either* in
-> `develop` today *or* in flight on the Phase 1 PRs (#74 Tier 2,
-> #76 vision, #77 transformer). The roadmap forward-looks so it can
-> serve as the merge target spec; numbers will become true as the
-> PRs land.
+> The phases P1 and P2 are done. The numbers in the phase table are the
+> estimates of April 2026, not counts of the code.
 
 ## Goals
 
@@ -50,9 +46,9 @@ sequentially; tiers within a phase run in parallel.
 |---|---|---|---|---|---|
 | 1 ✅ | `onnx-cpu-runtime-v1` (archived) | ResNet, MobileNet, YOLO | 29 | 29 | 15% |
 | 2 ✅ | `additional-operators-v1` | Building blocks | +36 | 65 | 34% |
-| **P1** | `transformer-models-v1` ‖ `vision-transformers-v1` | BERT, DistilBERT, ViT, Swin, DeiT, ConvNeXt | +44 | 109 | 57% |
-| **P2** | `generative-llm-v1` (combined: control-flow + generative ops + i8 kernels) | GPT-2, T5, single-pass autoregressive generation, real i8 LLM inference | +22 + sub-graph executor | 131 | 69% |
-| **P3** | `audio-models-v1` ‖ `detection-models-v1` | Whisper-tiny, Wav2Vec2, DETR, RetinaNet | +21 | 152 | 80% |
+| **P1** ✅ | `transformer-models-v1` ‖ `vision-transformers-v1` | BERT, DistilBERT, ViT, Swin, DeiT, ConvNeXt | +44 | 109 | 57% |
+| **P2** ✅ | `generative-llm-v1` (combined: control-flow + generative ops + i8 kernels) | GPT-2, T5, single-pass autoregressive generation, real i8 LLM inference | +22 + sub-graph executor | 131 | 69% |
+| **P3** (not started) | `audio-models-v1` ‖ `detection-models-v1` | Whisper-tiny, Wav2Vec2, DETR, RetinaNet | +21 | 152 | 80% |
 | **P4** | `long-tail-v1` (reactive) | User-driven additions | +~30 | ~182 | ~96% |
 
 The remaining ~14 ops are explicitly **Deferred-subsystem** (sequence
@@ -113,7 +109,7 @@ The Phase 1 change (`transformer-models-v1`) encodes this inventory
 as a Rust constant `SUPPORTED_OPS_INVENTORY` with a CI test that fails
 if the implemented set drifts from the inventory.
 
-### Implemented (29 in develop today; 65 after #74; 109 after Phase 1)
+### Implemented before Phase 1
 
 **Tier 1 (29):** Add, Sub, Mul, Div, MatMul, Relu, Sigmoid, Tanh,
 Softmax, Conv, MaxPool, AveragePool, BatchNormalization, Reshape,
@@ -144,7 +140,7 @@ QLinearMatMul, QLinearConv
 | PRelu | Implemented | Parametric ReLU; older vision nets |
 | HardSigmoid | Implemented | MobileNet/EfficientNet activation |
 | HardSwish | Implemented | MobileNetV3 activation |
-| Softplus | Planned-P2 | Smooth ReLU; generative models |
+| Softplus | Implemented | Smooth ReLU; generative models |
 | Sinh | Planned-P3 | Hyperbolic trig; audio models |
 | Cosh | Planned-P3 | Hyperbolic trig; audio models |
 | Tan | Planned-P4 | Rare in inference |
@@ -168,8 +164,8 @@ QLinearMatMul, QLinearConv
 | Hardmax | Planned-P4 | One-hot argmax variant |
 | IsNaN | Planned-P4 | Debug/validation op |
 | IsInf | Planned-P4 | Debug/validation op |
-| MeanVarianceNormalization | Planned-P2 | MVN normalization |
-| LpNormalization | Planned-P2 | L1/L2 normalization layer |
+| MeanVarianceNormalization | Implemented | MVN normalization |
+| LpNormalization | Implemented | L1/L2 normalization layer |
 | Affine | Skipped-deprecated | Replaced by Mul+Add |
 | ImageScaler | Skipped-deprecated | Replaced by Mul+Add |
 | Scale | Skipped-deprecated | Replaced by Mul |
@@ -185,11 +181,11 @@ QLinearMatMul, QLinearConv
 | ReduceProd | Implemented | Shape/volume computations |
 | ArgMax | Implemented | Classifier decode |
 | ArgMin | Implemented | Counterpart to ArgMax |
-| ReduceL1 | Planned-P2 | L1 norm reductions |
-| ReduceL2 | Planned-P2 | L2 norm reductions |
-| ReduceLogSum | Planned-P2 | Log-domain reductions |
-| ReduceLogSumExp | Planned-P2 | Stable softmax building block |
-| ReduceSumSquare | Planned-P2 | Variance / norm computation |
+| ReduceL1 | Implemented | L1 norm reductions |
+| ReduceL2 | Implemented | L2 norm reductions |
+| ReduceLogSum | Implemented | Log-domain reductions |
+| ReduceLogSumExp | Implemented | Stable softmax building block |
+| ReduceSumSquare | Implemented | Variance / norm computation |
 
 ### Pooling
 
@@ -208,7 +204,7 @@ QLinearMatMul, QLinearConv
 |---|---|---|
 | InstanceNormalization | Implemented | Style transfer / vision transformers |
 | GroupNormalization | Implemented | ConvNeXt / Swin / diffusion |
-| RMSNormalization | Planned-P2 | LLaMA / T5 normalization |
+| RMSNormalization | Implemented | LLaMA / T5 normalization |
 | LRN | Planned-P3 | Legacy AlexNet; whisper preprocess |
 
 ### Shape / Data Movement
@@ -236,7 +232,7 @@ QLinearMatMul, QLinearConv
 | Resize | Implemented | Image scaling; ViT/U-Net |
 | GridSample | Implemented | Spatial transformers / STN |
 | CenterCropPad | Implemented | Vision preprocessing (opset 18+) |
-| EyeLike | Planned-P2 | Identity matrix generation |
+| EyeLike | Implemented | Identity matrix generation |
 | Reverse | Planned-P4 | Rare axis reversal |
 | ReverseSequence | Planned-P4 | Bi-directional RNN support |
 | ImageDecoder | Planned-P4 | Raw image decode (opset 20+) |
@@ -259,8 +255,8 @@ QLinearMatMul, QLinearConv
 
 | Op | Status | Rationale |
 |---|---|---|
-| MatMulInteger | Planned-P2 | Int8 LLM inference |
-| DynamicQuantizeLinear | Planned-P2 | Runtime quantization for LLMs |
+| MatMulInteger | Implemented | Int8 LLM inference |
+| DynamicQuantizeLinear | Implemented | Runtime quantization for LLMs |
 | QLinearAdd | Skipped-vendor | `com.microsoft` contrib op |
 | QLinearMul | Skipped-vendor | `com.microsoft` contrib op |
 | QLinearConcat | Skipped-vendor | `com.microsoft` contrib op |
@@ -274,13 +270,13 @@ QLinearMatMul, QLinearConv
 
 | Op | Status | Rationale |
 |---|---|---|
-| RandomNormal | Planned-P2 | Generative sampling |
-| RandomNormalLike | Planned-P2 | Generative sampling |
-| RandomUniform | Planned-P2 | Generative sampling / dropout |
-| RandomUniformLike | Planned-P2 | Generative sampling / dropout |
-| Multinomial | Planned-P2 | Token sampling for LLMs |
-| Bernoulli | Planned-P2 | Stochastic masking |
-| Dropout | Planned-P2 | No-op at inference; must parse |
+| RandomNormal | Implemented | Generative sampling |
+| RandomNormalLike | Implemented | Generative sampling |
+| RandomUniform | Implemented | Generative sampling / dropout |
+| RandomUniformLike | Implemented | Generative sampling / dropout |
+| Multinomial | Implemented | Token sampling for LLMs |
+| Bernoulli | Implemented | Stochastic masking |
+| Dropout | Implemented | No-op at inference; must parse |
 
 ### Audio / Signal
 
@@ -318,9 +314,9 @@ Used by some control-flow models; will be addressed alongside
 
 | Op | Status | Rationale |
 |---|---|---|
-| If | Planned-P2 | Conditional subgraph execution; needs sub-graph executor |
-| Loop | Planned-P2 | Iterative subgraph execution; needs sub-graph executor |
-| Scan | Planned-P2 | Recurrent subgraph execution; needs sub-graph executor |
+| If | Implemented | Conditional subgraph execution; needs sub-graph executor |
+| Loop | Implemented | Iterative subgraph execution; needs sub-graph executor |
+| Scan | Implemented | Recurrent subgraph execution; needs sub-graph executor |
 
 Phase 2 is the only phase whose design budget will be larger than its
 implementation budget. The ops themselves are simple; the runtime
@@ -504,8 +500,8 @@ When a Phase 4 PR lands:
 
 ## Agent-Team Execution Playbook
 
-Within a phase, changes run in **parallel worktrees** following the
-established pattern:
+Within a phase, changes run in **parallel worktrees**. This was the
+layout planned in April 2026 (history, these worktrees no longer exist):
 
 ```
 ../SmallAIOS-Design-worktrees/
