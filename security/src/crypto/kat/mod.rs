@@ -18,6 +18,7 @@ use std::println;
 
 mod curve25519;
 mod hashes;
+mod ml_dsa;
 mod ml_kem;
 mod rsa_pss;
 

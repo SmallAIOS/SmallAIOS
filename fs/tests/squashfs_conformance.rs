@@ -59,7 +59,7 @@ fn sign_partition(image: Vec<u8>, nonce_byte: u8) -> (Vec<u8>, Vec<u8>) {
     let pubkey_fpr = *sha3_256(&pk_bytes).as_bytes();
     let nonce = [nonce_byte; 32];
     let message = build_signed_message(&hashes);
-    let sig = ml_dsa_65_sign(&kp.secret_key, &message, &nonce).unwrap();
+    let sig = ml_dsa_65_sign(&kp.secret_key, &message, b"", &nonce).unwrap();
     // Compute the natural footer size, then bump it up to the next
     // 4 KiB so blob (already 4 KiB aligned) + footer is also aligned.
     let natural_footer = assemble_signed_footer(&hashes, &pubkey_fpr, sig.as_bytes());

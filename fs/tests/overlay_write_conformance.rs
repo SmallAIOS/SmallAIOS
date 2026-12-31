@@ -53,6 +53,7 @@ fn sign_digest(kp: &MlDsaKeyPair, digest: &Sha3_256Digest) -> Vec<u8> {
     let sig = ml_dsa_65_sign(
         &kp.secret_key,
         digest.as_bytes(),
+        b"",
         &test_vectors::SIGNING_RANDOMNESS,
     )
     .expect("sign");

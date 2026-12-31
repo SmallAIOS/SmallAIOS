@@ -457,7 +457,7 @@ pub fn verify_model_ml_dsa(
     let ml_dsa_sig =
         MlDsaSignature::from_slice(sig_bytes).map_err(|_| VerifyError::InvalidSignatureFormat)?;
 
-    super::ml_dsa::ml_dsa_65_verify(public_key, &msg_buf[..msg_len], &ml_dsa_sig)
+    super::ml_dsa::ml_dsa_65_verify(public_key, &msg_buf[..msg_len], b"", &ml_dsa_sig)
         .map_err(|_| VerifyError::SignatureInvalid)?;
 
     Ok(())
@@ -695,9 +695,13 @@ mod tests {
 
         // Sign the serialized metadata
         let rng_seed = [0x37u8; 32];
-        let sig =
-            super::super::ml_dsa::ml_dsa_65_sign(&kp.secret_key, &msg_buf[..msg_len], &rng_seed)
-                .unwrap();
+        let sig = super::super::ml_dsa::ml_dsa_65_sign(
+            &kp.secret_key,
+            &msg_buf[..msg_len],
+            b"",
+            &rng_seed,
+        )
+        .unwrap();
 
         let model_sig = ModelSignature::new_ml_dsa(meta, &sig);
 
