@@ -491,19 +491,47 @@ arch: depgraph modgraph dsm dsm-analyze
 
 # === Changelog ===
 
-# Regenerate CHANGELOG.md via git-cliff
-changelog:
-    git-cliff --config cliff.toml -o CHANGELOG.md
+# Write the section of one version at the top of CHANGELOG.md (git-cliff).
+# `since` is the newest commit that the release before already contained;
+# leave it out to start after the newest version tag.
+# v0.3.0 needs it, because v0.2.1 was squashed: `just changelog 0.3.0 bf16d47`
+changelog version since="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! [[ "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        echo "error: give the version without v, for example 0.3.0" >&2
+        exit 1
+    fi
+    if grep -qF "## [{{version}}]" CHANGELOG.md; then
+        echo "error: CHANGELOG.md already has a section for {{version}}" >&2
+        exit 1
+    fi
+    if [ -n "{{since}}" ]; then
+        git rev-parse --verify --quiet "{{since}}^{commit}" > /dev/null || {
+            echo "error: no commit {{since}}" >&2
+            exit 1
+        }
+        git-cliff --config cliff.toml --tag "v{{version}}" --prepend CHANGELOG.md -- "{{since}}..HEAD"
+    else
+        git-cliff --config cliff.toml --tag "v{{version}}" --unreleased --prepend CHANGELOG.md
+    fi
+    # git-cliff puts the new section directly under the header. Give every
+    # version heading exactly one empty line above it.
+    awk '/^## \[/ && last != "" { print "" } { print; last = $0 }' CHANGELOG.md | cat -s > CHANGELOG.md.new
+    mv CHANGELOG.md.new CHANGELOG.md
+    grep -n "^## \[" CHANGELOG.md
 
 # === Release ===
+# The whole order is in docs/release-runbook.md. These two only set the
+# version: no tag, no push (release.toml).
 
-# Preview version bump (dry run)
-release-dry-run bump:
-    cargo release {{bump}}
+# Show what `just release` would change
+release-dry-run version:
+    cargo release {{version}}
 
-# Execute version bump + commit + tag
-release bump:
-    cargo release {{bump}} --execute
+# Set the version in every crate and in Cargo.lock, and commit
+release version:
+    cargo release {{version}} --execute
 
 # === Bare Metal Deploy ===
 
