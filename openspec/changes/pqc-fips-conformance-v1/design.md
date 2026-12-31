@@ -11,7 +11,7 @@ Why this is needed is in `proposal.md`. Measured on `develop` b5405c4 on 2026-12
 - **Ed25519, X25519, SHA3-256 and SHAKE256 are correct** on every vector run. Only their vectors are missing.
 - Our round-trip tests never saw the errors, because both sides used the same code.
 
-**Stored data.** A search of the repository found no key, signature or image file made with our ML-DSA or ML-KEM. The formats that hold ML-DSA-65 signatures are the squashfs footer, the delta payload, the overlay sidecar `<name>.sig` and the management token. Tests create all of these while they run. Anything made with the old code outside the repository becomes invalid; whether such data exists is owner decision 5.
+**Stored data.** A search of the repository found no key, signature or image file made with our ML-DSA or ML-KEM. The formats that hold ML-DSA-65 signatures are the squashfs footer, the delta payload, the overlay sidecar `<name>.sig` and the management token. Tests create all of these while they run. Anything made with the old code outside the repository becomes invalid. The owner decided on 2026-12-31 that there is no conversion and no compatibility path (decision 5). The owner did not name any such data outside the repository; whether some exists was not stated.
 
 ## Goals / Non-Goals
 
@@ -61,7 +61,7 @@ The size-optimised build emits real divide instructions for `compress` in ML-KEM
 
 libcrux and the RustCrypto crates go into `fuzz/oracles`, a workspace of its own below `fuzz`. Its `Cargo.lock` is checked in, and the other fuzz targets do not have to build these libraries. The comparison is an ordinary test with random inputs, not a coverage-guided target; the seed is fixed for local runs and new in each CI run. The spec asks for an independent check of *every* public-key primitive written here, so ECDSA-P256, RSA-PSS, Ed25519 and X25519 are compared as well. `pqcrypto-kyber` and `pqcrypto-dilithium`, which `formal-proving-and-redteam-v1` planned to use, are out: they wrap C code and implement the old drafts.
 
-The existing fuzz job is not a required check. The vectors are what blocks a merge: they are in the required check "Unit Tests". The new job "Crypto Checks" (origin of the vectors, large vectors, divisions, comparison, TLS) is not a required check; making it one is a setting of the repository.
+The existing fuzz job is not a required check. The vectors are what blocks a merge: they are in the required check "Unit Tests". The new job "Crypto Checks" (origin of the vectors, large vectors, divisions, comparison, TLS) is not a required check; making it one is a setting of the repository. The owner decided on 2026-12-31 that failed crypto checks warn, so "Crypto Checks" and "Unit Tests (crypto-vectors)" stay as they are for now (decision 11 in `pqc-cnsa2-migration-v1`). A failed vector still stops a merge through "Unit Tests"; task 3.8 there decides how it becomes a visible warning.
 
 ### D8. The independent TLS server runs as a separate program
 
@@ -74,9 +74,12 @@ See the table in `security-honest-refusal-v1`, `design.md`. In short: this chang
 ## Decisions of the owner
 
 - Taken: decision 1.
-- Open: **decision 5**, whether all old keys and signatures may be dropped without conversion. This change makes old ML-KEM and ML-DSA data invalid, and no conversion is possible, because the old results are wrong. We found none in the repository. The owner should confirm that none exists elsewhere before the merge.
-- Open: **decision 6**, the TLS default. This change tests with `require_pqc = true` and leaves the default as it is.
+- Taken on 2026-12-31: **decision 5** for ML-KEM and ML-DSA keys and signatures. This is alpha software and the algorithms are being corrected, so there is no conversion and no compatibility path. This change makes old ML-KEM and ML-DSA data invalid, and no conversion is possible, because the old results are wrong. We found none in the repository. The owner did not name any outside it, and did not state that none exists.
+- Taken on 2026-12-31, for now: **decision 6**. `require_pqc` stays off by default, so TLS accepts servers without post-quantum key exchange. This change tests with `require_pqc = true` and leaves the default as it is.
+- Taken on 2026-12-31, for now: **decision 11**. Failed crypto checks warn; "Crypto Checks" and "Unit Tests (crypto-vectors)" are not made required checks. See D7.
 - Open and not touched: decisions 2, 3, 4, 7, 8, 9. No text may claim CNSA 2.0 support.
+
+The owner's words are quoted in `pqc-cnsa2-migration-v1`, `design.md`, "Owner decisions".
 
 ## Known gaps that stay
 

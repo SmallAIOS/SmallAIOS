@@ -100,6 +100,7 @@ This change and `pqc-fips-conformance-v1` can run in parallel.
 ## Decisions of the owner
 
 - Taken: own Rust code, no C (decision 1 in `pqc-cnsa2-migration-v1`). The wider ban list follows from it.
+- Taken on 2026-12-31 and without effect on this change: decisions 5 (no conversion of old ML-KEM and ML-DSA data), 6 (`require_pqc` stays off for now) and 11 (failed crypto checks warn for now).
 - Open, and not anticipated here: all others. Two are close. Decision 8 (reading the NSA documents): until then no text may claim CNSA 2.0 support. Decision 2 (level of the signatures): the plans of other changes that name ML-DSA-65 are not touched here; see task 4.14 in `pqc-cnsa2-migration-v1`.
 
 ## Risks / Trade-offs

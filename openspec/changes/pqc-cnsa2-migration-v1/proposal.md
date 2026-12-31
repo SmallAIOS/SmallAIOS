@@ -18,7 +18,7 @@ The whole plan has six ordered phases. Each has a done-criterion in `design.md`.
 - **Phase 4, entropy and side channels.** A standard random generator (HMAC_DRBG), real random sources on bare metal, constant-time Ed25519 and AES, erasure of secrets.
 - **Phase 5, evidence.** Bounded proofs, a package for an outside reviewer, and a record of the validation routes.
 
-**Build or adopt.** Decided by the owner on 2026-12-30: our own Rust code, no C. Rust libraries serve only as test oracles. Eight other owner decisions are open; see `design.md`, "Owner decisions".
+**Build or adopt.** Decided by the owner on 2026-12-30: our own Rust code, no C. Rust libraries serve only as test oracles. On 2026-12-31 the owner also decided: failed crypto checks warn and are not made required checks for now, TLS keeps accepting servers without post-quantum key exchange for now, and old ML-KEM and ML-DSA data gets no conversion. Six owner decisions and a part of a seventh are open; see `design.md`, "Owner decisions".
 
 **Not part of this change**
 

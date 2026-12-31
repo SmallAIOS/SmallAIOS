@@ -53,5 +53,6 @@ Not fixed here, moved to `pqc-cnsa2-migration-v1`: the random bytes for the mana
 
 ## Workflow follow-up
 
-- Before the merge: the owner confirms decision 5 for ML-KEM and ML-DSA data outside the repository.
+- Decision 5 was taken on 2026-12-31: old ML-KEM and ML-DSA data gets no conversion and is invalid. The owner named no such data outside the repository and did not state that none exists; nothing more is asked before the merge.
+- How a failed vector is shown as a warning (decision 11) is task 3.8 in `pqc-cnsa2-migration-v1`, not part of this change.
 - Archive this change independently of `security-honest-refusal-v1`, and before `pqc-cnsa2-migration-v1`.

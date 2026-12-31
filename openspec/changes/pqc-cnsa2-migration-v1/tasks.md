@@ -1,6 +1,6 @@
 # Tasks
 
-Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 moved on 2026-12-30: phase 0A to `security-honest-refusal-v1`, phase 0B to `pqc-fips-conformance-v1`. The numbers of the other groups stay, because other documents refer to them. Both changes come before group 3. Owner decision 8 comes before 3.1, and decisions 2, 3, 5 and 9 before group 4.
+Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 moved on 2026-12-30: phase 0A to `security-honest-refusal-v1`, phase 0B to `pqc-fips-conformance-v1`. The numbers of the other groups stay, because other documents refer to them. Both changes come before group 3. Owner decision 8 comes before 3.1, and decisions 2, 3, 9 and the open part of 5 (formats of Phase 2) before group 4. Decisions 5 (ML-KEM and ML-DSA data), 6 and 11 were taken on 2026-12-31; see `design.md`.
 
 ## 3. Phase 1: agility and larger parameter sets
 
@@ -11,6 +11,7 @@ Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 moved 
 - [ ] 3.5 Replace the unused features `pqc-only` and `classical-only` with the profiles; verify that no code or document mentions the old names
 - [ ] 3.6 Measure image size, peak stack, verification time and SHA-384 speed against SHA3-256 in release builds; verify that the results are recorded under `docs/benchmarks/` and fit the image budget and kernel stack, or change the design before group 4
 - [ ] 3.7 Add the CI check from `crypto-algorithm-policy` for `docs/crypto-inventory.md`; verify that removing one row makes the check fail
+- [ ] 3.8 (new, owner decision 11) Decide and implement how a failed cryptographic vector is shown as a warning and not as a stop of the merge. Today the vector tests also run in the required checks "Unit Tests" (group `default` in `ci/test-matrix.toml`), "Unit Tests (formal-gate)", "Unit Tests (verified-boot)" and "Code Coverage", so a failure stops a merge there. Record the chosen way in `design.md` and `docs/crypto-validation.md`; verify with a deliberately broken vector that the pull request shows a visible warning that names the failed test, that no job reports the failure as a success without that warning, and that the merge is not stopped by it
 
 ## 4. Phase 2: signed artifacts and keys
 
