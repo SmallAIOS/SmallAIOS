@@ -1,9 +1,11 @@
 # security Specification
 
 ## Purpose
-Defines the password hashing (Argon2id) and one-time code (TOTP) functions
-that login relies on, and points to `kernel-security` as the one place that
-describes speculative-execution protections.
+Defines the password hashing (Argon2id) and one-time code (TOTP) functions for
+login, and points to `kernel-security` as the one place that describes
+speculative-execution protections. The container console uses only the password
+hashing and refuses accounts that require a one-time code; the SIMD versions of
+Argon2id do not exist yet.
 
 ## Requirements
 ### Requirement: Argon2id KDF

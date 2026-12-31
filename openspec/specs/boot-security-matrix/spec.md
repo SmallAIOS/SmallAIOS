@@ -1,9 +1,12 @@
 # boot-security-matrix Specification
 
 ## Purpose
+
 Keeps a comparison of the boot protection that x86-64, AArch64 and RISC-V
 hardware and firmware offer, with trust boundaries, accepted risks and
-deployment advice. The document is `docs/boot-security-matrix.md`.
+deployment advice. The document is `docs/boot-security-matrix.md`. The kernel
+self-check and the model check that it lists under `verified-boot` give no
+protection yet; see `boot-integrity`.
 
 ## Requirements
 

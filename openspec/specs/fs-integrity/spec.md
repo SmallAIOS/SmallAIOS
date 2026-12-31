@@ -2,10 +2,11 @@
 
 ## Purpose
 
-Defines how stored data is checked before use: a signed manifest and
-SHA-3-256 hashes for the read-only model partition, checksums for F2FS
-metadata, and fingerprints for files under `/data/`. It also says what the
-system does when both model slots are bad.
+Defines how stored data is checked before use: a signed manifest and SHA-3-256
+hashes for the read-only model partition, checksums for F2FS metadata, and
+fingerprints for files under `/data/`. It also says what the system does when
+both model slots are bad. The checks are in the `fs` crate; no boot path
+mounts these filesystems yet.
 
 ## Requirements
 ### Requirement: Mount-time manifest verification

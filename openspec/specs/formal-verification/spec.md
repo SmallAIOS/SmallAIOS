@@ -2,10 +2,12 @@
 
 ## Purpose
 
-Defines the formal models of the scheduler, the memory allocator, IPC, TCP
-and type-level invariants, written for TLA+, SPIN and Lean 4, and how they
-are checked in continuous integration. The models check small, bounded
-versions of the design, not the Rust code itself.
+Defines the formal models of the scheduler, the memory allocator, IPC, TCP and
+type-level invariants, written for TLA+, SPIN and Lean 4, and how they are to
+be checked in continuous integration. The models check small, bounded versions
+of the design, not the Rust code itself. Continuous integration runs only the
+TLA+ and SPIN models, and a failure there does not stop a merge; the Lean
+proofs are not run.
 
 ## Requirements
 ### Requirement: TLA+ Scheduler Concurrency Model
