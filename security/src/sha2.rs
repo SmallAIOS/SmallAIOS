@@ -42,6 +42,8 @@
 
 #![allow(clippy::many_single_char_names)]
 
+use core::fmt;
+
 /// SHA-256 digest length in bytes.
 pub const DIGEST_LEN: usize = 32;
 
@@ -49,7 +51,7 @@ pub const DIGEST_LEN: usize = 32;
 pub const BLOCK_LEN: usize = 64;
 
 // FIPS 180-4 §5.3.3 initial hash value H(0).
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 IV, public constant.
+// FIPS 180-4 IV, public constant.
 const H0: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -62,7 +64,7 @@ const H0: [u32; 8] = [
 ];
 
 // FIPS 180-4 §4.2.2 round constants K[0..63].
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 constants, public.
+// FIPS 180-4 constants, public.
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -131,12 +133,21 @@ const K: [u32; 64] = [
 ];
 
 /// Incremental SHA-256 hasher.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     buffer: [u8; BLOCK_LEN],
     buffered: usize,
     total_bits: u64,
+}
+
+/// Leaves out state and buffer: the input may be a password or an HMAC key.
+impl fmt::Debug for Sha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sha256")
+            .field("total_bits", &self.total_bits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Sha256 {
@@ -284,7 +295,7 @@ pub const SHA512_DIGEST_LEN: usize = 64;
 pub const SHA512_BLOCK_LEN: usize = 128;
 
 // FIPS 180-4 §5.3.4 initial hash value H(0) for SHA-384.
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 IV, public constant.
+// FIPS 180-4 IV, public constant.
 const H0_384: [u64; 8] = [
     0xcbbb_9d5d_c105_9ed8,
     0x629a_292a_367c_d507,
@@ -297,7 +308,7 @@ const H0_384: [u64; 8] = [
 ];
 
 // FIPS 180-4 §5.3.5 initial hash value H(0) for SHA-512.
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 IV, public constant.
+// FIPS 180-4 IV, public constant.
 const H0_512: [u64; 8] = [
     0x6a09_e667_f3bc_c908,
     0xbb67_ae85_84ca_a73b,
@@ -310,7 +321,7 @@ const H0_512: [u64; 8] = [
 ];
 
 // FIPS 180-4 §4.2.3 round constants K[0..79] (shared SHA-512 core).
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 constants, public.
+// FIPS 180-4 constants, public.
 const K512: [u64; 80] = [
     0x428a_2f98_d728_ae22,
     0x7137_4491_23ef_65cd,
@@ -398,12 +409,21 @@ const K512: [u64; 80] = [
 /// differ only in initial hash value (IV) and output width, so the
 /// 128-byte block machinery and the `K512` 80-round compression live
 /// here once and each hasher is a thin wrapper (`Sha384`, `Sha512`).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Sha512Core {
     state: [u64; 8],
     buffer: [u8; SHA512_BLOCK_LEN],
     buffered: usize,
     total_bits: u128,
+}
+
+/// Leaves out state and buffer: the input may be a password or an HMAC key.
+impl fmt::Debug for Sha512Core {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sha512Core")
+            .field("total_bits", &self.total_bits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Sha512Core {
@@ -850,5 +870,53 @@ hijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
         a.update(b"abc");
         b.update(b"abc");
         assert_eq!(a.finalize(), b.finalize());
+    }
+
+    #[test]
+    fn debug_output_hides_hash_state() {
+        let mut short = Sha256::new();
+        let mut long = Sha512::new();
+        short.update(&[199u8; 3]);
+        long.update(&[199u8; 3]);
+        assert_eq!(alloc::format!("{short:?}"), "Sha256 { total_bits: 24, .. }");
+        assert_eq!(
+            alloc::format!("{long:?}"),
+            "Sha512 { core: Sha512Core { total_bits: 24, .. } }"
+        );
+    }
+
+    /// First 64 bits of the fractional part of the square root of `p`.
+    ///
+    /// With `n = floor(sqrt(p))` this is the largest `f` for which
+    /// `(n * 2^64 + f)^2 <= p * 2^128`. Dividing by `2^64` gives
+    /// `2nf + ceil(f^2 / 2^64) <= (p - n^2) * 2^64`, which fits in `u128`.
+    fn sqrt_fraction_bits(p: u128) -> u64 {
+        let n = (1..).take_while(|n| n * n <= p).last().unwrap();
+        let limit = (p - n * n) << 64;
+        let mut f = 0u128;
+        for bit in (0..64).rev() {
+            let candidate = f | (1 << bit);
+            if 2 * n * candidate + (candidate * candidate).div_ceil(1 << 64) <= limit {
+                f = candidate;
+            }
+        }
+        f as u64
+    }
+
+    /// FIPS 180-4 §5.3.3 to §5.3.5 define the start values through the square
+    /// roots of the first sixteen primes. Recomputing them shows that they are
+    /// the published constants and that no digit was mistyped.
+    #[test]
+    fn start_values_follow_from_square_roots_of_primes() {
+        let primes: alloc::vec::Vec<u128> = (2u128..)
+            .filter(|n| (2..*n).all(|d| n % d != 0))
+            .take(16)
+            .collect();
+        assert_eq!((primes[0], primes[7], primes[15]), (2, 19, 53));
+        for i in 0..8 {
+            assert_eq!(H0_512[i], sqrt_fraction_bits(primes[i]), "SHA-512 H{i}");
+            assert_eq!(H0_384[i], sqrt_fraction_bits(primes[i + 8]), "SHA-384 H{i}");
+            assert_eq!(u64::from(H0[i]), H0_512[i] >> 32, "SHA-256 H{i}");
+        }
     }
 }

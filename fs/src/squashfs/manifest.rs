@@ -52,7 +52,7 @@ use super::SquashfsError;
 
 /// Magic bytes at the start of the SmallAIOS manifest footer.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — SmallAIOS manifest footer magic, public on-disk constant
+// SmallAIOS manifest footer magic, public on-disk constant
 pub const MANIFEST_MAGIC: [u8; 9] = *b"SmAIOSFS\0";
 
 /// Size of one block-hash entry (SHA-3-256 = 32 bytes).

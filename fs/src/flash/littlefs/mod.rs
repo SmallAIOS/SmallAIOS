@@ -30,13 +30,8 @@
 //! The write path, fsync semantics, wear-leveling, and BBT integration
 //! are Phase 2+ and live behind `#[cfg(any())]` placeholders here.
 //!
-//! ## CodeQL note
-//!
-//! The constants below are public format-spec values, not secrets.
-//! CodeQL's `rust/hard-coded-cryptographic-value` rule occasionally
-//! flags fixed byte sequences and CRC polynomials; standalone-line
-//! `lgtm[...]` suppressions follow the existing pattern in the
-//! `security` crate.
+//! The constants below are public format-spec values, not secrets. See
+//! `docs/code-quality.md` if CodeQL reports one of them.
 
 use alloc::string::{String, ToString};
 use alloc::vec;

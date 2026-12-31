@@ -25,14 +25,10 @@ pub const LOOKUP_USER_PW_B: &[u8] = b"b";
 /// Synthetic Argon2id PHC over `b"hunter2"` with the `tiny` tier
 /// parameters. Hash is fictional; tests only round-trip the *shape* and
 /// rely on `argon2id_verify` for true matching.
-///
-/// lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture
 pub const SYNTHETIC_TINY_PHC: &str =
     "$argon2id$v=19$m=8192,t=3,p=1$YWFhYWFhYWFhYWFhYWFhYQ$YWJjZGVmZ2hpamtsbW5vcA";
 
 /// Second synthetic PHC for round-trip tests.
-///
-/// lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture
 pub const SYNTHETIC_TINY_PHC_2: &str =
     "$argon2id$v=19$m=8192,t=3,p=1$c2FsdHNhbHRzYWx0$dGFndGFndGFn";
 
@@ -40,20 +36,14 @@ pub const SYNTHETIC_TINY_PHC_2: &str =
 /// to install in the mock shadow provider. This is **not** a credential
 /// — it is a deterministic literal whose only purpose is to drive the
 /// console_login state machine.
-///
-/// lgtm[rust/hard-coded-credentials] — synthetic test fixture
 pub const SYNTHETIC_GOOD_PASSWORD: &[u8] = b"correct horse battery staple";
 
 /// Wrong-password fixture for negative tests.
-///
-/// lgtm[rust/hard-coded-credentials] — synthetic test fixture
 pub const SYNTHETIC_WRONG_PASSWORD: &[u8] = b"hunter2";
 
 /// Synthetic salt — 16 bytes, `0x00..0x0F`. Real Argon2id callers
 /// generate a fresh CSPRNG salt; this is only used to make the test
 /// hash deterministic.
-///
-/// lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture
 pub const SYNTHETIC_SALT: [u8; 16] = [
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
 ];
@@ -94,8 +84,6 @@ pub const BANNER_RECOVERY_HEADER: &str =
 
 /// Pre-computed Argon2id PHC accepted via
 /// `auth.skip-firstboot=<phc>`.
-///
-/// lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture
 pub const SYNTHETIC_RECOVERY_PHC: &str =
     "$argon2id$v=19$m=8192,t=3,p=1$cmVjb3ZlcnlzYWx0aA$cmVjb3ZlcnktdGFndGFn";
 

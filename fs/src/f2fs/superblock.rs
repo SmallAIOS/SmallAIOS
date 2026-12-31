@@ -68,7 +68,7 @@ use super::{u32_le, u64_le, FeatureBit, F2FS_BLOCK_SIZE};
 
 /// F2FS superblock magic number (`0xF2F52010`).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — public on-disk format magic constant
+// Public on-disk format magic constant
 pub const F2FS_SUPER_MAGIC: u32 = 0xF2F5_2010;
 
 /// Byte offset of the primary superblock from the partition start.

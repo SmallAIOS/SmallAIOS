@@ -11,6 +11,7 @@
 
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// AEAD tag length (16 bytes for both AES-GCM and ChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
@@ -46,7 +47,7 @@ pub enum EncryptionLevel {
 }
 
 /// QUIC packet protection keys for one direction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PacketProtectionKeys {
     /// Traffic key (for AEAD).
     pub key: Vec<u8>,
@@ -60,13 +61,29 @@ pub struct PacketProtectionKeys {
     pub key_phase: bool,
 }
 
+/// Leaves out the key material and keeps its lengths.
+impl fmt::Debug for PacketProtectionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PacketProtectionKeys")
+            .field("key", &format_args!("<redacted, {} bytes>", self.key.len()))
+            .field("iv", &format_args!("<redacted, {} bytes>", self.iv.len()))
+            .field(
+                "hp_key",
+                &format_args!("<redacted, {} bytes>", self.hp_key.len()),
+            )
+            .field("cipher", &self.cipher)
+            .field("key_phase", &self.key_phase)
+            .finish()
+    }
+}
+
 impl PacketProtectionKeys {
     /// Create new packet protection keys.
     pub fn new(key: &[u8], iv: &[u8], hp_key: &[u8], cipher: CipherSuite) -> Self {
         Self {
-            key: Vec::from(key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            iv: Vec::from(iv), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            hp_key: Vec::from(hp_key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
+            key: Vec::from(key),
+            iv: Vec::from(iv),
+            hp_key: Vec::from(hp_key),
             cipher,
             key_phase: false,
         }
@@ -405,5 +422,20 @@ mod tests {
         let mut decrypted = [0u8; 32];
         let pt_len = aead_decrypt(&keys, 0, b"", &ciphertext[..ct_len], &mut decrypted).unwrap();
         assert_eq!(pt_len, 0);
+    }
+
+    #[test]
+    fn debug_output_hides_packet_keys() {
+        let keys = PacketProtectionKeys::new(
+            &[199u8; 32],
+            &[198u8; 12],
+            &[197u8; 16],
+            CipherSuite::Aes256Gcm,
+        );
+        let text = alloc::format!("{keys:?}");
+        assert!(text.contains("<redacted, 32 bytes>"), "{text}");
+        for byte in ["199", "198", "197"] {
+            assert!(!text.contains(byte), "{byte} in {text}");
+        }
     }
 }

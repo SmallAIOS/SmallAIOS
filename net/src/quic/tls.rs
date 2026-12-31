@@ -37,6 +37,7 @@
 use super::protection::{CipherSuite, EncryptionLevel, PacketProtectionKeys};
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -108,7 +109,7 @@ pub enum TlsRole {
 ///
 /// Tracks the evolving secret state through the TLS 1.3 key schedule:
 /// Early Secret -> Handshake Secret -> Master Secret
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TlsKeySchedule {
     /// Early secret (derived from PSK or zero).
     early_secret: [u8; SECRET_LEN],
@@ -128,6 +129,17 @@ pub struct TlsKeySchedule {
     handshake_derived: bool,
     /// Whether application secrets have been derived.
     app_derived: bool,
+}
+
+/// Leaves out every secret and shows only how far the schedule has come.
+impl fmt::Debug for TlsKeySchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsKeySchedule")
+            .field("secrets", &"<redacted>")
+            .field("handshake_derived", &self.handshake_derived)
+            .field("app_derived", &self.app_derived)
+            .finish()
+    }
 }
 
 impl TlsKeySchedule {
@@ -405,7 +417,6 @@ impl HybridServerShare {
 ///
 /// Manages the handshake state machine, key share exchange, and key
 /// schedule derivation for QUIC's TLS 1.3 integration.
-#[derive(Debug)]
 pub struct TlsHandshake {
     /// Current handshake state.
     state: TlsHandshakeState,
@@ -425,6 +436,29 @@ pub struct TlsHandshake {
     transcript: Vec<u8>,
     /// Combined hybrid shared secret.
     shared_secret: Option<[u8; SECRET_LEN]>,
+}
+
+/// Leaves out the shared secret, and the transcript except for its length.
+impl fmt::Debug for TlsHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsHandshake")
+            .field("state", &self.state)
+            .field("role", &self.role)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("key_schedule", &self.key_schedule)
+            .field("our_key_share", &self.our_key_share.is_some())
+            .field("peer_key_share", &self.peer_key_share.is_some())
+            .field("server_share", &self.server_share.is_some())
+            .field(
+                "transcript",
+                &format_args!("{} bytes", self.transcript.len()),
+            )
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl TlsHandshake {
@@ -1105,5 +1139,18 @@ mod tests {
             )
             .unwrap();
         assert_ne!(hs_keys.key, app_keys.key);
+    }
+
+    #[test]
+    fn debug_output_hides_handshake_secrets() {
+        let mut handshake = TlsHandshake::new(TlsRole::Client, CipherSuite::Aes256Gcm);
+        handshake.key_schedule = TlsKeySchedule::new(Some(&[199u8; SECRET_LEN]));
+        handshake.key_schedule.server_app_secret = [198u8; SECRET_LEN];
+        handshake.shared_secret = Some([197u8; SECRET_LEN]);
+        let text = alloc::format!("{handshake:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        for byte in ["199", "198", "197"] {
+            assert!(!text.contains(byte), "{byte} in {text}");
+        }
     }
 }
