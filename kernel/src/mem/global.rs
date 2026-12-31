@@ -300,16 +300,16 @@ mod tests {
                 for i in 0..objects {
                     let (size, align) = sizes[i % sizes.len()];
                     let layout = Layout::from_size_align(size, align).unwrap();
-                    let p = heap.alloc(layout);
-                    assert!(!p.is_null() && (p as usize).is_multiple_of(align));
+                    let p = ptr::NonNull::new(heap.alloc(layout)).expect("no memory left");
+                    assert!(p.addr().get().is_multiple_of(align));
                     p.write_bytes(i as u8, size);
                     given.push((p, layout, i as u8));
                 }
                 for (p, layout, value) in given {
-                    assert!(core::slice::from_raw_parts(p, layout.size())
+                    assert!(core::slice::from_raw_parts(p.as_ptr(), layout.size())
                         .iter()
                         .all(|&b| b == value));
-                    heap.dealloc(p, layout);
+                    heap.dealloc(p.as_ptr(), layout);
                 }
                 heap.buddy().free_pages()
             };

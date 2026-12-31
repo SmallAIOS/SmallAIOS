@@ -11,6 +11,7 @@
 #![cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use smallaios_kernel::model_files::{Entry, Sha256, MAX_FILES, MAX_NAME};
 use smallaios_kernel::sched::timer::read_cntfrq;
@@ -53,27 +54,27 @@ impl Opened {
     /// opened from it exists. `image` must be the handle UEFI gave us.
     pub(crate) unsafe fn root(services: &BootServices, image: Handle) -> Result<Self, CallError> {
         let protocol = |handle, guid, what| {
-            let mut found = core::ptr::null_mut();
-            let status = unsafe { (services.handle_protocol)(handle, guid, &mut found) };
-            if status.is_success() && !found.is_null() {
-                Ok(found)
-            } else {
-                Err((what, status))
-            }
+            // None is the null pointer, so UEFI can fill this in.
+            let mut found: Option<NonNull<c_void>> = None;
+            let status =
+                unsafe { (services.handle_protocol)(handle, guid, (&raw mut found).cast()) };
+            found.filter(|_| status.is_success()).ok_or((what, status))
         };
         let loaded = protocol(image, &LOADED_IMAGE_GUID, "asking where we started from")?;
-        let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
+        let device = unsafe { loaded.cast::<LoadedImage>().as_ref().device_handle };
         let volume = protocol(
             device,
             &SIMPLE_FILE_SYSTEM_GUID,
             "looking for a file system",
-        )? as *mut SimpleFileSystem;
-        let mut root = core::ptr::null_mut();
-        let status = unsafe { ((*volume).open_volume)(volume, &mut root) };
-        if !status.is_success() || root.is_null() {
+        )?
+        .cast::<SimpleFileSystem>()
+        .as_ptr();
+        let mut root: Option<NonNull<File>> = None;
+        let status = unsafe { ((*volume).open_volume)(volume, (&raw mut root).cast()) };
+        let Some(root) = root.filter(|_| status.is_success()) else {
             return Err(("opening the volume", status));
-        }
-        Ok(Self(root))
+        };
+        Ok(Self(root.as_ptr()))
     }
 
     /// Open a file or directory in this one, for reading.
@@ -82,12 +83,14 @@ impl Opened {
         for (to, from) in wide.iter_mut().zip(name.bytes()) {
             *to = u16::from(from);
         }
-        let mut found = core::ptr::null_mut();
-        let status = unsafe { ((*self.0).open)(self.0, &mut found, wide.as_ptr(), OPEN_READ, 0) };
-        if status.is_success() && !found.is_null() {
-            Ok(Self(found))
-        } else {
-            Err(status)
+        // None is the null pointer, so UEFI can fill this in.
+        let mut found: Option<NonNull<File>> = None;
+        let status = unsafe {
+            ((*self.0).open)(self.0, (&raw mut found).cast(), wide.as_ptr(), OPEN_READ, 0)
+        };
+        match found.filter(|_| status.is_success()) {
+            Some(found) => Ok(Self(found.as_ptr())),
+            None => Err(status),
         }
     }
 
