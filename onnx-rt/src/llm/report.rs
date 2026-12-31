@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn foreign_text_stays_in_one_short_line() {
-        let show = |s: &str| std::format!("{}", Foreign(s));
+        let show = |s: &str| Foreign(s).to_string();
         assert_eq!(show("plain 'text' ~"), "plain 'text' ~");
         assert_eq!(
             show("a\r\n[tick]\u{1b}[2J\u{9b}\u{202e}\u{e9}\u{7f}"),
