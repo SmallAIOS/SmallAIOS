@@ -424,21 +424,28 @@ jobs:
           components: rust-src, llvm-tools
           targets: riscv64gc-unknown-none-elf
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc
+        # Newer Ubuntu releases ship the RISC-V emulator in its own package;
+        # older ones have it in qemu-system-misc. The last line fails the
+        # step if neither brought it.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          qemu-system-riscv64 --version
+      - name: Check the log checker against known-good and known-bad logs
+        run: scripts/check-riscv-boot.sh --self-test
       - name: Build RISC-V kernel
         run: cargo build --release --target riscv64gc-unknown-none-elf -p smallaios-arch-riscv64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
       - name: Boot in QEMU (timeout 30s)
         run: |
-          timeout 30 qemu-system-riscv64 \
-            -machine virt -cpu rv64 -m 512M -nographic \
-            -bios default \
-            -kernel target/riscv64gc-unknown-none-elf/release/smallaios-riscv64 \
-            -serial stdio 2>&1 | tee boot.log || true
+          # The kernel halts after "Boot complete." and never exits, so the
+          # run ends at the time limit. The log decides, not the exit code.
+          scripts/run-qemu-riscv.sh --log boot.log --timeout 30
           echo "=== Boot log ==="
           cat boot.log
-          echo "=== RISC-V QEMU smoke test completed ==="
+          echo "=== Judging the boot log ==="
+          scripts/check-riscv-boot.sh boot.log
 
   aarch64-qemu-smoke:
     name: AArch64 QEMU Smoke Test (Jetson KVM path)

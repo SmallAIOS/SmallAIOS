@@ -170,10 +170,7 @@ run-arm: build-kernel-arm
 
 # Boot RISC-V kernel in QEMU
 run-riscv: build-kernel-riscv
-    {{qemu_rv}} -machine virt -cpu rv64 -m 512M -nographic \
-        -bios default \
-        -kernel target/riscv64gc-unknown-none-elf/release/smallaios-riscv64 \
-        -serial stdio
+    QEMU_RISCV={{qemu_rv}} scripts/run-qemu-riscv.sh
 
 # Start x86-64 QEMU with GDB stub (paused, port 1234)
 debug-x86: build-kernel-x86-debug
