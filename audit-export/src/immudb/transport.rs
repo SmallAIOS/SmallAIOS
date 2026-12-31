@@ -13,16 +13,30 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// One HTTP/2 header value as it crosses the gRPC boundary.
 /// Names are case-sensitive ASCII; values are unconstrained
 /// bytes. Pseudo-headers (`:method`, `:scheme`, `:path`,
 /// `:authority`) are added by the transport implementation,
 /// not by the crate's callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Header {
     pub name: String,
     pub value: String,
+}
+
+/// Leaves out the value, which can be a bearer token or a session id.
+impl fmt::Debug for Header {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Header")
+            .field("name", &self.name)
+            .field(
+                "value",
+                &format_args!("<redacted, {} bytes>", self.value.len()),
+            )
+            .finish()
+    }
 }
 
 impl Header {
@@ -154,5 +168,14 @@ mod tests {
             ..UnaryResponse::default()
         };
         assert_eq!(r.grpc_message(), Some("bearer token rejected"));
+    }
+
+    #[test]
+    fn debug_output_hides_header_value() {
+        let header = Header::new("authorization", "Bearer hidden-token");
+        let text = alloc::format!("{header:?}");
+        assert!(text.contains("authorization"), "{text}");
+        assert!(text.contains("<redacted, 19 bytes>"), "{text}");
+        assert!(!text.contains("hidden-token"), "{text}");
     }
 }

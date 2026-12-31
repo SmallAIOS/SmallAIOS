@@ -48,18 +48,28 @@ pub const RECOVERY_PASSWORD_LEN: usize = 16;
 /// and shell metacharacters (`'$&|<>`'`) that would complicate display
 /// or copy-paste off the serial console.
 ///
-/// lgtm[rust/hard-coded-cryptographic-value] — public alphabet, not a credential
+/// Public alphabet, not a credential
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 // ─── Boot arg ────────────────────────────────────────────────────────────────
 
 /// Parsed shape of the `auth.skip-firstboot[=<value>]` boot arg.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RecoveryBootArg {
     /// Bare `auth.skip-firstboot` — generate a random password.
     Generate,
     /// `auth.skip-firstboot=<phc>` — install the given PHC verbatim.
     PreBakedPhc(String),
+}
+
+/// Leaves out the pre-baked password hash.
+impl fmt::Debug for RecoveryBootArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Generate => f.write_str("Generate"),
+            Self::PreBakedPhc(_) => f.write_str("PreBakedPhc(<redacted>)"),
+        }
+    }
 }
 
 /// Parse the boot-arg list (a sequence of `key[=value]` whitespace-
@@ -185,7 +195,7 @@ impl fmt::Display for RecoveryError {
 }
 
 /// What [`run_recovery`] decided to do.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum RecoveryOutcome {
     /// Boot arg ignored — presence not asserted. The system SHALL
     /// proceed with the normal first-boot prompt.
@@ -200,6 +210,26 @@ pub enum RecoveryOutcome {
         /// PHC string installed in the shadow record.
         installed_phc: String,
     },
+}
+
+/// Leaves out the clear-text password and the installed hash. The password is
+/// shown once, on purpose, through the console sink and nowhere else.
+impl fmt::Debug for RecoveryOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PresenceMissing => f.write_str("PresenceMissing"),
+            Self::Recovered {
+                cleartext_password, ..
+            } => f
+                .debug_struct("Recovered")
+                .field(
+                    "cleartext_password",
+                    &cleartext_password.as_ref().map(|_| "<redacted>"),
+                )
+                .field("installed_phc", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 // ─── Main entry point ────────────────────────────────────────────────────────
@@ -624,5 +654,19 @@ mod tests {
             !sink.as_str().contains("password: "),
             "must NOT print a cleartext password line"
         );
+    }
+
+    #[test]
+    fn debug_output_hides_recovery_password_and_hash() {
+        let arg = RecoveryBootArg::PreBakedPhc(SYNTHETIC_RECOVERY_PHC.to_string());
+        assert_eq!(alloc::format!("{arg:?}"), "PreBakedPhc(<redacted>)");
+        let outcome = RecoveryOutcome::Recovered {
+            cleartext_password: Some("shown-once".to_string()),
+            installed_phc: SYNTHETIC_RECOVERY_PHC.to_string(),
+        };
+        let text = alloc::format!("{outcome:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("shown-once"), "{text}");
+        assert!(!text.contains("$argon2id$"), "{text}");
     }
 }

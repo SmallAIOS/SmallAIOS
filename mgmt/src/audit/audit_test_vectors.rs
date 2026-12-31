@@ -108,7 +108,6 @@ pub fn sample_checkpoint_record() -> AuditRecord {
         code: 0,
         prev_hash: EMPTY_CHAIN_HEAD,
         hash: EMPTY_CHAIN_HEAD,
-        // lgtm[rust/hard-coded-cryptographic-value]
         signature: alloc::vec![0xabu8; 64],
     };
     r.hash = compute_hash(&r);
@@ -117,5 +116,4 @@ pub fn sample_checkpoint_record() -> AuditRecord {
 
 /// Fixed seed for the test-fixture ML-DSA-65 keypair. **Not** used in
 /// production — the kernel-held key is generated fresh on first boot.
-// lgtm[rust/hard-coded-cryptographic-value]
 pub const FIXTURE_ML_DSA_SEED: [u8; 32] = [0xa5u8; 32];

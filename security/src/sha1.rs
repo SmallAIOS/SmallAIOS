@@ -56,7 +56,7 @@ pub const BLOCK_LEN: usize = 64;
 /// SHA-1 IV — the five 32-bit working variables described in
 /// FIPS 180-4 §5.3.1. Public constants from the spec, not secrets.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — FIPS 180-4 §5.3.1 IV, public constant
+// FIPS 180-4 §5.3.1 IV, public constant
 const H0: [u32; 5] = [
     0x6745_2301,
     0xEFCD_AB89,
@@ -68,7 +68,7 @@ const H0: [u32; 5] = [
 /// SHA-1 round constants K[0..3] from RFC 3174 §5 / FIPS 180-4 §4.2.1.
 /// Public constants — not secrets.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 3174 §5 K[t], public constant
+// RFC 3174 §5 K[t], public constant
 const K: [u32; 4] = [0x5A82_7999, 0x6ED9_EBA1, 0x8F1B_BCDC, 0xCA62_C1D6];
 
 /// Streaming SHA-1 context.

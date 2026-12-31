@@ -35,6 +35,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 
 use smallaios_kernel::auth::session_table::{Session, SessionTable};
 use smallaios_kernel::auth::{
@@ -259,7 +260,7 @@ impl Response {
 
 /// Successful authentication context — what the wrapper stuffs into
 /// every dispatched verb handler.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct AuthedRequest {
     /// The kernel session id resolved from the bearer token.
     pub session_id: smallaios_kernel::auth::session_table::SessionId,
@@ -270,6 +271,18 @@ pub struct AuthedRequest {
     pub token: Token,
     /// Echo of the peer identity for audit traces.
     pub peer: PeerIdentity,
+}
+
+/// Leaves out the bearer token: whoever has it holds the session.
+impl fmt::Debug for AuthedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthedRequest")
+            .field("session_id", &self.session_id)
+            .field("role", &self.role)
+            .field("token", &"<redacted>")
+            .field("peer", &self.peer)
+            .finish()
+    }
 }
 
 /// Phase-7 dispatcher: the glue between a Zenoh queryable callback
@@ -1482,5 +1495,18 @@ mod tests {
             let resp = d.dispatch("smallaios/admin/heartbeat", &body, [0xAA; 32], t, &mut k);
             assert_eq!(resp.code, 0);
         }
+    }
+
+    #[test]
+    fn debug_output_hides_bearer_token() {
+        let request = AuthedRequest {
+            session_id: smallaios_kernel::auth::session_table::SessionId::NONE,
+            role: Role::Viewer,
+            token: [199u8; 16],
+            peer: [1u8; 32],
+        };
+        let text = alloc::format!("{request:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

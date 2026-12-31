@@ -8,6 +8,7 @@
 use super::packet::MAX_CID_LEN;
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// Maximum number of active connection IDs per connection.
 pub const MAX_ACTIVE_CIDS: usize = 8;
@@ -16,7 +17,7 @@ pub const MAX_ACTIVE_CIDS: usize = 8;
 pub const DEFAULT_CID_LEN: usize = 8;
 
 /// A connection ID with associated metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionId {
     /// Connection ID bytes.
     pub id: Vec<u8>,
@@ -26,6 +27,18 @@ pub struct ConnectionId {
     pub reset_token: [u8; 16],
     /// Whether this CID has been retired.
     pub retired: bool,
+}
+
+/// Leaves out the reset token: whoever has it can end the connection.
+impl fmt::Debug for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionId")
+            .field("id", &self.id)
+            .field("sequence", &self.sequence)
+            .field("reset_token", &"<redacted>")
+            .field("retired", &self.retired)
+            .finish()
+    }
 }
 
 impl ConnectionId {
@@ -378,5 +391,13 @@ mod tests {
         mgr.garbage_collect();
         assert_eq!(mgr.local_cid_count(), 1);
         assert_eq!(mgr.remote_cid_count(), 0);
+    }
+
+    #[test]
+    fn debug_output_hides_reset_token() {
+        let cid = ConnectionId::new(&[1, 2], 3, [199u8; 16]).unwrap();
+        let text = alloc::format!("{cid:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

@@ -7,7 +7,7 @@
 //! Appendix A and RFC 3174 §7.3. None of these are credentials —
 //! they exist solely as parser/oracle inputs for the regression suite.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 3174 / FIPS 180-4 KAT vectors
+// RFC 3174 / FIPS 180-4 KAT vectors
 
 #![allow(dead_code)]
 

@@ -14,6 +14,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::image::Architecture;
 use crate::ContainerError;
@@ -403,7 +404,7 @@ pub struct ImageSignature {
 }
 
 /// Image signing configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ImageSigningConfig {
     /// Signature algorithm.
     pub algorithm: SignatureAlgorithm,
@@ -415,6 +416,22 @@ pub struct ImageSigningConfig {
     pub public_key: Vec<u8>,
     /// Whether to include the timestamp in the signature.
     pub include_timestamp: bool,
+}
+
+/// Leaves out the private key and keeps its length.
+impl fmt::Debug for ImageSigningConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageSigningConfig")
+            .field("algorithm", &self.algorithm)
+            .field("signer", &self.signer)
+            .field(
+                "private_key",
+                &format_args!("<redacted, {} bytes>", self.private_key.len()),
+            )
+            .field("public_key", &self.public_key)
+            .field("include_timestamp", &self.include_timestamp)
+            .finish()
+    }
 }
 
 impl ImageSigningConfig {
@@ -887,5 +904,14 @@ mod tests {
         cfg.push = true;
         cfg.registry_url = Some(String::from("ghcr.io"));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn debug_output_hides_private_signing_key() {
+        let mut config = ImageSigningConfig::new_ml_dsa_65("release");
+        config.private_key = alloc::vec![199u8; 4];
+        let text = alloc::format!("{config:?}");
+        assert!(text.contains("<redacted, 4 bytes>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

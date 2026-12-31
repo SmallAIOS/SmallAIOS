@@ -35,7 +35,7 @@ use super::DecompressError;
 
 /// zstd magic number (little-endian on disk).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 8478 §3.1 zstd magic, public on-disk constant
+// RFC 8478 §3.1 zstd magic, public on-disk constant
 pub const ZSTD_MAGIC: u32 = 0xFD2F_B528;
 
 /// Decompress a zstd frame. The frame may consist of multiple blocks.
@@ -274,19 +274,19 @@ fn decompress_compressed_block(
 /// xxh64 hash (Yann Collet's xxhash, 64-bit variant), used by zstd's
 /// optional content-checksum trailer.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xxh64 reference primes from xxHash specification
+// xxh64 reference primes from xxHash specification
 const XXH_PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xxh64 reference primes from xxHash specification
+// xxh64 reference primes from xxHash specification
 const XXH_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xxh64 reference primes from xxHash specification
+// xxh64 reference primes from xxHash specification
 const XXH_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xxh64 reference primes from xxHash specification
+// xxh64 reference primes from xxHash specification
 const XXH_PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xxh64 reference primes from xxHash specification
+// xxh64 reference primes from xxHash specification
 const XXH_PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
 
 /// Compute the xxh64 hash of `input` with `seed`.

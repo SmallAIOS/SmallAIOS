@@ -9,6 +9,7 @@
 //! - 0-RTT session ticket storage and replay protection
 
 use alloc::vec::Vec;
+use core::fmt;
 
 /// Supported QUIC versions.
 pub const SUPPORTED_VERSIONS: &[u32] = &[0x00000001]; // QUIC v1
@@ -23,7 +24,7 @@ const MAX_SESSION_TICKETS: usize = 16;
 const MAX_REPLAY_ENTRIES: usize = 256;
 
 /// Session ticket for 0-RTT resumption.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionTicket {
     /// Ticket data (opaque, from TLS).
     pub data: Vec<u8>,
@@ -35,6 +36,22 @@ pub struct SessionTicket {
     pub lifetime_us: u64,
     /// Maximum early data size.
     pub max_early_data: u64,
+}
+
+/// Leaves out the ticket: whoever has it can try to resume the session.
+impl fmt::Debug for SessionTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTicket")
+            .field(
+                "data",
+                &format_args!("<redacted, {} bytes>", self.data.len()),
+            )
+            .field("server_name", &self.server_name)
+            .field("issued_at_us", &self.issued_at_us)
+            .field("lifetime_us", &self.lifetime_us)
+            .field("max_early_data", &self.max_early_data)
+            .finish()
+    }
 }
 
 impl SessionTicket {
@@ -519,5 +536,19 @@ mod tests {
             encode_version_negotiation(&[0x01], &[0x02], &mut buf).err(),
             Some(crate::NetError::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn debug_output_hides_session_ticket() {
+        let ticket = SessionTicket {
+            data: vec![199u8; 8],
+            server_name: vec![1],
+            issued_at_us: 0,
+            lifetime_us: 0,
+            max_early_data: 0,
+        };
+        let text = alloc::format!("{ticket:?}");
+        assert!(text.contains("<redacted, 8 bytes>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

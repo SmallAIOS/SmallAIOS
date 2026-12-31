@@ -115,7 +115,7 @@ impl From<RoleError> for ShadowError {
 /// resulting string SHALL equal `line` exactly, including any unknown
 /// trailing fields. This is verified by tests in this module and is
 /// required by the "Round-trip parse and serialize" spec scenario.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShadowEntry {
     /// Username — printable, no `:` / `\n` / NUL.
     pub username: String,
@@ -145,6 +145,30 @@ pub struct ShadowEntry {
     /// preserved verbatim and rewritten on serialization. Each entry
     /// is the raw `key=value` string (no surrounding colons).
     pub trailing_unknown_fields: Vec<String>,
+}
+
+/// Leaves out the password hash, the TOTP secret and unknown fields, whose
+/// meaning (and secrecy) this version cannot know.
+impl fmt::Debug for ShadowEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShadowEntry")
+            .field("username", &self.username)
+            .field("phc", &"<redacted>")
+            .field("role", &self.role)
+            .field("flags", &self.flags)
+            .field("last_changed_unix_day", &self.last_changed_unix_day)
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("lockout_until_unix", &self.lockout_until_unix)
+            .field("totp_required", &self.totp_required)
+            .field(
+                "trailing_unknown_fields",
+                &format_args!("<redacted, {} fields>", self.trailing_unknown_fields.len()),
+            )
+            .finish()
+    }
 }
 
 // ─── Permission check ─────────────────────────────────────────────────────────
@@ -427,7 +451,7 @@ fn push_u64(out: &mut String, n: u64) {
 // in canonical order. Used both for the on-disk TOTP secret encoding and
 // for round-tripping; this is a public-facing alphabet, not a secret.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 §6 base32 alphabet, not a secret
+// RFC 4648 §6 base32 alphabet, not a secret
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
 fn base32_decode(s: &str) -> Result<Vec<u8>, ShadowError> {
@@ -484,7 +508,7 @@ mod tests {
     // Synthetic, fixture-only PHC string. The salt and tag bytes here are
     // *not* secret — they exist solely as a parser oracle.
     //
-    // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+    // Synthetic test fixture, not a real credential
     const SAMPLE_PHC: &str =
         "$argon2id$v=19$m=8192,t=3,p=1$YWFhYWFhYWFhYWFhYWFhYQ$YWJjZGVmZ2hpamtsbW5vcA";
 
@@ -515,7 +539,7 @@ mod tests {
         // Synthetic 20-byte secret (RFC 6238 typical length). Not used to
         // exfiltrate any real credential — purely a round-trip oracle.
         //
-        // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+        // Synthetic test fixture, not a real credential
         let secret: Vec<u8> = (0u8..20).collect();
         let mut entry = sample_entry();
         entry.totp_secret = Some(secret.clone());
@@ -738,7 +762,7 @@ mod tests {
         // `totp_required=true` after `lockout_until=`. Verify a fresh
         // entry with `totp_required=true` reserialises and reparses
         // exactly.
-        // lgtm[rust/hard-coded-cryptographic-value] — synthetic 20-byte fixture, not a real credential
+        // Synthetic 20-byte fixture, not a real credential
         let secret: Vec<u8> = (0u8..20).collect();
         let mut entry = sample_entry();
         entry.totp_secret = Some(secret);
@@ -839,5 +863,23 @@ mod tests {
         assert!(parsed.totp_required);
         assert_eq!(parsed.trailing_unknown_fields, ["mfa_kind=fido2"]);
         assert_eq!(parsed, entry);
+    }
+
+    #[test]
+    fn debug_output_hides_hash_totp_secret_and_unknown_fields() {
+        let mut entry = parse_record(&alloc::format!(
+            "root:{SAMPLE_PHC}:role=operator:flags=0:last_changed=0:totp_secret=:lockout_until=0:future=hidden-value"
+        ))
+        .unwrap();
+        entry.totp_secret = Some(alloc::vec![199u8; 20]);
+        let text = alloc::format!("{entry:?}");
+        assert!(
+            text.contains("root") && text.contains("<redacted>"),
+            "{text}"
+        );
+        assert!(text.contains("<redacted, 1 fields>"), "{text}");
+        for secret in ["$argon2id$", "199", "hidden-value"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
     }
 }

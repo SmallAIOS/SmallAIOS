@@ -49,7 +49,7 @@ pub use protective_mbr::write_protective_mbr;
 
 /// "EFI PART" signature at the start of every GPT header.
 ///
-// lgtm[rust/hard-coded-cryptographic-value] — UEFI 2.10 §5.3 fixed signature, public constant
+// UEFI 2.10 §5.3 fixed signature, public constant
 pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
 
 /// GPT header revision constant for v1.0 (UEFI 2.10 §5.3.2).
@@ -75,7 +75,7 @@ pub const PARTITION_NAME_CODE_UNITS: usize = 36;
 
 /// MBR signature `0x55AA` at offset 510 of LBA 0.
 ///
-// lgtm[rust/hard-coded-cryptographic-value] — IBM-PC MBR magic (legacy public constant)
+// IBM-PC MBR magic (legacy public constant)
 pub const MBR_SIGNATURE_LE: [u8; 2] = [0x55, 0xAA];
 
 /// MBR partition type byte `0xEE` reserved for "GPT protective".
