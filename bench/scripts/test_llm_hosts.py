@@ -1559,8 +1559,9 @@ class SerialAndTableTests(Sandbox):
                 ("version", "/root/SmallAIOS", "root's home path"),
                 ("version", SOMEBODYS_MAIL, "an e-mail address"),
                 ("version", "48:b0:2d:00:11:22", "a hardware address"),
-                ("version", "built on 192.168.55.1", "a network address"),
-                ("version", "10.0.0.7:8080", "a network address"),
+                # Addresses that RFC 5737 keeps for examples: nobody has them.
+                ("version", "built on 192.0.2.1", "a network address"),
+                ("version", "198.51.100.7:8080", "a network address"),
                 ("hostname", "x", "a field for a name or number"),
                 ("serial_number", "1423", "a field for a name or number")):
             if len(value) < 3 and key == "version":
