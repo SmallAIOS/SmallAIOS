@@ -550,12 +550,12 @@ mod tests {
 
     #[test]
     fn planned_p2_op_marks_phase2_verdict() {
-        // After Phase 1 merged, no ops are still Planned-P1 in develop.
-        // The same logic applies to any future phase: a model that uses
-        // a Planned-P2 op should produce a LoadableAfterPhase2 verdict.
-        let src = "| Bernoulli | Planned-P2 | stochastic masking |";
+        // A model that uses a Planned-P2 op gets a LoadableAfterPhase2
+        // verdict. The op name is invented, so the runtime registry can
+        // never take it over.
+        let src = "| TestOnlyP2Op | Planned-P2 | not a real operator |";
         let inv = Inventory::from_roadmap_str(src);
-        let m = model_with_ops(&["MatMul", "Bernoulli"]);
+        let m = model_with_ops(&["MatMul", "TestOnlyP2Op"]);
         let report = walk_model(&m, "llm-ish.onnx", &inv).unwrap();
         assert_eq!(report.counts.planned_p2, 1);
         assert_eq!(report.counts.implemented, 1);
