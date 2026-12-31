@@ -365,6 +365,8 @@ A table of the comparison is called "at equal clocks" only if each of our three 
 
 A stage that has ended, passed or not, is not started twice in one boot.
 
+(Found while building T2 to T5 for the PC and QEMU, 2026-12-31. Three things were added to the rules above, each in the direction of asking for less. First, a stage acts only on what the same boot read: it asks T0's questions and reads the sensor as T1 does before it changes anything, and ends with nothing asked for if an answer does not permit it. Second, a fall back or a stop closes the kernel's gate for work, as a coming power-off does, so that the GPU's steps or an answer that had already begun end too; "no further answer or launch" would otherwise have held only for work that had not begun. This holds for T1's stop as well. For the GPU's steps it is the existing rule for a step that ends early: if the step had already changed the GPU, the board switches itself off. QEMU shows the gate closing before the GPU's steps and before an answer (boots `t2-work-gpu`, `t5-work`, `answer-work`); a fall back in the middle of a GPU step or of an answer is not among the boots. Third, one more look is taken right before the rates go back, so that work shorter than the time between two looks is looked at all the same. The strap is not taken back by the kernel: serial says after every boot that sent it that the next start must be a cold one without the stage line.)
+
 The limits are a pure function of the looks and the time, as the temperature monitor's are, so every edge is tested on the PC. The figures are a proposal: owner decision 11. Readings may lower them, not raise them.
 
 *Alternative:* no fall back, only the person at the power. Rejected: a person reads serial slower than four times a second.
