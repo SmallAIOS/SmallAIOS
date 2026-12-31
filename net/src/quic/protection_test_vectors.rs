@@ -55,3 +55,17 @@ pub(super) const TEST_HP_KEY_DD: [u8; 16] = [0xDD; 16];
 /// (`HP_SAMPLE_LEN` bytes of `0xEE`). Acts as a fixed input to the mask
 /// derivation so XOR-self-inverse can be observed deterministically.
 pub(super) const TEST_HP_SAMPLE_EE: [u8; HP_SAMPLE_LEN] = [0xEE; HP_SAMPLE_LEN];
+
+// ── Debug-redaction fixture for debug_output_hides_packet_keys ─────────────
+//
+// Three different byte values, so the test can tell which field a leaked
+// byte came from. `{:?}` prints a byte as decimal: 199, 198 and 197.
+
+/// Traffic key for the Debug-redaction test (32 bytes of `199`).
+pub(super) const TEST_DEBUG_KEY_199: [u8; 32] = [199; 32];
+
+/// Traffic IV for the Debug-redaction test (12 bytes of `198`).
+pub(super) const TEST_DEBUG_IV_198: [u8; 12] = [198; 12];
+
+/// Header-protection key for the Debug-redaction test (16 bytes of `197`).
+pub(super) const TEST_DEBUG_HP_KEY_197: [u8; 16] = [197; 16];

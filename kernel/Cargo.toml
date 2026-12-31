@@ -37,6 +37,10 @@ spec-exec-ibpb-off = []
 # can drive integration tests without needing the kernel's real F2FS
 # read path. Off by default; production builds carry no fixture code.
 test-mocks = []
+# What the kernel may ask the Orin's power controller about the GPU (OpenSpec
+# `orin-ga10b-compute-v1`). Off by default: without it those requests do not
+# exist.
+orin-gpu = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
