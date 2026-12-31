@@ -53,8 +53,9 @@ just dsm-analyze            # DSM + propagation cost, fan-in/out, clusters
 just arch                   # All of the above
 
 # Release (requires cargo-release)
-just release-dry-run patch  # preview version bump
-just release minor          # execute bump + commit + tag
+just release-dry-run 0.3.0  # preview: version in every crate
+just release 0.3.0          # set the version and commit; no tag, no push
+just changelog 0.3.0        # write that version's section into CHANGELOG.md
 ```
 
 ### Dev Tool Dependencies
@@ -157,16 +158,27 @@ just arch           # Full dependency analysis suite
 
 ### Releasing
 
-Releases use [`cargo-release`](https://github.com/crate-ci/cargo-release), configured in `release.toml`. All <!--count:workspace-members-->28<!--/count--> workspace members share a single version and are bumped together. See `docs/release-runbook.md` for the full step-by-step process.
+The order is in `docs/release-runbook.md`; follow it step by step. In short:
+
+1. **On a branch for `develop`:** set the version, write the changelog and the notes.
+2. **Rehearsal:** `release.yml` started by hand builds and checks everything and publishes nothing.
+3. **After the owner's go:** merge `develop` into `main` with a merge commit (never squashed) and set the tag on it by hand.
+4. **The tag gives a draft,** if its commit is on `main`. The owner publishes it; only then the container image is built again and pushed, and `latest` moves unless the release is a pre-release or older than a published one.
+5. **Merge `main` back into `develop`** with a merge commit.
 
 ```bash
-just changelog                   # regenerate CHANGELOG.md via git-cliff
-./scripts/suggest-release-bump.sh  # check suggested bump level
-just release-dry-run patch       # preview: 0.1.0 → 0.1.1
-just release minor               # execute: 0.1.0 → 0.2.0
+./scripts/suggest-release-bump.sh   # on develop: suggested bump level
+just release-dry-run 0.3.0          # preview
+just release 0.3.0                  # version in every crate + Cargo.lock, one commit; no tag, no push
+just changelog 0.3.0                # section 0.3.0 at the top of CHANGELOG.md (git-cliff)
+python3 scripts/release_files.py notes --version 0.3.0   # version and notes are ready
+gh workflow run release.yml --ref develop -f version=0.3.0 -f leave_out=nothing   # rehearsal
 ```
 
-`cargo-release` bumps workspace version, updates `Cargo.lock`, commits, and tags. The pre-release hook runs tests and generates the changelog via `git-cliff`. `push = false` so you review before pushing. Releases are only allowed from `main` (enforced by `allow-branch`).
+- **Version:** all <!--count:workspace-members-->28<!--/count--> workspace members share one version. [`cargo-release`](https://github.com/crate-ci/cargo-release) (`release.toml`) only sets it: it makes no tag, pushes nothing and runs no hook.
+- **Notes:** `docs/releases/v<version>.md`, written by hand, is the text of the release. The words "to be confirmed" or the block "**Draft.**" mark a draft, and the workflow refuses it, as it refuses a relative link that leads to no file. `scripts/release_files.py release-text` turns the relative links into full links at the tag for the release page.
+- **Files:** `ci/release-files.toml` is the one list. `scripts/release_files.py assemble` stops the workflow before a draft exists if a listed file, the notes or a test result is missing, and writes `SHA256SUMS`. A test result is written only from a log of `scripts/test_matrix.py` with a passed group and no failed one. `scripts/license_list.py` writes the licence list.
+- **A tag is never moved or used twice.** A repair after the tag is the next patch version.
 
 **Development dependencies for releases:** `git-cliff` (changelog generation), `cargo-release` (version management).
 

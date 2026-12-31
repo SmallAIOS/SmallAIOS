@@ -168,6 +168,12 @@ jobs:
         run: |
           scripts/test-check-no-gpu-firmware.sh
           scripts/check-no-gpu-firmware.sh
+      - name: Check the release file list
+        run: |
+          python3 scripts/test_release_files.py
+          python3 scripts/test_license_list.py
+          python3 scripts/test_release_workflow.py
+          python3 scripts/release_files.py matrix
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
       # Here, because this job blocks a merge: no ignored error in a mandatory
