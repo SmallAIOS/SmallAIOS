@@ -108,7 +108,7 @@ docker run --runtime=nvidia --rm -p 8080:8080 \
 # 5. Health checks.
 curl http://localhost:8080/healthz   # {"status":"healthy"}
 curl http://localhost:8080/readyz    # {"status":"ready"}
-curl http://localhost:8080/v1/models # [{"name":"squeezenet","file_size":4956208,"loaded":true}]
+curl http://localhost:8080/v1/models # [{"name":"squeezenet","file_size":4956208,"loaded":true,"verified":false,"verification":"not verified: no signature check was made"}]
 ```
 
 ## Troubleshooting

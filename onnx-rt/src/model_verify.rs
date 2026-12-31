@@ -1,19 +1,33 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! ONNX model signature verification at load time.
+//! What is known about the signature of an ONNX model at load time.
 //!
-//! When the `verified-boot` feature is enabled, this module verifies
-//! model signatures before allowing inference. It integrates with the
-//! `security::crypto::verify` module and the kernel boot measurement log.
+//! **No model signature is checked yet.** The signature functions exist
+//! in `security::crypto::verify`, but nothing parses the signature block
+//! or supplies a trusted key here. So this module never reports
+//! [`ModelVerifyResult::Verified`]:
+//!
+//! - a model that carries signature data is refused, because nobody can
+//!   tell whether it was changed;
+//! - an unsigned model makes no claim. The `verified-boot` feature applies
+//!   a policy to it, and the caller of
+//!   [`load_model`](crate::session::load_model) is told that it is not
+//!   verified.
 
 use alloc::string::String;
+use core::fmt;
+#[cfg(feature = "verified-boot")]
 use smallaios_security::crypto::sha3::{sha3_256, Sha3_256Digest, SHA3_256_DIGEST_LEN};
+#[cfg(feature = "verified-boot")]
 use smallaios_security::crypto::verify::VerificationPolicy;
 
 use crate::session::SessionError;
 
 /// Result of model signature verification.
+///
+/// Its [`Display`](fmt::Display) form is for logs and model listings and
+/// starts with "not verified" for everything except `Verified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelVerifyResult {
     /// Model signature verified successfully.
@@ -26,6 +40,29 @@ pub enum ModelVerifyResult {
     UntrustedKey,
     /// Verification was skipped (policy = Disabled).
     Skipped,
+    /// Nothing looked for a signature: the build lacks `verified-boot`, or
+    /// the model format has no signature.
+    NotChecked,
+}
+
+impl ModelVerifyResult {
+    /// `true` only if a signature was checked and found valid.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+impl fmt::Display for ModelVerifyResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "verified",
+            Self::Unsigned => "not verified: the model has no signature",
+            Self::Tampered => "not verified: the signature does not match",
+            Self::UntrustedKey => "not verified: signed with an untrusted key",
+            Self::Skipped => "not verified: the check is switched off",
+            Self::NotChecked => "not verified: no signature check was made",
+        })
+    }
 }
 
 /// Magic bytes at the end of a model indicating a SmallAIOS signature block.
@@ -42,9 +79,20 @@ pub fn has_signature_trailer(data: &[u8]) -> bool {
     data[data.len() - 8..] == MODEL_SIG_TRAILER_MAGIC
 }
 
+/// Refuse a model that carries signature data nobody can check.
+pub(crate) fn refuse_uncheckable_signature(data: &[u8]) -> Result<(), SessionError> {
+    if has_signature_trailer(data) {
+        return Err(SessionError::ModelLoadFailed(String::from(
+            "the model carries a signature, and checking model signatures is not supported",
+        )));
+    }
+    Ok(())
+}
+
 /// Verify a model's integrity by computing its SHA-3-256 hash.
 ///
 /// Returns the hash of the model data (excluding any signature trailer).
+#[cfg(feature = "verified-boot")]
 pub fn hash_model_data(data: &[u8]) -> Sha3_256Digest {
     if has_signature_trailer(data) {
         // Hash only the protobuf portion, not the signature trailer
@@ -62,13 +110,15 @@ pub fn hash_model_data(data: &[u8]) -> Sha3_256Digest {
 /// This is the main entry point called from `load_model`.
 ///
 /// # Policy behavior
-/// - **Enforce**: Unsigned or tampered models are rejected with an error.
-/// - **WarnOnly**: Unsigned models are allowed with a warning; tampered models are always rejected.
-/// - **Disabled**: No verification is performed.
+/// - **Enforce**: every model is rejected, since none can be verified yet.
+/// - **WarnOnly**: unsigned models are allowed and reported as `Unsigned`;
+///   a model with signature data is rejected.
+/// - **Disabled**: no check is made, and the result is `Skipped`.
 ///
 /// # Returns
-/// - `Ok(ModelVerifyResult)` indicating what happened
+/// - `Ok(ModelVerifyResult)` indicating what happened, never `Verified`
 /// - `Err(SessionError)` if the model must be rejected
+#[cfg(feature = "verified-boot")]
 pub fn verify_model_data(
     data: &[u8],
     policy: VerificationPolicy,
@@ -77,35 +127,21 @@ pub fn verify_model_data(
         return Ok(ModelVerifyResult::Skipped);
     }
 
-    let hash = hash_model_data(data);
+    refuse_uncheckable_signature(data)?;
 
-    if has_signature_trailer(data) {
-        // Model has a signature block — verify it.
-        // In a full implementation, this would parse the signature block,
-        // extract the expected hash and signature, and verify against
-        // trusted keys using security::crypto::verify.
-        //
-        // For now, we verify the hash is computable and return Verified
-        // as a placeholder for the actual signature verification.
-        // The verify_model_ml_dsa/verify_model_hybrid functions in
-        // security::crypto::verify handle the full crypto pipeline.
-        let _ = hash;
-        Ok(ModelVerifyResult::Verified)
+    if policy.should_reject() {
+        Err(SessionError::ModelLoadFailed(String::from(
+            "model signature verification failed: unsigned model rejected (policy: Enforce)",
+        )))
     } else {
-        // Unsigned model
-        if policy.should_reject() {
-            Err(SessionError::ModelLoadFailed(String::from(
-                "model signature verification failed: unsigned model rejected (policy: Enforce)",
-            )))
-        } else {
-            Ok(ModelVerifyResult::Unsigned)
-        }
+        Ok(ModelVerifyResult::Unsigned)
     }
 }
 
 /// Check if model data has been tampered with by comparing hashes.
 ///
 /// Always rejects regardless of policy.
+#[cfg(feature = "verified-boot")]
 pub fn check_model_integrity(
     data: &[u8],
     expected_hash: &[u8; SHA3_256_DIGEST_LEN],
@@ -123,6 +159,23 @@ pub fn check_model_integrity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
+
+    #[test]
+    fn everything_but_verified_reads_not_verified() {
+        assert_eq!(ModelVerifyResult::Verified.to_string(), "verified");
+        assert!(ModelVerifyResult::Verified.is_verified());
+        for r in [
+            ModelVerifyResult::Unsigned,
+            ModelVerifyResult::Tampered,
+            ModelVerifyResult::UntrustedKey,
+            ModelVerifyResult::Skipped,
+            ModelVerifyResult::NotChecked,
+        ] {
+            assert!(r.to_string().starts_with("not verified: "), "{r:?}");
+            assert!(!r.is_verified());
+        }
+    }
 
     #[test]
     fn has_signature_trailer_present() {
@@ -142,6 +195,11 @@ mod tests {
         let data = b"short";
         assert!(!has_signature_trailer(data));
     }
+}
+
+#[cfg(all(test, feature = "verified-boot"))]
+mod policy_tests {
+    use super::*;
 
     #[test]
     fn hash_model_data_without_trailer() {
@@ -185,11 +243,21 @@ mod tests {
     }
 
     #[test]
-    fn verify_signed_model_accepted() {
+    fn uncheckable_signature_refused_unless_disabled() {
         let mut data = b"signed model data".to_vec();
         data.extend_from_slice(&MODEL_SIG_TRAILER_MAGIC);
-        let result = verify_model_data(&data, VerificationPolicy::Enforce).unwrap();
-        assert_eq!(result, ModelVerifyResult::Verified);
+        for policy in [VerificationPolicy::Enforce, VerificationPolicy::WarnOnly] {
+            match verify_model_data(&data, policy) {
+                Err(SessionError::ModelLoadFailed(reason)) => {
+                    assert!(reason.contains("not supported"), "{reason}")
+                }
+                other => panic!("{policy:?}: expected a refusal, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            verify_model_data(&data, VerificationPolicy::Disabled),
+            Ok(ModelVerifyResult::Skipped)
+        );
     }
 
     #[test]

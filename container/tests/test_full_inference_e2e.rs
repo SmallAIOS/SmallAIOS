@@ -265,6 +265,11 @@ fn test_full_inference_pipeline_relu() {
         "model 'relu' not in /v1/models response: {}",
         models_response
     );
+    assert!(
+        models_response.contains(r#""verification":"not verified: "#),
+        "an unsigned model must be listed as not verified: {}",
+        models_response
+    );
 
     // 5. Build inference request. The Relu model expects shape [3, 4, 5]
     //    (60 elements). Fill with -30..29 so every element exercises

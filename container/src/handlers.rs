@@ -355,8 +355,12 @@ pub fn handle_list_models(manager: &ModelManager) -> HttpResponse {
         .iter()
         .map(|m| {
             format!(
-                r#"{{"name":"{}","file_size":{},"loaded":{}}}"#,
-                m.name, m.file_size, m.loaded
+                r#"{{"name":"{}","file_size":{},"loaded":{},"verified":{},"verification":"{}"}}"#,
+                m.name,
+                m.file_size,
+                m.loaded,
+                m.verification().is_verified(),
+                m.verification()
             )
         })
         .collect();
@@ -373,8 +377,13 @@ pub fn handle_get_model(req: &HttpRequest, manager: &ModelManager) -> HttpRespon
         Some(info) => HttpResponse::json(
             200,
             &format!(
-                r#"{{"name":"{}","file_size":{},"loaded":{},"file_path":"{}"}}"#,
-                info.name, info.file_size, info.loaded, info.file_path
+                r#"{{"name":"{}","file_size":{},"loaded":{},"file_path":"{}","verified":{},"verification":"{}"}}"#,
+                info.name,
+                info.file_size,
+                info.loaded,
+                info.file_path,
+                info.verification().is_verified(),
+                info.verification()
             ),
         ),
         None => HttpResponse::json(404, &format!(r#"{{"error":"model '{}' not found"}}"#, name)),
@@ -511,6 +520,8 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("resnet"));
         assert!(body.contains("file_size"));
+        assert!(body.contains(r#""verified":false,"verification":"not verified: "#));
+        assert!(crate::json::JsonValue::parse(&body).is_ok());
     }
 
     // --- Get model ---
@@ -524,6 +535,8 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("resnet"));
         assert!(body.contains("file_path"));
+        assert!(body.contains(r#""verified":false,"verification":"not verified: "#));
+        assert!(crate::json::JsonValue::parse(&body).is_ok());
     }
 
     #[test]

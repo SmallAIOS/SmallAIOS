@@ -10,8 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::OnceLock;
 
 use smallaios_container::config::MemoryBudget;
+use smallaios_onnx_rt::model_verify::ModelVerifyResult;
 
 use crate::json::JsonValue;
 
@@ -45,6 +47,25 @@ pub struct ModelInfo {
     pub error: Option<String>,
     /// On-disk format of the model.
     pub kind: ModelKind,
+    /// Result of the signature check, set once when the model is loaded.
+    /// Read it with [`ModelInfo::verification`].
+    checked: OnceLock<ModelVerifyResult>,
+}
+
+impl ModelInfo {
+    /// What is known about the model's signature. `NotChecked` until a
+    /// loader says otherwise, so an unexamined model never looks verified.
+    pub fn verification(&self) -> ModelVerifyResult {
+        self.checked
+            .get()
+            .copied()
+            .unwrap_or(ModelVerifyResult::NotChecked)
+    }
+
+    /// Record the result of the signature check. The first one stays.
+    pub fn record_verification(&self, result: ModelVerifyResult) {
+        let _ = self.checked.set(result);
+    }
 }
 
 /// Manages ONNX model discovery and metadata tracking.
@@ -323,6 +344,7 @@ fn build_onnx_model_info(entry: &fs::DirEntry) -> Option<ModelInfo> {
         loaded,
         error,
         kind: ModelKind::Onnx,
+        checked: OnceLock::new(),
     })
 }
 
@@ -354,6 +376,7 @@ fn build_safetensors_model_info(entry: &fs::DirEntry) -> Option<ModelInfo> {
         loaded,
         error,
         kind: ModelKind::Safetensors,
+        checked: OnceLock::new(),
     })
 }
 
