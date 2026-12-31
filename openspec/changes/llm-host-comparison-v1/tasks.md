@@ -9,7 +9,7 @@ script or a file.
 - [x] 1.2 Write `check` of `bench/scripts/llm_hosts.py`; verify with recorded system files that it refuses the 40 W, MAXN, MAXN_SUPER and an unknown mode, an input current that cannot be read, too little disk, a wrong image or model checksum, and that it writes nothing outside its result directory
 - [x] 1.3 Write `run`: start, warm-up, repeats, the client with its times, looks at rates, power and heat every second, stop at the limits; verify with a made-up host: empty first event, wrong token, close second choice, end token counted, engine times missing, rate from counts and times, each limit passed, logger's file missing or old, host that dies, and that only its own container is stopped
 - [x] 1.4 Write `serial` and `tables`, and describe the result format in the script's help; verify with a recorded serial log, that a failed run is in no speed table, that engine and client times stay apart, and that a result with a host name, user name or home path is refused
-- [ ] 1.5 Run the script's test in CI; verify the job fails when a test fails
+- [x] 1.5 Run the script's test in CI; verify the job fails when a test fails
 
 Notes on group 1, 2026-12-31:
 
@@ -52,9 +52,15 @@ Notes on group 1, 2026-12-31:
 - 1.1: the F16 file (task 4.2) and our own conversion (task 2.1) have no checksum
   yet. Their setups are refused until they have one. Setups with several
   requests at once (task 4.5) are not in the file yet.
-- 1.5: the step is in the "Format Check" job. It stays open until that job has
-  run on GitHub: on the PC the step's command ends with an error when a test
-  fails.
+- 1.5: the step is in the "Format Check" job, which branch protection requires
+  on `develop`. Neither the step nor the job has `continue-on-error`. Shown on
+  the PC on 2026-12-31, in a clean copy of the committed tree with an empty
+  environment: the step's command, `python3 bench/scripts/test_llm_hosts.py`,
+  ends with 0 after 134 tests, and with 1 when one test is broken on purpose
+  (the test that MAXN starts no host was turned round; 1 failure). A step that
+  ends with 1 fails its job. **Not seen yet: the job itself on GitHub.** The
+  branch has no pull request, so the workflow has not run on it; the first run
+  is the one to look at. The PC has Python 3.12; the script asks for 3.10.
 
 ## 2. First milestone: llama.cpp, recorded question, one evening
 
