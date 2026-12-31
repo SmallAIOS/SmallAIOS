@@ -28,6 +28,8 @@
 
 #[cfg(feature = "orin-gpu")]
 use super::gpu;
+#[cfg(feature = "orin-rates")]
+use super::rates;
 use super::{
     clk_command, ping_reply, CLK_ENABLE, CLK_GET_RATE, CLK_PWM3, CLK_PWM3_HZ, CLK_SET_RATE,
     CLK_TACH0, CLK_TACH0_HZ, MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3,
@@ -94,6 +96,10 @@ pub enum Request {
     RoundClockRate(u32, u64),
     #[cfg(feature = "orin-gpu")]
     ClockIsEnabled(u32),
+    /// A question of the reading stage (OpenSpec `orin-llm-speed-v1`, T0).
+    /// None of them changes anything.
+    #[cfg(feature = "orin-rates")]
+    Read(rates::Read),
 }
 
 impl Request {
@@ -102,6 +108,10 @@ impl Request {
     pub const fn is_permitted(&self) -> bool {
         #[cfg(feature = "orin-gpu")]
         if self.is_for_gpu() {
+            return true;
+        }
+        #[cfg(feature = "orin-rates")]
+        if self.is_for_power_sensor() {
             return true;
         }
         match *self {
@@ -122,6 +132,19 @@ impl Request {
         }
     }
 
+    /// Whether this is a question of the reading stage, or one of the two
+    /// requests that the power sensor's bus needs: its controller's clock on,
+    /// and that controller reset as Linux resets it. Neither sets a rate.
+    #[cfg(feature = "orin-rates")]
+    pub const fn is_for_power_sensor(&self) -> bool {
+        match *self {
+            Self::Read(read) => read.is_listed(),
+            Self::ClockEnable(clock) => clock == rates::CLK_I2C2,
+            Self::ResetModule(reset) => reset == rates::RESET_I2C2,
+            _ => false,
+        }
+    }
+
     /// Whether this is one of the GPU's permitted requests. Its power and its
     /// clocks can be switched on, never off, and its reset is not among them.
     #[cfg(feature = "orin-gpu")]
@@ -137,11 +160,13 @@ impl Request {
                 gpu::may_set(clock, rate)
             }
             Self::Ping(_) | Self::ResetModule(_) | Self::Temperature(_) => false,
+            #[cfg(feature = "orin-rates")]
+            Self::Read(_) => false,
         }
     }
 
     /// Message number, data words, and how many of them count.
-    const fn encode(&self) -> (u32, [u32; 4], usize) {
+    pub(super) const fn encode(&self) -> (u32, [u32; 4], usize) {
         match *self {
             Self::Ping(challenge) => (MRQ_PING, [challenge, 0, 0, 0], 1),
             Self::ClockEnable(clock) => (MRQ_CLK, [clk_command(CLK_ENABLE, clock), 0, 0, 0], 1),
@@ -183,6 +208,8 @@ impl Request {
                 [clk_command(gpu::CLK_IS_ENABLED, clock), 0, 0, 0],
                 1,
             ),
+            #[cfg(feature = "orin-rates")]
+            Self::Read(read) => read.encode(),
         }
     }
 }
@@ -230,6 +257,47 @@ pub struct Client<C> {
     received: u32,
 }
 
+/// Wait for the answer to the request just sent, and take it. `$data` reads
+/// the data words that the caller wants, between the two barriers. A macro,
+/// so that the one for two words stays, instruction for instruction, what it
+/// was before the reading stage came.
+macro_rules! receive {
+    ($self:ident, $started:ident, $data:expr) => {{
+        let expected = $self.received.wrapping_add(1);
+        loop {
+            // Look at the clock first: a reply that is there counts, even
+            // if something held this loop up.
+            let expired = $self.expired($started);
+            if $self.channel.read(Page::Receive, STATE) != ESTABLISHED {
+                return Err(Error::ChannelBroken);
+            }
+            let count = $self.channel.read(Page::Receive, WRITE_COUNT);
+            if count == expected {
+                break;
+            }
+            if count != $self.received {
+                return Err(Error::ChannelBroken);
+            }
+            if expired {
+                return Err(Error::Timeout);
+            }
+        }
+        // The count must be read before the message it announces.
+        $self.channel.barrier();
+        let error = $self.channel.read(Page::Receive, MESSAGE) as i32;
+        let data = $data;
+        // And the message before the count that gives it back.
+        $self.channel.barrier();
+        $self.received = expected;
+        $self.channel.write(Page::Receive, READ_COUNT, expected);
+        $self.channel.barrier();
+        if error != 0 {
+            return Err(Error::Refused(error));
+        }
+        Ok(data)
+    }};
+}
+
 impl<C: Channel> Client<C> {
     pub const fn new(channel: C, limit: u64) -> Self {
         Self {
@@ -272,6 +340,16 @@ impl<C: Channel> Client<C> {
         self.request(request)
     }
 
+    /// Pass on one of the two requests for the power sensor's bus, and nothing
+    /// else.
+    #[cfg(feature = "orin-rates")]
+    pub fn request_for_power_sensor(&mut self, request: Request) -> Result<[u32; 2], Error> {
+        if !request.is_for_power_sensor() || matches!(request, Request::Read(_)) {
+            return Err(Error::NotPermitted);
+        }
+        self.request(request)
+    }
+
     /// Temperature of a zone in thousandths of a degree Celsius.
     pub fn temperature(&mut self, zone: u32) -> Result<i32, Error> {
         let [value, _] = self.request(Request::Temperature(zone))?;
@@ -294,6 +372,27 @@ impl<C: Channel> Client<C> {
         }
         self.send(&request);
         let result = self.receive(started);
+        if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
+            self.established = false;
+        }
+        result
+    }
+
+    /// A question of the reading stage, with its whole answer. As
+    /// [`Client::request`], which stays as it was for every other request.
+    #[cfg(feature = "orin-rates")]
+    pub fn read(&mut self, read: rates::Read) -> Result<rates::Reply, Error> {
+        let request = Request::Read(read);
+        if !request.is_permitted() {
+            return Err(Error::NotPermitted);
+        }
+        let started = self.channel.now();
+        if !self.is_idle() {
+            self.established = false;
+            self.reset(started)?;
+        }
+        self.send(&request);
+        let result = self.receive_all(started);
         if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
             self.established = false;
         }
@@ -382,41 +481,26 @@ impl<C: Channel> Client<C> {
     }
 
     fn receive(&mut self, started: u64) -> Result<[u32; 2], Error> {
-        let expected = self.received.wrapping_add(1);
-        loop {
-            // Look at the clock first: a reply that is there counts, even
-            // if something held this loop up.
-            let expired = self.expired(started);
-            if self.channel.read(Page::Receive, STATE) != ESTABLISHED {
-                return Err(Error::ChannelBroken);
+        receive!(
+            self,
+            started,
+            [
+                self.channel.read(Page::Receive, DATA),
+                self.channel.read(Page::Receive, DATA + 4),
+            ]
+        )
+    }
+
+    /// As [`Client::receive`], with every data word of the answer.
+    #[cfg(feature = "orin-rates")]
+    fn receive_all(&mut self, started: u64) -> Result<rates::Reply, Error> {
+        receive!(self, started, {
+            let mut data = [0; rates::REPLY_WORDS];
+            for (i, word) in data.iter_mut().enumerate() {
+                *word = self.channel.read(Page::Receive, DATA + 4 * i);
             }
-            let count = self.channel.read(Page::Receive, WRITE_COUNT);
-            if count == expected {
-                break;
-            }
-            if count != self.received {
-                return Err(Error::ChannelBroken);
-            }
-            if expired {
-                return Err(Error::Timeout);
-            }
-        }
-        // The count must be read before the message it announces.
-        self.channel.barrier();
-        let error = self.channel.read(Page::Receive, MESSAGE) as i32;
-        let data = [
-            self.channel.read(Page::Receive, DATA),
-            self.channel.read(Page::Receive, DATA + 4),
-        ];
-        // And the message before the count that gives it back.
-        self.channel.barrier();
-        self.received = expected;
-        self.channel.write(Page::Receive, READ_COUNT, expected);
-        self.channel.barrier();
-        if error != 0 {
-            return Err(Error::Refused(error));
-        }
-        Ok(data)
+            data
+        })
     }
 }
 
@@ -520,14 +604,57 @@ pub(crate) mod tests {
 
         fn answer(&mut self, [number, flags, a, b, c, d]: [u32; 6]) {
             assert_eq!(flags, 1);
-            let (mut error, mut data) = (0, [0u32; 2]);
+            let (mut error, mut data) = (0, [0u32; 30]);
             match (number, a >> 24, a & 0xFF_FFFF) {
                 (0, ..) => data[0] = a << 1,
+                #[cfg(feature = "orin-rates")]
+                (20, ..) if (a, b) == (3, 29) => {}
+                #[cfg(feature = "orin-rates")]
+                (22, 1 | 6 | 7, 49) => data[0] = 136_000_000,
+                #[cfg(feature = "orin-rates")]
+                (22, 14, 41 | 304 | 31) => {
+                    // Flags, parent, 16 parents, their number, the name.
+                    data[0] = 1 << 30;
+                    data[1] = 7;
+                    let text = *b"\x02gpc0clk";
+                    for (i, letter) in text.iter().enumerate() {
+                        data[18 + i / 4] |= u32::from(*letter) << (8 * (i % 4));
+                    }
+                }
+                #[cfg(feature = "orin-rates")]
+                (22, 16, 41 | 31) => data[0] = 306_000_000,
+                #[cfg(feature = "orin-rates")]
+                (22, 3, 41) if c > 408_000_000 => data[0] = c,
+                #[cfg(feature = "orin-rates")]
+                (23, ..) => data[0] = if a == 68 { -19i32 as u32 } else { 0 },
+                #[cfg(feature = "orin-rates")]
+                (31, ..) => {
+                    data[..7].copy_from_slice(&[
+                        3, 204_000, 100_000, 665_600, 90_000, 2_133_000, 80_000,
+                    ]);
+                }
+                #[cfg(feature = "orin-rates")]
+                (83, 0, 1) => error = if b == 2 { 0 } else { -19 },
+                #[cfg(feature = "orin-rates")]
+                (67, ..) => data[..3].copy_from_slice(&[38_400_000, 3 << 16 | 1, 9 << 16 | 155]),
+                #[cfg(feature = "orin-rates")]
+                (84, ..) => {
+                    // Alarm 1 and alarm 23 slow the chip; alarm 1 fired 5 times.
+                    data[0] = 1 << 8;
+                    data[5] = 1 << 24;
+                    data[7] = 5;
+                    data[29] = 0x0102_0304;
+                }
+                #[cfg(feature = "orin-rates")]
+                (27, 0, 4) => data[0] = 105_000,
                 (20, ..) => assert!(matches!((a, b), (3, 70 | 95))),
-                (22, 1, 107) => data = [self.rate as u32, (self.rate >> 32) as u32],
+                (22, 1, 107) => {
+                    data[..2].copy_from_slice(&[self.rate as u32, (self.rate >> 32) as u32])
+                }
                 (22, 2, 107) => assert_eq!((b, c, d), (0, 19_200_000, 0)),
                 (22, 7, 107 | 152) => {}
-                (22, 1, 152) => data = [self.tach_rate as u32, (self.tach_rate >> 32) as u32],
+                (22, 1, 152) => data[..2]
+                    .copy_from_slice(&[self.tach_rate as u32, (self.tach_rate >> 32) as u32]),
                 (22, 2, 152) => assert_eq!((b, c, d), (0, 1_010_526, 0)),
                 (27, 0, 1) => data[0] = self.temperature as u32,
                 (66, 0, 1) => assert_eq!((b, c), (35, 1)),
@@ -537,7 +664,7 @@ pub(crate) mod tests {
                 }
                 (22, 7, 304 | 41 | 236 | 40) => {}
                 (22, 6, 304 | 41 | 236 | 40 | 31) => data[0] = 1,
-                (22, 1, 304 | 41 | 236 | 40 | 31) => data = [204_000_000, 0],
+                (22, 1, 304 | 41 | 236 | 40 | 31) => data[0] = 204_000_000,
                 (22, 2 | 3, 41 | 236) => {
                     assert_eq!((b, d), (0, 0));
                     data[0] = c;
@@ -548,8 +675,7 @@ pub(crate) mod tests {
                 error = e;
             }
             self.receive[MESSAGE / 4] = error as u32;
-            self.receive[DATA / 4] = data[0];
-            self.receive[DATA / 4 + 1] = data[1];
+            self.receive[DATA / 4..DATA / 4 + 30].copy_from_slice(&data);
             let raise = if self.mood == Mood::MiscountsReplies {
                 2
             } else {

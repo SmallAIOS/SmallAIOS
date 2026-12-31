@@ -1,0 +1,1260 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The stage file, and the one way in which a rate is raised (OpenSpec
+//! `orin-llm-speed-v1`, design decisions 9, 15 and 19).
+//!
+//! Nothing here reaches a register or the power controller. [`Rate`] and
+//! [`Bench`] are the board; this file is the rules:
+//!
+//! - Without a line in the stage file nothing is asked for, and two lines are
+//!   as good as none.
+//! - A stage is offered only if this image holds it and the repository records
+//!   that the stage before it passed.
+//! - A rate is raised only in the listed steps, never above the stage's
+//!   target, and a step is asked for only if "round rate" answers exactly it.
+//! - After each step comes a steady load with looks at power and temperature,
+//!   judged by [`super::power::Watch`].
+//! - On any sign of the limits table the rate before is asked for and read
+//!   back, by itself. After that no further answer or launch runs in the boot.
+//! - A stage is not started twice in one boot.
+//!
+//! Every later stage (T2 to T5, F1 to F5) is to be built on [`Run`].
+
+use super::bpmp::Error;
+use super::power::{Limits, Look, Power, Sign, Verdict, Watch};
+
+/// Longest stage file that is read.
+pub const MAX_STAGE_FILE: usize = 256;
+/// The steady load after each step, in seconds.
+pub const LOAD_SECONDS: u64 = 10;
+/// Looks while a rate is raised come this often: one more than the plan's
+/// four a second, so that a slow look is not at once a late one.
+pub const LOOKS_PER_SECOND: u64 = 5;
+
+/// Nothing above these is asked for by any image of this change, whatever
+/// the file says: the rates Linux ran at in its 15W mode.
+pub const TARGET_GPC_MHZ: u32 = 612;
+pub const TARGET_MEMORY_MHZ: u32 = 2133;
+pub const TARGET_CPU_KHZ: u32 = 1_420_800;
+/// Never asked for, by the owner's rule.
+pub const NEVER_GPC_MHZ: u32 = 1173;
+
+/// The stages of the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Read and print; nothing changes.
+    T0,
+    /// The module's power sensor.
+    T1,
+    /// The memory held at 2133 MHz.
+    T2,
+    /// The working core at 1420.8 MHz.
+    T3,
+    /// The GPU with two units, and its clock in steps.
+    T4,
+    /// All three at the target.
+    T5,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    /// Test builds for QEMU only: the rules of [`Run`] against stand-ins.
+    Drill,
+}
+
+impl Stage {
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::T0 => "t0",
+            Self::T1 => "t1",
+            Self::T2 => "t2",
+            Self::T3 => "t3",
+            Self::T4 => "t4",
+            Self::T5 => "t5",
+            Self::F1 => "f1",
+            Self::F2 => "f2",
+            Self::F3 => "f3",
+            Self::F4 => "f4",
+            Self::F5 => "f5",
+            Self::Drill => "drill",
+        }
+    }
+
+    const ALL: [Self; 12] = [
+        Self::T0,
+        Self::T1,
+        Self::T2,
+        Self::T3,
+        Self::T4,
+        Self::T5,
+        Self::F1,
+        Self::F2,
+        Self::F3,
+        Self::F4,
+        Self::F5,
+        Self::Drill,
+    ];
+
+    /// The stage that must be recorded as passed on the board before this
+    /// one is offered.
+    pub const fn before(&self) -> Option<Self> {
+        match self {
+            Self::T0 | Self::Drill => None,
+            Self::T1 => Some(Self::T0),
+            Self::T2 => Some(Self::T1),
+            Self::T3 => Some(Self::T2),
+            Self::T4 => Some(Self::T3),
+            Self::T5 => Some(Self::T4),
+            Self::F1 => Some(Self::T5),
+            Self::F2 => Some(Self::F1),
+            Self::F3 => Some(Self::F2),
+            Self::F4 => Some(Self::F3),
+            Self::F5 => Some(Self::F4),
+        }
+    }
+
+    /// Whether it changes a rate, a number of units or a number of cores.
+    pub const fn changes_a_rate(&self) -> bool {
+        !matches!(self, Self::T0 | Self::T1)
+    }
+}
+
+/// The one line of the stage file: a stage, and for a stage with steps the
+/// rate in MHz that it is to end at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line {
+    pub stage: Stage,
+    pub mhz: Option<u32>,
+}
+
+/// Read the stage file. `Ok(None)` for a file without a line: lines that are
+/// empty or begin with `#` do not count.
+pub fn parse(file: &[u8]) -> Result<Option<Line>, &'static str> {
+    if file.len() > MAX_STAGE_FILE {
+        return Err("the file is too long");
+    }
+    let text = core::str::from_utf8(file).map_err(|_| "the file is not text")?;
+    let mut found = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if found.is_some() {
+            return Err("two stages are named, so neither is run");
+        }
+        let mut words = line.split_ascii_whitespace();
+        let name = words.next().unwrap_or("");
+        let stage = Stage::ALL
+            .into_iter()
+            .find(|stage| stage.name() == name)
+            .ok_or("the line names no stage")?;
+        let mhz = match words.next() {
+            None => None,
+            Some(number) => Some(
+                number
+                    .parse::<u32>()
+                    .map_err(|_| "the rate is no whole number of MHz")?,
+            ),
+        };
+        if words.next().is_some() {
+            return Err("the line has more than a stage and a rate");
+        }
+        found = Some(Line { stage, mhz });
+    }
+    Ok(found)
+}
+
+/// What an image holds: its stages, and for each the rates in MHz that a
+/// line may name. A rate enters a list only with its row in `sources.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct Image<'a> {
+    pub stages: &'a [(Stage, &'a [u32])],
+}
+
+impl Image<'_> {
+    /// What this change has built so far: the two stages that read. No list
+    /// holds a rate, so no line can make this image ask for one.
+    pub const READS: Image<'static> = Image {
+        stages: &[(Stage::T0, &[]), (Stage::T1, &[])],
+    };
+}
+
+/// Whether a line may run. `recorded` says whether the repository records a
+/// stage as passed on the board. The error is for serial; nothing is sent.
+pub fn offer(
+    line: Line,
+    image: &Image<'_>,
+    recorded: impl Fn(Stage) -> bool,
+) -> Result<Stage, &'static str> {
+    if let Some(mhz) = line.mhz {
+        if mhz == NEVER_GPC_MHZ {
+            return Err("1173 MHz is never asked for");
+        }
+        let above = match line.stage {
+            Stage::T4 | Stage::T5 | Stage::F2 | Stage::F4 | Stage::Drill => mhz > TARGET_GPC_MHZ,
+            Stage::T2 | Stage::F3 => mhz > TARGET_MEMORY_MHZ,
+            Stage::T3 | Stage::F1 | Stage::F5 => mhz > TARGET_CPU_KHZ / 1000,
+            Stage::T0 | Stage::T1 => false,
+        };
+        if above {
+            return Err("the rate is above the target, which is what Linux ran at");
+        }
+    }
+    let Some((_, list)) = image.stages.iter().find(|(stage, _)| *stage == line.stage) else {
+        return Err("this image does not hold that stage");
+    };
+    match line.mhz {
+        Some(mhz) if !list.contains(&mhz) => return Err("the rate is not on the stage's list"),
+        None if !list.is_empty() => return Err("the stage needs the rate it is to end at"),
+        _ => {}
+    }
+    if let Some(before) = line.stage.before() {
+        if !recorded(before) {
+            return Err("the stage before it is not recorded as passed on the board");
+        }
+    }
+    Ok(line.stage)
+}
+
+/// The steps of one stage for one rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan<'a> {
+    from: u64,
+    steps: &'a [u64],
+    seconds: u64,
+}
+
+impl<'a> Plan<'a> {
+    /// `from` is the rate before the stage, `steps` the rates to go through,
+    /// `listed` the image's list for this rate and `target` the highest rate
+    /// of the stage. All in Hz. Refused if a step is not listed, is above the
+    /// target, or does not lie above the one before.
+    pub fn new(
+        from: u64,
+        steps: &'a [u64],
+        listed: &[u64],
+        target: u64,
+    ) -> Result<Self, &'static str> {
+        if steps.is_empty() {
+            return Err("the stage has no step");
+        }
+        let mut below = from;
+        for step in steps {
+            if *step > target {
+                return Err("a step is above the stage's target");
+            }
+            if !listed.contains(step) {
+                return Err("a step is not on the list");
+            }
+            if *step <= below {
+                return Err("a step is not above the one before it");
+            }
+            below = *step;
+        }
+        Ok(Self {
+            from,
+            steps,
+            seconds: LOAD_SECONDS,
+        })
+    }
+
+    /// Test builds only: a shorter load.
+    pub const fn with_seconds(mut self, seconds: u64) -> Self {
+        self.seconds = seconds;
+        self
+    }
+
+    pub const fn from(&self) -> u64 {
+        self.from
+    }
+}
+
+/// One rate of the board, as the stage may use it.
+pub trait Rate {
+    /// The rate that the power controller reports now.
+    fn read(&mut self) -> Result<u64, Error>;
+    /// What the power controller would give for this rate. Changes nothing.
+    fn round(&mut self, hz: u64) -> Result<u64, Error>;
+    /// Ask for a rate. The answer is the rate that the request reports.
+    fn set(&mut self, hz: u64) -> Result<u64, Error>;
+    /// Ask for the rate before the stage.
+    fn back(&mut self) -> Result<u64, Error>;
+}
+
+/// The rest of the board.
+pub trait Bench {
+    fn now(&mut self) -> u64;
+    /// Counts of [`Bench::now`] in a second.
+    fn frequency(&self) -> u64;
+    /// One look at the module's input and at the temperature.
+    fn look(&mut self) -> Look;
+    /// A piece of steady load, a twentieth of a second at most, so that the
+    /// looks between pieces come at least four times a second. The error
+    /// names a wrong result.
+    fn load(&mut self) -> Result<(), &'static str>;
+    /// The fan to full speed.
+    fn fan_full(&mut self);
+    /// Something for serial. Each is printed, word for word.
+    fn tell(&mut self, event: Event);
+}
+
+/// Why a stage went back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// A row of the limits table, with the look that showed it.
+    Limit(Sign, Look),
+    /// The power controller refused, or did not answer.
+    Refused(Error),
+    /// It reports another rate than it promised.
+    OtherRate { promised: u64, reported: u64 },
+    /// A token or a compared result was wrong.
+    WrongResult(&'static str),
+    /// The request for the rate before was not answered, or not held.
+    BackNotAnswered,
+}
+
+/// What a stage says while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The rate before the stage, as reported.
+    Before(Result<u64, Error>),
+    /// The load at the rate before, to compare the first step with.
+    Baseline,
+    /// "Round rate" for a step, and its answer.
+    Rounded(u64, Result<u64, Error>),
+    /// The answer is another rate, so the step is not asked for.
+    NotAsked(u64),
+    /// A step was asked for, and what the request reported.
+    Asked(u64, Result<u64, Error>),
+    /// The rate read after it.
+    Seen(Result<u64, Error>),
+    /// A look, once a second while a rate is raised.
+    Looked(Look),
+    /// A step's load is over: its highest look, how many looks, and the
+    /// longest time between two in milliseconds.
+    Held(u64, Option<Power>, u32, u64),
+    FallBack(Cause),
+    /// The rate before was asked for, and what is read after it.
+    Back(Result<u64, Error>),
+    Stop(Cause),
+    /// No further answer or launch in this boot; the fan is at full speed.
+    CutThePower,
+}
+
+/// How a stage ended, or stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Raised to this rate and held there within the limits. The compared
+    /// pass and the answer may run; then [`Run::finish`].
+    Held(u64),
+    /// Not raised: the first step is not offered exactly, or the rate before
+    /// is not the one the stage starts from. Nothing was asked for.
+    NotRaised,
+    /// The rate before was asked for and is read back. Not passed.
+    FellBack,
+    /// The person must cut the power.
+    Stopped,
+    /// The rate before is back after a stage that passed.
+    Passed(u64),
+}
+
+/// What a boot remembers of its stages.
+#[derive(Debug, Default)]
+pub struct Boot {
+    started: bool,
+    no_more_work: bool,
+}
+
+impl Boot {
+    pub const fn new() -> Self {
+        Self {
+            started: false,
+            no_more_work: false,
+        }
+    }
+
+    /// Whether an answer or a launch may still start in this boot.
+    pub const fn may_work(&self) -> bool {
+        !self.no_more_work
+    }
+}
+
+/// One stage that raises one rate.
+pub struct Run<'a> {
+    plan: Plan<'a>,
+    watch: Watch,
+    reached: u64,
+    last_look: Option<u64>,
+    last_told: Option<u64>,
+    over: bool,
+}
+
+impl<'a> Run<'a> {
+    /// None if a stage was already started in this boot.
+    pub fn begin(plan: Plan<'a>, limits: Limits, boot: &mut Boot) -> Option<Self> {
+        if boot.started {
+            return None;
+        }
+        boot.started = true;
+        Some(Self {
+            plan,
+            watch: Watch::new(limits),
+            reached: plan.from,
+            last_look: None,
+            last_told: None,
+            over: false,
+        })
+    }
+
+    /// The highest look of the step that is held.
+    pub fn highest(&self) -> Option<Power> {
+        self.watch.highest()
+    }
+
+    /// Go through the steps.
+    pub fn raise<R: Rate, B: Bench>(
+        &mut self,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        if self.over {
+            return End::NotRaised;
+        }
+        let before = rate.read();
+        bench.tell(Event::Before(before));
+        if before != Ok(self.plan.from) {
+            self.over = true;
+            return End::NotRaised;
+        }
+        bench.tell(Event::Baseline);
+        if let Some(end) = self.hold(self.plan.from, rate, bench, boot) {
+            return end;
+        }
+        for &step in self.plan.steps {
+            let rounded = rate.round(step);
+            bench.tell(Event::Rounded(step, rounded));
+            match rounded {
+                Ok(answer) if answer == step => {}
+                Ok(_) => {
+                    bench.tell(Event::NotAsked(step));
+                    break;
+                }
+                Err(error) => return self.fall_back(Cause::Refused(error), rate, bench, boot),
+            }
+            let asked = rate.set(step);
+            bench.tell(Event::Asked(step, asked));
+            // From here on the rate may have changed, whatever the answer.
+            self.reached = step;
+            match asked {
+                Ok(reported) if reported == step => {}
+                Ok(reported) => {
+                    let cause = Cause::OtherRate {
+                        promised: step,
+                        reported,
+                    };
+                    return self.fall_back(cause, rate, bench, boot);
+                }
+                Err(error) => return self.fall_back(Cause::Refused(error), rate, bench, boot),
+            }
+            let seen = rate.read();
+            bench.tell(Event::Seen(seen));
+            match seen {
+                Ok(reported) if reported == step => {}
+                Ok(reported) => {
+                    let cause = Cause::OtherRate {
+                        promised: step,
+                        reported,
+                    };
+                    return self.fall_back(cause, rate, bench, boot);
+                }
+                Err(error) => return self.fall_back(Cause::Refused(error), rate, bench, boot),
+            }
+            if let Some(end) = self.hold(step, rate, bench, boot) {
+                return end;
+            }
+        }
+        if self.reached == self.plan.from {
+            self.over = true;
+            return End::NotRaised;
+        }
+        End::Held(self.reached)
+    }
+
+    /// The steady load of one step, with its looks.
+    fn hold<R: Rate, B: Bench>(
+        &mut self,
+        step: u64,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> Option<End> {
+        let start = bench.now();
+        self.watch.next_step(start);
+        self.last_look = None;
+        while bench.now().wrapping_sub(start) < self.plan.seconds * bench.frequency() {
+            if let Some(end) = self.look_if_due(rate, bench, boot) {
+                return Some(end);
+            }
+            if let Err(wrong) = bench.load() {
+                return Some(self.fall_back(Cause::WrongResult(wrong), rate, bench, boot));
+            }
+        }
+        let gap = self.watch.longest_gap() * 1000 / bench.frequency().max(1);
+        bench.tell(Event::Held(
+            step,
+            self.watch.highest(),
+            self.watch.looks(),
+            gap,
+        ));
+        None
+    }
+
+    /// Look if a fifth of a second has passed, and act on it. For the load,
+    /// and for the compared pass and the answer between their launches.
+    /// `Some` means that the stage is over.
+    pub fn look_if_due<R: Rate, B: Bench>(
+        &mut self,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> Option<End> {
+        if self.over {
+            return Some(End::FellBack);
+        }
+        let now = bench.now();
+        let period = bench.frequency() / LOOKS_PER_SECOND;
+        if self
+            .last_look
+            .is_some_and(|last| now.wrapping_sub(last) < period)
+        {
+            return None;
+        }
+        self.last_look = Some(now);
+        let look = bench.look();
+        if self
+            .last_told
+            .is_none_or(|last| now.wrapping_sub(last) >= bench.frequency())
+        {
+            self.last_told = Some(now);
+            bench.tell(Event::Looked(look));
+        }
+        match self.watch.look(look, now, bench.frequency()) {
+            Verdict::Within => None,
+            Verdict::FallBack(sign) => {
+                Some(self.fall_back(Cause::Limit(sign, look), rate, bench, boot))
+            }
+            Verdict::Stop(sign) => Some(self.stop(Cause::Limit(sign, look), rate, bench, boot)),
+        }
+    }
+
+    /// The end of a stage that held its rate: `wrong` names a wrong token or
+    /// compared result, if there was one. The rate before is asked for.
+    pub fn finish<R: Rate, B: Bench>(
+        &mut self,
+        wrong: Option<&'static str>,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        if self.over {
+            return End::FellBack;
+        }
+        if let Some(wrong) = wrong {
+            return self.fall_back(Cause::WrongResult(wrong), rate, bench, boot);
+        }
+        self.over = true;
+        match self.ask_back(rate, bench) {
+            Ok(hz) => End::Passed(hz),
+            Err(()) => self.stop_now(Cause::BackNotAnswered, bench, boot),
+        }
+    }
+
+    /// Ask for the rate before and read it. `Err` if it is not there.
+    fn ask_back<R: Rate, B: Bench>(&mut self, rate: &mut R, bench: &mut B) -> Result<u64, ()> {
+        let seen = rate.back().and_then(|_| rate.read());
+        bench.tell(Event::Back(seen));
+        match seen {
+            Ok(hz) if hz == self.plan.from => Ok(hz),
+            _ => Err(()),
+        }
+    }
+
+    fn fall_back<R: Rate, B: Bench>(
+        &mut self,
+        cause: Cause,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        self.over = true;
+        boot.no_more_work = true;
+        bench.tell(Event::FallBack(cause));
+        bench.fan_full();
+        if self.ask_back(rate, bench).is_err() {
+            return self.stop_now(Cause::BackNotAnswered, bench, boot);
+        }
+        bench.tell(Event::CutThePower);
+        End::FellBack
+    }
+
+    fn stop<R: Rate, B: Bench>(
+        &mut self,
+        cause: Cause,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        // Lower is safer, so the rate before is asked for all the same.
+        let _ = self.ask_back(rate, bench);
+        self.stop_now(cause, bench, boot)
+    }
+
+    fn stop_now<B: Bench>(&mut self, cause: Cause, bench: &mut B, boot: &mut Boot) -> End {
+        self.over = true;
+        boot.no_more_work = true;
+        bench.tell(Event::Stop(cause));
+        bench.fan_full();
+        bench.tell(Event::CutThePower);
+        End::Stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    const MHZ: u64 = 1_000_000;
+    const HZ: u64 = 1000;
+
+    #[test]
+    fn the_stage_file_names_one_stage_or_none() {
+        let line = |stage, mhz| Ok(Some(Line { stage, mhz }));
+        assert_eq!(parse(b""), Ok(None));
+        assert_eq!(parse(b"# nothing today\n\n   \r\n"), Ok(None));
+        assert_eq!(parse(b"t0\n"), line(Stage::T0, None));
+        assert_eq!(parse(b"# visit V1\r\n  t0  \r\n"), line(Stage::T0, None));
+        assert_eq!(parse(b"t4 408"), line(Stage::T4, Some(408)));
+        assert_eq!(parse(b"f2\t408\n"), line(Stage::F2, Some(408)));
+        assert_eq!(
+            parse(b"t2\nt3\n"),
+            Err("two stages are named, so neither is run")
+        );
+        assert_eq!(
+            parse(b"t0\nt0\n"),
+            Err("two stages are named, so neither is run")
+        );
+        assert_eq!(parse(b"T0"), Err("the line names no stage"));
+        assert_eq!(parse(b"r5"), Err("the line names no stage"));
+        assert_eq!(parse(b"10"), Err("the line names no stage"));
+        assert_eq!(
+            parse(b"t4 612.5"),
+            Err("the rate is no whole number of MHz")
+        );
+        assert_eq!(parse(b"t4 -1"), Err("the rate is no whole number of MHz"));
+        assert_eq!(
+            parse(b"t4 408 612"),
+            Err("the line has more than a stage and a rate")
+        );
+        assert_eq!(parse(&[0xFF, b't', b'0']), Err("the file is not text"));
+        assert_eq!(parse(&[b'#'; 257]), Err("the file is too long"));
+    }
+
+    #[test]
+    fn this_image_offers_the_two_stages_that_read_and_no_rate() {
+        let all = |_| true;
+        let none = |_| false;
+        let line = |text: &[u8]| parse(text).unwrap().unwrap();
+        assert_eq!(offer(line(b"t0"), &Image::READS, none), Ok(Stage::T0));
+        assert_eq!(offer(line(b"t1"), &Image::READS, all), Ok(Stage::T1));
+        // The stage before must be recorded.
+        assert_eq!(
+            offer(line(b"t1"), &Image::READS, none),
+            Err("the stage before it is not recorded as passed on the board")
+        );
+        // Every stage that changes a rate, with every record there is.
+        for stage in Stage::ALL {
+            let offered = offer(Line { stage, mhz: None }, &Image::READS, all);
+            assert_eq!(offered.is_ok(), !stage.changes_a_rate(), "{stage:?}");
+            // And no line with a rate, whatever the rate.
+            for mhz in [
+                0, 204, 306, 408, 510, 612, 613, 918, 1173, 1420, 1497, 2133, 3199,
+            ] {
+                let line = Line {
+                    stage,
+                    mhz: Some(mhz),
+                };
+                assert!(offer(line, &Image::READS, all).is_err(), "{stage:?} {mhz}");
+            }
+        }
+    }
+
+    /// An image as later tasks may build it, to show the order of the checks.
+    #[test]
+    fn a_rate_is_offered_only_from_the_list_and_never_above_the_target() {
+        let image = Image {
+            stages: &[
+                (Stage::T2, &[2133, 3199]),
+                (Stage::T3, &[]),
+                (Stage::T4, &[306, 408, 612, 918, 1173]),
+            ],
+        };
+        let all = |_| true;
+        let ask = |stage, mhz| offer(Line { stage, mhz }, &image, all);
+        assert_eq!(ask(Stage::T4, Some(408)), Ok(Stage::T4));
+        assert_eq!(ask(Stage::T4, Some(612)), Ok(Stage::T4));
+        // Above the target, even though this made-up list holds them.
+        assert_eq!(
+            ask(Stage::T4, Some(918)),
+            Err("the rate is above the target, which is what Linux ran at")
+        );
+        assert_eq!(
+            ask(Stage::T2, Some(3199)),
+            Err("the rate is above the target, which is what Linux ran at")
+        );
+        assert_eq!(
+            ask(Stage::T4, Some(1173)),
+            Err("1173 MHz is never asked for")
+        );
+        assert_eq!(
+            ask(Stage::T4, Some(510)),
+            Err("the rate is not on the stage's list")
+        );
+        assert_eq!(
+            ask(Stage::T4, None),
+            Err("the stage needs the rate it is to end at")
+        );
+        assert_eq!(ask(Stage::T2, Some(2133)), Ok(Stage::T2));
+        assert_eq!(
+            ask(Stage::T5, None),
+            Err("this image does not hold that stage")
+        );
+        // The stage before, by the record.
+        let only_t1 = |stage| stage == Stage::T1;
+        let line = Line {
+            stage: Stage::T3,
+            mhz: None,
+        };
+        assert!(offer(line, &image, only_t1).is_err());
+        let line = Line {
+            stage: Stage::T2,
+            mhz: Some(2133),
+        };
+        assert_eq!(offer(line, &image, only_t1), Ok(Stage::T2));
+    }
+
+    #[test]
+    fn a_plan_holds_only_listed_steps_up_to_its_target() {
+        let listed = [408 * MHZ, 612 * MHZ, 918 * MHZ];
+        let plan = |steps: &'static [u64], target| Plan::new(306 * MHZ, steps, &listed, target);
+        assert!(plan(&[408 * MHZ, 612 * MHZ], 612 * MHZ).is_ok());
+        assert_eq!(plan(&[], 612 * MHZ), Err("the stage has no step"));
+        assert_eq!(
+            plan(&[408 * MHZ, 918 * MHZ], 612 * MHZ),
+            Err("a step is above the stage's target")
+        );
+        assert_eq!(
+            plan(&[408 * MHZ, 612 * MHZ], 408 * MHZ),
+            Err("a step is above the stage's target")
+        );
+        assert_eq!(
+            plan(&[510 * MHZ], 612 * MHZ),
+            Err("a step is not on the list")
+        );
+        assert_eq!(
+            plan(&[612 * MHZ, 408 * MHZ], 612 * MHZ),
+            Err("a step is not above the one before it")
+        );
+        assert_eq!(
+            Plan::new(408 * MHZ, &[408 * MHZ], &listed, 612 * MHZ),
+            Err("a step is not above the one before it")
+        );
+    }
+
+    /// A power controller with one clock.
+    struct Clock {
+        hz: u64,
+        offered: Vec<u64>,
+        /// Refuse "round rate" or "set rate" with this error.
+        refuse_round: Option<Error>,
+        refuse_set: Option<Error>,
+        /// The request reports the step, and the clock then reads this.
+        reads_other: Option<u64>,
+        /// The request itself reports this.
+        reports_other: Option<u64>,
+        /// The rate before is not given back.
+        back_fails: bool,
+        log: Vec<(&'static str, u64)>,
+    }
+
+    impl Clock {
+        fn new() -> Self {
+            Self {
+                hz: 306 * MHZ,
+                offered: vec![306 * MHZ, 408 * MHZ, 612 * MHZ, 918 * MHZ],
+                refuse_round: None,
+                refuse_set: None,
+                reads_other: None,
+                reports_other: None,
+                back_fails: false,
+                log: Vec::new(),
+            }
+        }
+        fn sets(&self) -> Vec<u64> {
+            let asked = |(what, hz): &(&str, u64)| (*what != "round").then_some(*hz);
+            self.log.iter().filter_map(asked).collect()
+        }
+    }
+
+    impl Rate for Clock {
+        fn read(&mut self) -> Result<u64, Error> {
+            Ok(self.hz)
+        }
+        fn round(&mut self, hz: u64) -> Result<u64, Error> {
+            self.log.push(("round", hz));
+            if let Some(error) = self.refuse_round {
+                return Err(error);
+            }
+            // The next rate that is offered, as the real one rounds up.
+            Ok(*self.offered.iter().find(|o| **o >= hz).unwrap_or(&hz))
+        }
+        fn set(&mut self, hz: u64) -> Result<u64, Error> {
+            self.log.push(("set", hz));
+            if let Some(error) = self.refuse_set {
+                return Err(error);
+            }
+            self.hz = self.reads_other.unwrap_or(hz);
+            Ok(self.reports_other.unwrap_or(hz))
+        }
+        fn back(&mut self) -> Result<u64, Error> {
+            self.log.push(("back", 306 * MHZ));
+            if self.back_fails {
+                return Err(Error::Timeout);
+            }
+            self.hz = 306 * MHZ;
+            Ok(self.hz)
+        }
+    }
+
+    /// Looks by a script. Phase 1 is the load at the rate before, phase 2 the
+    /// first step, phase 3 the second.
+    struct Table {
+        time: u64,
+        phase: usize,
+        /// Looks and load pieces in this phase so far.
+        looked: usize,
+        loads: usize,
+        /// In this phase, the look with this number is this one.
+        script: Vec<(usize, usize, Look)>,
+        /// Every look is this one.
+        always: Option<Look>,
+        /// A wrong result, or 600 ms, in this piece of this phase.
+        wrong_at: Option<(usize, usize)>,
+        slow_at: Option<(usize, usize)>,
+        fan: u32,
+        events: Vec<Event>,
+    }
+
+    fn good() -> Look {
+        look(5_000, 1_000, 40_000)
+    }
+
+    fn look(millivolts: u32, milliamps: u32, millidegrees: i32) -> Look {
+        Look {
+            power: Some(Power {
+                millivolts,
+                milliamps,
+            }),
+            millidegrees: Some(millidegrees),
+        }
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self {
+                time: 0,
+                phase: 0,
+                looked: 0,
+                loads: 0,
+                script: Vec::new(),
+                always: None,
+                wrong_at: None,
+                slow_at: None,
+                fan: 0,
+                events: Vec::new(),
+            }
+        }
+        /// Good looks, and this one as look `nth` of the first step.
+        fn then(nth: usize, bad: Look) -> Self {
+            let mut table = Self::new();
+            table.script.push((2, nth, bad));
+            table
+        }
+        fn has(&self, wanted: impl Fn(&Event) -> bool) -> bool {
+            self.events.iter().any(wanted)
+        }
+    }
+
+    impl Bench for Table {
+        fn now(&mut self) -> u64 {
+            self.time += 1;
+            self.time
+        }
+        fn frequency(&self) -> u64 {
+            HZ
+        }
+        fn look(&mut self) -> Look {
+            let here = (self.phase, self.looked);
+            self.looked += 1;
+            let scripted = self.script.iter().find(|(p, n, _)| (*p, *n) == here);
+            self.always.or(scripted.map(|s| s.2)).unwrap_or(good())
+        }
+        fn load(&mut self) -> Result<(), &'static str> {
+            let here = Some((self.phase, self.loads));
+            self.loads += 1;
+            self.time += if self.slow_at == here { 600 } else { 40 };
+            if self.wrong_at == here {
+                return Err("a result of the load is wrong");
+            }
+            Ok(())
+        }
+        fn fan_full(&mut self) {
+            self.fan += 1;
+        }
+        fn tell(&mut self, event: Event) {
+            if matches!(event, Event::Baseline | Event::Asked(..)) {
+                self.phase += 1;
+                self.looked = 0;
+                self.loads = 0;
+            }
+            self.events.push(event);
+        }
+    }
+
+    const STEPS: [u64; 2] = [408 * MHZ, 612 * MHZ];
+
+    fn plan() -> Plan<'static> {
+        Plan::new(306 * MHZ, &STEPS, &STEPS, 612 * MHZ).unwrap()
+    }
+
+    fn go(clock: &mut Clock, table: &mut Table) -> (End, Boot) {
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        (run.raise(clock, table, &mut boot), boot)
+    }
+
+    #[test]
+    fn a_rate_rises_step_by_step_with_a_load_and_looks_after_each() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut clock, &mut table, &mut boot),
+            End::Held(612 * MHZ)
+        );
+        assert_eq!(
+            clock.log,
+            [
+                ("round", 408 * MHZ),
+                ("set", 408 * MHZ),
+                ("round", 612 * MHZ),
+                ("set", 612 * MHZ)
+            ]
+        );
+        assert!(boot.may_work() && table.fan == 0);
+        // The baseline and two steps: 10 s each, a look at least four times a
+        // second, told once a second.
+        let held: Vec<_> = table
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Held(step, highest, looks, gap) => Some((*step, *highest, *looks, *gap)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held.len(), 3);
+        for ((step, highest, looks, gap), wanted) in held.iter().zip([306, 408, 612]) {
+            assert_eq!(*step, wanted * MHZ);
+            assert_eq!(highest.unwrap().milliwatts(), 5_000);
+            assert!(*looks >= 40 && *gap < 250, "{looks} looks, {gap} ms");
+        }
+        let told = table
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Looked(_)));
+        assert!((28..=33).contains(&told.count()));
+        // A look between launches of the answer, then the end: the rate
+        // before is asked for and seen.
+        assert_eq!(run.look_if_due(&mut clock, &mut table, &mut boot), None);
+        assert_eq!(
+            run.finish(None, &mut clock, &mut table, &mut boot),
+            End::Passed(306 * MHZ)
+        );
+        assert_eq!(clock.hz, 306 * MHZ);
+        assert_eq!(table.events.last(), Some(&Event::Back(Ok(306 * MHZ))));
+        assert!(boot.may_work());
+        // Not twice in one boot.
+        assert!(Run::begin(plan(), Limits::TARGET, &mut boot).is_none());
+    }
+
+    /// Each row of the fall-back table: the old rate is asked for again and
+    /// read back, the fan is told, and nothing more runs in the boot.
+    #[test]
+    fn every_row_of_the_table_asks_for_the_rate_before() {
+        use Sign::*;
+        let rows = [
+            (look(5_005, 2_398, 40_000), Power),
+            (look(4_800, 2_401, 40_000), Current),
+            (look(5_000, 1_601, 40_000), Rise),
+            (look(4_749, 1_000, 40_000), Voltage),
+            (look(5_000, 1_000, 70_000), Heat),
+        ];
+        for (bad, sign) in rows {
+            let (mut clock, mut table) = (Clock::new(), Table::then(7, bad));
+            let (end, boot) = go(&mut clock, &mut table);
+            assert_eq!(end, End::FellBack, "{sign:?}");
+            assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ], "{sign:?}");
+            assert_eq!(clock.hz, 306 * MHZ);
+            assert!(!boot.may_work() && table.fan == 1);
+            assert!(table.has(|e| *e == Event::FallBack(Cause::Limit(sign, bad))));
+            let n = table.events.len();
+            assert_eq!(
+                table.events[n - 2..],
+                [Event::Back(Ok(306 * MHZ)), Event::CutThePower]
+            );
+        }
+        // The value just within a row goes on to the last step. (For power
+        // and current the rise would come first here; their edges are in
+        // `power.rs`.)
+        for within in [
+            look(5_000, 1_600, 40_000),
+            look(4_750, 1_000, 40_000),
+            look(5_000, 1_000, 69_999),
+        ] {
+            let (mut clock, mut table) = (Clock::new(), Table::then(7, within));
+            let (end, boot) = go(&mut clock, &mut table);
+            assert_eq!(end, End::Held(612 * MHZ), "{within:?}");
+            assert!(boot.may_work());
+        }
+    }
+
+    #[test]
+    fn the_sensor_lost_for_two_looks_falls_back_and_one_look_does_not() {
+        let blind = Look {
+            power: None,
+            millidegrees: Some(40_000),
+        };
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.script = vec![(2, 7, blind), (2, 9, blind), (2, 10, blind)];
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert_eq!((table.phase, table.looked), (2, 11));
+        assert!(table.has(|e| *e == Event::FallBack(Cause::Limit(Sign::Sensor, blind))));
+        assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ]);
+        assert!(!boot.may_work());
+        // A look that comes too late counts the same.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.slow_at = Some((2, 30));
+        let (end, _) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert!(table.has(|e| matches!(e, Event::FallBack(Cause::Limit(Sign::Sensor, _)))));
+    }
+
+    #[test]
+    fn the_modules_own_limits_stop_and_call_the_person() {
+        for (bad, sign) in [
+            (look(5_000, 5_000, 40_000), Sign::Power),
+            (look(4_000, 4_800, 40_000), Sign::Current),
+            (look(5_000, 1_000, 85_000), Sign::Heat),
+        ] {
+            let (mut clock, mut table) = (Clock::new(), Table::then(3, bad));
+            let (end, boot) = go(&mut clock, &mut table);
+            assert_eq!(end, End::Stopped);
+            // The rate before is asked for all the same.
+            assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ]);
+            assert!(!boot.may_work() && table.fan == 1);
+            let n = table.events.len();
+            assert_eq!(
+                table.events[n - 3..],
+                [
+                    Event::Back(Ok(306 * MHZ)),
+                    Event::Stop(Cause::Limit(sign, bad)),
+                    Event::CutThePower
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_load_above_the_limits_before_any_step_raises_nothing() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.always = Some(look(5_000, 2_500, 40_000));
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert!(!clock
+            .log
+            .iter()
+            .any(|(what, _)| *what == "set" || *what == "round"));
+        assert!(!boot.may_work());
+    }
+
+    #[test]
+    fn a_rounding_answer_above_the_step_means_the_step_is_not_asked_for() {
+        // 408 MHz is not offered: "round rate" answers 612 MHz.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.offered = vec![306 * MHZ, 612 * MHZ];
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::NotRaised);
+        assert_eq!(clock.log, [("round", 408 * MHZ)]);
+        assert!(table.has(|e| *e == Event::NotAsked(408 * MHZ)));
+        assert!(boot.may_work() && table.fan == 0);
+        // 612 MHz is not offered: the stage ends at 408 MHz, and is told so.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.offered = vec![306 * MHZ, 408 * MHZ, 918 * MHZ];
+        let (end, _) = go(&mut clock, &mut table);
+        assert_eq!(end, End::Held(408 * MHZ));
+        assert_eq!(clock.sets(), [408 * MHZ]);
+        assert!(table.has(|e| *e == Event::Rounded(612 * MHZ, Ok(918 * MHZ))));
+    }
+
+    #[test]
+    fn a_refusal_ends_the_stage_and_is_not_asked_twice() {
+        let refused = Error::Refused(-22);
+        // "Round rate" refused: nothing was set, the rate before is asked for.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.refuse_round = Some(refused);
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert_eq!(clock.log, [("round", 408 * MHZ), ("back", 306 * MHZ)]);
+        assert!(!boot.may_work());
+        // "Set rate" refused, and one that gets no answer.
+        for error in [refused, Error::Timeout] {
+            let (mut clock, mut table) = (Clock::new(), Table::new());
+            clock.refuse_set = Some(error);
+            let (end, _) = go(&mut clock, &mut table);
+            assert_eq!(end, End::FellBack);
+            assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ]);
+            assert!(table.has(|e| *e == Event::FallBack(Cause::Refused(error))));
+        }
+    }
+
+    #[test]
+    fn a_rate_that_was_not_promised_falls_back() {
+        // The request reports another rate than "round rate" promised.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.reports_other = Some(510 * MHZ);
+        let (end, _) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        let cause = Cause::OtherRate {
+            promised: 408 * MHZ,
+            reported: 510 * MHZ,
+        };
+        assert!(table.has(|e| *e == Event::FallBack(cause)));
+        assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ]);
+        // The request reports the step, and the clock then reads another.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.reads_other = Some(918 * MHZ);
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        let cause = Cause::OtherRate {
+            promised: 408 * MHZ,
+            reported: 918 * MHZ,
+        };
+        assert!(table.has(|e| *e == Event::FallBack(cause)));
+        assert_eq!(clock.hz, 306 * MHZ);
+        assert!(!boot.may_work());
+    }
+
+    #[test]
+    fn a_fall_back_that_gets_no_answer_stops_and_calls_the_person() {
+        let (mut clock, mut table) = (Clock::new(), Table::then(7, look(5_000, 1_000, 71_000)));
+        clock.back_fails = true;
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::Stopped);
+        assert!(!boot.may_work() && table.fan == 2);
+        let n = table.events.len();
+        assert_eq!(
+            table.events[n - 3..],
+            [
+                Event::Back(Err(Error::Timeout)),
+                Event::Stop(Cause::BackNotAnswered),
+                Event::CutThePower
+            ]
+        );
+        // Also at the end of a stage that held.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        run.raise(&mut clock, &mut table, &mut boot);
+        clock.back_fails = true;
+        assert_eq!(
+            run.finish(None, &mut clock, &mut table, &mut boot),
+            End::Stopped
+        );
+        assert!(!boot.may_work());
+    }
+
+    #[test]
+    fn a_wrong_result_falls_back_in_the_load_and_after_it() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.wrong_at = Some((2, 30));
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert!(!boot.may_work());
+        assert_eq!(clock.sets(), [408 * MHZ, 306 * MHZ]);
+        // In the compared pass or the answer, at the raised rate.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut clock, &mut table, &mut boot),
+            End::Held(612 * MHZ)
+        );
+        let end = run.finish(Some("token 3 is wrong"), &mut clock, &mut table, &mut boot);
+        assert_eq!(end, End::FellBack);
+        assert!(table.has(|e| *e == Event::FallBack(Cause::WrongResult("token 3 is wrong"))));
+        assert_eq!(clock.hz, 306 * MHZ);
+        assert!(!boot.may_work());
+        // Nothing more happens in a stage that is over.
+        let before = clock.log.len();
+        assert_eq!(run.raise(&mut clock, &mut table, &mut boot), End::NotRaised);
+        assert_eq!(
+            run.finish(None, &mut clock, &mut table, &mut boot),
+            End::FellBack
+        );
+        assert_eq!(clock.log.len(), before);
+    }
+
+    #[test]
+    fn a_look_during_the_answer_falls_back_too() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        assert_eq!(
+            run.raise(&mut clock, &mut table, &mut boot),
+            End::Held(612 * MHZ)
+        );
+        table.always = Some(look(4_700, 1_000, 40_000));
+        table.time += 200;
+        assert_eq!(
+            run.look_if_due(&mut clock, &mut table, &mut boot),
+            Some(End::FellBack)
+        );
+        assert_eq!(clock.hz, 306 * MHZ);
+        assert!(!boot.may_work());
+    }
+
+    #[test]
+    fn a_stage_that_does_not_start_from_its_rate_asks_for_nothing() {
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        clock.hz = 918 * MHZ;
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(end, End::NotRaised);
+        assert!(clock.log.is_empty() && table.loads == 0);
+        assert_eq!(table.events, [Event::Before(Ok(918 * MHZ))]);
+        assert!(boot.may_work());
+    }
+}

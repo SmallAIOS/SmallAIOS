@@ -1446,6 +1446,11 @@ registers! {
     FUSE_DEBUG_MODE: Fuses, Read, "fuse debug mode" = 0x821040;
     /// One bit for each GPC that is switched off.
     FUSE_GPCS_OFF: Fuses, Read, "fuse GPCs off" = 0x820c1c;
+    /// One bit for each TPC of GPC 0, and for each FBP, that is switched off,
+    /// as in force now. Read only in the reading stage of
+    /// `orin-llm-speed-v1`, and never written.
+    FUSE_TPCS_OFF: Fuses, Read, "fuse TPCs of GPC 0 off" = 0x820c38;
+    FUSE_FBPS_OFF: Fuses, Read, "fuse FBPs off" = 0x820d38;
     /// All ones mask every interrupt.
     INTERRUPTS_OFF: Interrupts, Write, "interrupt master, clear" = 0xb81610;
     RING_COMMAND: Ring, Both, "ring command" = 0x12004c;
@@ -1796,6 +1801,21 @@ const NOTHING: u32 = 0;
 /// The answers of both of FECS's methods, and all that changes in the register.
 const FECS_ANSWER_BITS: u32 = BIND_BITS | SAVE_BITS;
 const GR_DEBUG_2_BITS: u32 = LIMIT_UNIT | AUTO_IDLE;
+
+/// Step 2 in the reading stage of `orin-llm-speed-v1`: the same, and the two
+/// masks of units.
+#[cfg(feature = "orin-rates")]
+pub const STEP_2_AND_UNITS: &[Register] = &{
+    let mut all = [IDENTITY; STEP_2.len() + 2];
+    let mut i = 0;
+    while i < STEP_2.len() {
+        all[i] = STEP_2[i];
+        i += 1;
+    }
+    all[i] = FUSE_TPCS_OFF;
+    all[i + 1] = FUSE_FBPS_OFF;
+    all
+};
 
 /// All that step 2 may touch.
 pub const STEP_2: &[Register] = &[

@@ -41,6 +41,13 @@ test-mocks = []
 # `orin-ga10b-compute-v1`). Off by default: without it those requests do not
 # exist.
 orin-gpu = []
+# Reading the Orin's rates and its power sensor, and the rules by which a rate
+# may be raised (OpenSpec `orin-llm-speed-v1`, stages T0 and T1). Off by
+# default: without it none of those requests exists.
+orin-rates = ["orin-gpu"]
+# A made-up I2C controller with the power sensor behind it, for tests on a PC
+# and in QEMU. Never in a build for the board.
+rates-stand-in = ["orin-rates"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -119,6 +119,14 @@ features = ["smallaios-arch-nvidia/tegra234"]
 min_tests = 1378
 
 [[group]]
+# The stages that read the Orin's rates and its power sensor, the limits
+# table and the rules for raising a rate (orin-llm-speed-v1). Off by default.
+name = "orin-rates"
+crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
+features = ["smallaios-arch-nvidia/orin-rates"]
+min_tests = 1440
+
+[[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist
 # on a macOS host.
 name = "arch-apple"

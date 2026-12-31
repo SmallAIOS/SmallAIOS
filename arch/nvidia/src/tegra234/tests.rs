@@ -929,3 +929,30 @@ fn a_write_beside_the_gpus_memory_ends_everything() {
     has(&both, "GPU step 2 of 2 FAILED: unexpected chip");
     has(&both, &changed(&both));
 }
+
+/// The reading stage of `orin-llm-speed-v1`: two more reads in step 2, right
+/// after the other fuses, and nothing else changes.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn the_reading_stage_also_reads_the_units_in_force_and_changes_nothing_else() {
+    let plain = go(Orin::new(), 2);
+    assert!(!plain.text().contains("units in force"));
+    let mut board = Orin::new().value(0x820c38, 0xc).value(0x820d38, 0x2);
+    board.reads_units = true;
+    let board = go(board, 2);
+    has(
+        &board,
+        "units in force, TPCs of GPC 0 off: mask 0xc, so 2 off",
+    );
+    has(&board, "units in force, FBPs off: mask 0x2, so 1 off");
+    let mut wanted = tidy(plain.deeds());
+    let at = wanted
+        .iter()
+        .position(|event| *event == Read(0x820c1c))
+        .unwrap();
+    wanted.splice(at + 1..at + 1, [Read(0x820c38), Read(0x820d38)]);
+    assert_eq!(tidy(board.deeds()), wanted);
+    // Nothing was written that a run without the stage does not write.
+    assert!(regs::STEP_2_AND_UNITS[..regs::STEP_2.len()] == *regs::STEP_2);
+    assert_eq!(regs::STEP_2_AND_UNITS.len(), regs::STEP_2.len() + 2);
+}

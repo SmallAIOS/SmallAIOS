@@ -93,6 +93,13 @@ pub trait Board {
     /// Whether new work may begin now. Stricter than [`Board::boundary`],
     /// which lets work go on that began before the chip got warm.
     fn may_begin(&mut self) -> Result<(), Reason>;
+    /// Whether step 2 also reads which units of the GPU are in force: only in
+    /// the reading stage of `orin-llm-speed-v1`, when its line is in the
+    /// stage file.
+    #[cfg(feature = "orin-rates")]
+    fn reads_units(&self) -> bool {
+        false
+    }
     /// Called right before the first write that a power cycle alone can undo.
     /// From now on a crash of the kernel must switch the board off, too.
     fn changes_now(&mut self);
@@ -1409,13 +1416,25 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers
         .announce(format_args!("map the register window"));
     let registers = going.board.map_window(&power).map_err(Failure::Window)?;
 
-    let (mut window, identity) = Window::identify(power, registers, regs::STEP_2, going)?;
+    #[cfg(feature = "orin-rates")]
+    let list = if going.board.reads_units() {
+        regs::STEP_2_AND_UNITS
+    } else {
+        regs::STEP_2
+    };
+    #[cfg(not(feature = "orin-rates"))]
+    let list = regs::STEP_2;
+    let (mut window, identity) = Window::identify(power, registers, list, going)?;
     going.board.say(format_args!(
         "chip {:x}, identity {identity:#010x}",
         identity >> regs::CHIP_SHIFT & regs::CHIP_MASK
     ));
 
     let second_gpc = check_fuses(&mut window, going)?;
+    #[cfg(feature = "orin-rates")]
+    if going.board.reads_units() {
+        tell_units(&mut window, going);
+    }
     start_gpc_clock(going, "GPC 0", gpu::CLK_GPC0)?;
     if second_gpc {
         start_gpc_clock(going, "GPC 1", gpu::CLK_GPC1)?;
@@ -1446,6 +1465,26 @@ fn power_and_identify<B: Board>(board: &mut B) -> Result<Identified<B::Registers
 }
 
 /// Returns whether there is a second GPC.
+/// Which TPCs and FBPs are switched off, as in force now. Told only: nothing
+/// is judged by it, and a register that does not answer ends nothing.
+#[cfg(feature = "orin-rates")]
+fn tell_units<B: Board>(window: &mut Window<B::Registers>, going: &mut Going<'_, B>) {
+    for (what, register) in [
+        ("TPCs of GPC 0", regs::FUSE_TPCS_OFF),
+        ("FBPs", regs::FUSE_FBPS_OFF),
+    ] {
+        match window.read(register, going) {
+            Ok(off) => going.board.say(format_args!(
+                "units in force, {what} off: mask {off:#x}, so {} off",
+                off.count_ones()
+            )),
+            Err(_) => going
+                .board
+                .say(format_args!("units in force, {what} off: not read")),
+        }
+    }
+}
+
 fn check_fuses<B: Board>(
     window: &mut Window<B::Registers>,
     going: &mut Going<'_, B>,

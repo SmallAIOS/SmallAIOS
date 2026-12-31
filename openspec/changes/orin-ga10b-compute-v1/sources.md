@@ -68,6 +68,8 @@ Offsets from 0x17000000. "Early" registers are read by NVIDIA's driver before it
 | Video memory auto-fetch off | 0x820684 | bit 0 = 0 | `hw/hw_fuse_ga10b.h:81` | same | 0 | `FUSE_AUTO_FETCH_OFF` 0x820684, `AUTO_FETCH_OFF_BIT` 0 |
 | Debug mode | 0x821040 | reported, not judged | `hw/hw_fuse_ga10b.h:85` | 0 | | `FUSE_DEBUG_MODE` 0x821040 |
 | GPCs switched off | 0x820c1c | reported | `hw/hw_fuse_ga10b.h:62` | 0x2, Nano: one GPC | 0x2: one GPC | `FUSE_GPCS_OFF` 0x820c1c |
+| TPCs of GPC 0 switched off | 0x820c38 | reported with `orin-rates` at stage T0, not judged; never read otherwise | `hw/hw_fuse_ga10b.h:63`, OE4T `linux-nvgpu`, branch `l4t/l4t-r36.4` |  | not read yet | `FUSE_TPCS_OFF` 0x820c38 |
+| FBPs switched off | 0x820d38 | reported with `orin-rates` at stage T0, not judged; never read otherwise | `hw/hw_fuse_ga10b.h:76`, same branch |  | not read yet | `FUSE_FBPS_OFF` 0x820d38 |
 | Interrupt master, clear | 0xb80000 + 0x1610 = 0xb81610 | written all ones | `hw/hw_func_ga10b.h:62`, `:67` | `ewokos` | written, no complaint | `INTERRUPTS_OFF` 0xb81610 |
 | Ring command | 0x12004c | write 4, wait for 0 | `hw/hw_pri_ringmaster_ga10b.h:62`, `:67` | both | read 0 within the wait | `RING_COMMAND` 0x12004c, `RING_START` 4 |
 | Ring result | 0x120050 | bit 0 = 1 | same, `:68`, `:69` | both | 0x1 | `RING_RESULT` 0x120050, `RING_CONNECTED_BIT` 0 |
@@ -971,3 +973,94 @@ From `nvidia-l4t-firmware` 36.4.7-20250918154033, SHA-256 of the package `38dc5a
 | `fecs_pkc_sig_encrypt.bin` | 2248 | `2a42546ea510744d8a8df87116ba3b05ccb5eaf7dfadcaf66d6eee528ba33416` | 4 |
 | `gpccs_encrypt_prod.bin` | 272 | `800c86ab37a64f2ab246d15239e8b24f292618a7c978c9504cb8165f38ef526b` | 4 |
 | `gpccs_pkc_sig_encrypt.bin` | 2248 | `09f1f52493b53bae4fa61cfb409e3ae7e92b60ad69192a9f44f861f390f27a51` | 4 |
+
+## Reading stage and power sensor
+
+For `orin-llm-speed-v1`, stages T0 and T1 (its design decisions 13 and 14). The constants are in `kernel/src/tegra234/rates.rs`, `i2c.rs` and `ina3221.rs`, and exist only with the feature `orin-rates`; the test `every_constant_of_the_reading_stage_has_its_row` compares this section with them. All sources are Linux v6.12 (GPL-2.0), read for numbers and layouts only; no code was copied. `abi` means `include/soc/tegra/bpmp-abi.h`, `cpufreq` means `drivers/cpufreq/tegra194-cpufreq.c`, `i2c` means `drivers/i2c/busses/i2c-tegra.c`, `ina` means `drivers/hwmon/ina3221.c`, `pins` means `drivers/pinctrl/tegra/pinctrl-tegra234.c`, `soc-dts` means `arch/arm64/boot/dts/nvidia/tegra234.dtsi`. Nothing in this section has been seen on our board yet: T0 and T1 are board tasks.
+
+### Questions to the BPMP (T0)
+
+All are reads. The two "never sent" rows are numbers the kernel must know in order to ask whether the firmware knows them; the test `nothing_that_changes_a_rate_a_state_or_a_limit_can_be_asked` shows they cannot be sent.
+
+| Constant | Value | Primary | Also | In code, with `orin-rates` |
+|---|---|---|---|---|
+| Message: does the firmware know a message | 23 | `abi:320`; request and answer `:1458` to `:1473` | answer 0, or -19 for "not known" | `MRQ_QUERY_ABI` 23 |
+| Message: memory rate table | 31 | `abi:324`; pairs of kHz and ns `:2085` to `:2101` | | `MRQ_EMC_DVFS_LATENCY` 31 |
+| Rows in that table at most | 14 | `abi:2085` | | `EMC_TABLE_ROWS` 14 |
+| Message: limits of the CPU number N | 67 | `abi:327`; request `:2659`, answer `:2667` to `:2676` | `cpufreq:237` to `:241` for the rate from N | `MRQ_CPU_NDIV_LIMITS` 67 |
+| CPU cluster asked about | 0 | `abi:2659`; `cpufreq:699`, cluster from the core's number | the Orin NX's first four cores | `CPU_CLUSTER` 0 |
+| Message: the strap, only asked whether known, never sent | 68 | `abi:328` | design decision 9: a later stage | `MRQ_STRAP` 68 |
+| Message: memory rate manager | 83 | `abi:342` | | `MRQ_BWMGR_INT` 83 |
+| Its command "is this command known" | 1 | `abi:2328`; request `:2359` | | `BWMGR_QUERY_ABI` 1 |
+| Its command that sets a rate: only asked whether known, never sent | 2 | `abi:2342` | | `BWMGR_CALC_AND_SET` 2 |
+| Its command that sets a cap: only asked whether known, never sent | 3 | `abi:2351` | | `BWMGR_CAP_SET` 3 |
+| Message: over-current alarms | 84 | `abi:343`; answer `:1931` to `:1934` | | `MRQ_OC_STATUS` 84 |
+| Alarms in the answer | 24 | `abi:1919` | | `OC_ALARMS` 24 |
+| Clock command: everything about a clock | 14 | `abi:1114`; answer `:1275` to `:1281` | | `CLK_GET_ALL_INFO` 14 |
+| Bytes of a clock's name | 40 | `abi:1140` | | `CLK_NAME_BYTES` 40 |
+| Parents listed at most | 16 | `abi:1141` | | `CLK_PARENTS` 16 |
+| Flag: a rate change of the parent is denied | bit 30 | `abi:1130` | | `CLK_RATE_CHANGE_DENIED_BIT` 30 |
+| Flag: a change of state is denied | bit 31 | `abi:1138` | | `CLK_STATE_CHANGE_DENIED_BIT` 31 |
+| Clock command: highest rate at the lowest voltage | 16 | `abi:1116`; answer `:1297` | | `CLK_GET_FMAX_AT_VMIN` 16 |
+| Rates asked with "round rate", GPU clock | 408, 510 and 612 MHz | design decision 13 of `orin-llm-speed-v1`: 612 MHz is what L4T ran | asked, never set here | `ROUND_FIRST_MHZ` 408, `ROUND_SECOND_MHZ` 510, `ROUND_THIRD_MHZ` 612 |
+| Clock of the sensor's I2C controller | 49 | `dt-bindings/clock/tegra234-clock.h:111` | `soc-dts:3852` to `:3869` | `CLK_I2C2` 49 |
+| Its reset | 29 | `dt-bindings/reset/tegra234-reset.h:41` | `soc-dts:3865` | `RESET_I2C2` 29 |
+
+### The CPU's rate (T0)
+
+Two reads of registers; nothing is written.
+
+| Constant | Value | Primary | Also | In code, with `orin-rates` |
+|---|---|---|---|---|
+| CPU complex | 0x0e000000 | `soc-dts:4004` | | `CCPLEX_BASE` 0x0e000000 |
+| Number N of a core: offset, then 0x10000 per cluster and 8 per core | 0x2000 | `cpufreq:31`, `:30` | `:34` for the cluster | `CPU_N_OFFSET` 0x2000, `CPU_CLUSTER_STRIDE` 0x10000, `CPU_CORE_STRIDE` 8 |
+| N is the low 9 bits | 0x1ff | `cpufreq:28` | | `CPU_N_MASK` 0x1ff |
+| Counters of a core | 0x30000 + 0x9000 = 0x39000 | `cpufreq:34`, `:193` | bits 63 to 32 count the reference, 31 to 0 the core, `:143` to `:148` | `CPU_COUNTERS_OFFSET` 0x39000 |
+| Cores in a cluster | 4 | `cpufreq:194` | | `CPU_CORES_IN_CLUSTER` 4 |
+| Reference the counters use | 408 MHz | `cpufreq:22`, `:354` | | `CPU_REFERENCE_MHZ` 408 |
+| Reference counts between the two reads at least | 16000 | `cpufreq:196` | | `CPU_REFERENCE_COUNTS` 16000 |
+| Step of the rate table | 50 MHz | `cpufreq:23`, `:650` to `:651` | | `CPU_STEP_MHZ` 50 |
+
+### The pins and the I2C controller (T1)
+
+The kernel reads the two pin registers and writes none. The controller is the variant `nvidia,tegra194-i2c`.
+
+| Constant | Value | Primary | Also | In code, with `orin-rates` |
+|---|---|---|---|---|
+| Controller | 0x0c240000 | `soc-dts:3852` | | `I2C2_BASE` 0x0c240000 |
+| Pin register of the clock line | 0x0c300000 + 0x2030 = 0x0c302030 | `pins:1893`; pin controller `soc-dts:3935` | | `PIN_I2C2_SCL` 0x0c302030 |
+| Pin register of the data line | 0x0c300000 + 0x2040 = 0x0c302040 | `pins:1895` | | `PIN_I2C2_SDA` 0x0c302040 |
+| Pin: function, 0 is I2C2 | bits 1 to 0, mask 0x3 | `pins:1893`, first function; `drivers/pinctrl/tegra/pinctrl-tegra.c:316` to `:347` | | `PIN_FUNCTION_MASK` 0x3 |
+| Pin: output off (tristate) | bit 4 | `pins:1425` to `:1444` | | `PIN_TRISTATE_BIT` 4 |
+| Pin: input on | bit 6 | same | | `PIN_INPUT_BIT` 6 |
+| Pin: used by its function, not as a plain pin | bit 10 | `pins:1893`, the column before last | | `PIN_FUNCTION_BIT` 10 |
+| Registers | 0x00, 0x20, 0x2c, 0x30 | `i2c:33`, `:39`, `:42`, `:43` | | `I2C_CNFG` 0x00, `I2C_SL_CNFG` 0x20, `I2C_SL_ADDR1` 0x2c, `I2C_SL_ADDR2` 0x30 |
+| Registers | 0x50, 0x54, 0x64, 0x68, 0x6c | `i2c:45`, `:46`, `:56`, `:57`, `:64` | | `I2C_TX_FIFO` 0x50, `I2C_RX_FIFO` 0x54, `I2C_INT_MASK` 0x64, `I2C_INT_STATUS` 0x68, `I2C_CLK_DIVISOR` 0x6c |
+| Registers | 0x8c, 0x94, 0x98, 0xb4, 0xb8 | `i2c:104`, `:110`, `:113`, `:127`, `:133` | | `I2C_CONFIG_LOAD` 0x8c, `I2C_TIMING_0` 0x94, `I2C_TIMING_1` 0x98, `I2C_MST_FIFO_CONTROL` 0xb4, `I2C_MST_FIFO_STATUS` 0xb8 |
+| Configuration written | 0x22c00: packets, new state machine, debounce 2, more than one master | `i2c:34` to `:37`, `:607` to `:700` | | `I2C_CNFG_VALUE` 0x22c00 |
+| Own address answering switched off | bits 0x6, address 0xfc | `i2c:40`, `:41`, `:607` to `:700` | | `I2C_SL_CNFG_BITS` 0x6, `I2C_SL_ADDR1_VALUE` 0xfc |
+| Divisor written | 0x4f0001: 0x4f above, 1 below | `i2c:65`, `:66`, `:1603` to `:1625` | | `I2C_CLK_DIVISOR_VALUE` 0x4f0001 |
+| Timing written | 0x708: low 8, high 7; and 0x8080808 | `i2c:1603` to `:1625` | | `I2C_TIMING_0_VALUE` 0x708, `I2C_TIMING_1_VALUE` 0x8080808 |
+| Clock periods per bit | 1360 = (low 8 + high 7 + 2 = 17) times (0x4f + 1 = 80) | `i2c:684` to `:687`, with the numbers of `:1603` to `:1625` | the kernel does not set the clock's rate: it reads it and refuses a bus faster than the limit below | `I2C_CLOCK_PER_BIT` 1360 |
+| Fastest bus the sensor is read at | 400000 Hz | TI INA3221 data sheet (SBOS576): fast mode | Linux's node asks for 100 kHz or 400 kHz | `I2C_FASTEST_HZ` 400000 |
+| Empty both queues | bits 0x3 | `i2c:128`, `:129`, `:560` to `:586` | | `I2C_FLUSH_BITS` 0x3 |
+| Load the configuration | bit 0, value 0x1 | `i2c:105`, `:588` to `:605` | | `I2C_LOAD_BIT` 0x1 |
+| Status: packet done, no answer, bus lost | 0x80, 0x8, 0x4 | `i2c:59`, `:60`, `:61` | | `I2C_INT_DONE` 0x80, `I2C_INT_NO_ACK` 0x8, `I2C_INT_LOST` 0x4 |
+| First word of a packet | 0x10010: packet 1, protocol 1 | `i2c:83`, `:85`, `:86`, `:1136` to `:1185` | | `I2C_HEAD_0` 0x10010 |
+| Third word: signal at the end, repeated start, read | 0x20000, 0x10000, 0x80000 | `i2c:91`, `:92`, `:89` | | `I2C_HEAD_SIGNAL_END` 0x20000, `I2C_HEAD_REPEAT_START` 0x10000, `I2C_HEAD_READ` 0x80000 |
+| Bytes waiting to be read | mask 0xff | `i2c:135` | | `I2C_RX_WAITING_MASK` 0xff |
+
+### The power sensor (T1)
+
+The kernel only reads registers 0 to 8. It writes none, so the sensor keeps the settings it started with.
+
+| Constant | Value | Primary | Also | In code, with `orin-rates` |
+|---|---|---|---|---|
+| Address | 0x40 | `arch/arm64/boot/dts/nvidia/tegra234-p3767.dtsi:86` to `:112`, channel 1 is `VDD_IN` | | `INA_ADDRESS` 0x40 |
+| Configuration after power on | 0x7127 | `ina:58` | TI data sheet, register 0 | `INA_CONFIGURATION_AT_START` 0x7127 |
+| Limit registers after power on | 0x7ff8 | TI data sheet, registers 7 and 8 | `ina:29`, `:30` | `INA_LIMIT_AT_START` 0x7ff8 |
+| A value is the register shifted right by | 3 | `ina:242` | | `INA_VALUE_SHIFT` 3 |
+| One step across the shunt | 40 µV | TI data sheet; `ina:311` to `:314` | | `INA_SHUNT_MICROVOLTS` 40 |
+| One step of the supply | 8 mV | same | | `INA_BUS_MILLIVOLTS` 8 |
+| Shunt | 5 mΩ | `tegra234-p3767.dtsi:98` | | `INA_SHUNT_MILLIOHMS` 5 |
+| Register that is never read: reading it clears the alarm flags | 0x0f | `ina:37`; TI data sheet, register 0x0F | cannot be named in `ina3221::Register` | `INA_MASK_ENABLE_NEVER_READ` 0x0f |

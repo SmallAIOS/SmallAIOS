@@ -724,6 +724,9 @@ impl Registers for Gpu {
 
 /// The kernel's side: what `arch/aarch64/src/gpu.rs` does on the board.
 pub struct Orin {
+    /// The reading stage of `orin-llm-speed-v1` was asked for.
+    #[cfg(feature = "orin-rates")]
+    pub reads_units: bool,
     pub chip: Shared,
     client: Client<Wire>,
     asked: u64,
@@ -847,6 +850,8 @@ impl Orin {
             receive: [0; 64],
         }));
         Self {
+            #[cfg(feature = "orin-rates")]
+            reads_units: false,
             client: Client::new(Wire(chip.clone()), BPMP_LIMIT),
             chip,
             asked: 0,
@@ -981,6 +986,11 @@ impl Orin {
 }
 
 impl Board for Orin {
+    #[cfg(feature = "orin-rates")]
+    fn reads_units(&self) -> bool {
+        self.reads_units
+    }
+
     type Registers = Gpu;
     const WATCH_SECONDS: u64 = WATCH_SECONDS;
 

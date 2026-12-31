@@ -122,6 +122,28 @@ fn compare(document: &str, code: &[(&str, u64)]) -> Vec<String> {
     wrong
 }
 
+/// The section of the reading stage and the power sensor has a column of its
+/// own, because its constants exist only with `orin-rates`.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn every_constant_of_the_reading_stage_has_its_row() {
+    use smallaios_kernel::tegra234::{i2c, ina3221, rates};
+    let document = document();
+    let (_, section) = document
+        .split_once("## Reading stage and power sensor")
+        .unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    assert!(section.contains("| In code, with `orin-rates` |"));
+    let section = section.replace("| In code, with `orin-rates` |", "| In code |");
+    let code = [rates::SOURCED, i2c::SOURCED, ina3221::SOURCED].concat();
+    assert!(code.len() >= 80);
+    assert_eq!(compare(&section, &code), Vec::<String>::new());
+    // And it notices a difference.
+    let mut changed = code.clone();
+    changed[0].1 ^= 1;
+    assert_eq!(compare(&section, &changed).len(), 1);
+}
+
 #[test]
 fn every_constant_has_its_row_and_every_row_its_constant() {
     assert_eq!(compare(&document(), &code()), Vec::<String>::new());

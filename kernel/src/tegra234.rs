@@ -14,6 +14,16 @@ pub mod bpmp;
 pub mod fan;
 #[cfg(feature = "orin-gpu")]
 pub mod gpu;
+#[cfg(feature = "orin-rates")]
+pub mod i2c;
+#[cfg(feature = "orin-rates")]
+pub mod ina3221;
+#[cfg(feature = "orin-rates")]
+pub mod power;
+#[cfg(feature = "orin-rates")]
+pub mod rates;
+#[cfg(feature = "orin-rates")]
+pub mod stage;
 pub mod tach;
 
 /// Message types.
