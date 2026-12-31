@@ -301,6 +301,169 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.root / "r.txt").exists())
 
+    def write_result(self, log_text):
+        log = self.root / "run.log"
+        log.write_text(log_text, encoding="utf-8")
+        result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
+                                 "--log", str(log), "--out", str(self.root))
+        return result, (self.root / "r.txt")
+
+    def test_write_test_result_refuses_a_log_with_a_failed_group(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
+            "[test-matrix] group 'x': FAIL (cargo exit 101)\n"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("group 'x': FAIL", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_log_with_only_a_failed_group(self):
+        result, target = self.write_result("[test-matrix] group 'x': FAIL (cargo exit 101)\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_log_with_only_skipped_groups(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macOS)\n"
+            "[test-matrix] group 'other': SKIPPED on this host (needs macOS)\n"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no test group that passed", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_group_with_zero_tests(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'x': OK — 0 tests executed (floor 0)\n"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_accepts_skipped_groups_beside_passed_ones(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
+            "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macOS)\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("groups passed: 1", target.read_text(encoding="utf-8"))
+
+    def test_write_test_result_needs_a_log(self):
+        result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
+                                 "--out", str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "r.txt").exists())
+
+    def test_draft_mark_split_over_two_lines_stops(self):
+        self.notes.write_text(
+            "# Demo v0.3.0\n\nThe speed is to be\nconfirmed from the record.\n",
+            encoding="utf-8",
+        )
+        self.assert_stops('is still a draft: "to be confirmed" in 1 line(s): 3')
+
+    def test_draft_mark_split_inside_a_quote_stops(self):
+        self.notes.write_text(
+            "# Demo v0.3.0\n\n> All of this is to\n> be **confirmed**.\n",
+            encoding="utf-8",
+        )
+        self.assert_stops('is still a draft: "to be confirmed" in 1 line(s): 3')
+
+    def test_draft_block_stops_without_the_mark(self):
+        self.notes.write_text(
+            "# Demo v0.3.0\n\n> **Draft.** These notes are not finished.\n\nIt works.\n",
+            encoding="utf-8",
+        )
+        self.assert_stops('the block "**Draft.**" in line 3 is still there')
+
+    def test_link_that_leads_nowhere_stops(self):
+        self.notes.write_text(
+            "# Demo v0.3.0\n\nSee the [guide](../guide.md) and [more](../../../outside.md).\n",
+            encoding="utf-8",
+        )
+        result = self.assemble()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("line 3: the link ../guide.md leads to no file", result.stdout)
+        self.assertIn("line 3: the link ../../../outside.md leads to no file", result.stdout)
+        self.assertFalse(self.out.exists())
+
+    def release_text(self, *extra):
+        target = self.root.parent / "text" / "notes.md"
+        result = self.run_script("release-text", "--version", "0.3.0",
+                                 "--repository", "Owner/Name", "--out", str(target), *extra)
+        return result, target
+
+    def test_release_text_has_full_links_at_the_tag(self):
+        (self.root / "docs/guide.md").write_text("# Guide\n", encoding="utf-8")
+        (self.root / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
+        self.notes.write_text(
+            "# Demo v0.3.0\n\n"
+            "Read the [guide](../guide.md#safety), the [list](../../CHANGELOG.md \"all\"),\n"
+            "the [folder](../) and [below](#known-problems). [Site](https://example.org/a).\n\n"
+            "```bash\necho \"[not a link](../guide.md)\"\n```\n",
+            encoding="utf-8",
+        )
+        result, target = self.release_text()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = target.read_text(encoding="utf-8")
+        base = "https://github.com/Owner/Name"
+        self.assertIn(f"[guide]({base}/blob/v0.3.0/docs/guide.md#safety)", text)
+        self.assertIn(f"[list]({base}/blob/v0.3.0/CHANGELOG.md \"all\")", text)
+        self.assertIn(f"[folder]({base}/tree/v0.3.0/docs)", text)
+        self.assertIn("[below](#known-problems)", text)
+        self.assertIn("[Site](https://example.org/a)", text)
+        self.assertIn('echo "[not a link](../guide.md)"', text)
+        self.assertEqual(text.count("](../"), 1, "only the one inside the code block")
+        # The notes in the repository keep their relative links.
+        self.assertIn("](../guide.md#safety)", self.notes.read_text(encoding="utf-8"))
+
+    def test_release_text_is_not_written_for_draft_notes(self):
+        self.notes.write_text("# Demo v0.3.0\n\nTo be confirmed.\n", encoding="utf-8")
+        result, target = self.release_text()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is still a draft", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_release_text_needs_a_repository_name(self):
+        target = self.root.parent / "notes.md"
+        result = self.run_script("release-text", "--version", "0.3.0",
+                                 "--repository", "https://example.org/x", "--out", str(target))
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(target.exists())
+
+    def tags(self, version, marked="false", published=""):
+        result = self.run_script("image-tags", "--version", version, "--image", "r.example/demo",
+                                 "--marked-prerelease", marked, "--published", published)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout.split()
+
+    def test_image_tags_of_the_newest_release(self):
+        self.assertEqual(
+            self.tags("0.3.0", published="v0.2.0\nv0.2.1\nv0.3.0"),
+            ["r.example/demo:0.3.0", "r.example/demo:0.3", "r.example/demo:latest"],
+        )
+        self.assertEqual(len(self.tags("0.3.0")), 3, "the first release of all")
+
+    def test_image_tags_of_a_prerelease_by_name(self):
+        self.assertEqual(self.tags("0.3.0-rc1", published="v0.2.1"), ["r.example/demo:0.3.0-rc1"])
+
+    def test_image_tags_of_a_release_marked_as_prerelease_by_hand(self):
+        self.assertEqual(self.tags("0.3.0", marked="true", published="v0.2.1"),
+                         ["r.example/demo:0.3.0"])
+
+    def test_image_tags_of_an_older_release_published_late(self):
+        # 0.2.2 is published after 0.3.0: its minor tag moves, latest does not.
+        self.assertEqual(self.tags("0.2.2", published="v0.2.1 v0.2.2 v0.3.0"),
+                         ["r.example/demo:0.2.2", "r.example/demo:0.2"])
+        # 0.2.1 is published again after 0.2.2 and 0.10.0: only its own tag.
+        self.assertEqual(self.tags("0.2.1", published="v0.2.2 v0.10.0 nightly"),
+                         ["r.example/demo:0.2.1"])
+        # 0.10.0 is newer than 0.9.0, though it sorts lower as text.
+        self.assertEqual(len(self.tags("0.10.0", published="v0.9.0 v0.10.0")), 3)
+
+    def test_image_tags_need_true_or_false(self):
+        result = self.run_script("image-tags", "--version", "0.3.0", "--image", "i",
+                                 "--marked-prerelease", "", "--published", "")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+
 
 class RepositoryListTests(unittest.TestCase):
     """The real list must load, and its kernels must exist in the workspace."""

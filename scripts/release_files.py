@@ -9,12 +9,26 @@ Spec: release-process. The list is `ci/release-files.toml`.
     release_files.py containers
         Print the container image and its platforms as JSON.
 
-    release_files.py test-result --name NAME --commit SHA [--log FILE]
-        Write a test result file. Call it only after the tests have passed.
+    release_files.py test-result --name NAME --commit SHA --log FILE
+        Read the log of `scripts/test_matrix.py` and write a test result
+        file, but only if the log shows at least one group that passed and
+        no group that failed.
 
     release_files.py notes --version V
         Check on your own machine, before a rehearsal, that Cargo.toml has
-        version V and that the notes for V exist and are no draft.
+        version V and that the notes for V exist, are no draft and have no
+        link that leads nowhere.
+
+    release_files.py release-text --version V --repository OWNER/NAME --out FILE
+        Write the notes as the text of the release page: a link to a file of
+        the repository becomes a full link to that file at the tag vV. A
+        relative link does not work on the release page.
+
+    release_files.py image-tags --version V --image IMAGE
+            --marked-prerelease true|false --published "v0.2.0 v0.2.1 ..."
+        Print the tags under which the container image of V is pushed.
+        `latest` and the minor tag move only for a full release that is not
+        older than the releases published so far.
 
     release_files.py assemble --version V --commit SHA --artifacts DIR --out DIR
         Check the version, the notes, every listed file and every test
@@ -44,9 +58,18 @@ CHECKSUM_FILE = "SHA256SUMS"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # Notes with this text are a draft: a figure or a statement still waits for
-# its record. Such notes must not become a release.
+# its record. Such notes must not become a release. The words may be split
+# over two lines, also inside a quote or between emphasis marks.
 OPEN_MARK = "to be confirmed"
+OPEN_MARK_PATTERN = re.compile(r"to[\s>*_]+be[\s>*_]+confirmed", re.IGNORECASE)
+DRAFT_BLOCK = re.compile(r"^[ \t]*>[ \t]*\*\*Draft\b", re.IGNORECASE | re.MULTILINE)
+# The target of a Markdown link: [text](target) or [text](target "title").
+LINK = re.compile(r"\]\(\s*<?([^)\s>]+)>?(\s+\"[^\"]*\")?\s*\)")
+SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+FENCE = re.compile(r"^\s*(```|~~~)")
+TEST_LINE = "[test-matrix]"
 KERNEL_KEYS = ("name", "target", "package", "rustflags")
 
 
@@ -113,6 +136,75 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
+def line_of(text, position):
+    return text.count("\n", 0, position) + 1
+
+
+def repository_path(root, notes_relative, target):
+    """Where a relative link of the notes leads: (path in the repository, anchor).
+
+    The path is None if the link leaves the repository or leads to nothing.
+    """
+    path_part, mark, anchor = target.partition("#")
+    folder = (root / notes_relative).parent
+    resolved = (folder / path_part).resolve()
+    if not resolved.is_relative_to(root) or not resolved.exists():
+        return None, mark + anchor
+    return resolved.relative_to(root).as_posix(), mark + anchor
+
+
+def rewrite_links(text, change):
+    """Call `change(target, line number)` for every relative link outside a
+    code block and put its answer in the link's place."""
+    lines = text.split("\n")
+    in_code = False
+    for index, line in enumerate(lines):
+        if FENCE.match(line):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+
+        def replace(match, number=index + 1):
+            target = match.group(1)
+            if target.startswith("#") or SCHEME.match(target) or target.startswith("//"):
+                return match.group(0)
+            return f"]({change(target, number)}{match.group(2) or ''})"
+
+        lines[index] = LINK.sub(replace, line)
+    return "\n".join(lines)
+
+
+def check_links(root, notes_relative, text):
+    """Return a problem for every relative link that leads nowhere."""
+    problems = []
+
+    def look(target, number):
+        path, _ = repository_path(root, notes_relative, target)
+        if path is None:
+            problems.append(
+                f"{notes_relative}, line {number}: the link {target} leads to no file "
+                "of the repository"
+            )
+        return target
+
+    rewrite_links(text, look)
+    return problems
+
+
+def release_text(root, release_list, version, repository, server="https://github.com"):
+    """The notes as the text of the release page, with full links at the tag."""
+    relative = release_list["notes"].format(version=version)
+    text = (root / relative).read_text(encoding="utf-8")
+
+    def full(target, _number):
+        path, anchor = repository_path(root, relative, target)
+        kind = "tree" if (root / path).is_dir() else "blob"
+        return f"{server}/{repository}/{kind}/v{version}/{path}{anchor}"
+
+    return rewrite_links(text, full)
+
+
 def check_notes(root, release_list, version):
     """Return the problems of the notes for this version."""
     relative = release_list["notes"].format(version=version)
@@ -128,11 +220,9 @@ def check_notes(root, release_list, version):
         problems.append(
             f"the first line of {relative} must be a heading with v{version}; it is: {first!r}"
         )
-    open_lines = [
-        number
-        for number, line in enumerate(text.splitlines(), start=1)
-        if OPEN_MARK in line.lower()
-    ]
+    open_lines = sorted(
+        {line_of(text, match.start()) for match in OPEN_MARK_PATTERN.finditer(text)}
+    )
     if open_lines:
         shown = ", ".join(str(number) for number in open_lines[:10])
         more = "" if len(open_lines) <= 10 else f" and {len(open_lines) - 10} more"
@@ -140,6 +230,13 @@ def check_notes(root, release_list, version):
             f"{relative} is still a draft: \"{OPEN_MARK}\" in {len(open_lines)} "
             f"line(s): {shown}{more}"
         )
+    block = DRAFT_BLOCK.search(text)
+    if block:
+        problems.append(
+            f"{relative} is still a draft: the block \"**Draft.**\" in line "
+            f"{line_of(text, block.start())} is still there"
+        )
+    problems.extend(check_links(root, relative, text))
     return problems
 
 
@@ -190,6 +287,83 @@ def notes(args):
         f"release-files: Cargo.toml has {args.version}, and "
         f"{release_list['notes'].format(version=args.version)} is there and no draft"
     )
+    return 0
+
+
+def write_release_text(args):
+    root = pathlib.Path(args.root).resolve()
+    release_list = load_list(root / args.list)
+    problems = check_version_and_notes(root, release_list, args.version)
+    if not REPOSITORY.match(args.repository):
+        problems.append(f"not a repository like owner/name: {args.repository!r}")
+    if problems:
+        print(f"release-files: {len(problems)} problem(s), nothing was written:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return 1
+    text = release_text(root, release_list, args.version, args.repository)
+    left = []
+    rewrite_links(text, lambda target, number: left.append((number, target)) or target)
+    if left:
+        print(f"release-files: relative links are left in the text: {left}")
+        return 1
+    target = pathlib.Path(args.out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    print(f"release-files: wrote {target}, links lead to {args.repository} at v{args.version}")
+    return 0
+
+
+def version_key(text):
+    """(major, minor, patch) of a full release like 0.3.0 or v0.3.0, else None."""
+    match = re.match(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$", text)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def image_tags(version, image, marked_prerelease, published):
+    """The tags for the image of `version`, and a reason for each tag left out.
+
+    `published` are the tags of the releases that are public and no
+    pre-release; the release that is being published may be among them.
+    """
+    tags = [f"{image}:{version}"]
+    own = version_key(version)
+    if own is None:
+        return tags, [f"{version} is a pre-release by its name: only its own tag"]
+    if marked_prerelease:
+        return tags, [f"the release v{version} is marked as a pre-release: only its own tag"]
+    others = [key for key in map(version_key, published) if key is not None]
+    reasons = []
+    newer_in_minor = [key for key in others if key[:2] == own[:2] and key > own]
+    if newer_in_minor:
+        newest = ".".join(str(part) for part in max(newer_in_minor))
+        reasons.append(f"{newest} is published and newer: the tag {own[0]}.{own[1]} stays")
+    else:
+        tags.append(f"{image}:{own[0]}.{own[1]}")
+    newer = [key for key in others if key > own]
+    if newer:
+        newest = ".".join(str(part) for part in max(newer))
+        reasons.append(f"{newest} is published and newer: the tag latest stays")
+    else:
+        tags.append(f"{image}:latest")
+    return tags, reasons
+
+
+def print_image_tags(args):
+    if not VERSION.match(args.version):
+        print(f"release-files: not a version like 0.3.0 or 0.3.0-rc1: {args.version!r}",
+              file=sys.stderr)
+        return 1
+    if args.marked_prerelease not in ("true", "false"):
+        print(f"release-files: --marked-prerelease must be true or false, "
+              f"not {args.marked_prerelease!r}", file=sys.stderr)
+        return 1
+    tags, reasons = image_tags(
+        args.version, args.image, args.marked_prerelease == "true", args.published.split()
+    )
+    for reason in reasons:
+        print(f"release-files: {reason}", file=sys.stderr)
+    print("\n".join(tags))
     return 0
 
 
@@ -255,16 +429,26 @@ def write_test_result(args):
     if not COMMIT.match(args.commit):
         print(f"release-files: not a full commit id: {args.commit!r}")
         return 1
-    lines = [f"commit: {args.commit}\n", "result: passed\n"]
-    if args.log:
-        log = pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")
-        summary = [line for line in log.splitlines() if line.startswith("[test-matrix]")]
-        if not summary:
-            print(f"release-files: {args.log} has no line of the test matrix; no result written")
-            return 1
-        lines.append("\n")
-        # A colon in these lines must not be read as a field of this file.
-        lines.extend(f"  {line.replace(':', ' -')}\n" for line in summary)
+    # The result is read from the log of scripts/test_matrix.py. Each group
+    # ends with one line: "OK — n tests executed", "FAIL ..." or "SKIPPED ...".
+    log = pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")
+    summary = [line for line in log.splitlines() if line.startswith(TEST_LINE)]
+    passed = [line for line in summary if re.search(r": OK — [1-9][0-9]* tests executed", line)]
+    failed = [line for line in summary if "FAIL" in line]
+    if failed:
+        print(f"release-files: {args.log} shows {len(failed)} failed line(s); no result written:")
+        for line in failed:
+            print(f"  {line}")
+        return 1
+    if not passed:
+        print(
+            f"release-files: {args.log} shows no test group that passed "
+            f"({len(summary)} line(s) of the test matrix); no result written"
+        )
+        return 1
+    lines = [f"commit: {args.commit}\n", "result: passed\n", f"groups passed: {len(passed)}\n", "\n"]
+    # A colon in these lines must not be read as a field of this file.
+    lines.extend(f"  {line.replace(':', ' -')}\n" for line in summary)
     target = pathlib.Path(args.out) / args.name
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("".join(lines), encoding="utf-8")
@@ -282,10 +466,19 @@ def main(argv=None):
     result = commands.add_parser("test-result")
     result.add_argument("--name", required=True)
     result.add_argument("--commit", required=True)
-    result.add_argument("--log")
+    result.add_argument("--log", required=True)
     result.add_argument("--out", default=".")
     only_notes = commands.add_parser("notes")
     only_notes.add_argument("--version", required=True)
+    text = commands.add_parser("release-text")
+    text.add_argument("--version", required=True)
+    text.add_argument("--repository", required=True)
+    text.add_argument("--out", required=True)
+    tags = commands.add_parser("image-tags")
+    tags.add_argument("--version", required=True)
+    tags.add_argument("--image", required=True)
+    tags.add_argument("--marked-prerelease", required=True)
+    tags.add_argument("--published", default="")
     collect = commands.add_parser("assemble")
     collect.add_argument("--version", required=True)
     collect.add_argument("--commit", required=True)
@@ -300,6 +493,10 @@ def main(argv=None):
             return notes(args)
         if args.command == "test-result":
             return write_test_result(args)
+        if args.command == "release-text":
+            return write_release_text(args)
+        if args.command == "image-tags":
+            return print_image_tags(args)
         release_list = load_list(pathlib.Path(args.root) / args.list)
     except ListError as error:
         print(f"release-files: {args.list}: {error}")
