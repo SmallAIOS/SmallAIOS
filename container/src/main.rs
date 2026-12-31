@@ -35,6 +35,7 @@ use std::time::Duration;
 use smallaios_bus::can::controller::{CanController, CanMode, MockCanController};
 use smallaios_bus::can::inference_adapter::{AdapterConfig, CanInferenceAdapter};
 use smallaios_ipc::dataflow_runner::{DataflowRunner, DataflowRunnerConfig};
+use smallaios_onnx_rt::model_verify::{self, ModelVerifyResult};
 use smallaios_onnx_rt::session::{self, Session, SessionConfig};
 
 fn main() {
@@ -138,7 +139,7 @@ fn main() {
     println!("{}", memory_budget_summary(&budget, available_ram));
     manager.set_memory_budget(budget, available_ram);
     let count = manager.load_directory();
-    println!("Loaded {} model(s)", count);
+    println!("Found {} model(s)", count);
 
     // Setup graceful shutdown via atomic flag.
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -176,20 +177,11 @@ fn main() {
         }
     };
 
-    // Inference — use the real executor-backed handler if any session
-    // loaded, otherwise fall back to the metadata-only handler that
-    // still reports 404 / 400 for missing or malformed requests.
-    if !http_sessions.is_empty() {
-        let sessions = Arc::clone(&http_sessions);
-        http.route_fn("POST", "/v1/inference", move |req| {
-            handlers::handle_inference_exec(req, &sessions)
-        });
-    } else {
-        let mgr = Arc::clone(&manager);
-        http.route_fn("POST", "/v1/inference", move |req| {
-            handlers::handle_inference(req, &mgr)
-        });
-    }
+    // Inference. A model without a session gets a 404.
+    let sessions = Arc::clone(&http_sessions);
+    http.route_fn("POST", "/v1/inference", move |req| {
+        handlers::handle_inference_exec(req, &sessions)
+    });
 
     // Chat endpoints — OpenAI and Anthropic formats over the same
     // generation path. Registered even with no chat-capable model so
@@ -269,6 +261,7 @@ fn load_sessions(
                     #[cfg(feature = "cuda")]
                     cuda_runtime,
                 ) {
+                    info.record_outcome(Ok(()));
                     sessions.insert(info.name.clone(), sess);
                 }
             }
@@ -290,6 +283,7 @@ fn load_sessions(
                                     info.name,
                                     info.verification()
                                 );
+                                info.record_outcome(Ok(()));
                                 sessions.insert(info.name.clone(), sess);
                             }
                             Err(e) => {
@@ -444,12 +438,16 @@ fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api:
                 model.tokenizer.vocab_size(),
                 info.verification()
             );
+            info.record_outcome(Ok(()));
             registry.insert(info.name.clone(), model);
         }
-        Err(reason) => eprintln!(
-            "  load_chat_registry: skipping safetensors model '{}': {}",
-            info.name, reason
-        ),
+        Err(reason) => {
+            eprintln!(
+                "  load_chat_registry: skipping safetensors model '{}': {}",
+                info.name, reason
+            );
+            info.record_outcome(Err(reason.to_string()));
+        }
     }
     #[cfg(not(feature = "safetensors"))]
     {
@@ -459,6 +457,7 @@ fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api:
              build lacks the `safetensors` feature — skipping.",
             info.name
         );
+        info.record_outcome(Err("this build cannot load safetensors models".into()));
     }
 }
 
@@ -473,6 +472,7 @@ fn load_onnx_session(
         Ok(b) => b,
         Err(e) => {
             eprintln!("  load_sessions: failed to read {}: {}", info.file_path, e);
+            info.record_outcome(Err(format!("failed to read the file: {e}")));
             return None;
         }
     };
@@ -482,7 +482,11 @@ fn load_onnx_session(
             loaded.model
         }
         Err(e) => {
-            eprintln!("  load_sessions: failed to parse {}: {}", info.name, e);
+            eprintln!("  load_sessions: failed to load {}: {}", info.name, e);
+            if model_verify::has_signature_trailer(&bytes) {
+                info.record_verification(ModelVerifyResult::Uncheckable);
+            }
+            info.record_outcome(Err(e.to_string()));
             return None;
         }
     };
@@ -509,6 +513,7 @@ fn load_onnx_session(
         }
         Err(e) => {
             eprintln!("  load_sessions: failed to initialize {}: {}", info.name, e);
+            info.record_outcome(Err(e.to_string()));
             None
         }
     }
@@ -953,11 +958,6 @@ mod tests {
         );
     }
 
-    /// §11 integration: when the model_dir contains a safetensors
-    /// directory but the container was built without the `cuda`
-    /// feature (or CUDA init failed), that model must be skipped with
-    /// a clear log line. Other models in the same directory should
-    /// still load. Runs under default and `safetensors` features.
     #[test]
     fn load_sessions_refuses_a_signature_nobody_can_check() {
         let (_, dir) = make_temp_model_manager();
@@ -976,9 +976,42 @@ mod tests {
         for name in ["relu", "signed"] {
             let info = mgr.get_model(name).unwrap();
             assert!(!info.verification().is_verified());
+            assert_eq!(info.outcome().is_ok(), name == "relu");
         }
     }
 
+    #[test]
+    fn a_directory_with_only_a_signed_model_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = minimal_relu_onnx_bytes().to_vec();
+        signed.extend_from_slice(b"SAIOSMDL");
+        std::fs::write(dir.path().join("signed.onnx"), &signed).unwrap();
+        let mut mgr = model_manager::ModelManager::new(dir.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 1);
+        let sessions = load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        );
+        load_chat_registry(&mgr, &Arc::new(sessions));
+
+        assert_eq!(handlers::handle_ready(&mgr).status, 503);
+        let listed = handlers::handle_list_models(&mgr).body;
+        let listed = json::JsonValue::parse(std::str::from_utf8(&listed).unwrap()).unwrap();
+        let model = &listed.as_array().unwrap()[0];
+        assert_eq!(model.get("loaded").unwrap().as_bool(), Some(false));
+        assert_eq!(model.get("verified").unwrap().as_bool(), Some(false));
+        for field in ["error", "verification"] {
+            let text = model.get(field).unwrap().as_str().unwrap();
+            assert!(text.contains("signature"), "{field}: {text}");
+        }
+    }
+
+    /// §11 integration: when the model_dir contains a safetensors
+    /// directory but the container was built without the `cuda`
+    /// feature (or CUDA init failed), that model must be skipped with
+    /// a clear log line. Other models in the same directory should
+    /// still load. Runs under default and `safetensors` features.
     #[test]
     fn load_sessions_skips_safetensors_without_cuda() {
         let root = tempfile::tempdir().expect("tempdir");

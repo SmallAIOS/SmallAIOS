@@ -152,7 +152,12 @@ impl BootSequence {
     ///
     /// Returns the [`BootStatus`] of the newly entered phase, or
     /// [`ContainerError::AlreadyReady`] if the sequence is already complete.
+    /// The first step checks the configuration and stays where it is if that
+    /// asks for something this build cannot do.
     pub fn advance(&mut self) -> Result<BootStatus, ContainerError> {
+        if self.current_phase == BootPhase::ConfigLoaded {
+            self.config.validate()?;
+        }
         let next = self
             .current_phase
             .next()
@@ -207,7 +212,7 @@ impl BootSequence {
 
     /// Run phase-specific initialization for the formal gate subsystem.
     ///
-    /// - **SecurityReady**: Load default policy, attempt external blob, initialize gate.
+    /// - **SecurityReady**: Load default policy, initialize gate.
     /// - **ModelsLoaded**: Validate loaded model hashes against the active policy whitelist.
     #[cfg(feature = "formal-gate")]
     fn run_phase_init(&mut self, phase: &BootPhase) -> Result<(), ContainerError> {
@@ -220,10 +225,9 @@ impl BootSequence {
 
     /// Load the security policy and initialise the SecurityGate.
     ///
-    /// 1. Load the compiled-in default policy.
-    /// 2. If an external policy blob address is configured, attempt to load
-    ///    and verify it; if valid, swap in the external policy.
-    /// 3. Initialise the SecurityGate with the policy's global mode.
+    /// 1. Load the compiled-in default policy. (An external policy is refused
+    ///    before, by [`ContainerConfig::validate`].)
+    /// 2. Initialise the SecurityGate with the policy's global mode.
     #[cfg(feature = "formal-gate")]
     fn init_security_policy(&mut self) -> Result<(), ContainerError> {
         if !self.config.formal_gate_enabled {
@@ -233,19 +237,7 @@ impl BootSequence {
         // Step 1: Load default policy
         let policy = SecurityPolicy::default_policy();
 
-        // Step 2: Check for external policy blob
-        if self.config.policy_blob_address != 0 {
-            // In a real implementation, we'd read from the blob address.
-            // For now, this is a placeholder — the blob would be at a
-            // memory-mapped address provided by the bootloader/hypervisor.
-            // The integration test exercises this path by calling
-            // load_external_policy() directly.
-            self.errors.push(String::from(
-                "external policy blob configured but memory-mapped loading not yet implemented",
-            ));
-        }
-
-        // Step 3: Initialise the SecurityGate
+        // Step 2: Initialise the SecurityGate
         let mut gate = SecurityGate::new(policy.global_mode);
 
         // Apply per-boundary modes from the policy

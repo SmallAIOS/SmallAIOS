@@ -41,15 +41,20 @@ pub struct ModelInfo {
     /// Size in bytes of the ONNX file, or the sum of all safetensors
     /// shards' sizes for safetensors directories.
     pub file_size: u64,
-    /// Whether the model was successfully discovered and validated.
+    /// Whether the scan of the model directory accepted the file, so that a
+    /// loader may try it. It does not mean that the model can be used; see
+    /// [`ModelInfo::outcome`].
     pub loaded: bool,
-    /// Error message if loading/validation failed.
+    /// Why the scan did not accept the file.
     pub error: Option<String>,
     /// On-disk format of the model.
     pub kind: ModelKind,
     /// Result of the signature check, set once when the model is loaded.
     /// Read it with [`ModelInfo::verification`].
     checked: OnceLock<ModelVerifyResult>,
+    /// Whether an endpoint can use the model, or why not. Set once by the
+    /// loaders at start-up.
+    outcome: OnceLock<Result<(), String>>,
 }
 
 impl ModelInfo {
@@ -65,6 +70,21 @@ impl ModelInfo {
     /// Record the result of the signature check. The first one stays.
     pub fn record_verification(&self, result: ModelVerifyResult) {
         let _ = self.checked.set(result);
+    }
+
+    /// `Ok` if an endpoint can use the model, else the reason. A model that no
+    /// loader has reported on yet cannot be used.
+    pub fn outcome(&self) -> Result<(), &str> {
+        match self.outcome.get() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(reason)) => Err(reason),
+            None => Err(self.error.as_deref().unwrap_or("no loader took the model")),
+        }
+    }
+
+    /// Record what [`ModelInfo::outcome`] returns. The first result stays.
+    pub fn record_outcome(&self, result: Result<(), String>) {
+        let _ = self.outcome.set(result);
     }
 }
 
@@ -242,19 +262,24 @@ impl ModelManager {
         self.model_count()
     }
 
-    /// Look up a successfully-loaded model by name.
+    /// Look up a model that the scan accepted.
     pub fn get_model(&self, name: &str) -> Option<&ModelInfo> {
         self.models.get(name).filter(|m| m.loaded)
     }
 
-    /// Return all successfully-loaded models.
+    /// Return all models that the scan accepted.
     pub fn list_models(&self) -> Vec<&ModelInfo> {
         self.models.values().filter(|m| m.loaded).collect()
     }
 
-    /// Count of successfully-loaded models.
+    /// Count of the models that the scan accepted.
     pub fn model_count(&self) -> usize {
         self.models.values().filter(|m| m.loaded).count()
+    }
+
+    /// Whether an endpoint can use at least one model.
+    pub fn any_usable(&self) -> bool {
+        self.models.values().any(|m| m.outcome().is_ok())
     }
 
     /// Every model found by the directory scan, rejected ones included.
@@ -345,6 +370,7 @@ fn build_onnx_model_info(entry: &fs::DirEntry) -> Option<ModelInfo> {
         error,
         kind: ModelKind::Onnx,
         checked: OnceLock::new(),
+        outcome: OnceLock::new(),
     })
 }
 
@@ -377,6 +403,7 @@ fn build_safetensors_model_info(entry: &fs::DirEntry) -> Option<ModelInfo> {
         error,
         kind: ModelKind::Safetensors,
         checked: OnceLock::new(),
+        outcome: OnceLock::new(),
     })
 }
 

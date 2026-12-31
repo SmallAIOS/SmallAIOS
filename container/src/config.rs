@@ -276,7 +276,8 @@ pub struct ContainerConfig {
     pub memory_budget: MemoryBudget,
     /// Number of worker tasks.
     pub num_workers: u32,
-    /// Address of an external policy blob (0 = no external blob).
+    /// Address of an external policy blob (0 = no external blob). Loading one
+    /// is not supported, so [`Self::validate`] refuses any other value.
     #[cfg(feature = "formal-gate")]
     pub policy_blob_address: u64,
     /// ML-DSA-65 public key for policy signature verification (32 bytes).
@@ -347,6 +348,12 @@ impl ContainerConfig {
         if self.network.enable_tls {
             return Err(ContainerError::InvalidConfig(String::from(
                 "enable_tls: TLS is not available in this build",
+            )));
+        }
+        #[cfg(feature = "formal-gate")]
+        if self.policy_blob_address != 0 {
+            return Err(ContainerError::InvalidConfig(String::from(
+                "policy_blob_address: loading a policy file is not supported in this build",
             )));
         }
         if self.inference.max_models == 0 {

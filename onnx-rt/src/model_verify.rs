@@ -38,6 +38,9 @@ pub enum ModelVerifyResult {
     Tampered,
     /// Model signature is present but key is untrusted.
     UntrustedKey,
+    /// The model carries signature data that this build cannot check. Such a
+    /// model is refused; callers use this value to say so.
+    Uncheckable,
     /// Verification was skipped (policy = Disabled).
     Skipped,
     /// Nothing looked for a signature: the build lacks `verified-boot`, or
@@ -59,6 +62,7 @@ impl fmt::Display for ModelVerifyResult {
             Self::Unsigned => "not verified: the model has no signature",
             Self::Tampered => "not verified: the signature does not match",
             Self::UntrustedKey => "not verified: signed with an untrusted key",
+            Self::Uncheckable => "not verified: refused, its signature cannot be checked",
             Self::Skipped => "not verified: the check is switched off",
             Self::NotChecked => "not verified: no signature check was made",
         })
