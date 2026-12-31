@@ -80,8 +80,8 @@ QUERY = bf16(*range(300, 324))                 # 8 x 3: two heads of 4 rows
 SOURCE = [
     ("model.embed.weight", "BF16", [4, 3], EMBED),
     ("model.norm.weight", "BF16", [3], NORM),
-    ("model.mlp.input.weight", "BF16", [4, 3], MERGED),
-    ("model.attn.q.weight", "BF16", [8, 3], QUERY),
+    ("model.layers.0.mlp.input.weight", "BF16", [4, 3], MERGED),
+    ("model.layers.0.attn.q.weight", "BF16", [8, 3], QUERY),
 ]
 CONVERTED = [
     ("token_embd.weight", BF16, [3, 4], EMBED),
@@ -185,8 +185,8 @@ class Compare(unittest.TestCase):
                 "rows interleaved in blocks of 4": 1})
             self.assertEqual(result[side]["not_traced"], [])
             self.assertEqual(result[side]["safetensors_not_used"], [])
-        self.assertEqual(result["tensors"]["blk.0.ffn_up.weight"]["safetensors"], "model.mlp.input.weight")
-        self.assertEqual(result["tensors"]["blk.0.attn_q.weight"]["safetensors"], "model.attn.q.weight")
+        self.assertEqual(result["tensors"]["blk.0.ffn_up.weight"]["safetensors"], "model.layers.0.mlp.input.weight")
+        self.assertEqual(result["tensors"]["blk.0.attn_q.weight"]["safetensors"], "model.layers.0.attn.q.weight")
         self.assertEqual(result["safetensors"]["tensors"], 4)
 
     def test_both_files_wrong_in_the_same_way(self):
@@ -228,14 +228,14 @@ class Compare(unittest.TestCase):
         status, printed, result = self.run_script(both, both, safetensors(SOURCE))
         self.assertEqual(status, 1)
         self.assertEqual(result["traced_ours"]["safetensors_not_used"],
-                         ["model.mlp.input.weight (only its first half is used)"])
+                         ["model.layers.0.mlp.input.weight (only its first half is used)"])
         both = gguf(CONVERTED[1:])
         status, _, result = self.run_script(both, both, safetensors(SOURCE))
         self.assertEqual(status, 1)
         self.assertEqual(result["traced_ours"]["safetensors_not_used"], ["model.embed.weight"])
 
     def test_two_tensors_with_the_same_bytes(self):
-        source = SOURCE + [("model.norm2.weight", "BF16", [3], NORM)]
+        source = SOURCE + [("model.layers.0.norm.weight", "BF16", [3], NORM)]
         both = gguf(CONVERTED + [("blk.0.attn_norm.weight", F32, [3], widened(NORM))])
         status, printed, result = self.run_script(both, both, safetensors(source))
         self.assertEqual(status, 0, printed)
@@ -244,6 +244,84 @@ class Compare(unittest.TestCase):
         status, _, result = self.run_script(gguf(CONVERTED), gguf(CONVERTED), safetensors(source))
         self.assertEqual(status, 1)
         self.assertEqual(len(result["traced_ours"]["safetensors_not_used"]), 1)
+
+    def layers(self, count):
+        """A made-up model of `count` layers: (safetensors tensors, GGUF tensors)."""
+        source, converted = list(SOURCE[:2]), list(CONVERTED[:2])
+        for layer in range(count):
+            query = bf16(*range(1000 * (layer + 1), 1000 * (layer + 1) + 24))
+            value = bf16(*range(1000 * (layer + 1) + 500, 1000 * (layer + 1) + 524))
+            source += [(f"model.layers.{layer}.attn.q.weight", "BF16", [8, 3], query),
+                       (f"model.layers.{layer}.attn.v.weight", "BF16", [8, 3], value),
+                       (f"model.layers.{layer}.norm.weight", "BF16", [3], NORM)]
+            converted += [(f"blk.{layer}.attn_q.weight", BF16, [3, 8], rows_interleaved(query, 8, 4)),
+                          (f"blk.{layer}.attn_v.weight", BF16, [3, 8], value),
+                          (f"blk.{layer}.attn_norm.weight", F32, [3], widened(NORM))]
+        return source, converted
+
+    def raw_of(self, tensors, name):
+        return next(entry[3] for entry in tensors if entry[0] == name)
+
+    def test_layers_are_traced_alike_and_by_their_number(self):
+        # The norm vectors of all layers, and the last norm, have the same bytes.
+        source, converted = self.layers(3)
+        both = gguf(converted[::-1])
+        status, printed, result = self.run_script(both, both, safetensors(source))
+        self.assertEqual(status, 0, printed)
+        traced = result["traced_theirs"]
+        self.assertEqual(traced["traced_unlike_other_layers"], [])
+        self.assertEqual(traced["name_patterns"], [
+            {"gguf": "blk.N.attn_norm.weight", "safetensors": "model.layers.N.norm.weight",
+             "part": "whole, widened", "tensors": 3},
+            {"gguf": "blk.N.attn_q.weight", "safetensors": "model.layers.N.attn.q.weight",
+             "part": "rows interleaved in blocks of 4", "tensors": 3},
+            {"gguf": "blk.N.attn_v.weight", "safetensors": "model.layers.N.attn.v.weight",
+             "part": "whole", "tensors": 3},
+            {"gguf": "output_norm.weight", "safetensors": "model.norm.weight",
+             "part": "whole, widened", "tensors": 1},
+            {"gguf": "token_embd.weight", "safetensors": "model.embed.weight", "part": "whole", "tensors": 1}])
+        self.assertIn("  3 blk.N.attn_q.weight <- model.layers.N.attn.q.weight, rows interleaved in blocks of 4",
+                      printed)
+
+    def test_matrix_of_another_layer_fails_in_both_files(self):
+        # Every byte of the safetensors file is there, under the wrong name.
+        source, converted = self.layers(3)
+        one, two = (self.raw_of(converted, f"blk.{layer}.attn_q.weight") for layer in (1, 2))
+        both = gguf(changed(changed(converted, "blk.1.attn_q.weight", raw=two), "blk.2.attn_q.weight", raw=one))
+        status, printed, result = self.run_script(both, both, safetensors(source))
+        self.assertEqual(status, 1, printed)
+        self.assertEqual(result["tensors_equal"], 11)
+        self.assertEqual(result["traced_ours"]["not_traced"], [])
+        self.assertEqual(result["traced_ours"]["safetensors_not_used"], [])
+        self.assertEqual(result["traced_ours"]["traced_unlike_other_layers"], [
+            "blk.1.attn_q.weight holds the bytes of model.layers.2.attn.q.weight: another layer",
+            "blk.2.attn_q.weight holds the bytes of model.layers.1.attn.q.weight: another layer"])
+        self.assertIn("RESULT: NOT the same weights", printed)
+
+    def test_one_matrix_in_the_original_row_order_fails_in_both_files(self):
+        source, converted = self.layers(3)
+        query = self.raw_of(source, "model.layers.1.attn.q.weight")
+        both = gguf(changed(converted, "blk.1.attn_q.weight", raw=query))
+        status, printed, result = self.run_script(both, both, safetensors(source))
+        self.assertEqual(status, 1, printed)
+        self.assertEqual(result["traced_ours"]["not_traced"], [])
+        self.assertEqual(result["traced_ours"]["traced_unlike_other_layers"], [
+            "blk.1.attn_q.weight is traced to model.layers.N.attn.q.weight, whole: "
+            "unlike 2 other(s) named blk.N.attn_q.weight"])
+        # Query and value matrix of one layer under each other's name, each in the other's form.
+        value = self.raw_of(source, "model.layers.1.attn.v.weight")
+        both = gguf(changed(changed(converted, "blk.1.attn_q.weight", raw=value),
+                            "blk.1.attn_v.weight", raw=rows_interleaved(query, 8, 4)))
+        status, printed, result = self.run_script(both, both, safetensors(source))
+        self.assertEqual(status, 1, printed)
+        self.assertEqual(len(result["traced_ours"]["traced_unlike_other_layers"]), 2)
+        # With two layers nobody knows which of the two is right: both are named.
+        source, converted = self.layers(2)
+        query = self.raw_of(source, "model.layers.1.attn.q.weight")
+        both = gguf(changed(converted, "blk.1.attn_q.weight", raw=query))
+        status, printed, result = self.run_script(both, both, safetensors(source))
+        self.assertEqual(status, 1, printed)
+        self.assertEqual(len(result["traced_ours"]["traced_unlike_other_layers"]), 2)
 
     def test_files_that_cannot_be_read(self):
         good = gguf(CONVERTED)

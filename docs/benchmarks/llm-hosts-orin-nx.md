@@ -13,9 +13,9 @@ bent to fit a result later. Tables follow when the runs are made (tasks 2.6 and
 One thing must be said at once. **A trial of llama.cpp ran on the board before
 this page was written.** It does not count, and its figures are in a section
 of their own below. In it llama.cpp on the GPU was faster than SmallAIOS: about
-twice as fast with the answer and about 66 times with the prompt, at clocks
-that were not equal. Nobody should read the expectations below as written in
-ignorance of that.
+twice as fast with the answer and about 66 times with the prompt. That is not
+at equal clocks, and it is provisional: it rests on 7 answer steps. Nobody
+should read the expectations below as written in ignorance of that.
 
 ## What is compared
 
@@ -48,6 +48,7 @@ pinned revision and compared (task 2.1, on the PC, 2026-12-31):
 | The same without the model card | 6 descriptive header keys are missing (licence, tags, base model); all tensors equal |
 | Tensors compared by name, data type, shape and SHA-256 of the bytes | 254 of 254 equal; none differs; none without a partner on either side |
 | Tensors of the GGUF file traced to the safetensors file by their bytes, without a table of names | 254 of 254, and they use all 226 safetensors tensors |
+| The trace checked against itself: same layer number on both sides, and the same pairing of names in all 28 layers | no exception |
 
 The GGUF file has 28 tensors more than the safetensors file because the
 converter cuts one matrix of each of the 28 layers in two. In detail, the 254
@@ -55,8 +56,39 @@ tensors are: 85 with the bytes of a safetensors tensor as they are; 56 halves
 of the 28 cut matrices; 57 vectors stored as 32-bit floats whose values are
 the bfloat16 values unchanged; and 56 query and key matrices whose rows the
 converter puts in another order, in blocks of 64 rows, because llama.cpp pairs
-neighbouring rows for the rotary position code. The check accepts that one
-order and no other.
+neighbouring rows for the rotary position code. 64 rows are one attention head
+(1024 rows, 16 heads). The check accepts that one kind of order and no other;
+it finds the block size itself and reports it.
+
+The names pair like this in every layer (N is the layer number):
+
+| GGUF tensor | Safetensors tensor | Form | Count |
+|---|---|---|---|
+| `blk.N.attn_q.weight` | `model.layers.N.self_attn.q_proj.weight` | rows in blocks of 64 | 28 |
+| `blk.N.attn_k.weight` | `model.layers.N.self_attn.k_proj.weight` | rows in blocks of 64 | 28 |
+| `blk.N.attn_v.weight` | `model.layers.N.self_attn.v_proj.weight` | as it is | 28 |
+| `blk.N.attn_output.weight` | `model.layers.N.self_attn.o_proj.weight` | as it is | 28 |
+| `blk.N.attn_norm.weight` | `model.layers.N.input_layernorm.weight` | as 32-bit floats | 28 |
+| `blk.N.ffn_gate.weight` | `model.layers.N.shared_mlp.input_linear.weight` | first half | 28 |
+| `blk.N.ffn_up.weight` | `model.layers.N.shared_mlp.input_linear.weight` | second half | 28 |
+| `blk.N.ffn_down.weight` | `model.layers.N.shared_mlp.output_linear.weight` | as it is | 28 |
+| `blk.N.ffn_norm.weight` | `model.layers.N.post_attention_layernorm.weight` | as 32-bit floats | 28 |
+| `output_norm.weight` | `model.norm.weight` | as 32-bit floats | 1 |
+| `token_embd.weight` | `model.embed_tokens.weight` | as it is | 1 |
+
+**What these checks show, and what they do not.** The comparison by name shows
+that IBM's file and our conversion hold the same tensors. The trace shows that
+no weight of the pinned revision was changed, left out or made up. Bytes alone
+cannot show that every weight stands under the right name and in the right
+form; the check of the trace against itself catches a fault in one layer, but
+a fault made alike in all 28 layers of both files would pass. That the names
+and forms as a whole are what llama.cpp expects rests on the converter, which
+is llama.cpp's own at the pinned version, and on the table above, which a
+reader can check. A review made the conversion a second time on the same day
+and got the same file; it also changed copies of the file on purpose (one bit
+in a tensor, two rows exchanged, a matrix left in its original row order, two
+layers' matrices under each other's name, a data type, a shape, a name), and
+the script ended with an error each time.
 
 **So IBM's file is used**, and our own conversion is not needed. Had one tensor
 differed, our own file would have been used instead; `gguf_compare.py` ends
@@ -65,7 +97,9 @@ with an error in that case.
 The comparison is `bench/scripts/gguf_compare.py`, its result
 `docs/benchmarks/data/llm-hosts-orin-nx/weights/gguf-compare.json`. The
 converter ran with the versions its requirements file names (torch 2.6.0,
-numpy 1.26.4, transformers 4.57.6). To repeat it:
+numpy 1.26.4, transformers 4.57.6) and with the `gguf` module of the same
+source tree. To repeat it, put the files of the pinned revision in a directory
+`granite-4.0-350m`, the model card `README.md` among them, and run:
 
 ```bash
 python3 convert_hf_to_gguf.py granite-4.0-350m --outtype bf16 --outfile own.gguf
@@ -248,12 +282,14 @@ yet):
 | Weight matrices on the GPU, the rest on one core | 10.66 | 8.49 |
 | CPU alone, one core | 12.39 | 6.08 |
 
-Its GPU ran at 306 MHz, its memory at 665.6 MHz when looked at.
+Its GPU ran at 306 MHz. Its memory was at 204 MHz after the first token and
+at 665.6 MHz after the answer; the power controller chose both.
 
 Set side by side, llama.cpp's answer rate in the trial is about 2.1 times ours
-on the GPU path, and its prompt rate about 66 times. Both sides are single
-occasions, the clocks were not equal, and the answer has 7 steps. That is
-enough to say which way it points, and not enough for a figure to quote.
+on the GPU path, and its prompt rate about 66 times. **Not at equal clocks, and
+provisional:** both sides are single occasions, Linux ran the GPU at twice our
+clock with half the units, and the answer has 7 steps. That is enough to say
+which way it points, and not enough for a figure to quote.
 
 ## What is not comparable
 
@@ -323,7 +359,10 @@ The script checks size and SHA-256 of image and files again before each start,
 and starts nothing if one is not the pinned one.
 
 The mode numbers are those of this board's `/etc/nvpmodel.conf`: 0 MAXN, 1 10W,
-2 15W, 3 25W. `nvpmodel -q` shows the mode in use; note it before any change.
+2 15W, 3 25W, with 2 as its default. They were read from a copy of that file
+taken at the first look on 2026-12-31. The copy is not in the repository yet;
+it comes with the report of task 2.4. `nvpmodel -q` shows the mode in use; note
+it before any change.
 
 **No `apt upgrade`, and no upgrade of L4T.** It could replace the boot firmware
 that SmallAIOS starts from. `jetson_clocks` is not used: Linux's own control of

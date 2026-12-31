@@ -34,7 +34,76 @@
    "whole, widened": 57
   },
   "not_traced": [],
-  "safetensors_not_used": []
+  "safetensors_not_used": [],
+  "name_patterns": [
+   {
+    "gguf": "blk.N.attn_k.weight",
+    "safetensors": "model.layers.N.self_attn.k_proj.weight",
+    "part": "rows interleaved in blocks of 64",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_norm.weight",
+    "safetensors": "model.layers.N.input_layernorm.weight",
+    "part": "whole, widened",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_output.weight",
+    "safetensors": "model.layers.N.self_attn.o_proj.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_q.weight",
+    "safetensors": "model.layers.N.self_attn.q_proj.weight",
+    "part": "rows interleaved in blocks of 64",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_v.weight",
+    "safetensors": "model.layers.N.self_attn.v_proj.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_down.weight",
+    "safetensors": "model.layers.N.shared_mlp.output_linear.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_gate.weight",
+    "safetensors": "model.layers.N.shared_mlp.input_linear.weight",
+    "part": "first half",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_norm.weight",
+    "safetensors": "model.layers.N.post_attention_layernorm.weight",
+    "part": "whole, widened",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_up.weight",
+    "safetensors": "model.layers.N.shared_mlp.input_linear.weight",
+    "part": "second half",
+    "tensors": 28
+   },
+   {
+    "gguf": "output_norm.weight",
+    "safetensors": "model.norm.weight",
+    "part": "whole, widened",
+    "tensors": 1
+   },
+   {
+    "gguf": "token_embd.weight",
+    "safetensors": "model.embed_tokens.weight",
+    "part": "whole",
+    "tensors": 1
+   }
+  ],
+  "traced_unlike_other_layers": []
  },
  "traced_theirs": {
   "tensors_traced": 254,
@@ -46,7 +115,76 @@
    "whole, widened": 57
   },
   "not_traced": [],
-  "safetensors_not_used": []
+  "safetensors_not_used": [],
+  "name_patterns": [
+   {
+    "gguf": "blk.N.attn_k.weight",
+    "safetensors": "model.layers.N.self_attn.k_proj.weight",
+    "part": "rows interleaved in blocks of 64",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_norm.weight",
+    "safetensors": "model.layers.N.input_layernorm.weight",
+    "part": "whole, widened",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_output.weight",
+    "safetensors": "model.layers.N.self_attn.o_proj.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_q.weight",
+    "safetensors": "model.layers.N.self_attn.q_proj.weight",
+    "part": "rows interleaved in blocks of 64",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.attn_v.weight",
+    "safetensors": "model.layers.N.self_attn.v_proj.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_down.weight",
+    "safetensors": "model.layers.N.shared_mlp.output_linear.weight",
+    "part": "whole",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_gate.weight",
+    "safetensors": "model.layers.N.shared_mlp.input_linear.weight",
+    "part": "first half",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_norm.weight",
+    "safetensors": "model.layers.N.post_attention_layernorm.weight",
+    "part": "whole, widened",
+    "tensors": 28
+   },
+   {
+    "gguf": "blk.N.ffn_up.weight",
+    "safetensors": "model.layers.N.shared_mlp.input_linear.weight",
+    "part": "second half",
+    "tensors": 28
+   },
+   {
+    "gguf": "output_norm.weight",
+    "safetensors": "model.norm.weight",
+    "part": "whole, widened",
+    "tensors": 1
+   },
+   {
+    "gguf": "token_embd.weight",
+    "safetensors": "model.embed_tokens.weight",
+    "part": "whole",
+    "tensors": 1
+   }
+  ],
+  "traced_unlike_other_layers": []
  },
  "tensors": {
   "token_embd.weight": {

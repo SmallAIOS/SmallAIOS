@@ -17,9 +17,8 @@ file only is named. Keys of the header that differ are listed too; they are
 not tensors and do not decide the result.
 
 With --safetensors each tensor of both GGUF files is also traced to the
-safetensors file by its bytes alone, without a table of names, so this check
-does not rest on the converter being right. A GGUF tensor counts as traced
-when its bytes are
+safetensors file by its bytes alone, without a table of names. A GGUF tensor
+counts as traced when its bytes are
 
     whole      the bytes of one safetensors tensor,
     first half, second half
@@ -36,13 +35,26 @@ when its bytes are
                converter does this to the query and key matrices, because
                llama.cpp pairs neighbouring rows for the rotary position
                code where the original pairs row i with row i + N/2. No
-               other order is accepted.
+               other order is accepted. N is found, not given: it is in the
+               result and should be the rows of one attention head.
+
+What the trace shows: no weight was changed, left out or made up, in either
+GGUF file. What bytes alone cannot show is that each weight stands under the
+right name and in the right one of the forms above. For that the trace is
+checked against itself: a tensor and its source must carry the same layer
+number, and all tensors with the same name but for the layer number must have
+sources with the same name and the same form. So one layer that got another
+layer's matrix, or one matrix whose rows were left in the original order,
+fails. A fault that is the same in every layer of both GGUF files would pass:
+that the names and forms are right as a whole rests on OURS being the output
+of llama.cpp's own converter. The pairs of names are printed for reading.
 
 The result is printed, and written as JSON with --json. No path, host name or
 user name goes into it: files are named by their base name.
 
-Exit status: 0 all tensors equal (and traced, with --safetensors), 1 a tensor
-differs, has no partner or is not traced, 2 a file cannot be read.
+Exit status: 0 all tensors equal (and traced the same way in every layer,
+with --safetensors), 1 a tensor differs, has no partner, is not traced or is
+traced unlike its fellows in other layers, 2 a file cannot be read.
 
 Python 3.10, standard library only. Nothing is written but the --json file.
 """
@@ -52,6 +64,7 @@ import array
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 
@@ -335,6 +348,8 @@ def trace(path, gguf, safetensors, safetensors_path):
                 free = [s for s in sources.get((digest, length), []) if s not in used]
                 if not free:
                     continue
+                # And of those, first one of this tensor's own layer.
+                free.sort(key=lambda s: layer_pattern(s[0])[0] != layer_pattern(name)[0])
                 source, part = free[0]
                 dtype = safetensors[source]["dtype"]
                 if (how and dtype != "BF16") or (not how and dtype != tensor["dtype"]):
@@ -370,6 +385,46 @@ def trace(path, gguf, safetensors, safetensors_path):
             continue
         unused.append(name if not parts else f"{name} (only its {parts[0]} is used)")
     return rows, untraced, unused
+
+
+def layer_pattern(name):
+    """(layer number or None, the name with that number replaced by N)."""
+    found = re.search(r"[0-9]+", name)
+    if not found:
+        return None, name
+    return int(found.group()), name[:found.start()] + "N" + name[found.end():]
+
+
+def name_patterns(rows):
+    """Check the trace against itself; return (patterns, faults).
+
+    `rows` is trace's table. A pattern is a tensor's name without its layer
+    number, with the pattern of its source and the form it was found in.
+    Faults: a tensor whose source has another layer number, and a pattern of
+    GGUF names that has more than one source pattern or form.
+    """
+    patterns, faults = {}, []
+    for name, row in rows.items():
+        layer, pattern = layer_pattern(name)
+        source_layer, source_pattern = layer_pattern(row["safetensors"])
+        if layer != source_layer:
+            faults.append(f"{name} holds the bytes of {row['safetensors']}: another layer")
+        patterns.setdefault(pattern, {}).setdefault((source_pattern, row["part"]), []).append(name)
+    table = []
+    for pattern, found in sorted(patterns.items()):
+        usual = max(found.values(), key=len)
+        for (source_pattern, part), names in sorted(found.items()):
+            table.append({"gguf": pattern, "safetensors": source_pattern, "part": part,
+                          "tensors": len(names)})
+            if names is not usual:
+                for name in names:
+                    faults.append(f"{name} is traced to {source_pattern}, {part}: "
+                                  f"unlike {len(usual)} other(s) named {pattern}")
+        if len(found) > 1 and sum(len(names) == len(usual) for names in found.values()) > 1:
+            # No majority: name the rest too, none of them is known to be right.
+            for name in usual:
+                faults.append(f"{name} is traced unlike others named {pattern}")
+    return table, sorted(faults)
 
 
 def compare(ours, theirs):
@@ -427,16 +482,18 @@ def run(ours_path, theirs_path, safetensors_path=None):
             kinds = {}
             for row in rows.values():
                 kinds[row["part"]] = kinds.get(row["part"], 0) + 1
+            patterns, faults = name_patterns(rows)
             result[f"traced_{side}"] = {
                 "tensors_traced": len(rows), "by_kind": dict(sorted(kinds.items())),
                 "not_traced": untraced, "safetensors_not_used": unused,
+                "name_patterns": patterns, "traced_unlike_other_layers": faults,
             }
             if side == "theirs":
                 result["tensors"] = {
                     name: {"dtype": t["dtype"], "dims": t["dims"], "sha256": t["sha256"],
                            **rows.get(name, {})}
                     for name, t in gguf["tensors"].items()}
-            same = same and not untraced and not unused
+            same = same and not untraced and not unused and not faults
     else:
         result["tensors"] = {name: {"dtype": t["dtype"], "dims": t["dims"], "sha256": t["sha256"]}
                              for name, t in theirs["tensors"].items()}
@@ -475,6 +532,10 @@ def report(result):
             lines.append(f"{side} traced to safetensors bytes: {traced['tensors_traced']} ({kinds})")
             lines += some("not traced", traced["not_traced"])
             lines += some("safetensors tensor not used", traced["safetensors_not_used"])
+            lines += some("traced unlike other layers", traced["traced_unlike_other_layers"])
+        lines.append("names, theirs (N is the layer number):")
+        for row in result["traced_theirs"]["name_patterns"]:
+            lines.append(f"  {row['tensors']:3} {row['gguf']} <- {row['safetensors']}, {row['part']}")
     lines.append("RESULT: the same weights" if result["same_weights"] else "RESULT: NOT the same weights")
     return "\n".join(lines)
 

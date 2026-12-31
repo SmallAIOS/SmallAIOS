@@ -59,6 +59,15 @@ Notes on group 2, 2026-12-31:
   safetensors tensors. No tensor differs, so IBM's file is used and our own
   stays without a pin. The result is on the page of 2.3 and in
   `docs/benchmarks/data/llm-hosts-orin-nx/weights/gguf-compare.json`.
+- 2.1, review of 2026-12-31: the conversion was made a second time and gave
+  the same file. Copies of the file changed on purpose showed two faults that
+  the trace to the safetensors file let pass when both GGUF files had them: a
+  query matrix left in its original row order, and two layers' matrices under
+  each other's name. The comparison by name, which is what design decision 2
+  asks for, was not affected. The trace is now also checked against itself:
+  same layer number on both sides, and the same pairing of names in every
+  layer. A fault made alike in all layers of both files would still pass; the
+  page says so and shows the pairing of names for a reader to check.
 - 2.2: the margin is 2.155 (`rounding_margin` in `reference.json`). The design's
   sentence, "twice the largest change of a logit", was read as widely as it
   stands: every logit of the vocabulary at each of the 8 answer tokens, with the
@@ -80,6 +89,15 @@ Notes on group 2, 2026-12-31:
   Open for the owner: the list of changes has no commands yet for the limits of
   setting B (task 4.3), and it does not know whether the right to start
   containers without a password was on the board before.
+- 2.2 and 2.3, review of 2026-12-31: the reference was run again on the PC and
+  gave the committed `reference.json` to the last digit. The page's trial
+  figures were checked against the trial file and against what `tables` makes
+  of it, the bare board's against its page, and the expectations against the
+  design of 2026-12-30: no figure was wrong. Changed on the page: the words
+  "not at equal clocks" and "provisional" stand beside the trial's factors,
+  the memory rate of the bare board is given as recorded (204 and 665.6 MHz),
+  and the page says that the board's mode table it quotes is not in the
+  repository yet. A note in `trial-not-counted/` says what the file is.
 
 ## 3. Fair ground for the full comparison
 
