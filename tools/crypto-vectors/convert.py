@@ -50,8 +50,7 @@ LICENCE = {
 }
 
 NO_BITS = "message-is-not-a-whole-number-of-bytes"
-NO_PREHASH = "HashML-DSA-is-not-offered"
-NO_MU = "external-mu-is-not-offered"
+NO_SEED = "seed-of-another-length-than-the-array-that-the-interface-takes"
 NO_PSS = "only-SHA-256/384/512-with-the-same-hash-in-MGF1-and-salt-length-equal-to-hash-length"
 LARGE = "message-of-1-to-8-GiB,-runs-in-the-ignored-test-of-the-release-build"
 
@@ -163,6 +162,9 @@ def hashes(out, docs):
 
 # --- ML-KEM-768 ---------------------------------------------------------------
 
+ML_KEM_SEED_LEN = 64
+ML_DSA_SEED_LEN = 32
+
 
 def ml_kem_acvp(out, docs):
     for g in groups(docs.pop("keygen"), "ML-KEM-768"):
@@ -195,11 +197,42 @@ def ml_kem_wyche(out, docs):
             assert g["parameterSet"] == "ML-KEM-768"
             for t in g["tests"]:
                 fields = {k.lower(): hexs(t[k]) for k in ("seed", "ek", "dk", "m", "c", "K") if k in t}
+                if "seed" in fields and len(fields["seed"]) != 2 * ML_KEM_SEED_LEN:
+                    out.skip(name, NO_SEED)
+                    continue
                 why = word(t.get("comment") or ",".join(t.get("flags", [])))
                 out.case(name, t["tcId"], ok=flag(result(t) == "valid"), why=why, **fields)
 
 
 # --- ML-DSA-65 ----------------------------------------------------------------
+
+# Hash functions of HashML-DSA: name in hashlib, length of the digest where it
+# is not fixed, and last byte of the object identifier 2.16.840.1.101.3.4.2.x.
+PREHASH = {
+    "SHA2-256": ("sha256", None, 1),
+    "SHA2-384": ("sha384", None, 2),
+    "SHA2-512": ("sha512", None, 3),
+    "SHA2-224": ("sha224", None, 4),
+    "SHA2-512/224": ("sha512_224", None, 5),
+    "SHA2-512/256": ("sha512_256", None, 6),
+    "SHA3-224": ("sha3_224", None, 7),
+    "SHA3-256": ("sha3_256", None, 8),
+    "SHA3-384": ("sha3_384", None, 9),
+    "SHA3-512": ("sha3_512", None, 10),
+    "SHAKE-128": ("shake_128", 32, 11),
+    "SHAKE-256": ("shake_256", 64, 12),
+}
+
+
+def prehashed(t):
+    """M' of HashML-DSA (FIPS 204, algorithm 4), as the internal function takes it."""
+    name, length, oid = PREHASH[t["hashAlg"]]
+    digest = hashlib.new(name, bytes.fromhex(t["message"]))
+    digest = digest.digest(length) if length else digest.digest()
+    context = bytes.fromhex(t["context"])
+    return (
+        bytes([1, len(context)]) + context + bytes.fromhex("06096086480165030402%02x" % oid) + digest
+    ).hex()
 
 
 def ml_dsa_acvp(out, docs):
@@ -209,16 +242,20 @@ def ml_dsa_acvp(out, docs):
     for name, doc in docs.items():
         for g in groups(doc, "ML-DSA-65"):
             group = "%s-%s" % (name, g["signatureInterface"])
+            if g["preHash"] == "preHash":
+                group += "-prehash"
+            elif g["externalMu"]:
+                group += "-mu"
             for t in g["tests"]:
+                key = {"pk": hexs(t["pk"]), "sig": hexs(t["signature"])}
                 if g["signatureInterface"] == "external" and g["preHash"] == "preHash":
-                    out.skip(group, NO_PREHASH)
-                    continue
-                if g["signatureInterface"] == "internal" and g["externalMu"]:
-                    out.skip(group, NO_MU)
-                    continue
-                fields = {"msg": hexs(t["message"]), "pk": hexs(t["pk"]), "sig": hexs(t["signature"])}
-                if g["signatureInterface"] == "external":
-                    fields["ctx"] = hexs(t["context"])
+                    fields = {"msg": prehashed(t), **key}
+                elif g["signatureInterface"] == "external":
+                    fields = {"msg": hexs(t["message"]), **key, "ctx": hexs(t["context"])}
+                elif g["externalMu"]:
+                    fields = {"mu": hexs(t["mu"]), **key}
+                else:
+                    fields = {"msg": hexs(t["message"]), **key}
                 if name == "sigver":
                     fields = {"ok": flag(t["testPassed"]), "why": word(t["reason"]), **fields}
                 else:
@@ -234,14 +271,15 @@ def ml_dsa_wyche(out, docs):
     for name, doc in docs.items():
         for g in groups(doc):
             for t in g["tests"]:
-                if "msg" not in t:
-                    out.skip(name, NO_MU)
+                if name == "sign-seed" and len(g["privateSeed"]) != 2 * ML_DSA_SEED_LEN:
+                    out.skip(name, NO_SEED)
                     continue
+                group = name if "msg" in t else name + "-mu"
+                message = {"msg": hexs(t["msg"]), "ctx": hexs(t.get("ctx"))} if "msg" in t else {"mu": hexs(t["mu"])}
                 fields = {
                     "ok": flag(result(t) == "valid"),
                     "why": word(t.get("comment", "")),
-                    "msg": hexs(t["msg"]),
-                    "ctx": hexs(t.get("ctx")),
+                    **message,
                     "sig": hexs(t.get("sig")),
                 }
                 if name == "verify":
@@ -252,7 +290,7 @@ def ml_dsa_wyche(out, docs):
                     else:
                         fields["sk"] = hexs(g["privateKey"])
                     fields["rnd"] = hexs(t.get("rnd")) or "00" * 32
-                out.case(name, t["tcId"], **fields)
+                out.case(group, t["tcId"], **fields)
 
 
 # --- Classical ----------------------------------------------------------------

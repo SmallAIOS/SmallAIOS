@@ -37,7 +37,7 @@ The trial copy switches each correction on and off, has its unit tests cut out, 
 
 ### D3. Vectors as compact data files, all of them, in the default test group
 
-A script converts the original files. It writes source, version, licence notice and SHA-256 beside the data, and running it twice gives identical files. The data lives outside the product binary: in `*_test_vectors` modules or in data files that only tests read. Every vector runs. One that our interface cannot express, such as HashML-DSA, is counted and listed with the reason.
+A script converts the original files. It writes source, version, licence notice and SHA-256 beside the data, and running it twice gives identical files. The data lives outside the product binary: in `*_test_vectors` modules or in data files that only tests read. Every vector runs. One that our interface cannot express, such as a SHA-3 message that ends inside a byte, is counted and listed with the reason. HashML-DSA and "external mu" are not offered either, but their vectors run against the internal functions: they contain the best tests of the signing loop.
 
 Reading the raw JSON in the tests was the alternative. It would add 47 MB and a JSON parser to a `no_std` crate.
 

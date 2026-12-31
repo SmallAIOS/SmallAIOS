@@ -43,6 +43,15 @@ impl<'a> Case<'a> {
         unhex(self.text(name))
     }
 
+    /// A value that the interface takes as an array.
+    fn array<const LEN: usize>(&self, name: &str) -> [u8; LEN] {
+        let bytes = self.bytes(name);
+        let got = bytes.len();
+        bytes
+            .try_into()
+            .unwrap_or_else(|_| panic!("case {}: `{name}` has {got} bytes, not {LEN}", self.tc))
+    }
+
     fn number(&self, name: &str) -> usize {
         self.text(name).parse().expect("number in test data")
     }
@@ -177,6 +186,18 @@ fn accepted(got: bool, want: bool) -> Result<(), String> {
     }
 }
 
+/// An invalid case has to fail in the tested code, with one of these errors.
+fn refused<T, E: PartialEq + core::fmt::Debug>(
+    result: Result<T, E>,
+    expected: &[E],
+) -> Result<(), String> {
+    match result {
+        Ok(_) => Err("accepted, but the case is invalid".into()),
+        Err(error) if expected.contains(&error) => Ok(()),
+        Err(error) => Err(format!("refused with {error:?}, expected {expected:?}")),
+    }
+}
+
 fn debug<E: core::fmt::Debug>(error: E) -> String {
     format!("{error:?}")
 }
@@ -201,6 +222,13 @@ fn a_lost_case_is_an_error() {
         .is_err());
     }
     assert!(std::panic::catch_unwind(|| Corpus::parse("T g tc=7 v=01").finish()).is_err());
+}
+
+#[test]
+fn a_refusal_for_another_reason_is_an_error() {
+    assert!(refused(Err::<(), _>(1), &[1, 2]).is_ok());
+    assert!(refused(Err::<(), _>(3), &[1, 2]).is_err());
+    assert!(refused(Ok::<_, i32>(()), &[1, 2]).is_err());
 }
 
 #[test]

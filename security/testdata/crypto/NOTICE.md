@@ -18,6 +18,10 @@ tools/crypto-vectors/fetch.sh /tmp/vectors
 python3 -I tools/crypto-vectors/convert.py /tmp/vectors security/testdata/crypto
 ```
 
+The HashML-DSA cases hold the encoded message `M'` of FIPS 204, algorithm 4, in
+place of the message, its hash function and its context. The script computes it
+with `hashlib` of Python.
+
 What was left out, and why, is in the `S` lines of `MANIFEST.txt`. Two kinds of
 Wycheproof files for RSA-PSS were not taken at all, because our interface has
 neither: keys that carry PSS parameters (`*_params_test.json`), and other
@@ -26,7 +30,8 @@ hashes or salt lengths (SHA-1, SHA-512/224, SHA-512/256, SHAKE, salt 0 or 20).
 ## NIST notice
 
 The National Institute of Standards and Technology is the source of the ACVP
-vectors. SmallAIOS changed them on 2026-12-30: selection and format.
+vectors. SmallAIOS changed them on 2026-12-30 and 2026-12-31: selection and format,
+and the message of the HashML-DSA cases as described above.
 
 > NIST-developed software is provided by NIST as a public service. You may use, copy, and distribute copies of the software in any medium, provided that you keep intact this entire notice. You may improve, modify, and create derivative works of the software or any portion of the software, and you may copy and distribute such modifications or works. Modified works should carry a notice stating that you changed the software and should note the date and nature of any such change. Please explicitly acknowledge the National Institute of Standards and Technology as the source of the software.
 >

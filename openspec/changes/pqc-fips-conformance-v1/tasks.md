@@ -5,7 +5,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 ## 1. Vectors and hash functions
 
 - [x] 1.1 (old 2.1) Add a converter that turns the ACVP and Wycheproof files into compact test data, with source commit, SHA-256 hashes and licence notices; check in the data for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE128/256, SHA3-256/512; verify that a second conversion gives identical files and record the added repository size
-  - Result: `tools/crypto-vectors` (sources pinned by commit and SHA-256), data in `security/testdata/crypto`; a second conversion gives identical bytes; about 13 MB in the tree, 7.0 MB compressed. RSA-PSS vectors were added on request of the implementation task
+  - Result: `tools/crypto-vectors` (sources pinned by commit and SHA-256), data in `security/testdata/crypto`; a second conversion gives identical bytes; about 17 MB in the tree, 9 MB compressed. RSA-PSS vectors were added on request of the implementation task
 - [x] 1.2 (old 2.2) Replay the Ed25519, X25519, SHA3-256 and SHAKE256 vectors in the default test group; verify that all pass and that skipped cases are counted with a reason
 - [x] 1.3 (old 2.3) Add SHAKE128 and SHA3-512 to `security/src/crypto/sha3.rs`; verify with their ACVP vectors
 
@@ -20,7 +20,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 - [x] 3.1 (old 2.7) Correct ML-DSA (`ml_dsa.rs`: SHAKE128 sampling in the NTT domain, `seed‖k‖l`, 48-byte challenge, packed w1, context prefix); verify that all key generation, signing and verification vectors pass
 - [x] 3.2 (old 2.8) Add the ML-DSA input checks (hint encoding, secret key ranges, context length, signing-loop limit of at least 821 from NIST's list of potential corrections of 2026-07-31; the published FIPS 204 says 814); verify with the Wycheproof rejection cases and a test that flips every byte of a signature
 - [x] 3.3 (old 2.9) Measure the peak stack of ML-DSA-65 verification in release builds for the three architectures; verify that the numbers are recorded, and that no kernel path calls it while it needs more than the kernel stack allows (the `fs-block-virtio` feature links `smallaios-fs`, which checks squashfs footers, into the x86-64 and AArch64 kernels)
-  - Result: bytes on x86-64 / AArch64 / RISC-V: verify 76,064 / 76,208 / 76,256; sign 161,232 / 161,328 / 161,504; key generation 82,928 / 83,056 / 83,104 (`scripts/crypto_stack_use.py`; a host thread with 80 KiB passes, one with 78 KiB overflows). The kernel stack has 64 KiB. The release images of the three kernels have no ML-DSA or ML-KEM symbol. With `fs-block-virtio` neither image builds, also before this change, because `smallaios-auth` switches on `no-global-alloc`; with that taken out for a trial, both images build and have no ML-DSA symbol. `arch` only uses `smallaios_fs::block`
+  - Result: bytes on x86-64 / AArch64 / RISC-V: verify 76,064 / 76,208 / 76,256; sign 161,216 / 161,328 / 161,472; key generation 82,928 / 83,056 / 83,104 (`scripts/crypto_stack_use.py`; a host thread with 80 KiB passes, one with 78 KiB overflows). The kernel stack has 64 KiB. The release images of the three kernels have no ML-DSA or ML-KEM symbol. With `fs-block-virtio` neither image builds, also before this change, because `smallaios-auth` switches on `no-global-alloc`; with that taken out for a trial, both images build and have no ML-DSA symbol. `arch` only uses `smallaios_fs::block`
 
 ## 4. Independent evidence and users of the code
 
@@ -41,6 +41,15 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
   - Result: the search finds no old claim any more; the same 15 specs fail `--specs --strict`
 - [x] 5.3 (new) Check the whole change; verify that `just test-all`, `just clippy`, `just fmt-check` and the bare-metal builds for x86-64, AArch64 and RISC-V pass
   - Result: `just test-all`, 12 of 13 groups run and pass (7239 tests in `default`); `arch-apple` needs a macOS host and runs in CI. The CI sets with `formal-gate` and `verified-boot`, clippy, the format check, `cargo deny check bans licenses sources` and the three bare-metal builds pass
+
+## 6. Findings of the review of 2026-12-31
+
+- [x] 6.1 Reduce the coefficients before the inverse transform of ML-DSA, because the sender of a signature influences them and the sum had no proven bound in 32 bits; verify with a test of the largest sum, which failed with an overflow before
+- [x] 6.2 Run the 237 ML-DSA vectors for HashML-DSA and "external mu" against the internal functions, without a new product interface; verify that all pass
+- [x] 6.3 Let "must be refused" cases pass only if the tested code refuses them, with the expected error; count the 23 cases whose seed has another length than the array we take as not expressible
+- [x] 6.4 Name in `docs/crypto-validation.md` and the headers what deviates from FIPS 203 and 204 (random input from the caller, nothing erased), and that a deleted vector test does not reliably stop a merge
+
+Not fixed here, moved to `pqc-cnsa2-migration-v1`: the random bytes for the management token (6.11 there; the code is older than this change) and erasing secrets (6.9 there).
 
 ## Workflow follow-up
 

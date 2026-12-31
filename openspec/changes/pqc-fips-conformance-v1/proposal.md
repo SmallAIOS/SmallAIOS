@@ -39,5 +39,5 @@ None.
 - **Code:** `security/src/crypto/{ml_kem,ml_dsa,sha3,hybrid,verify}.rs`; callers and tests in `fs`, `mgmt` and `tls-client`; `fuzz`; `ci/test-matrix.toml`; `ci.yml`.
 - **Corpora:** NIST ACVP for ML-KEM-768, ML-DSA-65, SHAKE128/256 and SHA3-256/512; Wycheproof for ML-KEM-768, ML-DSA-65, Ed25519, X25519 and RSA-PSS; RFC 8032 for Ed25519.
 - **Dependencies:** none in production. New test-only crates in the separate workspace `fuzz/oracles`.
-- **Repository size:** the raw vector files are about 47 MB for all parameter sets; only the parts we use are checked in, in compact form: 13 MB, or 7 MB compressed.
+- **Repository size:** the raw vector files are about 47 MB for all parameter sets; only the parts we use are checked in, in compact form: 17 MB, or 9 MB compressed.
 - **Other changes:** tasks 2.2 and 2.3 of `formal-proving-and-redteam-v1` move here.

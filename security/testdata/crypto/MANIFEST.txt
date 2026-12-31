@@ -29,31 +29,33 @@
     T tr1-encaps 25
     T tr1-ek-check 10
     T tr1-dk-check 10
-8c50b1b6055970b0b8cf9e885d84166df0bafc86322a02511dcd9cfadcd1f850  ml_kem_768_wycheproof.txt
+42c8f23096e9122649a2b5d94149a9527612317ccbb3eb84c2e566e768679f36  ml_kem_768_wycheproof.txt
     T keygen 100
     T encaps 265
-    T seed-decaps 201
+    T seed-decaps 181
     T expanded-decaps 9
-d95c4c69efdc10903e61768e974408ebbd76bb999b5d3cf9b5ebedb42c1e8e7f  ml_dsa_65_acvp.txt
+    S seed-decaps 20 seed-of-another-length-than-the-array-that-the-interface-takes
+ea740e6e315a69ebec342d0ed84da77c106e1451b00b6c6f0c6c4c1fb48c67ba  ml_dsa_65_acvp.txt
     T keygen 25
     T siggen-external 30
+    T siggen-external-prehash 30
+    T siggen-internal-mu 30
     T siggen-internal 30
     T siggen-tr1-external 60
+    T siggen-tr1-external-prehash 60
+    T siggen-tr1-internal-mu 60
     T siggen-tr1-internal 60
     T sigver-external 15
+    T sigver-external-prehash 15
+    T sigver-internal-mu 15
     T sigver-internal 15
-    S siggen-external 30 HashML-DSA-is-not-offered
-    S siggen-internal 30 external-mu-is-not-offered
-    S siggen-tr1-external 60 HashML-DSA-is-not-offered
-    S siggen-tr1-internal 60 external-mu-is-not-offered
-    S sigver-external 15 HashML-DSA-is-not-offered
-    S sigver-internal 15 external-mu-is-not-offered
-96ca2496caf11eea3089ccca11bbc3e2254145cecfc1743e29181ebf485b0643  ml_dsa_65_wycheproof.txt
-    T sign-seed 88
+07151bae96cd027a7ff0f2f19479e3e67afc051d4e7108af86ab4d6d8e16ba80  ml_dsa_65_wycheproof.txt
+    T sign-seed 85
+    T sign-seed-mu 17
     T sign-noseed 68
+    T sign-noseed-mu 10
     T verify 210
-    S sign-seed 17 external-mu-is-not-offered
-    S sign-noseed 10 external-mu-is-not-offered
+    S sign-seed 3 seed-of-another-length-than-the-array-that-the-interface-takes
 de2e0639413ab11e51a54cf131296dd682e246ec217deaaab2ef9266d855db37  curve25519.txt
     T ed25519-rfc8032 5
     T ed25519-wycheproof 210

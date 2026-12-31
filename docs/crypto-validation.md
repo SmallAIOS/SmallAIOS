@@ -104,8 +104,8 @@ ran, and a failure names the case.
 | X25519 | `src/crypto/x25519.rs` | RFC 7748, Wycheproof | 2 + 518 | `rfc7748_*`, `kat::curve25519` |
 | ECDSA P-256 | `src/crypto/ecdsa_p256.rs` | Wycheproof | 484 | `ecdsa_p256::tests` |
 | RSA-PSS | `src/crypto/rsa_pss.rs` | Wycheproof | 788 | `kat::rsa_pss` |
-| ML-KEM-768 | `src/crypto/ml_kem.rs` | NIST ACVP, Wycheproof | 167 + 575 | `kat::ml_kem` |
-| ML-DSA-65 | `src/crypto/ml_dsa.rs` | NIST ACVP, Wycheproof | 235 + 366 | `kat::ml_dsa` |
+| ML-KEM-768 | `src/crypto/ml_kem.rs` | NIST ACVP, Wycheproof | 167 + 555 | `kat::ml_kem` |
+| ML-DSA-65 | `src/crypto/ml_dsa.rs` | NIST ACVP, Wycheproof | 445 + 390 | `kat::ml_dsa` |
 
 The eight SHA-3 cases with messages of 1 to 8 GiB are too slow for a debug build.
 They run in the CI job "Crypto Checks" and with `just crypto-large-vectors`.
@@ -118,9 +118,13 @@ cover more key sizes and hashes, but are not an official corpus.
 | Primitive | Cases | Reason |
 |---|---|---|
 | SHA-3, SHAKE | 3862 | The message is not a whole number of bytes |
-| ML-DSA-65 | 105 | HashML-DSA. We offer only the pure variant |
-| ML-DSA-65 | 132 | The digest `mu` is given from outside (105 ACVP, 27 Wycheproof) |
+| ML-KEM-768 | 20 | The seed does not have 64 bytes; our function takes an array of 64 |
+| ML-DSA-65 | 3 | The seed does not have 32 bytes; our function takes an array of 32 |
 | RSA-PSS | 147 | Other hash, other hash in MGF1, or other salt length |
+
+The ML-DSA-65 count includes 105 HashML-DSA cases and 132 cases that state only the
+digest `mu`. We offer neither interface; these cases run against the internal
+functions, because they test the signing loop best.
 
 ### Checks beyond vectors
 
@@ -131,16 +135,20 @@ cover more key sizes and hashes, but are not an official corpus.
 | The same against OpenSSL 3.5.5 | By hand, see `tls-client/tests/pqc_interop.rs` | No |
 | No division in the machine code of ML-KEM and ML-DSA for x86-64, AArch64 and RISC-V | `just crypto-division-check` | "Crypto Checks" |
 
-"Crypto Checks" is not a required check, so its failure does not stop a merge.
+"Crypto Checks" and "Unit Tests (crypto-vectors)" are not required checks, so their
+failure does not stop a merge. A vector that **fails** does stop it, because "Unit
+Tests" runs all of them. A vector test that somebody **deletes** may not: the floor
+of "Unit Tests" is below the number of tests, and only the group `crypto-vectors`
+checks the exact number.
 
 ### Peak stack in release builds
 
-Bytes on 2026-12-30, from `just crypto-stack-use`:
+Bytes on 2026-12-31, from `just crypto-stack-use`:
 
 | Operation | x86-64 | AArch64 | RISC-V |
 |---|---|---|---|
 | ML-DSA-65 verify | 76,064 | 76,208 | 76,256 |
-| ML-DSA-65 sign | 161,232 | 161,328 | 161,504 |
+| ML-DSA-65 sign | 161,216 | 161,328 | 161,472 |
 | ML-DSA-65 key generation | 82,928 | 83,056 | 83,104 |
 | ML-KEM-768 decapsulate | 21,360 | 21,496 | 21,624 |
 | ML-KEM-768 encapsulate | 17,376 | 17,496 | 17,656 |
@@ -184,8 +192,14 @@ serve only as a comparison in tests. The comparison of the candidates is in
   has no official one. `pqc-cnsa2-migration-v1` plans the full set for SHA-384 and
   SHA-512; no change plans the others yet.
 - **Timing:** only the divisions are checked. `barrett_reduce`, the norm checks and
-  other branches of ML-KEM and ML-DSA are not audited for constant time, and
-  secrets are not always erased. Planned in `pqc-cnsa2-migration-v1`.
+  other branches of ML-KEM and ML-DSA are not audited for constant time. Planned in
+  `pqc-cnsa2-migration-v1`.
+- **Deviations from FIPS 203 and FIPS 204:** ML-KEM and ML-DSA never erase secret
+  intermediate values, which FIPS 203 §3.3 and FIPS 204 §3.6.3 require. Their public
+  functions take the random input (`d`, `z`, `m`, the seed, `rnd`) from the caller,
+  which §6 of both standards keeps for tests; the caller has to use the CSPRNG.
+  Erasing is planned in `pqc-cnsa2-migration-v1`.
+- **Erasing of secrets** in the other primitives is not complete either.
 - **Ed25519** accepts public keys of small and mixed order, as RFC 8032 allows. The
   tests pin this behaviour.
 - **Parameter sets** of CNSA 2.0 are missing (`pqc-cnsa2-migration-v1`).

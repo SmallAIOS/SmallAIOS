@@ -40,7 +40,7 @@ min_tests = 7200
 name = "crypto-vectors"
 crates = ["smallaios-security"]
 cargo_args = ["--lib", "crypto::kat::"]
-min_tests = 10
+min_tests = 11
 clippy = false
 
 [[group]]
