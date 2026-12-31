@@ -5,8 +5,9 @@ name: Release
 #   A version tag is pushed   Build and check everything, then create a DRAFT
 #                             with the files, SHA256SUMS and the notes.
 #                             Nothing else becomes public.
-#   The owner publishes the   Push the container image of that version and
-#   draft                     move `latest` (pre-releases do not move it).
+#   The owner publishes the   Build the container image of that version again
+#   draft                     and push it. `latest` moves only for a full
+#                             release that is not older than the published ones.
 #   Started by hand           The rehearsal: build and check everything as
 #                             for a tag. No draft, no push, nothing public.
 #
@@ -59,6 +60,9 @@ jobs:
       platforms: ${{ steps.list.outputs.platforms }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The whole history: the step "A release tag is on main" needs it.
+          fetch-depth: 0
       - name: Mode and version
         id: plan
         env:
@@ -84,6 +88,18 @@ jobs:
             echo "version=$version"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
+      # The runbook sets the tag on the merge commit on `main`. A tag anywhere
+      # else gives no draft. A rehearsal may run on any branch.
+      - name: A release tag is on main
+        if: steps.plan.outputs.mode == 'draft'
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          commit=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::The tag $GITHUB_REF_NAME is on $commit, which is not on main. No draft is created. Do not move the tag: see 'Withdraw' in docs/release-runbook.md."
+            exit 1
+          fi
+          echo "$GITHUB_REF_NAME is on main ($commit)"
       - name: Read ci/release-files.toml
         id: list
         run: |
@@ -275,11 +291,24 @@ jobs:
         run: |
           sha256sum --check --strict SHA256SUMS
           cat SHA256SUMS
+      # The notes link to files of the repository with relative paths. On the
+      # release page those lead nowhere, so each becomes a full link at the tag.
+      - name: Write the text of the release page
+        run: >
+          python3 scripts/release_files.py release-text
+          --version "$VERSION" --repository "$GITHUB_REPOSITORY"
+          --out release-text/notes.md
       - name: Upload the release files
         uses: actions/upload-artifact@v7
         with:
           name: release-v${{ needs.plan.outputs.version }}
           path: release/
+          if-no-files-found: error
+      - name: Upload the text of the release page
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-text-v${{ needs.plan.outputs.version }}
+          path: release-text/notes.md
           if-no-files-found: error
       - name: Say what happened
         run: |
@@ -291,7 +320,8 @@ jobs:
             echo '```'
             if [ "$MODE" = rehearsal ]; then
               echo "Rehearsal: no draft was created and no image was pushed."
-              echo "The files are in the artifact release-v$VERSION of this run."
+              echo "The files are in the artifact release-v$VERSION of this run,"
+              echo "the text of the release page in release-text-v$VERSION."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -313,6 +343,11 @@ jobs:
         with:
           name: release-v${{ needs.plan.outputs.version }}
           path: release
+      - name: Download the text of the release page
+        uses: actions/download-artifact@v8
+        with:
+          name: release-text-v${{ needs.plan.outputs.version }}
+          path: release-text
       - name: The checksums still fit
         working-directory: release
         run: sha256sum --check --strict SHA256SUMS
@@ -320,7 +355,7 @@ jobs:
       # release for this tag exists already, this step fails and changes nothing.
       - name: Create the draft
         run: |
-          options=(--draft --verify-tag --title "v$VERSION" --notes-file "docs/releases/v$VERSION.md")
+          options=(--draft --verify-tag --title "v$VERSION" --notes-file release-text/notes.md)
           if [ "$PRERELEASE" = true ]; then options+=(--prerelease); fi
           gh release create "v$VERSION" "${options[@]}" release/*
 
@@ -334,7 +369,6 @@ jobs:
       packages: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
       IMAGE: ${{ needs.plan.outputs.image }}
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -349,14 +383,17 @@ jobs:
             echo "::error::Release v$VERSION has no SHA256SUMS, so it did not come from this workflow. No image is pushed."
             exit 1
           fi
+      # `latest` and the minor tag move only for a full release that is not
+      # older than the releases published so far. A pre-release, by its name
+      # or marked so by hand on the release page, gets only its own tag.
       - name: Image tags
         id: tags
         run: |
-          tags="$IMAGE:$VERSION"
-          if [ "$PRERELEASE" != true ]; then
-            tags+=$'\n'"$IMAGE:${VERSION%.*}"
-            tags+=$'\n'"$IMAGE:latest"
-          fi
+          marked=$(gh release view "v$VERSION" --json isPrerelease --jq '.isPrerelease')
+          published=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+          echo "marked as pre-release: $marked"
+          echo "published full releases:" $published
+          tags=$(python3 scripts/release_files.py image-tags --version "$VERSION" --image "$IMAGE" --marked-prerelease "$marked" --published "$published")
           echo "$tags"
           {
             echo "tags<<END_OF_TAGS"
@@ -373,6 +410,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # The image is built again here, from the commit of the tag. It is not
+      # the image that the tag's run built and did not push.
       - name: Build and push
         uses: docker/build-push-action@v7
         with:

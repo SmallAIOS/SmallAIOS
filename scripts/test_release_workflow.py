@@ -50,6 +50,39 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(job, assemble.split("needs: [")[1].split("]")[0])
         self.assertIn("release_files.py assemble", assemble)
 
+    def test_a_tag_gives_a_draft_only_on_main(self):
+        plan = self.job("plan")
+        self.assertIn("fetch-depth: 0", plan)
+        self.assertIn("if: steps.plan.outputs.mode == 'draft'", plan)
+        self.assertIn('git merge-base --is-ancestor "$commit" origin/main', plan)
+
+    def test_the_release_page_gets_the_text_with_full_links(self):
+        self.assertIn("release_files.py release-text", self.job("assemble"))
+        draft = self.job("draft")
+        self.assertIn("--notes-file release-text/notes.md", draft)
+        self.assertNotIn("--notes-file \"docs/", draft)
+
+    def test_latest_is_decided_from_the_published_releases(self):
+        publish = self.job("publish-container")
+        self.assertIn("--json isPrerelease", publish)
+        self.assertIn("gh release list --exclude-drafts --exclude-pre-releases", publish)
+        self.assertIn("release_files.py image-tags", publish)
+        self.assertNotIn(":latest", self.text)
+
+    def test_no_expression_inside_a_shell_step(self):
+        in_run = False
+        indent = 0
+        for number, line in enumerate(self.text.splitlines(), start=1):
+            stripped = line.lstrip()
+            depth = len(line) - len(stripped)
+            if in_run and stripped and depth <= indent:
+                in_run = False
+            if in_run or stripped.startswith(("run:", "- run:")):
+                self.assertNotIn("${{", line, f"line {number}")
+            if stripped.startswith(("run: |", "run: >", "- run: |", "- run: >")):
+                in_run = True
+                indent = depth
+
     def test_steps_stop_when_a_tool_in_a_pipe_fails(self):
         self.assertIn("defaults:\n  run:\n    shell: bash\n", self.text)
 
