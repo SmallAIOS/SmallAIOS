@@ -85,6 +85,218 @@ Step 3 is the riskiest and comes last. The demonstration does not depend on it.
 ### 8. Tested in QEMU first
 CI uses the tiny Granite from the test fixtures. The real 350M model runs in QEMU on the development PC before it runs on the board, with the same files.
 
+### 9. More cores: started by PSCI, handed whole rows, and nothing else
+
+Written 2026-12-31 for task 5.3, before any of its code. It fills in step 3 of decision 7 and is the plan for stage S5 of `orin-llm-speed-v1` (its decision 8). Tested in QEMU only until task 5.4.
+
+**What the code is today** (paths from the repository root)
+
+| Fact | Where |
+|---|---|
+| The answer runs once, on one core, in the main flow, and says "on 1 core" on serial and on the panel | `arch/aarch64/src/llm.rs:7`, `:423-429`, `:435-443`; called from `arch/aarch64/src/lib.rs:489-490` |
+| Almost all of its time is one function: each output is the dot product of one input row with one weight row | `onnx-rt/src/model_loader/cpu_decoder.rs:857-895`, `dot.rs:8-27` |
+| On a host that function already shares the weight rows among threads. Without `std` the same call computes all of them on the caller | `cpu_decoder.rs:810-842`, `:845-855` |
+| The host's sharing gives the bits of one thread: a result of `dot` "depends on the two rows and nothing else" (`dot.rs:8-10`), and a thread only decides which core works a row out. The test with 5 threads compares the two (`cpu_decoder.rs:1502-1523`). The test named for 1, 3 and 16 threads never leaves the calling thread: its product is below `PARALLEL_THRESHOLD` (`:1457-1499`, `:82`, `:886`) | Read, not run |
+| The host's threads allocate (one buffer each, copied back) and are made for each product. Neither is possible here | `cpu_decoder.rs:819-841` |
+| The heap has no lock | `kernel/src/mem/global.rs:36-39` |
+| The fault report, the end of a fatal error, the console and the fan all say "one core" and keep their state in plain statics | `arch/aarch64/src/exceptions.rs:409-420`, `cooling.rs:332-350`, `tegra234_uart.rs:295`, `uefi_el1.rs:731-737` |
+| A fatal error ends in `cooling::end_fatal`: fan to full speed and halt, or power off if there is no fan or the GPU was changed | `cooling.rs:341-384`; reached from `exceptions.rs:478-481`, `uefi_el1.rs:798`, `lib.rs:563-577` |
+| The first core drops from EL2 to EL1 on UEFI's page tables and programs every EL2 and EL1 register itself. With `HCR_EL2.E2H` set it stays at EL2 without a tick, and then no answer is attempted at all | `uefi_el1.rs:462-701`, `:104-108`; `lib.rs:483-490` |
+| `PSCI CPU_ON` exists as a function that always uses `smc`, and nothing calls it. The method is read from the device tree only for switching off, and only on a Tegra234 | `interrupts.rs:342-364`; `cooling.rs:83-100`, `:307-318` |
+| Work is refused ("no new work") or stopped ("all work stops") through one word that the monitor writes at operator boundaries | `sched-types/src/work_gate.rs:80-86`, `:226-233`; `heat.rs:182-187`, `:222-231` |
+| The project's model is AMP: core 0 for the system, the others for parts of one operator | `docs/scheduling-model.md:60-67`. The run queues of `kernel/src/sched/executor.rs` are not used on the other cores |
+
+**What was looked up** (2026-12-31)
+
+| Claim | Source |
+|---|---|
+| `CPU_ON` is function `0xC400 0003` with the target's MPIDR affinity fields (bits 39:32 and 23:0, all else zero), a physical entry address and a context value that the core finds in `x0`. Answers: 0 success, -2 invalid parameters, -3 denied, -4 already on, -5 on pending, -6 internal failure, -9 invalid address. It returns before the core runs; how the caller sees that the core is up is the caller's business | The PSCI document, sections 5.1.4, 5.2.2 and 5.6.2: [Arm DEN0022](https://developer.arm.com/documentation/den0022/latest), read in [this copy of issue E](https://www.scs.stanford.edu/~zyedidia/docs/arm/psci.pdf). Arm's own page was not reached |
+| The core enters at the highest non-secure exception level in use: EL2 if `SCR_EL3.HCE` is set, else EL1, also when the caller was at EL1. On entry the stage 1 MMU and the caches are off, D, A, I and F are masked, the stack pointer is that level's own, and "from the point of view of the caller the caches must be clean and coherent with main memory" | The same, sections 6.4.1 and 6.4.3 |
+| Trusted Firmware-A picks EL2 or EL1 for the new core from `SCR_EL3.HCE` | [`psci_common.c` of v2.10](https://github.com/ARM-software/arm-trusted-firmware/blob/v2.10.0/lib/psci/psci_common.c), lines 831-865. Which version the Orin runs was not looked up |
+| The `/psci` node must have `method`, `"smc"` or `"hvc"`. With `"arm,psci-0.2"` or `"arm,psci-1.0"` in `compatible` the function numbers are the standard's | [Linux binding `psci.yaml`](https://www.kernel.org/doc/Documentation/devicetree/bindings/arm/psci.yaml) |
+| QEMU's `virt` answers PSCI itself: by `smc` if the guest has EL2 (`virtualization=on`), else by `hvc`. It starts a new core at EL2 if the guest has EL2, else at EL1, whatever level the caller was at. It reports PSCI 1.1 | QEMU 9.2 sources: [`virt.c`](https://github.com/qemu/qemu/blob/v9.2.0/hw/arm/virt.c) lines 2164-2175, [`psci.c`](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/psci.c) lines 92-93 and 134-152. The image `sai-ovmf26-dtc` has QEMU 10.2.1; its own device trees were dumped and say `method = "smc"` with `virtualization=on` and `"hvc"` without, eight `cpu@N` nodes for `-smp 8`, each with `reg = <N>` and `enable-method = "psci"` |
+| QEMU without KVM does not sleep in `wfe`: it yields and comes back | [`op_helper.c`](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/op_helper.c) lines 466-476 |
+| Linux sets up each further core itself before the MMU goes on: local TLB invalidation, `CPACR_EL1`, `MAIR_EL1`, `TCR_EL1`. It gives a core 5 s to appear | [`proc.S`](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/proc.S) lines 452-471, [`smp.c`](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/kernel/smp.c) lines 143-144 |
+| Caches are invalidated by the hardware at reset on ARMv8-A cores, and FP needs `CPACR_EL1.FPEN` | [Arm DAI 0527A](http://classweb.ece.umd.edu/enee447.S2021/baremetal_boot_code_for_ARMv8_A_processors.pdf), sections 4.3.1 and 5.3 |
+| On the board the first core is a Cortex-A78AE with `MPIDR_EL1 = 0x81000000`, and our `smc` from EL1 reaches the firmware: `SYSTEM_OFF` switched the board off on 2026-12-27 | `docs/jetson-orin-uefi-boot.md:301`; `orin-thermal-fan-v1`, task 3.7 |
+
+Not confirmed against Arm's own text in this session: that the TLB's content, `CPACR_EL1` and the rounding and flush fields of `FPCR` are unknown after a reset. The design does not rest on it either way: each of them is written before it is used.
+
+**The rules**
+
+1. A boot that asks for no further core runs none of the new code but this: the look for the stage file before UEFI is left, which says nothing when there is no file or no `cores` line, and one load of a flag in the panic handler and in `end_fatal`. Its serial log has no `[smp]` line and is otherwise today's.
+2. With more cores asked for, the answer on one core runs first, exactly as today. Only then are cores started, and the same question is answered again on all of them. The second answer's logits must have the bits of the first's.
+3. A worker computes rows that core 0 hands it. It has no heap, no console, no interrupt, no timer, no device, no firmware call. Core 0 keeps the tick, the console, the temperature and the generation loop.
+4. Whatever a worker did wrong, core 0 says it, with the core's number.
+
+**When cores are asked for.** By the line `cores N` of the stage file that `orin-llm-speed-v1` plans beside the step file (its task 1.4 and migration plan), 1 to 8. Its reader is built with `llm` alone too. If that task has not landed when 5.3 is written, 5.3 lands the reader with this one line. Without the file or the line: one core. In the QEMU tests the file is on the test's disk like `prompt.txt`.
+
+**Checks before a core is started**, each with its line; any failure means "one core", not an error:
+
+| Check | If not |
+|---|---|
+| The kernel runs at EL1 with a tick. (At EL2 there is no answer today, so there is nothing to share) | not reached |
+| `/psci` exists, is compatible with `arm,psci-0.2` or `arm,psci-1.0`, and `method` is `smc` or `hvc` | `[smp]  No further cores: the device tree has no PSCI of version 0.2 or later` |
+| The method is not `hvc` when we came from EL2 ourselves: the call would end in our own EL2 vectors | `[smp]  No further cores: the device tree says hvc, but nothing is above this kernel` |
+| `PSCI_VERSION` (`0x8400 0000`) by that method answers 0.2 or more | `[smp]  No further cores: PSCI answers version 0x…` |
+| `/cpus` has `#address-cells` 1 or 2 and enabled children with `device_type = "cpu"` and `enable-method = "psci"`; our own `MPIDR_EL1` affinity is among their `reg` values | `[smp]  No further cores: the device tree does not list this core (0x…)` |
+| At least one other such core | `[smp]  Asked for 4 cores. Device tree: 1 core. The answer stays on 1 core` |
+
+The workers are the first N-1 other cores in the device tree's order. No other core is taken in place of one that fails. `smallaios_kernel::fdt::Fdt::find` (`kernel/src/fdt.rs:94`) visits every node, which is enough to list them.
+
+**The record of a core.** One static array of eight, `repr(C)`, 128 bytes apart so that no two cores write the same cache line, offsets checked at build time because assembly uses them.
+
+| Part | Fields | Written by | Read by |
+|---|---|---|---|
+| start | stack top, `TTBR0_EL1`, `TCR_EL1`, `MAIR_EL1`, `SCTLR_EL1`, `CPACR_EL1`, `FPCR` (all copied from core 0's own registers), address of the worker's vectors and of its Rust entry, its number | core 0, before `CPU_ON`, never again | the entry code, with the MMU still off |
+| report | `MPIDR_EL1`, `MIDR_EL1`, entry level, `FPCR` as set, `ID_AA64ISAR0/1_EL1`, `ID_AA64PFR0_EL1` | the worker, once | core 0, after `state` says online |
+| fault | level, vector slot, `ESR`, `ELR`, `FAR`, `SPSR`, `x30`, `sp`; or file and line of a panic | the worker's vectors or panic path | core 0, after `state` says so |
+| live | `state`, `done`, `rows` | see below | |
+
+Core 0 cleans the start part and the entry code to memory (`cache::clean`, `arch/aarch64/src/cache.rs:36`) before `CPU_ON`: the new core reads both with its MMU and caches off. QEMU has no caches, so this is not tested before the board.
+
+**Every atomic and its ordering**
+
+| Atomic | Writer | Reader | Ordering, and why |
+|---|---|---|---|
+| `state` | core 0: off → starting, starting → abandoned (compare-exchange). Worker: starting → online (compare-exchange), online → faulted, panicked or retired | both | Stores `Release`, loads `Acquire`, exchanges `AcqRel`/`Acquire`. Each store publishes plain fields written just before it: the start part, the report, the fault. The vectors store it with `stlr`, which is what `Release` compiles to. Exactly one of "online" and "abandoned" wins |
+| `JOB.seq` | core 0 | workers | `Release` / `Acquire`. Publishes the job's plain fields. Followed by `dsb ishst; sev`: without the barrier the wake-up could overtake the store, the worker would look, see the old number and sleep (Linux's `dsb_sev` has the same reason) |
+| `done` (one per core) | that worker | core 0 | `Release` / `Acquire`. Publishes every result the worker wrote into the output. Core 0 reads the output only after it |
+| `JOB.stop` | core 0 | workers, once for each weight row | `Relaxed` both. It carries no data; a late look costs one row |
+| `JOB.retire` | core 0 | workers, when idle | `Relaxed`, with `sev` |
+| `rows` (one per core) | that worker, after each weight row | core 0, for the report of an overrun | `Relaxed`. A count for a message |
+| `STARTED`, `TRUSTED` | core 0 | fatal paths; `lend` | `Release` / `Acquire` |
+
+The gate's own word stays `SeqCst` and only core 0 touches it. A worker never calls `work_gate`.
+
+**The job.** One static. Fields: the two words of a `&(dyn Fn(usize, &Lane) + Sync)`, its lifetime erased; which part each core takes, or none. Core 0 writes them only when `done == seq` holds for every online core, which is the invariant that makes the plain fields safe: a worker reads them only after it has seen a new `seq`, and has stopped reading when it stores `done`. Every online worker acknowledges every `seq`, also when it has no part. The erased lifetime is sound because `lend` returns only when all have acknowledged, or never.
+
+`lend(parts, job)` on core 0, with nothing allocated:
+
+1. If the cores are retired or no longer trusted, or the gate refuses new work: say so once and return "alone". The caller then computes every row itself, as today.
+2. Write the fields, clear `stop`, publish `seq`, wake.
+3. Compute part 0.
+4. Wait: look at every online core's `state` and `done`. Once a millisecond call `Work::boundary` (`work_gate.rs:173-176`), which runs the monitor, so heartbeat, temperature and panel go on. All done: return.
+5. A stop from the gate: set `stop`. Workers leave at the next weight row and acknowledge. Return "stopped" with the gate's reason; the answer ends as it does today (`llm.rs:465-467`).
+6. 2 s after core 0 finished its own part and a worker has not acknowledged: set `stop`, give 100 ms more. Acknowledged: the product is thrown away, the answer ends with "core N overran", the cores are not trusted again in this boot, and the kernel goes on to its idle loop. Not acknowledged: fatal.
+7. A core's `state` says faulted or panicked: fatal.
+
+The limit counts from the end of core 0's own part, which is as large as a worker's. So a slow machine (QEMU on a loaded PC) lengthens both, and 2 s remains the spec's limit for one operator.
+
+A worker that does not reach its next row cannot be reached at all: it has no interrupt. That is the one case that must be fatal, since core 0 cannot give the output back to its owner while somebody may still write to it.
+
+**How a worker waits.** It compares `seq` with the last one it served. Equal: it looks for at most about 20 us, then executes `wfe` and looks again. `wfe` sleeps until any core executes `sev`, and returns at once if the `sev` came between the look and the `wfe`, so no wake-up is lost. `wfi` would need an interrupt, so a redistributor and a CPU interface for each core: more hardware state for no gain. Spinning alone keeps seven cores hot while core 0 runs the tokenizer and the other operators. The event stream of the timer is left off: a lost wake-up would be a fault of ours, and the time limit shows it instead of hiding it. The 20 us are a first value; the board decides.
+
+Timer interrupts are masked at their source on a worker (`CNTV_CTL_EL0`, `CNTP_CTL_EL0`), because a pending interrupt ends `wfe` even when it is masked at the core.
+
+**The split.** `CpuProducts::multiply` keeps its loop: for each weight row `o`, for each input row `r`, `out[r][o] = dot(x[r], w[o])`. With `n` cores taking part, `per = ceil(out_width / n)` and part `i` is the weight rows `i * per ..  min((i + 1) * per, out_width)`, as on the host (`cpu_decoder.rs:818-821`); empty parts are left out. Core 0 takes part 0. Each result is one call of the same `dot` with the same two rows, so no sum changes its order, whichever core works it out and however many there are.
+
+Three things have to be equal on all cores for that, and each is checked when a core reports: the same `MIDR_EL1` and feature registers as core 0 ("cores of the same description", decision 7), and the same `FPCR`, which the entry code sets from core 0's. A core that differs is left out and named.
+
+Results go straight into the caller's output (task 7.1 of `orin-llm-speed-v1`). With more than one input row a part is not one piece of memory: it is columns `first..first + count` of every row. So the kernel loop writes through a pointer with a stride, not through a slice, with this invariant on its `unsafe` block: parts are disjoint ranges of weight rows; a cell `(r, o)` is written by the one core whose part holds `o`; nobody reads the output before every core has acknowledged. One core alone keeps today's call.
+
+Shared are products of at least `PARALLEL_THRESHOLD` multiply-adds (2^20, `cpu_decoder.rs:82`), a field of the session from now on. For Granite 350M that is q, o, the MLP and the head; k and v (256 x 1024) stay on core 0. The tiny test model has no product that large, so a test flag sets the threshold to 0. The right value for the board is measured in task 5.4.
+
+Where it lives: `onnx-rt` gets a small trait beside `MatrixProduct` (`products.rs:23`), "run these parts, each on one core, and tell me how it ended", and a session takes an implementation of it (`with_helpers`). The kernel's implementation is the new `arch/aarch64/src/cores.rs`. A host test implements it with threads. `llm-operator-contract-v1` can move it behind its back-end boundary later.
+
+**Entering a worker.** `CPU_ON(affinity, entry, record)`, by the device tree's method. The entry code is assembly, position independent, uses no stack until it has set one, and reads only `x0` and the record:
+
+- At EL2 (the Orin; QEMU with `virtualization=on`): what `uefi_el1.rs:601-653` does for core 0, less everything that is not this core's own. `SCTLR_EL1` to "MMU off" first; timers masked; `VTTBR_EL2` 0; `HCR_EL2`, `CNTHCTL_EL2`, `CNTVOFF_EL2`, `CPTR_EL2`, `HSTR_EL2`, `VPIDR_EL2`, `VMPIDR_EL2`, `MDCR_EL2` as there (`el2.rs:13-45`); `VBAR_EL2` to the workers' EL2 vectors and `TPIDR_EL2` to the record. Then the EL1 regime from the record: `MAIR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `TTBR1_EL1` 0, `CPACR_EL1`, `MDSCR_EL1` 0, `CNTKCTL_EL1` 0, `VBAR_EL1`, `TPIDR_EL1`; `tlbi alle1` twice with barriers (the A78AE erratum of `uefi_el1.rs:640-651`); `SCTLR_EL1` with the MMU on; `SP_EL1`; `eret` to EL1h with D, A, I and F masked.
+- At EL1 (QEMU without `virtualization=on`): the EL1 regime as above with `tlbi vmalle1`, then the MMU on, in place. That works because the tables map this code at its own address.
+- At any other level: nothing can be reported from there. The core stops, and core 0 sees a core that did not start.
+
+Not done for a worker: no walk and no patch of the page tables (core 0 did both, once), nothing at the interrupt controller, no console. The tables are core 0's: after a worker is online core 0 changes no mapping that exists. New mappings need no invalidation. The cores are retired before the GPU steps, which do change mappings.
+
+In Rust the worker writes its report, sets `FPCR`, and exchanges `state` from starting to online. If core 0 has given up on it meanwhile (abandoned), it parks in `wfi` for good and never touches a job.
+
+**Stack.** 64 KiB for each worker, static, filled with a pattern by core 0. The answer's whole runtime used 11 KiB of its stack (decision 6); a worker runs one closure. There is no guard page, as for the generation stack, so core 0 looks at the lowest 512 words of each after every shared product, and a changed word is fatal (`llm.rs:104-109` does the same for its own). The most that any worker used is printed at the end.
+
+**Exceptions on a worker.** A worker has vector tables of its own, one for EL1 and one for EL2, 16 slots each, all doing the same and using no stack: store the level, the slot and the fault registers into the record that `TPIDR_ELx` points to, store "faulted" into `state` with `stlr`, then `wfi` in a loop. So core 0's tables, its 800-byte frame (`exceptions.rs:24-41`) and its fault report stay untouched, a worker whose stack is gone can still say so, and nothing a worker does at a fault touches the console or the fan. There is no interrupt to dispatch and no system call to serve on a worker.
+
+A panic in a worker reaches the one panic handler (`lib.rs:563-577`). It asks first whether cores were started and whether this is not core 0 (by `MPIDR_EL1`): then it stores file, line and "panicked", and parks. The heap gets the same question in the test images and panics if a worker allocates.
+
+**Fatal errors.** Core 0 prints, sets `stop` and `retire`, and calls `cooling::end_fatal`, so the board's rule is the one-core rule: fan to full speed and halt; power off if there is no fan or the GPU was changed. `end_fatal` itself starts by telling the workers to stop, so a fatal error of core 0 stops them too. It waits at most 100 ms for them and says how many answered.
+
+**What is printed**
+
+| Case | Serial |
+|---|---|
+| Start | `[smp]  Asked for 4 cores. Device tree: 8 cores, PSCI 1.1 by smc` |
+| A core starts | `[smp]  Core 1 (0x100) runs after 3 ms, entered at EL2` |
+| The firmware refuses | `[smp]  Core 2 (0x200) NOT STARTED: the firmware answered -4, already on. Left out` |
+| No sign of life | `[smp]  Core 3 (0x300) NOT STARTED: nothing from it in 2000 ms. Left out` |
+| Another kind of core | `[smp]  Core 3 (0x300) LEFT OUT: FPCR 0x… is not core 0's 0x…` |
+| Result | `[smp]  3 cores compute: 0, 1, 2. Rows are shared from 1048576 products on` |
+| Fault | `[smp]  FATAL: core 2 (0x200) faulted at EL1, slot 4: esr=0x… (data abort, same level) elr=0x… far=0x… spsr=0x… lr=0x… sp=0x…`, then `[smp]  The answer is not used. 2 of 2 other cores stopped`, then the lines of `end_fatal` |
+| Panic | `[smp]  FATAL: core 2 (0x200) panicked at onnx-rt/src/…:123` and the same two |
+| Stuck | `[smp]  FATAL: core 3 (0x300) did not stop within 2100 ms: 17 of 128 rows of model.layers.5…` and the same two |
+| Overrun that stops | `[smp]  Core 3 (0x300) overran 2000 ms and stopped at row 17 of 128. No more rows are shared in this boot`, then `[llm]  No answer: …core 3 overran` |
+| All work stops | the monitor's `WARNING: all work stops, too-hot`, `[smp]  All work stops: 3 cores idle after 40 us`, `[llm]  Answer ended early: stopped, too-hot` |
+| No new work | the monitor's `WARNING: no new work, too-hot`, `[smp]  No new work, too-hot: the rest of this answer on 1 core` |
+| The answer | `[llm]  Answer: 7 tokens, 7 steps in 512 ms, 13.67 tokens/s, on 4 cores`, or `…, on 4 cores until step 3, then on 1 core` |
+| The comparison | `[llm]  Logits: 8 positions have the bits of the answer on 1 core`, or `[llm]  WRONG: logit 5120 at position 3 is 0x… on 4 cores and 0x… on 1 core`; and for each answer `[llm]  Logits sha256: …` |
+| Stack | `[smp]  Most stack used by a worker: 2 KiB of 64 KiB` |
+| Before a GPU step | `[smp]  3 cores retired: one core while the GPU works` |
+
+On the panel the line that says "on 1 core" today says `13.67 tokens/s, on 4 cores (1 core: 6.08). The prompt took 1.2 s`. A wrong comparison shows there as well.
+
+**Heat.** "All work stops" reaches the workers through `stop`, within one weight row after core 0's next look, which is at most a millisecond apart while it waits and one part of a product while it computes: no later than today's one operator. "No new work" lets a running answer finish today (`work_gate.rs:226-228`). That stays, but it finishes on core 0 alone: no further product is handed out in that answer, also if the gate opens again. The bits do not change, and the line of the answer says where the cores left. If the monitor stays away or work does not stop, the timer interrupt on core 0 switches the board off as today (`heat.rs:337-355`), and that takes every core with it.
+
+**GPU.** Untouched. Before `gpu::run` (`lib.rs:491-492`) the cores are retired: they park in `wfi` and no job is published again, so the rule of one core while the GPU works holds for the compared pass too, which computes on the CPU. Nothing here ever computes in place of the GPU.
+
+**Tests in QEMU** (task 5.3, and task 7.2 of `orin-llm-speed-v1`). A new script beside `scripts/test-llm.sh`, same image and flags mechanism (`cooling_test.rs:8-36`). The device tree is dumped with the same `-smp` and `virtualization` as the boot: `test-llm.sh:32-35` dumps it for one core. `<n>` in a flag is a core's number.
+
+| Boot | Machine | Flag or change | Must show |
+|---|---|---|---|
+| one | `-smp 1`, no `cores` line | | today's log: the reference answer and no `[smp]` line |
+| one of eight | `-smp 8`, no line | | the same |
+| alone | `-smp 1`, `cores 4` | | "Device tree: 1 core", the answer on 1 core |
+| 2, 4, 8 at EL2 | `-smp N`, `virtualization=on` | `cores N`, threshold 0 | PSCI by `smc`, each core "entered at EL2", reference tokens, "8 positions have the bits", the same sha256 in all, "on N cores" |
+| 2, 8 at EL1 | `-smp N`, no `virtualization` | the same | PSCI by `hvc`, "entered at EL1", otherwise the same |
+| more asked | `-smp 4`, `cores 8` | | 4 cores compute |
+| refused | `-smp 4` | a `cpu@9` node added to the tree | "the firmware answered -2", 3 others compute, equal bits |
+| does not start | `-smp 4` | `smp-lost@2`: parks before it reports | "nothing from it in 2000 ms", the rest compute, equal bits |
+| comes late | `-smp 4` | `smp-late@2`: reports after 3 s | as before, and no line from it afterwards |
+| wrong method | `virtualization=on` | `method = "hvc"` in the tree; no `/psci`; only `"arm,psci"` | the refusal's line, the answer on 1 core |
+| faults | `-smp 4` | `smp-fault@1`: reads an unmapped address in its third row | the FATAL line with core 1 and a data abort, "The answer is not used", no second "End of answer", and with the Orin's stand-in the fan's last line |
+| faults at EL2 | `virtualization=on` | `smp-hvc@1` | "faulted at EL2" |
+| panics | | `smp-panic@1`, `smp-alloc@1` | the FATAL line with file and line |
+| stack | | `smp-stack@1`: writes into its last page | fatal, with the core |
+| overruns | `-smp 4` | `smp-slow@1`: 300 ms for each row | "overran 2000 ms and stopped", no answer, heartbeats go on |
+| stuck | `-smp 4` | `smp-stuck@1`: never returns from a row | the FATAL line "did not stop" |
+| hot | `-smp 4`, Orin's stand-in | temperatures as in `test-llm.sh`'s `hot`, in the second answer | "all work stops", "cores idle after", "Answer ended early: stopped, too-hot", heartbeats go on |
+| warm | the same | a temperature that refuses in the second answer | "the rest of this answer on 1 core", the full answer, equal bits, "until step" |
+| core 0 fails | `-smp 4` | `brk@` at a new point inside a shared product | the usual `[exc] FATAL`, and "3 of 3 other cores stopped" |
+| Granite 350M | `-smp 1, 2, 4, 8`, one boot at a time | none: the real threshold | reference tokens, equal bits in each boot, one sha256 in all four logs |
+
+Host tests, no QEMU: the in-place kernel against the plain loop for 1, 2, 3, 4, 7, 8 and 16 parts, 1 and 16 input rows, widths that do not divide, fewer rows than parts, BF16 and `f32`, random values, every bit equal; `stop` honoured within a row; the parts cover every row once; the device-tree checks and the answers of `CPU_ON` as pure functions.
+
+**The PC.** An idle worker spins in QEMU (`wfe` yields), so eight cores can keep eight host threads busy. All boots with more than one core run with `-accel tcg,thread=single`, which holds a QEMU to one host thread. The boots for 2, 4 and 8 cores run once more with `thread=multi`, one at a time, when the PC is free: only that shows cores that really run at once. At most 4 QEMU at a time in any case.
+
+**What the QEMU tests cannot say**
+
+| Unknown | Resolved by |
+|---|---|
+| Whether the device tree that UEFI publishes on the board has `/cpus` with eight enabled cores and `enable-method = "psci"`. Its `/psci` method is read and works | The first line of the first board boot. If not: one core, and a new decision |
+| Whether UEFI leaves the other cores off | The answer of the first `CPU_ON`: -4 if not |
+| That the cores arrive at EL2, and that our EL2 set-up is enough for an A78AE | The line "entered at EL…" |
+| Whether the firmware accepts an entry address inside our image | -9 if not |
+| That the record and the entry code are in memory when read with caches off | A core that does not start, or starts wrong. QEMU has no caches |
+| How long a core takes to start | Printed |
+| What `wfe` costs and saves on the board, and the right time to look before it | Speed with 0, 20 and 200 us in task 5.4 |
+| The threshold from which sharing pays | The same run |
+| Speed. By the calculation of `orin-llm-speed-v1`, stage S5, memory may give all cores together only about 1.3 to 2.7 times what one core reads today | Task 5.4 |
+| Power and heat with each core more | Task 5.4, after that change's P0 |
+| Whether a parked or idle core should be switched off (`CPU_OFF`) instead | Power readings; not planned |
+
+**Alternatives not taken**
+
+- *Cores started before core 0 leaves EL2.* The EL1 regime does not exist yet at that point, and in QEMU nothing would be gained: it starts cores at EL2 anyway.
+- *A queue of small pieces that cores take as they come.* Still equal bits, and it evens out core 0's tick. But which core computed which row would differ from run to run. Kept for task 5.4 if equal parts leave core 0 behind.
+- *Interrupts on the workers to reach a stuck one.* A core that ignores its row boundary may ignore an interrupt as well, and each core would need its part of the interrupt controller. The time limit and the fatal rule cover it.
+- *One buffer for each worker, copied back, as on the host.* Needs the heap, or a second copy of every result.
+- *The answer on all cores only, without the one-core answer first.* Then nothing in the boot says what the bits should be.
+
 ## Risks / Trade-offs
 
 - **UEFI cannot read large files from USB well** → measured first, on the board, with a build that only reads and checks.

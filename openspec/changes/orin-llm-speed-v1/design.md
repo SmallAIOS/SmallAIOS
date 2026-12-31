@@ -175,6 +175,16 @@ The work stays in `orin-baremetal-llm-cpu-v1`, whose design already says that th
 - Cores are used for the CPU-alone answer only. With the GPU working, one core works, as the standing rule says.
 - **More cores draw more power, and nobody has measured how much.** That change asks only for attended runs and the temperature limit. Here the board run of S5 comes after P0, and after S0 has printed the CPU's rate: NVIDIA's 25 W mode holds 8 cores at 1497.6 MHz at most, and we do not know what UEFI leaves. One core more for each attended boot, the meter read at each count, the ceiling of decision 9, the existing temperature gate. The way back is the next boot: cores are started in each boot anew. Whether it may run before a meter exists is owner decision 5.
 
+**How S5 is built (2026-12-31).** The design is decision 9 of `orin-baremetal-llm-cpu-v1`'s design.md, written before any code. What this change takes from it:
+
+- *Why the bits are equal.* A result is one call of `dot` with one input row and one weight row (`onnx-rt/src/model_loader/dot.rs:8-27`). A core is given a run of whole weight rows, so each sum is formed by the same code in the same order, whichever core does it and however many there are. That needs the same kind of core and the same `FPCR` on all of them; both are checked when a core reports, and a core that differs is left out. The host's threads already split this way (`cpu_decoder.rs:810-842`), and their one test above the threshold compares 5 threads with 1 (`:1502-1523`). The test named for 1, 3 and 16 threads stays below the threshold and never shares (`:1457-1499`); S5 adds host tests that do.
+- *In place.* With several input rows a core's results are columns of every row, not one piece of memory. The kernel loop writes them through a pointer with a stride; no worker has a buffer of its own and none allocates.
+- *The check of the answer.* In a boot that asks for more cores, the answer on one core runs first, unchanged, and is the reference of that boot. Then the cores are started and the same question is answered on all of them. The kernel compares the logits of the first 8 positions bit for bit and names the first that differs. It also prints one SHA-256 over those logits for each answer, so that the four boots of task 7.2 can be set beside each other. Task 7.3's "logits with the bits of the one-core answer of the same boot" is this comparison.
+- *Asking for cores.* A line `cores N` of the stage file (task 1.4), 1 to 8; without it one core. An image without the GPU part needs the stage file's reader as well, which task 1.4 must allow for.
+- *GPU.* Before a GPU step the cores are retired, so the compared pass, which computes on the CPU, runs on one core too. No path lets a core compute in place of the GPU (decision 10).
+- *Heat.* "All work stops" ends the workers within one weight row of core 0's next look. "No new work" lets the answer finish, as today, but on core 0 alone: the bits stay, the speed does not, and the answer's line says from which step on. Such an answer's speed is in no table.
+- *What is shared.* Products of at least 2^20 multiply-adds: q, o, the MLP and the head of Granite 350M, not k and v. The other operators stay on core 0. So the 17.5 ms beside the products (inferred, see the split of B-pass) are untouched by S5, and S4 is what shortens them.
+
 ### 9. Rates are asked for in one boot and are gone at the next
 A line in a file on the stick names the rate stage, as the step file does today. Without it no rate is asked for. The request is a message to the power controller and is held nowhere. The first cold start after each rate stage checks this: memory 204 MHz as the board starts, and GPC 306 MHz after our own first request (its preset is 918 MHz with the clock off), as in B-rates.
 
@@ -307,6 +317,10 @@ Each is an unknown with the measurement that resolves it. None changes the order
 | Whether small matrices gain from more warps | The time for each shape from S0 |
 | Whether the three flushes are needed after a launch | Decision 3's pair of runs |
 | Whether a second core starts at EL2 | The first start in task 5.3's board run |
+| Whether the device tree that UEFI publishes on the board lists the eight cores with `enable-method = "psci"`, and whether UEFI leaves them off | The first lines of S5's first board boot; `orin-baremetal-llm-cpu-v1`, decision 9 |
+| Where the stage file lies for an image without the GPU part | Task 1.4 |
+| Whether an answer should end, and not go on with one core, when new work is refused in its middle | The owner; until then it goes on, as an answer on one core does today |
+| What an idle core in `wfe` draws, and how long a core should look before it sleeps | S5's board run, with the meter |
 | Granite 350M's number of key/value heads | Read from the model's configuration in S4 |
 | Power at any stage | P0 |
 | Whether a memory rate request holds | R1's first run |
