@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SmallAIOS unified compute abstraction: ComputeProvider trait for GPU backends"
+description = "SmallAIOS unified compute abstraction: operator contract, execution back ends, GPU device interface"
 publish = false
 
 [features]
@@ -13,5 +13,7 @@ cuda = []
 rocm = []
 level-zero = []
 metal = []
+# Conformance harness and its embedded test vectors. Never in production.
+conformance = []
 
 [dependencies]
