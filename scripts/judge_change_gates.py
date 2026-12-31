@@ -4,9 +4,12 @@
 The job "Change Gates" runs with `if: always()` and hands the results of
 all its `needs` to this script. The script succeeds only if every one of
 them succeeded. `failure`, `cancelled` and `skipped` all fail, with one
-exception: a job is allowed to be skipped when its own `if:` in the
-workflow file (or that of a job it needs) says that it does not run for
-this event, for example a pull-request-only job on a push.
+exception: on an event other than a pull request, a job is allowed to be
+skipped when its own `if:` in the workflow file (or that of a job it
+needs) says that it does not run for this event, for example a
+pull-request-only job on a push. On a pull request every mandatory job
+must run: a job that is skipped there checks nothing, whatever its `if:`
+says (scripts/check_ci_gates.py rejects such an `if:` beforehand).
 
 Input, from the environment:
     NEEDS        JSON of the `needs` context: {"job-id": {"result": "..."}}
@@ -73,12 +76,15 @@ def judge(workflow_text, needs_json, event, ref):
             failed.append(job_id)
             lines.append(f"FAIL  {job_id} ({name}): {result}, and {error}")
             continue
-        if result == "skipped" and not expected:
+        if result == "skipped" and not expected and event != "pull_request":
             lines.append(f"ok    {job_id}: skipped, it does not run for the event '{event}'")
             continue
         failed.append(job_id)
         reason = result
-        if result == "skipped":
+        if result == "skipped" and not expected:
+            reason = ("skipped, because its `if:` (or that of a job it needs) leaves it out "
+                      "for a pull request. A mandatory job must run for every pull request")
+        elif result == "skipped":
             reason = "skipped although it runs for this event (a job it needs did not pass)"
         lines.append(f"FAIL  {job_id} ({name}): {reason}")
     extra = sorted(set(results) - set(wanted))

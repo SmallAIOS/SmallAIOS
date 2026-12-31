@@ -1310,8 +1310,9 @@ jobs:
         run: |
           docker run --rm -d --name arm64-smoke -p 8080:8080 smallaios:arm64-ci
           sleep 3
+          # gate-ok: without an answer the text is "FAIL", which is judged below
           response=$(curl -sf http://localhost:8080/healthz || echo "FAIL")
-          # gate-ok: tidying up; the answer of the container is judged below
+          # gate-ok: tidying up; the answer of the container is judged above and below
           docker stop arm64-smoke || true
           echo "Health response: ${response}"
           if grep -q "healthy" <<<"$response"; then

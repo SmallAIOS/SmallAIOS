@@ -29,6 +29,13 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build
         run: make
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v7
+      - name: Say how it went
+        if: always()
+        shell: bash
+        run: cat build.log
   boot:
     name: Boot Test
     needs: build
@@ -69,12 +76,13 @@ jobs:
   # not-gated: weekly -- runs weekly only
   change-gates:
     name: Change Gates
-    if: always() && github.event_name == 'pull_request'
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
     needs: [build, boot, title]
     runs-on: ubuntu-latest
     steps:
       - run: python3 scripts/judge_change_gates.py
 """
+GATE_IF = "if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')"
 OTHER = """name: release
 on:
   push:
@@ -123,16 +131,31 @@ class RuleTests(unittest.TestCase):
     # Rule 1
     def test_mandatory_job_that_ignores_its_errors(self):
         self.assert_bad("    name: Build\n", "    name: Build\n    continue-on-error: true\n",
-                        "ci.yml:5: job build (Build) sets `continue-on-error: true`")
+                        "ci.yml:5: job build (Build) sets `continue-on-error`")
+
+    def test_every_spelling_but_false_ignores_errors(self):
+        for value in ("True", "${{ true }}", "${{ matrix.experimental }}", "yes", '"true"'):
+            self.assert_bad("    name: Build\n",
+                            f"    name: Build\n    continue-on-error: {value}\n",
+                            "job build (Build) sets `continue-on-error`")
+            self.assert_bad("        run: make\n",
+                            f"        continue-on-error: {value}\n        run: make\n",
+                            "step \"Build\" sets `continue-on-error` without")
+        (self.workflows / "ci.yml").write_text(
+            GOOD.replace("    name: Build\n", "    name: Build\n    continue-on-error: false\n")
+                .replace("        run: make\n",
+                         "        continue-on-error: false\n        run: make\n"),
+            encoding="utf-8")
+        self.assertEqual(self.check()[0], 0)
 
     def test_not_gated_job_that_ignores_its_errors(self):
         self.assert_bad("    name: Weekly Check\n",
                         "    name: Weekly Check\n    continue-on-error: true\n",
-                        "job weekly (Weekly Check) sets `continue-on-error: true`")
+                        "job weekly (Weekly Check) sets `continue-on-error`")
 
     def test_step_of_a_mandatory_job_that_ignores_its_errors(self):
         self.assert_bad("        # gate-ok: the label is a convenience\n", "",
-                        "step \"Add a label\" sets `continue-on-error: true` without")
+                        "step \"Add a label\" sets `continue-on-error` without")
         self.assert_bad("        # gate-ok: the label is a convenience\n", "        # gate-ok:\n",
                         "without a `# gate-ok:` reason")
 
@@ -140,10 +163,57 @@ class RuleTests(unittest.TestCase):
     def test_result_thrown_away_in_a_mandatory_job(self):
         output = self.assert_bad(
             "          # gate-ok: the emulator is ended by the time limit; the log is judged below\n",
-            "", "mandatory job boot: `|| true` throws the result")
-        self.assertIn("ci.yml:20:", output)
+            "", "mandatory job boot: `|| true`", "throws the result")
+        self.assertIn("ci.yml:27:", output)
         self.assert_bad("        run: make\n", "        run: make || true\n",
                         "ci.yml:11: mandatory job build: `|| true`")
+
+    def test_other_ways_to_throw_a_result_away(self):
+        for ending in ("|| :", "||:", "|| echo ignored", "|| exit 0", "|| : ; echo done"):
+            self.assert_bad("        run: make\n", f"        run: make {ending}\n",
+                            "ci.yml:11: mandatory job build:", "throws the result")
+        for fine in ("make || exit 1", "make || { echo broken; exit 1; }", "echo a::b || false"):
+            (self.workflows / "ci.yml").write_text(
+                GOOD.replace("        run: make\n", f"        run: {fine}\n"), encoding="utf-8")
+            self.assertEqual(self.check()[0], 0, fine)
+
+    def test_script_that_switches_the_stop_on_errors_off(self):
+        for line in ("set +e", "set +o pipefail", "set +o errexit", "set +eu"):
+            self.assert_bad("        run: make\n",
+                            f"        run: |\n          {line}\n          make\n          true\n",
+                            "ci.yml:12: mandatory job build: the script switches the stop")
+        (self.workflows / "ci.yml").write_text(
+            GOOD.replace("        run: make\n",
+                         "        run: |\n          set -e\n          set +x\n"
+                         "          set +e  # gate-ok: the status is read on the next line\n"
+                         "          make; [ $? -eq 0 ]\n"), encoding="utf-8")
+        self.assertEqual(self.check()[0], 0)
+
+    def test_step_that_can_be_left_out(self):
+        self.assert_bad("        run: make\n", "        if: false\n        run: make\n",
+                        "ci.yml:11: mandatory job build: step \"Build\" has `if: false`")
+        self.assert_bad("        run: make\n",
+                        "        if: github.event_name == 'schedule'\n        run: make\n",
+                        "step \"Build\" has `if: github.event_name == 'schedule'`")
+        # `failure()` is harmless only on a step that runs no script
+        self.assert_bad("        run: make\n", "        if: failure()\n        run: make\n",
+                        "step \"Build\" has `if: failure()`")
+        self.assert_bad("      - name: Build\n", "      - if: ${{ false }}\n        name: Build\n",
+                        "ci.yml:10: mandatory job build: step \"Build\" has `if: ${{ false }}`")
+        (self.workflows / "ci.yml").write_text(
+            GOOD.replace("        run: make\n",
+                         "        # gate-ok: trial\n        if: runner.os == 'Linux'\n"
+                         "        run: make\n"), encoding="utf-8")
+        self.assertEqual(self.check()[0], 0)
+
+    def test_step_with_another_shell(self):
+        self.assert_bad("        run: make\n", "        shell: bash {0}\n        run: make\n",
+                        "ci.yml:11: mandatory job build: step \"Build\" chooses `shell: bash {0}`")
+        self.assert_bad("        run: make\n", "        shell: sh\n        run: make\n",
+                        "chooses `shell: sh`")
+        self.assert_bad("    name: Build\n",
+                        "    name: Build\n    defaults:\n      run:\n        shell: sh\n",
+                        "ci.yml:7: mandatory job build has `defaults:` of its own")
 
     def test_reason_on_the_line_itself_counts(self):
         (self.workflows / "ci.yml").write_text(
@@ -192,7 +262,29 @@ class RuleTests(unittest.TestCase):
     def test_text_from_outside_in_a_script(self):
         self.assert_bad('run: ./check-title.sh "$PR_TITLE"',
                         'run: ./check-title.sh "${{ github.event.pull_request.title }}"',
-                        "ci.yml:31: text from outside (`github.event.pull_request.title`)")
+                        "ci.yml:38: text from outside (`github.event.pull_request.title`)")
+        self.assert_bad("        run: make\n", "        run: git push origin ${{ github.ref_name }}\n",
+                        "ci.yml:11: text from outside (`github.ref_name`)")
+
+    def test_text_from_outside_in_the_script_of_an_action(self):
+        self.assert_bad(
+            "        run: ./label.sh\n",
+            "        uses: actions/github-script@v8\n        with:\n          script: |\n"
+            "            const title = '${{ github.event.pull_request.title }}';\n",
+            "ci.yml:45: text from outside (`github.event.pull_request.title`)")
+        self.assert_bad(
+            "        run: ./label.sh\n",
+            "        uses: actions/github-script@v8\n        with:\n"
+            "          script: core.info('${{ github.head_ref }}')\n",
+            "ci.yml:44: text from outside (`github.head_ref`)")
+        # the same text as a plain input of an action is not a script
+        (self.workflows / "ci.yml").write_text(
+            GOOD.replace("        run: ./label.sh\n",
+                         "        uses: some/action@v1\n        with:\n"
+                         "          title: ${{ github.event.pull_request.title }}\n"),
+            encoding="utf-8")
+        self.assertEqual(self.check()[0], 0)
+
         self.assert_bad("        run: make\n",
                         "        run: |\n          echo start\n"
                         "          git checkout ${{github.head_ref}}\n",
@@ -214,10 +306,25 @@ class RuleTests(unittest.TestCase):
 
     # Rule 5
     def test_gate_without_always(self):
-        self.assert_bad("if: always() && github.event_name == 'pull_request'",
+        self.assert_bad(GATE_IF,
                         "if: github.event_name == 'pull_request'", "must run with `if: always()")
-        self.assert_bad("    if: always() && github.event_name == 'pull_request'\n", "",
+        self.assert_bad("    " + GATE_IF + "\n", "",
                         "must run with `if: always()")
+        self.assert_bad(GATE_IF, "if: always() && success()",
+                        "must run with `if: always()", "cannot evaluate")
+        self.assert_bad(GATE_IF, "if: always() || failure()",
+                        "must run with `if: always()")
+
+    def test_gate_that_is_switched_off(self):
+        self.assert_bad(GATE_IF, "if: always() && github.event_name == 'schedule'",
+                        "change-gates does not run for the event 'pull_request'",
+                        "change-gates does not run for the event 'push'")
+        output = self.assert_bad(GATE_IF, "if: always() && github.event_name == 'pull_request'",
+                                 "ci.yml:59: change-gates does not run for the event 'push'")
+        self.assertNotIn("'pull_request':", output)
+        (self.workflows / "ci.yml").write_text(
+            GOOD.replace(GATE_IF, "if: always()"), encoding="utf-8")
+        self.assertEqual(self.check()[0], 0)
 
     def test_gate_that_ignores_its_errors(self):
         self.assert_bad("    name: Change Gates\n",
@@ -240,6 +347,21 @@ class RuleTests(unittest.TestCase):
         self.assert_bad("    if: github.event_name == 'pull_request'\n",
                         "    if: github.actor != 'dependabot[bot]'\n",
                         "mandatory job title: cannot evaluate")
+
+    def test_mandatory_job_that_never_runs_for_a_pull_request(self):
+        self.assert_bad("    name: Build\n",
+                        "    name: Build\n    if: github.event_name == 'schedule'\n",
+                        "ci.yml:7: mandatory job build does not run for a pull request",
+                        # boot needs build, so it is skipped with it
+                        "mandatory job boot does not run for a pull request")
+        self.assert_bad("    if: github.event_name == 'pull_request'\n",
+                        "    if: github.event_name == 'push'\n",
+                        "mandatory job title does not run for a pull request")
+        # a reason does not help: a job that no pull request runs is not a gate
+        self.assert_bad("    if: github.event_name == 'pull_request'\n",
+                        "    # gate-ok: trial of a job for pushes only\n"
+                        "    if: github.event_name == 'push'\n",
+                        "mandatory job title does not run for a pull request")
 
     def test_missing_or_unreadable_main_file(self):
         (self.workflows / "ci.yml").unlink()
@@ -280,7 +402,22 @@ class ReaderTests(unittest.TestCase):
         both = "${{ github.event_name == 'schedule' || github.ref == 'refs/heads/main' }}"
         self.assertTrue(runs(both, "push", "refs/heads/main"))
         self.assertFalse(runs(both, "push", "refs/heads/develop"))
-        for bad in ("always()", "github.event_name != 'push'", "success() && x", "true"):
+        self.assertTrue(runs("(github.event_name == 'push' || github.ref == 'y')", "push", "x"))
+        for bad in ("always()", "github.event_name != 'push'", "success() && x", "true", "false",
+                    "(github.event_name == 'push') || (github.ref == 'y')"):
+            with self.assertRaises(ci_workflow.ConditionError):
+                runs(bad, "push", "x")
+
+    def test_gate_conditions(self):
+        runs = ci_workflow.gate_runs
+        self.assertTrue(runs("always()", "push", "x"))
+        self.assertTrue(runs("${{ always() }}", "push", "x"))
+        both = "always() && (github.event_name == 'pull_request' || github.event_name == 'push')"
+        self.assertTrue(runs(both, "push", "x"))
+        self.assertTrue(runs(both, "pull_request", "x"))
+        self.assertFalse(runs(both, "schedule", "x"))
+        for bad in (None, "", "github.event_name == 'push'", "always() && success()",
+                    "always() || failure()", "always()x", "!always()"):
             with self.assertRaises(ci_workflow.ConditionError):
                 runs(bad, "push", "x")
 
@@ -311,9 +448,10 @@ class ReaderTests(unittest.TestCase):
                     (theirs.get("name", ""), needs, theirs.get("if"),
                      bool(theirs.get("continue-on-error", False))), job_id)
                 self.assertEqual(
-                    [(s.name, s.continue_on_error, s.run is None) for s in mine.steps],
-                    [(s.get("name", ""), bool(s.get("continue-on-error", False)), "run" not in s)
-                     for s in theirs["steps"]], job_id)
+                    [(s.name, s.continue_on_error, s.run is None, s.condition, s.shell)
+                     for s in mine.steps],
+                    [(s.get("name", ""), bool(s.get("continue-on-error", False)), "run" not in s,
+                      s.get("if"), s.get("shell")) for s in theirs["steps"]], job_id)
 
 
 class RepositoryTests(unittest.TestCase):

@@ -21,7 +21,8 @@
 # Before 2026-12-31 "Change Gates" had plain `needs`. GitHub then *skipped* it
 # when a job failed, and a skipped required check counts as passed, so making
 # it required would have enforced nothing. This script therefore also checks
-# that the job runs with `always()`.
+# that the job runs with `always()`, and that the rest of its `if:` holds for
+# pull requests and pushes: `always() && <something false>` is skipped too.
 #
 # A job that ignores its errors (`continue-on-error: true`, or "advisory" in
 # its name) always reports success, so listing it in (2) enforces nothing;
@@ -68,7 +69,12 @@ if gate is None or not gate.needs:
     print("error: could not find the change-gates job and its `needs:` list", file=sys.stderr)
     sys.exit(2)
 needs = [n for n in gate.needs if n in jobs]
-gate_runs_always = (gate.condition or "").startswith("always()")
+try:
+    gate_runs_always = all(
+        ci_workflow.gate_runs(gate.condition, event, ref)
+        for event, ref in (("pull_request", "refs/pull/1/merge"), ("push", f"refs/heads/{branch}")))
+except ci_workflow.ConditionError:
+    gate_runs_always = False
 meta_enforced = gate.name in required
 
 def ignores_errors(job):
@@ -93,12 +99,14 @@ toothless = sorted(c for c in required if any(ignores_errors(j) for j in jobs_na
 print(f"branch:              {branch}")
 print(f"change-gates needs:  {len(needs)}")
 print(f"required checks:     {len(required)}")
-print(f"'{gate.name}' runs with always(): {'yes' if gate_runs_always else 'NO'}")
+print(f"'{gate.name}' always runs for pull requests and pushes: {'yes' if gate_runs_always else 'NO'}")
 print(f"'{gate.name}' itself required:    {'yes' if meta_enforced else 'NO'}")
 
 if not gate_runs_always:
-    print(f"\n'{gate.name}' does not run with `if: always()`. It is skipped when a job it")
-    print("needs fails, and GitHub counts a skipped required check as passed.")
+    print(f"\n'{gate.name}' has `if: {gate.condition}`. It must be `always()`, alone or with a")
+    print("condition that holds for pull requests and pushes. Otherwise it is skipped, when a")
+    print("job it needs fails or for the whole event, and GitHub counts a skipped required")
+    print("check as passed.")
     print("  Fix the job first. Making it required as it is would enforce nothing.")
 
 if not_enforced:

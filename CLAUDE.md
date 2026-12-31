@@ -322,10 +322,17 @@ required, these fail the workflow run without stopping a merge:
 > lists with `tools/ci/check-gate-parity.sh <branch>`.
 
 **Rules for changing `ci.yml`** (checked by `scripts/check_ci_gates.py`):
-- A tool's result is never thrown away in a mandatory job. `|| true` and a step's
-  `continue-on-error` need a `# gate-ok: <reason>` comment there.
-- Text from outside (`github.event.*`, `github.head_ref`, such as a pull request title) never
-  stands inside a `run:` script. Hand it over through `env:`.
+- A tool's result is never thrown away in a mandatory job. These need a `# gate-ok: <reason>`
+  comment there: `|| true`, `|| :`, `|| echo`, `|| exit 0`, `set +e`, a step's
+  `continue-on-error` (any value but `false`), a step's `if:` that can leave the step out, a
+  step's `shell:` other than `bash`, and `defaults:` of the job.
+- A mandatory job runs for every pull request. An `if:` that leaves it out there is rejected,
+  and **Change Gates** fails if such a job is skipped on a pull request.
+- **Change Gates** has `if: always()`, alone or with a condition that holds for pull requests
+  and pushes.
+- Text from outside (`github.event.*`, `github.head_ref`, `github.ref_name`, such as a pull
+  request title) never stands inside a `run:` script or the `script:` of
+  `actions/github-script`. Hand it over through `env:`.
 - A script that judges a log or a report has tests with input it must reject, and its job runs
   them before it uses the script.
 

@@ -31,6 +31,10 @@ class Step:
     run_line: int = 0              # 1-based line of the first script line
     continue_on_error: bool = False
     continue_on_error_line: int = 0
+    condition: str | None = None   # the step's own `if:`
+    condition_line: int = 0
+    shell: str | None = None       # the step's own `shell:`
+    shell_line: int = 0
 
 
 @dataclass
@@ -40,7 +44,9 @@ class Job:
     name: str = ""
     needs: list = field(default_factory=list)
     condition: str | None = None
+    condition_line: int = 0
     continue_on_error: bool = False
+    defaults_line: int = 0         # line of a `defaults:` of the job, 0 if none
     steps: list = field(default_factory=list)
 
 
@@ -57,6 +63,16 @@ def _scalar(value):
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1]
     return value
+
+
+def _ignores_errors(value):
+    """Is this value of `continue-on-error` anything but a plain `false`?
+
+    GitHub accepts `true`, `True`, `${{ true }}` and any expression. Only a
+    written `false` is certain not to ignore errors, so everything else
+    counts as set.
+    """
+    return _scalar(value).lower() != "false"
 
 
 def _indent(line):
@@ -103,8 +119,11 @@ def read_jobs(text):
                 if BLOCK.match(value):
                     raise WorkflowError(f"line {number}: write the `if` of a job on one line")
                 job.condition = _scalar(value)
+                job.condition_line = number
             elif key == "continue-on-error":
-                job.continue_on_error = _scalar(value) == "true"
+                job.continue_on_error = _ignores_errors(value)
+            elif key == "defaults":
+                job.defaults_line = number
             elif key == "needs":
                 value = re.sub(r"\s+#.*$", "", value)
                 if value.startswith("["):
@@ -135,8 +154,12 @@ def read_jobs(text):
             if key == "name":
                 step.name = _scalar(value)
             elif key == "continue-on-error":
-                step.continue_on_error = _scalar(value) == "true"
+                step.continue_on_error = _ignores_errors(value)
                 step.continue_on_error_line = number
+            elif key == "if":
+                step.condition, step.condition_line = _scalar(value), number
+            elif key == "shell":
+                step.shell, step.shell_line = _scalar(value), number
             elif key == "run":
                 if BLOCK.match(value):
                     body = []
@@ -155,19 +178,18 @@ def read_jobs(text):
     return jobs
 
 
-RUN = re.compile(r"^(\s*)(- )?run:\s*(.*?)\s*$")
-
-
-def script_lines(text):
+def script_lines(text, keys=("run",)):
     """Yield (line number, text) for every line of every `run:` script.
 
-    Unlike read_jobs() this follows indentation only, so it works for any
-    workflow file, whatever its layout.
+    `keys` names the keys whose text counts as a script; add "script" for
+    the JavaScript of actions/github-script. Unlike read_jobs() this follows
+    indentation only, so it works for any workflow file, whatever its layout.
     """
+    pattern = re.compile(r"^(\s*)(- )?(?:%s):\s*(.*?)\s*$" % "|".join(map(re.escape, keys)))
     lines = text.splitlines()
     index = 0
     while index < len(lines):
-        match = RUN.match(lines[index])
+        match = pattern.match(lines[index])
         index += 1
         if not match or lines[index - 1].lstrip().startswith("#"):
             continue
@@ -185,17 +207,43 @@ def script_lines(text):
 TERM = re.compile(r"^github\.(event_name|ref)\s*==\s*'([^']*)'$")
 
 
+def _expression(condition):
+    text = condition.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    return text
+
+
+def gate_runs(condition, event, ref):
+    """Say whether the gate job with this `if:` runs for the event and ref.
+
+    The gate must run although a job it needs failed, so its `if:` is
+    `always()`, alone or followed by `&&` and a condition of the form that
+    job_runs() knows. Anything else raises ConditionError: without
+    `always()` GitHub skips the gate when a job it needs did not pass.
+    """
+    text = _expression(condition or "")
+    if text == "always()":
+        return True
+    match = re.match(r"^always\(\)\s*&&\s*(\S.*)$", text)
+    if not match:
+        raise ConditionError(
+            f"`if: {condition}` does not begin with `always()` alone or `always() && ...`")
+    return job_runs(match.group(1), event, ref)
+
+
 def job_runs(condition, event, ref):
     """Say whether a job with this `if:` runs for the event and ref.
 
     Known form: terms `github.event_name == '...'` or `github.ref == '...'`,
-    joined by `||`. No `if:` means the job always runs.
+    joined by `||`, with or without one pair of brackets around the whole.
+    No `if:` means the job always runs.
     """
     if condition is None or condition == "":
         return True
-    text = condition.strip()
-    if text.startswith("${{") and text.endswith("}}"):
-        text = text[3:-2].strip()
+    text = _expression(condition)
+    if text.startswith("(") and text.endswith(")") and "(" not in text[1:] and ")" not in text[:-1]:
+        text = text[1:-1].strip()
     result = False
     for term in text.split("||"):
         match = TERM.match(term.strip())

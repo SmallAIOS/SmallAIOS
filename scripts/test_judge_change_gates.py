@@ -116,6 +116,26 @@ class JudgeTests(unittest.TestCase):
         self.assert_verdict(needs(title="skipped"), PR, False, "FAIL  title (Title Check)")
         self.assert_verdict(needs(report="skipped"), PR, False, "FAIL  report (Report)")
 
+    def test_job_that_the_workflow_leaves_out_of_pull_requests(self):
+        # A mandatory job with `if: ... == 'schedule'` is skipped on every
+        # pull request. Accepting that would let it check nothing for ever.
+        for condition in ("github.event_name == 'schedule'", "github.event_name == 'push'"):
+            workflow = WORKFLOW.replace(
+                "  build:\n    name: Build\n",
+                f"  build:\n    name: Build\n    if: {condition}\n")
+            self.assert_verdict(
+                needs(build="skipped", test="skipped"), PR, False,
+                "FAIL  build (Build): skipped, because its `if:`",
+                "FAIL  test (Unit Tests): skipped, because its `if:`",
+                "A mandatory job must run for every pull request",
+                "2 of 5 mandatory jobs did not pass: build, test", workflow=workflow)
+        # On a push the same skip is what the file asks for.
+        workflow = WORKFLOW.replace("  build:\n    name: Build\n",
+                                    "  build:\n    name: Build\n"
+                                    "    if: github.event_name == 'schedule'\n")
+        self.assert_verdict(needs(build="skipped", test="skipped", title="skipped",
+                                  report="skipped"), PUSH, True, workflow=workflow)
+
     def test_branch_condition(self):
         self.assert_verdict(needs(title="skipped", report="skipped", sonar="skipped"),
                             PUSH, False, "FAIL  sonar (Analysis)")
