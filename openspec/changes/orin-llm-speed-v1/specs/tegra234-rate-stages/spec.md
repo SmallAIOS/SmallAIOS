@@ -29,7 +29,7 @@ A rate stage SHALL change one rate. It SHALL run only when a file on the stick n
 - **THEN** neither is asked for, and serial says why
 
 ### Requirement: Only listed rates are asked for
-The kernel SHALL send only rates from a list in the image: for the memory 2133 and 3199 MHz, for the GPU's core clock 408, 612 and 918 MHz. It SHALL never ask for 1173 MHz. A refusal by the power controller SHALL end the stage and SHALL NOT be asked again.
+The kernel SHALL send only rates from a list in the image, each with a recorded source: for the memory 2133 and 3199 MHz, for the GPU's core clock 408, 612 and 918 MHz. It SHALL never ask for 1173 MHz. A refusal by the power controller SHALL end the stage and SHALL NOT be asked again.
 
 #### Scenario: Rate not on the list
 - **WHEN** the file names a rate that is not on the list
@@ -40,7 +40,7 @@ The kernel SHALL send only rates from a list in the image: for the memory 2133 a
 - **THEN** the stage ends with the answer's words on serial, and work goes on only at the rates before
 
 ### Requirement: A stage begins with a short burst and has limits
-A rate stage SHALL begin with load of at most 10 seconds, after which it waits for the person at the board. The stage SHALL end itself when the chip reaches 85 °C. The plan's limit at the supply SHALL be stated in the stage's record together with the reading of the burst.
+A rate stage SHALL begin with load of at most 10 seconds, after which it waits for the person at the board. The stage SHALL end itself when the chip reaches 85 °C. The limit at the supply SHALL be stated in the stage's record together with the reading of the burst.
 
 #### Scenario: Burst above the limit
 - **WHEN** the reading during the burst is above the plan's limit
@@ -50,12 +50,31 @@ A rate stage SHALL begin with load of at most 10 seconds, after which it waits f
 - **WHEN** the chip reaches 85 °C during a rate stage
 - **THEN** launches stop, the fan is at full speed, and serial names the temperature and the rates
 
+### Requirement: The limit protects the supply and the module
+The limit of a rate stage SHALL be no higher than the plan's limit for the supply, and SHALL keep the module's input within its rating. Until the share of the rest of the board was measured, the whole reading at the supply SHALL be counted as the module's. At its end a stage SHALL ask for the rate before.
+
+#### Scenario: Share of the rest not measured
+- **WHEN** no measurement says how much of the reading is the carrier's, the fan's and the stick's
+- **THEN** the limit at the supply is the module's rating alone
+
+#### Scenario: Reading near the plan's limit
+- **WHEN** a stage's reading is above 32 W and at or below its limit
+- **THEN** the stage may finish, and no further rate stage is run
+
+#### Scenario: Stage ends
+- **WHEN** a rate stage ends, passed or failed, and the power controller still answers
+- **THEN** the rate before is asked for, and serial shows the rates reported after it
+
 ### Requirement: The rate seen is the rate recorded
 After each request and after each answer the kernel SHALL print the rates that the power controller reports. A speed SHALL be recorded for the rates seen, not for the rates asked for.
 
 #### Scenario: Request not held
 - **WHEN** the memory rate seen after an answer is not the one asked for
 - **THEN** the record holds the rate seen, and the stage is not called by the rate asked for
+
+#### Scenario: Answer and reading rate disagree
+- **WHEN** the power controller reports the rate asked for, and the kernels read no faster than at the rate before
+- **THEN** the record says that the rate is not confirmed, and no speed is recorded for it
 
 ### Requirement: Nothing outlasts a power cut
 A rate stage SHALL write nothing that the board keeps without power: no fuse, no firmware, no stored setting. The first cold start after a rate stage SHALL show the rates of a start before it.

@@ -50,6 +50,17 @@ A result that the next kernel reads on the GPU SHALL NOT need to pass through th
 - **WHEN** a result read back in the compared pass is outside its bound
 - **THEN** the step fails, and serial names the kernel, the layer and the first place
 
+### Requirement: The compared pass judges each kernel alone
+In the compared pass the CPU SHALL compute its own result for a kernel from the inputs that the GPU's kernel had, read back, and SHALL NOT pass its results on. A committed bound SHALL NOT be wider than the tolerance that the operator contract sets for that kind of kernel.
+
+#### Scenario: Error from an earlier kernel
+- **WHEN** a norm's result is within its bound and the product after it reads that result on the GPU
+- **THEN** the CPU works out that product from the GPU's norm, and the product is judged by its own rule alone
+
+#### Scenario: Bound wider than the contract's
+- **WHEN** a kernel's committed bound is wider than the operator contract's tolerance for its kind
+- **THEN** the image does not offer the stage
+
 ### Requirement: A reduction on the GPU reaches no more memory than a product does
 A kernel that adds over a row SHALL be launched only in a form whose every descriptor field has a recorded source. It SHALL have its own stand-in on the CPU that adds in the kernel's order.
 
@@ -65,7 +76,11 @@ When the GPU chooses the token, the compared pass SHALL read the logits back, an
 - **THEN** the GPU chooses the one that the CPU's rule chooses
 
 ### Requirement: Guards run at least once for each token
-In the timed answer the memory beside results and the ring's entries SHALL be compared at least once for each token. In the compared pass they SHALL be compared for each submit. The PMU SHALL be looked after within its limit in both.
+In the timed answer the memory beside results and the ring's entries SHALL be compared at least once for each token. In the compared pass they SHALL be compared for each submit. In both, a second reader SHALL compare everything that is new for a submit before its doorbell. The PMU SHALL be looked after within its limit in both.
+
+#### Scenario: Wrong new entry in the timed answer
+- **WHEN** a command or descriptor that was written for a submit of the timed answer is not what the second reader works out
+- **THEN** the doorbell is not rung
 
 #### Scenario: Stray write in the timed answer
 - **WHEN** a band beside a result changes during a token

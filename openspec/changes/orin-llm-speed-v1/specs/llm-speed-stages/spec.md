@@ -43,6 +43,13 @@ A stage's speed SHALL be reported only if the answer's tokens equal the recorded
 - **WHEN** a stage changes the order of a sum and no bound for it is in the repository
 - **THEN** the image does not offer the stage
 
+### Requirement: A timed run that nobody compares has the logits of a compared one
+Where an accelerator's results in the timed run are not compared one by one, the logits of the timed run SHALL have the bits of those of a run of the same boot in which every result is compared. No stage SHALL drop this comparison.
+
+#### Scenario: Logits differ between the two runs
+- **WHEN** one logit of the timed run has other bits than in the compared run
+- **THEN** the stage fails, its speed is in no table, and serial names the position
+
 ### Requirement: Repeats
 A stage's figure on a bare board SHALL be the median of at least 3 boots, reported with the lowest and the highest value and the number of boots.
 
@@ -78,6 +85,17 @@ Beside each answer the kernel SHALL print, for each kind of operator, whether th
 #### Scenario: Stage without its accelerator part
 - **WHEN** an image lacks the accelerator's part of a stage
 - **THEN** the stage is not offered, and nothing runs on the CPU under the stage's name
+
+### Requirement: More load on a board waits for a power measurement
+A stage that puts more CPU cores to work, or that raises a clock or a memory rate, SHALL run on a board only after the power of the load before it was measured at the supply and recorded, and only with a stated limit and a stated way back. A stage that does neither SHALL NOT wait for a meter.
+
+#### Scenario: More cores, nothing measured
+- **WHEN** no power figure is recorded for the answer on one core
+- **THEN** the answer on more cores is not run on the board, unless the owner's dated decision says otherwise, and its record then says "power: not measured"
+
+#### Scenario: Stage at today's clocks on one core
+- **WHEN** a stage changes neither cores nor rates
+- **THEN** it runs without a power measurement, and its record says "power: not measured" if there was none
 
 ### Requirement: Shared-out CPU work keeps each row's order
 When a matrix product is shared among CPU cores, each output SHALL be computed on one core in the order of the single-core code, and the result SHALL have its bits. Cores that only compute SHALL NOT allocate memory.
