@@ -1,32 +1,6 @@
 # Tasks
 
-Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 can start at once and in parallel. Owner decision 1 comes before group 2, decision 8 before 3.1, and decisions 2, 3, 5 and 9 before group 4. Decision 10 (split into four changes) comes before the first task.
-
-## 1. Phase 0A: stop false assurance
-
-- [ ] 1.1 Write `docs/crypto-inventory.md` with every use of cryptography, its location, algorithm, purpose, running state and protection period; verify by comparing it with a search for all callers of `security::crypto` and all crypto code outside that crate
-- [ ] 1.2 Make `seed_from_hardware` (`security/src/crypto/csprng.rs`) return an error when a source is missing or fails, check the RNDR status flag, and test for RDRAND with CPUID, and use the random source of the operating system in container mode on every architecture; verify with tests for each failure path that the generator stays unseeded, and that the x86-64 container no longer executes RDRAND for its seed
-- [ ] 1.3 Make `verify_model_data` (`onnx-rt/src/model_verify.rs`) reject a model whose signature it cannot check; verify with a test that a file ending in `SAIOSMDL` is refused under Enforce and WarnOnly
-- [ ] 1.4 Make IPC TLS (`ipc/src/tls.rs`), DDS security (`bus/src/dds/security.rs`), QUIC packet protection (`net/src/quic`) and the audit `NoopSigner` return "unsupported" outside tests, and remove the retired group number `0x6399`; verify with one refusal test for each
-- [ ] 1.5 Correct the claims in `README.md`, `CLAUDE.md`, `docs/architecture.md`, `docs/nist/*.rst`, `docs/security/nist-800-53-ssp.md`, `docs/requirements.rst`, `docs/boot-security-matrix.md`, `docs/tls-client.md`, `docs/advanced-features-roadmap.md`, `docs/crypto-validation.md`, the headers in `security/src` and the FIPS references in `security/src/compliance` and `security/src/supply_chain`; verify with a table in the pull request that lists each claim, its evidence or its correction
-- [ ] 1.6 Update the overlapping plans with the `openspec-update-change` skill: vectors and oracles in `formal-proving-and-redteam-v1` (tasks 2.2 and 2.3 move here), signature format and level in `boot-root-of-trust-v1`, `remote-update-v1`, `remote-attestation-v1`, `op-tee-bridge-v1`, `fpga-manager-v1`, and ML-DSA instead of Ed25519 certificates in `zenoh-telemetry-transport-v1`; verify each with `openspec validate --strict` and note any error that existed before
-- [ ] 1.7 Extend the ban list in `deny.toml` as the `crypto-validation-policy` delta names it; verify that `cargo deny check bans` passes and that a trial branch with one banned crate fails
-
-## 2. Phase 0B: repair ML-KEM-768 and ML-DSA-65
-
-- [ ] 2.1 Add a converter that turns the ACVP and Wycheproof files into compact test data, with source commit, SHA-256 hashes and licence notices; check in the data for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE128/256, SHA3-256/512; verify that a second conversion gives identical files and record the added repository size
-- [ ] 2.2 Replay the Ed25519, X25519, SHA3-256 and SHAKE256 vectors in the default test group; verify that all pass and that skipped cases are counted with a reason
-- [ ] 2.3 Add SHAKE128 and SHA3-512 to `security/src/crypto/sha3.rs`; verify with their ACVP vectors
-- [ ] 2.4 Correct ML-KEM hashing and matrix order (`ml_kem.rs`: SHAKE128 sampling, index order, `d‖k` seed, SHA3-512 as G, no extra key hash); verify that all vectors with a computed result pass; the key checks follow in the next task
-- [ ] 2.5 Add the ML-KEM checks of encapsulation key, decapsulation key and ciphertext length; verify that all "bad key" vectors are refused
-- [ ] 2.6 Replace divisions of secret values in ML-KEM with multiplication and shift; verify against the old formula for every coefficient value and every compression width, and check in CI that the release assembly for x86-64, AArch64 and RISC-V has no divide instruction with a secret operand in these functions; divisions of public data, such as `use_hint_coeff` in ML-DSA, stay allowed
-- [ ] 2.7 Correct ML-DSA (`ml_dsa.rs`: SHAKE128 sampling in the NTT domain, `seed‖k‖l`, 48-byte challenge, packed w1, context prefix); verify that all key generation, signing and verification vectors pass
-- [ ] 2.8 Add the ML-DSA input checks (hint encoding, secret key ranges, context length, signing-loop limit of at least 821 from NIST's list of potential corrections of 2026-07-31; the published FIPS 204 says 814); verify with the Wycheproof rejection cases and a test that flips every byte of a signature
-- [ ] 2.9 Measure the peak stack of ML-DSA-65 verification in release builds for the three architectures; verify that the numbers are recorded, and that no kernel path calls it while it needs more than the kernel stack allows
-- [ ] 2.10 Generate all fixtures that hold old keys or signatures again; verify that `just test-all` passes and raise `min_tests` in `ci/test-matrix.toml` so that lost vector tests fail the job
-- [ ] 2.11 Add differential tests against libcrux and RustCrypto in the separate `fuzz` workspace; verify that a deliberately broken copy is caught and that no oracle appears in a product dependency tree
-- [ ] 2.12 Test the TLS client with `require_pqc = true` against an independent TLS 1.3 server that supports X25519MLKEM768, run as a separate program in CI; verify that the handshake completes and data is exchanged
-- [ ] 2.13 Update `docs/crypto-validation.md` (gap table, the 2026-12 failure and its cause, the renewed build-or-adopt decision, allowed wording); verify that each corpus row names the test that replays it
+Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 moved on 2026-12-30: phase 0A to `security-honest-refusal-v1`, phase 0B to `pqc-fips-conformance-v1`. The numbers of the other groups stay, because other documents refer to them. Both changes come before group 3. Owner decision 8 comes before 3.1, and decisions 2, 3, 5 and 9 before group 4.
 
 ## 3. Phase 1: agility and larger parameter sets
 
@@ -52,7 +26,8 @@ Phases, done-criteria and dependencies are in `design.md`. Groups 1 and 2 can st
 - [ ] 4.10 Add the security version and a stored minimum per purpose and artifact name, raised for images only after a confirmed start and for models only by an operator or signed policy; verify that fallback to the previous slot works and that the status names the kind of storage
 - [ ] 4.11 Add the signed release list with digests of binaries and container images to `release.yml`, and pin all CI actions to full commit hashes; verify with a trial run that a missing signature stops publishing
 - [ ] 4.12 Write the key ceremony runbook (roles, creation, rotation, revocation, signing the fallback image again after a revocation, loss of a root key, emergency change to LMS), with separate rules for ML-DSA keys (backup allowed) and LMS keys (export, copy and backup forbidden); verify with a rehearsal by two people using development keys
-- [ ] 4.13 Update `openspec/smallaios-kernel/specs/boot-integrity`, `docs/boot-security-matrix.md` and `docs/release-runbook.md`, stating that a kernel checking itself is not a root of trust, and remove the unused hybrid KEM and hybrid signatures from `security/src/crypto/hybrid.rs`; verify that no Ed25519-only path remains in the inventory for signed artifacts
+- [ ] 4.13 Update `openspec/specs/boot-integrity`, `docs/boot-security-matrix.md` and `docs/release-runbook.md`, stating that a kernel checking itself is not a root of trust, and remove the unused hybrid KEM and hybrid signatures from `security/src/crypto/hybrid.rs`; verify that no Ed25519-only path remains in the inventory for signed artifacts
+- [ ] 4.14 (was part of 1.6; do this before 4.1) Update the overlapping plans with the `openspec-update-change` skill once decisions 2 and 3 are taken: signature format and level in `boot-root-of-trust-v1`, `remote-update-v1`, `remote-attestation-v1`, `op-tee-bridge-v1`, `fpga-manager-v1`, and ML-DSA instead of Ed25519 certificates in `zenoh-telemetry-transport-v1`; verify each with `openspec validate --strict` and note any error that existed before
 
 ## 5. Phase 3: TLS client
 
@@ -93,4 +68,5 @@ These steps depend on people, money or other changes, so they are not tracked he
 - Outside cryptography review (owner decision 7), and a run against the NIST demo server, which needs an account.
 - XMSS verifier, LMS for everyday signatures, P-384 group, certificate status checks, CAVP and CMVP certificates when their trigger in `design.md` occurs.
 - First boot link and fuses in `boot-root-of-trust-v1`, including the XMSS option on the Orin.
-- Archive this change after the checks above have passed.
+- When archiving, change the Purpose of `crypto-algorithm-policy` in `openspec/specs` to: "Defines which cryptographic algorithms SmallAIOS accepts for which purpose, how they are identified and exchanged, and how security code behaves while it is unfinished."
+- Archive this change after the checks above have passed, and after `security-honest-refusal-v1` and `pqc-fips-conformance-v1`, on whose specs it builds.
