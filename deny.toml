@@ -61,6 +61,10 @@ deny = [
     { crate = "mlkem-native", reason = "C crypto banned — docs/crypto-validation.md" },
     { crate = "pqcrypto-kyber", reason = "C crypto banned — docs/crypto-validation.md" },
     { crate = "pqcrypto-dilithium", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "pqcrypto-mlkem", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "pqcrypto-mldsa", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "pqcrypto-internals", reason = "C crypto banned — docs/crypto-validation.md" },
+    { crate = "oqs-sys", reason = "C crypto banned — docs/crypto-validation.md" },
 ]
 
 # Sources — crates.io only for production deps

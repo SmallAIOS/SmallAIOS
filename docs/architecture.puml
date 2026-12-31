@@ -23,7 +23,7 @@ package "Services" {
   [IPC] <<library>> as IPC
   [POSIX] <<library>> as PSX
   [File systems] <<library>> as FS
-  [Net\nTCP/IP | HTTP/2\nQUIC (not secure)] <<library>> as NET
+  [Net\nTCP/IP | HTTP/2\nQUIC (refuses to connect)] <<library>> as NET
 }
 
 package "Drivers" {

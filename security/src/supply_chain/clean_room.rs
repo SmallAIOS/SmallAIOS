@@ -149,7 +149,8 @@ impl Default for CleanRoomRegistry {
 ///
 /// These represent the major modules and their development provenance: the
 /// document that the code was written from. An entry does not say that the
-/// code passes the tests of that document; ML-KEM and ML-DSA do not yet.
+/// code passes the tests of that document; `docs/crypto-validation.md` says
+/// which vectors run.
 pub const KNOWN_ATTESTATIONS: &[(&str, &str, &str)] = &[
     ("smallaios-security", "crypto::sha3", "FIPS 202"),
     (

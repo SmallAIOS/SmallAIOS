@@ -131,7 +131,7 @@ pub const ATTACK_SURFACE: &[EntryPoint] = &[
         name: "onnx-model-load",
         data_format: DataFormat::OnnxProtobuf,
         validation: ValidationMechanism::SchemaValidation,
-        limitation: "ONNX operators are stubs",
+        limitation: "Model signatures cannot be checked; signed models are refused",
     },
     // K8s boundary
     EntryPoint {
@@ -154,7 +154,7 @@ pub const ATTACK_SURFACE: &[EntryPoint] = &[
         name: "tls-termination",
         data_format: DataFormat::Tls13Record,
         validation: ValidationMechanism::CertificateValidation,
-        limitation: "TLS is stub; only TCP stack is production",
+        limitation: "No TLS server exists; the setting is refused and HTTP is plain",
     },
     EntryPoint {
         boundary: TrustBoundary::Network,
