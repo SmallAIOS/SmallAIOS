@@ -12,11 +12,45 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
 use super::buddy::{BuddyAllocator, MAX_TRACKED_BYTES};
 use super::slab::{self, SlabAllocator};
 use super::PhysAddr;
 use super::PAGE_SIZE_4K;
+
+/// Asked before the heap is used, if set: whether the caller is one that must
+/// not use it.
+static FORBIDDEN: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+
+/// The heap has no lock: it belongs to the core that runs the system. From
+/// now on `check` is asked before every use of it, and a caller for which it
+/// says yes panics before anything of the heap is read or changed. `None`:
+/// nobody is asked any more.
+///
+/// A machine with cores that only compute gives a check here that knows them,
+/// before it starts the first one. `check` must be safe to call from any
+/// core, and must not use the heap.
+pub fn forbid_where(check: Option<fn() -> bool>) {
+    let check = check.map_or(ptr::null_mut(), |check| check as *mut ());
+    FORBIDDEN.store(check, Relaxed);
+}
+
+/// Panics if the caller must not use the heap. One load if nobody is asked.
+#[inline]
+fn refuse_the_forbidden() {
+    let check = FORBIDDEN.load(Relaxed);
+    if check.is_null() {
+        return;
+    }
+    // SAFETY: not null, so it is a `fn() -> bool` that `forbid_where` stored
+    // as a pointer; a function pointer and a data pointer have one size on
+    // every target of this kernel.
+    let check = unsafe { core::mem::transmute::<*mut (), fn() -> bool>(check) };
+    if check() {
+        panic!("the heap was used where it is forbidden");
+    }
+}
 
 /// The global kernel allocator.
 ///
@@ -154,6 +188,7 @@ unsafe fn try_buddy_alloc(inner: &mut KernelAllocatorInner, size: usize, align: 
 
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        refuse_the_forbidden();
         let inner = &mut *self.inner.get();
         if !inner.initialized {
             return ptr::null_mut();
@@ -175,6 +210,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        refuse_the_forbidden();
         let inner = &mut *self.inner.get();
         if !inner.initialized || ptr.is_null() {
             return;
@@ -232,6 +268,7 @@ pub fn global_allocator() -> &'static KernelAllocator {
 #[cfg(test)]
 mod tests {
     extern crate alloc;
+    extern crate std;
     use super::*;
     use alloc::alloc::{alloc_zeroed, dealloc};
     use alloc::boxed::Box;
@@ -249,6 +286,50 @@ mod tests {
             test(&heap, base);
             dealloc(start, memory);
         }
+    }
+
+    std::thread_local! {
+        /// Whether this thread stands in for a core that must not use the heap.
+        static COMPUTES_ONLY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_forbidden_caller_panics_before_the_heap_is_touched() {
+        with_heap(64 * PAGE_SIZE_4K, |heap, _| unsafe {
+            // For all tests of this program at once, so it says no to every
+            // thread but the one that asks for a yes.
+            forbid_where(Some(|| COMPUTES_ONLY.with(|only| only.get())));
+            let (small, large) = (
+                Layout::from_size_align(64, 8).unwrap(),
+                Layout::from_size_align(3 * PAGE_SIZE_4K, PAGE_SIZE_4K).unwrap(),
+            );
+            let (a, b) = (heap.alloc(small), heap.alloc(large));
+            assert!(!a.is_null() && !b.is_null());
+            let free = heap.buddy().free_pages();
+            COMPUTES_ONLY.with(|only| only.set(true));
+            let refused = |use_it: &dyn Fn()| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(use_it));
+                let message = caught.expect_err("the heap was used");
+                assert_eq!(
+                    message.downcast_ref::<&str>(),
+                    Some(&"the heap was used where it is forbidden")
+                );
+            };
+            refused(&|| {
+                let _ = heap.alloc(small);
+            });
+            refused(&|| {
+                let _ = heap.alloc(large);
+            });
+            refused(&|| heap.dealloc(a, small));
+            refused(&|| heap.dealloc(b, large));
+            COMPUTES_ONLY.with(|only| only.set(false));
+            // Nothing was taken or given back meanwhile.
+            assert_eq!(heap.buddy().free_pages(), free);
+            heap.dealloc(a, small);
+            heap.dealloc(b, large);
+            assert!(heap.buddy().free_pages() > free);
+        });
     }
 
     #[test]
