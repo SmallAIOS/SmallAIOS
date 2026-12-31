@@ -14,6 +14,7 @@
 #![cfg(all(feature = "model-files", target_os = "uefi"))]
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use smallaios_kernel::model_files::{self, Entry, Sha256, MANIFEST, MAX_FILES, MAX_MANIFEST};
 use smallaios_kernel::sched::timer::read_cntfrq;
@@ -144,12 +145,14 @@ impl Opened {
         for (to, from) in wide.iter_mut().zip(name.bytes()) {
             *to = u16::from(from);
         }
-        let mut found = core::ptr::null_mut();
-        let status = unsafe { ((*self.0).open)(self.0, &mut found, wide.as_ptr(), OPEN_READ, 0) };
-        if status.is_success() && !found.is_null() {
-            Ok(Self(found))
-        } else {
-            Err(status)
+        // None is the null pointer, so UEFI can fill this in.
+        let mut found: Option<NonNull<File>> = None;
+        let status = unsafe {
+            ((*self.0).open)(self.0, (&raw mut found).cast(), wide.as_ptr(), OPEN_READ, 0)
+        };
+        match found.filter(|_| status.is_success()) {
+            Some(found) => Ok(Self(found.as_ptr())),
+            None => Err(status),
         }
     }
 
@@ -293,27 +296,27 @@ unsafe fn read_checked<'a>(
 /// Where the kernel itself was started from.
 unsafe fn open_directory(services: &BootServices, image: Handle) -> Result<Opened, Failure> {
     let protocol = |handle, guid, what| {
-        let mut found = core::ptr::null_mut();
-        let status = unsafe { (services.handle_protocol)(handle, guid, &mut found) };
-        if status.is_success() && !found.is_null() {
-            Ok(found)
-        } else {
-            Err(Failure::Call(what, status))
-        }
+        let mut found: Option<NonNull<c_void>> = None;
+        let status = unsafe { (services.handle_protocol)(handle, guid, (&raw mut found).cast()) };
+        found
+            .filter(|_| status.is_success())
+            .ok_or(Failure::Call(what, status))
     };
     let loaded = protocol(image, &LOADED_IMAGE_GUID, "asking where we started from")?;
-    let device = unsafe { (*(loaded as *const LoadedImage)).device_handle };
+    let device = unsafe { loaded.cast::<LoadedImage>().as_ref().device_handle };
     let volume = protocol(
         device,
         &SIMPLE_FILE_SYSTEM_GUID,
         "looking for a file system",
-    )? as *mut SimpleFileSystem;
-    let mut root = core::ptr::null_mut();
-    let status = unsafe { ((*volume).open_volume)(volume, &mut root) };
-    if !status.is_success() || root.is_null() {
+    )?
+    .cast::<SimpleFileSystem>()
+    .as_ptr();
+    let mut root: Option<NonNull<File>> = None;
+    let status = unsafe { ((*volume).open_volume)(volume, (&raw mut root).cast()) };
+    let Some(root) = root.filter(|_| status.is_success()) else {
         return Err(Failure::Call("opening the volume", status));
-    }
-    unsafe { Opened(root).open("model") }.map_err(|status| {
+    };
+    unsafe { Opened(root.as_ptr()).open("model") }.map_err(|status| {
         if status == Status::NOT_FOUND {
             Failure::NoModel
         } else {
