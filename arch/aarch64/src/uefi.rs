@@ -33,6 +33,8 @@ pub struct Status(pub usize);
 impl Status {
     /// `EFI_SUCCESS` (= 0).
     pub const SUCCESS: Status = Status(0);
+    /// `EFI_NOT_FOUND`.
+    pub const NOT_FOUND: Status = Status(0x8000_0000_0000_000E);
 
     /// True if `self == EFI_SUCCESS`.
     pub fn is_success(self) -> bool {
@@ -140,10 +142,13 @@ pub struct MemoryDescriptor {
 ///   UninstallProtocolInterface, HandleProtocol, Reserved,
 ///   RegisterProtocolNotify, LocateHandle, LocateDevicePath,
 ///   InstallConfigurationTable, LoadImage, StartImage, Exit,
-///   UnloadImage, **ExitBootServices**, ... (more after).
+///   UnloadImage, **ExitBootServices**, GetNextMonotonicCount, Stall,
+///   SetWatchdogTimer, ConnectController, DisconnectController,
+///   OpenProtocol, CloseProtocol, OpenProtocolInformation,
+///   ProtocolsPerHandle, **LocateHandleBuffer**, **LocateProtocol**,
+///   ... (more after).
 ///
-/// We stop at `ExitBootServices` (slot #27 after Hdr) because nothing
-/// past that point is reached before we leave UEFI.
+/// We stop at `LocateProtocol` because nothing past it is used.
 #[repr(C)]
 pub struct BootServices {
     pub header: TableHeader,
@@ -153,8 +158,13 @@ pub struct BootServices {
     pub restore_tpl: usize,
 
     // Memory Services (5 fn ptrs).
-    pub allocate_pages: usize,
-    pub free_pages: usize,
+    pub allocate_pages: unsafe extern "efiapi" fn(
+        allocate_type: u32,
+        memory_type: u32,
+        pages: usize,
+        address: *mut u64,
+    ) -> Status,
+    pub free_pages: unsafe extern "efiapi" fn(address: u64, pages: usize) -> Status,
     pub get_memory_map: unsafe extern "efiapi" fn(
         memory_map_size: *mut usize,
         memory_map: *mut MemoryDescriptor,
@@ -177,7 +187,11 @@ pub struct BootServices {
     pub install_protocol_interface: usize,
     pub reinstall_protocol_interface: usize,
     pub uninstall_protocol_interface: usize,
-    pub handle_protocol: usize,
+    pub handle_protocol: unsafe extern "efiapi" fn(
+        handle: Handle,
+        protocol: *const Guid,
+        interface: *mut *mut c_void,
+    ) -> Status,
     pub _reserved: usize,
     pub register_protocol_notify: usize,
     pub locate_handle: usize,
@@ -191,6 +205,238 @@ pub struct BootServices {
     pub unload_image: usize,
     pub exit_boot_services:
         unsafe extern "efiapi" fn(image_handle: Handle, map_key: usize) -> Status,
+
+    // Miscellaneous, driver support and protocol services (9 slots).
+    pub get_next_monotonic_count: usize,
+    pub stall: usize,
+    /// Reset the machine after so many seconds; 0 switches the timer off.
+    pub set_watchdog_timer: unsafe extern "efiapi" fn(
+        seconds: usize,
+        code: u64,
+        data_size: usize,
+        data: *const u16,
+    ) -> Status,
+    pub connect_controller: usize,
+    pub disconnect_controller: usize,
+    pub open_protocol: usize,
+    pub close_protocol: usize,
+    pub open_protocol_information: usize,
+    pub protocols_per_handle: usize,
+    pub locate_handle_buffer: unsafe extern "efiapi" fn(
+        search_type: u32,
+        protocol: *const Guid,
+        search_key: *const c_void,
+        count: *mut usize,
+        handles: *mut *mut Handle,
+    ) -> Status,
+    pub locate_protocol: unsafe extern "efiapi" fn(
+        protocol: *const Guid,
+        registration: *const c_void,
+        interface: *mut *mut c_void,
+    ) -> Status,
+}
+
+/// `LocateHandleBuffer` search type: handles that have a protocol.
+pub const SEARCH_BY_PROTOCOL: u32 = 2;
+
+// The firmware's table is an array of pointers after a 24-byte header, so a
+// missing or extra slot would call the wrong function.
+const _: () = {
+    use core::mem::offset_of;
+    assert!(offset_of!(BootServices, allocate_pages) == 40);
+    assert!(offset_of!(BootServices, get_memory_map) == 56);
+    assert!(offset_of!(BootServices, set_watchdog_timer) == 256);
+    assert!(offset_of!(LoadedImage, device_handle) == 24);
+    assert!(offset_of!(File, read) == 32);
+    assert!(offset_of!(File, get_info) == 64);
+    assert!(offset_of!(FileInfo, file_size) == 8);
+    assert!(size_of::<FileInfo>() == 80);
+    assert!(offset_of!(BootServices, handle_protocol) == 152);
+    assert!(offset_of!(BootServices, exit_boot_services) == 232);
+    assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
+    assert!(offset_of!(BootServices, locate_protocol) == 320);
+    assert!(offset_of!(SystemTable, console_out_handle) == 56);
+    assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(GraphicsOutput, blt) == 16);
+    assert!(offset_of!(GraphicsOutput, mode) == 24);
+    assert!(offset_of!(GraphicsMode, info) == 8);
+    assert!(offset_of!(GraphicsMode, frame_buffer_base) == 24);
+    assert!(offset_of!(GraphicsMode, frame_buffer_size) == 32);
+    assert!(offset_of!(GraphicsModeInfo, width) == 4);
+    assert!(offset_of!(GraphicsModeInfo, pixel_format) == 12);
+    assert!(offset_of!(GraphicsModeInfo, pixels_per_scan_line) == 32);
+};
+
+/// `AllocatePages`: wherever there is room.
+pub const ALLOCATE_ANY_PAGES: u32 = 0;
+/// `EfiLoaderData`: memory that belongs to the program UEFI started.
+pub const EFI_LOADER_DATA: u32 = 2;
+
+/// `EFI_LOADED_IMAGE_PROTOCOL_GUID` (UEFI 2.10 §9.1).
+pub const LOADED_IMAGE_GUID: Guid = Guid {
+    a: 0x5b1b_31a1,
+    b: 0x9562,
+    c: 0x11d2,
+    d: [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+/// The beginning of `EFI_LOADED_IMAGE_PROTOCOL`.
+#[repr(C)]
+pub struct LoadedImage {
+    pub revision: u32,
+    pub parent: Handle,
+    pub system_table: *const SystemTable,
+    /// The device the image was read from.
+    pub device_handle: Handle,
+}
+
+/// `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID` (UEFI 2.10 §13.4).
+pub const SIMPLE_FILE_SYSTEM_GUID: Guid = Guid {
+    a: 0x964e_5b22,
+    b: 0x6459,
+    c: 0x11d2,
+    d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+/// `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL`.
+#[repr(C)]
+pub struct SimpleFileSystem {
+    pub revision: u64,
+    pub open_volume: unsafe extern "efiapi" fn(this: *mut Self, root: *mut *mut File) -> Status,
+}
+
+/// `EFI_FILE_MODE_READ`.
+pub const OPEN_READ: u64 = 1;
+
+/// The beginning of `EFI_FILE_PROTOCOL` (UEFI 2.10 §13.5): a file or a
+/// directory.
+#[repr(C)]
+pub struct File {
+    pub revision: u64,
+    pub open: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        found: *mut *mut Self,
+        name: *const u16,
+        mode: u64,
+        attributes: u64,
+    ) -> Status,
+    pub close: unsafe extern "efiapi" fn(this: *mut Self) -> Status,
+    pub delete: usize,
+    pub read:
+        unsafe extern "efiapi" fn(this: *mut Self, size: *mut usize, buffer: *mut c_void) -> Status,
+    pub write: usize,
+    pub get_position: usize,
+    pub set_position: usize,
+    pub get_info: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        kind: *const Guid,
+        size: *mut usize,
+        buffer: *mut c_void,
+    ) -> Status,
+}
+
+/// `EFI_FILE_INFO_ID` (UEFI 2.10 §13.5).
+pub const FILE_INFO_GUID: Guid = Guid {
+    a: 0x0957_6e92,
+    b: 0x6d3f,
+    c: 0x11d2,
+    d: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+/// `EFI_FILE_INFO`, without the name that follows it.
+#[repr(C)]
+pub struct FileInfo {
+    pub size: u64,
+    pub file_size: u64,
+    pub physical_size: u64,
+    pub times: [[u64; 2]; 3],
+    pub attribute: u64,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID` (UEFI 2.10 §12.9).
+pub const GRAPHICS_OUTPUT_GUID: Guid = Guid {
+    a: 0x9042_a9de,
+    b: 0x23dc,
+    c: 0x4a38,
+    d: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+};
+
+/// `EFI_GRAPHICS_OUTPUT_BLT_OPERATION`: one pixel into an area of the screen.
+pub const BLT_VIDEO_FILL: u32 = 0;
+/// A picture in memory onto the screen.
+pub const BLT_BUFFER_TO_VIDEO: u32 = 2;
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`. Modes are left as the firmware set them.
+#[repr(C)]
+pub struct GraphicsOutput {
+    pub query_mode: usize,
+    pub set_mode: usize,
+    /// `Blt`. A pixel in `buffer` is `0x00RRGGBB`. `delta` is the length of a
+    /// line of `buffer` in bytes, or 0 if it is as wide as the area.
+    pub blt: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        buffer: *const u32,
+        operation: u32,
+        source_x: usize,
+        source_y: usize,
+        destination_x: usize,
+        destination_y: usize,
+        width: usize,
+        height: usize,
+        delta: usize,
+    ) -> Status,
+    pub mode: *const GraphicsMode,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE`.
+#[repr(C)]
+pub struct GraphicsMode {
+    pub max_mode: u32,
+    pub mode: u32,
+    pub info: *const GraphicsModeInfo,
+    pub size_of_info: usize,
+    pub frame_buffer_base: u64,
+    pub frame_buffer_size: usize,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`.
+#[repr(C)]
+pub struct GraphicsModeInfo {
+    pub version: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 0 is RGB, 1 is BGR, 2 is described by `masks`, 3 has no framebuffer.
+    pub pixel_format: u32,
+    pub masks: [u32; 4],
+    pub pixels_per_scan_line: u32,
+}
+
+/// `NVIDIA_BPMP_IPC_PROTOCOL_GUID`, from `edk2-nvidia` r36.4.5
+/// `Silicon/NVIDIA/Include/Protocol/BpmpIpc.h`.
+pub const BPMP_IPC_GUID: Guid = Guid {
+    a: 0x2b56_0a1f,
+    b: 0x8e7b,
+    c: 0x45a0,
+    d: [0x96, 0x8f, 0x7c, 0xa8, 0x2b, 0xd2, 0xb5, 0x99],
+};
+
+/// `NVIDIA_BPMP_IPC_PROTOCOL`: send the BPMP a message through UEFI.
+///
+/// With a null `token` the call waits for the answer, **without a time
+/// limit**. It exists only while boot services are running.
+#[repr(C)]
+pub struct BpmpIpc {
+    pub communicate: unsafe extern "efiapi" fn(
+        this: *mut Self,
+        token: *mut c_void,
+        bpmp_phandle: u32,
+        message: u32,
+        tx: *const c_void,
+        tx_size: usize,
+        rx: *mut c_void,
+        rx_size: usize,
+        message_error: *mut i32,
+    ) -> Status,
 }
 
 /// `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` (UEFI 2.10 §12.4). The

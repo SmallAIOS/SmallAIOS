@@ -229,6 +229,7 @@ impl DataflowRunner {
                     Ok(resp) => return resp.encode(),
                     Err(IpcError::NotFound) => ResponseStatus::ModelNotFound,
                     Err(IpcError::InvalidProtocol) => ResponseStatus::InvalidInput,
+                    Err(IpcError::InvalidState) => ResponseStatus::Unavailable,
                     Err(_) => ResponseStatus::InternalError,
                 }
             }

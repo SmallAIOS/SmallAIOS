@@ -151,6 +151,8 @@ jobs:
         run: |
           python3 scripts/test_check_openspec_layout.py
           python3 scripts/check_openspec_layout.py
+      - name: Logo files are what the brand source gives
+        run: tools/brand/generate.py --check
 
   clippy:
     name: Clippy Lint
@@ -194,10 +196,19 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none, aarch64-unknown-uefi
       - run: cargo build --target aarch64-unknown-none -p smallaios-arch-aarch64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: The model loader builds without an operating system
+        run: |
+          for target in aarch64-unknown-none aarch64-unknown-uefi; do
+            cargo build --target "$target" -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder $BUILD_STD
+            tree=$(cargo tree --target "$target" -e normal -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder)
+            ! grep -q memmap2 <<< "$tree" || { echo "FAIL: memmap2 in $target"; exit 1; }
+          done
 
   build-jetson:
     name: Build Jetson Nano (Tegra X1)
@@ -573,7 +584,7 @@ jobs:
         run: >-
           cargo build --release --target aarch64-unknown-uefi
           -p smallaios-arch-aarch64 --bin smallaios-uefi
-          --no-default-features --features tegra234
+          --no-default-features --features tegra234,boot-screen
           $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
@@ -644,7 +655,7 @@ jobs:
         run: >-
           cargo build --release --target aarch64-unknown-uefi
           -p smallaios-arch-aarch64 --bin smallaios-uefi
-          --no-default-features --features tegra234
+          --no-default-features --features tegra234,boot-screen
           $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
@@ -694,6 +705,20 @@ jobs:
             echo "FAIL: kernel did not leave the firmware's vectors alone"
             exit 1
           }
+          # Once more with a screen: the kernel clears it, stays inside UEFI
+          # and goes on with text.
+          cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+          timeout 60 qemu-system-aarch64 \
+            -M virt -cpu cortex-a76 -m 1G -display none -device ramfb \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+            -device virtio-blk-pci,drive=hd0 \
+            -serial file:screen.log -monitor none -no-reboot || true
+          cat screen.log
+          for line in "Hello, world from SmallAIOS on Tegra234" "Exception vectors: left to UEFI" " ready"; do
+            grep -aqF "$line" screen.log || { echo "FAIL: with a screen, no '$line'"; exit 1; }
+          done
           if grep -aqF "TEST BUILD" target/aarch64-unknown-uefi/release/smallaios-uefi.efi; then
             echo "FAIL: the shipping file contains test-build code"
             exit 1
@@ -725,14 +750,17 @@ jobs:
       - name: Install QEMU + AArch64 UEFI firmware + mtools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
-      - name: Build the normal and the self-test image
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      - name: Build the normal, the self-test, the contained and the cooling-test image
         run: |
           set -euo pipefail
           mkdir -p build
-          for name in tick selftest; do
-            features=uefi-virt-test
-            [ "$name" = tick ] || features=uefi-virt-test,irq-selftest
+          for name in tick selftest contained; do
+            case $name in
+              tick)      features=uefi-virt-test ;;
+              selftest)  features=uefi-virt-test,irq-selftest ;;
+              contained) features=uefi-virt-test,contained ;;
+            esac
             cargo build --release --target aarch64-unknown-uefi \
               -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
               --no-default-features --features "$features" $BUILD_STD
@@ -742,8 +770,41 @@ jobs:
             mmd -i "$img" ::/EFI ::/EFI/BOOT
             mcopy -i "$img" target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi ::/EFI/BOOT/BOOTAA64.EFI
           done
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cooling.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,boot-screen,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features uefi-virt-test,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/model.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/llm.efi
+          cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
+      # orin-baremetal-llm-cpu-v1
+      - name: Read a model beside the kernel, and refuse damaged ones
+        run: |
+          set -euo pipefail
+          python3 scripts/make-model-dir.py --self-test
+          mkdir build/tiny
+          cp onnx-rt/tests/fixtures/granite-tiny/{config.json,tokenizer.json,model.safetensors} build/tiny/
+          (cd build/tiny && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS)
+          scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
+      - name: Answer a prompt with a tiny Granite, and stop when it gets hot
+        run: scripts/test-llm.sh tiny build/llm.efi build/tiny build/llm-logs
+      - name: Show the logs of a failed model test
+        if: failure()
+        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log || true
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
@@ -766,8 +827,10 @@ jobs:
           boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
           boot tick     ,acpi=off,virtualization=on vhe.log      cortex-a76 &
           boot tick     ,virtualization=on          wrong.log    cortex-a72 &
+          boot contained ,acpi=off                   guest.log    cortex-a76 &
+          boot contained ,acpi=off,virtualization=on alone.log    cortex-a72 &
           wait
-          for log in el2 el1 selftest vhe wrong; do echo "=== $log"; cat "$log.log"; done
+          for log in el2 el1 selftest vhe wrong guest alone; do echo "=== $log"; cat "$log.log"; done
           fail=0
           scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
           scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
@@ -782,7 +845,86 @@ jobs:
             echo "FAIL: the test build did not refuse a machine without the expected device tree"
             fail=1
           fi
+          # A kernel for contained use: boots below somebody else, shows no
+          # temperature, and does not leave UEFI when nobody is above it.
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 guest.log || fail=1
+          if ! grep -aq "temp_c=unknown:not-supplied fan=not-ours .*work=temperature-unknown" guest.log; then
+            echo "FAIL: the contained kernel does not say that the temperature is unknown"
+            fail=1
+          fi
+          if ! grep -aqF "nothing is above it" alone.log || grep -aqF "Calling ExitBootServices" alone.log ||
+             ! grep -aqE "failed to start .*Unsupported" alone.log; then
+            echo "FAIL: with nobody above it, the contained kernel did not return to UEFI"
+            fail=1
+          fi
           exit "$fail"
+      - name: Orin cooling, with one failure per boot
+        run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
+      - name: Show the logs of a failed cooling test
+        if: failure()
+        run: tail -n 40 cooling-logs/*.log
+      - name: Boot screen, compared pixel by pixel
+        if: success() || failure()
+        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny
+      - name: Show the logs of a failed boot screen test
+        if: failure()
+        run: tail -n 40 screen-logs/*.log
+
+  # The unit tests above run on x86 and see only the portable version. Not in
+  # the advisory job: this one must be able to fail.
+  neon-kernels:
+    name: NEON Kernel Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          targets: aarch64-unknown-linux-gnu
+      - name: Test the NEON dot product with emulated instructions
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu
+          cargo test --target aarch64-unknown-linux-gnu -p smallaios-onnx-rt \
+            --features safetensors --lib -- model_loader | tee neon.log
+          grep -q 'dot::tests::equals_the_plain_sum_for_every_length ... ok' neon.log
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
+          RUSTFLAGS: "-C target-feature=+crt-static"
+
+  # Needs no QEMU and must not be able to pass by accident, so it is not part
+  # of the advisory job above.
+  contained-image:
+    name: Contained Kernel Image Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: A contained kernel holds no fan, power controller or power-off code
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in normal contained; do
+            features=tegra234,boot-screen
+            [ "$name" = normal ] || features=tegra234,contained
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          scripts/check-contained-image.sh build/contained.efi build/contained.map \
+            build/normal.efi build/normal.map
 
   image-size:
     name: Image Size Check (<15 MB)
@@ -796,7 +938,7 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf
+          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf, aarch64-unknown-uefi
       - name: Build all release kernels
         run: |
           RUSTFLAGS="-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel" \
@@ -829,6 +971,31 @@ jobs:
           done
           if [ "$fail" -eq 1 ]; then exit 1; fi
           echo "All binaries within 15 MB limit."
+      - name: The Orin boot screen adds at most 64 KiB, and nothing when left out
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in with without; do
+            features=tegra234
+            [ "$name" = without ] || features=tegra234,boot-screen
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          # orin-baremetal-llm-cpu-v1: only the image made for it has the runtime.
+          # `[llm]` is in every line such an image prints about it.
+          for name in with without; do
+            ! grep -aqF -e '[llm]' -e '[model]' -e safetensors "build/$name.efi" ||
+              { echo "FAIL: $name.efi contains the language model runtime"; exit 1; }
+          done
+          RUSTFLAGS="-D warnings" cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,llm $BUILD_STD
+          grep -aqF '[llm]' target/aarch64-unknown-uefi/release/smallaios-uefi.efi ||
+            { echo "FAIL: the check above finds nothing even where it should"; exit 1; }
+          scripts/check-boot-screen-size.sh build/with.efi build/with.map build/without.efi build/without.map
 
   tla-verify:
     name: TLA+ Formal Verification
@@ -873,6 +1040,7 @@ jobs:
             XhciTransferRing
             IQRingBuffer
             AuditExport
+            BpmpChannel
           )
           failed=()
           timed_out=()
@@ -897,6 +1065,20 @@ jobs:
             fi
           done
           echo ""
+          # Each of these leaves one rule out. TLC must find what goes wrong
+          # (exit code 12), or the model proves nothing about the rule.
+          for cfg in BpmpChannelNoReset BpmpChannelNoWithdraw; do
+            rc=0
+            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
+              formal/tla/BpmpChannel.tla -config "formal/tla/$cfg.cfg" \
+              -workers auto -deadlock -noGenerateSpecTE > /dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 12 ]; then
+              echo "OK: $cfg goes wrong, as it must"
+            else
+              echo "FAIL: $cfg should have violated an invariant (exit code $rc)"
+              failed+=("$cfg")
+            fi
+          done
           echo "=== TLA+ Summary ==="
           echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
           echo "Failed (${#failed[@]}): ${failed[*]:-none}"

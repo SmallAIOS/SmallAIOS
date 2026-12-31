@@ -143,21 +143,21 @@ const _: () = {
 
 // ─── Page-table entries ──────────────────────────────────────────────────────
 
-const DESC_VALID: u64 = 1 << 0;
+pub(crate) const DESC_VALID: u64 = 1 << 0;
 /// In a valid entry above the last level: points to another table.
 /// At the last level it must be set.
-const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
+pub(crate) const DESC_TABLE_OR_PAGE: u64 = 1 << 1;
 /// `AP[1]`: accessible from EL0.
 const LEAF_EL0: u64 = 1 << 6;
-const LEAF_NOT_GLOBAL: u64 = 1 << 11;
-const LEAF_CONTIGUOUS: u64 = 1 << 52;
-const LEAF_PXN: u64 = 1 << 53;
+pub(crate) const LEAF_NOT_GLOBAL: u64 = 1 << 11;
+pub(crate) const LEAF_CONTIGUOUS: u64 = 1 << 52;
+pub(crate) const LEAF_PXN: u64 = 1 << 53;
 /// `XN` at EL2, `UXN` at EL1.
-const LEAF_XN: u64 = 1 << 54;
+pub(crate) const LEAF_XN: u64 = 1 << 54;
 /// `NSTable`, `APTable`, `XNTable`, `PXNTable`: limits that a table entry
 /// puts on everything below it.
-const TABLE_LIMITS: u64 = 0b1_1111 << 59;
-const DESC_ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
+pub(crate) const TABLE_LIMITS: u64 = 0b1_1111 << 59;
+pub(crate) const DESC_ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
 
 /// Whether entry `desc` selects device memory. `MAIR` holds one byte per
 /// attribute index; device types have a zero upper half.
@@ -195,21 +195,21 @@ const _: () = {
 
 /// Shape of a translation table tree with a 4 KiB granule.
 #[derive(Clone, Copy)]
-struct Tree {
-    root: u64,
+pub(crate) struct Tree {
+    pub root: u64,
     /// Level of the root table: 0, 1 or 2.
-    level: u32,
-    entries: usize,
+    pub level: u32,
+    pub entries: usize,
 }
 
 /// Address bits below those a table at `level` resolves.
-const fn level_shift(level: u32) -> u32 {
+pub(crate) const fn level_shift(level: u32) -> u32 {
     39 - 9 * level
 }
 
 impl Tree {
     /// `t0sz` must have passed [`check_el2_state`].
-    const fn new(ttbr: u64, t0sz: u64) -> Self {
+    pub(crate) const fn new(ttbr: u64, t0sz: u64) -> Self {
         let bits = 64 - t0sz as u32;
         let level = if bits > 39 {
             0
@@ -301,7 +301,7 @@ unsafe fn walk(
 ///
 /// # Safety
 /// As for [`walk`].
-unsafe fn leaf_of(tree: Tree, va: u64) -> u64 {
+pub(crate) unsafe fn leaf_of(tree: Tree, va: u64) -> u64 {
     let mut table = tree.root;
     let mut level = tree.level;
     let mut entries = tree.entries;
@@ -795,5 +795,5 @@ extern "C" fn el2_fatal(slot: u64, lr: u64) -> ! {
         show(" lr", lr);
         uart::puts("\n[el2] halted\n");
     }
-    crate::halt_loop()
+    crate::cooling::end_fatal()
 }

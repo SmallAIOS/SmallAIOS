@@ -202,7 +202,8 @@ pub fn validate_field(path: &ConfigPath, value: &Value) -> Result<(), Error> {
         "metrics.cpu_interval_ms"
         | "metrics.memory_interval_ms"
         | "metrics.network_interval_ms"
-        | "metrics.inference_interval_ms" => {
+        | "metrics.inference_interval_ms"
+        | "metrics.thermal_interval_ms" => {
             let n = value.as_u32()?;
             check_range_u32(
                 n,
@@ -473,6 +474,7 @@ fn apply_value_in_memory(c: &mut Config, path: &ConfigPath, value: &Value) -> Re
         "metrics.memory_interval_ms" => c.metrics.memory_interval_ms = value.as_u32()?,
         "metrics.network_interval_ms" => c.metrics.network_interval_ms = value.as_u32()?,
         "metrics.inference_interval_ms" => c.metrics.inference_interval_ms = value.as_u32()?,
+        "metrics.thermal_interval_ms" => c.metrics.thermal_interval_ms = value.as_u32()?,
         "metrics.adaptive_cpu_high_pct" => c.metrics.adaptive_cpu_high_pct = value.as_u32()?,
         "metrics.adaptive_cpu_low_pct" => c.metrics.adaptive_cpu_low_pct = value.as_u32()?,
 
@@ -639,6 +641,7 @@ mod tests {
             "metrics.memory_interval_ms",
             "metrics.network_interval_ms",
             "metrics.inference_interval_ms",
+            "metrics.thermal_interval_ms",
         ] {
             validate_field(&p(path_str), &Value::U32(METRICS_MIN_INTERVAL_MS)).unwrap();
             validate_field(&p(path_str), &Value::U32(METRICS_MAX_INTERVAL_MS)).unwrap();

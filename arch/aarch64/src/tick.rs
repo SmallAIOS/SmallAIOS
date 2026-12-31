@@ -81,7 +81,8 @@ pub fn timer_irqs_ptr() -> *const u64 {
 /// Handle one IRQ. Called from the vector table with interrupts masked.
 ///
 /// Does not print: the idle loop may be in the middle of a line, and the
-/// console driver waits on the UART.
+/// console driver waits on the UART. The one exception is the last resort in
+/// `heat::watch`, which switches the board off.
 pub fn on_irq() {
     let iar = gicv3::icc_iar();
     let intid = gicv3::iar_intid(iar);
@@ -115,6 +116,8 @@ pub fn on_irq() {
         bump(&UNEXPECTED);
     }
     gicv3::icc_eoir(iar);
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    crate::heat::watch();
 }
 
 /// Bring up the interrupt controller and the tick timer.
@@ -293,20 +296,31 @@ pub fn uptime_ms() -> u64 {
     (cycles / frequency) * 1000 + (cycles % frequency) * 1000 / frequency
 }
 
-/// Sleep between interrupts and print a heartbeat line every second.
+/// Print the heartbeat line if another second has passed, and show the same on
+/// the screen if there is one.
+pub fn heartbeat_if_due() {
+    static BEATS: AtomicU64 = AtomicU64::new(0);
+    // Interrupt count first, tick count second. A tick that lands
+    // between the two reads then only raises `ticks`, so the line
+    // never shows more interrupts than ticks.
+    let irqs = TIMER_IRQS.load(Ordering::Relaxed);
+    let ticks = timer::tick_count();
+    let due = timer::heartbeats_elapsed(ticks, timer::TICK_RATE_HZ);
+    if due > BEATS.load(Ordering::Relaxed) {
+        BEATS.store(due, Ordering::Relaxed);
+        heartbeat(due, ticks, irqs);
+        #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+        crate::live_panel::refresh(due);
+    }
+}
+
+/// Sleep between interrupts, watch the temperature where that is our job,
+/// and print a heartbeat line every second.
 pub fn idle_loop() -> ! {
-    let mut beats = 0;
     loop {
-        // Interrupt count first, tick count second. A tick that lands
-        // between the two reads then only raises `ticks`, so the line
-        // never shows more interrupts than ticks.
-        let irqs = TIMER_IRQS.load(Ordering::Relaxed);
-        let ticks = timer::tick_count();
-        let due = timer::heartbeats_elapsed(ticks, timer::TICK_RATE_HZ);
-        if due > beats {
-            beats = due;
-            heartbeat(beats, ticks, irqs);
-        }
+        #[cfg(all(feature = "uefi", target_os = "uefi"))]
+        crate::heat::poll();
+        heartbeat_if_due();
         // SAFETY: `wfi` idles the core until an interrupt is pending. If a
         // tick lands between the check above and here, the next one wakes
         // the loop a millisecond later.
@@ -331,5 +345,7 @@ fn heartbeat(beat: u64, ticks: u64, irqs: u64) {
     uart::put_dec(SPURIOUS.load(Ordering::Relaxed));
     uart::puts(" unexpected=");
     uart::put_dec(UNEXPECTED.load(Ordering::Relaxed));
+    #[cfg(all(feature = "uefi", target_os = "uefi"))]
+    crate::heat::heartbeat_fields();
     uart::puts("\n");
 }

@@ -24,6 +24,7 @@ use crate::profile::{
 use crate::session::{InferenceOutput, SessionError};
 use crate::sub_executor;
 use crate::tensor::{DataType, Tensor, TensorShape};
+use smallaios_sched_types::work_gate;
 
 /// Executes an ONNX graph end-to-end.
 ///
@@ -50,10 +51,12 @@ pub fn execute_graph(
         &mut crate::metal_dispatch::MetalDispatcher,
     >,
 ) -> Result<Vec<InferenceOutput>, SessionError> {
+    let work = work_gate::join().map_err(SessionError::Stopped)?;
     let mut value_map = seed_value_map(inputs, initializers);
 
     // Execute nodes in topological order
     for node_idx in graph.execution_order() {
+        work.boundary().map_err(SessionError::Stopped)?;
         let node = &graph.nodes[node_idx.index()];
         let input_tensors = resolve_input_tensors(node, &value_map);
 

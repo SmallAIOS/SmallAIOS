@@ -223,6 +223,9 @@ pub struct MetricsConfig {
     pub network_interval_ms: u32,
     /// Inference-latency sample interval, in milliseconds.
     pub inference_interval_ms: u32,
+    /// Temperature and fan publication interval, in milliseconds. No effect
+    /// on how often the kernel reads the sensor.
+    pub thermal_interval_ms: u32,
     /// Adaptive threshold: emit "load high" if CPU > X%.
     pub adaptive_cpu_high_pct: u32,
     /// Adaptive threshold: emit "load low" if CPU < X%.
@@ -230,13 +233,14 @@ pub struct MetricsConfig {
 }
 
 impl MetricsConfig {
-    /// v1 defaults: 1 s / 5 s / 1 s / 500 ms ; 80% / 20%.
+    /// v1 defaults: 1 s / 5 s / 1 s / 500 ms / 1 s ; 80% / 20%.
     pub const fn v1_defaults() -> Self {
         Self {
             cpu_interval_ms: 1000,
             memory_interval_ms: 5000,
             network_interval_ms: 1000,
             inference_interval_ms: 500,
+            thermal_interval_ms: 1000,
             adaptive_cpu_high_pct: 80,
             adaptive_cpu_low_pct: 20,
         }
@@ -431,6 +435,7 @@ impl Config {
             "metrics.memory_interval_ms" => Ok(Value::U32(self.metrics.memory_interval_ms)),
             "metrics.network_interval_ms" => Ok(Value::U32(self.metrics.network_interval_ms)),
             "metrics.inference_interval_ms" => Ok(Value::U32(self.metrics.inference_interval_ms)),
+            "metrics.thermal_interval_ms" => Ok(Value::U32(self.metrics.thermal_interval_ms)),
             "metrics.adaptive_cpu_high_pct" => Ok(Value::U32(self.metrics.adaptive_cpu_high_pct)),
             "metrics.adaptive_cpu_low_pct" => Ok(Value::U32(self.metrics.adaptive_cpu_low_pct)),
 
@@ -518,6 +523,7 @@ impl Config {
             "metrics.inference_interval_ms" => {
                 self.metrics.inference_interval_ms = value.as_u32()?
             }
+            "metrics.thermal_interval_ms" => self.metrics.thermal_interval_ms = value.as_u32()?,
             "metrics.adaptive_cpu_high_pct" => {
                 self.metrics.adaptive_cpu_high_pct = value.as_u32()?
             }
@@ -727,6 +733,12 @@ pub mod registry {
         },
         FieldDescriptor {
             path: "metrics.inference_interval_ms",
+            kind: FieldType::U32,
+            reload: ReloadKind::Live,
+            scope: SurfaceScope::Universal,
+        },
+        FieldDescriptor {
+            path: "metrics.thermal_interval_ms",
             kind: FieldType::U32,
             reload: ReloadKind::Live,
             scope: SurfaceScope::Universal,
@@ -1103,6 +1115,21 @@ mod tests {
         a.write_path(&p, Value::U32(30)).unwrap();
         assert_eq!(a.idle.root_minutes, 30);
         assert_eq!(b.idle.root_minutes, 15);
+    }
+
+    #[test]
+    fn each_metric_interval_has_its_own_field() {
+        let paths = ["cpu", "memory", "network", "inference", "thermal"]
+            .map(|m| ConfigPath::new(&alloc::format!("metrics.{m}_interval_ms")).unwrap());
+        let mut c = Config::default();
+        assert_eq!(c.metrics.thermal_interval_ms, 1000);
+        for (i, path) in paths.iter().enumerate() {
+            c.write_path(path, Value::U32(2000 + i as u32)).unwrap();
+        }
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(c.read_path(path), Ok(Value::U32(2000 + i as u32)));
+        }
+        assert_eq!(c.metrics.thermal_interval_ms, 2004);
     }
 
     #[test]

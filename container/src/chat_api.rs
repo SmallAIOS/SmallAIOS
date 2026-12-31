@@ -847,6 +847,10 @@ fn generate(
             DecoderError::Backend(message) => {
                 ChatError::internal(format!("generation failed: {}", message))
             }
+            e @ (DecoderError::Refused(_) | DecoderError::Stopped(_)) => ChatError {
+                status: 503,
+                message: format!("{}", e),
+            },
         })?;
 
     Ok(ChatResponse {

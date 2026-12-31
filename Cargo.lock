@@ -945,6 +945,7 @@ version = "0.2.1"
 dependencies = [
  "smallaios-kernel",
  "smallaios-onnx-rt",
+ "smallaios-sched-types",
  "smallaios-security",
 ]
 

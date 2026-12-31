@@ -53,6 +53,9 @@ pub enum MetricKey {
     Mem,
     /// `smallaios/metrics/inference` — periodic.
     Inference,
+    /// `smallaios/metrics/thermal` — periodic, but silent where nobody
+    /// watches the temperature.
+    Thermal,
     /// `smallaios/metrics/log` — event-driven (drained on every tick
     /// when records are pending).
     Log,
@@ -68,16 +71,20 @@ impl MetricKey {
             Self::Cpu => "smallaios/metrics/cpu",
             Self::Mem => "smallaios/metrics/mem",
             Self::Inference => "smallaios/metrics/inference",
+            Self::Thermal => "smallaios/metrics/thermal",
             Self::Log => "smallaios/metrics/log",
             Self::AuditFingerprint => "smallaios/metrics/audit_fingerprint",
         }
     }
 
     /// `true` iff the key publishes on a periodic cadence (CPU, mem,
-    /// inference). Event-driven keys (`Log`, `AuditFingerprint`)
+    /// inference, thermal). Event-driven keys (`Log`, `AuditFingerprint`)
     /// return `false`.
     pub const fn is_periodic(self) -> bool {
-        matches!(self, Self::Cpu | Self::Mem | Self::Inference)
+        matches!(
+            self,
+            Self::Cpu | Self::Mem | Self::Inference | Self::Thermal
+        )
     }
 
     /// All known keys, in declaration order.
@@ -89,10 +96,11 @@ impl MetricKey {
 /// Stable iteration order for every [`MetricKey`]. Re-exported so
 /// production glue (the future Zenoh wiring) can register publishers
 /// in a deterministic sequence.
-pub const METRIC_KEYS: [MetricKey; 5] = [
+pub const METRIC_KEYS: [MetricKey; 6] = [
     MetricKey::Cpu,
     MetricKey::Mem,
     MetricKey::Inference,
+    MetricKey::Thermal,
     MetricKey::Log,
     MetricKey::AuditFingerprint,
 ];
@@ -441,6 +449,7 @@ impl TelemetryPublisher {
             MetricKey::Cpu => self.publish_cpu(now_ms, source, sink),
             MetricKey::Mem => self.publish_mem(source, sink),
             MetricKey::Inference => self.publish_inference(source, sink),
+            MetricKey::Thermal => self.publish_thermal(source, sink),
             // Periodic dispatch never reaches event-driven keys.
             MetricKey::Log | MetricKey::AuditFingerprint => Ok(0),
         }
@@ -460,7 +469,7 @@ impl TelemetryPublisher {
         match key {
             MetricKey::Log => self.publish_logs(source, sink),
             MetricKey::AuditFingerprint => self.publish_audit_fingerprint(source, sink),
-            MetricKey::Cpu | MetricKey::Mem | MetricKey::Inference => Ok(0),
+            MetricKey::Cpu | MetricKey::Mem | MetricKey::Inference | MetricKey::Thermal => Ok(0),
         }
     }
 
@@ -517,6 +526,27 @@ impl TelemetryPublisher {
         let body = encode(&inference_stats_to_json(stat.ts_ns, &per_model));
         sink.publish(PublishRecord {
             keyspace: MetricKey::Inference.keyspace(),
+            body,
+        })?;
+        Ok(1)
+    }
+
+    fn publish_thermal<S, K>(
+        &mut self,
+        source: &mut S,
+        sink: &mut K,
+    ) -> Result<usize, TelemetryError>
+    where
+        S: MetricsSource,
+        K: PublishSink,
+    {
+        // No thermal monitoring here: publish nothing, not even an unknown.
+        let Some(stat) = source.thermal() else {
+            return Ok(0);
+        };
+        let body = encode(&stat.to_json());
+        sink.publish(PublishRecord {
+            keyspace: MetricKey::Thermal.keyspace(),
             body,
         })?;
         Ok(1)
@@ -608,7 +638,7 @@ impl MetricKey {
 
 #[cfg(test)]
 mod tests {
-    use super::super::schema::{ImmudbState, LogLevel, PerCpuUtil};
+    use super::super::schema::{ImmudbState, LogLevel, PerCpuUtil, ThermalStat};
     use super::super::source::StubMetricsSource;
     use super::super::DEFAULT_INTERVAL_MS;
     use super::*;
@@ -616,6 +646,8 @@ mod tests {
     use alloc::rc::Rc;
     use alloc::string::ToString;
     use core::cell::RefCell;
+    use smallaios_kernel::thermal::{Action, Reading, Unknown};
+    use smallaios_kernel::work_gate::Reason;
 
     fn quiet_config() -> MetricsConfig {
         // 1 Hz everywhere so the 1 Hz cadence sanity test is
@@ -625,6 +657,7 @@ mod tests {
         c.memory_interval_ms = 1000;
         c.network_interval_ms = 1000;
         c.inference_interval_ms = 1000;
+        c.thermal_interval_ms = 1000;
         c
     }
 
@@ -655,6 +688,9 @@ mod tests {
         }
         fn inference(&self) -> Vec<InferenceStat> {
             self.source.borrow().inference()
+        }
+        fn thermal(&self) -> Option<ThermalStat> {
+            self.source.borrow().thermal()
         }
         fn drain_logs(&mut self, max: usize) -> Vec<LogRecord> {
             self.log_drains += 1;
@@ -885,6 +921,7 @@ mod tests {
             MetricKey::Inference.keyspace(),
             "smallaios/metrics/inference"
         );
+        assert_eq!(MetricKey::Thermal.keyspace(), "smallaios/metrics/thermal");
         assert_eq!(MetricKey::Log.keyspace(), "smallaios/metrics/log");
         assert_eq!(
             MetricKey::AuditFingerprint.keyspace(),
@@ -897,6 +934,7 @@ mod tests {
         assert!(MetricKey::Cpu.is_periodic());
         assert!(MetricKey::Mem.is_periodic());
         assert!(MetricKey::Inference.is_periodic());
+        assert!(MetricKey::Thermal.is_periodic());
         assert!(!MetricKey::Log.is_periodic());
         assert!(!MetricKey::AuditFingerprint.is_periodic());
     }
@@ -906,14 +944,15 @@ mod tests {
         assert!(!MetricKey::Cpu.is_event_driven());
         assert!(!MetricKey::Mem.is_event_driven());
         assert!(!MetricKey::Inference.is_event_driven());
+        assert!(!MetricKey::Thermal.is_event_driven());
         assert!(MetricKey::Log.is_event_driven());
         assert!(MetricKey::AuditFingerprint.is_event_driven());
     }
 
     #[test]
-    fn all_returns_five_keys() {
-        assert_eq!(MetricKey::all().len(), 5);
-        assert_eq!(METRIC_KEYS.len(), 5);
+    fn all_returns_six_keys() {
+        assert_eq!(MetricKey::all().len(), 6);
+        assert_eq!(METRIC_KEYS.len(), 6);
     }
 
     #[test]
@@ -927,7 +966,7 @@ mod tests {
         let mut p = TelemetryPublisher::new();
         p.start(&quiet_config(), 0).unwrap();
         assert!(p.is_running());
-        // All 5 keys present.
+        // All 6 keys present.
         for &k in METRIC_KEYS.iter() {
             assert!(p.cadence(k).is_some());
         }
@@ -1166,6 +1205,86 @@ mod tests {
             _ => panic!(),
         };
         assert_eq!(arr.len(), 2);
+    }
+
+    fn thermal_stat(reading: Reading, action: Action) -> ThermalStat {
+        ThermalStat {
+            ts_ns: 5,
+            reading,
+            fan_duty_pct: 100,
+            fan_rpm: None,
+            action,
+        }
+    }
+
+    #[test]
+    fn thermal_follows_its_configured_cadence_known_or_not() {
+        let mut c = quiet_config();
+        c.thermal_interval_ms = 500;
+        let mut p = TelemetryPublisher::new();
+        let mut src = StubMetricsSource::new();
+        let mut sink = CapturingSink::new();
+        p.start(&c, 0).unwrap();
+        let known = thermal_stat(Reading::Known(48_500, 0), Action::Normal);
+        let unknown = thermal_stat(
+            Reading::Unknown(Unknown::TooOld),
+            Action::RefuseNew(Reason::TemperatureUnknown),
+        );
+        for ms in (0..=2000).step_by(100) {
+            // The change at 1100 ms waits for the next deadline.
+            src.set_thermal(Some(if ms <= 1000 { known } else { unknown }));
+            p.tick(ms, &mut src, &mut sink).unwrap();
+        }
+        let states: Vec<(JsonValue, JsonValue)> = sink
+            .for_key("smallaios/metrics/thermal")
+            .iter()
+            .map(|r| {
+                let v = MetricKey::Thermal.decode(r.body.as_bytes()).unwrap();
+                let field = |name: &str| v.get(name).unwrap().clone();
+                (field("state"), field("temperature_millicelsius"))
+            })
+            .collect();
+        let known = (JsonValue::string("known"), JsonValue::Int(48_500));
+        let unknown = (JsonValue::string("unknown"), JsonValue::Null);
+        assert_eq!(states, [known.clone(), known, unknown.clone(), unknown]);
+    }
+
+    #[test]
+    fn thermal_interval_out_of_bounds_rejected() {
+        for (ms, error) in [
+            (99, TelemetryError::IntervalBelowFloor),
+            (60_001, TelemetryError::IntervalAboveCeiling),
+        ] {
+            let mut c = quiet_config();
+            c.thermal_interval_ms = ms;
+            assert_eq!(TelemetryPublisher::new().start(&c, 0), Err(error));
+        }
+    }
+
+    #[test]
+    fn without_thermal_monitoring_the_key_is_never_published() {
+        let mut p = TelemetryPublisher::new();
+        let mut src = StubMetricsSource::new();
+        let mut sink = CapturingSink::new();
+        p.start(&quiet_config(), 0).unwrap();
+        for ms in (0..=5000).step_by(100) {
+            // Events must not bring it up either.
+            src.push_log(LogLevel::Info, "t", "x");
+            src.push_audit("aa", ms);
+            p.tick(ms, &mut src, &mut sink).unwrap();
+        }
+        p.publish_now(5000, &mut src, &mut sink).unwrap();
+        assert!(sink.for_key("smallaios/metrics/thermal").is_empty());
+        // The publisher did run.
+        assert_eq!(sink.for_key("smallaios/metrics/mem").len(), 6);
+
+        // With monitoring the same call publishes it.
+        src.set_thermal(Some(thermal_stat(
+            Reading::Unknown(Unknown::NoReadingYet),
+            Action::RefuseNew(Reason::TemperatureUnknown),
+        )));
+        p.publish_now(5000, &mut src, &mut sink).unwrap();
+        assert_eq!(sink.for_key("smallaios/metrics/thermal").len(), 1);
     }
 
     #[test]

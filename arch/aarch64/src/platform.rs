@@ -15,6 +15,27 @@
 ))]
 compile_error!("Platform features are mutually exclusive — pick exactly one of `qemu-virt`, `tegra-x1`, `tegra234`");
 
+#[cfg(all(
+    feature = "contained",
+    any(
+        feature = "thermal-probe",
+        feature = "cooling-test",
+        feature = "fan-board-test",
+        feature = "fan-silent-test",
+        feature = "heat-board-test",
+        feature = "heat-silent-test",
+        feature = "soak-board-test"
+    )
+))]
+compile_error!("A `contained` build has no fan, power controller or power-off code to test");
+
+#[cfg(all(feature = "contained", feature = "boot-screen"))]
+compile_error!("A `contained` build has no screen: the display belongs to what is above it");
+
+// Elsewhere the feature would do nothing, and the gate for work stay open.
+#[cfg(all(feature = "contained", target_os = "none"))]
+compile_error!("`contained` works only in the UEFI build (target aarch64-unknown-uefi)");
+
 #[cfg(not(any(feature = "qemu-virt", feature = "tegra-x1", feature = "tegra234")))]
 compile_error!(
     "Exactly one platform feature must be enabled: `qemu-virt`, `tegra-x1`, or `tegra234`"
