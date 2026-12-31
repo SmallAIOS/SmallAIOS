@@ -268,8 +268,9 @@ jobs:
         run: python3 scripts/test_matrix.py --verify
       - id: emit
         # `default` runs as the long-standing required "Unit Tests" check
-        # below; the matrix job carries the remaining groups.
-        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default)" >> "$GITHUB_OUTPUT"
+        # below; the matrix job carries the remaining groups. `arch-apple`
+        # needs a macOS machine and has a job of its own, `test-macos`.
+        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default --except arch-apple)" >> "$GITHUB_OUTPUT"
 
   test:
     name: Unit Tests
@@ -300,6 +301,24 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rust-src
       - run: python3 scripts/test_matrix.py --run "${{ matrix.group }}"
+
+  # macOS machines are often not assigned: in December 2026, 5 of 14 runs
+  # of this group were cancelled after about 15 minutes of waiting, before
+  # any of our code ran. So the group has a job of its own, and that job is
+  # not part of "Change Gates": a cancelled run must not block a merge.
+  # A release needs a green run of it for the released commit.
+  test-macos:
+    name: Unit Tests (arch-apple)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      - run: python3 scripts/test_matrix.py --run arch-apple
 
   cuda-check:
     name: CUDA Feature Check (cargo check --features cuda)
@@ -1814,12 +1833,66 @@ jobs:
           path: coverage-threshold.txt
           retention-days: 30
 
+  # The one job that says whether a change may be merged. It runs also when
+  # another job failed, was cancelled or was skipped (`always()`): without
+  # that, GitHub would skip this job, and a skipped required check counts
+  # as passed. scripts/judge_change_gates.py reads the result of every job
+  # in `needs`; anything but `success` fails, except a job whose own `if:`
+  # says that it does not run for this event.
+  #
+  # Every job of this file is in `needs`, or has "advisory" in its name, or
+  # is named in a `not-gated` line below with the reason.
+  # scripts/check_ci_gates.py keeps that true.
+  #
+  # not-gated: test-macos -- macOS machines are often not assigned; a release needs a green run
+  # not-gated: fuzz -- finds crashes by chance; a crash is real but may be old and must not block an unrelated change
+  # not-gated: miri -- runs weekly and by hand only, up to two hours for each crate
+  # not-gated: docker-build-gpu -- runs weekly and by hand only
   change-gates:
     name: Change Gates
     runs-on: ubuntu-latest
-    permissions: {}
-    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
-    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs:
+      - container-audit-feature-off
+      - container-audit-runtime-off
+      - immudb-schema-pin
+      - check-format
+      - clippy
+      - test
+      - test-matrix-setup
+      - test-matrix-groups
+      - test-formal-gate
+      - test-verified-boot
+      - cuda-check
+      - build-x86_64
+      - build-aarch64
+      - build-riscv64
+      - build-jetson
+      - riscv-qemu-smoke
+      - aarch64-qemu-smoke
+      - neon-kernels
+      - contained-image
+      - image-size
+      - tla-verify
+      - spin-verify
+      - coverage
+      - sonarcloud
+      - docker-build-local
+      - docker-build-arm64
+      - semver-check
+      - cargo-deny
+      - check-cycles
+      - semver-api-check
+      - coverage-threshold
     steps:
-      - name: All gates passed
-        run: echo "All change gates passed — PR is mergeable"
+      - uses: actions/checkout@v7
+      - name: Check the judge against results it must accept and reject
+        run: python3 scripts/test_judge_change_gates.py
+      - name: Every mandatory job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: python3 scripts/judge_change_gates.py
