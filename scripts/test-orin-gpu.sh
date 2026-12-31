@@ -33,6 +33,8 @@ done
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+. "$(dirname "$0")/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
 machine=virt,gic-version=3,acpi=off,virtualization=on
 failures=$work/failures
 : > "$failures"
@@ -305,7 +307,7 @@ good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0
 # prompt=<content of prompt.txt beside that model>,
 # screen=yes, copy=, launch=, probe= and matrix=<content of copy.txt, launch.txt,
 # probe.txt and matrix.txt>.
-boot() {
+boot_once() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
     local d=$work/$name log=$logs/$name.log temperatures=40250
     mkdir -p "$d"
@@ -368,6 +370,8 @@ boot() {
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
+# A boot in which the firmware never got to our image is repeated.
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
 
 # expect <name> <pattern>...   A pattern starting with "!" must not appear.
 # The others must appear in this order.
@@ -1454,6 +1458,7 @@ print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join
 PY
 done
 
+aavmf_summary || echo firmware >> "$failures"
 if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1

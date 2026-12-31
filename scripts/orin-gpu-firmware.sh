@@ -60,7 +60,8 @@ done < <(grep -v '^#' "$list")
 [ $bad -eq 0 ] || die "nothing was copied. SmallAIOS knows only the files of L4T 36.4.7"
 
 to=$stick/gpu/firmware
-mkdir -p "$to"
+# Say where: not every `mkdir` names the directory it could not make.
+[ -d "$to" ] || mkdir -p -- "$to" || die "cannot make the directory $to. Is the stick full or read-only, or is a file of that name there?"
 part=
 trap '[ -z "$part" ] || rm -f -- "$part"' EXIT
 while read -r sum size name _; do

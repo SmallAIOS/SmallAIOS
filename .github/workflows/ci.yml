@@ -327,14 +327,14 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src
-      - name: cargo check --features cuda,nvidia_gpu
+      - name: cargo check --features cuda,nvidia_gpu,safetensors
         run: |
           cargo check \
             -p smallaios-onnx-rt \
             -p smallaios-container \
             -p smallaios-arch-nvidia \
             -p smallaios-compute \
-            --features cuda,nvidia_gpu
+            --features cuda,nvidia_gpu,safetensors
 
   jetson-image-build:
     name: Jetson Image Build (advisory, QEMU)
@@ -660,6 +660,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
       - name: Build smallaios-uefi.efi
         run: >-
           cargo build --release --target aarch64-unknown-uefi
@@ -693,14 +701,22 @@ jobs:
           # Canonical AArch64 UEFI pflash pair: CODE read-only, a
           # writable copy of VARS (fresh NVRAM → edk2 default boot
           # enumerates FAT volumes and runs \EFI\BOOT\BOOTAA64.EFI).
-          cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
-          timeout 120 qemu-system-aarch64 \
-            -M virt -cpu cortex-a76 -m 1G -nographic \
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
-            -drive if=pflash,format=raw,file=vars.fd \
-            -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
-            -device virtio-blk-pci,drive=hd0 \
-            -serial mon:stdio -no-reboot 2>&1 | tee boot.log || true
+          #
+          # A boot in which the firmware never got to our image is repeated:
+          # see scripts/aavmf-boot.sh.
+          . scripts/aavmf-boot.sh
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
+          plain() {
+            cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+            timeout 120 qemu-system-aarch64 \
+              -M virt -cpu cortex-a76 -m 1G -nographic \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial mon:stdio -no-reboot 2>&1 | tee boot.log || true
+          }
+          aavmf_boot plain boot.log plain
           echo "=== Boot log ==="
           cat boot.log
           echo "=== Asserting efi_main UEFI banner ==="
@@ -716,15 +732,19 @@ jobs:
           }
           # Once more with a screen: the kernel clears it, stays inside UEFI
           # and goes on with text.
-          cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
-          timeout 60 qemu-system-aarch64 \
-            -M virt -cpu cortex-a76 -m 1G -display none -device ramfb \
-            -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
-            -drive if=pflash,format=raw,file=vars.fd \
-            -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
-            -device virtio-blk-pci,drive=hd0 \
-            -serial file:screen.log -monitor none -no-reboot || true
+          screen() {
+            cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+            timeout 60 qemu-system-aarch64 \
+              -M virt -cpu cortex-a76 -m 1G -display none -device ramfb \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial file:screen.log -monitor none -no-reboot || true
+          }
+          aavmf_boot screen screen.log screen
           cat screen.log
+          aavmf_summary
           for line in "Hello, world from SmallAIOS on Tegra234" "Exception vectors: left to UEFI" " ready"; do
             grep -aqF "$line" screen.log || { echo "FAIL: with a screen, no '$line'"; exit 1; }
           done
@@ -760,6 +780,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
       - name: Build the normal, the self-test, the contained and the cooling-test image
         run: |
           set -euo pipefail
@@ -823,13 +851,19 @@ jobs:
       - name: Show the logs of a failed model test
         if: failure()
         run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log || true
+      - name: A boot is repeated only when the firmware never got to our image
+        run: scripts/test-aavmf-boot.sh
       - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
         run: |
           set -uo pipefail
           # Current firmware turns on HCR_EL2.E2H when the CPU has VHE, and
           # the kernel then stays at EL2 on purpose. So the EL2 boots use a
           # CPU without VHE, and one more boot checks that fallback.
-          boot() { # <image> <machine options> <log> <cpu>
+          # A boot in which the firmware never got to our image is repeated:
+          # see scripts/aavmf-boot.sh.
+          . scripts/aavmf-boot.sh
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
+          boot_once() { # <image> <machine options> <log> <cpu>
             cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
             cp "build/$1.img" "$3.img"
             timeout 90 qemu-system-aarch64 \
@@ -840,6 +874,7 @@ jobs:
               -device virtio-blk-pci,drive=hd0 \
               -serial "file:$3" -monitor none -no-reboot || true
           }
+          boot() { aavmf_boot "${3%.log}" "$3" boot_once "$@"; }
           boot tick     ,acpi=off,virtualization=on el2.log      cortex-a72 &
           boot tick     ,acpi=off                   el1.log      cortex-a76 &
           boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
@@ -875,6 +910,7 @@ jobs:
             echo "FAIL: with nobody above it, the contained kernel did not return to UEFI"
             fail=1
           fi
+          aavmf_summary || fail=1
           exit "$fail"
       - name: Orin cooling, with one failure per boot
         run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
