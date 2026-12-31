@@ -83,7 +83,8 @@
       "files": {
         "granite-4.0-350m-bf16.gguf": {"bytes": 708439456, "sha256": "431e956cac90a7e4d36a9b37bb086c413491c598bb51f90ada8e0c75d0219645"}
       },
-      "checked": "2026-12-31: size and SHA-256 as the model page lists them at that revision"
+      "checked": "2026-12-31: size and SHA-256 as the model page lists them at that revision",
+      "compared": "2026-12-31: our conversion of the pinned safetensors revision with llama.cpp b8708 gives this file byte for byte; all 254 tensors are equal and are traced to the 226 safetensors tensors (docs/benchmarks/data/llm-hosts-orin-nx/weights/gguf-compare.json). So this file is used"
     },
     "granite-350m-bf16-gguf-own": {
       "name": "granite-4.0-350m-bf16-own.gguf",
@@ -92,7 +93,7 @@
       "files": {
         "granite-4.0-350m-bf16-own.gguf": {"bytes": null, "sha256": null}
       },
-      "checked": "not made yet"
+      "checked": "made on the PC on 2026-12-31 with convert_hf_to_gguf.py of llama.cpp b8708. With the model card in the directory the result is IBM's file byte for byte (708439456 bytes, SHA-256 431e956c...); without it, 6 descriptive header keys are missing and all 254 tensors are equal. So it is not used and stays without a pin: its setups would be refused"
     },
     "granite-350m-f16-gguf": {
       "name": "granite-4.0-350m-f16.gguf",

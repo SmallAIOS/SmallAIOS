@@ -487,7 +487,8 @@ class CheckTests(Sandbox):
         self.assertEqual(tree(HERE).keys() - {"llm_hosts.py", "test_llm_hosts.py"},
                          {"llm_hosts_fakes/runtime.py", "llm_hosts_fakes/host.py"} | (tree(HERE).keys() & {
                              "baseline-docker.sh", "baseline-k8s.sh", "baseline-linux.sh", "Dockerfile.bench",
-                             "download-models.sh"}), "the script left a file beside itself")
+                             "download-models.sh", "gguf_compare.py", "test_gguf_compare.py"}),
+                         "the script left a file beside itself")
 
     def test_record_keeps_what_was_read_in_the_result_directory_only(self):
         before = tree(self.box)
