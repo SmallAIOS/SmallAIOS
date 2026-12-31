@@ -89,7 +89,7 @@ No kernel image starts this code today.
 |---|---|---|---|---|---|---|
 | F1 | `fs/src/squashfs/{mod,manifest}.rs` | SHA-3-256, ML-DSA-65 | Signed manifest of the system image | Library only | Years | Post-quantum (see P1) |
 | F2 | `fs/src/delta.rs` | SHA-3-256, ML-DSA-65 | Signed update package | Library only | Years | Post-quantum (see P1) |
-| F3 | `fs/src/overlay/integrity.rs` | SHA-3-256, ML-DSA-65 | Models in the overlay file system | Library only | Years | Post-quantum (see P1) |
+| F3 | `fs/src/overlay/integrity.rs` | SHA-3-256, ML-DSA-65 | Models in the overlay file system. No program calls the check; with `overlay.require_signed` the overlay writer therefore refuses every model | Library only | Years | Post-quantum (see P1) |
 | F4 | `fs/src/overlay/{conflict,conflict_scan,kernel_adapter,reserved,write}.rs` | SHA-3-256 | Compare and record file contents | Library only | Moment | – |
 | F5 | `fs/src/boot_config/mod.rs` | SHA-3-256 without key | Find a damaged boot record. No protection from an attacker | Library only | None | – |
 | M1 | `onnx-rt/src/model_verify.rs` | SHA-3-256; no signature | Signature trailer of a model: such a model is refused, one without it is "not verified". The hash functions have no caller | Refused (the signature part) | Years | Planned: ML-DSA, `pqc-cnsa2-migration-v1` |

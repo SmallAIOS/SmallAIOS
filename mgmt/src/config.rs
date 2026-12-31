@@ -307,7 +307,9 @@ impl MgmtConfig {
 pub struct OverlayConfig {
     /// Overlay upper-layer hard cap, in bytes.
     pub upper_max_bytes: u64,
-    /// Reject unsigned overlay manifests.
+    /// Take only signed models into the overlay. No program checks these
+    /// signatures yet, so the overlay writer refuses every model while this is
+    /// set.
     pub require_signed: bool,
     /// Allow `Operator` to un-hide kernel-hidden paths.
     pub allow_operator_unhide: bool,
@@ -316,9 +318,8 @@ pub struct OverlayConfig {
     /// byte ML-DSA-65 public key). Default points at
     /// `/data/mgmt/keys/overlay-pubkey.pub`. Empty string means "no
     /// trust anchor configured" — when [`Self::require_signed`] is
-    /// `true` and this is empty, every `model_load` SHALL fail closed
-    /// with `-EAUTH` and a configuration-error message rather than
-    /// silently allowing unsigned (defense in depth).
+    /// `true` and this is empty, `validate` refuses the configuration.
+    /// No program reads the key yet.
     pub public_key_path: alloc::string::String,
 }
 

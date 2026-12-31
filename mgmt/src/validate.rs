@@ -292,10 +292,8 @@ pub fn validate_field(path: &ConfigPath, value: &Value) -> Result<(), Error> {
         "overlay.public_key_path" => {
             let s = value.as_str()?;
             // Empty string is allowed at the field level — it means
-            // "no trust anchor configured". Strict-policy + empty pubkey
-            // is enforced at runtime by `verify_load`, not here, because
-            // the cross-field validator below (`overlay_pubkey_required_when_strict`)
-            // catches the false-flip case at config-write time.
+            // "no trust anchor configured". The cross-field validator below
+            // refuses it together with `require_signed`.
             if s.is_empty() {
                 return Ok(());
             }
@@ -430,9 +428,9 @@ pub fn validate_all(c: &Config) -> Result<(), Error> {
     // policy demands a configured trust anchor. We catch the false-flip
     // case (`require_signed = true` while `public_key_path` is empty)
     // at config-write time so the operator gets a clear "you must
-    // configure a key first" message rather than the runtime
-    // `IntegrityError::SignatureMalformed` surfaced by `verify_load`
-    // on the next `model_load`.
+    // configure a key first" message. At run time nothing uses the key yet:
+    // the overlay writer refuses every model under `require_signed`, and no
+    // program calls `verify_load`.
     if c.overlay.require_signed && c.overlay.public_key_path.is_empty() {
         return Err(Error::Validation(
             "overlay.require_signed=true requires overlay.public_key_path to be set",
