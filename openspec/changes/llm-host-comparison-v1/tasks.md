@@ -43,9 +43,9 @@ Notes on group 1, 2026-12-31:
 
 Start when the bare board's GPU answer is recorded (`orin-ga10b-compute-v1` 9.3).
 
-- [ ] 2.1 Convert the pinned safetensors revision to GGUF on the PC and compare all tensors with IBM's file; verify the result is on the page of 2.3, and that our own file is used if one tensor differs
+- [x] 2.1 Convert the pinned safetensors revision to GGUF on the PC and compare all tensors with IBM's file; verify the result is on the page of 2.3, and that our own file is used if one tensor differs
 - [x] 2.2 Let `granite_reference.py` record the two strongest logits at each step of the recorded question, and calculate the margin of design decision 3; verify the 8 tokens stay the same and the margin is in the fixture
-- [ ] 2.3 Write `docs/benchmarks/llm-hosts-orin-nx.md` with method, margin, expectations of design decision 11, what is not comparable, and the list of changes to the board with the way back; verify it is committed before 2.6 and that the documentation builds
+- [x] 2.3 Write `docs/benchmarks/llm-hosts-orin-nx.md` with method, margin, expectations of design decision 11, what is not comparable, and the list of changes to the board with the way back; verify it is committed before 2.6 and that the documentation builds
 - [ ] 2.4 **board** Start L4T, note carrier label, start the owner's logger, and run `check`; verify the report has L4T version, power mode, list of modes, voltage and current of `VDD_IN`, memory rate or "not measured", free disk and container runtime, and settle with the owner what may be downloaded
 - [ ] 2.5 **board** Fetch the pinned llama.cpp image and the file chosen in 2.1; verify both checksums, and that no L4T package changed
 - [ ] 2.6 **board** Run the recorded question on the GPU at setting 0; verify the 8 tokens by the spec's rule, 5 counted runs, and no limit or throttle sign
@@ -53,6 +53,12 @@ Start when the bare board's GPU answer is recorded (`orin-ga10b-compute-v1` 9.3)
 
 Notes on group 2, 2026-12-31:
 
+- 2.1: done on the PC with `convert_hf_to_gguf.py` of llama.cpp b8708. With the
+  model card in the directory our conversion is IBM's file byte for byte; all
+  254 tensors are equal, and `gguf_compare.py` traces them to all 226
+  safetensors tensors. No tensor differs, so IBM's file is used and our own
+  stays without a pin. The result is on the page of 2.3 and in
+  `docs/benchmarks/data/llm-hosts-orin-nx/weights/gguf-compare.json`.
 - 2.2: the margin is 2.155 (`rounding_margin` in `reference.json`). The design's
   sentence, "twice the largest change of a logit", was read as widely as it
   stands: every logit of the vocabulary at each of the 8 answer tokens, with the
@@ -64,6 +70,16 @@ Notes on group 2, 2026-12-31:
   same 8 tokens. The run used torch 2.16.0 and transformers 5.27.1, as the
   fixture did before; the logits of the first token moved in their fifth decimal
   place, which this PC does and the tolerance of 0.05 covers.
+
+- 2.3: the page is committed and no counted run exists, so it is before 2.6.
+  One trial of `llama-gpu-0-recorded` ran on the board on 2026-12-31, before
+  the page and the margin were committed. It counts for nothing: the page says
+  so, shows its figures apart, and its file lies in `trial-not-counted/`, where
+  `tables` does not look. The expectations are the design's words of
+  2026-12-30, unchanged; the page says that it was written after the trial.
+  Open for the owner: the list of changes has no commands yet for the limits of
+  setting B (task 4.3), and it does not know whether the right to start
+  containers without a password was on the board before.
 
 ## 3. Fair ground for the full comparison
 

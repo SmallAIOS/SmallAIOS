@@ -1,0 +1,633 @@
+{
+ "board": {
+  "cpu": {
+   "khz": [
+    1420800,
+    1420800,
+    1420800,
+    1420800,
+    729600,
+    729600,
+    729600,
+    729600
+   ],
+   "khz_max": 1984000,
+   "online": 4
+  },
+  "disk_free_gb": 25.0,
+  "gpu": {
+   "hz": 306000000,
+   "hz_max": 612000000,
+   "hz_min": 306000000,
+   "load_per_mille": 0,
+   "units_in_use": 2,
+   "units_off_mask": 252
+  },
+  "image_bytes": 13111909751,
+  "input_milliamp": 1096,
+  "input_millivolt": 5056,
+  "l4t": "36.4.7",
+  "memory_free_mb": 13131,
+  "memory_mhz": "not measured",
+  "memory_mhz_why": "the logger's file has no memory rate (was the logger started with sudo?)",
+  "power_mode": "15W",
+  "power_mode_read_from": {
+   "nvpmodel -q": "15W",
+   "status file": "15W"
+  },
+  "power_modes": [
+   "MAXN",
+   "10W",
+   "15W",
+   "25W"
+  ],
+  "runtime": {
+   "nvidia": true,
+   "version": "29.4.2"
+  },
+  "setting_differences": [],
+  "temperature_c": {
+   "cpu-thermal": 48.375,
+   "cv0-thermal": 46.968,
+   "cv1-thermal": 47.531,
+   "cv2-thermal": 46.156,
+   "gpu-thermal": 45.718,
+   "soc0-thermal": 48.562,
+   "soc1-thermal": 49.375,
+   "soc2-thermal": 47.156,
+   "tj-thermal": 49.375
+  },
+  "throttle": {
+   "cooling cooling_device0 cpufreq-cpu0": 0,
+   "cooling cooling_device1 devfreq-17000000.gpu": 0,
+   "cooling cooling_device10 soc2-throttle-alert": 0,
+   "cooling cooling_device11 hot-surface-alert": 0,
+   "cooling cooling_device3 cpu-throttle-alert": 0,
+   "cooling cooling_device4 gpu-throttle-alert": 0,
+   "cooling cooling_device5 cv0-throttle-alert": 0,
+   "cooling cooling_device6 cv1-throttle-alert": 0,
+   "cooling cooling_device7 cv2-throttle-alert": 0,
+   "cooling cooling_device8 soc0-throttle-alert": 0,
+   "cooling cooling_device9 soc1-throttle-alert": 0,
+   "oc1_event_cnt": 0,
+   "oc2_event_cnt": 0,
+   "oc3_event_cnt": 0
+  }
+ },
+ "date": "2026-12-31",
+ "format": 1,
+ "host": {
+  "command": [
+   "llama-server",
+   "--offline",
+   "--no-webui",
+   "--host",
+   "127.0.0.1",
+   "--port",
+   "8080",
+   "-m",
+   "/models/granite-4.0-350m-bf16.gguf",
+   "-c",
+   "1024",
+   "-np",
+   "1",
+   "-ngl",
+   "99"
+  ],
+  "environment": {
+   "HF_HUB_OFFLINE": "1",
+   "LLAMA_OFFLINE": "1"
+  },
+  "image": "ghcr.io/nvidia-ai-iot/llama_cpp@sha256:8fa5df9a76d3ddce89ade0ae67822afdfac27a5fe3a9e5eff7b6dfd72cd34f6b",
+  "image_bytes": 13111909751,
+  "request": {
+   "cache_prompt": false,
+   "n_predict": 128,
+   "return_tokens": true,
+   "samplers": [
+    "top_k"
+   ],
+   "stream": true,
+   "temperature": 0,
+   "top_k": 1
+  }
+ },
+ "host_removed": true,
+ "limits": {
+  "current_ma_max": 4800,
+  "power_mw_max": 25000,
+  "power_over_seconds": 5,
+  "temperature_mc_max": 85000
+ },
+ "looks": {
+  "columns": [
+   "time",
+   "milliamp",
+   "millivolt",
+   "temperature_mc",
+   "gpu_hz",
+   "memory_mhz",
+   "cpu_khz",
+   "gpu_load"
+  ],
+  "rows": [
+   [
+    0.0,
+    1144,
+    5056,
+    49406,
+    306000000,
+    null,
+    1420800,
+    0
+   ],
+   [
+    1.01,
+    1040,
+    5064,
+    49656,
+    306000000,
+    null,
+    1420800,
+    667
+   ],
+   [
+    2.02,
+    1040,
+    5064,
+    49531,
+    306000000,
+    null,
+    1420800,
+    0
+   ],
+   [
+    3.03,
+    1192,
+    5056,
+    49500,
+    306000000,
+    null,
+    1420800,
+    0
+   ],
+   [
+    3.91,
+    1192,
+    5056,
+    49625,
+    306000000,
+    null,
+    1420800,
+    0
+   ],
+   [
+    4.05,
+    1232,
+    5056,
+    49718,
+    306000000,
+    null,
+    1420800,
+    90
+   ],
+   [
+    4.65,
+    1480,
+    5056,
+    49656,
+    612000000,
+    null,
+    1420800,
+    928
+   ],
+   [
+    5.06,
+    1504,
+    5056,
+    49625,
+    612000000,
+    null,
+    1420800,
+    999
+   ],
+   [
+    5.12,
+    1512,
+    5056,
+    49656,
+    612000000,
+    null,
+    1420800,
+    626
+   ],
+   [
+    5.59,
+    1528,
+    5056,
+    49625,
+    612000000,
+    null,
+    1420800,
+    999
+   ],
+   [
+    6.05,
+    1592,
+    5048,
+    49687,
+    612000000,
+    null,
+    1420800,
+    999
+   ],
+   [
+    6.07,
+    1592,
+    5048,
+    49656,
+    612000000,
+    null,
+    1420800,
+    95
+   ],
+   [
+    6.51,
+    1616,
+    5048,
+    49687,
+    612000000,
+    null,
+    1420800,
+    999
+   ],
+   [
+    6.98,
+    1512,
+    5056,
+    49718,
+    612000000,
+    null,
+    1420800,
+    870
+   ],
+   [
+    7.09,
+    1416,
+    5056,
+    49718,
+    612000000,
+    null,
+    1420800,
+    0
+   ]
+  ]
+ },
+ "model": {
+  "dtype": "BF16",
+  "files": {
+   "granite-4.0-350m-bf16.gguf": {
+    "bytes": 708439456,
+    "sha256": "431e956cac90a7e4d36a9b37bb086c413491c598bb51f90ada8e0c75d0219645"
+   }
+  },
+  "name": "granite-4.0-350m-bf16.gguf",
+  "source": "https://huggingface.co/ibm-granite/granite-4.0-350m-GGUF, revision e9eb7109c8415b16669bb0a2207c151babc4d18a"
+ },
+ "path": "GPU",
+ "question": {
+  "mark": "provisional: 7 answer steps",
+  "max_new_tokens": 128,
+  "name": "recorded",
+  "prompt_tokens": 37,
+  "reference_sha256": "cf8196ec9032e969235b84a359e5fa87b5dd259e5973a7c95cbbe6dd72f252ef",
+  "rule": "exact"
+ },
+ "reason": "",
+ "runs": [
+  {
+   "client": {
+    "answer_ms": 398.33,
+    "answer_rate": 17.573,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 326.34,
+    "prompt_rate": 113.379,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": false,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 399.567,
+    "answer_rate": 17.519,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 323.346,
+    "prompt_rate": 114.429,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.48,
+    "gpu_load_per_mille_max": 928.0,
+    "gpu_mhz": [
+     306.0,
+     612.0
+    ],
+    "looks": 3,
+    "memory_mhz": "not measured",
+    "power_w_max": 7.48,
+    "temperature_c_max": 49.72,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  },
+  {
+   "client": {
+    "answer_ms": 395.518,
+    "answer_rate": 17.698,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 55.449,
+    "prompt_rate": 667.282,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": true,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 396.596,
+    "answer_rate": 17.65,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 52.494,
+    "prompt_rate": 704.842,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.51,
+    "gpu_load_per_mille_max": 999.0,
+    "gpu_mhz": [
+     612.0
+    ],
+    "looks": 3,
+    "memory_mhz": "not measured",
+    "power_w_max": 7.64,
+    "temperature_c_max": 49.66,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  },
+  {
+   "client": {
+    "answer_ms": 396.614,
+    "answer_rate": 17.649,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 54.906,
+    "prompt_rate": 673.884,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": true,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 397.406,
+    "answer_rate": 17.614,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 52.14,
+    "prompt_rate": 709.628,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.53,
+    "gpu_load_per_mille_max": 999.0,
+    "gpu_mhz": [
+     612.0
+    ],
+    "looks": 2,
+    "memory_mhz": "not measured",
+    "power_w_max": 7.72,
+    "temperature_c_max": 49.66,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  },
+  {
+   "client": {
+    "answer_ms": 395.55,
+    "answer_rate": 17.697,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 54.874,
+    "prompt_rate": 674.267,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": true,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 396.216,
+    "answer_rate": 17.667,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 52.237,
+    "prompt_rate": 708.31,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.59,
+    "gpu_load_per_mille_max": 999.0,
+    "gpu_mhz": [
+     612.0
+    ],
+    "looks": 2,
+    "memory_mhz": "not measured",
+    "power_w_max": 8.04,
+    "temperature_c_max": 49.69,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  },
+  {
+   "client": {
+    "answer_ms": 395.411,
+    "answer_rate": 17.703,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 53.157,
+    "prompt_rate": 696.058,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": true,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 396.273,
+    "answer_rate": 17.665,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 50.84,
+    "prompt_rate": 727.773,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.62,
+    "gpu_load_per_mille_max": 999.0,
+    "gpu_mhz": [
+     612.0
+    ],
+    "looks": 3,
+    "memory_mhz": "not measured",
+    "power_w_max": 8.16,
+    "temperature_c_max": 49.69,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  },
+  {
+   "client": {
+    "answer_ms": 394.673,
+    "answer_rate": 17.736,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 54.333,
+    "prompt_rate": 680.988,
+    "prompt_tokens": 37,
+    "source": "this script, over HTTP on 127.0.0.1"
+   },
+   "counted": true,
+   "end_token": "sent",
+   "engine": {
+    "answer_ms": 394.959,
+    "answer_rate": 17.723,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 52.178,
+    "prompt_rate": 709.111,
+    "prompt_tokens": 37,
+    "source": "timings of /completion"
+   },
+   "first_difference": null,
+   "reason": "",
+   "seen": {
+    "cpu_mhz": [
+     1420.8
+    ],
+    "current_a_max": 1.62,
+    "gpu_load_per_mille_max": 999.0,
+    "gpu_mhz": [
+     612.0
+    ],
+    "looks": 2,
+    "memory_mhz": "not measured",
+    "power_w_max": 8.16,
+    "temperature_c_max": 49.72,
+    "throttle": "none"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  }
+ ],
+ "setting": {
+  "about": "Linux as found",
+  "mark": "not at equal clocks",
+  "name": "0"
+ },
+ "setup": "llama-gpu-0-recorded",
+ "simulated": false,
+ "start_to_first_token_ms": 4247,
+ "status": "ok",
+ "system": "llama.cpp",
+ "version": "b8708, CUDA 12.6, L4T r36.4"
+}
