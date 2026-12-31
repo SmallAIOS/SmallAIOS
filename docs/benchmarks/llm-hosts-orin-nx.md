@@ -1,6 +1,6 @@
 # SmallAIOS beside other LLM hosts on the Orin NX: method and expectations
 
-**OpenSpec change:** `llm-host-comparison-v1`, tasks 2.1 to 2.6
+**OpenSpec change:** `llm-host-comparison-v1`, tasks 2.1 to 2.7
 **Board:** Seeed reComputer J4012, Jetson Orin NX 16 GB on a J401 carrier, L4T 36.4.7
 **Model:** `ibm-granite/granite-4.0-350m`, revision `bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2` (Apache-2.0), BF16 weights
 **Written:** 2026-12-31, before the first counted run
@@ -9,14 +9,19 @@
 This page fixes how the comparison is made, what makes a run count, and what
 we expect, so that none of it can be bent to fit a result later. All of that
 was written and committed before the first counted run. The sections "The
-visit of 2026-12-31" and "First counted run" were added after it. Changed
+visit of 2026-12-31", "First counted run" and "First table" were added after
+it. Changed
 elsewhere for it: this paragraph, the page's head, one sentence of the trial's
 section, and the list of changes to the board with the state below it.
 
-**There is one counted result so far.** llama.cpp on the GPU, with Linux as
-found, gave the reference answer in 5 of 5 counted requests, at 17.77 tokens/s
-for the answer and 710 tokens/s for the prompt (engine times, medians). The
-table that sets it beside SmallAIOS comes with task 2.7 of the change.
+**The first result: llama.cpp on the GPU is faster than SmallAIOS.** With
+Linux as found, its answer rate is 2.1 times that of SmallAIOS with the GPU
+(17.77 against 8.50 tokens/s), and its prompt rate 67 times (710 against 10.66
+tokens/s). **Not at equal clocks, and provisional.** Linux ran the GPU at 612
+MHz with 2 of its 4 units and the memory at 2133 MHz; SmallAIOS ran the GPU at
+306 MHz with 4 units, and its memory was at 204 and 665.6 MHz. The answer has
+7 steps, and SmallAIOS's figures are from a single boot. Both gave the
+reference answer. The table is in the section "First table".
 
 One thing must be said at once. **A trial of llama.cpp ran on the board before
 this page was written.** It does not count, and its figures are in a section
@@ -378,7 +383,7 @@ in. One request to warm up, then 5 that count, one after the other.
 | Answer tokens | the 8 reference tokens in 6 of 6 requests; nothing differs, so nothing by rounding |
 | Answer rate, engine times, 5 counted requests | 17.77 tokens/s (17.60 to 17.78), 7 steps each |
 | Prompt rate, engine times, the same 5 | 710.21 tokens/s (708.01 to 728.93), 37 tokens each |
-| The same from the client's times | answer 17.79 tokens/s (17.63 to 17.81), prompt 681.67 tokens/s (674.62 to 702.45) |
+| The same from the client's times | answer 17.79 tokens/s (17.63 to 17.81), prompt 681.68 tokens/s (674.62 to 702.45) |
 | First request (warm-up, not counted) | prompt 134.11 tokens/s, answer 15.92 tokens/s |
 | Runs left out | none |
 | Power mode | 15W: 4 cores online, 2 of 4 GPU units |
@@ -398,6 +403,86 @@ the file.
 
 The counted run agrees with the trial (17.66 and 709 tokens/s). It adds the
 memory's rate, which the trial did not have.
+
+## First table
+
+Made by `python3 bench/scripts/llm_hosts.py tables` from the three result
+files in `docs/benchmarks/data/llm-hosts-orin-nx/`, and copied here as it came
+out. The script's test makes it again and compares it with this page.
+
+<!-- tables: begin -->
+### Recorded question, BF16, Linux as found
+
+Not at equal clocks: GPU rate not measured on the bare board (CPU, 1 core); GPU: SmallAIOS 306 to 306 MHz, Linux 612 to 612 MHz; memory rate not measured on the bare board (CPU, 1 core); memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 to 2133 MHz; CPU rate not measured on the bare board (CPU, 1 core; GPU for the weight matrices, 1 core for the rest).
+Any factor from this table is provisional: it rests on the 7 answer steps of the recorded question.
+
+Rates in tokens/s: median (lowest to highest). Engine times are taken inside the engine, client times by the script over HTTP. Runs: counted requests under Linux, boots on the bare board. Clocks: every rate seen at a look during the runs.
+
+| System | Path | Engine: prompt | Engine: answer | Client: prompt | Client: answer | Runs | CPU cores / GPU units in use | GPU / memory / CPU, MHz | Marks |
+|---|---|---|---|---|---|---|---|---|---|
+| SmallAIOS c5e1849 | CPU, 1 core | 12.40 | 6.09 | none: no network driver | none: no network driver | 1 | 1 / not used | not measured / not measured / not measured | single run; provisional: 7 answer steps |
+| SmallAIOS c5e1849 | GPU for the weight matrices, 1 core for the rest | 10.66 | 8.50 | none: no network driver | none: no network driver | 1 | 1 / 4 | 306 / 204, 665.6 / not measured | single run; provisional: 7 answer steps |
+| llama.cpp b8708, CUDA 12.6, L4T r36.4 | GPU | 710.21 (708.01 to 728.93) | 17.77 (17.60 to 17.78) | 681.68 (674.62 to 702.45) | 17.79 (17.63 to 17.81) | 5 | 4 online / 2 | 612 / 2133 / 1420.8 | provisional: 7 answer steps |
+<!-- tables: end -->
+
+**Factors, llama.cpp against SmallAIOS, engine times.** Not at equal clocks,
+and provisional: 7 answer steps, and one boot on our side.
+
+| llama.cpp on the GPU against | Answer rate | Prompt rate |
+|---|---|---|
+| SmallAIOS, GPU for the weight matrices | 2.1 times (17.77 / 8.50) | 67 times (710.21 / 10.66) |
+| SmallAIOS, CPU alone | 2.9 times (17.77 / 6.09) | 57 times (710.21 / 12.40) |
+
+How to read the table:
+
+- **Single run.** Both rows of SmallAIOS come from one boot, that of
+  2026-12-31 (`granite-orin-ga10b.md` on the branch `change/orin-ga10b-granite`;
+  SmallAIOS at `c5e1849`). The spec wants 3 boots; task 3.5 makes them. The
+  boot answered on the CPU alone first and then with the GPU, so the two rows
+  are two answers of the same boot. The log of the run of 2026-12-30 was not
+  found, so that run is in no file and in no row.
+- **Clocks.** Every rate seen at a look is given. For llama.cpp those are the
+  script's looks, one a second, during the 5 counted requests. For SmallAIOS
+  with the GPU they are the kernel's last look before the answer (memory at
+  204 MHz) and its first after it (665.6 MHz); the power controller chose both,
+  and nothing says when between the two it changed. For the CPU's answer the
+  kernel printed no rate. Its first look came after that answer, before the
+  GPU was switched on, and showed the memory at 665.6 MHz; that is in the log
+  and not in the table, because it is no look during the answer. The rate of
+  SmallAIOS's core has never been measured (task 3.2).
+- **Units in use.** Linux had 4 of 8 cores online and 2 of the GPU's 4 units
+  (TPC) switched on, as its 15 W mode sets them. SmallAIOS works on one core;
+  its log names all 4 units of the GPU. The log prints the core count for the
+  CPU's answer ("on 1 core"); for the answer with the GPU it does not, and the
+  figure is the setup's.
+- **Twice the clock with half the units.** That Linux's 2 units at 612 MHz and
+  our 4 at 306 MHz multiply to the same is chance. Memory and CPU rates differ
+  by more.
+- **Engine and client.** SmallAIOS has no client times: the bare board has no
+  network driver. Its engine times are the kernel's own report. For llama.cpp
+  the two kinds differ by less than 0.2 % for the answer and by 4 % for the
+  prompt, which is about 2 ms of HTTP for 37 tokens.
+- **Rounding.** The table calculates each rate from counts and milliseconds
+  and rounds it. The kernel's own report cuts its rates off after two places,
+  so it prints 12.39, 6.08 and 8.49 where the table has 12.40, 6.09 and 8.50.
+- **What it does not show.** The software alone: see "What is not comparable".
+  Setting B, near our clocks, is task 4.3.
+
+The serial log itself is not in the repository. Its report lines are, in
+`docs/benchmarks/data/llm-hosts-orin-nx/bare-board/`, with the checksum of the
+whole log; `serial` gives the same result from either.
+
+To make the result files of SmallAIOS and the table again:
+
+```bash
+cd docs/benchmarks/data/llm-hosts-orin-nx
+mkdir /tmp/again && cp llama-gpu-0-recorded.json /tmp/again/
+for s in cpu gpu; do
+    python3 ../../../../bench/scripts/llm_hosts.py serial smallaios-$s-recorded \
+        bare-board/2026-12-31-gpu-step10-run2.cut.log --version c5e1849 --out /tmp/again
+done
+python3 ../../../../bench/scripts/llm_hosts.py tables /tmp/again
+```
 
 ## What is not comparable
 

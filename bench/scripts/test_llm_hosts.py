@@ -1247,6 +1247,53 @@ class SerialAndTableTests(Sandbox):
                 self.assertEqual(run["client"], {"missing": "none: no network driver"})
                 self.assertEqual(run["log_sha256"], hashlib.sha256(BARE_LOG.read_bytes()).hexdigest())
 
+    def test_published_results_and_table_are_made_again(self):
+        """Task 2.7: what the page shows comes from the committed files, and comes again."""
+        data = REPO / "docs/benchmarks/data/llm-hosts-orin-nx"
+        real = json.loads((REPO / "bench/configs/llm-hosts.json").read_text())
+        for setup in ("smallaios-cpu-recorded", "smallaios-gpu-recorded"):
+            # With the repository's config: the test's own has other model files.
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT), "serial", setup, str(BARE_LOG), "--version", "c5e1849",
+                 "--out", str(self.out)], capture_output=True, text=True, check=False,
+                env=self.environment(), cwd=self.box / "cwd", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            again, published = self.result(setup), json.loads((data / (setup + ".json")).read_text())
+            again.pop("date")  # the day `serial` ran
+            published.pop("date")
+            self.assertEqual(again, published)
+        host = json.loads((data / "llama-gpu-0-recorded.json").read_text())
+        counted = [run for run in host["runs"] if run["counted"]]
+        self.assertEqual((host["status"], host["simulated"], len(host["runs"]), len(counted)), ("ok", False, 6, 5))
+        for run in host["runs"]:
+            self.assertEqual((run["status"], run["tokens"], run["seen"]["throttle"]), ("ok", ANSWER, "none"))
+        self.assertEqual(host["host"]["image"], real["hosts"]["llama.cpp-b8708"]["image"])
+        self.assertEqual(host["model"]["files"], real["models"]["granite-350m-bf16-gguf-ibm"]["files"])
+        self.assertEqual(host["question"]["reference_sha256"], hashlib.sha256(
+            (REPO / "onnx-rt/tests/fixtures/granite-4.0-350m/reference.json").read_bytes()).hexdigest())
+        shutil.copy(data / "llama-gpu-0-recorded.json", self.out)
+        made = self.tables()
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        self.assertEqual(self.script("tables", str(data)).stdout, made.stdout, "from the committed files as well")
+        page = (REPO / "docs/benchmarks/llm-hosts-orin-nx.md").read_text()
+        published = page.split("<!-- tables: begin -->\n")[1].split("\n<!-- tables: end -->")[0]
+        self.assertEqual(made.stdout.rstrip("\n"), published)
+        rows = [line for line in published.splitlines() if line.startswith("| ") and "| System |" not in line]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([("single run" in row, "provisional: 7 answer steps" in row) for row in rows],
+                         [(True, True), (True, True), (False, True)])
+        for word in ("Not at equal clocks: ", "is provisional", "CPU cores / GPU units in use",
+                     "GPU / memory / CPU, MHz", "| 1 / 4 | 306 / 204, 665.6 / not measured |",
+                     "| 4 online / 2 | 612 / 2133 / 1420.8 |", "none: no network driver"):
+            self.assertIn(word, published)
+
+    def test_table_rounds_each_rate_once(self):
+        # 7 steps in 824 ms are 8.4951 tokens/s. The file has 8.495, and rounding that again gives 8.49.
+        self.serial("smallaios-gpu-recorded", self.log(text=SERIAL_LOG + SERIAL_LOG_GPU.replace("851", "824")))
+        self.assertEqual(self.result("smallaios-gpu-recorded")["runs"][0]["engine"]["answer_rate"], 8.495)
+        row = next(line for line in self.tables().stdout.splitlines() if line.startswith("| SmallAIOS"))
+        self.assertEqual(row.split("|")[4].strip(), "8.50")
+
     def test_serial_log_with_rates(self):
         more = ("[llm]  CPU rate: 1984.0 MHz\n[llm]  Memory rate: 204 MHz\n[llm]  GPU rate: 306 MHz\n"
                 "[llm]  Memory rate: 1600 MHz\n[llm]  CPU rate: 1984.0 MHz\n")

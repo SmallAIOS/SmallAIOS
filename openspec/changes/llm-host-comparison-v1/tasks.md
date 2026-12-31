@@ -72,7 +72,7 @@ Start when the bare board's GPU answer is recorded (`orin-ga10b-compute-v1` 9.3)
 - [ ] 2.4 **board** Start L4T, note carrier label, start the owner's logger, and run `check`; verify the report has L4T version, power mode, list of modes, voltage and current of `VDD_IN`, memory rate or "not measured", free disk and container runtime, and settle with the owner what may be downloaded
 - [x] 2.5 **board** Fetch the pinned llama.cpp image and the file chosen in 2.1; verify both checksums, and that no L4T package changed
 - [x] 2.6 **board** Run the recorded question on the GPU at setting 0; verify the 8 tokens by the spec's rule, 5 counted runs, and no limit or throttle sign
-- [ ] 2.7 Turn the bare board's log of 9.3 into result files, and publish the first table; verify `tables` makes it again, that single runs, clocks and units in use are marked, and that it says "not at equal clocks" and "provisional"
+- [x] 2.7 Turn the bare board's log of 9.3 into result files, and publish the first table; verify `tables` makes it again, that single runs, clocks and units in use are marked, and that it says "not at equal clocks" and "provisional"
 
 Notes on group 2, 2026-12-31:
 
@@ -155,6 +155,21 @@ Notes on group 2, 2026-12-31:
   49.7 °C against 85 °C, no event counter and no cooling state rose, the host
   was not stopped. GPU 612 MHz, memory 2133 MHz, CPU 1420.8 MHz, 2 of 4 GPU
   units, 4 cores. The host's log of that run is not committed: it is no result.
+- 2.7, done on 2026-12-31. `serial` made `smallaios-cpu-recorded.json` and
+  `smallaios-gpu-recorded.json` from the log of the passing run of step 10
+  (2026-12-31, SmallAIOS at `c5e1849`). The first table is on the page, as
+  `tables` printed it, and the script's test makes results and table again and
+  compares them with the committed files and the page. The table marks both
+  rows of SmallAIOS as single runs, has a column for the clocks seen and one
+  for CPU cores and GPU units in use, begins with "Not at equal clocks" and
+  what differs, and calls every factor provisional. The page's summary gives
+  the factor first: llama.cpp 2.1 times our answer rate with the GPU and 67
+  times our prompt rate. Narrower than one might read the task: there is one
+  log, so one boot. The log of the run of 2026-12-30 was not found on the PC,
+  and that run is in no file. `orin-ga10b-compute-v1` 9.3 is recorded on its own
+  branch, which is not merged; the page names it. The table's rates are
+  rounded once from counts and milliseconds, so three of them are 0.01 above
+  what the kernel prints, which cuts off.
 
 ## 3. Fair ground for the full comparison
 

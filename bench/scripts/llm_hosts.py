@@ -1654,8 +1654,11 @@ def table_row(result):
         why = next((t["missing"] for t in timed if "missing" in t), None)
         if why is not None:
             return [why if why.startswith("none") else "none: " + why] * 2, []
-        return [spread([t[key] for t in timed if t[key] is not None]) or NOT_MEASURED
-                for key in ("prompt_rate", "answer_rate")], timed
+        # From counts and milliseconds once more: the rates in the file are
+        # rounded to three places, and rounding those again can be off by 0.01.
+        rates = [[count * 1000 / ms for count, ms in ((t[counts], t[time]) for t in timed) if count and ms and ms > 0]
+                 for counts, time in (("prompt_tokens", "prompt_ms"), ("answer_steps", "answer_ms"))]
+        return [spread(values) or NOT_MEASURED for values in rates], timed
 
     engine, engine_times = cells("engine")
     client, _ = cells("client")

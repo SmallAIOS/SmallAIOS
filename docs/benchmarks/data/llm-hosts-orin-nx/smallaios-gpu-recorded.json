@@ -1,0 +1,117 @@
+{
+ "date": "2026-12-31",
+ "format": 1,
+ "model": {
+  "dtype": "BF16",
+  "files": {
+   "granite-4.0-350m/chat_template.jinja": {
+    "bytes": 6418,
+    "git_blob": "82e3ebf57b6de47c0c4e722dde0e33915f73bfe8"
+   },
+   "granite-4.0-350m/config.json": {
+    "bytes": 1764,
+    "git_blob": "2cb1a8bd37fd1aa27ae6a799314e4a9374912691"
+   },
+   "granite-4.0-350m/generation_config.json": {
+    "bytes": 147,
+    "git_blob": "2eed7ca2d26ec1a753b8800e0bae20c824e8b015"
+   },
+   "granite-4.0-350m/merges.txt": {
+    "bytes": 916646,
+    "git_blob": "354558edcdbd64ca7abd407b8be3d5d09d39d781"
+   },
+   "granite-4.0-350m/model.safetensors": {
+    "bytes": 704786224,
+    "sha256": "21bc1ccaf0eb6a8a503addd93cb7422df71129de0a641a5525e4a665813b6dfc"
+   },
+   "granite-4.0-350m/special_tokens_map.json": {
+    "bytes": 579,
+    "git_blob": "3f67e7c50d57b16925f4f15469a774e7bf439047"
+   },
+   "granite-4.0-350m/tokenizer.json": {
+    "bytes": 7153421,
+    "git_blob": "d7e1714703eb97dcef3435aa50eb1de1cf241d62"
+   },
+   "granite-4.0-350m/tokenizer_config.json": {
+    "bytes": 17659,
+    "git_blob": "7a6b382740c0c6587ae8af40aeb4b40f8fb8c431"
+   },
+   "granite-4.0-350m/vocab.json": {
+    "bytes": 1612704,
+    "git_blob": "4764ec73731a47701c2f49b01bb428342870f498"
+   }
+  },
+  "name": "granite-4.0-350m",
+  "note": "as pinned; a serial log does not show the file's checksum",
+  "source": "https://huggingface.co/ibm-granite/granite-4.0-350m, revision bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2"
+ },
+ "path": "GPU for the weight matrices, 1 core for the rest",
+ "question": {
+  "mark": "provisional: 7 answer steps",
+  "max_new_tokens": 128,
+  "name": "recorded",
+  "prompt_tokens": 37,
+  "reference_sha256": "0fd27d363af61c7e3b4a32aa08aa8394571724090d8789ed8a0f8c940dd2606f",
+  "rule": "exact"
+ },
+ "reason": "",
+ "runs": [
+  {
+   "client": {
+    "missing": "none: no network driver"
+   },
+   "counted": true,
+   "end_token": "implied by the end's reason: Stop",
+   "engine": {
+    "answer_ms": 824,
+    "answer_rate": 8.495,
+    "answer_steps": 7,
+    "answer_tokens": 8,
+    "prompt_ms": 3471,
+    "prompt_rate": 10.66,
+    "prompt_tokens": 37,
+    "source": "serial report of the bare board"
+   },
+   "first_difference": null,
+   "log_sha256": "16722fac1739263443bf7a60d19cc12a987363a113a4f96c246779cc41bdded2",
+   "reason": "",
+   "seen": {
+    "clock_looks": 2,
+    "cpu_cores": 1,
+    "cpu_cores_from": "the setup's entry in the config: the log does not print the cores of this answer",
+    "cpu_mhz": "not measured",
+    "gpu_mhz": [
+     306.0
+    ],
+    "gpu_units": 4,
+    "memory_mhz": [
+     204.0,
+     665.6
+    ],
+    "temperature_c_max": 35.4,
+    "throttle": "not measured"
+   },
+   "status": "ok",
+   "tokens": [
+    791,
+    6864,
+    315,
+    9822,
+    374,
+    12366,
+    13,
+    100257
+   ]
+  }
+ ],
+ "setting": {
+  "about": "bare board, the rates it finds",
+  "mark": "",
+  "name": "bare"
+ },
+ "setup": "smallaios-gpu-recorded",
+ "simulated": false,
+ "status": "ok",
+ "system": "SmallAIOS",
+ "version": "c5e1849"
+}
