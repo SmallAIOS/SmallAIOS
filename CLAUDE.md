@@ -203,7 +203,7 @@ Each active branch gets its own worktree for parallel development. Worktrees liv
 
 ## OpenSpec Changes
 
-Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Reference specs in `openspec/smallaios-kernel/`. **`openspec/changes/` is the source of truth — this snapshot (2026-12-20) goes stale.**
+Active specs in `openspec/changes/`, archived specs in `openspec/changes/archive/` (with `YYYY-MM-DD-` date prefixes). Accepted specs in `openspec/specs/`; the original design of February 2026 is history in `docs/design-history/`. **`openspec/changes/` is the source of truth — this snapshot (2026-12-20) goes stale.**
 
 Implementation in flight (per each change's `tasks.md`):
 
