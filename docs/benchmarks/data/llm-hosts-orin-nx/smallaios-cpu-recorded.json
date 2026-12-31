@@ -65,12 +65,15 @@
    "engine": {
     "answer_ms": 1150,
     "answer_rate": 6.087,
+    "answer_rate_printed": 6.08,
     "answer_steps": 7,
     "answer_tokens": 8,
     "prompt_ms": 2985,
     "prompt_rate": 12.395,
+    "prompt_rate_printed": 12.39,
     "prompt_tokens": 37,
-    "source": "serial report of the bare board"
+    "source": "serial report of the bare board",
+    "times": "whole milliseconds, cut off; the printed rates are from the kernel's finer counter"
    },
    "first_difference": null,
    "log_sha256": "16722fac1739263443bf7a60d19cc12a987363a113a4f96c246779cc41bdded2",

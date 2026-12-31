@@ -82,6 +82,12 @@ M ms") or the one with the matrix products on the GPU ("GPU answer tokens",
 not print the end token; it is counted when the line with the end's reason
 says the model ended the answer. For the GPU's answer the clocks are those of
 the kernel's last look before the answer and its first look after it.
+The kernel prints whole milliseconds, cut off, and beside them a rate that it
+rounds from its finer counter. `serial` checks that each printed rate fits its
+count and its time, and keeps it as prompt_rate_printed and
+answer_rate_printed; `tables` shows those. A log in which they do not fit, as
+when the line lost a digit on its way, gives a failed run. So does an answer
+with the GPU after which the kernel does not say that its GPU step is done.
     simulated   true if the script ran against made-up system files (its own test)
 
 Speeds. prompt_rate is prompt tokens divided by the time until the first answer
@@ -1125,6 +1131,9 @@ def private_parts(text):
         (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}", "an e-mail address"),
         (r"\"(?:hostname|host_name|user|username|user_name|serial|serial_number|mac|address)\"\s*:", "a field for a name or number"),
         (r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b", "a hardware address"),
+        # The host listens on 127.0.0.1; any other address is somebody's.
+        (r"(?<![0-9.])(?!127\.0\.0\.1(?![0-9.])|0\.0\.0\.0(?![0-9.]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])",
+         "a network address"),
     ):
         hit = re.search(pattern, text)
         if hit:
@@ -1493,18 +1502,43 @@ SERIAL_ANSWER = {
         r"Prompt tokens: \[(?P<prompt>[^\]]*)\]" + NOT_A_NEW_ANSWER
         + r"End of answer: (?P<end>[^\r\n]*)" + NOT_A_NEW_ANSWER
         + r"Answer tokens: \[(?P<tokens>[^\]]*)\]" + NOT_A_NEW_ANSWER
-        + r"Prompt: (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms," + NOT_A_NEW_ANSWER
-        + r"Answer: (?P<answer_n>\d+) tokens, (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,[^\r\n]*", re.S),
+        + r"Prompt: (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms,(?P<prompt_said>[^\r\n]*)" + NOT_A_NEW_ANSWER
+        + r"Answer: (?P<answer_n>\d+) tokens, (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,(?P<answer_said>[^\r\n]*)",
+        re.S),
     "gpu": re.compile(
         r"End of the GPU's answer: (?P<end>[^\r\n]*)" + NOT_A_NEW_ANSWER
         + r"GPU answer tokens: \[(?P<tokens>[^\]]*)\]" + NOT_A_NEW_ANSWER
-        + r"CPU for the rest: prompt (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms,[^;\r\n]*; "
-        r"answer (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,[^\r\n]*", re.S),
+        + r"CPU for the rest: prompt (?P<prompt_n>\d+) tokens in (?P<prompt_ms>\d+) ms,(?P<prompt_said>[^;\r\n]*); "
+        r"answer (?P<steps>\d+) steps in (?P<answer_ms>\d+) ms,(?P<answer_said>[^\r\n]*)", re.S),
 }
 SERIAL_ENDED_BY_THE_MODEL = {"cpu": "the model ended it", "gpu": "Stop"}
 SERIAL_CLOCKS = re.compile(r"clocks: GPC 0 (\d+) Hz, GPUSYS \d+ Hz, memory (\d+) Hz")
 SERIAL_GPU_UNITS = re.compile(r"gpcs \d+, tpcs (\d+) in GPC 0")
 SERIAL_CORES = re.compile(r"tokens/s, on (\d+) core")
+SERIAL_RATE = re.compile(r" (\d+\.\d\d) tokens/s(?:, on \d+ cores?)?")
+SERIAL_GPU_STEP_ENDS = re.compile(r"GPU step \d+ of \d+ (done|FAILED)[^\r\n]*")
+SERIAL_NEXT_BOOT = re.compile(r"SmallAIOS \S+ ready|Prompt tokens: \[")
+
+
+def rate_fits(said, count, ms):
+    """Whether a rate that the kernel printed fits the count and the time beside it.
+
+    The kernel prints whole milliseconds, cut off, and a rate rounded to
+    hundredths from its finer counter (onnx-rt/src/llm/report.rs). So the
+    rate lies between the count over one millisecond more and the count over
+    the time printed, give or take its rounding.
+    """
+    if not count or count <= 0 or not ms or ms <= 0:
+        return False
+    return count * 1000 / (ms + 1) - 0.005 - 1e-9 <= said <= count * 1000 / ms + 0.005 + 1e-9
+
+
+def printed_rate(said, count, ms):
+    """The rate in what the kernel printed after a time, or None if it is none that fits."""
+    found = SERIAL_RATE.fullmatch(said.rstrip())
+    if not found or not rate_fits(float(found.group(1)), count, ms):
+        return None
+    return float(found.group(1))
 
 
 def ids_in(text):
@@ -1558,8 +1592,27 @@ def read_serial(text, config, question, which, setup):
     if prompt_n != len(prompt) or answer_n != len(tokens) or steps != len(tokens) - 1:
         run["reason"] = "the log's counts do not fit its tokens"
         return run
+    printed = [printed_rate(block["prompt_said"], prompt_n, prompt_ms),
+               printed_rate(block["answer_said"], steps, answer_ms)]
+    if None in printed:
+        # A serial line can lose a character on its way. A time that lost a
+        # digit would give a rate many times too high.
+        run["reason"] = "a rate in the log does not fit the count and the time beside it: the log is damaged"
+        return run
     run["engine"] = timing("serial report of the bare board", prompt_n, prompt_ms, answer_n, steps, answer_ms)
+    run["engine"].update(prompt_rate_printed=printed[0], answer_rate_printed=printed[1],
+                         times="whole milliseconds, cut off; the printed rates are from the kernel's finer counter")
     run["status"], run["first_difference"], run["reason"] = judge(tokens, question)
+    if device == "gpu" and run["status"] != "failed":
+        # The kernel goes on with the GPU after the timed answer. If that
+        # fails it switches the board off: such a boot gives no speed.
+        rest = text[block.end():]
+        next_boot = SERIAL_NEXT_BOOT.search(rest)
+        ends = SERIAL_GPU_STEP_ENDS.search(rest[:next_boot.start()] if next_boot else rest)
+        if ends is None:
+            run["status"], run["reason"] = "failed", "the log ends before the kernel says that its GPU step is done"
+        elif ends.group(1) != "done":
+            run["status"], run["reason"] = "failed", "after the answer the kernel says: " + ends.group(0).strip()[:200]
     seen = {}
     for key, pattern in config["serial"]["rates"].items():
         found = sorted({float(value) for value in re.findall(pattern, text)})
@@ -1656,8 +1709,21 @@ def table_row(result):
             return [why if why.startswith("none") else "none: " + why] * 2, []
         # From counts and milliseconds once more: the rates in the file are
         # rounded to three places, and rounding those again can be off by 0.01.
-        rates = [[count * 1000 / ms for count, ms in ((t[counts], t[time]) for t in timed) if count and ms and ms > 0]
-                 for counts, time in (("prompt_tokens", "prompt_ms"), ("answer_steps", "answer_ms"))]
+        # The bare board's milliseconds are cut off, so its kernel's own rate
+        # is the more exact one; it is shown if it fits counts and time.
+        rates = []
+        for counts, time, printed in (("prompt_tokens", "prompt_ms", "prompt_rate_printed"),
+                                      ("answer_steps", "answer_ms", "answer_rate_printed")):
+            values = []
+            for t in timed:
+                count, ms = t[counts], t[time]
+                if not count or not ms or ms <= 0:
+                    continue
+                if printed in t and not rate_fits(t[printed], count, ms):
+                    raise Refusal("no tables are made:\n  - {}: a printed rate does not fit its count and time".format(
+                        result["setup"]))
+                values.append(t[printed] if printed in t else count * 1000 / ms)
+            rates.append(values)
         return [spread(values) or NOT_MEASURED for values in rates], timed
 
     engine, engine_times = cells("engine")
@@ -1736,8 +1802,9 @@ def equal_clocks(rows):
             continue
         low, high = min(all_ours + all_theirs), max(all_ours + all_theirs)
         if low <= 0 or high / low - 1 > EQUAL_CLOCKS:
-            differences.append("{}: SmallAIOS {:g} to {:g} MHz, Linux {:g} to {:g} MHz".format(
-                name, min(all_ours), max(all_ours), min(all_theirs), max(all_theirs)))
+            differences.append("{}: SmallAIOS {} MHz, Linux {} MHz".format(name, *(
+                "{:g}".format(min(side)) if min(side) == max(side) else "{:g} to {:g}".format(min(side), max(side))
+                for side in (all_ours, all_theirs))))
     return not differences, differences
 
 
@@ -1802,7 +1869,8 @@ def cmd_tables(args, _config):
             lines.append("Any factor from this table is provisional: it rests on the 7 answer steps of the "
                          "recorded question.")
         lines += ["", "Rates in tokens/s: median (lowest to highest). Engine times are taken inside the engine, "
-                  "client times by the script over HTTP. Runs: counted requests under Linux, boots on the bare "
+                  "client times by the script over HTTP. The bare board's rates are the ones its kernel printed, "
+                  "checked against its counts and times. Runs: counted requests under Linux, boots on the bare "
                   "board. Clocks: every rate seen at a look during the runs.", "",
                   "| System | Path | Engine: prompt | Engine: answer | Client: prompt | Client: answer | Runs "
                   "| CPU cores / GPU units in use | GPU / memory / CPU, MHz | Marks |",

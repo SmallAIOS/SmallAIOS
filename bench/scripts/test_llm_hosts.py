@@ -85,6 +85,7 @@ answer 7 steps in 851 ms, 8.22 tokens/s
 [gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 665600000 Hz
 [gpu]  clocks: GPC 0 306000000 Hz, GPUSYS 918000000 Hz, memory 2133000000 Hz
 [llm]  Highest temperature: 35.4 C
+[gpu]  GPU step 10 of 10 done
 """
 BARE_LOG = REPO / "docs/benchmarks/data/llm-hosts-orin-nx/bare-board/2026-12-31-gpu-step10-run2.cut.log"
 
@@ -1190,8 +1191,9 @@ class SerialAndTableTests(Sandbox):
         engine = run["engine"]
         self.assertEqual((engine["prompt_tokens"], engine["prompt_ms"], engine["answer_tokens"],
                           engine["answer_steps"], engine["answer_ms"]), (37, 2986, 8, 7, 1143))
-        # From counts and times, to three places; the log prints 12.39 and 6.12.
+        # From counts and times, to three places; beside them what the log prints.
         self.assertEqual((engine["prompt_rate"], engine["answer_rate"]), (12.391, 6.124))
+        self.assertEqual((engine["prompt_rate_printed"], engine["answer_rate_printed"]), (12.39, 6.12))
         self.assertEqual(run["seen"]["temperature_c_max"], 32.8)
         self.assertEqual({run["seen"][key] for key in ("gpu_mhz", "memory_mhz", "cpu_mhz")}, {"not measured"},
                          "the looks at the clocks belong to the GPU's answer")
@@ -1210,8 +1212,9 @@ class SerialAndTableTests(Sandbox):
         engine = run["engine"]
         self.assertEqual((engine["prompt_tokens"], engine["prompt_ms"], engine["answer_tokens"],
                           engine["answer_steps"], engine["answer_ms"]), (37, 3500, 8, 7, 851))
-        # Not the 10.57 and 8.22 that the log prints, and never the CPU's 12.39 and 6.12.
+        # Never the CPU's 12.39 and 6.12, which the log prints once more below the GPU's.
         self.assertEqual((engine["prompt_rate"], engine["answer_rate"]), (10.571, 8.226))
+        self.assertEqual((engine["prompt_rate_printed"], engine["answer_rate_printed"]), (10.57, 8.22))
         seen = run["seen"]
         # The last look before the answer and the first after it; the looks further away are not its own.
         self.assertEqual((seen["gpu_mhz"], seen["memory_mhz"], seen["cpu_mhz"], seen["clock_looks"]),
@@ -1224,9 +1227,9 @@ class SerialAndTableTests(Sandbox):
         text = BARE_LOG.read_text()
         self.assertEqual(llm_hosts.private_parts(text), [])
         self.assertIsNone(re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b|serial|[^\x20-\x7e\n]", text, re.I))
-        want = {"smallaios-cpu-recorded": ((37, 2985, 8, 7, 1150, 12.395, 6.087), "the model ended it", 32.8,
+        want = {"smallaios-cpu-recorded": ((37, 2985, 8, 7, 1150, 12.395, 6.087, 12.39, 6.08), "the model ended it", 32.8,
                                            ("not measured", "not measured", "not measured"), (1, "not used")),
-                "smallaios-gpu-recorded": ((37, 3471, 8, 7, 824, 10.66, 8.495), "Stop", 35.4,
+                "smallaios-gpu-recorded": ((37, 3471, 8, 7, 824, 10.66, 8.495, 10.66, 8.49), "Stop", 35.4,
                                            ([306.0], [204.0, 665.6], "not measured"), (1, 4))}
         for setup, (times, end, heat, clocks, units) in want.items():
             with self.subTest(setup=setup):
@@ -1240,7 +1243,7 @@ class SerialAndTableTests(Sandbox):
                 engine = run["engine"]
                 self.assertEqual(tuple(engine[key] for key in (
                     "prompt_tokens", "prompt_ms", "answer_tokens", "answer_steps", "answer_ms", "prompt_rate",
-                    "answer_rate")), times)
+                    "answer_rate", "prompt_rate_printed", "answer_rate_printed")), times)
                 seen = run["seen"]
                 self.assertEqual((seen["gpu_mhz"], seen["memory_mhz"], seen["cpu_mhz"]), clocks)
                 self.assertEqual((seen["cpu_cores"], seen["gpu_units"], seen["temperature_c_max"]), units + (heat,))
@@ -1284,15 +1287,96 @@ class SerialAndTableTests(Sandbox):
                          [(True, True), (True, True), (False, True)])
         for word in ("Not at equal clocks: ", "is provisional", "CPU cores / GPU units in use",
                      "GPU / memory / CPU, MHz", "| 1 / 4 | 306 / 204, 665.6 / not measured |",
-                     "| 4 online / 2 | 612 / 2133 / 1420.8 |", "none: no network driver"):
+                     "| 4 online / 2 | 612 / 2133 / 1420.8 |", "none: no network driver",
+                     # The rates of the bare board's own record (granite-orin-ga10b.md), to the last digit.
+                     "| CPU, 1 core | 12.39 | 6.08 |",
+                     "| GPU for the weight matrices, 1 core for the rest | 10.66 | 8.49 |"):
             self.assertIn(word, published)
+        # The factors that the page gives come from the table's figures.
+        for factor, (theirs, ours) in {"2.1 times (17.77 / 8.49)": (17.77, 8.49), "67 times (710.21 / 10.66)": (710.21, 10.66),
+                                       "2.9 times (17.77 / 6.08)": (17.77, 6.08), "57 times (710.21 / 12.39)": (710.21, 12.39)}.items():
+            self.assertIn(factor, page)
+            self.assertIn("| {:.2f} (".format(theirs), published)
+            shown = factor.split(" ")[0]
+            self.assertEqual(shown, "{:.1f}".format(theirs / ours) if theirs / ours < 10 else "{:.0f}".format(theirs / ours))
 
-    def test_table_rounds_each_rate_once(self):
-        # 7 steps in 824 ms are 8.4951 tokens/s. The file has 8.495, and rounding that again gives 8.49.
-        self.serial("smallaios-gpu-recorded", self.log(text=SERIAL_LOG + SERIAL_LOG_GPU.replace("851", "824")))
-        self.assertEqual(self.result("smallaios-gpu-recorded")["runs"][0]["engine"]["answer_rate"], 8.495)
+    def test_table_shows_the_rate_that_the_kernel_printed(self):
+        # The kernel cuts its milliseconds off and rounds its rate from a finer counter. 7 steps in
+        # "824 ms" are 8.4951 tokens/s at most, and less if the time was 824.9 ms: the kernel's 8.49
+        # is the more exact figure, and 8.50 would be 0.01 in our own favour.
+        log = self.log(text=SERIAL_LOG + SERIAL_LOG_GPU.replace("851 ms, 8.22", "824 ms, 8.49"))
+        self.assertEqual(self.serial("smallaios-gpu-recorded", log).returncode, 0)
+        engine = self.result("smallaios-gpu-recorded")["runs"][0]["engine"]
+        self.assertEqual((engine["answer_rate"], engine["answer_rate_printed"]), (8.495, 8.49))
         row = next(line for line in self.tables().stdout.splitlines() if line.startswith("| SmallAIOS"))
-        self.assertEqual(row.split("|")[4].strip(), "8.50")
+        self.assertEqual(row.split("|")[4].strip(), "8.49")
+
+    def test_rate_that_does_not_fit_its_count_and_time_fails(self):
+        """A serial line that lost a character must not give a speed."""
+        for setup, old, new in (
+                ("smallaios-gpu-recorded", "in 851 ms", "in 51 ms"),        # 137 tokens/s otherwise
+                ("smallaios-gpu-recorded", "in 3500 ms", "in 500 ms"),
+                ("smallaios-gpu-recorded", "in 851 ms", "in 0 ms"),
+                ("smallaios-gpu-recorded", "8.22 tokens/s", "8.2 tokens/s"),
+                ("smallaios-gpu-recorded", "8.22 tokens/s", "82.2 tokens/s"),
+                ("smallaios-gpu-recorded", "8.22 tokens/s", "8.21 tokens/s"),
+                ("smallaios-gpu-recorded", "8.22 tokens/s", "8.24 tokens/s"),
+                ("smallaios-gpu-recorded", "10.57 tokens/s;", "unknown tokens/s;"),
+                ("smallaios-cpu-recorded", "in 1143 ms", "in 143 ms"),
+                ("smallaios-cpu-recorded", "in 2986 ms", "in 296 ms"),
+                ("smallaios-cpu-recorded", "ms, 6.12 tokens/s, on", "ms, 6.21 tokens/s, on"),
+                ("smallaios-cpu-recorded", "ms, 12.39 tokens/s\n", "ms, 2.39 tokens/s\n")):
+            with self.subTest(setup=setup, new=new):
+                text = SERIAL_LOG + SERIAL_LOG_GPU
+                self.assertEqual(text.count(old), 1)
+                if self.out.exists():
+                    shutil.rmtree(self.out)
+                self.assertEqual(self.serial(setup, self.log(text=text.replace(old, new))).returncode, 2)
+                result = self.result(setup)
+                self.assertEqual((result["status"], result["reason"]), (
+                    "failed", "a rate in the log does not fit the count and the time beside it: the log is damaged"))
+                self.assertNotIn("engine", result["runs"][0])
+                tables = self.tables().stdout
+                self.assertNotIn("| SmallAIOS", tables)
+                self.assertIn("### In no speed table", tables)
+        # One millisecond more or less is no damage: the kernel cuts the time off.
+        # 7 steps in 851.0 to 851.9 ms are 8.216 to 8.226 tokens/s, and in 850.0 to 850.9 ms 8.226 to 8.235.
+        for time, rate in (("851", "8.23"), ("850", "8.23"), ("850", "8.24")):
+            with self.subTest(time=time, rate=rate):
+                shutil.rmtree(self.out)
+                log = self.log(text=SERIAL_LOG + SERIAL_LOG_GPU.replace("851 ms, 8.22", time + " ms, " + rate))
+                self.assertEqual(self.serial("smallaios-gpu-recorded", log).returncode, 0)
+
+    def test_gpu_step_that_fails_after_the_answer_gives_no_speed(self):
+        """As on 2026-12-30: the timed answer was right, then the kernel's step failed and the board went off."""
+        failed = "[gpu]  GPU step 10 of 10 FAILED: launch 9265: its mark is 0x5a082400, wanted 0x5a082431"
+        for new, why in ((failed, "after the answer the kernel says: " + failed.split("]  ")[1]),
+                         ("", "the log ends before the kernel says that its GPU step is done"),
+                         # The next boot's lines are not this boot's.
+                         ("  SmallAIOS 0.2.1 ready\n[gpu]  GPU step 10 of 10 done",
+                          "the log ends before the kernel says that its GPU step is done")):
+            with self.subTest(new=new):
+                if self.out.exists():
+                    shutil.rmtree(self.out)
+                log = self.log(text=SERIAL_LOG + SERIAL_LOG_GPU.replace("[gpu]  GPU step 10 of 10 done", new))
+                self.assertEqual(self.serial("smallaios-gpu-recorded", log).returncode, 2)
+                result = self.result("smallaios-gpu-recorded")
+                self.assertEqual((result["status"], result["runs"][0]["status"], result["reason"]),
+                                 ("failed", "failed", why))
+                self.assertEqual(result["runs"][0]["tokens"], ANSWER, "the answer itself was right")
+                tables = self.tables().stdout
+                self.assertNotIn("| SmallAIOS", tables)
+                self.assertIn("- `smallaios-gpu-recorded`", tables)
+                # The CPU's answer of that boot was whole before the GPU was touched.
+                self.assertEqual(self.serial("smallaios-cpu-recorded", log).returncode, 0)
+
+    def test_result_whose_printed_rate_does_not_fit_makes_no_table(self):
+        self.serial("smallaios-gpu-recorded", self.log())
+        path = self.out / "smallaios-gpu-recorded.json"
+        result = json.loads(path.read_text())
+        result["runs"][0]["engine"]["answer_rate_printed"] = 82.2
+        path.write_text(json.dumps(result))
+        self.assert_refused(self.tables(), "no tables are made", "a printed rate does not fit its count and time")
 
     def test_serial_log_with_rates(self):
         more = ("[llm]  CPU rate: 1984.0 MHz\n[llm]  Memory rate: 204 MHz\n[llm]  GPU rate: 306 MHz\n"
@@ -1363,7 +1447,8 @@ class SerialAndTableTests(Sandbox):
 
     def test_serial_log_with_two_answers_needs_a_choice(self):
         log = self.log(more=(SERIAL_LOG + SERIAL_LOG_GPU).format(
-            prompt=REFERENCE["prompt_ids"], answer=ANSWER[:-1]).replace("851", "799").replace("1143", "1099"))
+            prompt=REFERENCE["prompt_ids"], answer=ANSWER[:-1]).replace("851 ms, 8.22", "799 ms, 8.76").replace(
+                "1143 ms, 6.12", "1099 ms, 6.37"))
         for setup, second in (("smallaios-gpu-recorded", 799), ("smallaios-cpu-recorded", 1099)):
             self.assert_refused(self.serial(setup, log), "the log has 2 answers")
             self.assert_refused(self.serial(setup, log, more=("--answer", "3")), "the log has 2 answers, not 3")
@@ -1394,7 +1479,7 @@ class SerialAndTableTests(Sandbox):
                                      "provisional: 7 answer steps"])
         gpu = rows["SmallAIOS/GPU for the weight matrices, 1 core for the rest"]
         self.assertEqual((gpu[3], gpu[4], gpu[7], gpu[8], gpu[9]),
-                         ("10.57", "8.23", "1", "1 / 4", "306 / 204, 665.6 / not measured"))
+                         ("10.57", "8.22", "1", "1 / 4", "306 / 204, 665.6 / not measured"))
         self.assertIn("single run", gpu[10])
         self.assertIn("provisional: 7 answer steps", gpu[10])
         self.assertNotIn("single run", cpu[10])
@@ -1474,6 +1559,8 @@ class SerialAndTableTests(Sandbox):
                 ("version", "/root/SmallAIOS", "root's home path"),
                 ("version", SOMEBODYS_MAIL, "an e-mail address"),
                 ("version", "48:b0:2d:00:11:22", "a hardware address"),
+                ("version", "built on 192.168.55.1", "a network address"),
+                ("version", "10.0.0.7:8080", "a network address"),
                 ("hostname", "x", "a field for a name or number"),
                 ("serial_number", "1423", "a field for a name or number")):
             if len(value) < 3 and key == "version":
@@ -1481,6 +1568,11 @@ class SerialAndTableTests(Sandbox):
             with self.subTest(what=what, value=value):
                 path.write_text(json.dumps(dict(clean, **{key: value})))
                 self.assert_refused(self.tables(), "no tables are made", what)
+        # The address the host listens on, and numbers with dots that are none.
+        for value in ("127.0.0.1", "0.0.0.0", "36.4.7", "b8708, CUDA 12.6", "1.2.3.4.5"):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(dict(clean, version=value)))
+                self.assertEqual(self.tables().returncode, 0)
         path.write_text(json.dumps(clean))
         self.assertEqual(self.tables().returncode, 0)
 
@@ -1502,7 +1594,7 @@ class SerialAndTableTests(Sandbox):
         far = self.row("llama.cpp", gpu_mhz=[306.0], memory_mhz=[2133], cpu_mhz=[1497.6])
         equal, differences = llm_hosts.equal_clocks([ours, far])
         self.assertFalse(equal)
-        self.assertEqual(differences, ["memory: SmallAIOS 665.6 to 665.6 MHz, Linux 2133 to 2133 MHz"])
+        self.assertEqual(differences, ["memory: SmallAIOS 665.6 MHz, Linux 2133 MHz"])
         edge = self.row("llama.cpp", gpu_mhz=[322.0], memory_mhz=[665.6], cpu_mhz=[1497.6])  # 5.2 % above
         self.assertFalse(llm_hosts.equal_clocks([ours, edge])[0])
         moved = self.row("SmallAIOS", gpu_mhz=[306.0], memory_mhz=[204.0, 665.6], cpu_mhz=[1497.6])
@@ -1516,11 +1608,11 @@ class SerialAndTableTests(Sandbox):
         host = self.row("llama.cpp", gpu_mhz=[612.0], memory_mhz=[2133.0], cpu_mhz=[1420.8])
         self.assertEqual(llm_hosts.equal_clocks([one, moved, host]), (False, [
             "GPU rate not measured on the bare board (CPU, 1 core)",
-            "GPU: SmallAIOS 306 to 306 MHz, Linux 612 to 612 MHz",
+            "GPU: SmallAIOS 306 MHz, Linux 612 MHz",
             "memory rate not measured on the bare board (CPU, 1 core)",
-            "memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 to 2133 MHz",
+            "memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 MHz",
             "CPU rate not measured on the bare board (CPU, 1 core)",
-            "CPU: SmallAIOS 1497.6 to 1497.6 MHz, Linux 1420.8 to 1420.8 MHz"]))
+            "CPU: SmallAIOS 1497.6 MHz, Linux 1420.8 MHz"]))
 
     def test_table_at_setting_b_is_named_by_the_5_percent_rule(self):
         self.mode("25W")
@@ -1537,8 +1629,8 @@ class SerialAndTableTests(Sandbox):
         (self.out / "smallaios-gpu-recorded.json").unlink()
         self.serial("smallaios-gpu-recorded", self.log(more=rates.replace("2133", "665.6")))
         text = self.tables().stdout
-        self.assertIn("Near SmallAIOS's clocks, not at equal clocks: memory: SmallAIOS 665.6 to 665.6 MHz, "
-                      "Linux 2133 to 2133 MHz. No conclusion about the software alone.", text)
+        self.assertIn("Near SmallAIOS's clocks, not at equal clocks: memory: SmallAIOS 665.6 MHz, "
+                      "Linux 2133 MHz. No conclusion about the software alone.", text)
         self.assertNotIn("At equal clocks", text)
 
     def test_table_at_setting_a_says_what_the_mode_limits(self):

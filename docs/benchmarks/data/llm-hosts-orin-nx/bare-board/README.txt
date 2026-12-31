@@ -21,4 +21,7 @@ cut, but for the log's checksum in it; that was compared on the PC on
 no host name, user name, path, address or serial number.
 
 One boot, so every figure from it is a single run. The log of the run of
-2026-12-30 was not found on the PC.
+2026-12-30 exists outside the repository and is no second boot: it ran an
+earlier commit (c9d775a), and after its timed answer the kernel's GPU step
+failed and switched the board off. `serial` gives such a boot no speed with
+the GPU.

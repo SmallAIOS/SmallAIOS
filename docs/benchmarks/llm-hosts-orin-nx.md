@@ -14,10 +14,17 @@ it. Changed
 elsewhere for it: this paragraph, the page's head, one sentence of the trial's
 section, and the list of changes to the board with the state below it.
 
+**One sentence of the method was changed after the counted run**, in the
+section "What a speed is": for SmallAIOS the table now shows the rate that its
+kernel printed, after a check against the kernel's counts and times, and not a
+rate made from the whole milliseconds that the kernel prints. The reason is
+below that sentence. It lowers three figures of SmallAIOS by 0.01 tokens/s and
+changes no figure of llama.cpp and no factor.
+
 **The first result: llama.cpp on the GPU is faster than SmallAIOS.** With
-Linux as found, its answer rate is 2.1 times that of SmallAIOS with the GPU
-(17.77 against 8.50 tokens/s), and its prompt rate 67 times (710 against 10.66
-tokens/s). **Not at equal clocks, and provisional.** Linux ran the GPU at 612
+Linux as found, its answer rate is about 2.1 times that of SmallAIOS with the
+GPU (17.77 against 8.49 tokens/s), and its prompt rate about 67 times (710
+against 10.66 tokens/s). **Not at equal clocks, and provisional.** Linux ran the GPU at 612
 MHz with 2 of its 4 units and the memory at 2133 MHz; SmallAIOS ran the GPU at
 306 MHz with 4 units, and its memory was at 204 and 665.6 MHz. The answer has
 7 steps, and SmallAIOS's figures are from a single boot. Both gave the
@@ -176,9 +183,23 @@ is run.
   divided by the time between the first and the last. For the recorded question
   that is 7 steps.
 
-Every rate is calculated by the script from counts and milliseconds. A rate
-that an engine prints is not used: llama.cpp divides 8 tokens by the time of 7
-steps, which is 14 % too much for this answer.
+Every rate of a host is calculated by the script from counts and
+milliseconds. A rate that a host prints is not used: llama.cpp divides 8
+tokens by the time of 7 steps, which is 14 % too much for this answer.
+
+**Changed on 2026-12-31, after the counted run.** Until then this paragraph
+said the same of every engine, SmallAIOS included. SmallAIOS's kernel counts
+as this page does, 7 steps for 8 tokens. It prints its times in whole
+milliseconds, cut off, and its rates rounded from a finer counter
+(`onnx-rt/src/llm/report.rs`). A rate made again from the cut-off
+milliseconds can only come out the same or higher: for the run below it gave
+12.40, 6.09 and 8.50 tokens/s where the kernel printed 12.39, 6.08 and 8.49.
+The table had those higher figures for a few hours, in commits that were not
+pushed. Now `serial` checks that each rate the kernel printed fits its count
+and its time, to the millisecond, and the table shows the kernel's rate. A log
+where they do not fit gives no speed. The check is also there because a serial
+line can lose a character: "824 ms" read as "24 ms" would have given 292
+tokens/s.
 
 Times taken inside an engine and times taken by a client over HTTP stay in
 separate columns:
@@ -413,15 +434,15 @@ out. The script's test makes it again and compares it with this page.
 <!-- tables: begin -->
 ### Recorded question, BF16, Linux as found
 
-Not at equal clocks: GPU rate not measured on the bare board (CPU, 1 core); GPU: SmallAIOS 306 to 306 MHz, Linux 612 to 612 MHz; memory rate not measured on the bare board (CPU, 1 core); memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 to 2133 MHz; CPU rate not measured on the bare board (CPU, 1 core; GPU for the weight matrices, 1 core for the rest).
+Not at equal clocks: GPU rate not measured on the bare board (CPU, 1 core); GPU: SmallAIOS 306 MHz, Linux 612 MHz; memory rate not measured on the bare board (CPU, 1 core); memory: SmallAIOS 204 to 665.6 MHz, Linux 2133 MHz; CPU rate not measured on the bare board (CPU, 1 core; GPU for the weight matrices, 1 core for the rest).
 Any factor from this table is provisional: it rests on the 7 answer steps of the recorded question.
 
-Rates in tokens/s: median (lowest to highest). Engine times are taken inside the engine, client times by the script over HTTP. Runs: counted requests under Linux, boots on the bare board. Clocks: every rate seen at a look during the runs.
+Rates in tokens/s: median (lowest to highest). Engine times are taken inside the engine, client times by the script over HTTP. The bare board's rates are the ones its kernel printed, checked against its counts and times. Runs: counted requests under Linux, boots on the bare board. Clocks: every rate seen at a look during the runs.
 
 | System | Path | Engine: prompt | Engine: answer | Client: prompt | Client: answer | Runs | CPU cores / GPU units in use | GPU / memory / CPU, MHz | Marks |
 |---|---|---|---|---|---|---|---|---|---|
-| SmallAIOS c5e1849 | CPU, 1 core | 12.40 | 6.09 | none: no network driver | none: no network driver | 1 | 1 / not used | not measured / not measured / not measured | single run; provisional: 7 answer steps |
-| SmallAIOS c5e1849 | GPU for the weight matrices, 1 core for the rest | 10.66 | 8.50 | none: no network driver | none: no network driver | 1 | 1 / 4 | 306 / 204, 665.6 / not measured | single run; provisional: 7 answer steps |
+| SmallAIOS c5e1849 | CPU, 1 core | 12.39 | 6.08 | none: no network driver | none: no network driver | 1 | 1 / not used | not measured / not measured / not measured | single run; provisional: 7 answer steps |
+| SmallAIOS c5e1849 | GPU for the weight matrices, 1 core for the rest | 10.66 | 8.49 | none: no network driver | none: no network driver | 1 | 1 / 4 | 306 / 204, 665.6 / not measured | single run; provisional: 7 answer steps |
 | llama.cpp b8708, CUDA 12.6, L4T r36.4 | GPU | 710.21 (708.01 to 728.93) | 17.77 (17.60 to 17.78) | 681.68 (674.62 to 702.45) | 17.79 (17.63 to 17.81) | 5 | 4 online / 2 | 612 / 2133 / 1420.8 | provisional: 7 answer steps |
 <!-- tables: end -->
 
@@ -430,8 +451,13 @@ and provisional: 7 answer steps, and one boot on our side.
 
 | llama.cpp on the GPU against | Answer rate | Prompt rate |
 |---|---|---|
-| SmallAIOS, GPU for the weight matrices | 2.1 times (17.77 / 8.50) | 67 times (710.21 / 10.66) |
-| SmallAIOS, CPU alone | 2.9 times (17.77 / 6.09) | 57 times (710.21 / 12.40) |
+| SmallAIOS, GPU for the weight matrices | 2.1 times (17.77 / 8.49) | 67 times (710.21 / 10.66) |
+| SmallAIOS, CPU alone | 2.9 times (17.77 / 6.08) | 57 times (710.21 / 12.39) |
+
+A factor from one boot and 7 steps says which way it points and roughly how
+far. The second digit of the answer's factor is not to be relied on: the two
+runs of SmallAIOS that exist, on two days and two commits, gave 8.22 and 8.49
+tokens/s with the GPU.
 
 How to read the table:
 
@@ -439,8 +465,13 @@ How to read the table:
   2026-12-31 (`granite-orin-ga10b.md` on the branch `change/orin-ga10b-granite`;
   SmallAIOS at `c5e1849`). The spec wants 3 boots; task 3.5 makes them. The
   boot answered on the CPU alone first and then with the GPU, so the two rows
-  are two answers of the same boot. The log of the run of 2026-12-30 was not
-  found, so that run is in no file and in no row.
+  are two answers of the same boot.
+- **The run of 2026-12-30 is in no row.** Its log exists, outside the
+  repository. It is no second boot of these rows: it ran an earlier commit
+  (`c9d775a`), and after its timed answer, which was right, the kernel's GPU
+  step failed and switched the board off. `serial` gives such a boot no speed
+  with the GPU. Its figures, from that log: with the GPU 10.46 tokens/s for
+  the prompt and 8.22 for the answer; on the CPU alone 12.39 and 6.12.
 - **Clocks.** Every rate seen at a look is given. For llama.cpp those are the
   script's looks, one a second, during the 5 counted requests. For SmallAIOS
   with the GPU they are the kernel's last look before the answer (memory at
@@ -462,15 +493,18 @@ How to read the table:
   network driver. Its engine times are the kernel's own report. For llama.cpp
   the two kinds differ by less than 0.2 % for the answer and by 4 % for the
   prompt, which is about 2 ms of HTTP for 37 tokens.
-- **Rounding.** The table calculates each rate from counts and milliseconds
-  and rounds it. The kernel's own report cuts its rates off after two places,
-  so it prints 12.39, 6.08 and 8.49 where the table has 12.40, 6.09 and 8.50.
+- **Rounding.** The rates of SmallAIOS are the ones its kernel printed, and
+  the ones on its own page (`granite-orin-ga10b.md`): 12.39, 6.08, 10.66 and
+  8.49. `serial` checked each against the kernel's count and time. llama.cpp's
+  rates are made from its counts and its milliseconds, which it gives with
+  three decimal places, and rounded once.
 - **What it does not show.** The software alone: see "What is not comparable".
   Setting B, near our clocks, is task 4.3.
 
 The serial log itself is not in the repository. Its report lines are, in
 `docs/benchmarks/data/llm-hosts-orin-nx/bare-board/`, with the checksum of the
-whole log; `serial` gives the same result from either.
+whole log; `serial` gives the same result from either, but for the log's
+checksum in it.
 
 To make the result files of SmallAIOS and the table again:
 
