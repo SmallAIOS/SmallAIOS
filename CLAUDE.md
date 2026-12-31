@@ -163,7 +163,7 @@ The order is in `docs/release-runbook.md`; follow it step by step. In short:
 1. **On a branch for `develop`:** set the version, write the changelog and the notes.
 2. **Rehearsal:** `release.yml` started by hand builds and checks everything and publishes nothing.
 3. **After the owner's go:** merge `develop` into `main` with a merge commit (never squashed) and set the tag on it by hand.
-4. **The tag gives a draft.** The owner publishes it; only then the container image is pushed and `latest` moves.
+4. **The tag gives a draft,** if its commit is on `main`. The owner publishes it; only then the container image is built again and pushed, and `latest` moves unless the release is a pre-release or older than a published one.
 5. **Merge `main` back into `develop`** with a merge commit.
 
 ```bash
@@ -176,8 +176,8 @@ gh workflow run release.yml --ref develop -f version=0.3.0 -f leave_out=nothing 
 ```
 
 - **Version:** all <!--count:workspace-members-->28<!--/count--> workspace members share one version. [`cargo-release`](https://github.com/crate-ci/cargo-release) (`release.toml`) only sets it: it makes no tag, pushes nothing and runs no hook.
-- **Notes:** `docs/releases/v<version>.md`, written by hand, is the text of the release. A line with "to be confirmed" marks a draft, and the workflow refuses it.
-- **Files:** `ci/release-files.toml` is the one list. `scripts/release_files.py assemble` stops the workflow before a draft exists if a listed file, the notes or a test result is missing, and writes `SHA256SUMS`. `scripts/license_list.py` writes the licence list.
+- **Notes:** `docs/releases/v<version>.md`, written by hand, is the text of the release. The words "to be confirmed" or the block "**Draft.**" mark a draft, and the workflow refuses it, as it refuses a relative link that leads to no file. `scripts/release_files.py release-text` turns the relative links into full links at the tag for the release page.
+- **Files:** `ci/release-files.toml` is the one list. `scripts/release_files.py assemble` stops the workflow before a draft exists if a listed file, the notes or a test result is missing, and writes `SHA256SUMS`. A test result is written only from a log of `scripts/test_matrix.py` with a passed group and no failed one. `scripts/license_list.py` writes the licence list.
 - **A tag is never moved or used twice.** A repair after the tag is the next patch version.
 
 **Development dependencies for releases:** `git-cliff` (changelog generation), `cargo-release` (version management).

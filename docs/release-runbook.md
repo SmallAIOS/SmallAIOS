@@ -64,17 +64,24 @@ Changelog. Normally:
 just changelog "$V"
 ```
 
-**For 0.3.0 only** name the first commit that v0.2.1 did not contain, because v0.2.1 was
-squashed into `main` and the tool cannot find the border by itself:
+**For 0.3.0 only** name the newest commit that v0.2.1 already contained, because v0.2.1 was
+squashed into `main` and the tool cannot find the border by itself. The changelog starts with
+the commit after it:
 
 ```bash
 just changelog 0.3.0 bf16d47
 ```
 
+The heading of the new section carries the date of the day on which you run this, not the day
+of the tag. If the tag (step 6) is planned for another day, write that day into the heading by
+hand before the commit below.
+
 Notes. `docs/releases/v$V.md` is written by hand and becomes the text of the release. It says
 what works and where it was seen, what is only a library, what is not protected, what was
 removed, what breaks, and which problems are known. A statement about speed or hardware names
-its record. No line may still say "to be confirmed". Check:
+its record. No line may still say "to be confirmed", the block "**Draft.**" must be gone, and
+every relative link must lead to a file of the repository. Links to files stay relative in
+this file; the workflow turns them into full links at the tag for the release page. Check:
 
 ```bash
 python3 scripts/release_files.py notes --version "$V"
@@ -98,7 +105,13 @@ If something is merged, repeat step 4.
 
 The rehearsal runs the release workflow on `develop`. It builds every file, runs the tests on
 Linux and macOS, builds the container image for both architectures, checks the notes and
-writes `SHA256SUMS`. It creates no draft and pushes nothing.
+writes `SHA256SUMS` and the text of the release page. It creates no draft and pushes nothing.
+
+GitHub starts a workflow by hand only if the file on the default branch (`develop`) has the
+start by hand. That is so from the first merge of this `release.yml` into `develop`. Before
+that merge `gh workflow run` may answer with HTTP 422; this was not tried. The run also stops
+in the job "Check and collect the release files" unless `Cargo.toml` on the branch has `$V`
+and the notes are no draft, which is the state after step 3.
 
 ```bash
 gh workflow run release.yml --ref develop -f version="$V" -f leave_out=nothing
@@ -119,6 +132,14 @@ gh run download <run id> --name "release-v$V" --dir "rehearsal-v$V"
 
 The folder must hold exactly the files of `ci/release-files.toml` and `SHA256SUMS`. Keep the
 folder: step 7 compares against it.
+
+Read the text of the release page as it will be published, and open two of its links to files.
+They lead to the tag `v$V`, so before the tag exists replace `v$V` by `develop` in the address:
+
+```bash
+gh run download <run id> --name "release-text-v$V" --dir "rehearsal-text-v$V"
+less "rehearsal-text-v$V/notes.md"
+```
 
 Check the public interface against the last release. A step from 0.2 to 0.3 may break it;
 read what the tool reports and name each break in the notes:
@@ -164,7 +185,9 @@ git fetch origin
 git diff --stat origin/main origin/develop      # must print nothing
 ```
 
-Set the tag on the merge commit and push it. Pushing the tag starts the release workflow:
+Set the tag on the merge commit and push it. Pushing the tag starts the release workflow. The
+workflow creates a draft only for a tag whose commit is on `main`; this holds for a
+pre-release such as `0.3.0-rc1` too:
 
 ```bash
 git tag -a "v$V" -m "v$V" origin/main
@@ -204,9 +227,12 @@ gh release edit "v$V" --draft=false
 ```
 
 Or press "Publish release" on the draft's page. Publishing starts the release workflow once
-more. This time it only pushes the container image for both architectures: `:$V`, the minor
-tag such as `:0.3`, and `latest`. A pre-release (a version with `-`, such as `0.3.0-rc1`) gets
-only its own tag.
+more. This time it builds the container image for both architectures again and pushes it:
+`:$V`, the minor tag such as `:0.3`, and `latest`. It is a new build from the commit of the
+tag, not the image of the rehearsal; the compiler is the one of `rust-toolchain.toml`, the base
+image of the `Dockerfile` is not pinned. A pre-release gets only its own tag: a version with
+`-`, such as `0.3.0-rc1`, or a release marked as pre-release on its page. `latest` and the
+minor tag do not move if a newer full release is already published.
 
 Check:
 
