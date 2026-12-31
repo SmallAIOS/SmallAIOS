@@ -184,10 +184,8 @@ pub struct AuditConfig {
     pub keep_archives: u32,
     /// Hard cap on bytes used by the log + archives combined.
     pub max_total_disk_bytes: u64,
-    /// Emit ML-DSA-65 signed checkpoints. Off in builds without
-    /// `signed-checkpoints`; configurable when on. When `true` the
-    /// kernel signs every [`Self::signed_checkpoint_interval`]-th
-    /// chain head with the kernel-held ML-DSA-65 key.
+    /// Emit signed checkpoints. Off by default. `true` is refused by
+    /// [`crate::validate`], because no signer exists yet.
     pub signed_checkpoints: bool,
     /// Append a signed-checkpoint record every `N` committed records
     /// when [`Self::signed_checkpoints`] is `true`. Per
@@ -197,14 +195,14 @@ pub struct AuditConfig {
 
 impl AuditConfig {
     /// v1 defaults: 16 MiB / 24 h / 8 archives / 256 MiB total /
-    /// signed-checkpoint interval 1024.
+    /// signed checkpoints off, interval 1024.
     pub const fn v1_defaults() -> Self {
         Self {
             rotate_size_bytes: 16 * 1024 * 1024,
             rotate_age_hours: 24,
             keep_archives: 8,
             max_total_disk_bytes: 256 * 1024 * 1024,
-            signed_checkpoints: true,
+            signed_checkpoints: false,
             signed_checkpoint_interval: 1024,
         }
     }

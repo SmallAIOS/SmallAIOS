@@ -15,7 +15,7 @@ The old number in brackets is the task in the first version of `pqc-cnsa2-migrat
 - [x] 2.4 (old 1.4) Make IPC TLS (`ipc/src/tls.rs`) return "unsupported" outside tests and never mark a peer as verified; verify with a refusal test for the start and for unchecked handshake messages
 - [x] 2.5 (old 1.4) Make DDS security (`bus/src/dds/security.rs`) return "unsupported" outside tests, for authentication and for the publish and subscribe checks; verify with one refusal test for each
 - [x] 2.6 (old 1.4) Make QUIC packet protection and its key schedule (`net/src/quic`) return "unsupported" outside tests, and remove the retired group number `0x6399`; verify with refusal tests, including one from another crate, and a search for the number
-- [ ] 2.7 (old 1.4) Make the audit `NoopSigner` return "unsupported" outside tests, set `signed_checkpoints` to off by default, and refuse the setting when no signer exists; verify that the default configuration loads, that the refused one names the missing part, that no checkpoint without a signature is written, and that the container's audit log works as before
+- [x] 2.7 (old 1.4) Make the audit `NoopSigner` return "unsupported" outside tests, set `signed_checkpoints` to off by default, and refuse the setting when no signer exists; verify that the default configuration loads, that the refused one names the missing part, that no checkpoint without a signature is written, and that the container's audit log works as before
 - [ ] 2.8 (new) Refuse signed policy files in `security/src/policy.rs` (`load_from_blob`, `remote_update`) while the signature is not checked; verify with refusal tests there and for `load_external_policy` in the container, and that the active policy stays in place
 
 ## 3. Claims
