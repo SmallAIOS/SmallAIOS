@@ -1598,6 +1598,7 @@ then once more in the same way, while the CPU compares every product.
 
 **It has run on the board twice, and passed on 2026-12-31:** 7400 of 7400 products of
 the second pass with the CPU's bits, 8.49 tokens/s for the answer, the CPU alone 6.08.
+The prompt was slower with the GPU: 10.66 tokens/s, the CPU alone 12.39.
 See `docs/benchmarks/granite-orin-ga10b.md`. On 2026-12-30 the first
 token's 169 products had the CPU's bits, and the timed answer was right: 8.22 tokens/s,
 the CPU alone 6.12. The second pass ended after 1312 of 7400 products, all with equal

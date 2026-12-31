@@ -21,9 +21,10 @@ Each time the answer was:
 Its tokens, 791, 6864, 315, 9822, 374, 12366, 13 and then the end, equal the
 recorded reference all three times.
 
-**This is a hybrid.** The GPU did the 169 products with weight matrices of each
-token. Embedding, norms, rotary positions, attention, activation, cache and the
-choice of each token ran on the CPU.
+**This is a hybrid.** The GPU did every product with a weight matrix: 169 for a
+token whose logits are needed, 168 for each of the other 36 tokens of the
+prompt, which need no head, 7,400 in all. Embedding, norms, rotary positions,
+attention, activation, cache and the choice of each token ran on the CPU.
 
 ## Speed
 
@@ -60,7 +61,7 @@ launches of 450 us in the mean, 8.49 GB/s.
 | Logits of the timed answer against the CPU's | at most 0.000046, 0.000056, 0.000082, 0.000055, 0.000061, 0.000037, 0.000076, 0.000055 |
 | Weights in the GPU's window after all passes | as written |
 | Guard bands and the 4 MiB behind, in 120 s after the step | unchanged at 12 of 12 looks |
-| Error words of the GPU | none seen |
+| Error words of the GPU | all read (`Error words not seen: 0`), and none with a new error bit: one would have ended the step |
 
 ## Rates, temperature, the rest
 
