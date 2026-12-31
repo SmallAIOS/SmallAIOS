@@ -117,10 +117,14 @@ jobs:
             echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
             exit 1
           fi
-      - name: Build feature-on container and verify health-check startup bypass
+      - name: Build feature-on container and verify the health check
+        # --health-check asks the running server and starts nothing itself.
+        # Without a server it must fail; beside a server it must pass.
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
-          target/debug/smallaios-container --health-check
+          bash container/tests/scripts/health-check-smoke.sh target/debug/smallaios-container
 
   immudb-schema-pin:
     name: ImmuDB Schema Pin

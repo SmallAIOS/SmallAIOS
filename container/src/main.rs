@@ -54,10 +54,20 @@ fn main() {
             std::process::exit(2);
         }
     }
-    // Health check mode: quick probe for liveness, then exit.
+    // Health check mode: ask the running server, then exit. Nothing
+    // else is started, so the check works beside the server it asks.
     if std::env::args().any(|a| a == "--health-check") {
-        println!("ok");
-        return;
+        let port = std::env::var("SMALLAIOS_PORT").unwrap_or_else(|_| "8080".to_string());
+        match health_check(&port) {
+            Ok(()) => {
+                println!("ok");
+                return;
+            }
+            Err(reason) => {
+                eprintln!("health check failed: {reason}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Approved D22: absent from feature-off builds, and inactive after one
@@ -243,6 +253,85 @@ fn main() {
         let _ = handle.join();
     }
     audit.shutdown(audit_hook::StopReason::Signal);
+}
+
+/// How long `--health-check` waits for the server, from connecting to
+/// the end of the answer. The compose file gives the check 5 seconds.
+const HEALTH_CHECK_BUDGET: Duration = Duration::from_secs(3);
+
+/// Asks the server on this machine's `port` for `/healthz`.
+///
+/// `Ok` only for status 200 with the body that [`handlers::handle_health`]
+/// sends. No server, another service on the port, an answer that is not
+/// "healthy" and a server that does not answer in time are all errors.
+fn health_check(port: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("SMALLAIOS_PORT={port:?} is not a port number"))?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = std::time::Instant::now() + HEALTH_CHECK_BUDGET;
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| format!("no full answer from {addr} in {HEALTH_CHECK_BUDGET:?}"))
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, remaining()?)
+        .map_err(|e| format!("no server at {addr}: {e}"))?;
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("request to {addr} failed: {e}"))?;
+
+    // The answer is short. Read until the server closes, the answer is
+    // too long to be ours, or the time is over.
+    let mut answer = Vec::new();
+    let mut chunk = [0u8; 512];
+    while answer.len() < 4096 {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                remaining()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("answer from {addr} broke off: {e}")),
+        }
+    }
+    health_answer_is_good(&String::from_utf8_lossy(&answer))
+        .map_err(|reason| format!("{addr} {reason}"))
+}
+
+/// Whether a raw HTTP answer is the one a healthy server gives to
+/// `/healthz`.
+fn health_answer_is_good(answer: &str) -> Result<(), String> {
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| String::from("gave no HTTP answer"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split(' ');
+    let is_http = parts.next().is_some_and(|v| v.starts_with("HTTP/1."));
+    if !is_http || parts.next() != Some("200") {
+        return Err(format!("answered {status_line:?}"));
+    }
+    if body.trim() != r#"{"status":"healthy"}"# {
+        return Err(String::from("answered 200 without the healthy status"));
+    }
+    Ok(())
 }
 
 /// Load every `ModelInfo` tracked by the manager into an initialised
@@ -1297,6 +1386,31 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(true));
         let handles = enable_dataflow_runner("dds", mgr, shutdown);
         assert!(handles.is_empty());
+    }
+
+    #[test]
+    fn health_answer_is_good_only_for_200_and_healthy() {
+        let healthy = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"status\":\"healthy\"}";
+        assert_eq!(health_answer_is_good(healthy), Ok(()));
+
+        for bad in [
+            "",
+            "SSH-2.0-other-service\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"healthy\"}",
+            "HTTP/1.1 2000 OK\r\n\r\n{\"status\":\"healthy\"}",
+            "SMTP/1.1 200 OK\r\n\r\n{\"status\":\"healthy\"}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"unhealthy\"}",
+            "HTTP/1.1 200 OK\r\n\r\nok",
+        ] {
+            assert!(health_answer_is_good(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn health_check_refuses_a_port_that_is_no_number() {
+        let error = health_check("http").unwrap_err();
+        assert!(error.contains("not a port number"), "{error}");
     }
 
     #[test]

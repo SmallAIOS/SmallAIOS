@@ -25,7 +25,10 @@ services:
       - SMALLAIOS_BUS_BACKEND=none
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      # The image is built FROM scratch: it has no shell and no curl. The
+      # binary asks its own server at /healthz and ends with an error if
+      # there is no good answer.
+      test: ["CMD", "/smallaios", "--health-check"]
       interval: 10s
       timeout: 5s
       retries: 3

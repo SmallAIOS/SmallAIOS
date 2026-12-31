@@ -13,7 +13,8 @@ skinparam ActivityBorderColor #27AE60
 |Start|
 start
 if (--health-check?) then (yes)
-  :Print "ok";
+  :Ask the running server\nat /healthz;
+  note right: "ok" and exit code 0 only for\na good answer, else exit code 1.
   stop
 else (no)
 endif

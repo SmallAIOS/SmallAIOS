@@ -82,7 +82,13 @@ This triggers `.github/workflows/release.yml` which:
 - [ ] GitHub Release exists with correct version and release notes
 - [ ] Kernel binaries are attached (x86_64, aarch64, riscv64)
 - [ ] Docker image is published: `docker pull ghcr.io/smallaios/smallaios:<version>`
-- [ ] Docker health check passes: `docker run --rm ghcr.io/smallaios/smallaios:<version> --health-check`
+- [ ] The container answers. `--health-check` asks the running server, so start one first:
+  ```bash
+  docker run -d --name smallaios-check ghcr.io/smallaios/smallaios:<version>
+  docker exec smallaios-check /smallaios --health-check   # prints "ok", exit code 0
+  docker rm -f smallaios-check
+  ```
+  Without a running server the option ends with exit code 1.
 
 ## 7. Post-release sync back
 

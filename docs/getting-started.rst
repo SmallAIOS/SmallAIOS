@@ -49,7 +49,11 @@ Docker
    just docker-build           # Multi-arch container build
    docker run --rm smallaios:latest
 
-The Docker image is built ``FROM scratch`` and supports ``--health-check`` for readiness probes.
+The Docker image is built ``FROM scratch``, so it has no shell and no ``curl``. For a
+liveness probe, run the binary with ``--health-check`` inside the running container
+(the compose file does this). It asks the server on ``SMALLAIOS_PORT`` at ``/healthz``,
+prints ``ok`` for a good answer, and ends with exit code 1 otherwise, also when no
+server runs. ``/readyz`` is not asked: a server without models counts as alive.
 
 Testing
 -------
