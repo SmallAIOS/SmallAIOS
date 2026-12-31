@@ -36,17 +36,22 @@ echo "Timeout: ${TIMEOUT}s"
 echo "Log: $LOGFILE"
 echo ""
 
+# Builds with the recipes of the Justfile. The repository has no Makefile.
 build_kernel() {
+    if ! command -v just &>/dev/null; then
+        echo "ERROR: just not found (cargo install just --locked)"
+        exit 1
+    fi
     echo "--- Building kernel for $ARCH ---"
     case "$ARCH" in
         x86)
-            make -C "$PROJECT_DIR" build-kernel-x86
+            just --justfile "$PROJECT_DIR/Justfile" build-kernel-x86
             ;;
         arm)
-            make -C "$PROJECT_DIR" build-kernel-arm
+            just --justfile "$PROJECT_DIR/Justfile" build-kernel-arm
             ;;
         riscv)
-            make -C "$PROJECT_DIR" build-kernel-riscv
+            just --justfile "$PROJECT_DIR/Justfile" build-kernel-riscv
             ;;
         *)
             echo "ERROR: Unknown architecture: $ARCH (expected: x86, arm, riscv)"
@@ -60,21 +65,21 @@ run_qemu() {
     case "$ARCH" in
         x86)
             timeout "$TIMEOUT" "$QEMU_X86" \
-                -machine q35 -cpu max -m 512M -nographic \
+                -machine q35 -cpu max -m 512M -display none -monitor none \
                 -kernel "$PROJECT_DIR/target/x86_64-unknown-none/release/smallaios-x86_64" \
                 $NET_OPTS \
                 -serial stdio 2>&1 | tee "$LOGFILE" || true
             ;;
         arm)
             timeout "$TIMEOUT" "$QEMU_ARM" \
-                -machine virt -cpu cortex-a72 -m 512M -nographic \
+                -machine virt -cpu cortex-a72 -m 512M -display none -monitor none \
                 -kernel "$PROJECT_DIR/target/aarch64-unknown-none/release/smallaios-aarch64" \
                 $NET_OPTS \
                 -serial stdio 2>&1 | tee "$LOGFILE" || true
             ;;
         riscv)
             timeout "$TIMEOUT" "$QEMU_RV" \
-                -machine virt -cpu rv64 -m 512M -nographic \
+                -machine virt -cpu rv64 -m 512M -display none -monitor none \
                 -bios default \
                 -kernel "$PROJECT_DIR/target/riscv64gc-unknown-none-elf/release/smallaios-riscv64" \
                 -netdev user,id=net0,hostfwd=tcp::15555-:80 \
@@ -88,47 +93,50 @@ check_results() {
     echo ""
     echo "=== Checking boot log for network indicators ==="
 
-    local pass=0
-    local fail=0
+    # Only what the kernel prints itself counts: everything from the
+    # first line with "SmallAIOS" on. Firmware text before it does not.
+    local kernel_log
+    kernel_log="$(mktemp)"
+    sed -n '/SmallAIOS/,$p' "$LOGFILE" | grep -av '^qemu-system-' > "$kernel_log" || true
 
-    # Check for boot markers
-    if grep -qi "boot\|init\|start\|SmallAIOS" "$LOGFILE" 2>/dev/null; then
-        echo "PASS: Kernel boot detected"
-        pass=$((pass + 1))
-    else
-        echo "INFO: No boot markers found (kernel may not print boot messages)"
-        fail=$((fail + 1))
+    echo "Boot log saved to: $LOGFILE"
+    echo "Log size: $(wc -c < "$LOGFILE") bytes"
+    echo "Kernel lines: $(wc -l < "$kernel_log")"
+
+    if [ ! -s "$kernel_log" ]; then
+        rm -f "$kernel_log"
+        echo "RESULT: FAIL (no line from the kernel)"
+        return 1
     fi
+    echo "PASS: Kernel boot detected"
+
+    local found=0
 
     # Check for network/virtio initialization
-    if grep -qi "virtio\|net\|ethernet\|mac\|link" "$LOGFILE" 2>/dev/null; then
+    if grep -qiwE "virtio[a-z-]*|net|network|ethernet|mac|link" "$kernel_log"; then
         echo "PASS: Network initialization detected"
-        pass=$((pass + 1))
+        found=$((found + 1))
     else
         echo "INFO: No network init markers found"
     fi
 
     # Check for IPv4/IPv6 or DHCP activity
-    if grep -qi "ip\|dhcp\|arp\|icmp\|slaac" "$LOGFILE" 2>/dev/null; then
+    if grep -qiwE "ip|ipv4|ipv6|dhcp|arp|icmp|slaac" "$kernel_log"; then
         echo "PASS: IP stack activity detected"
-        pass=$((pass + 1))
+        found=$((found + 1))
     else
         echo "INFO: No IP activity markers found"
     fi
+    rm -f "$kernel_log"
 
     echo ""
     echo "=== Network Test Summary ==="
-    echo "Boot log saved to: $LOGFILE"
-    echo "Log size: $(wc -c < "$LOGFILE") bytes"
-    echo "Log lines: $(wc -l < "$LOGFILE")"
-
-    if [ "$fail" -gt 0 ] && [ "$pass" -eq 0 ]; then
-        echo "RESULT: INCONCLUSIVE (no output detected, may need kernel serial output support)"
+    if [ "$found" -eq 0 ]; then
+        echo "RESULT: The kernel booted, but printed nothing about a network"
         return 1
-    else
-        echo "RESULT: Boot completed (check log for details)"
-        return 0
     fi
+    echo "RESULT: The kernel booted and printed $found of 2 kinds of network lines"
+    return 0
 }
 
 # Check if QEMU is available
