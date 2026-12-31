@@ -1,0 +1,58 @@
+# The formal models that CI and the `just` recipes run. One list for both:
+# scripts/tla_verify.py and scripts/spin_verify.py read this file, and so
+# does scripts/check_docs_counts.py for the numbers in the documents.
+
+[tla]
+# Checked with TLC on every pull request. Each needs formal/tla/<name>.tla
+# and formal/tla/<name>.cfg. A model that fails or reaches the time limit
+# fails the job.
+models = [
+    "CanArbitration",
+    "Arinc429Scheduler",
+    "AfdxVirtualLink",
+    "Mil1553Protocol",
+    "SpaceWireLink",
+    "DdsReliableDelivery",
+    "DdsDiscovery",
+    "QuicFlowControl",
+    "QuicMigration",
+    "BuddyAllocator",
+    "Scheduler",
+    "I2CArbitration",
+    "SPIProtocol",
+    "GPIOInterrupt",
+    "UARTFlowControl",
+    "CSIFrameBuffer",
+    "I2SRingBuffer",
+    "SecurityGate",
+    "PolicyUpdate",
+    "USBEnumeration",
+    "XhciTransferRing",
+    "IQRingBuffer",
+    "AuditExport",
+    "BpmpChannel",
+]
+
+# Each of these configurations leaves one rule out. TLC must find what goes
+# wrong (an invariant is violated, exit code 12), or the model proves
+# nothing about the rule.
+[[tla.must_fail]]
+model = "BpmpChannel"
+config = "BpmpChannelNoReset"
+
+[[tla.must_fail]]
+model = "BpmpChannel"
+config = "BpmpChannelNoWithdraw"
+
+# Files in formal/tla/ that no job runs. Nothing is known about them from
+# CI. A new .tla file must be put on one of the two lists.
+[tla.not_run]
+AuditHashChain = "has a .cfg, but was never added to a job"
+F2fsCheckpoint = "has a .cfg, but was never added to a job"
+SchedulerAnomaly = "has a .cfg, but was never added to a job"
+CapabilitySecurity = "no .cfg file"
+SessionState = "no .cfg file"
+
+[spin]
+# Every .pml file in these folders is run.
+folders = ["formal/spin", "formal/promela"]
