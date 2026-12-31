@@ -23,12 +23,19 @@
 //!
 //! # Validation status
 //!
-//! All NIST ACVP and Wycheproof vectors for ML-DSA-65 that this interface can
-//! express pass, including those with malformed keys and signatures
-//! (`crypto/kat/ml_dsa.rs`). This is not a CMVP or CAVP validation. The
-//! parameter set is below CNSA 2.0, which asks for ML-DSA-87.
+//! All NIST ACVP and Wycheproof vectors for ML-DSA-65 pass, including those with
+//! malformed keys and signatures (`crypto/kat/ml_dsa.rs`). Left out are only
+//! three with a seed of a length that the interface does not take. This is not
+//! a CMVP or CAVP validation. The parameter set is below CNSA 2.0, which asks
+//! for ML-DSA-87.
 //!
-//! Not offered: HashML-DSA and the "external mu" interface.
+//! Not offered: HashML-DSA and the "external mu" interface. Their vectors run
+//! against the internal functions.
+//!
+//! Two deviations from FIPS 204: the caller provides the seed and the random
+//! bytes (§6 keeps such interfaces for tests), because this `no_std` crate has
+//! no random source of its own here; and secret intermediate values are never
+//! erased (§3.6.3 asks for it).
 //!
 //! Keys and signatures made before 2026-12-30 do not work any more: the code
 //! before that followed neither FIPS 204 nor an earlier Dilithium version.
@@ -36,8 +43,9 @@
 //! # Timing
 //!
 //! No value that depends on a secret is divided. The rest of the code has not
-//! been audited for constant time; `Poly::check_norm` for example has a branch
-//! on the sign of a coefficient.
+//! been audited for constant time. `Poly::check_norm` stops at the first
+//! coefficient that is too large; that reveals only facts about a rejected
+//! attempt, as in the reference code.
 //!
 //! # Security
 //!
@@ -281,7 +289,17 @@ impl Poly {
     }
 
     /// NTT inverse transform (8-level Gentleman-Sande).
+    ///
+    /// The input may be a sum of several products. In the transform up to N
+    /// coefficients are added up without a reduction, so they are reduced
+    /// first: `reduce32` gives at most 6,283,009, and N times that is below
+    /// 2^31. The sender of a signature chooses `z` and so has an influence on
+    /// these values.
     fn inv_ntt(&mut self) {
+        const REDUCED_MAX: i64 = 6_283_009;
+        const _: () = assert!(N as i64 * REDUCED_MAX <= i32::MAX as i64);
+        self.reduce();
+
         let mut k = 256usize;
         let mut len = 1;
         while len < 256 {
@@ -1411,19 +1429,31 @@ pub(super) fn sign_internal(
     random_seed: &[u8; 32],
     max_attempts: usize,
 ) -> Result<MlDsaSignature, MlDsaError> {
+    let mut tr = [0u8; 64];
+    tr.copy_from_slice(&sk.bytes[64..128]);
+    let mu = message_representative(&tr, message);
+    sign_mu(sk, &mu, random_seed, max_attempts)
+}
+
+/// The part of [`sign_internal`] after the message is hashed to `mu`. By
+/// itself it is there for the official vectors that state only `mu`.
+pub(super) fn sign_mu(
+    sk: &MlDsaSecretKey,
+    mu: &[u8; 64],
+    random_seed: &[u8; 32],
+    max_attempts: usize,
+) -> Result<MlDsaSignature, MlDsaError> {
     let eta_encoded = &sk.bytes[128..128 + (L + K) * ETA_POLY_BYTES];
     if eta_out_of_range(eta_encoded) {
         return Err(MlDsaError::InvalidSecretKey);
     }
-    let (rho, key, tr, s1, s2, t0) = unpack_sk(sk.as_bytes());
+    let (rho, key, _tr, s1, s2, t0) = unpack_sk(sk.as_bytes());
 
     // NTT forward transforms for secret key vectors and matrix A
     let (s1_hat, s2_hat, t0_hat, a_hat) = prepare_ntt_vectors(&rho, &s1, &s2, &t0);
 
-    let mu = message_representative(&tr, message);
-
     // rho'' = H(key || rnd || mu)
-    let rho_pp: [u8; 64] = h(&[&key, random_seed, &mu]);
+    let rho_pp: [u8; 64] = h(&[&key, random_seed, mu]);
 
     // Rejection sampling loop
     let mut kappa: u16 = 0;
@@ -1436,7 +1466,7 @@ pub(super) fn sign_internal(
         kappa += L as u16;
 
         // Compute w, challenge hash, and challenge polynomial
-        let (w, c_tilde, c_hat) = compute_challenge(&a_hat, &y, &mu);
+        let (w, c_tilde, c_hat) = compute_challenge(&a_hat, &y, mu);
 
         // Check all signature norms (z, low_bits, ct0)
         let (accepted, z, w_minus_cs2, ct0) =
@@ -1554,6 +1584,18 @@ pub(super) fn verify_internal(
     message: &[&[u8]],
     signature: &MlDsaSignature,
 ) -> Result<(), MlDsaError> {
+    let tr: [u8; 64] = h(&[pk.as_bytes()]);
+    let mu = message_representative(&tr, message);
+    verify_mu(pk, &mu, signature)
+}
+
+/// The part of [`verify_internal`] after the message is hashed to `mu`; see
+/// [`sign_mu`].
+pub(super) fn verify_mu(
+    pk: &MlDsaPublicKey,
+    mu: &[u8; 64],
+    signature: &MlDsaSignature,
+) -> Result<(), MlDsaError> {
     let pk_bytes = pk.as_bytes();
     let sig_bytes = signature.as_bytes();
 
@@ -1587,11 +1629,8 @@ pub(super) fn verify_internal(
         }
     }
 
-    let tr: [u8; 64] = h(&[pk_bytes]);
-    let mu = message_representative(&tr, message);
-
     // Reconstruct w1' and verify challenge hash matches
-    if reconstruct_and_check(&a_hat, &z, &t1, &hint, &c_tilde, &mu) {
+    if reconstruct_and_check(&a_hat, &z, &t1, &hint, &c_tilde, mu) {
         Ok(())
     } else {
         Err(MlDsaError::VerificationFailed)
@@ -1982,6 +2021,20 @@ mod tests {
                 Err(MlDsaError::VerificationFailed),
                 "byte {at}"
             );
+        }
+    }
+
+    #[test]
+    fn inverse_ntt_does_not_overflow_on_the_largest_sums() {
+        // Six products, each up to q in absolute value, as in verification.
+        for (value, twin) in [(6 * Q, 0), (6 * Q - 1, -1), (1 - 6 * Q, 1)] {
+            let mut large = Poly { coeffs: [value; N] };
+            let mut small = Poly { coeffs: [twin; N] };
+            large.inv_ntt();
+            small.inv_ntt();
+            for i in 0..N {
+                assert_eq!(freeze(large.coeffs[i]), freeze(small.coeffs[i]));
+            }
         }
     }
 

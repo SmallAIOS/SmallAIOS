@@ -29,6 +29,11 @@
 //! CMVP or CAVP validation. The parameter set is below CNSA 2.0, which asks
 //! for ML-KEM-1024.
 //!
+//! Two deviations from FIPS 203: the caller provides `d || z` and `m` (§6 keeps
+//! such interfaces for tests), because this `no_std` crate has no random source
+//! of its own here; and secret intermediate values are never erased (§3.3 asks
+//! for it).
+//!
 //! Keys and ciphertexts made before 2026-12-30 do not work any more: the code
 //! before that followed neither FIPS 203 nor an earlier Kyber version.
 //!
