@@ -53,3 +53,27 @@ who = "Evan Montgomery-Recht <montge@mianetworks.net>"
 criteria = "safe-to-run"
 delta = "1.0.150 -> 1.0.151"
 notes = "Delta review (full source diff, by Claude session 2026-07-25, approved workflow; reviewed then independently re-verified by a second adversarial pass). Package hash c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14 matches the crates.io index. 8 files changed; no files added or removed; build.rs byte-identical; dependency table unchanged. The deserializer, serializer, parser, number and value modules are all untouched — there is no quietly-folded security fix. Sole shipped-code change: src/raw.rs adds a new public `unsafe fn RawValue::from_string_unchecked(String) -> Box<Self>` which skips the re-parse that from_string performs. Its safety contract is enforced only by a debug_assert!, so in release builds a malformed string is written verbatim into any document embedding the RawValue — a JSON-injection primitive if a caller passes attacker-controlled input. The existing unsafe blocks are unchanged (still the same three transmutes); what is added is an unsafe contract, not widened unsafe usage. Note the debug_assert is also stricter than the documented contract: it routes through the deserializer's 128-level depth limit, so deeply-nested but valid JSON panics in debug and passes in release. Not currently reachable in this workspace: the whole raw module is gated behind the non-default `raw_value` feature, which nothing here enables (verified with cargo tree -e features). Remaining delta is CI action version bumps, html_root_url, the crate-internal dev Cargo.lock, and two new tests."
+
+[[audits.serde_spanned]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.1 -> 1.1.3"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782 matches Cargo.lock. One code change: SpannedDeserializer gains size_hint (number of start/end/value parts still to deliver, 0 to 3). The rest is the include list with leading slashes, the lint table, the copyright line in LICENSE-APACHE and the README. No build script, no new dependency, no unsafe, no I/O."
+
+[[audits.toml]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.5+spec-1.1.0 -> 1.2.3+spec-1.1.0"
+notes = "Delta review (full source diff of the two crates.io packages, by Claude session 2026-12-31). Package hash 26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073 matches Cargo.lock. Used here only as a dev-dependency of smallaios-mgmt with the features parse and serde. Reading side: deserializing into toml::Table now returns the error `duplicate key` instead of silently keeping the last value (value.rs already did; it only drops a key clone); the array and table deserializers gain size_hint; the document parser drops two unused prefix/suffix variables and one key clone. Writing side (feature display, not enabled in this workspace): the document serializer is rewritten from a list of per-table strings to one output string plus a BTreeMap of late insertions keyed by byte offset; the offsets are lengths of the output string taken between whole writes, so the slicing and insert_str calls stay on character boundaries; serialize_entry is implemented directly. Minimum versions of serde_spanned, toml_datetime, toml_parser and toml_writer are raised. No build script, no new dependency, no unsafe added, no I/O."
+
+[[audits.toml_datetime]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.1+spec-1.1.0 -> 1.1.3+spec-1.1.0"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49 matches Cargo.lock. One code change: DatetimeDeserializer gains size_hint (0 or 1). The rest is the include list with leading slashes, the lint table, the copyright line in LICENSE-APACHE and the README. No build script, no new dependency, no unsafe, no I/O."
+
+[[audits.toml_parser]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.3+spec-1.1.0 -> 1.1.7+spec-1.1.0"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a matches Cargo.lock. Hardening only. (1) RecursionGuard now also counts the parts of a dotted key and reports `max recursion depth met` beyond the limit; before, only arrays and inline tables were counted. (2) When an array or inline table is rejected, ignore_to_value_close returns the closing span and the caller sends the close event or an error, which keeps the guard's depth counter balanced; ten new tests pin this. (3) Lexer::into_vec estimates capacity as (len / 7) * 2 capped at isize::MAX / size_of::<Token>() instead of len.div_ceil(4). (4) Two get_unchecked calls behind the `unsafe` feature are replaced by checked get, and a no-op whitespace decode is removed. No build script, no new dependency, no I/O."
