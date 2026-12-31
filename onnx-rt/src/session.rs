@@ -1320,6 +1320,8 @@ impl Session {
             graph: Some(built.graph),
             input_names,
             output_names,
+            // Not built from an ONNX graph: no declared input shapes.
+            input_shapes: Vec::new(),
             initializers: built.initializers,
             is_initialized: true,
             #[cfg(feature = "gpu")]

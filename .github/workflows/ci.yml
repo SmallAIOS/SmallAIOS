@@ -318,14 +318,14 @@ jobs:
         with:
           toolchain: nightly-2026-02-01
           components: rust-src
-      - name: cargo check --features cuda,nvidia_gpu
+      - name: cargo check --features cuda,nvidia_gpu,safetensors
         run: |
           cargo check \
             -p smallaios-onnx-rt \
             -p smallaios-container \
             -p smallaios-arch-nvidia \
             -p smallaios-compute \
-            --features cuda,nvidia_gpu
+            --features cuda,nvidia_gpu,safetensors
 
   jetson-image-build:
     name: Jetson Image Build (advisory, QEMU)
