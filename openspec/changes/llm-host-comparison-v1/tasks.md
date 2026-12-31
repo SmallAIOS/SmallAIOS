@@ -44,12 +44,26 @@ Notes on group 1, 2026-12-31:
 Start when the bare board's GPU answer is recorded (`orin-ga10b-compute-v1` 9.3).
 
 - [ ] 2.1 Convert the pinned safetensors revision to GGUF on the PC and compare all tensors with IBM's file; verify the result is on the page of 2.3, and that our own file is used if one tensor differs
-- [ ] 2.2 Let `granite_reference.py` record the two strongest logits at each step of the recorded question, and calculate the margin of design decision 3; verify the 8 tokens stay the same and the margin is in the fixture
+- [x] 2.2 Let `granite_reference.py` record the two strongest logits at each step of the recorded question, and calculate the margin of design decision 3; verify the 8 tokens stay the same and the margin is in the fixture
 - [ ] 2.3 Write `docs/benchmarks/llm-hosts-orin-nx.md` with method, margin, expectations of design decision 11, what is not comparable, and the list of changes to the board with the way back; verify it is committed before 2.6 and that the documentation builds
 - [ ] 2.4 **board** Start L4T, note carrier label, start the owner's logger, and run `check`; verify the report has L4T version, power mode, list of modes, voltage and current of `VDD_IN`, memory rate or "not measured", free disk and container runtime, and settle with the owner what may be downloaded
 - [ ] 2.5 **board** Fetch the pinned llama.cpp image and the file chosen in 2.1; verify both checksums, and that no L4T package changed
 - [ ] 2.6 **board** Run the recorded question on the GPU at setting 0; verify the 8 tokens by the spec's rule, 5 counted runs, and no limit or throttle sign
 - [ ] 2.7 Turn the bare board's log of 9.3 into result files, and publish the first table; verify `tables` makes it again, that single runs, clocks and units in use are marked, and that it says "not at equal clocks" and "provisional"
+
+Notes on group 2, 2026-12-31:
+
+- 2.2: the margin is 2.155 (`rounding_margin` in `reference.json`). The design's
+  sentence, "twice the largest change of a logit", was read as widely as it
+  stands: every logit of the vocabulary at each of the 8 answer tokens, with the
+  reference answer fed in. The largest change is 1.077. Counting only the two
+  strongest logits at each token gives 0.438; that figure is in the fixture
+  beside it, and the owner may prefer it. For the recorded question the choice
+  changes nothing: the closest second choice is 6.977 behind, so no difference
+  there can count as rounding. With bfloat16 activations the reference gives the
+  same 8 tokens. The run used torch 2.16.0 and transformers 5.27.1, as the
+  fixture did before; the logits of the first token moved in their fifth decimal
+  place, which this PC does and the tolerance of 0.05 covers.
 
 ## 3. Fair ground for the full comparison
 

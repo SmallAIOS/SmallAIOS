@@ -699,9 +699,8 @@ class RunTests(Sandbox):
     def rounding(self, gap, margin, second=4242, said=4242):
         top = [[{"id": token, "logit": 30.0}, {"id": 1, "logit": 10.0}] for token in ANSWER]
         top[3] = [{"id": ANSWER[3], "logit": 20.0}, {"id": second, "logit": 20.0 - gap}]
-        more = {"step_top_logits": top}
-        if margin is not None:
-            more["rounding_margin"] = margin
+        # The committed reference has a margin of its own: None takes it away.
+        more = {"step_top_logits": top, "rounding_margin": margin}
         self.reference(**more)
         self.scenario(tokens=ANSWER[:3] + [said] + ANSWER[4:-1])
         self.run_setup()

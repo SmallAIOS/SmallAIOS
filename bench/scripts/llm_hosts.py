@@ -603,7 +603,7 @@ def load_question(config, name):
         "name": name,
         "prompt_ids": reference["prompt_ids"],
         "answer_ids": reference["generated_ids"],
-        # Written by granite_reference.py once task 2.2 is done. Without both,
+        # Written by granite_reference.py for the recorded question. Without both,
         # no answer "differs by rounding": every difference fails the run.
         "step_top_logits": reference.get("step_top_logits"),
         "rounding_margin": reference.get("rounding_margin"),

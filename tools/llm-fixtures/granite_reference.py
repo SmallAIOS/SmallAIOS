@@ -10,8 +10,11 @@ pinned revision) and writes, next to the committed `config.json`:
     tensors.json          every weight tensor's name, dtype and shape
     tokenizer_cases.json  strings with the token ids the reference
                           tokenizer gives them, and rendered chat prompts
-    reference.json        greedy continuation of a chat prompt and the
-                          strongest logits after the prompt
+    reference.json        greedy continuation of a chat prompt, the
+                          strongest logits after the prompt, the two
+                          strongest logits at each token of the answer,
+                          and the margin below which another engine's
+                          second choice counts as rounding
 
 The Rust tests compare SmallAIOS against these files. Those that need
 the 705 MB weights or the 7 MB tokenizer are opt-in: they read the model
@@ -92,6 +95,7 @@ CONVERSATIONS = {
 GENERATE_FROM = "user_only"
 MAX_NEW_TOKENS = 24
 TOP_LOGITS = 8
+STEP_LOGITS = 2
 
 
 def write_json(path, value):
@@ -116,6 +120,67 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def answer_logits(model, prompt_ids, generated):
+    """Logits for each token of the answer, with the reference answer fed in.
+
+    One pass over prompt and answer: row i holds the logits from which token
+    i of the answer is chosen. Row 0 comes from the prompt alone.
+    """
+    import torch
+
+    ids = torch.tensor([prompt_ids + generated[:-1]])
+    with torch.no_grad():
+        return model(ids).logits[0, len(prompt_ids) - 1:].float().tolist()
+
+
+def rounding_margin(exact, rounded, generated):
+    """The two strongest logits at each token, and the margin of llm-host-comparison-v1.
+
+    `exact` are the logits with float32 activations, `rounded` those with
+    bfloat16 activations, both for the same input tokens: one row of plain
+    numbers for each token of the answer. The margin is twice the largest
+    change of a logit between the two. A choice can turn only if the first
+    logit falls and the second rises, each by no more than the largest change,
+    so a gap of the margin or more cannot be closed by rounding of this size.
+
+    Two readings of "a logit" are recorded. The margin uses the wider one, all
+    logits of the vocabulary at all tokens of the answer, which is what the
+    design's sentence says. The narrower one, the two strongest at each token,
+    is beside it.
+
+    Returns (step_top_logits, margin, basis).
+    """
+    if len(exact) != len(generated) or len(rounded) != len(generated):
+        raise SystemExit("the logit tables do not have one row for each answer token")
+    steps, table = [], []
+    for row, (a, b, token) in enumerate(zip(exact, rounded, generated)):
+        if len(a) != len(b) or len(a) < STEP_LOGITS:
+            raise SystemExit("the logit tables do not have the same width")
+        ids = sorted(range(len(a)), key=lambda i: (-a[i], i))[:STEP_LOGITS]
+        if ids[0] != token:
+            raise SystemExit("with the answer fed in, float32 does not choose the recorded tokens")
+        table.append([{"id": i, "logit": a[i]} for i in ids])
+        steps.append({
+            "token": row,
+            "gap_float32": a[ids[0]] - a[ids[1]],
+            "bfloat16_logits": [b[i] for i in ids],
+            "bfloat16_first_choice": max(range(len(b)), key=lambda i: (b[i], -i)),
+            "largest_change_two_strongest": max(abs(b[i] - a[i]) for i in ids),
+            "largest_change_all_logits": max(abs(y - x) for x, y in zip(a, b)),
+        })
+    largest_all = max(step["largest_change_all_logits"] for step in steps)
+    largest_two = max(step["largest_change_two_strongest"] for step in steps)
+    return table, 2.0 * largest_all, {
+        "rule": "twice the largest change of a logit between float32 and bfloat16 activations, "
+                "over all logits of the vocabulary at all tokens of the answer, the answer fed in",
+        "largest_change_all_logits": largest_all,
+        "largest_change_two_strongest": largest_two,
+        "margin_if_only_the_two_strongest_counted": 2.0 * largest_two,
+        "smallest_gap_float32": min(step["gap_float32"] for step in steps),
+        "steps": steps,
+    }
 
 
 def main():
@@ -208,6 +273,23 @@ def main():
             max_new_tokens=MAX_NEW_TOKENS,
             do_sample=False,
         )[0, len(prompt_ids):].tolist()
+    exact = answer_logits(model, prompt_ids, generated)
+    del model
+
+    # The same model with bfloat16 activations, for the margin.
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16)
+    model.eval()
+    rounded = answer_logits(model, prompt_ids, generated)
+    with torch.no_grad():
+        generated_rounded = model.generate(
+            torch.tensor([prompt_ids]),
+            max_new_tokens=MAX_NEW_TOKENS,
+            do_sample=False,
+        )[0, len(prompt_ids):].tolist()
+    del model
+    step_top_logits, margin, basis = rounding_margin(exact, rounded, generated)
+    basis["bfloat16_generated_ids"] = generated_rounded
+    basis["bfloat16_same_answer"] = generated_rounded == generated
     write_json(
         OUT / "reference.json",
         {
@@ -223,6 +305,9 @@ def main():
             "max_new_tokens": MAX_NEW_TOKENS,
             "generated_ids": generated,
             "generated_text": tokenizer.decode(generated, skip_special_tokens=True),
+            "step_top_logits": step_top_logits,
+            "rounding_margin": margin,
+            "rounding_margin_basis": basis,
         },
     )
 

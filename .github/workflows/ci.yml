@@ -153,6 +153,8 @@ jobs:
           python3 scripts/check_openspec_layout.py
       - name: Test the script that measures LLM hosts on the board
         run: python3 bench/scripts/test_llm_hosts.py
+      - name: Test the margin and the reference answer that the comparison uses
+        run: python3 tools/llm-fixtures/test_granite_reference.py
       - name: Test the script that compares the tensors of two GGUF files
         run: python3 bench/scripts/test_gguf_compare.py
       - name: Logo files are what the brand source gives

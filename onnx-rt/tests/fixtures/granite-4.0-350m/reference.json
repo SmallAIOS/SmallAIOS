@@ -51,35 +51,35 @@
  "next_token_top_logits": [
   {
    "id": 791,
-   "logit": 41.026466369628906
+   "logit": 41.02645492553711
   },
   {
    "id": 60704,
-   "logit": 34.04960250854492
+   "logit": 34.049598693847656
   },
   {
    "id": 50100,
-   "logit": 29.68636703491211
+   "logit": 29.68634796142578
   },
   {
    "id": 2170,
-   "logit": 27.993194580078125
+   "logit": 27.993188858032227
   },
   {
    "id": 40,
-   "logit": 27.281063079833984
+   "logit": 27.281051635742188
   },
   {
    "id": 16533,
-   "logit": 26.681228637695312
+   "logit": 26.681243896484375
   },
   {
    "id": 6219,
-   "logit": 26.04188346862793
+   "logit": 26.041872024536133
   },
   {
    "id": 8921,
-   "logit": 25.75090980529785
+   "logit": 25.75093650817871
   }
  ],
  "logit_tolerance": 0.05,
@@ -94,5 +94,196 @@
   13,
   100257
  ],
- "generated_text": "The capital of France is Paris."
+ "generated_text": "The capital of France is Paris.",
+ "step_top_logits": [
+  [
+   {
+    "id": 791,
+    "logit": 41.026451110839844
+   },
+   {
+    "id": 60704,
+    "logit": 34.049591064453125
+   }
+  ],
+  [
+   {
+    "id": 6864,
+    "logit": 44.351356506347656
+   },
+   {
+    "id": 3363,
+    "logit": 31.52758026123047
+   }
+  ],
+  [
+   {
+    "id": 315,
+    "logit": 45.686031341552734
+   },
+   {
+    "id": 3363,
+    "logit": 36.251014709472656
+   }
+  ],
+  [
+   {
+    "id": 9822,
+    "logit": 50.910194396972656
+   },
+   {
+    "id": 279,
+    "logit": 33.147743225097656
+   }
+  ],
+  [
+   {
+    "id": 374,
+    "logit": 43.96908950805664
+   },
+   {
+    "id": 100257,
+    "logit": 33.42449188232422
+   }
+  ],
+  [
+   {
+    "id": 12366,
+    "logit": 33.66793441772461
+   },
+   {
+    "id": 279,
+    "logit": 25.036418914794922
+   }
+  ],
+  [
+   {
+    "id": 13,
+    "logit": 47.18083190917969
+   },
+   {
+    "id": 100257,
+    "logit": 39.62342834472656
+   }
+  ],
+  [
+   {
+    "id": 100257,
+    "logit": 40.45667266845703
+   },
+   {
+    "id": 12366,
+    "logit": 33.258358001708984
+   }
+  ]
+ ],
+ "rounding_margin": 2.1549148559570312,
+ "rounding_margin_basis": {
+  "rule": "twice the largest change of a logit between float32 and bfloat16 activations, over all logits of the vocabulary at all tokens of the answer, the answer fed in",
+  "largest_change_all_logits": 1.0774574279785156,
+  "largest_change_two_strongest": 0.21908950805664062,
+  "margin_if_only_the_two_strongest_counted": 0.43817901611328125,
+  "smallest_gap_float32": 6.976860046386719,
+  "steps": [
+   {
+    "token": 0,
+    "gap_float32": 6.976860046386719,
+    "bfloat16_logits": [
+     41.0,
+     34.0
+    ],
+    "bfloat16_first_choice": 791,
+    "largest_change_two_strongest": 0.049591064453125,
+    "largest_change_all_logits": 0.5246706604957581
+   },
+   {
+    "token": 1,
+    "gap_float32": 12.823776245117188,
+    "bfloat16_logits": [
+     44.25,
+     31.5
+    ],
+    "bfloat16_first_choice": 6864,
+    "largest_change_two_strongest": 0.10135650634765625,
+    "largest_change_all_logits": 0.7835483551025391
+   },
+   {
+    "token": 2,
+    "gap_float32": 9.435016632080078,
+    "bfloat16_logits": [
+     45.75,
+     36.25
+    ],
+    "bfloat16_first_choice": 315,
+    "largest_change_two_strongest": 0.06396865844726562,
+    "largest_change_all_logits": 0.8892498016357422
+   },
+   {
+    "token": 3,
+    "gap_float32": 17.762451171875,
+    "bfloat16_logits": [
+     51.0,
+     33.25
+    ],
+    "bfloat16_first_choice": 9822,
+    "largest_change_two_strongest": 0.10225677490234375,
+    "largest_change_all_logits": 0.7306957244873047
+   },
+   {
+    "token": 4,
+    "gap_float32": 10.544597625732422,
+    "bfloat16_logits": [
+     43.75,
+     33.25
+    ],
+    "bfloat16_first_choice": 374,
+    "largest_change_two_strongest": 0.21908950805664062,
+    "largest_change_all_logits": 1.030618667602539
+   },
+   {
+    "token": 5,
+    "gap_float32": 8.631515502929688,
+    "bfloat16_logits": [
+     33.75,
+     25.0
+    ],
+    "bfloat16_first_choice": 12366,
+    "largest_change_two_strongest": 0.08206558227539062,
+    "largest_change_all_logits": 0.42359352111816406
+   },
+   {
+    "token": 6,
+    "gap_float32": 7.557403564453125,
+    "bfloat16_logits": [
+     47.25,
+     39.5
+    ],
+    "bfloat16_first_choice": 13,
+    "largest_change_two_strongest": 0.1234283447265625,
+    "largest_change_all_logits": 1.0774574279785156
+   },
+   {
+    "token": 7,
+    "gap_float32": 7.198314666748047,
+    "bfloat16_logits": [
+     40.5,
+     33.25
+    ],
+    "bfloat16_first_choice": 100257,
+    "largest_change_two_strongest": 0.04332733154296875,
+    "largest_change_all_logits": 0.925994873046875
+   }
+  ],
+  "bfloat16_generated_ids": [
+   791,
+   6864,
+   315,
+   9822,
+   374,
+   12366,
+   13,
+   100257
+  ],
+  "bfloat16_same_answer": true
+ }
 }
