@@ -416,7 +416,7 @@ impl ServiceMetrics {
         }
     }
 
-    /// Counts one request received on an inference endpoint.
+    /// Counts one request handed to the handler of an inference endpoint.
     pub fn count_inference_request(&self) {
         self.inference_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -435,8 +435,10 @@ pub fn handle_metrics(metrics: &ServiceMetrics) -> HttpResponse {
             "# HELP models_loaded Models that can answer a request\n\
              # TYPE models_loaded gauge\n\
              models_loaded {}\n\
-             # HELP inference_requests_total Requests received on /v1/inference, \
-             /v1/chat/completions and /v1/messages, refused and failed ones included\n\
+             # HELP inference_requests_total Requests handed to the handlers of \
+             /v1/inference, /v1/chat/completions and /v1/messages, whatever the answer. \
+             A path is matched by its beginning. A request refused before that, \
+             as too large or malformed, is not counted\n\
              # TYPE inference_requests_total counter\n\
              inference_requests_total {}\n",
             metrics.models_loaded,
