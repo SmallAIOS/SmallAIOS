@@ -37,3 +37,8 @@ test-harness = []
 [[test]]
 name = "e2e"
 required-features = ["std"]
+
+# Hybrid key exchange with an independent server: scripts/tls_interop.sh
+[[test]]
+name = "pqc_interop"
+required-features = ["std"]
