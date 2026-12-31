@@ -522,12 +522,14 @@ mod tests {
             "expected roadmap to contribute >30 ops, got {}",
             inv.len()
         );
-        // Known Phase 2 planned ops (not yet implemented in develop).
+        // Phase 2 is done: its operators are in the runtime.
+        assert_eq!(inv.status_of("Bernoulli"), OperatorStatus::Implemented);
+        assert_eq!(inv.status_of("Loop"), OperatorStatus::Implemented);
+        // A known Phase 3 planned op (not in the runtime yet).
         assert_eq!(
-            inv.status_of("Bernoulli"),
-            OperatorStatus::Planned(Phase::P2)
+            inv.status_of("ConvTranspose"),
+            OperatorStatus::Planned(Phase::P3)
         );
-        assert_eq!(inv.status_of("Loop"), OperatorStatus::Planned(Phase::P2));
         // Known deprecated skip.
         assert_eq!(inv.status_of("Affine"), OperatorStatus::SkippedDeprecated);
     }
