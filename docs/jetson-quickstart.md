@@ -139,7 +139,13 @@ and falling back to CPU, the most common causes are:
 - `nvidia-container-toolkit` isn't installed. Fix:
   `sudo apt install nvidia-container-toolkit && sudo systemctl restart docker`.
 - The Jetson is running in low-power mode and `nvgpu` isn't loaded. Fix:
-  `sudo nvpmodel -m 0 && sudo jetson_clocks` (production-mode clocks).
+  choose a power mode **by name**. `nvpmodel -q` shows the mode that is set,
+  `grep POWER_MODEL /etc/nvpmodel.conf` lists the modes with their numbers, and
+  `sudo nvpmodel -m <number>` sets one. Do not use `-m 0` blindly: the numbers
+  differ between boards and flashes. On an Orin NX with a "Super" flash, mode 0
+  can be `MAXN_SUPER`, and Seeed warns that it can damage the module on its J401
+  carrier (reComputer J4012). On that board stay at `25W` or below, and see
+  `bench/configs/HARDWARE-SETUP.md`.
 
 ### Image is huge
 
