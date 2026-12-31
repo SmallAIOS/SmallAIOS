@@ -99,7 +99,7 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-mgmt` | Typed configuration and audit ring | works in part: used by audit export |
 | `smallaios-audit-export` | Client that sends the audit log to an immudb server | works, optional |
 | `smallaios-tls-client` | TLS 1.3 client over TCP | works, optional |
-| `smallaios-container` | HTTP server, model loading, health checks | works; `/metrics` returns fixed values |
+| `smallaios-container` | HTTP server, model loading, health checks | works; `/metrics` counts loaded models and inference requests, nothing else |
 | `smallaios-bus` | CAN, ARINC 429/664, MIL-STD-1553, SpaceWire, CCSDS, DDS, FPGA | library only: the container can start a CAN bridge, but only with a simulated controller |
 | `smallaios-peripheral` | I2C, SPI, GPIO, UART, CSI camera, I2S audio | library only |
 | `smallaios-usb` | xHCI host controller, descriptors, gadget framework | library only |

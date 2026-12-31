@@ -57,7 +57,8 @@ repeat
   :Write the response and close;
   note right
     One thread serves one request at a time.
-    The answer to /metrics has fixed values.
+    /metrics gives the number of loaded models
+    and of inference requests.
   end note
 repeat while (SIGTERM or SIGINT?) is (no) not (yes)
 

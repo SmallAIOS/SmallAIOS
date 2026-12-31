@@ -186,17 +186,28 @@ fn main() {
         }
     };
 
+    // Chat-capable models, and the values that `/metrics` reports.
+    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
+    println!("Chat-capable models: {}", chat_registry.len());
+    let metrics = Arc::new(handlers::ServiceMetrics::new(answering_models(
+        &http_sessions,
+        &chat_registry,
+    )));
+
     // Inference — use the real executor-backed handler if any session
     // loaded, otherwise fall back to the metadata-only handler that
     // still reports 404 / 400 for missing or malformed requests.
+    let counter = Arc::clone(&metrics);
     if !http_sessions.is_empty() {
         let sessions = Arc::clone(&http_sessions);
         http.route_fn("POST", "/v1/inference", move |req| {
+            counter.count_inference_request();
             handlers::handle_inference_exec(req, &sessions)
         });
     } else {
         let mgr = Arc::clone(&manager);
         http.route_fn("POST", "/v1/inference", move |req| {
+            counter.count_inference_request();
             handlers::handle_inference(req, &mgr)
         });
     }
@@ -204,14 +215,16 @@ fn main() {
     // Chat endpoints — OpenAI and Anthropic formats over the same
     // generation path. Registered even with no chat-capable model so
     // clients get a structured 404 rather than a bare "not found".
-    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
-    println!("Chat-capable models: {}", chat_registry.len());
     let chat = Arc::clone(&chat_registry);
+    let counter = Arc::clone(&metrics);
     http.route_fn("POST", "/v1/chat/completions", move |req| {
+        counter.count_inference_request();
         handlers::handle_chat_completions(req, &chat)
     });
     let chat = Arc::clone(&chat_registry);
+    let counter = Arc::clone(&metrics);
     http.route_fn("POST", "/v1/messages", move |req| {
+        counter.count_inference_request();
         handlers::handle_messages(req, &chat)
     });
 
@@ -230,7 +243,9 @@ fn main() {
     http.route("GET", "/healthz", |_req| handlers::handle_health());
     let mgr = Arc::clone(&manager);
     http.route_fn("GET", "/readyz", move |_req| handlers::handle_ready(&mgr));
-    http.route("GET", "/metrics", |_req| handlers::handle_metrics());
+    http.route_fn("GET", "/metrics", move |_req| {
+        handlers::handle_metrics(&metrics)
+    });
 
     if let Err(error) = audit.begin_service(
         &mut http,
@@ -332,6 +347,20 @@ fn health_answer_is_good(answer: &str) -> Result<(), String> {
         return Err(String::from("answered 200 without the healthy status"));
     }
     Ok(())
+}
+
+/// Number of models that can answer a request: those with a session
+/// for `/v1/inference` and those that only serve the chat endpoints.
+/// A file that was found but could not be loaded is not counted.
+fn answering_models(
+    sessions: &BTreeMap<String, Session>,
+    chat_registry: &chat_api::ChatRegistry,
+) -> usize {
+    sessions.len()
+        + chat_registry
+            .keys()
+            .filter(|name| !sessions.contains_key(*name))
+            .count()
 }
 
 /// Load every `ModelInfo` tracked by the manager into an initialised
@@ -1411,6 +1440,28 @@ mod tests {
     fn health_check_refuses_a_port_that_is_no_number() {
         let error = health_check("http").unwrap_err();
         assert!(error.contains("not a port number"), "{error}");
+    }
+
+    #[test]
+    fn answering_models_counts_each_model_once() {
+        let session = || Session::new(SessionConfig::default()).unwrap();
+        let none = chat_api::ChatRegistry::new();
+        // One chat model, named `tiny`.
+        let chat = chat_api::test_support::registry();
+
+        assert_eq!(answering_models(&BTreeMap::new(), &none), 0);
+        assert_eq!(answering_models(&BTreeMap::new(), &chat), 1);
+
+        let tensor_only = BTreeMap::from([("tensor-only".to_owned(), session())]);
+        assert_eq!(answering_models(&tensor_only, &none), 1);
+        assert_eq!(answering_models(&tensor_only, &chat), 2);
+
+        // A model that serves both kinds of endpoint is one model.
+        let both = BTreeMap::from([
+            ("tensor-only".to_owned(), session()),
+            ("tiny".to_owned(), session()),
+        ]);
+        assert_eq!(answering_models(&both, &chat), 2);
     }
 
     #[test]

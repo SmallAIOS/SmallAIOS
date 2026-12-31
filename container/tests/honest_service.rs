@@ -6,6 +6,8 @@
 //! Each test starts the real `smallaios-container` binary and looks at
 //! what it answers or prints:
 //!
+//! - `/metrics` gives the number of models that can answer and the
+//!   number of inference requests received.
 //! - `--health-check` asks the running server at `/healthz` and ends
 //!   with an error when there is no good answer.
 //!
@@ -17,6 +19,18 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_smallaios-container");
+
+/// Minimal valid ONNX Relu model with input `x` and output `y` of shape
+/// 3x4x5, the same bytes as in `onnx-rt/tests/test_real_model.rs`.
+const RELU_MODEL: &[u8] = &[
+    0x08, 0x07, 0x12, 0x0c, 0x62, 0x61, 0x63, 0x6b, 0x65, 0x6e, 0x64, 0x2d, 0x74, 0x65, 0x73, 0x74,
+    0x3a, 0x4b, 0x0a, 0x0c, 0x0a, 0x01, 0x78, 0x12, 0x01, 0x79, 0x22, 0x04, 0x52, 0x65, 0x6c, 0x75,
+    0x12, 0x09, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x72, 0x65, 0x6c, 0x75, 0x5a, 0x17, 0x0a, 0x01, 0x78,
+    0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12, 0x0c, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02, 0x08, 0x04,
+    0x0a, 0x02, 0x08, 0x05, 0x62, 0x17, 0x0a, 0x01, 0x79, 0x12, 0x12, 0x0a, 0x10, 0x08, 0x01, 0x12,
+    0x0c, 0x0a, 0x02, 0x08, 0x03, 0x0a, 0x02, 0x08, 0x04, 0x0a, 0x02, 0x08, 0x05, 0x42, 0x04, 0x0a,
+    0x00, 0x10, 0x09,
+];
 
 /// A port that was free a moment ago: the system chooses it, and the
 /// listener is closed again before the port is handed out.
@@ -71,6 +85,31 @@ impl Server {
         server
     }
 
+    /// Sends one request and returns (status code, body).
+    fn request(&self, request: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").expect("a full response");
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
+
+    fn get(&self, path: &str) -> (u16, String) {
+        self.request(&format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    }
+
+    fn post(&self, path: &str, body: &str) -> (u16, String) {
+        self.request(&format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    }
+
     /// Stops the server and returns everything it printed.
     fn stop(&mut self) -> Output {
         let mut child = self.child.take().expect("server is running");
@@ -95,6 +134,77 @@ fn health_check(port: u16) -> Output {
         .env("SMALLAIOS_PORT", port.to_string())
         .output()
         .expect("run --health-check")
+}
+
+/// The value of one metric line, for example `models_loaded 1`.
+fn metric(body: &str, name: &str) -> u64 {
+    let line = body
+        .lines()
+        .find(|line| line.split(' ').next() == Some(name))
+        .unwrap_or_else(|| panic!("no line for {name} in:\n{body}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+/// The names of all metrics in the answer.
+fn metric_names(body: &str) -> Vec<&str> {
+    body.lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .map(|line| line.split(' ').next().unwrap())
+        .collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn metrics_report_one_loaded_model_and_two_requests() {
+    let models = tempfile::tempdir().unwrap();
+    std::fs::write(models.path().join("relu.onnx"), RELU_MODEL).unwrap();
+    let server = Server::start(models.path(), &[]);
+
+    let (status, body) = server.get("/metrics");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(metric(&body, "models_loaded"), 1, "{body}");
+    assert_eq!(metric(&body, "inference_requests_total"), 0, "{body}");
+
+    let data = vec!["-1.5"; 60].join(",");
+    let inference = format!(
+        r#"{{"model":"relu","inputs":{{"x":{{"shape":[3,4,5],"dtype":"float32","data":[{data}]}}}}}}"#
+    );
+    for _ in 0..2 {
+        let (status, body) = server.post("/v1/inference", &inference);
+        assert_eq!(status, 200, "{body}");
+    }
+
+    let (status, body) = server.get("/metrics");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(metric(&body, "models_loaded"), 1, "{body}");
+    assert_eq!(metric(&body, "inference_requests_total"), 2, "{body}");
+    // Nothing is reported that the server does not count.
+    assert_eq!(
+        metric_names(&body),
+        ["models_loaded", "inference_requests_total"],
+        "{body}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn metrics_do_not_count_a_file_that_cannot_answer() {
+    let models = tempfile::tempdir().unwrap();
+    // Passes the header check of the model manager, but is no model.
+    std::fs::write(
+        models.path().join("broken.onnx"),
+        [0x08, 0x07, 0x12, 0x04, b't', b'e', b's', b't'],
+    )
+    .unwrap();
+    let server = Server::start(models.path(), &[]);
+
+    // A request that is refused is still a request that was received.
+    let (status, _) = server.post("/v1/chat/completions", r#"{"model":"broken"}"#);
+    assert_ne!(status, 200);
+
+    let (_, body) = server.get("/metrics");
+    assert_eq!(metric(&body, "models_loaded"), 0, "{body}");
+    assert_eq!(metric(&body, "inference_requests_total"), 1, "{body}");
 }
 
 #[test]
