@@ -660,6 +660,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
       - name: Build smallaios-uefi.efi
         run: >-
           cargo build --release --target aarch64-unknown-uefi
@@ -772,6 +780,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
       - name: Build the normal, the self-test, the contained and the cooling-test image
         run: |
           set -euo pipefail
