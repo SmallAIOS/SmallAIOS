@@ -30,6 +30,12 @@ criteria = "safe-to-deploy"
 delta = "0.9.10 -> 0.9.11"
 notes = "Delta review (full source diff, by Claude session 2026-07-03, approved workflow): fixes RUSTSEC-2026-0186 by adding offset/len bounds checks before pointer arithmetic in advise_range/unchecked_advise_range/flush_range/flush_async_range (unix + windows); adopts deny(unsafe_op_in_unsafe_fn) with scoped unsafe + SAFETY comments; MmapInner::advise correctly marked unsafe. No new dependencies, no build scripts, no I/O additions."
 
+[[audits.memmap2]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-deploy"
+delta = "0.9.11 -> 0.9.12"
+notes = "Delta review (full source diff of the two crates.io packages, by Claude session 2026-12-31). Package hash 6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157 matches Cargo.lock. Existing API: every map function passes one more bool to the platform layer (probe_handle, used only on Windows, where MmapOptions::no_probe_handle() skips the two protection probes); Windows caches the allocation granularity in an AtomicUsize; OpenHarmony uses mmap instead of mmap64; io::Result is spelled out. The mmap, advise, flush and remap paths this workspace uses (Mmap::map in onnx-rt/src/model_loader) are otherwise unchanged. New API, not used here: Mmap::map_if_safe / MmapOptions::map_if_safe, a SAFE function that maps a file read-only when the kernel vouches that it cannot change: a memfd with both F_SEAL_SHRINK and F_SEAL_WRITE (Linux, Android, FreeBSD) or a file with fs-verity (Linux, Android), and offset + len within the file size (checked_add). Two new unsafe blocks: fcntl(fd, F_GET_SEALS), and ioctl(fd, FS_IOC_MEASURE_VERITY = 0xC0046686) with a zeroed 4-byte header, where both return 0 and EOVERFLOW count as `has fs-verity`. OBSERVATION for anyone who starts to use map_if_safe: it sends that ioctl number to whatever descriptor the caller passes, so its soundness rests on no other driver answering 0 or EOVERFLOW to the same number. The unit tests moved from src/lib.rs to test/map.rs, which no target builds (autotests = false). No build script, no new dependency (still only libc), no network access."
+
 [[audits.serde]]
 who = "Evan Montgomery-Recht"
 criteria = "safe-to-run"
