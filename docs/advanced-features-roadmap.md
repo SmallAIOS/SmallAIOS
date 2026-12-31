@@ -52,9 +52,10 @@ What we have right now, on `origin/develop`:
   banner-via-`con_out` are landed. The post-`ExitBootServices` serial
   console, long the open blocker, was resolved on 2026-12-27: the driver
   had been using the SPE's UART address instead of the CPU's mailbox.
-  Next: drop to EL1 and run the timer tick on hardware (2.15, 2.16).
-- **Formal verification scaffolding:** 25 TLA+ models (22 in CI),
-  6 SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
+  The timer tick at EL1 followed on the same day (2.15). Left: a run of ten
+  minutes or more (2.16).
+- **Formal verification scaffolding:** CI runs <!--count:tla-models-->23<!--/count--> TLA+ models and
+  <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
 - **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of
   the `security` crate, but only the outbound TLS client can use ML-KEM-768,
@@ -153,7 +154,7 @@ here — they ride on their own cadence.
 
 | Name | Tier | Progress | Roadmap role |
 |---|---|---|---|
-| `unikernel-orin-bringup-v1` | 0 | In progress | **Critical-path.** Phase 2 TCU-post-EBS blocker gates almost everything ARM |
+| `unikernel-orin-bringup-v1` | 0 | In progress | **Critical-path.** Phase 2 gates almost everything ARM; its serial blocker was resolved on 2026-12-27 |
 | `embedded-overlay-v1` | 0 | Done, archived 2026-05-10 | Provides ML-DSA-65 model integrity policy that `boot-root-of-trust-v1` extends to the kernel binary |
 | `embedded-filesystem-v1` | 0 | Done, archived 2026-05-10 | A/B boot infrastructure that `remote-update-v1` and `boot-root-of-trust-v1` chain through |
 | `embedded-flash-fs-v1` | 0 | In progress | Raw-flash littlefs for MCU/FPGA targets; `cheri-capability-v1` and `fpga-*` reach further into that surface |
@@ -183,9 +184,8 @@ progress is in each `tasks.md`. Brackets mean that work has started.
  ORIN AND LANGUAGE MODELS                  EVIDENCE AND x86
 
  [unikernel-orin-bringup-v1]               formal-proving-and-redteam-v1
-   develop: stays inside UEFI                Lean in CI, SMT, TLA+
-   PR #289: EL1 and timer tick               (evidence for all safety claims)
-   (in progress, not merged)
+   on develop: EL1 and timer tick            Lean in CI, SMT, TLA+
+   left: a run of ten minutes                (evidence for all safety claims)
            |                               deterministic-scheduling-v1
            |                                 --> watchdog-lockstep-v1
            |
@@ -314,8 +314,8 @@ that doesn't double-back.
 
 **Targets:**
 
-- **Unblock TCU post-ExitBootServices on Tegra234** (serial half done
-  2026-12-27; timer and interrupts remain). Complete
+- **Unblock TCU post-ExitBootServices on Tegra234** (done
+  2026-12-27; a run of ten minutes or more remains). Complete
   `unikernel-orin-bringup-v1` Phase 2 sub-PR 2e.1 + 2f (GICv3 + timer
   + minimal interrupt dispatch on real Orin hardware). **One engineer,
   full-time.** Acceptance: kernel banner from a kernel-side

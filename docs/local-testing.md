@@ -131,7 +131,14 @@ If `nvidia-smi` works on the host but Docker cannot see the GPU, ensure the NVID
 
 ## QEMU Bare-Metal Boot
 
-Boot the x86-64 kernel in QEMU:
+> **State today: the x86-64 kernel builds, but there is no record of a boot.**
+> QEMU's `-kernel` accepts a 64-bit file only with a PVH header, and this file has
+> only a Multiboot2 header. A Multiboot2 loader such as GRUB starts a kernel in 32-bit
+> mode, but the entry code in `arch/x86_64/src/boot.rs` expects 64-bit mode. So
+> expect `just run-x86`, `just debug-x86`, `just run-x86-net` and the VMware image
+> to fail until the entry code is fixed. The AArch64 kernel works: `just run-arm`.
+
+Start the x86-64 kernel in QEMU:
 
 ```bash
 just run-x86
@@ -144,14 +151,8 @@ This builds the bare-metal kernel (`x86_64-unknown-none`) and launches QEMU with
 - Serial output to stdio and `build/serial.log`
 - QEMU monitor on `telnet localhost:4444`
 
-Expected serial output:
-
-```
-SmallAIOS v0.1.0 booting...
-[kernel] Memory: 512 MB detected
-[kernel] Scheduler initialized
-[kernel] Ready
-```
+The kernel is written to print its memory map and `Boot complete. Halting.`; it starts
+no scheduler.
 
 The kernel binary is at `target/x86_64-unknown-none/release/smallaios-x86_64`.
 
@@ -219,13 +220,7 @@ This adds to the base QEMU invocation:
 - `-netdev user,id=net0,hostfwd=tcp::8080-:8080`
 - Serial output to `build/serial-net.log`
 
-The virtio-net device appears on the PCI bus. Once the kernel network stack initializes, port 8080 on the host forwards to port 8080 inside the VM.
-
-Verify the PCI device is detected in serial output:
-
-```
-[pci] 00:03.0 Ethernet controller: Red Hat Virtio network device
-```
+The kernel does not use this card today: no kernel starts the network stack, so nothing answers on port 8080.
 
 ## VMware Image
 

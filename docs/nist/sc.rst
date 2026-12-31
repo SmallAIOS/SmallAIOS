@@ -35,7 +35,7 @@ System and Communications Protection (SC)
    - **Key exchange**: X25519
    - **CSPRNG**: SHAKE256-based, seeded from the hardware RNG
 
-   ML-KEM-768, ML-DSA-65, Ed25519 and SHAKE256 have not been checked against
+   ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS have not been checked against
    official test vectors yet. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; a plan
    (``pqc-cnsa2-migration-v1``) is being written. Nothing is FIPS validated.
 

@@ -31,9 +31,9 @@ frame "Git (Gitflow)" as git {
 frame "GitHub Actions (ci.yml), on each pull request" as ci {
   rectangle "**Required: a failure blocks the merge**\n\nFormat Check, Clippy Lint\nUnit Tests: default, formal-gate, verified-boot\nBuild x86-64, AArch64, RISC-V, Jetson Nano kernels\nRISC-V QEMU Smoke Test (1)\nDocker Build (Local)\nImage Size Check\nCode Coverage, SonarCloud Analysis\nTLA+ Formal Verification (1)" <<required>> as req
 
-  rectangle "**Runs, but does not block a merge**\n\nChange Gates (collects the results of other jobs)\nTest Matrix Verify, Unit Tests of the other groups\nContainer Audit Export Off (2 jobs), ImmuDB Schema Pin\nCoverage Threshold\nAArch64 QEMU Smoke Test\nCUDA Feature Check, Docker Build (ARM64)\nSupply Chain Security, Cyclic Dependency Check\nSemver PR Title Check, API Semver Check\nFuzz Testing, Benchmark Regression Check\nDependency Analysis" <<runs>> as runs
+  rectangle "**Runs, but does not block a merge**\n\nChange Gates (collects the results of other jobs)\nTest Matrix Verify, Unit Tests of the other groups\nContainer Audit Export Off (2 jobs), ImmuDB Schema Pin\nCoverage Threshold\nAArch64 QEMU Smoke Test\nDocs Check, Build Documentation (docs.yml)\nCUDA Feature Check, Docker Build (ARM64)\nSupply Chain Security, Cyclic Dependency Check\nSemver PR Title Check, API Semver Check\nFuzz Testing, Benchmark Regression Check\nDependency Analysis" <<runs>> as runs
 
-  rectangle "**Advisory: always reports success**\n\nBuild Jetson Orin UEFI, Jetson Orin OVMF Smoke\nJetson Image Build\nSPIN Model Verification\ncargo-vet, cargo-geiger, cargo-careful\nSpec-Exec audits" <<advisory>> as adv
+  rectangle "**Advisory: always reports success**\n\nBuild Jetson Orin UEFI, Jetson Orin OVMF Smoke\nAArch64 UEFI Tick Smoke, Jetson Image Build\nSPIN Model Verification\ncargo-vet, cargo-geiger, cargo-careful\nSpec-Exec audits" <<advisory>> as adv
 
   req -[hidden]right- runs
   runs -[hidden]right- adv
@@ -41,7 +41,7 @@ frame "GitHub Actions (ci.yml), on each pull request" as ci {
 
 frame "Other runs" as other {
   rectangle "**Weekly or by hand (ci.yml)**\n\nMiri, Kani (advisory)\nDocker Build (GPU)\nMutation Testing (by hand only)" <<runs>> as weekly
-  rectangle "**Other workflows**\n\nCodeQL, FS Interop: pull requests\nAudit Export Live ImmuDB: nightly\nDocumentation: see docs.yml" <<runs>> as wf
+  rectangle "**Other workflows**\n\nCodeQL, FS Interop: pull requests\nAudit Export Live ImmuDB: nightly\nDocumentation site: deployed from main" <<runs>> as wf
 }
 
 ' === Outputs ===
@@ -57,8 +57,8 @@ req -[hidden]-> weekly
 runs -[hidden]-> wf
 
 legend bottom
-  (1) Required, but can hardly fail: the TLA+ job sets continue-on-error, and the RISC-V smoke test
-  prints the boot log without checking it.
+  (1) Required, but can hardly fail: the TLA+ job sets continue-on-error. The RISC-V smoke test does not
+  check the boot log, and passed on 2026-12-28 although QEMU did not start.
 endlegend
 
 @enduml

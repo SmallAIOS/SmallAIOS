@@ -43,8 +43,8 @@ Architecture Overview
 
     ┌──────────────────┐         ┌───────────────────────────────┐
     │  Linux Server    │  USB    │  Jetson Orin                  │
-    │                  │  stick  │  UEFI from USB: prints, halts │
-    │  - Cross-compile │────────►│                               │
+    │                  │  stick  │  UEFI from USB: works, timer  │
+    │  - Cross-compile │────────►│  tick; no inference           │
     │  - TFTP server   │         ├───────────────────────────────┤
     │  - DHCP (opt)    │  LAN /  │  Jetson Nano                  │
     │  - Serial console│  SD card│  U-Boot: built in CI,         │

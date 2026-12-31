@@ -36,8 +36,10 @@ QEMU
 
 .. code-block:: bash
 
-   just run-x86    # Boot in QEMU x86-64
    just run-arm    # Boot in QEMU ARM64
+
+The x86-64 kernel builds, but there is no record of a boot. See
+:doc:`local-testing`.
 
 Docker
 ~~~~~~

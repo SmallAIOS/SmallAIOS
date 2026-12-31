@@ -4,7 +4,7 @@
 > kernel leaves UEFI (`ExitBootServices`), prints through its own serial
 > driver, drops from EL2 to EL1, installs its own exception vectors and runs
 > a 1000 Hz timer tick. It still uses UEFI's page tables. The longest run so
-> far is a little over four minutes; ten or more is still to do (task 2.16).
+> far is just under six minutes; ten or more is still to do (task 2.16).
 
 This document covers booting the SmallAIOS unikernel directly from a USB
 stick on a Jetson Orin family devkit. The Orin's UEFI firmware loads the

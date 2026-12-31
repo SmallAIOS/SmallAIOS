@@ -14,7 +14,7 @@ hide stereotype
 
 package "Entry" {
   [Container\n(Linux process)] <<works>> as CON
-  [Bare-metal kernels\nx86-64 | AArch64 | RISC-V\nboot, then halt or idle] <<works>> as BM
+  [Bare-metal kernels\nAArch64 | RISC-V: boot, then idle or halt\nx86-64: built, no recorded boot] <<works>> as BM
 }
 
 package "Services" {
@@ -32,8 +32,8 @@ package "Drivers" {
 }
 
 package "Foundation" as FND {
-  [Kernel\nMemory | Timer | Scheduler | Syscalls] <<works>> as KER
-  [Security] <<works>> as SEC
+  [Kernel\nMemory | Timer\n(scheduler, syscalls: library only)] <<works>> as KER
+  [Security\nCryptography\n(capabilities: library only)] <<works>> as SEC
   [Scheduler types] <<works>> as SCH
   [Compute] <<library>> as CMP
   KER --> SEC

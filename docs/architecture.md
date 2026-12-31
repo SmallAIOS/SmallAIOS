@@ -12,15 +12,15 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 |------|-------|---------------|
 | Container: ONNX inference and chat over plain HTTP, on the CPU | works | `container/src/main.rs` |
 | Container with CUDA on Jetson Orin | works | `onnx-rt/src/cuda/`, `docs/jetson-quickstart.md` |
-| Audit export over TLS 1.3 (feature `audit-export`, off by default) | works | `container/src/audit_export_runtime/` |
+| Audit export over TLS 1.3 (feature `audit-export`, off by default and in no published image) | works | `container/src/audit_export_runtime/` |
 | AArch64 kernel under QEMU: heap, GICv3, 1000 Hz tick, then idle | works | `arch/aarch64/src/lib.rs` |
 | RISC-V kernel under QEMU: prints the memory map and halts | works | `arch/riscv64/src/lib.rs` |
-| Jetson Orin through UEFI: prints and halts, stays inside UEFI | works | `arch/aarch64/src/boot_uefi.rs` |
-| x86-64 kernel: prints the memory map and halts | built, no boot test in CI | `arch/x86_64/src/lib.rs` |
+| Jetson Orin NX through UEFI: leaves UEFI, runs at EL1 with a 1000 Hz tick; longest run just under six minutes, still uses UEFI's page tables | works | `arch/aarch64/src/boot_uefi.rs`, [`jetson-orin-uefi-boot.md`](jetson-orin-uefi-boot.md) |
+| x86-64 kernel: written to print the memory map and halt. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts | built, no recorded boot | `arch/x86_64/src/boot.rs` |
 | Jetson Nano kernel: small demo of three operators on the CPU | built, no boot test in CI | `arch/aarch64/src/onnx_demo.rs` |
 | TCP/IP and QUIC, IPC transport, POSIX calls, file systems, bus, USB, SDR and peripheral drivers | library only | the crates below |
 | Task scheduler, capabilities, verified boot, network, IPC and storage in a bare-metal kernel | planned | no `kernel_main` calls them |
-| Granite on the bare Jetson Orin (pull requests #289 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
+| Granite on the bare Jetson Orin (open pull requests #290 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
 
 "Library only" means: the code is built and tested, but no program does its real work with it yet. The diagrams in [`docs/architecture/`](architecture/README.md) show the same states in color.
 
@@ -75,8 +75,8 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 1 | `smallaios-mgmt` | Configuration model, audit ring | works with feature `audit-export` |
 | 1 | `smallaios-audit-export` | immudb client for the audit log | works with feature `audit-export` |
 | 1 | `smallaios-tls-client` | TLS 1.3 client over TCP | works with feature `audit-export` |
-| 2 | `smallaios-arch-x86_64` | Boot, GDT, interrupts, paging, syscall entry | built, no boot test in CI |
-| 2 | `smallaios-arch-aarch64` | Boot, exception vectors, GICv2/v3, timer tick, UEFI entry, Tegra X1 display and PCIe | works under QEMU; see above for the boards |
+| 2 | `smallaios-arch-x86_64` | Boot, GDT, interrupts, paging, syscall entry | built, no recorded boot |
+| 2 | `smallaios-arch-aarch64` | Boot, exception vectors, GICv2/v3, timer tick, UEFI entry, Tegra X1 display and PCIe | works under QEMU and on Jetson Orin NX; see above for the Jetson Nano |
 | 2 | `smallaios-arch-riscv64` | Boot, SBI, PLIC, CLINT, traps, paging | works under QEMU |
 | 2 | `smallaios-arch-nvidia` | GPU device model, Tegra X1 GPU power-up. The CUDA code that works is in `onnx-rt/src/cuda/` | library only |
 | 2 | `smallaios-arch-apple` | Apple Metal back end (macOS only) | library only |

@@ -9,7 +9,7 @@
 SmallAIOS is a prototype of an operating system for one job: answering requests with an AI model.
 It is written from scratch in `#![no_std]` Rust, without C libraries for inference or cryptography
 (the optional NVIDIA path uses NVIDIA's CUDA libraries).
-Today the part that does this job is a container on Linux. The bare-metal kernels boot, but do not serve a model yet.
+Today the part that does this job is a container on Linux. Bare-metal kernels boot on AArch64 and RISC-V, but do not serve a model yet.
 
 ## What runs today
 
@@ -19,13 +19,15 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | Part | State | What it does today |
 |------|-------|--------------------|
 | Container (x86-64 and ARM64 Linux) | works | Loads ONNX models and answers over HTTP: `/v1/inference`, `/v1/chat/completions`, `/v1/messages` |
-| IBM Granite language model on the CPU | works | Container feature `safetensors`; [measured](docs/benchmarks/granite-cpu-m0.md) with `granite-4.0-350m` |
+| IBM Granite language model on the CPU | works, own build only | Container feature `safetensors`, which no published image contains; [measured](docs/benchmarks/granite-cpu-m0.md) with `granite-4.0-350m` |
 | NVIDIA GPU | works | Container feature `cuda`, through NVIDIA's CUDA libraries; validated on Jetson Orin NX |
-| Audit log export | works | Container feature `audit-export`, to an immudb server over TLS 1.3 |
+| Audit log export | works, own build only | Container feature `audit-export`, which no published image contains; to an immudb server over TLS 1.3 |
 | AArch64 kernel in QEMU | works | Boots, sets up memory and interrupts, then runs a 1000 Hz timer tick; no inference |
-| x86-64 and RISC-V kernels in QEMU | works | Boot, print the memory map and halt; no inference |
+| RISC-V kernel in QEMU | works | Boots, prints the memory map and halts; no inference |
+| x86-64 kernel | builds in CI | No recorded boot. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts |
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
-| Kernel for Jetson Orin NX, started by UEFI | in progress | Reaches the kernel on the hardware. Timer tick, Granite on the CPU and a GPU driver of our own are in progress, not merged (pull requests #289 to #301) |
+| Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI and runs a 1000 Hz timer tick on the board; the longest run was just under six minutes. No fan control, so do not leave it alone; no inference |
+| Granite and the GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #290 to #301): fan control, Granite on the CPU, a GPU driver of our own |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
@@ -68,7 +70,7 @@ over TLS 1.3 (see [docs/tls-client.md](docs/tls-client.md)). The control-by-cont
 
 ## Architecture
 
-![SmallAIOS Architecture](https://kroki.io/plantuml/svg/eNqdVV1v2jAUffevsNhL94DKugJBqlBDSNZoJTA8qmorD1ZyCxGOjRynHVr73-uklHwxrc0LinzOPfee-yEuY0WlSiKGSUQZM90pwab016ECXyUSULwJ-ZZKGmFfRFvBgSuidgyw1ATKV6xICeCeJkw5giuPRoBbBFYC8MJtFUjxmgbiMeQrfE9ZDOhYCvwXYTyi_mYlRcIDSzAhLy40IHfDIf407tmmY6QUIQOQVfhsYHRGg2MKMciH0IdMo-t07a9VjQLhrG_avc4xlQ1IDizlOLYzsPtVkQL-xTrvOMc0qG5yyrC7tmHXrLyhfcewjDF6RmirBehKt9ROXeJrugPZwrnptGG_Ld14GnKQ-FRnlNCegKIMZyHLnFzSI6-O41wy70EmOvW8WzxPuAojWBbhFHRnFj75BVysP9ew2ZS4t9jSM6WqBnqg8MlPa3b6Y-Fa9VgCfiJDtasBCzLS5sh4nlpM4jJe9PU9G0Lu6jCUzNQreseJv4YgYbpjT3gCkdCtfcJkF_v6GGL9eWVeLwvBpQzFO9HVXFEZPOqm5yn3U8wS_jF67d758vCavpmpQvVx7hKrfVN--zZb3HHvxh27pq7JnIz1r8sVsAJNV_af-bf12fH2sDLRd0cVR_3uoNIO6ArLy3SgfWQcqLx0DTXKy9lQpLrEDWXyZW8oUDuKZjroY2dxSLLf7abhb2fQNH5_MU3D_31cCF0CD_SfI3oBCeNYkw==)
+![SmallAIOS Architecture](https://kroki.io/plantuml/svg/eNp9Vd9v4zYMfs9fQXQPa7Emvd16va0ognPsZBe0-bE4KQose1Bt1hEqS4YkNzW2_e8jXTvNJYe9GDT5kfpEUuQX54X1Za4gzoVSwXgWQ2CTjfSY-NJi50e4RSzAb6SDJ6kQHOOuYTEMosmwl6eQCGslOpAepHYyRRCgpH7ukW-gFCRWeDILnQIhzdZdQ2oSdyH2jrlQJpOJUN0XidteQXw67lnqQliRQ2LywmjUPvYVEbDkInSmcA-S4pMolR8Z7aciRziJMTMIq_HJHshtRGq2UmfwJJTD750Af3cABiJ5zqwpdRoaZezNzdbYZ9fvww_Rp9Gn4S8MMTZFe2j--DkYXn34XgQlH62wFYNGw9Fvw8-HMfYBP4eXH0adfzsbzqXzaNH4qsBOp6CwIqPbDbW31UlN9s-Q7iykRrvWp3dSl69QWJOgc2d_wTs34SCcTRk_EBa7OXqh4BmtRuXWOuCSX13CP7AYx2H3_hoejfHnVHXUIFNKurGwEcqv9euvV92rSwKUUhFCG64H3yStfQ7OHEzoHu-8Y7Qvkrg11GfT6QMsSu1ljmv9Eygqa8nA3KTE6yDWbLFkp6BMqdPwtTDWE-HlXQyJklS7tb6jJtKkmwhNUfJad2oK35X6MBnBKuJg43nIhvfsk4l0bJrP4vHDkXEeP7BxVL-EioqTuyPMKGbIFOn0ZTi_GM-J0tflcn7xca3_WI1DONXGg8OEGv_syHs6XH6Ts8jKF7Rtygalo2ireEDfOFqs9RytLDZohTqKFC3u2eX3-ap5g2s9vR9H44B8g0m01mPtUfFPUSg8cie_b4iMuJ-Fl0af1LecRm-UbusuWusJ5sZWXBIqJ3ejSzaYlgrtOaeKXreip98cAUar6rAot8MFB4w5M9JXax3aqvAms6LY0N9pIgrxKJX0NG7-P1I8rGsYtwyAH9BhQ8Xh17cHlBelP75_OJmTmThBt9tvIu7-yJVyQ0-q_uXWZLnX69ed1eq5lVqZO6eVucatzFVqfTnlrZ7y2xlMajWHb0TqrUZiLIktlDA7NcutnijsYrDc6olOG5DFVj2Ka5Ev0Yispd-dTNx3MnHfydxmrdxRmCHNeyuzjae03TxSE10347MPmUWaKzcXrO1DXRHwJhXVO_RtSvahQqXMdofdr3kzg-rFQs3tMT0n_8fS81CiGZjVi8HUm8nRlKKBx0fBVvoNL6sKmVrAK4k2EhZE2FFgOA2FzcxZDyLhqH2ugSYINb1QPYI3D4gu696i0cChKUkbpJnC9EeDP9sQlvXhKgrISIO82Y37M6_XoTPfUtX5Qh9ee_8ByjdiZA==)
 
 The picture is made from [`docs/architecture.puml`](docs/architecture.puml). After a change to that file run
 `python3 scripts/check_docs_counts.py --fix`, which writes the new link into this file. More views are in
@@ -96,8 +98,8 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-peripheral` | I2C, SPI, GPIO, UART, CSI camera, I2S audio | library only |
 | `smallaios-usb` | xHCI host controller, descriptors, gadget framework | library only |
 | `smallaios-sdr` | HackRF and PlutoSDR radios, IQ signal processing | library only |
-| `smallaios-arch-x86_64` | x86-64 boot, serial port and hardware support | works in QEMU: boots and halts |
-| `smallaios-arch-aarch64` | AArch64 boot, exceptions, GICv3 interrupts and timer; Tegra X1 and Tegra234 variants | works in QEMU |
+| `smallaios-arch-x86_64` | x86-64 boot, serial port and hardware support | builds in CI, no recorded boot |
+| `smallaios-arch-aarch64` | AArch64 boot, exceptions, GICv3 interrupts and timer; Tegra X1 and Tegra234 variants | works in QEMU and on Jetson Orin NX |
 | `smallaios-arch-riscv64` | RISC-V boot, serial port, SBI and hardware support | works in QEMU: boots and halts |
 | `smallaios-arch-nvidia` | NVIDIA GPU device model and Tegra X1 driver code. The CUDA path of the container is in `onnx-rt` | library only, except Tegra X1 status output |
 | `smallaios-arch-amd` | AMD GPU device model | library only |
@@ -157,9 +159,11 @@ docker compose --profile jetson up --build         # Jetson Orin (full JetPack b
 
 | Surface | Build / run | Hardware | Status |
 |---------|-------------|----------|--------|
-| QEMU x86-64 / ARM64 / RISC-V | `just run-x86` / `run-arm` / `run-riscv` | Any host with QEMU | Works: AArch64 runs a timer tick, the others boot and halt; no inference |
+| QEMU ARM64 | `just run-arm` | Any host with QEMU | Works: runs a timer tick; no inference |
+| QEMU RISC-V | The command under [Quick Start](#quick-start). `just run-riscv` fails today: it connects the terminal twice | Any host with QEMU | Works: boots and halts; no inference |
+| QEMU x86-64 | `just run-x86` | Any host with QEMU | Builds; no recorded boot (see [What runs today](#what-runs-today)) |
 | Jetson Orin under KVM (smoke test) | `just run-jetson-kvm SSH_HOST=user@orin` | Jetson Orin (any carrier) on JetPack 6 / L4T R36.4+ | Phase 1 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) |
-| Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — kernel runs end-to-end on real hardware (interim mode; post-`ExitBootServices` UART deferred to a follow-up) |
+| Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — leaves UEFI, drops from EL2 to EL1 and runs a 1000 Hz tick on real hardware; a run of ten minutes or more is still to do |
 
 See:
 - [docs/jetson-kvm-quickstart.md](docs/jetson-kvm-quickstart.md) — Jetson KVM unikernel workflow (Phase 1)
@@ -172,7 +176,7 @@ The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on ev
 - Format check (`cargo fmt`) and Clippy lint
 - Unit tests: the default group (at least <!--count:test-floor-->5,000<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
-- QEMU boot tests for RISC-V and AArch64
+- QEMU boot test for AArch64. A RISC-V job exists, but in the run of 2026-12-28 QEMU did not start and the job still passed
 - TLA+ and SPIN models
 - Code coverage (Codecov) and static analysis (SonarCloud)
 

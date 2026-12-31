@@ -144,6 +144,18 @@ class CheckerTests(unittest.TestCase):
         self.change("docs/guide/start.md", "-->1<", "-->46<")
         self.assert_reports(1, "docs/guide/start.md:1: syscalls is 1")
 
+    def test_number_in_rst_is_checked_and_fixed(self):
+        good = "Text with |count-syscalls| numbers.\n\n.. |count-syscalls| replace:: 1\n"
+        self.write("docs/index.rst", good.replace(":: 1", ":: 46"))
+        self.assert_reports(1, "docs/index.rst:3: syscalls is 1, the text says '46'")
+        self.assertEqual(self.call("--fix")[0], 0)
+        self.assertEqual(checker.read(self.root, "docs/index.rst"), good)
+
+    def test_unknown_or_undefined_number_in_rst_fails(self):
+        self.write("docs/index.rst", ".. |count-planets| replace:: 8\n\n|count-syscalls|\n")
+        self.assert_reports(1, "unknown count 'planets'",
+                            "|count-syscalls| is used but not defined")
+
     def test_new_item_in_the_source_makes_the_number_wrong(self):
         self.write("formal/promela/three.pml", "")
         self.assert_reports(1, "spin-models is 3, the text says '2'")

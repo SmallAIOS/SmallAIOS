@@ -4,6 +4,7 @@
 
 import logging
 import os
+import re
 import shlex
 import shutil
 
@@ -169,10 +170,23 @@ def _check_diagrams_drawn(app, exception):
         )
 
 
+# Wide diagrams are hard to read inside the text column, so each one gets a link
+# to its own file, which the browser shows in full size.
+def _link_full_size(app, pagename, templatename, context, doctree):
+    if "body" in context:
+        context["body"] = re.sub(
+            r'(<object data="([^"]*plantuml-[^"]*\.svg)".*?</object>)',
+            r'\1<p><a href="\2">Open this picture in full size</a></p>',
+            context["body"],
+            flags=re.DOTALL,
+        )
+
+
 def setup(app):
     # Sphinx puts the loggers of its extensions under the name "sphinx.".
     logger = logging.getLogger("sphinx.sphinxcontrib.plantuml")
     if _diagram_problems not in logger.handlers:
         logger.addHandler(_diagram_problems)
     app.connect("builder-inited", _check_plantuml_present)
+    app.connect("html-page-context", _link_full_size)
     app.connect("build-finished", _check_diagrams_drawn)

@@ -1,9 +1,10 @@
 @startuml SmallAIOS Orin Path
-' NOT the state of the develop branch: draft pull requests #289 to #301.
+' Blue: NOT on the develop branch, open pull requests #290 to #301.
+' Green: on develop since pull request #289.
 ' Source: branch change/orin-ga10b-granite, efi_main and kernel_main in
 ' arch/aarch64/src, and openspec/changes/orin-ga10b-compute-v1/tasks.md there.
 !theme plain
-title Granite on the bare Jetson Orin NX\n<color:#C0392B>in progress, not merged</color> (draft pull requests #289 to #301)
+title Granite on the bare Jetson Orin NX\n<color:#C0392B>in progress, not merged</color> (open pull requests #290 to #301)
 
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
@@ -12,16 +13,16 @@ skinparam ActivityBorderColor #2980B9
 
 |UEFI|
 start
-:Start from the USB stick;
-:Take over the serial console;
+#D5F5E3:Start from the USB stick;
+#D5F5E3:Take over the serial console;
 :Draw the boot screen;
 :Read the model from the stick,\ncheck its SHA-256;
-:ExitBootServices;
+#D5F5E3:ExitBootServices;
 
 |SmallAIOS|
 :Fan to full speed,\nwatch the temperature;
-:Drop from EL2 to EL1;
-:Exception vectors, heap,\n1000 Hz timer tick;
+#D5F5E3:Drop from EL2 to EL1;
+#D5F5E3:Exception vectors, heap,\n1000 Hz timer tick;
 :Granite 350M answers a prompt\non the CPU, one core;
 note right
   Done on the board on 2026-12-28,
@@ -44,6 +45,9 @@ endif
 stop
 
 legend bottom
+  |= Color |= Meaning |
+  |<#D5F5E3> green | on the develop branch, works |
+  |<#D6EAF8> blue | in progress, not merged |
   No network, no container and no Linux on this path.
   What develop does on this board is in **process-view-bare-metal.puml**.
 endlegend

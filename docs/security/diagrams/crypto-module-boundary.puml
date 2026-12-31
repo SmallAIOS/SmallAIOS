@@ -18,8 +18,8 @@ frame "Crypto Module Boundary (crate smallaios-security)" as cmb #LightCyan {
     component "SHA-3-256\n(FIPS 202)" as sha3 #LightGreen
     component "AES-256-GCM\n(FIPS 197, SP 800-38D)" as aes #LightGreen
     component "SHA-256/384, HMAC, HKDF\n(FIPS 180-4, FIPS 198-1, SP 800-56C)" as sha2 #LightGreen
-    component "ECDSA-P256 and RSA-PSS\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
-    component "X25519, Ed25519 (*)\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
+    component "ECDSA-P256\nRSA-PSS (*)\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
+    component "X25519\nEd25519 (*)\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
 
     component "ML-KEM-768 (*)\n(FIPS 203)\nbelow CNSA 2.0" as kem #LightGreen
     component "ML-DSA-65 (*)\n(FIPS 204)\nbelow CNSA 2.0" as dsa #LightYellow

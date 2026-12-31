@@ -34,7 +34,7 @@ Bare-Metal Kernels
 Granite on the Bare Jetson Orin (in Progress, not Merged)
 ---------------------------------------------------------
 
-This path exists only in draft pull requests. It is not part of ``develop``.
+The blue steps exist only in open pull requests. They are not part of ``develop``.
 
 .. uml:: architecture/orin-path.puml
 

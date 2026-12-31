@@ -67,10 +67,11 @@ the same public corpora the validated libraries are tested against.
 
 ## Corpus inventory
 
-Audited 2026-07. Every primitive below except the four flagged gaps
-replays its defining official corpus; the `*_test_vectors.rs` files are
+Audited 2026-07, RSA-PSS added 2026-12-30. Every primitive below except the
+flagged gaps replays its defining official corpus; the `*_test_vectors.rs` files are
 `#[cfg(test)]` fixtures split out only to silence CodeQL's
-hard-coded-crypto-value heuristic — they hold the same official vectors.
+hard-coded-crypto-value heuristic. Except for RSA-PSS they hold the official
+vectors.
 
 | Primitive | Source | Corpus | ~Vectors | Official? |
 |---|---|---|---|---|
@@ -91,6 +92,7 @@ hard-coded-crypto-value heuristic — they hold the same official vectors.
 | ML-KEM-768 | `src/crypto/ml_kem.rs` | roundtrip + algebraic checks only | 0 | ⚠️ **gap** |
 | ML-DSA-65 | `src/crypto/ml_dsa.rs` | roundtrip + encode/decode only | 0 | ⚠️ **gap** |
 | ECDSA-P256 | `src/crypto/ecdsa_p256.rs` | Wycheproof C2SP (113 key groups) | 484 | ✅ Wycheproof |
+| RSA-PSS | `src/crypto/rsa_pss.rs` | generated with LibreSSL, not official | 40 | ⚠️ **gap** |
 
 ### Known gaps and remediation
 
@@ -105,6 +107,11 @@ well-defined upstream corpus and is closable independently:
 - **ML-KEM-768** — pin NIST FIPS 203 / ACVP known-answer vectors.
 - **ML-DSA-65** — pin NIST FIPS 204 / ACVP known-answer vectors.
 
+RSA-PSS is newer than this policy, but does not follow it: its spec asks for the
+NIST CAVP corpus, and the test cases in `rsa_pss_test_vectors.rs` were made with a
+local LibreSSL instead. They compare with another implementation, but not with an
+official corpus. To close it, replay the CAVP or Wycheproof cases.
+
 ML-KEM-768 and ML-DSA-65 are also below the CNSA 2.0 parameter sets
 (ML-KEM-1024 and ML-DSA-87). A plan for the vectors and the larger
 parameter sets, `pqc-cnsa2-migration-v1`, is being written.
@@ -113,7 +120,7 @@ QUIC in `net/src/quic/` does not use these primitives. Its key derivation,
 packet encryption and transcript hash are XOR stand-ins and give no security.
 
 These are tracked as follow-on work; this policy applies in full to all
-*new* primitives from the ECDSA-P256 change forward, and the four gaps
+*new* primitives from the ECDSA-P256 change forward, and the gaps
 above must be closed rather than grandfathered. They do not block this
 change (which establishes the policy and enforcement), but each should
 become a small `security-*-kat-v1` change.

@@ -5,7 +5,7 @@ This directory contains architectural documentation following the Kruchten 4+1 V
 The diagrams show the `develop` branch. Colors give the state of each part:
 
 - **green, works:** a program that runs today uses it
-- **yellow, library only:** built and tested, but no program does its real work with it yet, or built and not booted by any test
+- **yellow, library only:** built and tested, but no program does its real work with it yet, or built, with no recorded boot
 - **blue, in progress:** exists in open pull requests, not merged
 
 What is only planned is named in the legends and not drawn as if it ran.

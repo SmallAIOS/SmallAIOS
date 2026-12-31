@@ -9,7 +9,7 @@ To generate locally:
 
    cargo doc --workspace --no-deps --open
 
-The 18-crate workspace includes:
+The workspace includes, among others:
 
 - ``smallaios-kernel`` — memory management, scheduler, syscall interface
 - ``smallaios-security`` — capability system, PQC crypto stack

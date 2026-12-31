@@ -216,7 +216,7 @@ enforced in the kernel syscalls only; the container does not use it.
 | SC-7 | Boundary Protection | Library only | Trust boundary definitions exist as a table. The container has no packet filter of its own; use the network rules of the host | `security/src/boundary/trust_boundaries.rs`, `net/src/firewall.rs` |
 | SC-8 | Transmission Confidentiality and Integrity | Partial | Works: outbound audit export over TLS 1.3 (feature `audit-export`). **Not protected:** all inbound traffic, which is plain HTTP. The QUIC code uses XOR stand-ins and must not be used | `tls-client/`, `container/src/server.rs`, `net/src/quic/tls.rs` |
 | SC-12 | Cryptographic Key Establishment and Management | Partial | TLS session keys of the audit export are derived with HKDF. The key manager for generation, rotation and zeroization is library only | `tls-client/src/handshake/key_schedule.rs`, `security/src/crypto/key_manager.rs` |
-| SC-13 | Cryptographic Protection | Partial | All listed primitives are implemented. SHA-2, SHA-3-256, AES-256-GCM, X25519, ECDSA-P256 and others replay official vectors. ML-KEM-768, ML-DSA-65, Ed25519 and SHAKE256 do not yet. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md` |
+| SC-13 | Cryptographic Protection | Partial | All listed primitives are implemented. SHA-2, SHA-3-256, AES-256-GCM, X25519, ECDSA-P256 and others replay official vectors. ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS do not yet. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md` |
 | SC-23 | Session Authenticity | Partial | Only the outbound audit export: the server is authenticated by certificate and pin, SmallAIOS by a bearer token. Inbound sessions are plain HTTP. No mutual TLS | `tls-client/`, `container/src/server.rs` |
 | SC-28 | Protection of Information at Rest | Planned | Model weights and configuration encryption at rest | — |
 
@@ -288,7 +288,7 @@ enforced in the kernel syscalls only; the container does not use it.
 
 | ID | Control | Weakness | Remediation | Responsible | Target Date | Risk | Status |
 |----|---------|----------|-------------|-------------|-------------|------|--------|
-| 1 | SC-13 | ML-KEM-768, ML-DSA-65, Ed25519 and SHAKE256 are implemented but not checked against official vectors; ML-KEM-768 and ML-DSA-65 are below CNSA 2.0 | Replay the NIST ACVP and RFC 8032 vectors; move to CNSA 2.0 parameter sets (plan `pqc-cnsa2-migration-v1` is being written) | Security Lead | Q3 2026 (missed) | High | In Progress |
+| 1 | SC-13 | ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS are implemented but not checked against official vectors; ML-KEM-768 and ML-DSA-65 are below CNSA 2.0 | Replay the NIST ACVP, NIST CAVP and RFC 8032 vectors; move to CNSA 2.0 parameter sets (plan `pqc-cnsa2-migration-v1` is being written) | Security Lead | Q3 2026 (missed) | High | In Progress |
 | 2 | SC-28 | No encryption at rest for model weights | Implement AES-256-GCM encryption for stored model files | Security Lead | Q4 2026 | Medium | Not Started |
 | 3 | CA-8 | No formal penetration testing completed | Execute pen test program per defined test categories | Security Lead | Q3 2026 | Medium | Not Started |
 | 4 | CP-4 | Quarterly recovery testing not yet executed | Execute first quarterly test cycle | Ops Lead | Q2 2026 | Low | Not Started |

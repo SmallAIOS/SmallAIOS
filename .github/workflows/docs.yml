@@ -2,7 +2,9 @@ name: Documentation
 
 on:
   push:
-    branches: [main]
+    # develop: two pull requests can each be right and wrong together. Only main
+    # is deployed.
+    branches: [main, develop]
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
@@ -10,10 +12,10 @@ on:
 permissions:
   contents: read
 
-# Pull requests get their own group, so they never delay or replace a waiting
-# deployment.
+# Pull requests and other branches get their own groups, so they never delay or
+# replace a waiting deployment.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.event.pull_request.number) || 'pages' }}
+  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.event.pull_request.number) || github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # No job here is a required status check: a failure shows on the pull request

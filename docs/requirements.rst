@@ -1,6 +1,9 @@
 Requirements
 ============
 
+.. |count-syscalls| replace:: 73
+.. |count-onnx-operators| replace:: 136
+
 Kernel Core — Memory Management
 --------------------------------
 
@@ -541,8 +544,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: kernel, syscall
    :links: REQ_012
 
-   46 syscalls organized into 7 categories with capability-gated
-   dispatch, architecture-specific entry points (SYSCALL/SVC/ECALL).
+   Table of |count-syscalls| syscall numbers in 9 categories (the 7 of REQ_012, POSIX and
+   Auth), more than the number in REQ_012. Capability-gated dispatch, architecture-specific entry points (SYSCALL/SVC/ECALL).
 
 .. impl:: kernel/src/syscall/
    :id: IMPL_012
@@ -595,8 +598,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: onnx, cpu
    :links: REQ_021
 
-   CPU execution provider with 6 operators (Conv, MatMul, Relu,
-   Sigmoid, Reshape, Softmax), GEMM, and SIMD-optimized paths.
+   CPU execution provider for the operators of the runtime
+   (|count-onnx-operators| names), GEMM, and SIMD-optimized paths.
 
 .. impl:: onnx-rt/src/cpu_provider.rs
    :id: IMPL_021
@@ -613,7 +616,7 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: onnx, cpu, test
    :links: IMPL_021
 
-   Tests covering: all 6 operators produce correct output, GEMM
+   Tests covering: correct output of operators, GEMM
    accuracy, workspace allocation, operator fusion correctness.
 
 .. impl:: security/src/crypto/ml_kem.rs

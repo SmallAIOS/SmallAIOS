@@ -41,7 +41,7 @@ frame "Container (Linux process, needs a Linux host)" {
 client --> ccpu : "plain HTTP,\nport 8080"
 client --> cjet : "plain HTTP,\nport 8080"
 client --> cgpu : "plain HTTP,\nport 8080"
-ccpu ..> immudb : "TLS 1.3, only with\nfeature audit-export"
+ccpu ..> immudb : "TLS 1.3, only in your own build\nwith feature audit-export"
 
 ' === Bare metal / VM: kernels of their own ===
 frame "Kernel (no Linux, no network, serial console only)" {
@@ -52,10 +52,10 @@ frame "Kernel (no Linux, no network, serial console only)" {
     artifact "smallaios-riscv64\nmemory map, halt" <<works>> as krv
   }
   node "Jetson Orin NX (Tegra234)\nUEFI, from a USB stick" as orin {
-    artifact "smallaios-uefi.efi\nstays inside UEFI,\nprints and halts" <<works>> as korin
+    artifact "smallaios-uefi.efi\nleaves UEFI, EL1, 1000 Hz tick,\nlongest run under six minutes" <<works>> as korin
   }
   node "x86-64 machine or VM\n(Multiboot2)" as x86 {
-    artifact "smallaios-x86_64\nmemory map, halt,\nno boot test in CI" <<library>> as kx86
+    artifact "smallaios-x86_64\nbuilt in CI,\nno recorded boot" <<library>> as kx86
   }
   node "Jetson Nano (Tegra X1)\nU-Boot" as nano {
     artifact "smallaios-aarch64, tegra-x1\nPCIe, HDMI, small CPU demo,\nno boot test in CI" <<library>> as knano
@@ -68,7 +68,7 @@ cjet -[hidden]-> karm
 legend right
   |= Color |= Meaning |
   |<#D5F5E3> green | works today |
-  |<#FEF9E7> yellow | built, but no test runs it |
+  |<#FEF9E7> yellow | built, no recorded run |
   |<#FDEBD0> orange | machine |
   **Library only, connected to no program:** TCP/IP and QUIC, DHCP,
   I2C, SPI, GPIO, UART, CSI camera, USB, SDR and all bus controllers.

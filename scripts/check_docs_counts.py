@@ -15,6 +15,11 @@ do not show on the rendered page:
 Markers are read in README.md, CLAUDE.md, formal/README.md and docs/**/*.md.
 Markers in a code block would show as text there, so do not put them in one.
 
+A .rst file cannot hide a marker inside a line. There a number is a named
+substitution, defined once in the file and used in the text as |count-syscalls|:
+
+    .. |count-syscalls| replace:: 73
+
 Two more things are checked in README.md: the crate table names every
 workspace member, and the list under "Formal Verification" names every TLA+
 model that CI runs. --fix does not write these, because each new entry needs a
@@ -45,6 +50,7 @@ OPERATORS = "onnx-rt/src/operators.rs"
 SYSCALLS = "kernel/src/syscall/mod.rs"
 
 COUNT_RE = re.compile(r"<!--count:([^>]*?)-->(.*?)<!--/count-->", re.DOTALL)
+RST_COUNT_RE = re.compile(r"^(\.\. \|count-([^|\n]+)\| replace::)[ \t]*(.*)$", re.MULTILINE)
 LINK_RE = re.compile(r"https://kroki\.io/plantuml/svg/([A-Za-z0-9_=-]+)")
 # The kroki.io server refuses a longer address (default of its setting
 # KROKI_MAX_URI_LENGTH).
@@ -210,7 +216,7 @@ def documents(root):
     for folder, subfolders, names in os.walk(os.path.join(root, "docs")):
         subfolders[:] = sorted(d for d in subfolders if not d.startswith("_"))
         found += [os.path.relpath(os.path.join(folder, name), root)
-                  for name in sorted(names) if name.endswith(".md")]
+                  for name in sorted(names) if name.endswith((".md", ".rst"))]
     return found
 
 
@@ -236,6 +242,29 @@ def check_counts(path, text, counts):
         # Never rewrite a file whose markers do not pair up: text between two
         # numbers could be lost.
         return [], [f"{path}: a count marker is not opened or not closed"], text
+    return fixable, other, fixed
+
+
+def check_rst_counts(path, text, counts):
+    """Same result as check_counts, for the substitutions in a .rst file."""
+    fixable, other = [], []
+
+    def replace(match):
+        start, name, shown = match.groups()
+        line = text.count("\n", 0, match.start()) + 1
+        if name not in counts:
+            other.append(f"{path}:{line}: unknown count {name!r}")
+            return match.group(0)
+        wanted = f"{counts[name][0]:,}"
+        if shown != wanted:
+            fixable.append(f"{path}:{line}: {name} is {wanted}, the text says {shown!r}")
+        return f"{start} {wanted}"
+
+    fixed = RST_COUNT_RE.sub(replace, text)
+    defined = {name for _, name, _ in RST_COUNT_RE.findall(text)}
+    used = re.findall(r"(?<!\.\. )\|count-([^|\n]+)\|", text)
+    other += [f"{path}: |count-{name}| is used but not defined"
+              for name in sorted(set(used) - defined)]
     return fixable, other, fixed
 
 
@@ -297,7 +326,8 @@ def run(root, fix):
     left, repaired = [], []
     for path in documents(root):
         text = read(root, path)
-        fixable, other, fixed = check_counts(path, text, counts)
+        check = check_rst_counts if path.endswith(".rst") else check_counts
+        fixable, other, fixed = check(path, text, counts)
         if path == README:
             for name in counts:
                 if f"<!--count:{name}-->" not in text:

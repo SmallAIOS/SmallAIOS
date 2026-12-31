@@ -16,7 +16,7 @@ frame "SmallAIOS (Single Address Space)" as kernel {
     component "HTTP/1.1 server\n(container, no TLS, no login)" as http #MistyRose
     component "Capability System\n(AC-3, AC-6)\nchecked in kernel syscalls only" as caps #LightYellow
     component "Scheduler\n(SYSTEM > IPC > INFERENCE)" as sched #LightYellow
-    component "Memory Management\n(Buddy + Slab + Tensor)\nheap runs in the AArch64 kernel" as mem #LightGreen
+    component "Memory Management\nheap runs in the AArch64 kernel;\ntensor pool: library only" as mem #LightGreen
 
     frame "ONNX Runtime" as onnx {
         component "Model Loader\n(ONNX, safetensors)\nno signature check" as parser #LightGreen
@@ -24,8 +24,8 @@ frame "SmallAIOS (Single Address Space)" as kernel {
     }
 
     frame "Security Subsystem" as sec {
-        component "Audit Logging\n(AU-2, AU-9)" as audit #LightYellow
-        component "Crypto Module\n(SC-12, SC-13)" as crypto #LightGreen
+        component "Audit Logging (AU-2, AU-9)\nworks in crate mgmt\n(feature audit-export);\nthis module: library only" as audit #LightYellow
+        component "Crypto Module (SC-13)\nonly with feature audit-export;\nkey manager (SC-12):\nlibrary only" as crypto #LightGreen
         component "Monitoring\n(SI-4)" as mon #LightYellow
         component "Incident Response\n(IR-4)" as ir #LightYellow
     }
@@ -79,9 +79,9 @@ mon .[#gray].> zenoh : "smallaios/v1/metrics"
 ir .[#gray].> zenoh : "smallaios/v1/incidents"
 
 ' Denied flows: rules in security/src/boundary/, not hardware separation
-onnx -[#red,dashed]-> netbound : "DENIED by rule\n(AC-4)"
-ipc -[#red,dashed]-> gpubound : "DENIED by rule\n(AC-4)"
-busbound -[#red,dashed]-> onnx : "DENIED by rule\n(AC-4)"
+onnx -[#red,dashed]-> netbound : "forbidden by design (AC-4),\nNOT enforced"
+ipc -[#red,dashed]-> gpubound : "forbidden by design (AC-4),\nNOT enforced"
+busbound -[#red,dashed]-> onnx : "forbidden by design (AC-4),\nNOT enforced"
 
 legend right
   |= Mark |= Meaning |

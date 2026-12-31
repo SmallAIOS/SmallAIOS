@@ -30,8 +30,8 @@ package "Layer 3 — Integration" {
 
 ' === CPU HALs: programs of their own, not started by the container ===
 package "Layer 2 — CPU (bare-metal kernels)" {
-  [**arch-aarch64**  K\nQEMU virt: heap, GICv3, tick] <<works>> as ARM
-  [**arch-x86_64**  K\nmemory map, then halt,\nno boot test in CI] <<library>> as X86
+  [**arch-aarch64**  K\nQEMU virt and Jetson Orin NX:\nheap, GICv3, tick] <<works>> as ARM
+  [**arch-x86_64**  K\nbuilt in CI,\nno recorded boot] <<library>> as X86
   [**arch-riscv64**  K\nmemory map, then halt] <<works>> as RV
 }
 
