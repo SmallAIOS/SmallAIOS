@@ -160,6 +160,12 @@ jobs:
           python3 scripts/check_openspec_layout.py
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
+      # Here, because this job blocks a merge: no ignored error in a mandatory
+      # job, no job without a class, no text from outside in a script.
+      - name: The CI workflow keeps its gate rules
+        run: |
+          python3 scripts/test_check_ci_gates.py
+          python3 scripts/check_ci_gates.py
 
   clippy:
     name: Clippy Lint
@@ -493,6 +499,7 @@ jobs:
           # No KVM on GitHub runners — use TCG. Same machine + GIC version as
           # the Jetson recipe path so the kernel exercises the same init shape.
           # Asserts the boot banner that kernel_main() prints unconditionally.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 30 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -511,6 +518,7 @@ jobs:
         run: scripts/check-aarch64-irq-boot.sh --self-test
       - name: Timer interrupt is live and keeps time (GICv3, entered at EL1)
         run: |
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 12 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -521,6 +529,7 @@ jobs:
           # virtualization=on makes QEMU enter the kernel at EL2, the way
           # firmware on real boards does. --entry-el 2 fails the step if
           # the run started at EL1 after all.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 12 qemu-system-aarch64 \
             -M virt,gic-version=3,virtualization=on -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -548,6 +557,7 @@ jobs:
           # banner and print no heartbeat.
           for run in "1 virt" "2 virt,virtualization=on"; do
             el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -567,6 +577,7 @@ jobs:
           # level the machine option is meant to give.
           for run in "1 virt,gic-version=3" "2 virt,gic-version=3,virtualization=on"; do
             el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -1300,6 +1311,7 @@ jobs:
           docker run --rm -d --name arm64-smoke -p 8080:8080 smallaios:arm64-ci
           sleep 3
           response=$(curl -sf http://localhost:8080/healthz || echo "FAIL")
+          # gate-ok: tidying up; the answer of the container is judged below
           docker stop arm64-smoke || true
           echo "Health response: ${response}"
           if grep -q "healthy" <<<"$response"; then
@@ -1349,6 +1361,7 @@ jobs:
           echo "bump=$bump" >> "$GITHUB_OUTPUT"
       - name: Add semver label
         if: always()
+        # gate-ok: the label is a convenience; the step above judged the title
         continue-on-error: true
         uses: actions/github-script@v9
         with:

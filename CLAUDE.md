@@ -235,8 +235,16 @@ list, not by anything in `ci.yml`. Verify with:
 gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_status_checks.contexts[]'
 ```
 
+Every job of `ci.yml` has one of four classes, and `scripts/check_ci_gates.py` (run in **Format
+Check**) fails when a job has none or two:
+
+1. **Mandatory** — in the `needs` of **Change Gates**. No ignored error is allowed in these jobs.
+2. **Advisory** — the word "advisory" is in the job's name. Its errors are ignored on purpose.
+3. **Not gated** — named in a `# not-gated: <job> -- <reason>` line above `change-gates`.
+4. **Change Gates** itself.
+
 **Enforced gates (required status checks on `develop`) — these block merge:**
-- **Format Check** — `cargo fmt --check`
+- **Format Check** — `cargo fmt --check`, the OpenSpec layout, the logo files and the gate rules
 - **Clippy Lint** — matrix-derived crate/feature set (`ci/test-matrix.toml`)
 - **Unit Tests** — the `default` group, executed-test counts enforced (zero-test runs fail)
 - **Unit Tests (formal-gate)**, **Unit Tests (verified-boot)** — feature-flag variants
@@ -244,53 +252,82 @@ gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_sta
 - **Docker Build (Local)** — container image build
 - **Code Coverage** — `cargo-llvm-cov` uploaded to [Codecov](https://codecov.io)
 - **SonarCloud Analysis** — static analysis via [SonarCloud](https://sonarcloud.io)
-- **Image Size Check (<15 MB)** — binaries stay under budget
-- **RISC-V QEMU Smoke Test** — meant to boot the kernel in QEMU. **Required but toothless:** in the run
-  of 2026-12-28 QEMU did not start (`No such file or directory`), and the job never checks the log
-- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->24<!--/count--> formal models. **Required but toothless:** the job sets
-  `continue-on-error: true`, so it reports success even when TLC fails. Drop that flag to make it real.
+- **Image Size Check (<15 MB)** — binaries stay under budget; a missing kernel fails it
+- **RISC-V QEMU Smoke Test** — boots the kernel in QEMU and reads the log for the banner and
+  "Boot complete." (`scripts/check-riscv-boot.sh`). Repaired on 2026-12-31 and seen passing on a PC;
+  before that the job was green although QEMU never started
+- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->24<!--/count--> formal models (`scripts/tla_verify.py`, list in
+  `formal/models.toml`). A model that fails or reaches its 5-minute limit fails the job. The deadlock
+  check is switched off for all models
 
-Branch protection also sets `strict: true` (branch must be current before merge). It does **not**
-require approving reviews, and `enforce_admins` is off.
+`main` also requires **Semver PR Title Check**. Branch protection sets `strict: true` (branch must be
+current before merge). It does **not** require approving reviews, and `enforce_admins` is off.
 
-**Runs on every PR but does NOT block merge** — these fail the workflow run without stopping a merge,
-because they are absent from the required-check list:
-- **Change Gates** — meta-job depending on 18 jobs. It is *not itself a required check*, so despite
-  the name it gates nothing; each of its dependencies blocks only if independently required. Adding
-  `Change Gates` to the required list would make the whole set enforcing in one step.
+**Change Gates** — the one job that is meant to decide a merge. It runs with `always()` for pull
+requests and pushes, and `scripts/judge_change_gates.py` fails it unless each of the 31 jobs in its
+`needs` succeeded. A failed, cancelled or skipped job fails it; a job may be skipped only when its
+own `if:` says that it does not run for the event. **It is not a required check yet** (owner task
+1.10 of `release-v0-3-0-readiness-v1`), so today it reports and blocks nothing. Before it is made
+required, a trial pull request with one failing mandatory job must show it red, not skipped.
+
+**Mandatory through Change Gates, but not required checks themselves** — until Change Gates is
+required, these fail the workflow run without stopping a merge:
 - **Test Matrix Verify** — every workspace member classified in `ci/test-matrix.toml`
 - **Unit Tests (\<group\>)** — fs-features, posix-features, tls-client, audit-export, tools,
-  gpu-models, arch-apple (macOS runner), arch-x86_64
+  gpu-models, net-http2, safetensors, arch-x86_64
+- **Container Audit Export Feature Off / Runtime Off**, **ImmuDB Schema Pin**
 - **Coverage Threshold (93%)** — `cargo-llvm-cov --fail-under-lines 93` (ratcheted from 80% on
-  2026-07-16; observed 93.20%)
+  2026-07-16; 94.20% on 2026-12-31). The step is a pipe into `tee`; it can fail since `ci.yml` sets
+  `defaults.run.shell: bash` (`bash -eo pipefail`)
 - **Supply Chain Security (cargo-deny)** — license/advisory/ban checks
 - **Cyclic Dependency Check** — no crate-level cycles
-- **Semver PR Title Check** / **API Semver Check** — conventional-commit titles; `cargo-semver-checks`
-- **CUDA Feature Check**, **AArch64 QEMU Smoke Test**, **Docker Build (ARM64 / GPU)**
-- **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**, **Dependency Analysis**
-- **Docs Check**, **Build Documentation** (`docs.yml`) — numbers, crate table and picture link against
-  the source (`scripts/check_docs_counts.py`, repair with `--fix`), syntax of all `.puml` files, site
-  build. Numbers inside `count:` comment markers are checked; do not edit them by hand
+- **Semver PR Title Check** / **API Semver Check** — conventional-commit titles;
+  `cargo-semver-checks`, judged by `scripts/judge_semver_report.py`: a breaking change needs `!`
+  directly in front of the colon of the title, a crate that does not compile is red whatever the title
+- **CUDA Feature Check** (with `safetensors`), **AArch64 QEMU Smoke Test**, **Docker Build (ARM64)**
+- **NEON Kernel Tests**, **Contained Kernel Image Check**
+- **SPIN Model Verification** — <!--count:spin-models-->7<!--/count--> SPIN models (`scripts/spin_verify.py`). Two are verified; the
+  other five fail and are named in `formal/known-failures.toml`. The job fails when the run and
+  that list differ in either direction
+
+**Not gated, and not advisory** — a failure is red, but outside Change Gates on purpose:
+- **Unit Tests (arch-apple)** — own job `test-macos`; macOS machines are often not assigned. A
+  release needs a green run for the released commit
+- **Fuzz Testing** — a crash is real, but may be old
 - **Miri UB Detection (\<crate\>)** — not on PRs: weekly schedule and manual runs only, one job
   per crate with a 2-hour limit. Tests too slow for Miri carry `#[cfg_attr(miri, ignore = "…")]`
+- **Docker Build (GPU)** — weekly schedule and manual runs only
+- **Docs Check**, **Build Documentation** (`docs.yml`, another workflow) — numbers, crate table and
+  picture link against the source (`scripts/check_docs_counts.py`, repair with `--fix`), syntax of
+  all `.puml` files, site build. Numbers inside `count:` comment markers are checked; do not edit
+  them by hand
 
-**Advisory by design (`continue-on-error: true` — always report green):**
-- **Dependency Audit (cargo-vet)** — dependency audit trail (DO-178C traceability). Note the
-  exemptions in `supply-chain/config.toml` pin exact versions, so every dependency bump needs a new
-  entry or this job goes red.
-- **Careful UB Testing** (`cargo-careful`), **Unsafe Usage Report** (`cargo-geiger`)
-- **Kani Model Checking**, **SPIN Model Verification** — <!--count:spin-models-->7<!--/count--> SPIN models; the job prints "OK" even when SPIN
-  found an error, so read `errors:` in its log
+**Advisory (the job name says "advisory"; errors are ignored):**
+- **Dependency Audit (cargo-vet, advisory)** — dependency audit trail (DO-178C traceability). Note
+  the exemptions in `supply-chain/config.toml` pin exact versions, so every dependency bump needs a
+  new entry or this job goes red.
+- **Careful UB Testing (cargo-careful, advisory)**, **Unsafe Usage Report (cargo-geiger, advisory)**
+- **Kani Model Checking (advisory)**, **Mutation Testing (advisory, on-demand)** — weekly or by hand;
+  both end with `|| true`, so read their reports
+- **Benchmark Regression Check (advisory)**, **Dependency Analysis (advisory)** — the step that
+  gives each its name ignores its errors
 - **Jetson Image Build**, **Build Jetson Orin UEFI**, **Jetson Orin OVMF Smoke**, **AArch64 UEFI Tick Smoke**
 - **Spec-Exec Barrier Disasm Audit**, **Spec-Exec Default-On Smoke**
 
-> **Known gap:** the two gating mechanisms disagree. Nine jobs that `change-gates` treats as
-> mandatory — including `cargo-deny`, `Cyclic Dependency Check`, `API Semver Check`, and
-> `Coverage Threshold (93%)` — are not required checks, so none of them can currently stop a merge.
-> Conversely six required checks are absent from `change-gates`' `needs` — `Unit Tests
-> (verified-boot)`, `Code Coverage`, `SonarCloud Analysis`, `Image Size Check (<15 MB)`,
-> `RISC-V QEMU Smoke Test`, and `TLA+ Formal Verification`. Reconciling the two lists is tracked
-> work, not intended behaviour. Re-derive both with `tools/ci/check-gate-parity.sh`.
+> **Known gap:** GitHub's required list and the `needs` of Change Gates still differ. 16 mandatory
+> jobs — including `cargo-deny`, `Cyclic Dependency Check`, `API Semver Check`, `Coverage Threshold
+> (93%)` and `SPIN Model Verification` — are not required checks on `develop`, so none of them can
+> stop a merge yet. The repair is one setting by the owner: make **Change Gates** a required check
+> on `develop` and `main`. Every required check of today is already in its `needs`. Re-derive both
+> lists with `tools/ci/check-gate-parity.sh <branch>`.
+
+**Rules for changing `ci.yml`** (checked by `scripts/check_ci_gates.py`):
+- A tool's result is never thrown away in a mandatory job. `|| true` and a step's
+  `continue-on-error` need a `# gate-ok: <reason>` comment there.
+- Text from outside (`github.event.*`, `github.head_ref`, such as a pull request title) never
+  stands inside a `run:` script. Hand it over through `env:`.
+- A script that judges a log or a report has tests with input it must reject, and its job runs
+  them before it uses the script.
 
 **Required secrets:** `CODECOV_TOKEN`, `SONAR_TOKEN`
 

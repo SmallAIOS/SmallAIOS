@@ -155,6 +155,33 @@ def read_jobs(text):
     return jobs
 
 
+RUN = re.compile(r"^(\s*)(- )?run:\s*(.*?)\s*$")
+
+
+def script_lines(text):
+    """Yield (line number, text) for every line of every `run:` script.
+
+    Unlike read_jobs() this follows indentation only, so it works for any
+    workflow file, whatever its layout.
+    """
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        match = RUN.match(lines[index])
+        index += 1
+        if not match or lines[index - 1].lstrip().startswith("#"):
+            continue
+        key_indent = len(match.group(1)) + (2 if match.group(2) else 0)
+        if not BLOCK.match(match.group(3)):
+            if match.group(3):
+                yield index, match.group(3)
+            continue
+        while index < len(lines) and (
+                not lines[index].strip() or _indent(lines[index]) > key_indent):
+            yield index + 1, lines[index]
+            index += 1
+
+
 TERM = re.compile(r"^github\.(event_name|ref)\s*==\s*'([^']*)'$")
 
 
