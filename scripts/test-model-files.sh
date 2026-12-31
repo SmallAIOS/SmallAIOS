@@ -171,6 +171,6 @@ PY
 done
 grep -aqE '^\[heap\] Initialized: 1024 MiB' "$logs/large.log" || fail large "the heap is not the 1 GiB it can be"
 
-aavmf_summary
+aavmf_summary || touch "$work/failed"
 [ ! -e "$work/failed" ] || exit 1
 echo "PASS: model files, 12 boots"

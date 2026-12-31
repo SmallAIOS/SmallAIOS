@@ -273,7 +273,7 @@ done
 expect tach-dead      "$full" 'Rotation not checked: its register does not answer' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
 expect tach-refused   "$full" 'Rotation not checked: clock on: refused' "heartbeat 7 .*$unchecked" '!WARNING' '!\[power\]'
 
-aavmf_summary
+aavmf_summary || echo firmware >> "$failures"
 if [ -s "$failures" ]; then
     echo "$(wc -l < "$failures") check(s) failed; logs are in $logs"
     exit 1

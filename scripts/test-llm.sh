@@ -140,7 +140,7 @@ if [ "$kind" = real ]; then
     # Heartbeats go on during the answer: at most one in a row is missing.
     grep -aoE 'heartbeat [0-9]+' "$logs/real.log" | awk '{ if ($2 > last + 2) gap = 1; last = $2 } END { exit gap }' ||
         fail real "heartbeats are missing"
-    aavmf_summary
+    aavmf_summary || touch "$work/failed"
     [ ! -e "$work/failed" ] || exit 1
     echo "PASS: the reference answer from the real model"
     exit
@@ -266,6 +266,6 @@ has huge 'No answer: needs [0-9]+ MiB of heap, [0-9]+ MiB are free' 'heartbeat' 
 has hot 'Work is accepted' 'WARNING: all work stops, too-hot' 'Answer ended early: stopped, too-hot' \
     'Highest temperature: 96\.0 C' 'heartbeat .*work=too-hot' '!End of answer'
 
-aavmf_summary
+aavmf_summary || touch "$work/failed"
 [ ! -e "$work/failed" ] || exit 1
 echo "PASS: language model, 22 boots"

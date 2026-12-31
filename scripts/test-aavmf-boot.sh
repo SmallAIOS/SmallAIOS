@@ -5,7 +5,8 @@
 # test-aavmf-boot.sh — test aavmf-boot.sh with a stand-in for
 # qemu-system-aarch64 that writes a serial log and ends: a boot in which the
 # firmware never got to our image is repeated, at most twice, and any other
-# boot is not, whatever the kernel did in it.
+# boot is not, whatever the kernel did in it. A boot that the firmware never
+# starts fails the test by itself.
 #
 # Usage: test-aavmf-boot.sh
 # Needs neither QEMU nor the firmware.
@@ -114,8 +115,17 @@ try hangs-then-fault 2 fails  1 0
 # The log of a boot that was repeated is kept, and is the firmware's alone.
 ! aavmf_started "$logs/hangs-once.log.try1" && aavmf_started "$logs/hangs-once.log" ||
     { echo "FAIL: the kept log is not the one of the boot that hung"; failed=1; }
-wanted="Boots repeated because the firmware did not start the kernel: 8 (hangs-always x2, hangs-once x1, hangs-then-fault x1, hangs-twice x2, nothing x2)"
-[ "$(aavmf_summary)" = "$wanted" ] || { echo "FAIL: the summary: $(aavmf_summary)"; failed=1; }
+# Repeats that ended in a started kernel leave the summary true. A boot that
+# was never started makes it false, so the test fails whatever its checks say.
+before=$aavmf_retries aavmf_retries=$work/started
+grep -vxE 'hangs-always|nothing' "$before" > "$aavmf_retries"
+wanted="Boots repeated because the firmware did not start the kernel: 4 (hangs-once x1, hangs-then-fault x1, hangs-twice x2)"
+said=$(aavmf_summary) && [ "$said" = "$wanted" ] || { echo "FAIL: the summary of started boots: $said"; failed=1; }
+aavmf_retries=$before
+wanted="Boots repeated because the firmware did not start the kernel: 8 (hangs-always x2, hangs-once x1, hangs-then-fault x1, hangs-twice x2, nothing x2)
+FAIL: the firmware never started the kernel in 2 boot(s): hangs-always nothing"
+said=$(aavmf_summary) && { echo "FAIL: the summary is true with boots that never started"; failed=1; }
+[ "$said" = "$wanted" ] || { echo "FAIL: the summary: $said"; failed=1; }
 # A second boot of the same name starts without the kept logs of the first.
 FAKE_QEMU=good boot hangs-twice > /dev/null
 [ -z "$(ls "$logs" | grep '^hangs-twice\.log\.try')" ] || { echo "FAIL: old kept logs stay"; failed=1; }

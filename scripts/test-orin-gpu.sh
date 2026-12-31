@@ -1458,7 +1458,7 @@ print(f"PASS {sys.argv[1]}: guards {start:#x} to {end:#x}, apart from {', '.join
 PY
 done
 
-aavmf_summary
+aavmf_summary || echo firmware >> "$failures"
 if [ -s "$failures" ]; then
     echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
     exit 1

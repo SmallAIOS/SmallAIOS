@@ -322,6 +322,6 @@ if [ -n "$model" ]; then
     panel badprompt badprompt-later - '4|5'
 fi
 
-aavmf_summary
+aavmf_summary || failed=1
 [ $failed = 0 ] || exit 1
 echo "PASS: boot screen, $boots boots"

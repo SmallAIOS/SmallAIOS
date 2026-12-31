@@ -697,7 +697,7 @@ jobs:
           # A boot in which the firmware never got to our image is repeated:
           # see scripts/aavmf-boot.sh.
           . scripts/aavmf-boot.sh
-          aavmf_retries=$PWD/firmware-retries
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
           plain() {
             cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
             timeout 120 qemu-system-aarch64 \
@@ -846,7 +846,7 @@ jobs:
           # A boot in which the firmware never got to our image is repeated:
           # see scripts/aavmf-boot.sh.
           . scripts/aavmf-boot.sh
-          aavmf_retries=$PWD/firmware-retries
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
           boot_once() { # <image> <machine options> <log> <cpu>
             cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
             cp "build/$1.img" "$3.img"
@@ -894,7 +894,7 @@ jobs:
             echo "FAIL: with nobody above it, the contained kernel did not return to UEFI"
             fail=1
           fi
-          aavmf_summary
+          aavmf_summary || fail=1
           exit "$fail"
       - name: Orin cooling, with one failure per boot
         run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
