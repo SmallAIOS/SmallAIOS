@@ -218,8 +218,8 @@ impl WalkedPmu {
     fn copy(&self, start: usize) -> Option<[u8; 64]> {
         let surface = self.pieces.surface.view();
         let mut copy = [0; 64];
-        for (at, byte) in (start..).zip(&mut copy) {
-            *byte = surface.byte(at)?;
+        for (at, word) in (start..).step_by(4).zip(copy.chunks_exact_mut(4)) {
+            word.copy_from_slice(&surface.word(at)?.to_le_bytes());
         }
         Some(copy)
     }

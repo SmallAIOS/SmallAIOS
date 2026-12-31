@@ -203,6 +203,7 @@ impl View<'_> {
         self.length
     }
 
+    /// One byte. Never put a number together from these: see [`Self::word`].
     pub fn byte(&self, at: usize) -> Option<u8> {
         // SAFETY: inside the memory this view was made of. Volatile, because
         // the GPU may write it.
@@ -213,14 +214,18 @@ impl View<'_> {
     /// this memory is not, either.
     pub fn difference(&self, at: usize, wanted: &[u8]) -> Option<usize> {
         for (at, wanted) in (at..).step_by(8).zip(wanted.chunks(8)) {
-            // Eight bytes at once, where they lie well.
+            // Eight bytes at once, where they lie well. What is different is
+            // told from what was read: in a second look it could be gone.
             let place = self.start.wrapping_add(at).cast::<u64>();
             let inside = at.checked_add(8).is_some_and(|end| end <= self.length);
             if let (Ok(eight), true, true) = (wanted.try_into(), inside, place.is_aligned()) {
                 // SAFETY: inside this memory and aligned. Volatile as above.
-                if unsafe { place.read_volatile() } == u64::from_ne_bytes(eight) {
-                    continue;
+                let found = unsafe { place.read_volatile() };
+                let other = (found ^ u64::from_ne_bytes(eight)).to_le();
+                if other != 0 {
+                    return Some(at + other.trailing_zeros() as usize / 8);
                 }
+                continue;
             }
             let mut each = (at..).zip(wanted);
             if let Some((at, _)) = each.find(|(at, byte)| self.byte(*at) != Some(**byte)) {
@@ -239,13 +244,20 @@ impl View<'_> {
             .find_map(|(at, zeros)| self.difference(at, zeros))
     }
 
-    /// The little-endian word at a byte.
+    /// The little-endian word at a byte. None if it does not lie at a multiple
+    /// of 4.
+    ///
+    /// **One read of 32 bits, never four of a byte:** the GPU may write the word
+    /// at this moment, as it does with a mark that is waited for. An aligned
+    /// read gives the word before or after that; bytes one by one can give some
+    /// of each, a number that never was in memory. On the board, on 2026-12-30,
+    /// a good launch failed by that. So there is no way here to read a word that
+    /// is not aligned.
     pub fn word(&self, at: usize) -> Option<u32> {
-        let mut bytes = [0; 4];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = self.byte(at.checked_add(i)?)?;
-        }
-        Some(u32::from_le_bytes(bytes))
+        let place = self.start.wrapping_add(at).cast::<u32>();
+        let inside = at.checked_add(4).is_some_and(|end| end <= self.length);
+        // SAFETY: inside this memory and aligned. Volatile as above.
+        (inside && place.is_aligned()).then(|| u32::from_le(unsafe { place.read_volatile() }))
     }
 
     /// The little-endian eight bytes at a byte. None if they do not lie at a
@@ -866,10 +878,91 @@ pub(super) mod tests {
         });
     }
 
+    /// What the GPU does with a mark while the CPU waits for it: the word goes
+    /// from 0 to its number in one write, and the next launch's is 0 again. Read
+    /// byte by byte, the board saw 0x5a082400 (2026-12-30).
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "volatile reads beside atomic writes, as with the GPU")]
+    fn a_word_that_is_written_meanwhile_is_never_a_mix() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        const MARK: u32 = 0x5a08_2431;
+        // So many changes seen are enough. With one processor for both there are
+        // few, so then a second is.
+        const CHANGES: usize = 20_000;
+        const LONGEST: core::time::Duration = core::time::Duration::from_secs(1);
+
+        let word = AtomicU32::new(0);
+        let is_over = AtomicBool::new(false);
+        let view = View {
+            start: word.as_ptr().cast_const().cast(),
+            length: 4,
+            memory: PhantomData,
+        };
+        let mixed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !is_over.load(Relaxed) {
+                    word.store(MARK.to_le(), Relaxed);
+                    word.store(0, Relaxed);
+                }
+            });
+            let (mut before, mut changes, mut mixed) = (Some(0), 0, None);
+            let start = std::time::Instant::now();
+            let is_enough =
+                |changes| changes >= CHANGES || changes > 0 && start.elapsed() >= LONGEST;
+            while mixed.is_none() && !is_enough(changes) {
+                let now = view.word(0);
+                changes += usize::from(now != before);
+                before = now;
+                mixed = Some(now).filter(|now| ![Some(0), Some(MARK)].contains(now));
+            }
+            is_over.store(true, Relaxed);
+            mixed
+        });
+        assert_eq!(mixed, None, "a word that was never written");
+    }
+
+    /// There is no other way to read one, so none that a wait could take.
+    #[test]
+    fn a_word_that_is_not_aligned_is_not_read() {
+        let words = [0x0403_0201_u32.to_le(), 0x0807_0605_u32.to_le(), 0];
+        // SAFETY: the three words, as bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 12) };
+        let view = View::of(bytes);
+        assert_eq!(
+            (view.word(0), view.word(4)),
+            (Some(0x0403_0201), Some(0x0807_0605))
+        );
+        for at in [1, 2, 3, 5, 7, 12, usize::MAX - 3, usize::MAX] {
+            assert_eq!(view.word(at), None, "{at}");
+        }
+        // The place in memory decides, not the number.
+        let odd = View::of(&bytes[1..]);
+        assert_eq!((odd.word(0), odd.word(3)), (None, Some(0x0807_0605)));
+    }
+
+    #[test]
+    fn the_first_other_byte_is_told_wherever_it_lies() {
+        let longs = [0_u64; 3];
+        // SAFETY: the three numbers, as bytes.
+        let zeros = unsafe { core::slice::from_raw_parts(longs.as_ptr().cast::<u8>(), 24) };
+        for start in [0, 3] {
+            let view = View::of(&zeros[start..]);
+            for at in 0..20 {
+                let mut wanted = [0; 20];
+                wanted[at..].fill(0x80);
+                assert_eq!(view.difference(0, &wanted), Some(at), "from {start}");
+            }
+        }
+    }
+
     #[test]
     fn a_view_ends_with_its_memory() {
         // What lies behind it is there, so that a slip is seen and not a crash.
-        let bytes = [7; 16];
+        let bytes = [0x0707_0707_0707_0707_u64; 2];
+        // SAFETY: the two numbers, as bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), 16) };
         let view = View::of(&bytes[..8]);
         assert_eq!((view.byte(7), view.byte(8)), (Some(7), None));
         assert_eq!((view.word(4), view.word(5)), (Some(0x0707_0707), None));

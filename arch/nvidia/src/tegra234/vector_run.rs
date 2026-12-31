@@ -531,7 +531,12 @@ impl<B: Board> Step<'_, '_, B> {
     /// they are only told.
     fn tell_clock(&mut self, first: usize, count: usize) -> Result<(), Failure> {
         let memory = self.memory.as_mut().ok_or(NO_MEMORY)?;
-        let marks = memory.around(&[]).marks.view();
+        let marks = &*memory.around(&[]).marks;
+        // The wait has looked at each line in the moment when the GPU wrote it.
+        // It ended with the number, and may have left an older time in the
+        // CPU's cache.
+        self.going.board.clean_and_invalidate(marks.memory());
+        let marks = marks.view();
         let time = |launch| time_of(marks, launch).unwrap_or(0);
         let last = first + count.saturating_sub(1);
         // Marks of earlier ones are written over.
