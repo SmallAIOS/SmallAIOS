@@ -12,12 +12,11 @@ None.
 
 | Alert | File | Constant | Standard | Reason | State |
 |---|---|---|---|---|---|
-| 197 | `security/src/sha2.rs` | `H0_384` | FIPS 180-4 §5.3.4 | False positive: public start value of SHA-384, the same in every implementation. | Dismissed 2026-12-31 by `montge`; owner's go not yet confirmed |
-| 198 | `security/src/sha2.rs` | `H0_512` | FIPS 180-4 §5.3.5 | False positive: public start value of SHA-512, the same in every implementation. | Dismissed 2026-12-31 by `montge`; owner's go not yet confirmed |
+| 197 | `security/src/sha2.rs` | `H0_384` | FIPS 180-4 §5.3.4 | False positive: public start value of SHA-384, the same in every implementation. | Dismissed 2026-12-31 (UTC), after the owner's explicit go for both |
+| 198 | `security/src/sha2.rs` | `H0_512` | FIPS 180-4 §5.3.5 | False positive: public start value of SHA-512, the same in every implementation. | Dismissed 2026-12-31 (UTC), after the owner's explicit go for both |
 
-Both were dismissed under the owner's account while this record was being
-written. GitHub does not show who gave the go. The owner still has to confirm
-that it was intended.
+The owner allowed both dismissals by name before they were made. The constants
+were recomputed from their definition first.
 
 Rule of both alerts: `rust/hard-coded-cryptographic-value`. CodeQL takes the
 start value of the hash for the initialization vector of a cipher, which must

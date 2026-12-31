@@ -25,10 +25,9 @@
 - [x] 4.1 Rename the loop variable in the shadow record test that CodeQL would take for a secret; verify by search that no new assertion message names such a variable
 - [x] 4.2 Redact `Debug` of the admin response and of strings in `JsonValue` in `mgmt`; verify with tests
 - [x] 4.3 Redact `Debug` of the connection ID generator state, the address validation token and the CRYPTO frame bytes in `net`, and of the kernel command line and the HTTP query string in `container`; verify with tests
-- [x] 4.4 Allow the reason `used in tests`, state in the record that the owner's go for 197 and 198 is unconfirmed, and say that the Code Quality view does not cover Rust; verify by reading the documents against the spec
+- [x] 4.4 Allow the reason `used in tests`, state the owner's go for 197 and 198 in the record, and say that the Code Quality view does not cover Rust; verify by reading the documents against the spec
 - [x] 4.5 Repeat the format check, clippy, the tests of the changed crates, the default test group and the strict validation; verify that all pass
 
 ## Workflow follow-up
 
-- The owner confirms that the dismissals of 197 and 198 were intended; then note it in the record.
 - After the merge, confirm on GitHub that alert 204 is closed and that no dismissed alert came back.

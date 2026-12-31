@@ -29,4 +29,4 @@ None.
 - Code: `mgmt`, `auth`, `kernel` (auth), `net` (QUIC), `container`, `security`, `audit-export`. Only `Debug` text and two error texts change; no API or wire format does.
 - Comments only: `fs` and test-vector files.
 - `.github/codeql/codeql-config.yml` loses one filter without effect.
-- Alerts 197 and 198 were dismissed on GitHub under the owner's account on 2026-12-31, while this change was in work and not by it. The record holds the facts; the owner still has to confirm that this was his go.
+- Alerts 197 and 198 were dismissed on GitHub under the owner's account on 2026-12-31, while this change was in work, after the owner's explicit go for both.
