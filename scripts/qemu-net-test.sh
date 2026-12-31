@@ -2,17 +2,28 @@
 # SmallAIOS QEMU Network Test Script
 # Task 8.13: QEMU virtio-net integration test harness
 #
-# This script boots the SmallAIOS kernel in QEMU with virtio-net networking
-# and verifies basic network connectivity. Requires QEMU to be installed.
+# This script boots the SmallAIOS kernel in QEMU with a virtio-net device
+# and shows what the kernel prints about a network. It cannot pass today:
+# no kernel links the network stack (`smallaios-net` is no dependency of an
+# `arch/` crate), so no kernel prints a line that proves a link or an
+# address. Words like "net", "link" or "ip" somewhere in the log prove
+# nothing, so the script never reports a pass because of them. When a
+# kernel prints such a line, put it into `check_results` as the one exact
+# line that passes. No CI job calls this script.
 #
 # Usage:
 #   ./scripts/qemu-net-test.sh [x86|arm|riscv]
+#
+# Exit codes:
+#   1 — always, when the kernel ran: the network is not proven
+#   2 — QEMU or the build tool is missing, or the kernel printed nothing
 #
 # Environment variables:
 #   QEMU_X86   - Path to qemu-system-x86_64 (default: qemu-system-x86_64)
 #   QEMU_ARM   - Path to qemu-system-aarch64 (default: qemu-system-aarch64)
 #   QEMU_RV    - Path to qemu-system-riscv64 (default: qemu-system-riscv64)
 #   TIMEOUT    - Boot timeout in seconds (default: 30)
+#   LOGFILE    - Where the serial output goes (default: target/qemu-net-test.log)
 
 set -euo pipefail
 
@@ -20,7 +31,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ARCH="${1:-x86}"
 TIMEOUT="${TIMEOUT:-30}"
-LOGFILE="${PROJECT_DIR}/qemu-net-test.log"
+LOGFILE="${LOGFILE:-$PROJECT_DIR/target/qemu-net-test.log}"
 
 QEMU_X86="${QEMU_X86:-qemu-system-x86_64}"
 QEMU_ARM="${QEMU_ARM:-qemu-system-aarch64}"
@@ -40,7 +51,7 @@ echo ""
 build_kernel() {
     if ! command -v just &>/dev/null; then
         echo "ERROR: just not found (cargo install just --locked)"
-        exit 1
+        exit 2
     fi
     echo "--- Building kernel for $ARCH ---"
     case "$ARCH" in
@@ -55,13 +66,14 @@ build_kernel() {
             ;;
         *)
             echo "ERROR: Unknown architecture: $ARCH (expected: x86, arm, riscv)"
-            exit 1
+            exit 2
             ;;
     esac
 }
 
 run_qemu() {
     echo "--- Booting in QEMU with virtio-net ---"
+    mkdir -p "$(dirname "$LOGFILE")"
     case "$ARCH" in
         x86)
             timeout "$TIMEOUT" "$QEMU_X86" \
@@ -106,37 +118,22 @@ check_results() {
     if [ ! -s "$kernel_log" ]; then
         rm -f "$kernel_log"
         echo "RESULT: FAIL (no line from the kernel)"
-        return 1
+        return 2
     fi
-    echo "PASS: Kernel boot detected"
+    echo "INFO: Kernel boot detected"
 
-    local found=0
-
-    # Check for network/virtio initialization
-    if grep -qiwE "virtio[a-z-]*|net|network|ethernet|mac|link" "$kernel_log"; then
-        echo "PASS: Network initialization detected"
-        found=$((found + 1))
-    else
-        echo "INFO: No network init markers found"
-    fi
-
-    # Check for IPv4/IPv6 or DHCP activity
-    if grep -qiwE "ip|ipv4|ipv6|dhcp|arp|icmp|slaac" "$kernel_log"; then
-        echo "PASS: IP stack activity detected"
-        found=$((found + 1))
-    else
-        echo "INFO: No IP activity markers found"
-    fi
+    # For the reader only. These words do not prove a network: "no network
+    # link" contains two of them.
+    echo "Kernel lines that mention a network (for the reader, not judged):"
+    grep -aiwE "virtio[a-z-]*|net|network|ethernet|mac|link|ip|ipv4|ipv6|dhcp|arp|icmp|slaac" \
+        "$kernel_log" | sed 's/^/    /' || echo "    none"
     rm -f "$kernel_log"
 
     echo ""
     echo "=== Network Test Summary ==="
-    if [ "$found" -eq 0 ]; then
-        echo "RESULT: The kernel booted, but printed nothing about a network"
-        return 1
-    fi
-    echo "RESULT: The kernel booted and printed $found of 2 kinds of network lines"
-    return 0
+    echo "RESULT: NOT PROVEN. The kernel booted. No kernel prints a line that"
+    echo "        proves a network link or an address, so this script cannot pass yet."
+    return 1
 }
 
 # Check if QEMU is available
@@ -155,8 +152,8 @@ check_qemu() {
         echo "To install on Ubuntu/Debian:"
         echo "  sudo apt-get install qemu-system-x86 qemu-system-arm qemu-system-misc"
         echo ""
-        echo "Skipping QEMU test (harness validated, QEMU not available)"
-        exit 0
+        echo "NOT RUN: without QEMU nothing was tested"
+        exit 2
     fi
 }
 

@@ -2,9 +2,9 @@
 # SmallAIOS Boot-to-Inference Integration Test
 # Task 13.2: QEMU boot-to-inference test harness
 #
-# Boots the SmallAIOS kernel in QEMU and monitors serial output for
-# inference completion markers. Designed to be used in CI when QEMU
-# is available.
+# Boots the SmallAIOS kernel in QEMU and looks in its serial output for
+# the one line that a kernel prints after an inference has run. No CI job
+# calls this script.
 #
 # Usage:
 #   ./scripts/qemu-boot-inference-test.sh [x86|arm|riscv]
@@ -12,18 +12,30 @@
 # Only what the kernel prints itself counts: everything from the first
 # line with "SmallAIOS" on. Firmware text before it, such as OpenSBI's
 # "Boot HART", does not.
-#   - any such line                           — kernel started
-#   - "inference", "ONNX", "model", "tensor"  — inference pipeline reached
-#   - "result", "output", "softmax", "prediction" in such a line
-#                                             — inference completed
-# "Boot complete" is no inference result. No kernel runs a model at boot
-# today, so exit code 1 is the expected result.
+#   - any such line                       — kernel started
+#   - the exact line "[onnx] CPU inference OK"
+#                                         — an inference ran and gave a result
+# That line comes from `arch/aarch64/src/onnx_demo.rs`, after MatMul, ReLU
+# and Softmax ran on fixed numbers. Words like "inference", "model" or
+# "output" somewhere in the log prove nothing and are not looked for, and
+# "Boot complete" is no inference result.
+#
+# None of the three kernels that this script builds runs an inference at
+# boot, so exit code 1 is the expected result today. Two other builds do:
+# the Jetson Nano build (feature `tegra-x1`) prints the line above, and the
+# Orin NX build with feature `llm` answers a prompt
+# (docs/benchmarks/granite-orin-bare-metal.md). This script builds neither.
 #
 # Exit codes:
-#   0 — inference pipeline and its result detected
-#   1 — boot detected but no inference
-#   2 — no boot detected / the build tool is missing
-# QEMU not installed: the test is skipped with exit code 0.
+#   0 — the kernel printed "[onnx] CPU inference OK"
+#   1 — the kernel booted and did not print that line
+#   2 — no boot detected, or QEMU or the build tool is missing
+#
+# Environment variables:
+#   QEMU_X86, QEMU_ARM, QEMU_RV — the emulator to call
+#   TIMEOUT — seconds to let the kernel run (default: 60)
+#   LOGFILE — where the serial output goes
+#             (default: target/boot-inference-test.log)
 
 set -euo pipefail
 
@@ -31,7 +43,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ARCH="${1:-riscv}"
 TIMEOUT="${TIMEOUT:-60}"
-LOGFILE="${PROJECT_DIR}/boot-inference-test.log"
+LOGFILE="${LOGFILE:-$PROJECT_DIR/target/boot-inference-test.log}"
+
+# The one line that counts as an inference result.
+INFERENCE_DONE_LINE="[onnx] CPU inference OK"
 
 QEMU_X86="${QEMU_X86:-qemu-system-x86_64}"
 QEMU_ARM="${QEMU_ARM:-qemu-system-aarch64}"
@@ -54,8 +69,8 @@ get_qemu_bin() {
 
 QEMU_BIN="$(get_qemu_bin)"
 if ! command -v "$QEMU_BIN" &>/dev/null; then
-    echo "SKIP: $QEMU_BIN not found (install QEMU to run this test)"
-    exit 0
+    echo "NOT RUN: $QEMU_BIN not found (install QEMU to run this test)"
+    exit 2
 fi
 
 # Build the kernel with the recipes of the Justfile. The repository has no
@@ -72,6 +87,7 @@ case "$ARCH" in
 esac
 
 # Boot in QEMU and capture output
+mkdir -p "$(dirname "$LOGFILE")"
 echo "--- Booting in QEMU (timeout ${TIMEOUT}s) ---"
 case "$ARCH" in
     x86)
@@ -114,32 +130,25 @@ else
     echo "FAIL: No line from the kernel found"
 fi
 
-# Check for inference markers
+# Check for the line that a kernel prints after an inference. The whole
+# line must match; a carriage return at its end is allowed.
 INFERENCE_DETECTED=false
-if grep -qiE "inference|onnx|model|tensor" "$KERNEL_LOG"; then
-    echo "PASS: Inference pipeline activity detected"
+if tr -d '\r' < "$KERNEL_LOG" | grep -qxF -e "$INFERENCE_DONE_LINE"; then
+    echo "PASS: The kernel printed \"$INFERENCE_DONE_LINE\""
     INFERENCE_DETECTED=true
 else
-    echo "INFO: No inference pipeline markers found"
-fi
-
-# Check for completion markers
-COMPLETION_DETECTED=false
-if grep -qiE "result|output|softmax|prediction" "$KERNEL_LOG"; then
-    echo "PASS: Inference result detected"
-    COMPLETION_DETECTED=true
-else
-    echo "INFO: No inference result found"
+    echo "INFO: The kernel did not print \"$INFERENCE_DONE_LINE\""
 fi
 
 echo ""
 echo "=== Test Result ==="
-if $INFERENCE_DETECTED && $COMPLETION_DETECTED; then
-    echo "PASS: Boot-to-inference cycle completed"
+if $INFERENCE_DETECTED; then
+    echo "PASS: The kernel booted and ran an inference"
     exit 0
 elif $BOOT_DETECTED; then
     echo "PARTIAL: The kernel boots, but it ran no inference"
-    echo "NOTE: This is expected today: no kernel runs a model at boot."
+    echo "NOTE: This is expected today: none of the three kernels that this"
+    echo "      script builds runs an inference at boot."
     exit 1
 else
     echo "FAIL: No boot output detected"
