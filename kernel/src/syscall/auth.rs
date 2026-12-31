@@ -81,8 +81,6 @@ const TOTP_VERIFY_WINDOW_STEPS: u32 = 1;
 /// exist. Public bytes — not a credential — they exist solely to keep
 /// the wall-clock budget of a TOTP-required reject indistinguishable
 /// from a TOTP-not-required path.
-//
-// lgtm[rust/hard-coded-cryptographic-value] — synthetic dummy used only for constant-time-equivalent reject; not a real credential
 const DUMMY_TOTP_SECRET: [u8; TOTP_SECRET_LEN] = [0u8; TOTP_SECRET_LEN];
 
 /// Dummy PHC string used by [`sys_auth_login`] when the username lookup
@@ -91,8 +89,6 @@ const DUMMY_TOTP_SECRET: [u8; TOTP_SECRET_LEN] = [0u8; TOTP_SECRET_LEN];
 ///
 /// The kernel runs `argon2id_verify` against this so the wall-clock
 /// time of a missing-user reject matches a present-user reject.
-//
-// lgtm[rust/hard-coded-cryptographic-value] — synthetic dummy used only for constant-time-equivalent reject; not a real credential
 const DUMMY_PHC: &str =
     "$argon2id$v=19$m=8192,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -618,7 +614,7 @@ where
     P: ShadowProvider + ?Sized,
     S: AuditSink + ?Sized,
 {
-    // lgtm[rust/hard-coded-cryptographic-value] - test fixture / spec-mandated constant
+    // Overwritten by the kernel CSPRNG on the next line; not a fixed salt
     let mut salt = [0u8; 16];
     if (ctx.salt_source)(&mut salt).is_err() {
         return Err(ERRNO_ENOSYS);
@@ -699,7 +695,7 @@ where
         Err(_) => return ERRNO_EINVAL,
     };
 
-    // lgtm[rust/hard-coded-cryptographic-value] - test fixture / spec-mandated constant
+    // Overwritten by the kernel CSPRNG on the next line; not a fixed salt
     let mut salt = [0u8; 16];
     if (ctx.salt_source)(&mut salt).is_err() {
         return ERRNO_ENOSYS;
@@ -708,7 +704,6 @@ where
     let tag = argon2id_hash(initial_pass, &salt, params);
     let phc = argon2id_format_phc(&salt, &tag, params);
 
-    // lgtm[rust/hard-coded-cryptographic-value] - test fixture / no-op constant; CodeQL false-positive
     match ctx.provider.create_user(user_str, &phc, role) {
         Ok(_uid) => 0,
         Err(ShadowProviderError::Io("user already exists")) => ERRNO_EEXIST,
@@ -1697,7 +1692,7 @@ mod tests {
         let provider = MockShadowProvider::new();
         // 20-byte synthetic secret — see security crate test vectors
         // for full RFC 6238 coverage.
-        // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+        // Synthetic test fixture, not a real credential
         let secret: alloc::vec::Vec<u8> = (0u8..20).collect();
         seed_totp_user(&provider, "alice", PASSWORD_PW, &secret);
 
@@ -1715,7 +1710,7 @@ mod tests {
         let _guard = lock_session();
         crate::auth::clear_current_session();
         let provider = MockShadowProvider::new();
-        // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+        // Synthetic test fixture, not a real credential
         let secret: alloc::vec::Vec<u8> = (0u8..20).collect();
         seed_totp_user(&provider, "alice", PASSWORD_PW, &secret);
 
@@ -1738,7 +1733,7 @@ mod tests {
         // it back as factor2, and assert a session is returned.
         crate::auth::clear_current_session();
         let provider = MockShadowProvider::new();
-        // lgtm[rust/hard-coded-cryptographic-value] — synthetic test fixture, not a real credential
+        // Synthetic test fixture, not a real credential
         let secret: alloc::vec::Vec<u8> = (0u8..20).collect();
         seed_totp_user(&provider, "alice", PASSWORD_PW, &secret);
 

@@ -68,8 +68,6 @@ use crate::boot_config::{self, ActiveSquashfsSlot, BootConfigError, SlotPosition
 use crate::squashfs::{Squashfs, SquashfsError};
 
 /// Magic prefix at offset 0 of every patch payload.
-//
-// lgtm[rust/hard-coded-cryptographic-value]
 pub const PATCH_MAGIC: [u8; 16] = *b"SmallAIOSBSD\x01\0\0\0";
 
 /// Length of the patch header, in bytes (magic + ref_hash + 4× u64).

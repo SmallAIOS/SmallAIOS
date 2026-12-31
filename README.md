@@ -126,6 +126,8 @@ The [CI pipeline](.github/workflows/ci.yml) runs on every push and PR:
 - Code coverage (Codecov)
 - Static analysis (SonarCloud)
 
+See [docs/code-quality.md](docs/code-quality.md) for how to handle a CodeQL alert.
+
 ## Formal Verification
 
 19 TLA+ models verify correctness of critical subsystems:

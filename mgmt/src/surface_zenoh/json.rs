@@ -63,7 +63,7 @@ pub const MAX_DEPTH: usize = 32;
 
 /// Sum type for decoded JSON values. The encoder accepts the same
 /// type, plus convenience constructors via the `From` impls below.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum JsonValue {
     /// JSON `null`.
     Null,
@@ -83,6 +83,22 @@ pub enum JsonValue {
     /// JSON object. Stored as a `BTreeMap` so encoded output is
     /// deterministic — important for tests and audit traces.
     Object(BTreeMap<String, JsonValue>),
+}
+
+/// Leaves out the text of strings: admin requests and responses carry
+/// passwords and bearer tokens in them. Object keys stay visible.
+impl fmt::Debug for JsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Self::Int(n) => f.debug_tuple("Int").field(n).finish(),
+            Self::UInt(n) => f.debug_tuple("UInt").field(n).finish(),
+            Self::String(s) => write!(f, "String(<redacted, {} bytes>)", s.len()),
+            Self::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Self::Object(map) => f.debug_tuple("Object").field(map).finish(),
+        }
+    }
 }
 
 impl JsonValue {
@@ -858,5 +874,24 @@ mod tests {
         for b in 0u8..=255u8 {
             let _ = decode(&[b]);
         }
+    }
+
+    #[test]
+    fn debug_output_hides_strings_at_every_depth() {
+        let value = obj(&[
+            ("user", JsonValue::string("hidden-value")),
+            (
+                "list",
+                JsonValue::Array(alloc::vec![
+                    JsonValue::string("hidden-value"),
+                    JsonValue::Int(7)
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            alloc::format!("{value:?}"),
+            "Object({\"list\": Array([String(<redacted, 12 bytes>), Int(7)]), \
+             \"user\": String(<redacted, 12 bytes>)})"
+        );
     }
 }
