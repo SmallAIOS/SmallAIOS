@@ -14,12 +14,14 @@
 > - The container serves **plain HTTP without login** on all interfaces. There is
 >   no TLS server and no mutual TLS. Put a proxy that ends TLS and checks clients
 >   in front of it.
-> - QUIC in the `net` crate uses stand-in cryptography and **gives no security**.
->   No program uses it.
-> - ML-KEM-768 and ML-DSA-65 are implemented but **not yet checked against
->   official test vectors**, and are below the CNSA 2.0 parameter sets
->   (ML-KEM-1024, ML-DSA-87). A migration plan, `pqc-cnsa2-migration-v1`, is being
->   written.
+> - QUIC, DDS security and TLS in the `ipc` crate have **no cryptography** and
+>   return an error. No program uses them.
+> - ML-KEM-768 and ML-DSA-65 **do not follow FIPS 203 and FIPS 204 yet**: they
+>   fail the NIST vectors and work only with themselves. The change
+>   `pqc-fips-conformance-v1` repairs this. They are also below the CNSA 2.0
+>   parameter sets (ML-KEM-1024, ML-DSA-87), which `pqc-cnsa2-migration-v1` plans.
+> - The role check of the kernel syscalls is **off**. Only the three calls for the
+>   role Root are refused, because no session can prove a role yet.
 > - No bare-metal kernel starts networking, tasks or the security subsystem yet.
 
 ### Status Values
@@ -102,8 +104,8 @@ enforced in the kernel syscalls only; the container does not use it.
 | AU-3 | Content of Audit Records | Partial | The records of feature `audit-export` are written. The format with task and capability IDs is library only | `mgmt/src/audit/`, `security/src/audit/entry.rs` |
 | AU-6 | Audit Record Review, Analysis, and Reporting | Partial | Feature `audit-export`: export to an immudb server. The Zenoh export and the security metrics are library only; `/metrics` returns fixed values | `container/src/audit_export_runtime/`, `container/src/handlers.rs` (`handle_metrics`), `security/src/audit/ipc_export.rs` |
 | AU-8 | Time Stamps | Partial | Records of feature `audit-export` carry the time of the host clock. The nanosecond monotonic format is library only | `mgmt/src/audit/`, `security/src/audit/entry.rs` |
-| AU-9 | Protection of Audit Information | Partial | Feature `audit-export`: SHA-3-256 hash chain, and verified writes to immudb. ML-DSA-65 signing of batches is library only | `mgmt/src/audit/chain.rs`, `audit-export/src/immudb/`, `security/src/audit/batch_signing.rs` |
-| AU-10 | Non-repudiation | Library only | A container for ML-DSA-65 signatures on batches exists, and the ring uses a signer that does nothing. No audit record is signed today | `security/src/audit/batch_signing.rs`, `mgmt/src/audit/checkpoint.rs` (`NoopSigner`) |
+| AU-9 | Protection of Audit Information | Partial | Feature `audit-export`: SHA-3-256 hash chain, and verified writes to immudb. No record is signed | `mgmt/src/audit/chain.rs`, `audit-export/src/immudb/`, `security/src/audit/batch_signing.rs` |
+| AU-10 | Non-repudiation | Planned | No signer exists. Signed checkpoints are off by default, and the setting that asks for them is refused. Audit batches cannot be marked as signed | `security/src/audit/batch_signing.rs`, `mgmt/src/audit/checkpoint.rs` (`NoopSigner`) |
 | AU-12 | Audit Record Generation | Partial | Feature `audit-export`: ring and exporter thread. The batch accumulator (256 entries or 1 s) is library only | `mgmt/src/audit/ring.rs`, `security/src/audit/accumulator.rs` |
 
 ### CA — Security Assessment and Authorization
@@ -214,9 +216,9 @@ enforced in the kernel syscalls only; the container does not use it.
 | Control | Title | Status | SmallAIOS Mechanism | Evidence |
 |---------|-------|--------|---------------------|----------|
 | SC-7 | Boundary Protection | Library only | Trust boundary definitions exist as a table. The container has no packet filter of its own; use the network rules of the host | `security/src/boundary/trust_boundaries.rs`, `net/src/firewall.rs` |
-| SC-8 | Transmission Confidentiality and Integrity | Partial | Works: outbound audit export over TLS 1.3 (feature `audit-export`). **Not protected:** all inbound traffic, which is plain HTTP. The QUIC code uses XOR stand-ins and must not be used | `tls-client/`, `container/src/server.rs`, `net/src/quic/tls.rs` |
+| SC-8 | Transmission Confidentiality and Integrity | Partial | Works: outbound audit export over TLS 1.3 (feature `audit-export`). **Not protected:** all inbound traffic, which is plain HTTP. The QUIC code has no cryptography and refuses to connect | `tls-client/`, `container/src/server.rs`, `net/src/quic/tls.rs` |
 | SC-12 | Cryptographic Key Establishment and Management | Partial | TLS session keys of the audit export are derived with HKDF. The key manager for generation, rotation and zeroization is library only | `tls-client/src/handshake/key_schedule.rs`, `security/src/crypto/key_manager.rs` |
-| SC-13 | Cryptographic Protection | Partial | All listed primitives are implemented. SHA-2, SHA-3-256, AES-256-GCM, X25519, ECDSA-P256 and others replay official vectors. ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS do not yet. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md` |
+| SC-13 | Cryptographic Protection | Partial | SHA-2, SHA-3-256, AES-256-GCM, X25519, ECDSA-P256 and others replay official vectors. Ed25519, SHAKE256 and RSA-PSS do not yet. ML-KEM-768 and ML-DSA-65 fail the NIST vectors and work only with themselves (`pqc-fips-conformance-v1`), and are below CNSA 2.0. Containers seed the random generator from the operating system. Nothing is FIPS validated | `security/src/crypto/`, `docs/crypto-validation.md`, `docs/crypto-inventory.md` |
 | SC-23 | Session Authenticity | Partial | Only the outbound audit export: the server is authenticated by certificate and pin, SmallAIOS by a bearer token. Inbound sessions are plain HTTP. No mutual TLS | `tls-client/`, `container/src/server.rs` |
 | SC-28 | Protection of Information at Rest | Planned | Model weights and configuration encryption at rest | — |
 
@@ -227,7 +229,7 @@ enforced in the kernel syscalls only; the container does not use it.
 | SI-2 | Flaw Remediation | Partial | `cargo-deny` and Dependabot find known flaws. The disclosure times are constants in a library, not a published policy | `deny.toml`, `security/src/compliance/vulnerability_disclosure.rs` |
 | SI-4 | System Monitoring | Library only | Monitoring code for denial rate, memory failures, latency and SYN floods exists. No program feeds or reads it | `security/src/monitoring/` |
 | SI-5 | Security Alerts, Advisories, and Directives | Library only | Alert thresholds and export formats exist. No program raises alerts | `security/src/monitoring/alerts.rs` |
-| SI-7 | Software, Firmware, and Information Integrity | Library only | The container loads models without a signature check. With feature `verified-boot` of `onnx-rt`, a model that ends with the signature marker is accepted **without checking the signature**. No kernel calls the boot integrity functions. No build is attested | `onnx-rt/src/model_verify.rs`, `kernel/src/boot_integrity.rs`, `security/src/supply_chain/attestation.rs` |
+| SI-7 | Software, Firmware, and Information Integrity | Library only | No build can check a model signature. A model that carries one is refused; a model without one is loaded and reported as "not verified". No kernel calls the boot integrity functions. No build is attested | `onnx-rt/src/model_verify.rs`, `kernel/src/boot_integrity.rs`, `security/src/supply_chain/attestation.rs` |
 | SI-10 | Information Input Validation | Partial | The HTTP, ONNX, TLS and certificate parsers check lengths, and an HTTP body is limited to 4 MiB. HTTP requests carry no capability tokens | `container/src/server.rs`, `onnx-rt/src/`, `tls-client/src/` |
 | SI-16 | Memory Protection | Partial | Rust memory safety. In the container, the memory protection of the host. The kernels do not load their own page tables at boot, and SMEP, SMAP, PAN, PXN and guard pages are not set up | `arch/x86_64/src/paging.rs` (library only) |
 
@@ -237,7 +239,7 @@ enforced in the kernel syscalls only; the container does not use it.
 |---------|-------|--------|---------------------|----------|
 | SR-2 | Supply Chain Risk Management Plan | Partial | Clean-room policy and dependency checks run in CI. Vendor assessment is a checklist in a library | `deny.toml`, `supply-chain/`, `security/src/supply_chain/` |
 | SR-3 | Supply Chain Controls and Processes | Partial | `cargo-deny` and `cargo-vet` run in CI, neither blocks a merge. SBOM and attestation are library only. Reproducible builds are not tested | `.github/workflows/ci.yml`, `security/src/supply_chain/` |
-| SR-4 | Provenance | Library only | An attestation format with an ML-DSA-65 signature exists. No release is signed | `security/src/supply_chain/attestation.rs` |
+| SR-4 | Provenance | Library only | A record format for the origin of a build exists. It cannot be signed yet. No release is signed | `security/src/supply_chain/attestation.rs` |
 | SR-11 | Component Authenticity | Library only | A vendor assessment checklist exists as data types | `security/src/supply_chain/vendor.rs` |
 
 ### PT — Personally Identifiable Information Processing and Transparency
@@ -288,16 +290,18 @@ enforced in the kernel syscalls only; the container does not use it.
 
 | ID | Control | Weakness | Remediation | Responsible | Target Date | Risk | Status |
 |----|---------|----------|-------------|-------------|-------------|------|--------|
-| 1 | SC-13 | ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS are implemented but not checked against official vectors; ML-KEM-768 and ML-DSA-65 are below CNSA 2.0 | Replay the NIST ACVP, NIST CAVP and RFC 8032 vectors; move to CNSA 2.0 parameter sets (plan `pqc-cnsa2-migration-v1` is being written) | Security Lead | Q3 2026 (missed) | High | In Progress |
+| 1 | SC-13 | ML-KEM-768 and ML-DSA-65 fail the NIST vectors and are below CNSA 2.0; Ed25519, SHAKE256 and RSA-PSS are not checked against official vectors in the repository | Repair the two and replay the NIST ACVP and RFC 8032 vectors (`pqc-fips-conformance-v1`); replay NIST CAVP for RSA-PSS; larger parameter sets (`pqc-cnsa2-migration-v1`) | Security Lead | Q3 2026 (missed) | High | In Progress |
 | 2 | SC-28 | No encryption at rest for model weights | Implement AES-256-GCM encryption for stored model files | Security Lead | Q4 2026 | Medium | Not Started |
 | 3 | CA-8 | No formal penetration testing completed | Execute pen test program per defined test categories | Security Lead | Q3 2026 | Medium | Not Started |
 | 4 | CP-4 | Quarterly recovery testing not yet executed | Execute first quarterly test cycle | Ops Lead | Q2 2026 | Low | Not Started |
 | 5 | SC-8, SC-23, IA-2, AC-14 | The container serves plain HTTP without login on all interfaces | Until a TLS server exists: a proxy that ends TLS and checks clients, and network rules. Then: TLS server and client authentication | Security Lead | To be set | High | Not Started |
-| 6 | SC-8 | QUIC key derivation, packet encryption and key update in `net` are XOR stand-ins | Connect the security crate or remove the code; do not use it before | Security Lead | To be set | High | Not Started |
-| 7 | SI-7 | `verify_model_data` accepts a model with a signature marker without checking the signature | Parse the signature block and verify it with trusted keys | Security Lead | To be set | High | Not Started |
+| 6 | SC-8 | QUIC key derivation, packet encryption and key update in `net` do not exist; the code refuses to connect | Connect the security crate or remove the code | Security Lead | To be set | Low | Not Started |
+| 7 | SI-7 | No build can check a model signature. `verify_model_data` refuses a model that carries one | Parse the signature block and verify it with trusted keys (`pqc-cnsa2-migration-v1`, phase 2) | Security Lead | To be set | High | Not Started |
 | 8 | IA-7 | The crypto self-test covers SHA-3-256 only and is never called at start-up | Add known-answer tests for every approved algorithm and call them at start-up | Security Lead | To be set | Medium | Not Started |
 | 9 | AC-3, AC-4, AC-6, SI-4, IR-4 | Access rules, monitoring and containment are libraries that no program calls | Connect them to the container and to the kernels | Security Lead | To be set | High | Not Started |
 | 10 | CM-8, SR-3, SR-4 | Releases have no SBOM and no signed attestation | Generate and sign both in the release job | Security Lead | To be set | Medium | Not Started |
+| 11 | AC-3, AC-6 | The role check of the kernel syscalls is off in every image. Only Root calls are refused | Install the session table in the kernel and switch the check on | Security Lead | To be set | High | Not Started |
+| 12 | SC-23 | The start values of TCP connections and DHCP requests in `net` can be guessed (library only) | Take them from the seeded random generator | Security Lead | To be set | Medium | Not Started |
 
 **Review cadence:** Quarterly (minimum), at each CCB meeting.
 

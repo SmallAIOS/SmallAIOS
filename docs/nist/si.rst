@@ -15,9 +15,8 @@ System and Information Integrity (SI)
    :implements: security/src/crypto/verify.rs, kernel/src/boot_integrity.rs
 
    The kernel library can check an Ed25519 boot signature, but no kernel calls
-   it. The container loads models without a signature check. With the
-   ``verified-boot`` feature of ``onnx-rt``, a model that ends with the signature
-   marker is accepted without checking the signature. No dynamic code loading or
+   it. No build can check a model signature: a model that carries one is refused,
+   and a model without one is loaded and reported as "not verified". No dynamic code loading or
    JIT is supported on the CPU path.
 
 .. nist_control:: SI-6

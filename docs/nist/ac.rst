@@ -41,8 +41,8 @@ Access Control (AC)
    :implements: container/src/server.rs
 
    Remote access to the container is plain HTTP without login. Use a proxy that
-   ends TLS and checks clients. The QUIC code in ``net/src/quic/`` is not secure
-   and no program uses it.
+   ends TLS and checks clients. The QUIC code in ``net/src/quic/`` has no
+   cryptography and refuses to connect.
 
 .. nist_control:: AC-25
    :title: Reference Monitor

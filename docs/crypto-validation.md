@@ -1,8 +1,7 @@
 # Crypto Validation Strategy
 
 **Status:** Active policy (decision record, 2026-07)
-**Spec:** `openspec/specs/crypto-validation-policy/` (delta in
-`openspec/changes/crypto-validation-strategy-v1/` until archived)
+**Spec:** `openspec/specs/crypto-validation-policy/`
 
 SmallAIOS implements all cryptography as clean-room `#![no_std]` Rust in
 the Layer-0 `security` crate. This document records the policy that makes
@@ -27,7 +26,8 @@ library (wolfSSL/wolfCrypt was the concrete candidate evaluated in
    mbedTLS, libsodium, and their binding crates are banned workspace-wide,
    at every layer. This is enforced mechanically: `deny.toml` carries
    `[bans]` entries for the known binding crates, so the Supply Chain
-   Security CI gate fails any PR that introduces one. The ban list is a
+   Security CI gate fails any PR that introduces one. The list also names newer bindings such as
+   `aws-lc-rs`. It is a
    tripwire, not an exhaustive definition — the rule covers any C/C++
    cryptographic implementation, and review covers names the list misses.
 3. **The FIPS question stays answered.** The trade study below is the
@@ -89,17 +89,21 @@ vectors.
 | AES-256-GCM | `src/crypto/aes_gcm.rs` | FIPS 197 §C.3 + SP 800-38D | 3 | ✅ FIPS/NIST |
 | Ed25519 | `src/crypto/ed25519.rs` | roundtrip + self-consistency only | 0 | ⚠️ **gap** |
 | X25519 | `src/crypto/x25519.rs` | RFC 7748 | 2 | ✅ RFC |
-| ML-KEM-768 | `src/crypto/ml_kem.rs` | roundtrip + algebraic checks only | 0 | ⚠️ **gap** |
-| ML-DSA-65 | `src/crypto/ml_dsa.rs` | roundtrip + encode/decode only | 0 | ⚠️ **gap** |
+| ML-KEM-768 | `src/crypto/ml_kem.rs` | roundtrip + algebraic checks only; **fails the NIST vectors** | 0 | ❌ **wrong** |
+| ML-DSA-65 | `src/crypto/ml_dsa.rs` | roundtrip + encode/decode only; **fails the NIST vectors** | 0 | ❌ **wrong** |
 | ECDSA-P256 | `src/crypto/ecdsa_p256.rs` | Wycheproof C2SP (113 key groups) | 484 | ✅ Wycheproof |
 | RSA-PSS | `src/crypto/rsa_pss.rs` | generated with LibreSSL, not official | 40 | ⚠️ **gap** |
 
 ### Known gaps and remediation
 
 Four primitives predate this policy and have no official known-answer
-vectors pinned — only roundtrip/self-consistency tests, which catch
-implementation regressions but not interop divergence. Each has a
-well-defined upstream corpus and is closable independently:
+vectors in the repository, only roundtrip and self-consistency tests. Such
+tests do not find a wrong algorithm, and that is what happened: a run of the
+NIST ACVP vectors in 2026-12 showed that **ML-KEM-768 and ML-DSA-65 give a
+wrong result for every vector** for key generation, encapsulation and signing,
+and refuse every valid NIST signature. They work only with themselves. The
+same run found no error in Ed25519 and SHAKE256. The change
+`pqc-fips-conformance-v1` repairs the two and adds the vectors for all four:
 
 - **SHAKE256** — pin NIST CAVSP XOF output vectors (SHA-3-256 already
   replays FIPS 202 KATs; only the XOF squeeze path is uncovered).
@@ -113,17 +117,18 @@ local LibreSSL instead. They compare with another implementation, but not with a
 official corpus. To close it, replay the CAVP or Wycheproof cases.
 
 ML-KEM-768 and ML-DSA-65 are also below the CNSA 2.0 parameter sets
-(ML-KEM-1024 and ML-DSA-87). A plan for the vectors and the larger
-parameter sets, `pqc-cnsa2-migration-v1`, is being written.
+(ML-KEM-1024 and ML-DSA-87). The change `pqc-cnsa2-migration-v1` plans the
+larger ones.
 
-QUIC in `net/src/quic/` does not use these primitives. Its key derivation,
-packet encryption and transcript hash are XOR stand-ins and give no security.
+QUIC in `net/src/quic/` does not use these primitives. It has no cryptography
+and returns an error. [crypto-inventory.md](crypto-inventory.md) lists where
+each primitive is used.
 
-These are tracked as follow-on work; this policy applies in full to all
+This policy applies in full to all
 *new* primitives from the ECDSA-P256 change forward, and the gaps
 above must be closed rather than grandfathered. They do not block this
-change (which establishes the policy and enforcement), but each should
-become a small `security-*-kat-v1` change.
+change (which establishes the policy and enforcement), but each needs
+a change that closes it.
 
 ## If FIPS or Common Criteria becomes a hard requirement
 

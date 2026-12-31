@@ -58,13 +58,15 @@ What we have right now, on `origin/develop`:
   <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
 - **PQC stack:** ML-KEM-768 + ML-DSA-65 hybrid mode is the default feature of
-  the `security` crate, but only the outbound TLS client can use ML-KEM-768,
-  and QUIC in `net` uses stand-in cryptography. No NIST
-  KAT gate yet, no differential fuzz vs `pqcrypto-{kyber,dilithium}` —
+  the `security` crate. Both fail the NIST vectors and work only with
+  themselves; `pqc-fips-conformance-v1` repairs them and adds the vectors to
+  CI. Only the outbound TLS client can use ML-KEM-768, and QUIC in `net` has no
+  cryptography and refuses to connect. No differential fuzz vs `pqcrypto-{kyber,dilithium}` —
   also tracked under `formal-proving-and-redteam-v1` Phase 2.
 - **22 active OpenSpec changes:** see Proposal Inventory below.
   Notable: `unikernel-orin-bringup-v1` (in flight), `embedded-overlay-v1`
-  Phase 5 landed PR #185 (ML-DSA-65 signature integrity on model loads),
+  Phase 5 landed PR #185 (library code for ML-DSA-65 signatures on models; no
+  program calls it),
   `formal-proving-and-redteam-v1` umbrella drafted but un-started.
 
 ## Vision
@@ -155,7 +157,7 @@ here — they ride on their own cadence.
 | Name | Tier | Progress | Roadmap role |
 |---|---|---|---|
 | `unikernel-orin-bringup-v1` | 0 | In progress | **Critical-path.** Phase 2 gates almost everything ARM; its serial blocker was resolved on 2026-12-27 |
-| `embedded-overlay-v1` | 0 | Done, archived 2026-05-10 | Provides ML-DSA-65 model integrity policy that `boot-root-of-trust-v1` extends to the kernel binary |
+| `embedded-overlay-v1` | 0 | Done, archived 2026-05-10 | Library only. Provides the ML-DSA-65 model integrity policy that `boot-root-of-trust-v1` extends to the kernel binary |
 | `embedded-filesystem-v1` | 0 | Done, archived 2026-05-10 | A/B boot infrastructure that `remote-update-v1` and `boot-root-of-trust-v1` chain through |
 | `embedded-flash-fs-v1` | 0 | In progress | Raw-flash littlefs for MCU/FPGA targets; `cheri-capability-v1` and `fpga-*` reach further into that surface |
 | `formal-proving-and-redteam-v1` | 4 | 0/119 | **Foundation for the DAL A claim map.** Phase 1 Lean-in-CI must land before any of the new tier-0/1 proposals can claim formal evidence |
@@ -287,8 +289,8 @@ in this table.
 
 | Certification claim | Evidence proposal(s) | Status today | DO-178C objective |
 |---|---|---|---|
-| **Kernel binary integrity at boot** | `boot-root-of-trust-v1` (TPM2 PCR extend + ML-DSA-65 self-hash). Existing `verified-boot` Cargo feature covers post-load self-check; this extends the chain to firmware-side measurement. | Software-side hash only | A-3.5 (executable object code conforms to source) |
-| **Model artifact integrity at load** | `embedded-overlay-v1` Phase 5 (landed, PR #185 — ML-DSA-65 over model upload) | **Done** | A-3.5 |
+| **Kernel binary integrity at boot** | `boot-root-of-trust-v1` (TPM2 PCR extend + ML-DSA-65 self-hash). The Cargo feature `verified-boot` has functions for a self-check that no kernel calls; this extends the chain to firmware-side measurement. | None: the functions are library only | A-3.5 (executable object code conforms to source) |
+| **Model artifact integrity at load** | `embedded-overlay-v1` Phase 5 (landed, PR #185 — ML-DSA-65 over model upload) | Library only: no program checks a model signature, and ML-DSA-65 fails the NIST vectors until `pqc-fips-conformance-v1` | A-3.5 |
 | **Memory-safety bounds checking** | `aarch64-mte-pac-hardening-v1` (synchronous MTE on heap allocs, PAC on return addresses), `cheri-capability-v1` (research-grade pointer-capability bounds — Morello only) | Rust type system + miri only | A-3.6 (verification of executable code) |
 | **Transient-execution side-channel mitigation** | `spec-exec-mitigations-v1` (Spectre v1 LFENCE/CSDB, Spectre v2 retpolines, KPTI on x86, BHB clear on ARM) | None | A-3.7 (test coverage of high-level requirements) |
 | **Memory ECC fault detection** | `ecc-scrubbing-v1` (LPDDR5 ECC scrubber driver + uncorrectable-error → safe-state transition) | None | A-3.7 + A-3.10 (executable code complete and correct) |

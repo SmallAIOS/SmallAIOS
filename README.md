@@ -56,17 +56,22 @@ SmallAIOS is a prototype. Before you deploy it, know what is **not** protected t
 
 - **The container serves plain HTTP** on all interfaces, without TLS and without login.
   Put a proxy that ends TLS and checks clients in front of it.
-- **QUIC and HTTP/3 are not secure.** Key derivation, packet encryption and the transcript hash in
-  `net/src/quic/` are XOR stand-ins. No program uses this code; do not use it to protect data.
-- **ML-KEM-768 and ML-DSA-65 have not been checked against official test vectors yet**, and they are
-  below the parameter sets of CNSA 2.0 (ML-KEM-1024, ML-DSA-87). A plan to close both gaps,
-  `pqc-cnsa2-migration-v1`, is being written.
-- **Model signatures are not checked** when the container loads a model.
+- **QUIC and HTTP/3 have no cryptography.** The code in `net/src/quic/` handles the framing only and
+  refuses every connection. The same holds for DDS security and for TLS in `ipc`: they return an error.
+- **ML-KEM-768 and ML-DSA-65 do not follow their standards yet** (FIPS 203 and FIPS 204). They fail the
+  test vectors of NIST and work only with themselves. The change `pqc-fips-conformance-v1` repairs this.
+  They are also below the parameter sets of CNSA 2.0 (ML-KEM-1024, ML-DSA-87); the change
+  `pqc-cnsa2-migration-v1` plans the larger ones.
+- **No model is verified.** The container cannot check a model signature. It refuses a model that carries
+  one, loads a model without one, and reports it as "not verified" in the log and under `/v1/models`.
+
+Code that is not finished returns an error instead of a false "yes" (change `security-honest-refusal-v1`).
 
 What works: with the build feature `audit-export`, the container sends its audit log to an immudb server
 over TLS 1.3 (see [docs/tls-client.md](docs/tls-client.md)). The control-by-control status is in the
 [System Security Plan](docs/security/nist-800-53-ssp.md), the state of each cryptographic primitive in
-[docs/crypto-validation.md](docs/crypto-validation.md).
+[docs/crypto-validation.md](docs/crypto-validation.md), and every use of cryptography in
+[docs/crypto-inventory.md](docs/crypto-inventory.md).
 
 ## Architecture
 
@@ -86,7 +91,7 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-security` | SHA-3, AES-256-GCM, post-quantum and classical cryptography, capabilities, audit records, compliance data | works in part: used by the TLS client and audit export |
 | `smallaios-onnx-rt` | ONNX runtime: protobuf parser, <!--count:onnx-operators-->136<!--/count--> operators, language model code (tokenizer, sampling, Granite) | works |
 | `smallaios-ipc` | Publish/subscribe and dataflow runner in the style of Zenoh | library only: the container can start the runner, but it has no network transport |
-| `smallaios-net` | IPv4/IPv6, TCP/UDP, HTTP/2; QUIC and HTTP/3 framing with stand-in cryptography (**not secure**) | library only, except HTTP/2 for audit export |
+| `smallaios-net` | IPv4/IPv6, TCP/UDP, HTTP/2; QUIC and HTTP/3 framing without cryptography (refuses to connect) | library only, except HTTP/2 for audit export |
 | `smallaios-posix` | Small POSIX compatibility layer | library only |
 | `smallaios-fs` | GPT, squashfs, F2FS, overlay and raw-flash file systems | library only |
 | `smallaios-auth` | Password file, roles and login | works in part: used by audit export |

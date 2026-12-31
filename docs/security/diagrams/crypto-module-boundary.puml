@@ -21,8 +21,8 @@ frame "Crypto Module Boundary (crate smallaios-security)" as cmb #LightCyan {
     component "ECDSA-P256\nRSA-PSS (*)\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
     component "X25519\nEd25519 (*)\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
 
-    component "ML-KEM-768 (*)\n(FIPS 203)\nbelow CNSA 2.0" as kem #LightGreen
-    component "ML-DSA-65 (*)\n(FIPS 204)\nbelow CNSA 2.0" as dsa #LightYellow
+    component "ML-KEM-768\n(FIPS 203 is the goal,\nfails the NIST vectors)\nbelow CNSA 2.0" as kem #MistyRose
+    component "ML-DSA-65\n(FIPS 204 is the goal,\nfails the NIST vectors)\nbelow CNSA 2.0" as dsa #MistyRose
     component "SHAKE256 (*) and CSPRNG\n(FIPS 202)" as rng #LightGreen
 
     component "Key Manager\n(SC-12)" as km #LightYellow
@@ -35,13 +35,13 @@ rectangle "TLS 1.3 client\n(crate tls-client,\ncontainer feature audit-export)" 
 rectangle "Audit hash chain\n(crate mgmt,\ncontainer feature audit-export)" as chain
 rectangle "Management console login\n(crate auth,\ncontainer feature audit-export)" as login
 rectangle "Signed images and updates\n(crate fs, no program\nuses it yet)" as fs
-rectangle "QUIC in crate net\n(XOR stand-ins, does NOT\nuse this module)" as quic #MistyRose
+rectangle "QUIC in crate net\n(no cryptography,\nrefuses to connect)" as quic #MistyRose
 
 tls --> aes : "records"
 tls --> sha2 : "key schedule"
 tls --> ecdsa : "certificates"
 tls --> rfc : "key exchange,\ncertificates"
-tls --> kem : "only with\nrequire_pqc = true"
+tls --> kem : "only with\nrequire_pqc = true\nand our test server"
 tls --> ct
 tls --> rng : "random\nnumbers"
 chain --> sha3 : "record hash"

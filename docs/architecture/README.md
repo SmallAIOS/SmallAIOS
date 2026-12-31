@@ -20,7 +20,7 @@ What is only planned is named in the legends and not drawn as if it ran.
 | **Process, Orin (not merged)** | `orin-path.puml` | Granite on the bare Jetson Orin, in progress |
 | **Physical** | `physical-view.puml` | Machines, images and connections |
 | **Development** | `development-view.puml` | Branches, CI jobs by effect (required, runs, advisory), releases |
-| **Scenarios** | `scenarios.puml` | Container start to first inference (works), QUIC handshake (library only, stand-in crypto), kernel tensor pool (library only) |
+| **Scenarios** | `scenarios.puml` | Container start to first inference (works), QUIC handshake (unit tests only; the product build refuses it), kernel tensor pool (library only) |
 
 ## Framework
 

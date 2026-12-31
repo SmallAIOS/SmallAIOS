@@ -2,7 +2,7 @@
 
 `tls-client` is SmallAIOS's clean-room TLS 1.3 client: `#![no_std]`
 core, zero C dependencies. Most primitives replay official
-vectors; ML-KEM-768 and Ed25519 do not yet (see
+vectors; Ed25519 and RSA-PSS do not yet, and ML-KEM-768 fails them (see
 `docs/crypto-validation.md`). The audit
 exporter uses it for the immudb connection; this guide covers the
 operator-facing knobs. Design decisions live in
@@ -14,7 +14,7 @@ operator-facing knobs. Design decisions live in
 |---|---|
 | TLS 1.3 only | TLS 1.2 and below, anywhere in the handshake |
 | `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` | `TLS_AES_128_GCM_SHA256` (design D2) |
-| X25519, hybrid X25519+ML-KEM-768 key exchange | Other groups, HelloRetryRequest |
+| X25519; hybrid X25519+ML-KEM-768 with our own test server only (see `require_pqc`) | Other groups, HelloRetryRequest |
 | Ed25519, ECDSA-P256, RSA-PSS certificate signatures | RSA PKCS#1 v1.5, SHA-1-signed certs |
 | X.509 v3 with SAN | v1/v2 certs, missing SAN on the leaf |
 
@@ -94,10 +94,12 @@ server_pubkey_fingerprint = "<64 hex chars — SHA-256 of anchor DER>"
 trust_store_path = "/data/audit_export/anchors.pem"
 ```
 
+- **Leave `require_pqc` off today.** Our ML-KEM-768 does not follow
+  FIPS 203 yet, so a hybrid handshake with any other TLS server fails.
+  The change `pqc-fips-conformance-v1` repairs this.
 - `require_pqc = true` offers hybrid X25519+ML-KEM-768 **first**
   and hard-fails (`PqcDowngrade`) if the server picks a classical
-  group. Leave it off unless the endpoint (or its TLS-terminating
-  proxy) actually supports the hybrid draft — with it on, a
+  group. With it on, a
   classical-only server is unreachable by design.
 - Certificate validity is checked against the system clock. A
   clock reading before 2026 is treated as *unsynced*: the
