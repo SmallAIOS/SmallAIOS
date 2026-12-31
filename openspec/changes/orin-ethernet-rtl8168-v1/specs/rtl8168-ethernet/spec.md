@@ -24,7 +24,7 @@ The driver SHALL bring the chip to a known state itself, by masking its interrup
 
 #### Scenario: Chip used by firmware before
 - **WHEN** firmware has sent and received through the chip before the kernel started
-- **THEN** after start-up the chip uses only the memory the driver gave it
+- **THEN** the driver stops and resets the chip before the chip is allowed to write to memory again, and after start-up the chip uses only the memory the driver gave it
 
 #### Scenario: Reset does not complete
 - **WHEN** the chip does not finish its reset within the time limit
@@ -64,11 +64,15 @@ The driver SHALL have no operation that writes the chip's EEPROM, eFuse, flash o
 - **THEN** the chip model rejects it and the test fails
 
 ### Requirement: No vendor firmware
-The driver SHALL work without loading any firmware or patch file into the chip or its PHY, and SHALL contain no code to load one.
+The driver SHALL work without loading any firmware or patch into the chip or its PHY, SHALL contain no code to load one, and SHALL contain no patch in the form of tables taken from a vendor driver. It SHALL report whether the PHY already carries a patch that something else loaded.
 
 #### Scenario: Start without a patch
 - **WHEN** the driver starts on a supported chip
 - **THEN** it brings the link up using only register settings that are in its source with their origin noted
+
+#### Scenario: Patch left by Linux or the firmware
+- **WHEN** the PHY reports a patch version at start-up
+- **THEN** the driver prints that a patch is present and its version word, and works as it would without one
 
 #### Scenario: Lower speed without a patch
 - **WHEN** the link negotiates below 1000 Mb/s

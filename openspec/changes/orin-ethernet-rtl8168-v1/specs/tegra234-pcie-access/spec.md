@@ -5,10 +5,14 @@ Defines how the kernel reaches a device behind a Tegra234 PCIe root port on a bo
 ## ADDED Requirements
 
 ### Requirement: Port state known before its registers are read
-After leaving UEFI, the kernel SHALL NOT read or write any register of a PCIe root port, or anything behind it, until the power controller has answered that the port's power domain is on and its clock is running. A missing, late or negative answer SHALL be treated as "port off".
+The kernel SHALL NOT read or write any register of a PCIe root port, or anything behind it, until a party that knows has said the port is running. Before leaving UEFI that party is the firmware: the port is read only if the firmware lists the device behind it. After leaving UEFI it is the power controller: the port is read only if it has answered that the port's power domain is on and its clock is running. A missing, late or negative answer SHALL be treated as "port off".
+
+#### Scenario: Firmware did not start the port
+- **WHEN** before leaving UEFI the firmware lists no device behind the port
+- **THEN** no register of the port or of anything behind it is read before the handover, and the kernel prints that the firmware did not start the port
 
 #### Scenario: Port switched off by the firmware
-- **WHEN** the power controller reports the power domain off or the clock stopped
+- **WHEN** after leaving UEFI the power controller reports the power domain off or the clock stopped
 - **THEN** no port, configuration-space or device register is accessed, and the kernel prints that the port is off and which answer said so
 
 #### Scenario: Power controller silent
@@ -18,6 +22,21 @@ After leaving UEFI, the kernel SHALL NOT read or write any register of a PCIe ro
 #### Scenario: Port alive
 - **WHEN** the power controller reports power on and clock running
 - **THEN** the kernel goes on to the mapping checks
+
+### Requirement: A fault on a first read is reported, not fatal
+The answers above cannot rule out a port held in reset. The first read of each block of a port SHALL therefore be made so that a fault taken on it, or an abort left pending by it, is detected, reported with the name of the block, and treated as "port off". The value of such a read SHALL NOT be used.
+
+#### Scenario: Read faults
+- **WHEN** the first read of a block raises a fault
+- **THEN** the kernel prints which block did not answer, makes no further access to the port, and goes on without networking
+
+#### Scenario: Abort left pending
+- **WHEN** the CPU reports a pending abort after the first read of a block
+- **THEN** the value read is discarded and the port is treated as off
+
+#### Scenario: Read answers
+- **WHEN** the first read of a block returns with no fault and nothing pending
+- **THEN** the value is used and later reads of that block are made normally
 
 ### Requirement: Addresses checked and announced before use
 Before its first access to each block of a port (control, configuration space, device memory window), the kernel SHALL confirm that the block is mapped at its own address as device memory, and SHALL print a line naming the access before making it.
@@ -54,14 +73,22 @@ The kernel SHALL use the device behind the port only if its vendor, device and c
 
 #### Scenario: Link not active
 - **WHEN** the port reports that its link is not active
-- **THEN** no device register is accessed
+- **THEN** neither the device's configuration space nor its registers are accessed
+
+#### Scenario: Device memory access switched off
+- **WHEN** the device's command register shows memory access off
+- **THEN** the device's own registers are not read until the kernel has switched memory access on
 
 ### Requirement: Minimal writes to configuration space
-With a port that the firmware left configured, the kernel SHALL write nothing to configuration space except the device's command register, to enable memory access and bus mastering and to disable the legacy interrupt. It SHALL NOT size or move memory regions, change power states, or access vital product data.
+With a port that the firmware left configured, the kernel SHALL write nothing to configuration space except the device's command register: first to enable memory access and disable the legacy interrupt with bus mastering off, and to enable bus mastering only after the driver has reset the device and given it the driver's own memory. It SHALL NOT size or move memory regions, change power states, or access vital product data.
 
 #### Scenario: Start of the driver
 - **WHEN** the driver is started on a device that passed identification
-- **THEN** the only configuration-space write is to the device's command register
+- **THEN** the only configuration-space writes are to the device's command register
+
+#### Scenario: Device left running by the firmware
+- **WHEN** the firmware left the device with its receiver enabled and with ring addresses of its own
+- **THEN** bus mastering is off from the kernel's first write until the driver's reset has completed and the driver's ring addresses are in place, so the device writes to none of the firmware's old memory
 
 #### Scenario: Driver not started
 - **WHEN** identification fails
@@ -83,7 +110,7 @@ A probe build SHALL exist that prints, before and after leaving UEFI, the state 
 
 #### Scenario: Probe run
 - **WHEN** the probe image boots on the board
-- **THEN** it prints whether an ACPI table is installed, the mapping of each block, the IDs, link state, memory regions and capabilities of port and device, the chip version, and the SMMU's mode, and then the power controller's answers after the handover
+- **THEN** it prints whether an ACPI table is installed, whether the firmware lists the device, the mapping of each block, the IDs, link state, memory regions and capabilities of port and device, the chip version, and the SMMU's mode, and then the power controller's answers after the handover and whether the device was left running
 
 #### Scenario: Probe on a dead port
 - **WHEN** the power controller reports the port off after the handover
@@ -94,8 +121,12 @@ A probe build SHALL exist that prints, before and after leaving UEFI, the state 
 - **THEN** it prints only whether an address is set, never the address
 
 ### Requirement: Nothing in this path outlives a power cycle
-No step of reaching the device SHALL write to storage on the board: no firmware variable, no boot configuration, no fuse. Any arrangement made to keep a port alive across the handover SHALL exist in memory only.
+No step of reaching the device SHALL write to storage on the board: no firmware variable, no boot configuration, no fuse. Any arrangement made to keep a port alive across the handover SHALL exist in memory only, SHALL be built in only behind its own feature, and SHALL be announced in the boot log.
 
 #### Scenario: Power cycle after a run
 - **WHEN** the board is switched off and booted into its own Linux
 - **THEN** it behaves as before the run, with no setting changed
+
+#### Scenario: Keep-alive arrangement in use
+- **WHEN** an image built with the keep-alive feature boots
+- **THEN** the boot log says so before the handover, and an image built without the feature makes no such arrangement
