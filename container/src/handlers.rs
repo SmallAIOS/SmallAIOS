@@ -328,8 +328,8 @@ fn model_json(info: &ModelInfo, with_path: bool) -> String {
     .serialize()
 }
 
-/// GET /v1/models — list the models of the model directory, also those that
-/// were refused or failed to load.
+/// GET /v1/models — list the models that the scan accepted, also those that
+/// were refused or failed to load after it.
 pub fn handle_list_models(manager: &ModelManager) -> HttpResponse {
     let entries: Vec<String> = manager
         .list_models()

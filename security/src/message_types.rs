@@ -569,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_hash_has_proof_hash() {
+    fn any_hash_but_zero_counts() {
         let mut hash = UNVERIFIED_HASH;
         hash[0] = 0xAB;
         let mt = VerifiedMessageType {
