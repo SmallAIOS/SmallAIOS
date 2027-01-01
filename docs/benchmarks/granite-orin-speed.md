@@ -6,7 +6,7 @@
 
 Each visit gets a section: what was run, what the log shows, and whether the
 visit's rules were met. Power is given only as "measured", "rated" or
-"calculated". No visit so far has measured any.
+"calculated". V2 is the first visit that measured any, at the module's input.
 
 ## V1, stage T0: read first (2027-01-01)
 
@@ -149,3 +149,182 @@ is the power controller's own choice.
 - **The other cores.** Only the register of the working core was read.
 - **Which client number the memory request needs,** and whether a floor holds.
 - **Whether the strap would be taken, and would take effect.**
+
+## V2, stage T1: the module's power sensor (2027-01-01)
+
+**Task:** 9.5. Two attended cold starts, both with `t1` in `\gpu\stage.txt`:
+boot A with step 10 (the model answers), boot B with step 9 and case 2 (the
+minute of steady launches).
+**Software:** SmallAIOS at `ad645aa`, built with
+`just build-kernel-uefi-rates-llm`, image SHA-256
+`6c9e9c86e1ae880757e71b8f32fc03ff9935bdbf01ab6cdb169774baa0e5a1a8`. Both are
+from the visit's sheet: the logs carry neither.
+**Serial logs**, not in the repository, the source of every figure below:
+
+| Boot | Log | SHA-256 |
+|---|---|---|
+| A | `2027-01-01-v2a-t1.log` | `851121730edbbca20081fadab7ec72b79f450a59a373df72b7f0bbbc75d12469` |
+| B | `2027-01-01-v2b-t1-minute.log` | `7725e7b2095d1e92cd9f67838fc6ecb2dfd3eff19ac22aa1711797e7578a39f7` |
+
+**In short.** The sensor works on the bare board, and every result was right.
+**V2 has not passed**, because boot B left the plan's limits table:
+
+- Boot A met every rule. The module drew 10.60 W at most while the GPU worked.
+- In boot B's minute it drew 10.79 W in the mean and **13.29 W, 2.632 A** at
+  most. The plan's limits are 12 W and 2.4 A in one look. Seven of the looks on
+  serial lie above both.
+- That is just over half of what the module takes (25 W on average, 5 A). No
+  product was wrong, nothing got hot, and no rate was raised by us.
+- The limits are ours. Whether they stay is a question to the owner: point 23 in
+  the change's design.md. Until it is answered no stage that raises a rate runs.
+
+### Did the visit pass?
+
+Each rule of the visit's sheet, judged from the logs:
+
+| Rule | In the logs | Met |
+|---|---|---|
+| Both: `VDD_IN is looked at from now on` came | once in each | yes |
+| Both: no line of the sheet's table but `no look came in time` | A: none. B: `outside the limits table, power at the module's input: 5.040 V, 2.616 A, 13.184 W; 39.3 C` | A yes, **B no** |
+| Both: no look failed | A: 0 of 25 and 0 of 263. B: 0 of 25 up to the CPU's answer; for the minute this kernel prints no count | A yes; B as far as the log shows |
+| Both: `no look came in time` never appeared | in neither log | yes |
+| A: at least four looks a second between the two `power:` lines | 263 looks in 52 to 54 s, so 4.9 to 5.1 a second. The longest gap is 225 ms, below the 250 ms that would be noted | yes |
+| B: four looks a second in the minute | cannot be judged, as the sheet says; only that no gap reached 500 ms | unproven |
+| A: the seven tokens, and 7400 of 7400 with the CPU's bits | `GPU answer tokens: [791, 6864, 315, 9822, 374, 12366, 13]`; `7400 of 7400, all within the bound, 7400 with the CPU's bits` | yes |
+| B: the matrix product is right, all the same N | `THE MATRIX PRODUCT IS RIGHT: 120041 of 120041, bits equal in 120041 of 120041` | yes |
+| Both: every reading within 12 W, 2.4 A, 4.75 V and 70 °C | A: yes, 10.597 W, 2.096 A, 5.048 V and 39.4 °C at the worst. B: **13.286 W and 2.632 A**; 5.040 V and 41.1 °C are within | A yes, **B no** |
+| Both: `DONE` came | in both | yes |
+
+Two more points on task 9.5, which asks for more than the sheet:
+
+- **The minute lasted 46.2 s, not 60 s.** It ends after 120,000 launches, as on
+  2026-12-30 (48.0 s). The chip was still getting slowly warmer.
+- So `t1` is not entered as recorded in the kernel (`RECORDED`), and 9.5 stays
+  open.
+
+Both starts were cold (`Boot-mode : Coldboot`). No heartbeat is missing in either
+log, with at most 1090 ms between two, and the fan turned at 6,208 rpm or more.
+How long the board was without power before each start is not in the logs.
+
+### The sensor and its bus
+
+The same in both boots, except for the readings:
+
+| Question | Answer |
+|---|---|
+| Pins of the bus | 0x1460 and 0x460, both set for the bus, as at V1 |
+| Clock 49: state before | not asked on by this side |
+| Clock 49, on | done |
+| Clock 49, rate | **136000000 Hz** |
+| The bus | **100000 Hz**; the clock's rate was not changed |
+| Reset 29, put on and taken off | done |
+| Configuration | 0x7127, as after power on: three channels, measured without pause, no averaging |
+| Critical and warning limit of `VDD_IN` | 0x7ff8 and 0x7ff8: **no alarm is set in the sensor** |
+| Resets of the bus controller after a failed message | 0 up to the last `power:` line of each boot |
+
+The first reading of all three channels, taken once at the start, before the model
+was read:
+
+| Channel | Boot A | Boot B |
+|---|---|---|
+| `VDD_IN`, the whole module | 5.064 V, 1.352 A, 6.846 W | 5.064 V, 1.360 A, 6.887 W |
+| `VDD_CPU_GPU_CV` | 5.056 V, 0.408 A, 2.062 W | 5.056 V, 0.416 A, 2.103 W |
+| `VDD_SOC` | 5.056 V, 0.600 A, 3.033 W | 5.056 V, 0.608 A, 3.074 W |
+
+Channels 2 and 3 are not read again. So which part draws the power in the
+minute is not known.
+
+### Power at the module's input
+
+All measured, at `VDD_IN`. Mean and lowest are of the lines that serial tells once
+a second. "Highest" is that of all looks where a `power:` line gives it, marked
+with a star, and otherwise of the lines told.
+
+| Load | Boot | Lines | Mean | Lowest | Highest |
+|---|---|---|---|---|---|
+| Idle: the 20 s before the GPU is switched on | A | 20 | 6.55 W | 6.44 W | 6.93 W, 1.368 A |
+| The same | B | 20 | 6.58 W | 6.52 W | 6.64 W, 1.312 A |
+| The CPU's answer, with loading the model | A | 4 | 7.72 W | 7.40 W | 8.251 W, 1.632 A * |
+| The same | B | 4 | 7.91 W | 7.64 W | 8.332 W, 1.648 A * |
+| The GPU's answer | A | 5 | 9.49 W | 8.86 W | 9.89 W, 1.960 A |
+| From the CPU's answer to the end of the second pass, all looks | A | | | | 10.597 W, 2.096 A * |
+| **The minute of steady launches** | B | 46 | **10.79 W**, 2.137 A | 9.77 W | **13.286 W, 2.632 A** |
+| The watch: GPU on, no work | A | 118 | 7.88 W | 7.81 W | 8.13 W |
+| The same | B | 118 | 7.90 W | 7.81 W | 8.01 W |
+
+Beside Linux on the same board (15W mode, llama.cpp, 2 or 3 looks in each of 5
+runs): 1.0 A idle, 1.59 A and 8.04 W at most. So the bare board draws more when idle,
+about 1.3 A: one core never sleeps, and nothing switches unused parts off. And
+the minute goes 65 % above Linux's highest look. The loads are not the same.
+
+### The looks above the limits
+
+The limits are 12 W and 2.4 A. Of the 46 lines told once a second in the minute,
+six are above both. The kernel's one line about the limits is a seventh look:
+
+| After the heartbeat at | Power | Current | Chip |
+|---|---|---|---|
+| 35.0 s (the kernel's line) | 13.184 W | 2.616 A | 39.3 °C |
+| 42.0 s | 13.184 W | 2.616 A | 39.6 °C |
+| 51.0 s | 13.265 W | 2.632 A | 40.1 °C |
+| 60.0 s | 13.224 W | 2.624 A | 40.5 °C |
+| 65.0 s | 13.286 W | 2.632 A | 40.7 °C |
+| 70.0 s | 12.781 W | 2.536 A | 40.9 °C |
+| 78.0 s | 13.144 W | 2.608 A | 41.1 °C |
+
+- **They come from the first seconds to the last.** The minute began after the
+  heartbeat at 33.0 s and ended after the one at 79.0 s.
+- **There are two groups and nothing between them:** 40 lines from 9.77 to
+  11.23 W, and six from 12.78 to 13.29 W. A look is one sample of about a
+  millisecond. That the high ones fall into a large product is likely, and not
+  shown.
+- **The true number is not known.** The kernel looks five times a second, tells
+  one look a second, and tells each kind of limit only once in a boot. If the
+  lines told are typical, about 30 of some 230 looks were above (calculated).
+- **The current is not named on serial.** The kernel checks the power first, and
+  each time both were above.
+
+### The memory goes to 2133 MHz by itself
+
+| Place | Boot A | Boot B |
+|---|---|---|
+| The GPU's step 1, after the CPU's answer | 665.6 MHz | 665.6 MHz |
+| Its later steps, up to the long load | 204 MHz | 204 MHz |
+| Step 10, from the first token on | 665.6 MHz | |
+| The minute, at each look from about 5 s on, and right after it | | **2133 MHz** |
+| The 120 s watch | 204 MHz | 204 MHz |
+
+We asked for none of it. The GPU's clocks stood at 306 MHz (GPC 0, our request in
+step 2) and 918 MHz (GPUSYS) at every look after step 2. So the 13.29 W belong to the load
+that stage T2 wants to hold, with no clock raised by us.
+
+| The minute | 2026-12-30 | V2, boot B |
+|---|---|---|
+| Launches, all with the CPU's bits | 120,000 | 120,000 |
+| Time | 48,015 ms | 46,165 ms |
+| Weights read by the kernels | 24.83 GB/s | **24.95 GB/s** |
+| A token's 184 launches, in the kernels | 28,370 us | 28,231 us |
+| Beside each launch | 243 us | 228 us |
+| Chip temperature, at most | 38.5 °C | 41.1 °C, started at 39.5 °C |
+
+### Speed and heat of boot A beside V1
+
+| Measure | V1 | V2, boot A |
+|---|---|---|
+| CPU alone: prompt, answer | 12.43 and 6.11 tokens/s | 12.40 and 6.11 tokens/s |
+| With the GPU: prompt, answer | 10.79 and 8.51 tokens/s | 10.75 and 8.38 tokens/s |
+| Weights read by the kernels | 13.02 GB/s | 12.97 GB/s |
+| Chip temperature, at most | 38.8 °C | 39.4 °C, both started at 33.6 °C |
+
+The GPU's answer took 835 ms and not 822 ms. Whether the looks cost that, or it is
+the usual spread, one run does not say.
+
+### What this visit does not show
+
+- **How often the limits were passed,** and the looks and the longest gap in the
+  minute: the kernel must count and print them (task 9.7).
+- **The power of the whole board.** The carrier, the fan and the stick are not in
+  these figures.
+- **Whether anything slows the chip at 25 W without Linux.** The sensor itself
+  holds no limit, so an alarm that rests on the sensor's limits would not fire.
+- **Power with a rate held or raised by us.** That is T2 and later.
