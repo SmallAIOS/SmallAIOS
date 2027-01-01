@@ -52,7 +52,7 @@ use super::SquashfsError;
 
 /// Magic bytes at the start of the SmallAIOS manifest footer.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — SmallAIOS manifest footer magic, public on-disk constant
+// SmallAIOS manifest footer magic, public on-disk constant
 pub const MANIFEST_MAGIC: [u8; 9] = *b"SmAIOSFS\0";
 
 /// Size of one block-hash entry (SHA-3-256 = 32 bytes).
@@ -165,7 +165,7 @@ impl Manifest {
             .map_err(|_| SquashfsError::ManifestSignatureInvalid)?;
         // The signed message is the concatenated hash bytes.
         let message = build_signed_message(&hashes);
-        ml_dsa_65_verify(&pk, &message, &signature_obj)
+        ml_dsa_65_verify(&pk, &message, b"", &signature_obj)
             .map_err(|_| SquashfsError::ManifestSignatureInvalid)?;
 
         Ok(Self {
@@ -323,7 +323,7 @@ mod tests {
         let pubkey_fpr = *sha3_256(&pk_bytes).as_bytes();
         let message = build_signed_message(&hashes);
         let nonce = [0u8; 32];
-        let sig = ml_dsa_65_sign(&kp.secret_key, &message, &nonce).unwrap();
+        let sig = ml_dsa_65_sign(&kp.secret_key, &message, b"", &nonce).unwrap();
         let footer = assemble_signed_footer(&hashes, &pubkey_fpr, sig.as_bytes());
         let mut partition = blob.clone();
         partition.extend_from_slice(&footer);
@@ -341,7 +341,7 @@ mod tests {
         let pubkey_fpr = *sha3_256(&pk_bytes).as_bytes();
         let message = build_signed_message(&hashes);
         let nonce = [1u8; 32];
-        let sig = ml_dsa_65_sign(&kp.secret_key, &message, &nonce).unwrap();
+        let sig = ml_dsa_65_sign(&kp.secret_key, &message, b"", &nonce).unwrap();
         let mut bad_sig = sig.as_bytes().to_vec();
         bad_sig[100] ^= 0x55;
         let footer = assemble_signed_footer(&hashes, &pubkey_fpr, &bad_sig);
@@ -363,7 +363,7 @@ mod tests {
         let bogus_fpr = [0xAAu8; 32]; // Wrong fingerprint.
         let message = build_signed_message(&hashes);
         let nonce = [2u8; 32];
-        let sig = ml_dsa_65_sign(&kp.secret_key, &message, &nonce).unwrap();
+        let sig = ml_dsa_65_sign(&kp.secret_key, &message, b"", &nonce).unwrap();
         let footer = assemble_signed_footer(&hashes, &bogus_fpr, sig.as_bytes());
         let mut partition = blob.clone();
         partition.extend_from_slice(&footer);
@@ -383,7 +383,7 @@ mod tests {
         let pubkey_fpr = *sha3_256(&pk_bytes).as_bytes();
         let message = build_signed_message(&hashes);
         let nonce = [3u8; 32];
-        let sig = ml_dsa_65_sign(&kp.secret_key, &message, &nonce).unwrap();
+        let sig = ml_dsa_65_sign(&kp.secret_key, &message, b"", &nonce).unwrap();
         let footer = assemble_signed_footer(&hashes, &pubkey_fpr, sig.as_bytes());
         let mut partition = blob.clone();
         partition.extend_from_slice(&footer);

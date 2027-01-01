@@ -35,6 +35,7 @@ use std::time::Duration;
 use smallaios_bus::can::controller::{CanController, CanMode, MockCanController};
 use smallaios_bus::can::inference_adapter::{AdapterConfig, CanInferenceAdapter};
 use smallaios_ipc::dataflow_runner::{DataflowRunner, DataflowRunnerConfig};
+use smallaios_onnx_rt::model_verify::{self, ModelVerifyResult};
 use smallaios_onnx_rt::session::{self, Session, SessionConfig};
 
 fn main() {
@@ -54,10 +55,20 @@ fn main() {
             std::process::exit(2);
         }
     }
-    // Health check mode: quick probe for liveness, then exit.
+    // Health check mode: ask the running server, then exit. Nothing
+    // else is started, so the check works beside the server it asks.
     if std::env::args().any(|a| a == "--health-check") {
-        println!("ok");
-        return;
+        let port = std::env::var("SMALLAIOS_PORT").unwrap_or_else(|_| "8080".to_string());
+        match health_check(&port) {
+            Ok(()) => {
+                println!("ok");
+                return;
+            }
+            Err(reason) => {
+                eprintln!("health check failed: {reason}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Approved D22: absent from feature-off builds, and inactive after one
@@ -138,7 +149,7 @@ fn main() {
     println!("{}", memory_budget_summary(&budget, available_ram));
     manager.set_memory_budget(budget, available_ram);
     let count = manager.load_directory();
-    println!("Loaded {} model(s)", count);
+    println!("Found {} model(s)", count);
 
     // Setup graceful shutdown via atomic flag.
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -176,32 +187,35 @@ fn main() {
         }
     };
 
-    // Inference — use the real executor-backed handler if any session
-    // loaded, otherwise fall back to the metadata-only handler that
-    // still reports 404 / 400 for missing or malformed requests.
-    if !http_sessions.is_empty() {
-        let sessions = Arc::clone(&http_sessions);
-        http.route_fn("POST", "/v1/inference", move |req| {
-            handlers::handle_inference_exec(req, &sessions)
-        });
-    } else {
-        let mgr = Arc::clone(&manager);
-        http.route_fn("POST", "/v1/inference", move |req| {
-            handlers::handle_inference(req, &mgr)
-        });
-    }
+    // Chat-capable models, and the values that `/metrics` reports.
+    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
+    println!("Chat-capable models: {}", chat_registry.len());
+    let metrics = Arc::new(handlers::ServiceMetrics::new(answering_models(
+        &http_sessions,
+        &chat_registry,
+    )));
+
+    // Inference. A model without a session gets a 404.
+    let counter = Arc::clone(&metrics);
+    let sessions = Arc::clone(&http_sessions);
+    http.route_fn("POST", "/v1/inference", move |req| {
+        counter.count_inference_request();
+        handlers::handle_inference_exec(req, &sessions)
+    });
 
     // Chat endpoints — OpenAI and Anthropic formats over the same
     // generation path. Registered even with no chat-capable model so
     // clients get a structured 404 rather than a bare "not found".
-    let chat_registry = Arc::new(load_chat_registry(&manager, &http_sessions));
-    println!("Chat-capable models: {}", chat_registry.len());
     let chat = Arc::clone(&chat_registry);
+    let counter = Arc::clone(&metrics);
     http.route_fn("POST", "/v1/chat/completions", move |req| {
+        counter.count_inference_request();
         handlers::handle_chat_completions(req, &chat)
     });
     let chat = Arc::clone(&chat_registry);
+    let counter = Arc::clone(&metrics);
     http.route_fn("POST", "/v1/messages", move |req| {
+        counter.count_inference_request();
         handlers::handle_messages(req, &chat)
     });
 
@@ -220,7 +234,9 @@ fn main() {
     http.route("GET", "/healthz", |_req| handlers::handle_health());
     let mgr = Arc::clone(&manager);
     http.route_fn("GET", "/readyz", move |_req| handlers::handle_ready(&mgr));
-    http.route("GET", "/metrics", |_req| handlers::handle_metrics());
+    http.route_fn("GET", "/metrics", move |_req| {
+        handlers::handle_metrics(&metrics)
+    });
 
     if let Err(error) = audit.begin_service(
         &mut http,
@@ -243,6 +259,103 @@ fn main() {
         let _ = handle.join();
     }
     audit.shutdown(audit_hook::StopReason::Signal);
+}
+
+/// How long `--health-check` waits for the server, from connecting to
+/// the end of the answer. The compose file gives the check 5 seconds.
+///
+/// The server answers one request at a time (`server.rs`), so a check
+/// that arrives during a long answer fails here although the server
+/// works. `docs/getting-started.rst` and the compose file say so.
+const HEALTH_CHECK_BUDGET: Duration = Duration::from_secs(3);
+
+/// Asks the server on this machine's `port` for `/healthz`.
+///
+/// `Ok` only for status 200 with the body that [`handlers::handle_health`]
+/// sends. No server, another service on the port, an answer that is not
+/// "healthy" and a server that does not answer in time are all errors.
+fn health_check(port: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("SMALLAIOS_PORT={port:?} is not a port number"))?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = std::time::Instant::now() + HEALTH_CHECK_BUDGET;
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| format!("no full answer from {addr} in {HEALTH_CHECK_BUDGET:?}"))
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, remaining()?)
+        .map_err(|e| format!("no server at {addr}: {e}"))?;
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("request to {addr} failed: {e}"))?;
+
+    // The answer is short. Read until the server closes, the answer is
+    // too long to be ours, or the time is over.
+    let mut answer = Vec::new();
+    let mut chunk = [0u8; 512];
+    while answer.len() < 4096 {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|e| format!("set_read_timeout: {e}"))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => answer.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                remaining()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("answer from {addr} broke off: {e}")),
+        }
+    }
+    health_answer_is_good(&String::from_utf8_lossy(&answer))
+        .map_err(|reason| format!("{addr} {reason}"))
+}
+
+/// Whether a raw HTTP answer is the one a healthy server gives to
+/// `/healthz`.
+fn health_answer_is_good(answer: &str) -> Result<(), String> {
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| String::from("gave no HTTP answer"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    let mut parts = status_line.split(' ');
+    let is_http = parts.next().is_some_and(|v| v.starts_with("HTTP/1."));
+    if !is_http || parts.next() != Some("200") {
+        return Err(format!("answered {status_line:?}"));
+    }
+    if body.trim() != r#"{"status":"healthy"}"# {
+        return Err(String::from("answered 200 without the healthy status"));
+    }
+    Ok(())
+}
+
+/// Number of models that can answer a request: those with a session
+/// for `/v1/inference` and those that only serve the chat endpoints.
+/// A file that was found but could not be loaded is not counted.
+fn answering_models(
+    sessions: &BTreeMap<String, Session>,
+    chat_registry: &chat_api::ChatRegistry,
+) -> usize {
+    sessions.len()
+        + chat_registry
+            .keys()
+            .filter(|name| !sessions.contains_key(*name))
+            .count()
 }
 
 /// Load every `ModelInfo` tracked by the manager into an initialised
@@ -269,6 +382,7 @@ fn load_sessions(
                     #[cfg(feature = "cuda")]
                     cuda_runtime,
                 ) {
+                    info.record_outcome(Ok(()));
                     sessions.insert(info.name.clone(), sess);
                 }
             }
@@ -285,7 +399,12 @@ fn load_sessions(
                             rt.clone(),
                         ) {
                             Ok(sess) => {
-                                println!("  Session ready: {} [GPU/safetensors]", info.name);
+                                println!(
+                                    "  Session ready: {} [GPU/safetensors] ({})",
+                                    info.name,
+                                    info.verification()
+                                );
+                                info.record_outcome(Ok(()));
                                 sessions.insert(info.name.clone(), sess);
                             }
                             Err(e) => {
@@ -389,10 +508,11 @@ fn load_chat_registry(
         match chat_api::load_text_side(std::path::Path::new(&info.file_path), &info.name, None) {
             Ok(Some((tokenizer, template))) => {
                 println!(
-                    "  Chat ready: {} [{:?} template, {} tokens]",
+                    "  Chat ready: {} [{:?} template, {} tokens] ({})",
                     info.name,
                     template.kind,
-                    tokenizer.vocab_size()
+                    tokenizer.vocab_size(),
+                    info.verification()
                 );
                 let mut backend = chat_api::OnnxChatBackend::new(Arc::clone(sessions), &info.name);
                 // Without a limit an over-long prompt fails inside the
@@ -433,17 +553,22 @@ fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api:
     match chat_api::load_cpu_chat_model(std::path::Path::new(&info.file_path), &info.name) {
         Ok(model) => {
             println!(
-                "  Chat ready: {} [CPU/safetensors, {:?} template, {} tokens]",
+                "  Chat ready: {} [CPU/safetensors, {:?} template, {} tokens] ({})",
                 info.name,
                 model.template.kind,
-                model.tokenizer.vocab_size()
+                model.tokenizer.vocab_size(),
+                info.verification()
             );
+            info.record_outcome(Ok(()));
             registry.insert(info.name.clone(), model);
         }
-        Err(reason) => eprintln!(
-            "  load_chat_registry: skipping safetensors model '{}': {}",
-            info.name, reason
-        ),
+        Err(reason) => {
+            eprintln!(
+                "  load_chat_registry: skipping safetensors model '{}': {}",
+                info.name, reason
+            );
+            info.record_outcome(Err(reason.to_string()));
+        }
     }
     #[cfg(not(feature = "safetensors"))]
     {
@@ -453,6 +578,7 @@ fn load_cpu_chat_model(info: &model_manager::ModelInfo, registry: &mut chat_api:
              build lacks the `safetensors` feature — skipping.",
             info.name
         );
+        info.record_outcome(Err("this build cannot load safetensors models".into()));
     }
 }
 
@@ -467,13 +593,21 @@ fn load_onnx_session(
         Ok(b) => b,
         Err(e) => {
             eprintln!("  load_sessions: failed to read {}: {}", info.file_path, e);
+            info.record_outcome(Err(format!("failed to read the file: {e}")));
             return None;
         }
     };
     let model = match session::load_model(&bytes) {
-        Ok(m) => m,
+        Ok(loaded) => {
+            info.record_verification(loaded.verification);
+            loaded.model
+        }
         Err(e) => {
-            eprintln!("  load_sessions: failed to parse {}: {}", info.name, e);
+            eprintln!("  load_sessions: failed to load {}: {}", info.name, e);
+            if model_verify::has_signature_trailer(&bytes) {
+                info.record_verification(ModelVerifyResult::Uncheckable);
+            }
+            info.record_outcome(Err(e.to_string()));
             return None;
         }
     };
@@ -490,11 +624,17 @@ fn load_onnx_session(
             let gpu_tag = if cuda_runtime.is_some() { " [GPU]" } else { "" };
             #[cfg(not(feature = "cuda"))]
             let gpu_tag = "";
-            println!("  Session ready: {}{}", info.name, gpu_tag);
+            println!(
+                "  Session ready: {}{} ({})",
+                info.name,
+                gpu_tag,
+                info.verification()
+            );
             Some(s)
         }
         Err(e) => {
             eprintln!("  load_sessions: failed to initialize {}: {}", info.name, e);
+            info.record_outcome(Err(e.to_string()));
             None
         }
     }
@@ -686,7 +826,8 @@ fn start_can_dataflow_runner(
     let mut controller = init_mock_can_controller()?;
 
     // Hard-coded empty routing table — real routing-file loading is a
-    // follow-up (see task group 4.2 notes). With no routes, incoming
+    // follow-up (see task group 4.2 notes; `can_routing_warning` says so
+    // in the log). With no routes, incoming
     // frames are counted under `unrouted_frames_total` and no batches
     // are ever flushed, which is fine for the initial wire-up: the
     // goal is to prove the thread starts cleanly and observes shutdown.
@@ -743,15 +884,8 @@ fn enable_dataflow_runner(
             let device =
                 std::env::var("SMALLAIOS_CAN_DEVICE").unwrap_or_else(|_| String::from("loopback"));
             let routing = std::env::var("SMALLAIOS_CAN_ROUTING").unwrap_or_default();
-            println!(
-                "Bus: starting CAN dataflow runner: device={}, routing={}",
-                device,
-                if routing.is_empty() {
-                    "<none>"
-                } else {
-                    &routing
-                }
-            );
+            println!("Bus: starting CAN dataflow runner: device={}", device);
+            eprintln!("  {}", can_routing_warning(&routing));
             match parse_can_device(&device) {
                 Ok(spec) => {
                     println!("  CAN device parsed: {:?}", spec);
@@ -804,6 +938,20 @@ fn setup_signal_handler(shutdown: Arc<AtomicBool>) {
     #[cfg(not(unix))]
     {
         let _ = shutdown; // suppress unused-variable warning
+    }
+}
+
+/// What the log says about CAN routing. The routing table is always
+/// empty today (see [`start_can_dataflow_runner`]), so the path in
+/// `SMALLAIOS_CAN_ROUTING` must not look as if it were in use.
+fn can_routing_warning(routing: &str) -> String {
+    if routing.is_empty() {
+        String::from("WARNING: no routing table, no CAN message reaches a model")
+    } else {
+        format!(
+            "WARNING: SMALLAIOS_CAN_ROUTING={routing}: routing file is not read yet, \
+             no CAN message reaches a model"
+        )
     }
 }
 
@@ -939,6 +1087,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn load_sessions_refuses_a_signature_nobody_can_check() {
+        let (_, dir) = make_temp_model_manager();
+        let mut signed = minimal_relu_onnx_bytes().to_vec();
+        signed.extend_from_slice(b"SAIOSMDL");
+        std::fs::write(dir.path().join("signed.onnx"), &signed).unwrap();
+        let mut mgr = model_manager::ModelManager::new(dir.path().to_str().unwrap());
+        mgr.load_directory();
+
+        let sessions = load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        );
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), ["relu"]);
+        for name in ["relu", "signed"] {
+            let info = mgr.get_model(name).unwrap();
+            assert!(!info.verification().is_verified());
+            assert_eq!(info.outcome().is_ok(), name == "relu");
+        }
+    }
+
+    #[test]
+    fn a_directory_with_only_a_signed_model_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = minimal_relu_onnx_bytes().to_vec();
+        signed.extend_from_slice(b"SAIOSMDL");
+        std::fs::write(dir.path().join("signed.onnx"), &signed).unwrap();
+        let mut mgr = model_manager::ModelManager::new(dir.path().to_str().unwrap());
+        assert_eq!(mgr.load_directory(), 1);
+        let sessions = load_sessions(
+            &mgr,
+            #[cfg(feature = "cuda")]
+            &None::<std::sync::Arc<smallaios_onnx_rt::cuda::CudaRuntime>>,
+        );
+        load_chat_registry(&mgr, &Arc::new(sessions));
+
+        assert_eq!(handlers::handle_ready(&mgr).status, 503);
+        let listed = handlers::handle_list_models(&mgr).body;
+        let listed = json::JsonValue::parse(std::str::from_utf8(&listed).unwrap()).unwrap();
+        let model = &listed.as_array().unwrap()[0];
+        assert_eq!(model.get("loaded").unwrap().as_bool(), Some(false));
+        assert_eq!(model.get("verified").unwrap().as_bool(), Some(false));
+        for field in ["error", "verification"] {
+            let text = model.get(field).unwrap().as_str().unwrap();
+            assert!(text.contains("signature"), "{field}: {text}");
+        }
+    }
+
     /// §11 integration: when the model_dir contains a safetensors
     /// directory but the container was built without the `cuda`
     /// feature (or CUDA init failed), that model must be skipped with
@@ -1058,6 +1255,15 @@ mod tests {
         // relu has no tokenizer and gemma-fake cannot be loaded.
         assert!(!registry.contains_key("relu"));
         assert!(!registry.contains_key("gemma-fake"));
+
+        // The unsigned directory loads, and nothing is listed as verified.
+        let listing = handlers::handle_list_models(&mgr);
+        let listing = String::from_utf8(listing.body).unwrap();
+        assert_eq!(listing.matches(r#""verified":false"#).count(), 3);
+        assert_eq!(
+            listing.matches(r#""verification":"not verified: "#).count(),
+            3
+        );
         #[cfg(feature = "safetensors")]
         {
             assert_eq!(registry.keys().collect::<Vec<_>>(), ["granite-tiny"]);
@@ -1297,6 +1503,70 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(true));
         let handles = enable_dataflow_runner("dds", mgr, shutdown);
         assert!(handles.is_empty());
+    }
+
+    #[test]
+    fn can_routing_warning_names_the_unread_file() {
+        assert_eq!(
+            can_routing_warning("/etc/smallaios/can-routes.toml"),
+            "WARNING: SMALLAIOS_CAN_ROUTING=/etc/smallaios/can-routes.toml: \
+             routing file is not read yet, no CAN message reaches a model"
+        );
+    }
+
+    #[test]
+    fn can_routing_warning_without_a_file_says_nothing_is_routed() {
+        assert_eq!(
+            can_routing_warning(""),
+            "WARNING: no routing table, no CAN message reaches a model"
+        );
+    }
+
+    #[test]
+    fn health_answer_is_good_only_for_200_and_healthy() {
+        let healthy = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"status\":\"healthy\"}";
+        assert_eq!(health_answer_is_good(healthy), Ok(()));
+
+        for bad in [
+            "",
+            "SSH-2.0-other-service\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"healthy\"}",
+            "HTTP/1.1 2000 OK\r\n\r\n{\"status\":\"healthy\"}",
+            "SMTP/1.1 200 OK\r\n\r\n{\"status\":\"healthy\"}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"unhealthy\"}",
+            "HTTP/1.1 200 OK\r\n\r\nok",
+        ] {
+            assert!(health_answer_is_good(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn health_check_refuses_a_port_that_is_no_number() {
+        let error = health_check("http").unwrap_err();
+        assert!(error.contains("not a port number"), "{error}");
+    }
+
+    #[test]
+    fn answering_models_counts_each_model_once() {
+        let session = || Session::new(SessionConfig::default()).unwrap();
+        let none = chat_api::ChatRegistry::new();
+        // One chat model, named `tiny`.
+        let chat = chat_api::test_support::registry();
+
+        assert_eq!(answering_models(&BTreeMap::new(), &none), 0);
+        assert_eq!(answering_models(&BTreeMap::new(), &chat), 1);
+
+        let tensor_only = BTreeMap::from([("tensor-only".to_owned(), session())]);
+        assert_eq!(answering_models(&tensor_only, &none), 1);
+        assert_eq!(answering_models(&tensor_only, &chat), 2);
+
+        // A model that serves both kinds of endpoint is one model.
+        let both = BTreeMap::from([
+            ("tensor-only".to_owned(), session()),
+            ("tiny".to_owned(), session()),
+        ]);
+        assert_eq!(answering_models(&both, &chat), 2);
     }
 
     #[test]

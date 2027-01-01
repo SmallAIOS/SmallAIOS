@@ -3,17 +3,19 @@
 
 //! Deployment and provisioning configuration.
 //!
-//! Provides data models and configuration for:
-//! - UEFI Secure Boot with ML-DSA-65 signed kernel images (25.1)
+//! Data models and configuration only. Nothing here signs or checks an
+//! image, and no boot path reads these types:
+//! - UEFI Secure Boot key lists (25.1)
 //! - PXE/iPXE bare metal network boot provisioning (25.2)
 //! - VM image generation configuration (raw, qcow2, VMDK) (25.3)
-//! - Image signing with ML-DSA-65 post-quantum signatures (25.4)
+//! - Image signing: the request is refused, no signer exists (25.4)
 //! - OCI multi-architecture image builds (amd64, arm64, riscv64) (25.5)
 
 #![allow(dead_code)]
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::image::Architecture;
 use crate::ContainerError;
@@ -59,6 +61,10 @@ pub struct SecureBootKey {
 }
 
 /// UEFI Secure Boot configuration for kernel image verification.
+///
+/// `enabled` states what an operator asks for. It does not switch anything
+/// on: the check is made by the firmware, with the algorithms that the
+/// firmware supports.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecureBootConfig {
     /// Whether Secure Boot is enabled.
@@ -165,7 +171,7 @@ pub struct DhcpOption {
 }
 
 /// PXE/iPXE network boot provisioning configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PxeBootConfig {
     /// PXE protocol variant.
     pub protocol: PxeProtocol,
@@ -185,6 +191,27 @@ pub struct PxeBootConfig {
     pub ipxe_script_url: Option<String>,
     /// Target architecture.
     pub architecture: Architecture,
+}
+
+/// Leaves out the kernel command line, which can hold a password hash
+/// (`auth.skip-firstboot=`).
+impl fmt::Debug for PxeBootConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PxeBootConfig")
+            .field("protocol", &self.protocol)
+            .field("server_address", &self.server_address)
+            .field("kernel_path", &self.kernel_path)
+            .field("initrd_path", &self.initrd_path)
+            .field(
+                "cmdline",
+                &format_args!("<redacted, {} bytes>", self.cmdline.len()),
+            )
+            .field("verify_signature", &self.verify_signature)
+            .field("dhcp_options", &self.dhcp_options)
+            .field("ipxe_script_url", &self.ipxe_script_url)
+            .field("architecture", &self.architecture)
+            .finish()
+    }
 }
 
 impl PxeBootConfig {
@@ -280,7 +307,7 @@ pub enum PartitionTable {
 }
 
 /// VM image generation configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct VmImageConfig {
     /// Output image format.
     pub format: VmImageFormat,
@@ -300,6 +327,27 @@ pub struct VmImageConfig {
     pub initrd_path: Option<String>,
     /// Kernel command line.
     pub cmdline: String,
+}
+
+/// Leaves out the kernel command line, which can hold a password hash
+/// (`auth.skip-firstboot=`).
+impl fmt::Debug for VmImageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VmImageConfig")
+            .field("format", &self.format)
+            .field("architecture", &self.architecture)
+            .field("disk_size_mb", &self.disk_size_mb)
+            .field("partition_table", &self.partition_table)
+            .field("include_esp", &self.include_esp)
+            .field("compress", &self.compress)
+            .field("kernel_path", &self.kernel_path)
+            .field("initrd_path", &self.initrd_path)
+            .field(
+                "cmdline",
+                &format_args!("<redacted, {} bytes>", self.cmdline.len()),
+            )
+            .finish()
+    }
 }
 
 impl VmImageConfig {
@@ -403,7 +451,7 @@ pub struct ImageSignature {
 }
 
 /// Image signing configuration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ImageSigningConfig {
     /// Signature algorithm.
     pub algorithm: SignatureAlgorithm,
@@ -415,6 +463,29 @@ pub struct ImageSigningConfig {
     pub public_key: Vec<u8>,
     /// Whether to include the timestamp in the signature.
     pub include_timestamp: bool,
+}
+
+/// Leaves out the private key and keeps its length.
+impl fmt::Debug for ImageSigningConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageSigningConfig")
+            .field("algorithm", &self.algorithm)
+            .field("signer", &self.signer)
+            .field(
+                "private_key",
+                &format_args!("<redacted, {} bytes>", self.private_key.len()),
+            )
+            .field("public_key", &self.public_key)
+            .field("include_timestamp", &self.include_timestamp)
+            .finish()
+    }
+}
+
+/// The answer to every request to sign an image or to check its signature.
+fn signing_unsupported() -> ContainerError {
+    ContainerError::InvalidConfig(String::from(
+        "image signing is not supported: this build has no signer and no check",
+    ))
 }
 
 impl ImageSigningConfig {
@@ -440,56 +511,36 @@ impl ImageSigningConfig {
         }
     }
 
-    /// Set the key pair (for testing — real keys would be loaded from secure storage).
+    /// Set the key pair.
     pub fn set_keys(&mut self, private_key: &[u8], public_key: &[u8]) {
         self.private_key = private_key.into();
         self.public_key = public_key.into();
     }
 
-    /// Create a stub signature for testing.
+    /// Refuses: no signature algorithm is connected here.
     ///
-    /// In production, this would perform actual ML-DSA-65 or hybrid signing.
-    pub fn sign(&self, content_hash: &[u8], timestamp: u64) -> ImageSignature {
-        // Stub: create a deterministic "signature" from the hash and key.
-        let mut sig_bytes = Vec::with_capacity(self.private_key.len() + content_hash.len());
-        for (i, &b) in content_hash.iter().enumerate() {
-            let key_byte = if self.private_key.is_empty() {
-                0
-            } else {
-                self.private_key[i % self.private_key.len()]
-            };
-            sig_bytes.push(b ^ key_byte);
-        }
-
-        ImageSignature {
-            algorithm: self.algorithm,
-            signer: self.signer.clone(),
-            signature: sig_bytes,
-            content_hash: content_hash.into(),
-            timestamp,
-        }
+    /// # Errors
+    ///
+    /// Always `ContainerError::InvalidConfig`, with the reason.
+    pub fn sign(
+        &self,
+        _content_hash: &[u8],
+        _timestamp: u64,
+    ) -> Result<ImageSignature, ContainerError> {
+        Err(signing_unsupported())
     }
 
-    /// Verify a stub signature (for testing).
-    pub fn verify(&self, signature: &ImageSignature, content_hash: &[u8]) -> bool {
-        if signature.algorithm != self.algorithm {
-            return false;
-        }
-        if signature.content_hash != content_hash {
-            return false;
-        }
-        // Stub verification: reconstruct the expected signature.
-        for (i, &b) in content_hash.iter().enumerate() {
-            let key_byte = if self.private_key.is_empty() {
-                0
-            } else {
-                self.private_key[i % self.private_key.len()]
-            };
-            if i >= signature.signature.len() || signature.signature[i] != (b ^ key_byte) {
-                return false;
-            }
-        }
-        true
+    /// Refuses: a signature that nobody can check is not valid.
+    ///
+    /// # Errors
+    ///
+    /// Always `ContainerError::InvalidConfig`, with the reason.
+    pub fn verify(
+        &self,
+        _signature: &ImageSignature,
+        _content_hash: &[u8],
+    ) -> Result<(), ContainerError> {
+        Err(signing_unsupported())
     }
 
     /// Validate the signing configuration.
@@ -516,7 +567,8 @@ pub struct MultiArchBuildConfig {
     pub tag: String,
     /// Target architectures.
     pub architectures: Vec<Architecture>,
-    /// Whether to sign the image.
+    /// Whether to sign the image. Off by default; [`Self::validate`]
+    /// refuses `true`, because this build cannot sign.
     pub sign: bool,
     /// Signing configuration (if signing is enabled).
     pub signing_config: Option<ImageSigningConfig>,
@@ -539,8 +591,8 @@ impl MultiArchBuildConfig {
                 Architecture::Arm64,
                 Architecture::RiscV64,
             ],
-            sign: true,
-            signing_config: Some(ImageSigningConfig::new_ml_dsa_65("SmallAIOS Build")),
+            sign: false,
+            signing_config: None,
             push: false,
             registry_url: None,
             max_size_mb: 15,
@@ -553,8 +605,8 @@ impl MultiArchBuildConfig {
             repository: String::from(repository),
             tag: String::from(tag),
             architectures: alloc::vec![arch],
-            sign: true,
-            signing_config: Some(ImageSigningConfig::new_ml_dsa_65("SmallAIOS Build")),
+            sign: false,
+            signing_config: None,
             push: false,
             registry_url: None,
             max_size_mb: 15,
@@ -588,10 +640,8 @@ impl MultiArchBuildConfig {
                 "at least one architecture required",
             )));
         }
-        if self.sign && self.signing_config.is_none() {
-            return Err(ContainerError::InvalidConfig(String::from(
-                "signing enabled but no signing config",
-            )));
+        if self.sign {
+            return Err(signing_unsupported());
         }
         if self.push && self.registry_url.is_none() {
             return Err(ContainerError::InvalidConfig(String::from(
@@ -778,31 +828,32 @@ mod tests {
         assert_eq!(cfg.algorithm, SignatureAlgorithm::HybridMlDsa65Ed25519);
     }
 
-    #[test]
-    fn test_image_sign_and_verify() {
-        let mut cfg = ImageSigningConfig::new_ml_dsa_65("SmallAIOS");
-        cfg.set_keys(&[0xAA, 0xBB, 0xCC, 0xDD], &[0x11, 0x22, 0x33, 0x44]);
-
-        let content_hash = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let sig = cfg.sign(&content_hash, 1000000);
-
-        assert_eq!(sig.algorithm, SignatureAlgorithm::MlDsa65);
-        assert_eq!(sig.signer, "SmallAIOS");
-        assert_eq!(sig.timestamp, 1000000);
-
-        assert!(cfg.verify(&sig, &content_hash));
+    fn assert_unsupported<T: core::fmt::Debug>(result: Result<T, ContainerError>) {
+        match result {
+            Err(ContainerError::InvalidConfig(text)) => {
+                assert!(text.contains("image signing is not supported"), "{text}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_image_sign_verify_wrong_hash() {
-        let mut cfg = ImageSigningConfig::new_ml_dsa_65("test");
-        cfg.set_keys(&[0xAA], &[0x11]);
-
+    fn image_signing_and_checking_are_refused() {
+        let mut cfg = ImageSigningConfig::new_ml_dsa_65("SmallAIOS");
         let hash = [0x01, 0x02, 0x03, 0x04];
-        let sig = cfg.sign(&hash, 1000);
+        assert_unsupported(cfg.sign(&hash, 1000));
+        cfg.set_keys(&[0xAA, 0xBB, 0xCC, 0xDD], &[0x11]);
+        assert_unsupported(cfg.sign(&hash, 1000));
 
-        let wrong_hash = [0xFF, 0xFE, 0xFD, 0xFC];
-        assert!(!cfg.verify(&sig, &wrong_hash));
+        // The value that the former stand-in accepted: hash XOR private key.
+        let former = ImageSignature {
+            algorithm: cfg.algorithm,
+            signer: cfg.signer.clone(),
+            signature: alloc::vec![0xAB, 0xB9, 0xCF, 0xD9],
+            content_hash: hash.into(),
+            timestamp: 1000,
+        };
+        assert_unsupported(cfg.verify(&former, &hash));
     }
 
     #[test]
@@ -825,8 +876,8 @@ mod tests {
         let cfg = MultiArchBuildConfig::default_triple("smallaios/inference", "v1.0.0");
         assert_eq!(cfg.arch_count(), 3);
         assert!(cfg.is_multi_arch());
-        assert!(cfg.sign);
-        assert!(cfg.signing_config.is_some());
+        assert!(!cfg.sign);
+        assert!(cfg.signing_config.is_none());
         assert_eq!(cfg.max_size_mb, 15);
     }
 
@@ -866,11 +917,12 @@ mod tests {
     }
 
     #[test]
-    fn test_multi_arch_validate_sign_no_config() {
+    fn multi_arch_build_refuses_to_sign() {
         let mut cfg = MultiArchBuildConfig::default_triple("x", "v1");
         cfg.sign = true;
-        cfg.signing_config = None;
-        assert!(cfg.validate().is_err());
+        assert_unsupported(cfg.validate());
+        cfg.signing_config = Some(ImageSigningConfig::new_ml_dsa_65("release"));
+        assert_unsupported(cfg.validate());
     }
 
     #[test]
@@ -887,5 +939,26 @@ mod tests {
         cfg.push = true;
         cfg.registry_url = Some(String::from("ghcr.io"));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn debug_output_hides_private_signing_key() {
+        let mut config = ImageSigningConfig::new_ml_dsa_65("release");
+        config.private_key = alloc::vec![199u8; 4];
+        let text = alloc::format!("{config:?}");
+        assert!(text.contains("<redacted, 4 bytes>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
+    }
+
+    #[test]
+    fn debug_output_hides_kernel_command_line() {
+        let mut pxe = PxeBootConfig::new_legacy("10.0.0.1", "/kernel", Architecture::Amd64);
+        pxe.cmdline = String::from("auth.skip-firstboot=hidden-hash");
+        let mut vm = VmImageConfig::qcow2(Architecture::Amd64);
+        vm.cmdline = pxe.cmdline.clone();
+        for text in [alloc::format!("{pxe:?}"), alloc::format!("{vm:?}")] {
+            assert!(text.contains("<redacted, 31 bytes>"), "{text}");
+            assert!(!text.contains("hidden-hash"), "{text}");
+        }
     }
 }

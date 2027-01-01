@@ -4,9 +4,8 @@
 //! AArch64 / Jetson Tegra234 GPIO presence provider.
 //!
 //! Tegra234 routes GPIO through the Pinmux + GPIO controller; line ids
-//! follow the Jetson Orin pinout numbering. The actual MMIO read is
-//! stubbed for v1 (the line-id field is recorded so the audit log can
-//! identify which line was consulted).
+//! follow the Jetson Orin pinout numbering. The line is not read yet, so
+//! the provider reports "not present" in every product build.
 
 use super::PhysicalPresenceProvider;
 
@@ -17,7 +16,8 @@ pub struct PresenceJetsonGpio {
 }
 
 impl PresenceJetsonGpio {
-    /// Construct a provider for `line_id` with the given asserted state.
+    /// Construct a provider for `line_id`. Only the tests of this crate use
+    /// `assert`.
     pub const fn new(line_id: u32, assert: bool) -> Self {
         Self { assert, line_id }
     }
@@ -34,7 +34,6 @@ impl PhysicalPresenceProvider for PresenceJetsonGpio {
     }
 
     fn asserted(&self) -> bool {
-        // Production: read Tegra234 GPIO controller MMIO.
-        self.assert
+        super::stand_in(self.assert)
     }
 }

@@ -7,6 +7,7 @@
 //! Designed for inference serving and Kubernetes probe endpoints.
 //! No external dependencies — hand-written request parser and response writer.
 
+use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,12 +62,33 @@ impl From<String> for RequestError {
 }
 
 /// A parsed HTTP request.
-#[derive(Debug)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// Leaves out the query string, header values (`Authorization`, cookies) and
+/// the body (prompts).
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        let (path, query) = match self.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (self.path.as_str(), None),
+        };
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("path", &path)
+            .field("has_query", &query.is_some())
+            .field("header_names", &names)
+            .field(
+                "body",
+                &format_args!("<redacted, {} bytes>", self.body.len()),
+            )
+            .finish()
+    }
 }
 
 /// Writes the body of a streamed response.
@@ -780,5 +802,22 @@ mod tests {
             server.run();
         });
         handle.join().unwrap(); // Should complete quickly.
+    }
+
+    #[test]
+    fn debug_output_hides_query_header_values_and_body() {
+        let request = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/messages?key=hidden-query".into(),
+            headers: vec![("authorization".into(), "Bearer hidden-token".into())],
+            body: vec![199u8; 3],
+        };
+        let text = format!("{request:?}");
+        assert!(text.contains("authorization"), "{text}");
+        assert!(text.contains("<redacted, 3 bytes>"), "{text}");
+        assert!(text.contains("\"/v1/messages\""), "{text}");
+        assert!(!text.contains("hidden-query"), "{text}");
+        assert!(!text.contains("hidden-token"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

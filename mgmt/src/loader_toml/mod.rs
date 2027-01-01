@@ -1620,6 +1620,23 @@ mod tests {
     }
 
     #[test]
+    fn signed_checkpoints_in_file_rejected_without_a_signer() {
+        let reader = InMemoryReadBackend::new();
+        reader.seed_with_mode(
+            "/data/mgmt/policy.toml",
+            b"[audit]\nsigned_checkpoints = true\n",
+            0o640,
+        );
+        let mut loader = TomlLoader::new(reader, TestAtomicWriter::new(), "/data");
+        let err = loader.load(FirstBootPolicy::Generate).unwrap_err();
+        assert!(
+            alloc::format!("{err}").contains("no checkpoint signer"),
+            "{err}"
+        );
+        assert!(!loader.is_loaded());
+    }
+
+    #[test]
     fn type_mismatch_in_file_rejected() {
         let reader = InMemoryReadBackend::new();
         reader.seed_with_mode("/data/system.toml", b"[idle]\nroot_minutes = true\n", 0o644);

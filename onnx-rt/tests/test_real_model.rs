@@ -61,13 +61,17 @@ fn test_decode_real_relu_model() {
 
 #[test]
 fn test_load_and_validate_real_relu_model() {
-    let model = session::load_model(RELU_MODEL).expect("load_model should succeed");
+    let model = session::load_model(RELU_MODEL)
+        .expect("load_model should succeed")
+        .model;
     session::validate_model(&model).expect("model should pass validation");
 }
 
 #[test]
 fn test_full_inference_real_relu_model() {
-    let model = session::load_model(RELU_MODEL).expect("load_model should succeed");
+    let model = session::load_model(RELU_MODEL)
+        .expect("load_model should succeed")
+        .model;
     let mut session = Session::new(SessionConfig::default()).unwrap();
     session
         .initialize(&model)
@@ -148,5 +152,36 @@ fn test_full_inference_real_relu_model() {
             // Even if run fails due to shape mismatch, the model loaded successfully
             // which is the main thing we're testing
         }
+    }
+}
+
+/// The caller of `load_model` learns that nobody verified the model, and a
+/// signature that nobody can check is a refusal.
+#[test]
+fn unverified_model_is_reported_and_uncheckable_signature_refused() {
+    let loaded = session::load_model(RELU_MODEL).expect("unsigned model loads");
+    assert!(!loaded.verification.is_verified());
+    assert!(loaded.verification.to_string().starts_with("not verified"));
+
+    let mut signed = RELU_MODEL.to_vec();
+    signed.extend_from_slice(b"SAIOSMDL");
+    let error = session::load_model(&signed).expect_err("must be refused");
+    assert!(error.to_string().contains("not supported"), "{error}");
+}
+
+#[cfg(feature = "verified-boot")]
+#[test]
+fn every_policy_reports_not_verified_or_refuses() {
+    use smallaios_onnx_rt::model_verify::ModelVerifyResult;
+    use smallaios_security::crypto::verify::VerificationPolicy;
+
+    let load = |policy| session::load_model_with_policy(RELU_MODEL, policy);
+    assert!(load(VerificationPolicy::Enforce).is_err());
+    let warned = load(VerificationPolicy::WarnOnly).unwrap().verification;
+    assert_eq!(warned, ModelVerifyResult::Unsigned);
+    let skipped = load(VerificationPolicy::Disabled).unwrap().verification;
+    assert_eq!(skipped, ModelVerifyResult::Skipped);
+    for result in [warned, skipped] {
+        assert!(result.to_string().starts_with("not verified"));
     }
 }

@@ -1,7 +1,13 @@
 # gpu-resident-execution Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+Defines the execution path that keeps every intermediate tensor of a
+transformer forward pass, and the key/value cache of earlier tokens, in GPU
+memory, and that fails early when no GPU is available. Only partly
+implemented: `onnx-rt` does not compile at present with the `cuda` and
+`safetensors` features together, and the attention path that the Gemma graph
+uses does not read or fill the cache.
+
 ## Requirements
 ### Requirement: GPU-only operator dispatch
 The GPU-resident executor SHALL dispatch every operator in a forward pass to a GPU implementation, with no silent host fallback, and SHALL support the full Gemma / Llama / Qwen transformer operator set.

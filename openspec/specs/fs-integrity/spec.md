@@ -1,7 +1,13 @@
 # fs-integrity Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines how stored data is checked before use: a signed manifest and SHA-3-256
+hashes for the read-only model partition, checksums for F2FS metadata, and
+fingerprints for files under `/data/`. It also says what the system does when
+both model slots are bad. The checks are in the `fs` crate; no boot path
+mounts these filesystems yet.
+
 ## Requirements
 ### Requirement: Mount-time manifest verification
 At squashfs mount time, the kernel SHALL: (1) read the manifest footer (per `fs-squashfs-readonly`), (2) verify the ML-DSA-65 signature in the footer over the manifest hash array using the SmallAIOS update-signing public key, (3) refuse the mount with `Err: squashfs signature invalid` if verification fails. No data block SHALL be served from the mount before the signature passes.

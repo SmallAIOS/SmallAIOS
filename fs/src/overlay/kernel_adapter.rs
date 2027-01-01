@@ -85,6 +85,7 @@ fn map_err(e: OverlayWriteError) -> BackendError {
         OverlayWriteError::ReadOnlyLower(s) => BackendError::ReadOnlyLower(s),
         OverlayWriteError::EmptyName => BackendError::ReservedSuffix("<empty>".to_string()),
         OverlayWriteError::SignatureRequired => BackendError::SignatureRequired,
+        OverlayWriteError::SignatureUnsupported => BackendError::SignatureInvalid,
         OverlayWriteError::Io(_) | OverlayWriteError::SourceIo => BackendError::Io,
         OverlayWriteError::Integrity(IntegrityError::SignatureMissing)
         | OverlayWriteError::Integrity(IntegrityError::SignatureMalformed)
@@ -284,6 +285,10 @@ mod tests {
         assert_eq!(
             map_err(OverlayWriteError::SignatureRequired),
             BackendError::SignatureRequired
+        );
+        assert_eq!(
+            map_err(OverlayWriteError::SignatureUnsupported),
+            BackendError::SignatureInvalid
         );
         assert_eq!(map_err(OverlayWriteError::SourceIo), BackendError::Io);
         assert_eq!(

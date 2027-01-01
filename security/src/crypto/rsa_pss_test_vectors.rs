@@ -7,7 +7,8 @@
 // SHA-256/384/512) combinations plus tampered, wrong-message, and
 // Bleichenbacher-style malformed signatures. Do not edit by hand.
 //
-// 40 cases (18 valid, 22 invalid), 3 key groups.
+// 40 cases (18 valid, 22 invalid), 3 key groups. The official cases (Wycheproof)
+// are in `kat/rsa_pss.rs`; this file adds other key sizes and hashes.
 
 #![cfg(test)]
 

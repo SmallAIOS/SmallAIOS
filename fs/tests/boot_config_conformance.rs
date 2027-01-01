@@ -69,7 +69,7 @@ fn build_patch(reference: &[u8], target: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let kp = ml_dsa_65_keygen(&SUITE_SEED).unwrap();
     let pk = kp.public_key.as_bytes().to_vec();
     let nonce = [0xCDu8; 32];
-    let sig = ml_dsa_65_sign(&kp.secret_key, &patch, &nonce).unwrap();
+    let sig = ml_dsa_65_sign(&kp.secret_key, &patch, b"", &nonce).unwrap();
     (patch, sig.as_bytes().to_vec(), pk)
 }
 

@@ -1,19 +1,31 @@
 # tls-client-cert-chain Specification
 
 ## Purpose
-TBD - created by archiving change tls-tcp-client-v1. Update Purpose after archive.
+Defines how the TLS client checks a server's identity: parsing X.509
+certificates, building a chain to a trusted root, and checking validity dates
+and the host name.
+
 ## Requirements
 ### Requirement: Minimal X.509v3 DER parser
 
-The cert parser SHALL accept the X.509v3 fields the TLS 1.3 handshake consumes: serial number, signature algorithm, issuer, subject, validity window, SubjectPublicKeyInfo, and the SAN / BasicConstraints / KeyUsage / ExtKeyUsage extensions. The parser SHALL reject any cert where any of the following is true:
+The cert parser SHALL accept the X.509v3 fields the TLS 1.3 handshake consumes: serial number, signature algorithm, issuer, subject, validity window, SubjectPublicKeyInfo, and the SAN / BasicConstraints / KeyUsage / ExtKeyUsage extensions.
+
+The parser SHALL NOT allocate buffers sized to attacker-controlled length fields until the field is bounded against the input remaining.
+
+#### Scenario: Oversized inner length rejected without panic
+- **WHEN** an OCTET STRING declares length larger than the enclosing SEQUENCE
+- **THEN** the parser SHALL return an error
+- **AND** SHALL NOT panic or allocate beyond the input length
+
+### Requirement: Certificates the parser rejects
+
+The cert parser SHALL reject any cert where any of the following is true:
 
 - The version is not `v3` (DER integer 2).
 - The signature algorithm is SHA-1-based (`sha1WithRSAEncryption`, `ecdsa-with-SHA1`, etc.).
 - The cert has no SubjectAltName extension.
 - The cert's `notAfter` is before `notBefore`.
 - Any length field exceeds the enclosing structure.
-
-The parser SHALL NOT allocate buffers sized to attacker-controlled length fields until the field is bounded against the input remaining.
 
 #### Scenario: Cert without SAN refused
 - **WHEN** a cert carries no `subjectAltName` extension
@@ -22,11 +34,6 @@ The parser SHALL NOT allocate buffers sized to attacker-controlled length fields
 #### Scenario: SHA-1 signature refused
 - **WHEN** a cert's `signatureAlgorithm` is `sha1WithRSAEncryption`
 - **THEN** the parser SHALL return `TlsClientError::BadCertificate`
-
-#### Scenario: Oversized inner length rejected without panic
-- **WHEN** an OCTET STRING declares length larger than the enclosing SEQUENCE
-- **THEN** the parser SHALL return an error
-- **AND** SHALL NOT panic or allocate beyond the input length
 
 ### Requirement: Trust-store-anchored chain verification
 

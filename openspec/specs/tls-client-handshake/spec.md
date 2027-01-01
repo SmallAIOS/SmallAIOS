@@ -1,7 +1,10 @@
 # tls-client-handshake Specification
 
 ## Purpose
-TBD - created by archiving change tls-tcp-client-v1. Update Purpose after archive.
+Defines the TLS 1.3 handshake of the client: the protocol version, cipher
+suites, key exchange with an optional post-quantum hybrid, the server name
+sent, and the signature algorithms accepted from the server.
+
 ## Requirements
 ### Requirement: TLS 1.3 version pinning at handshake
 

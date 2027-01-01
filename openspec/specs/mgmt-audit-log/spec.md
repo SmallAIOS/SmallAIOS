@@ -1,7 +1,11 @@
 # mgmt-audit-log Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines the tamper-evident audit log: the record fields, the hash chain,
+flushing and rotation, and the records that the audit exporter and the
+container service write. The container writes this log when it is built with
+`audit-export`. Signed checkpoints are off by default and refused while no
+signer exists. The kernel's own denial records are not connected yet.
 
 ## Requirements
 
@@ -32,18 +36,10 @@ The audit ring SHALL be a fixed-size in-memory buffer of 16 MiB (4 KiB × 4096 r
 ### Requirement: Hybrid rotation with hard failsafe
 The audit log SHALL rotate based on the first of two thresholds: size (`audit.rotate_size_bytes`, default 16 MiB) or age (`audit.rotate_age_hours`, default 24). Rotated archives SHALL be stored uncompressed as `log.<n>.jsonl`, where `log.1.jsonl` is the newest. The most recent `audit.keep_archives` archives SHALL be retained (default 8); older archives SHALL be deleted on rotation. A log holding nothing but its own rotation record SHALL NOT rotate by age.
 
-Independently, the system SHALL enforce `audit.max_total_disk_bytes` (default 256 MiB) as a hard failsafe. When the total disk usage of the active log plus archives exceeds the failsafe, the oldest archive SHALL be evicted regardless of `keep_archives`.
-
-The container's `/data/audit/log.jsonl` SHALL use these defaults; it does not read `audit.*` settings from `mgmt/policy.toml`.
-
 #### Scenario: Size threshold rotates
 - **WHEN** `log.jsonl` exceeds 16 MiB
 - **THEN** it SHALL become `log.1.jsonl` and a new `log.jsonl` SHALL be created
 - **AND** existing archives SHALL be shifted (`log.1.jsonl` → `log.2.jsonl`, etc.)
-
-#### Scenario: Failsafe evicts beyond keep_archives
-- **WHEN** the total of `log.jsonl` plus archives exceeds `audit.max_total_disk_bytes` while fewer than `keep_archives` archives exist
-- **THEN** the oldest archive SHALL be deleted, repeatedly, until the total is within the limit or no archive remains
 
 #### Scenario: Age threshold rotates with low traffic
 - **WHEN** 24 hours pass since last rotation and the log is only 2 MiB
@@ -52,6 +48,15 @@ The container's `/data/audit/log.jsonl` SHALL use these defaults; it does not re
 #### Scenario: Idle log does not rotate by age
 - **WHEN** 24 hours pass and the active log holds only its rotation record
 - **THEN** no rotation SHALL occur
+
+### Requirement: Total disk usage failsafe
+Independently of the rotation thresholds, the system SHALL enforce `audit.max_total_disk_bytes` (default 256 MiB) as a hard failsafe. When the total disk usage of the active log plus archives exceeds the failsafe, the oldest archive SHALL be evicted regardless of `keep_archives`.
+
+The container's `/data/audit/log.jsonl` SHALL use the defaults of the rotation and failsafe settings; it does not read `audit.*` settings from `mgmt/policy.toml`.
+
+#### Scenario: Failsafe evicts beyond keep_archives
+- **WHEN** the total of `log.jsonl` plus archives exceeds `audit.max_total_disk_bytes` while fewer than `keep_archives` archives exist
+- **THEN** the oldest archive SHALL be deleted, repeatedly, until the total is within the limit or no archive remains
 
 ### Requirement: SHA-3-256 hash chain
 Every record SHALL include `prev_hash` (the SHA-3-256 hash of the immediately preceding record's serialized form, or 32 zero bytes for the first record) and `hash` (the SHA-3-256 hash of this record's serialized form computed over all fields except `hash` and `signature`, including action-specific fields such as the typed `extra` object). The latest chain head SHALL be exposed via `audit_read` and as a streamed metric on `smallaios/metrics/audit_fingerprint`.
@@ -120,7 +125,7 @@ All seven verbs SHALL participate in the SHA-3-256 hash chain identically to exi
 
 ### Requirement: Container service audit events
 
-With `audit-export` built and `enabled = true`, the HTTP container SHALL append `container_start` before HTTP binds, `model_load` per discovered model, `container_ready`, one `http_request_summary` per 60 s window for each route and model that served requests, and `container_stop`, each with `who = "kernel"` and `surface = kernel`. It SHALL NOT append per-request records or record bodies, prompts, headers, raw paths, client addresses or unknown model names. Shutdown SHALL also append the partial last window. The probe routes `/healthz`, `/readyz` and `/metrics` SHALL NOT be summarised. Requests matching no route SHALL be counted under `unmatched`, and requests without a model accepted at boot under `-`.
+With `audit-export` built and `enabled = true`, the HTTP container SHALL append `container_start` before HTTP binds, `model_load` per discovered model, `container_ready`, one `http_request_summary` per 60 s window for each route and model that served requests, and `container_stop`, each with `who = "kernel"` and `surface = kernel`. Shutdown SHALL also append the partial last window.
 
 #### Scenario: Boot inventory audits each model
 - **WHEN** an enabled container discovers one servable and one rejected model
@@ -130,11 +135,6 @@ With `audit-export` built and `enabled = true`, the HTTP container SHALL append 
 - **WHEN** `container_start` cannot be appended and flushed
 - **THEN** the container SHALL exit before HTTP binds
 
-#### Scenario: Requests are summarised per window
-- **WHEN** a route other than a probe route serves requests for one model during a 60 s window
-- **THEN** one `http_request_summary` SHALL be appended for that route and model with its outcome counts
-- **AND** a window with no requests SHALL append nothing
-
 #### Scenario: Local append failure stops service auditing without stopping inference
 - **WHEN** appending a summary fails
 - **THEN** no further HTTP-mode record SHALL be appended in that process
@@ -143,6 +143,15 @@ With `audit-export` built and `enabled = true`, the HTTP container SHALL append 
 #### Scenario: Disabled exporter records nothing in HTTP mode
 - **WHEN** `enabled = false` or the `audit-export` feature is absent
 - **THEN** no container service record SHALL be appended and no `/data/audit` file SHALL be created
+
+### Requirement: HTTP request summaries
+
+The HTTP container SHALL NOT append per-request records or record bodies, prompts, headers, raw paths, client addresses or unknown model names. The probe routes `/healthz`, `/readyz` and `/metrics` SHALL NOT be summarised. Requests matching no route SHALL be counted under `unmatched`, and requests without a model accepted at boot under `-`.
+
+#### Scenario: Requests are summarised per window
+- **WHEN** a route other than a probe route serves requests for one model during a 60 s window
+- **THEN** one `http_request_summary` SHALL be appended for that route and model with its outcome counts
+- **AND** a window with no requests SHALL append nothing
 
 ### Requirement: Excluded actions still chain locally
 
@@ -156,16 +165,20 @@ Records carrying any of the seven new actions SHALL participate in the local SHA
 
 ### Requirement: Chain and numbering continue across rotated files
 
-The first record of every rotated-in file SHALL be `audit_log_rotated`, with `who = "kernel"`, `prev_hash` equal to the hash of the last record in the previous file, and `extra` holding `previous_records` (the number of records before it since the chain began) and `reason` (`size` or `age`). It SHALL be hashed, counted and offered for export like any other record. Start-up SHALL verify the active file and its link to the newest archive, SHALL NOT read the other archives, and SHALL continue the count from `previous_records`.
+The first record of every rotated-in file SHALL be `audit_log_rotated`, with `who = "kernel"`, `prev_hash` equal to the hash of the last record in the previous file, and `extra` holding `previous_records` (the number of records before it since the chain began) and `reason` (`size` or `age`). It SHALL be hashed, counted and offered for export like any other record.
+
+#### Scenario: Auditor walks the retained files
+- **WHEN** an external auditor reads the retained archives from the highest number down, then `log.jsonl`
+- **THEN** every `prev_hash` SHALL match the previous record's `hash`, including across files
+
+### Requirement: Start-up verifies the active file and its link to the newest archive
+
+Start-up SHALL verify the active file and its link to the newest archive, SHALL NOT read the other archives, and SHALL continue the count from `previous_records`.
 
 #### Scenario: Restart after rotation keeps record numbers
 - **WHEN** a log rotates after 5,000 records, two more records follow the rotation record, and the process restarts
 - **THEN** the next record SHALL be number 5,004 and SHALL chain to the last one
 - **AND** no export key SHALL be used twice
-
-#### Scenario: Auditor walks the retained files
-- **WHEN** an external auditor reads the retained archives from the highest number down, then `log.jsonl`
-- **THEN** every `prev_hash` SHALL match the previous record's `hash`, including across files
 
 #### Scenario: Older archives moved off the volume
 - **WHEN** the operator has moved archives away and a valid `log.jsonl` remains
@@ -181,7 +194,7 @@ The first record of every rotated-in file SHALL be `audit_log_rotated`, with `wh
 
 ### Requirement: Rotation survives interruption and full disks
 
-An interrupted rotation SHALL be completed or undone at the next start without losing, repeating or renumbering a durable record. A rotation that fails before the switch-over SHALL leave the active log in use, SHALL NOT fail the append that preceded it, SHALL be reported once on stderr, and SHALL be retried later. If a failed switch-over cannot be undone, the process SHALL refuse later audit writes until it is restarted. Only one process at a time SHALL own the audit directory, including during a rotation.
+An interrupted rotation SHALL be completed or undone at the next start without losing, repeating or renumbering a durable record. A rotation that fails before the switch-over SHALL leave the active log in use, SHALL NOT fail the append that preceded it, SHALL be reported once on stderr, and SHALL be retried later. If a failed switch-over cannot be undone, the process SHALL refuse later audit writes until it is restarted.
 
 #### Scenario: Exporter file inside the log directory
 - **WHEN** the exporter configuration names a token, state or trust-store file in the audit log's directory
@@ -194,6 +207,10 @@ An interrupted rotation SHALL be completed or undone at the next start without l
 #### Scenario: No space for the new file
 - **WHEN** the new file cannot be created or synced
 - **THEN** records SHALL keep going to the current file and the rotation SHALL be tried again at a later check
+
+### Requirement: One process owns the audit directory
+
+Only one process at a time SHALL own the audit directory, including during a rotation.
 
 #### Scenario: Second process during rotation
 - **WHEN** another process tries to open the audit log while its owner is rotating it

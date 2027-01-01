@@ -854,7 +854,7 @@ fn parse_u32(s: &str) -> Option<u32> {
     if s.is_empty() {
         return None;
     }
-    // lgtm[rust/hard-coded-cryptographic-value] — integer accumulator, not a secret
+    // Integer accumulator, not a secret
     let mut n: u32 = 0;
     for c in s.chars() {
         let d = c.to_digit(10)?;
@@ -913,17 +913,11 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, Error> {
     // RFC 4648 Table 1. CodeQL's `rust/hard-coded-cryptographic-value` rule
     // misclassifies these as cryptographic secrets; they are not.
     fn val(c: u8) -> Result<u8, Error> {
-        // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
         match c {
-            // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
             b'A'..=b'Z' => Ok(c - b'A'),
-            // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
             b'a'..=b'z' => Ok(c - b'a' + 26),
-            // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
             b'0'..=b'9' => Ok(c - b'0' + 52),
-            // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
             b'+' => Ok(62),
-            // lgtm[rust/hard-coded-cryptographic-value] — RFC 4648 base64 alphabet, not a secret
             b'/' => Ok(63),
             _ => Err(Error::Base64Decode),
         }

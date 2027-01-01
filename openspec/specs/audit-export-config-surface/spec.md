@@ -48,13 +48,6 @@ exclude_actions = [
 
 The schema SHALL be additive: future fields appended; existing fields never renamed or repurposed.
 
-The TLS pin retains the certificate-anchor meaning established by `tls-tcp-client-v1`. The state-signing pin is a separate, mandatory 64-hex-character SHA-256 fingerprint when enabled; it MUST NOT default to the TLS pin or to a key received from the server. Both pins default to empty when disabled.
-
-#### Scenario: Missing state-signing pin refuses enabled configuration
-- **WHEN** `enabled = true` has a valid TLS pin and trust store but no state-signing pin
-- **THEN** configuration validation SHALL fail before opening a socket
-- **AND** the operator SHALL be required to supply the independently authenticated signing-key fingerprint
-
 #### Scenario: Default config disables exporter
 - **WHEN** no `immudb.toml` exists
 - **THEN** the exporter SHALL use the defaults above, with `enabled = false` and `endpoint = ""`
@@ -86,17 +79,30 @@ The TLS pin retains the certificate-anchor meaning established by `tls-tcp-clien
 - **AND** it SHALL NOT open token, saved state, trust or host-identity files
 - **AND** it SHALL NOT open an exporter network connection
 
+### Requirement: Separate TLS and state-signing pins
+
+The TLS pin retains the certificate-anchor meaning established by `tls-tcp-client-v1`. The state-signing pin is a separate, mandatory 64-hex-character SHA-256 fingerprint when enabled; it MUST NOT default to the TLS pin or to a key received from the server. Both pins default to empty when disabled.
+
+#### Scenario: Missing state-signing pin refuses enabled configuration
+- **WHEN** `enabled = true` has a valid TLS pin and trust store but no state-signing pin
+- **THEN** configuration validation SHALL fail before opening a socket
+- **AND** the operator SHALL be required to supply the independently authenticated signing-key fingerprint
+
 ### Requirement: Token keyfile at `/data/audit_export/immudb.token`
 
 The bearer-mode authentication token SHALL be stored at `/data/audit_export/immudb.token` with mode 0600 and owned by kernel. The file SHALL contain exactly the token bytes (no leading or trailing whitespace, no newline, no PEM framing). The loader SHALL refuse to read the file if its mode is laxer than 0600.
 
-The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`. No management command SHALL accept, print, write or record token contents, and `audit-export status` SHALL NOT read the token file. Only the exporter's keyfile loader SHALL read it. The operator replaces the token file directly on the data volume, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings.
+The TOML file (`immudb.toml`) SHALL NOT contain the token itself; it SHALL only reference `token_path`.
 
 #### Scenario: Mode 0644 token rejected
 - **WHEN** `/data/audit_export/immudb.token` exists with mode 0644
 - **THEN** the loader SHALL refuse to read it
 - **AND** the exporter SHALL refuse to start
 - **AND** an audit record `audit_export_attempt code = -EACCES` SHALL be appended
+
+### Requirement: Token contents stay out of commands and audit records
+
+No management command SHALL accept, print, write or record token contents, and `audit-export status` SHALL NOT read the token file. Only the exporter's keyfile loader SHALL read it. The operator replaces the token file directly on the data volume, and the replacement itself SHALL NOT append an audit record. A `config_write` record for `exporter.token_path` contains the old and new path strings.
 
 #### Scenario: Token rotation leaves no token in the audit log
 - **WHEN** an operator replaces the token file on the data volume
@@ -167,9 +173,7 @@ build feature and validated TOML `enabled = true` are present. Local credential,
 saved-state and trust-storage preflight SHALL precede worker creation and remote
 connections. Invalid local startup configuration or audit storage SHALL refuse
 normal container startup before HTTP binds. The authenticated console SHALL
-remain available to repair a refused exporter activation. Once local setup
-succeeds, remote transport and verification failures SHALL follow the existing
-retry/halt policy rather than stop inference service.
+remain available to repair a refused exporter activation.
 
 #### Scenario: Unsafe local setup refuses normal startup
 - **WHEN** enabled export has an unsafe credential file, invalid saved anchor,
@@ -181,6 +185,12 @@ retry/halt policy rather than stop inference service.
 #### Scenario: State path collides with the configuration file
 - **WHEN** `state_path`, or its `.tmp` or `.lock` sibling, names the configuration file or its `.tmp` stage
 - **THEN** exporter activation SHALL be refused before any of these files is created, locked or removed
+
+### Requirement: Remote failures after container startup
+
+Once local setup
+succeeds, remote transport and verification failures SHALL follow the existing
+retry/halt policy rather than stop inference service.
 
 #### Scenario: Remote outage after valid local setup
 - **WHEN** local preflight succeeds but the configured endpoint is unreachable

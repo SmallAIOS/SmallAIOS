@@ -15,7 +15,7 @@
 
 /// CRC32C (Castagnoli) polynomial, reflected form.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — public CRC polynomial, not a secret
+// Public CRC polynomial, not a secret
 const CRC32C_POLY_REFLECTED: u32 = 0x82F63B78;
 
 /// Compute F2FS CRC32C with an explicit `seed`.

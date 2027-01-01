@@ -6,6 +6,15 @@
 
 ---
 
+> **State today:** container restart (3.2) and Kubernetes rescheduling (3.3) are
+> done by the container runtime and by Kubernetes. The bare-metal watchdog recovery
+> (3.1, 4.1), the automatic notifications (4.4) and the ML-DSA-65 model signature
+> check (5.2) are **planned**. No kernel drives a hardware watchdog, and the
+> container loads models without checking a hash or a signature. The times below
+> are targets, not measurements.
+
+---
+
 ## 1. Recovery Time Objectives (RTO)
 
 | Deployment Class | RTO | Rationale |
@@ -27,14 +36,14 @@
 |-----------|-----|-----------|
 | Configuration state | Zero data loss | Persisted to durable storage before being applied (local disk, ConfigMap/Secret) |
 | Audit logs | Zero acknowledged loss | Flushed to durable storage or transmitted to remote syslog before acknowledgment |
-| Model state | Recoverable | OCI registry stores all model versions; integrity verified on reload (SHA-256) |
+| Model state | Recoverable | OCI registry stores all model versions; integrity check on reload (SHA-256) is planned, compare the hash by hand |
 | Inference state | Ephemeral | In-flight inference requests may be lost; clients must implement retry logic |
 
 ---
 
 ## 3. Automatic Recovery Mechanisms
 
-### 3.1 Bare-Metal Watchdog Recovery
+### 3.1 Bare-Metal Watchdog Recovery (planned)
 
 **Trigger:** Hardware watchdog timer expires (kernel failed to service within timeout).
 
@@ -92,7 +101,7 @@
 
 ## 4. Failover Procedures
 
-### 4.1 Bare-Metal Failover
+### 4.1 Bare-Metal Failover (planned)
 
 | Step | Action | Expected Duration | If Step Fails |
 |------|--------|-------------------|---------------|
@@ -126,7 +135,7 @@
 | 6 | Readiness probe passes | < 5 s | Pod not added to service; CrashLoopBackOff |
 | 7 | Service endpoints updated | < 2 s | Endpoint controller reconciliation |
 
-### 4.4 Failover Notification
+### 4.4 Failover Notification (planned)
 
 When any failover procedure executes:
 1. Audit log entry generated: `system_boot` event with `recovery=true` flag
@@ -147,8 +156,8 @@ When any failover procedure executes:
 ### 5.2 Model Restore
 1. Identify target model version (OCI tag or content hash)
 2. Pull model from registry: `oci pull <registry>/<model>:<tag>`
-3. Verify integrity: SHA-256 hash match
-4. Verify signature: ML-DSA-65 signature check against trusted public key
+3. Verify integrity: SHA-256 hash match (by hand, for example with `sha256sum`)
+4. Verify signature: ML-DSA-65 signature check against trusted public key (planned)
 5. Load into ONNX runtime
 6. Run inference sanity check (if test inputs configured)
 

@@ -1,7 +1,11 @@
 # kernel-syscalls Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines the system calls added for login and user management, boot
+confirmation, file access and adding or removing models. The numbers and the
+tested handler logic exist, but the kernel's dispatch still answers most of
+these calls with `-ENOSYS`.
+
 ## Requirements
 ### Requirement: Six new auth syscalls in a new Auth category
 The kernel SHALL expose six new syscalls in a **new Auth category** (`0x90`–`0x95`), aligning with the existing SmallAIOS categorized scheme (Memory `0x00–0x0F`, Task `0x10–0x1F`, IPC `0x20–0x2F`, ONNX `0x30–0x3F`, Device `0x40–0x4F`, System `0x50–0x5F`, Capability `0x60–0x6F`, POSIX `0x70–0x8F`). `SYSCALL_TABLE_SIZE` is bumped from `0x90` to `0xA0` to make room (already pre-reserved by `wave0-scaffolding-stubs`); `0x96–0x9F` are reserved for future auth-related additions. Existing kernel syscall ABI convention applies (pointers + lengths in successive arg registers, return value in the standard return register):

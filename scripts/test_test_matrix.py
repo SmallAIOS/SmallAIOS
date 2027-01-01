@@ -126,6 +126,34 @@ class EmitTests(unittest.TestCase):
         include = j.loads(buf.getvalue())["include"]
         self.assertEqual([e["group"] for e in include], ["mac", "special"])
 
+    def test_gha_except_runner(self):
+        import io, json as j
+        from contextlib import redirect_stdout
+        groups = dict(self.GROUPS, mac2={"crates": ["e"], "runner": "macos-15"})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            test_matrix.emit_gha(groups, except_groups=["default"], except_runners=["macos"])
+        include = j.loads(buf.getvalue())["include"]
+        self.assertEqual([e["group"] for e in include], ["special"])
+
+    def test_run_runner_takes_every_group_of_that_runner(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        groups = dict(self.GROUPS, mac2={"crates": ["e"], "runner": "macos-15"},
+                      macoff={"crates": ["f"], "runner": "macos-latest", "ci": False})
+        ran = []
+        with mock.patch.object(test_matrix, "run_group",
+                               side_effect=lambda g, name, dry_run=False: ran.append(name) or 0):
+            self.assertEqual(test_matrix.run_runner(groups, "macos"), 0)
+        self.assertEqual(ran, ["mac", "mac2"])
+        with mock.patch.object(test_matrix, "run_group", side_effect=[3, 0]):
+            self.assertEqual(test_matrix.run_runner(groups, "macos"), 3)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(test_matrix.run_runner(groups, "windows"), 1)
+        self.assertIn("no ci group has a runner", buf.getvalue())
+
     def test_host_compatible_arch_gate(self):
         import platform
         machine = platform.machine().lower()

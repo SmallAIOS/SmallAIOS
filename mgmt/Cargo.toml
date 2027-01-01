@@ -29,7 +29,6 @@ default = []
 # - `bus-zenoh`: enable Zenoh-backed admin/telemetry surfaces.
 # - `bus-dds`: enable DDS-backed admin (placeholder).
 # - `formal-gate`: formal verification gates for CI.
-# - `signed-checkpoints`: ML-DSA-65 signed audit-log checkpoints.
 # - `mgmt-token-mldsa`: opt-in ML-DSA-65 signed JWT-style tokens
 #   (Phase 7 — opaque random tokens remain the default; this feature
 #   adds an additional path, it does not disable opaque tokens).
@@ -41,6 +40,5 @@ default = []
 bus-zenoh = []
 bus-dds = []
 formal-gate = []
-signed-checkpoints = []
 mgmt-token-mldsa = []
 mgmt-token-ed25519-legacy = []

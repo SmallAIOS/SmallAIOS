@@ -25,10 +25,20 @@ services:
       - SMALLAIOS_BUS_BACKEND=none
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      # The image is built FROM scratch: it has no shell and no curl. The
+      # binary asks its own server at /healthz and ends with an error if
+      # there is no good answer.
+      #
+      # Limit: the server answers one request at a time. While it writes a
+      # long answer, or another client holds its connection, the check gets
+      # no answer in its 3 seconds and fails. 30 failed checks in a row, about
+      # 5 minutes, make the container "unhealthy". That can still be a busy
+      # server and no dead one: do not let a supervisor restart on it without
+      # looking. Compose itself does not restart an unhealthy container.
+      test: ["CMD", "/smallaios", "--health-check"]
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 30
       start_period: 5s
 
   smallaios-gpu:

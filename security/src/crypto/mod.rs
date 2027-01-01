@@ -4,12 +4,12 @@
 //! Cryptographic primitives for SmallAIOS.
 //!
 //! Implements post-quantum and classical cryptography:
-//! - SHA-3-256 and SHAKE256 (FIPS 202)
+//! - SHA-3-256, SHA-3-512, SHAKE128 and SHAKE256 (FIPS 202)
 //! - Blake2b (RFC 7693) — backend for Argon2id's variable-length hash
 //! - AES-256-GCM (FIPS 197 + SP 800-38D)
-//! - CSPRNG (SHAKE256-based, seeded from RDRAND/RNDR)
-//! - ML-KEM-768 (FIPS 203) — key encapsulation
-//! - ML-DSA-65 (FIPS 204) — digital signatures
+//! - CSPRNG (SHAKE256-based; see `csprng` for its sources)
+//! - ML-KEM-768 — key encapsulation (FIPS 203)
+//! - ML-DSA-65 — digital signatures (FIPS 204)
 //! - ECDSA-P256/SHA-256 signature verification (X9.62, verify-only)
 //! - Hybrid modes (classical + PQC)
 //! - Constant-time utilities
@@ -29,6 +29,8 @@ mod ecdsa_p256_test_vectors;
 pub mod ed25519;
 pub mod field25519;
 pub mod hybrid;
+#[cfg(test)]
+mod kat;
 pub mod key_manager;
 pub mod mgf1;
 pub mod ml_dsa;

@@ -1,7 +1,12 @@
 # cuda-container-runtime Specification
 
 ## Purpose
-TBD - created by archiving changes safetensors-model-loader-v1 and jetson-orin-container-v1. Update Purpose after archive.
+
+Defines what the CUDA backend must provide for model sessions in the
+container: BF16 inputs and outputs, weights held in GPU memory, sharing one
+GPU runtime between sessions, and thread safety. It also requires a compile
+check of the CUDA features in continuous integration.
+
 ## Requirements
 ### Requirement: BF16 tensor I/O for GPU dispatch
 GPU dispatch SHALL accept BF16 input tensors and produce BF16 output tensors directly, without requiring f32 conversion at the host boundary.

@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Fuzz target coverage
-The CI fuzz matrix was six fuzz targets (ONNX protobuf, ONNX tensor, IPC, TCP, UDP, USB) at 60 s each. It SHALL now include nine targets — the original six plus `fuzz_syscall_abi`, `fuzz_pqc_mlkem768`, `fuzz_pqc_mldsa65`. PQC differential targets SHALL upload `cargo-fuzz coverage` HTML as a nightly artifact.
+The CI fuzz matrix was six fuzz targets (ONNX protobuf, ONNX tensor, IPC, TCP, UDP, USB) at 60 s each. It SHALL now include the original six plus `fuzz_syscall_abi`.
 
 #### Scenario: PR CI fuzz matrix executes all targets
 - **WHEN** a PR opens against `develop` or `main`
-- **THEN** the CI matrix runs each of the nine targets for 60 s and blocks merge on any panic, sanitizer violation, or differential mismatch
+- **THEN** the CI matrix runs each of these targets for 60 s and blocks merge on any panic or sanitizer violation
 
 ## ADDED Requirements
 

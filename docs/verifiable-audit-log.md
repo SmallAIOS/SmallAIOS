@@ -253,9 +253,9 @@ checklist:
    `endpoint` (DNS name or IP literal, RFC 6125 rules), and the
    chain must be Ed25519 / ECDSA-P256 / RSA-PSS signed —
    PKCS#1 v1.5 and SHA-1 are refused.
-5. Optional: `tls.require_pqc = true` for hybrid
-   X25519+ML-KEM-768 key exchange — only if the endpoint
-   supports it; classical fallback is then refused.
+5. Set `tls.require_pqc = true` only if the TLS end of the server
+   supports `X25519MLKEM768`. With `true`, classical fallback is
+   refused and the export stops.
 
 The native transport offers and requires ALPN `h2` before sending HTTP/2
 bytes. A valid initial CertificateRequest receives an empty Certificate;
@@ -589,7 +589,7 @@ Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
 
 At normal disabled startup, one bounded TOML read is allowed to discover this
 setting. No exporter queue, tap, worker, timer, host identity, token/state/trust
-load, socket, or HTTP service record follows. Health-check mode bypasses even that read.
+load, socket, or HTTP service record follows. Health-check mode bypasses even that read: it only asks the running server at `/healthz`.
 
 ## Removing the feature entirely
 

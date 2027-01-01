@@ -8,7 +8,11 @@
 //! - PATH_CHALLENGE / PATH_RESPONSE exchange
 //! - Migration to new network paths
 //! - NAT rebinding detection
+//!
+//! Sending a challenge is refused: it proves nothing unless it is random, and
+//! this crate has no random source. So no new path is ever validated.
 
+use crate::NetError;
 use alloc::vec::Vec;
 
 /// Path validation state.
@@ -97,7 +101,7 @@ pub struct MigrationManager {
     previous_path: Option<NetworkPath>,
     /// Pending PATH_RESPONSE data to send.
     pending_response: Option<[u8; 8]>,
-    /// Deterministic seed for challenge data.
+    /// Fixed seed of the stand-in generator that unit tests use.
     challenge_seed: u64,
 }
 
@@ -150,32 +154,35 @@ impl MigrationManager {
         local_addr: &[u8],
         remote_addr: &[u8],
         now_us: u64,
-    ) -> [u8; 8] {
-        let challenge = self.generate_challenge();
+    ) -> Result<[u8; 8], NetError> {
+        let challenge = self.generate_challenge()?;
         let mut path = NetworkPath::new(local_addr, remote_addr);
         path.challenge_data = Some(challenge);
         path.challenge_sent_us = now_us;
         path.challenge_attempts = 1;
         self.pending_path = Some(path);
-        challenge
+        Ok(challenge)
     }
 
     /// Generate a PATH_CHALLENGE for the pending path.
-    pub fn generate_challenge_for_pending(&mut self, now_us: u64) -> Option<[u8; 8]> {
+    pub fn generate_challenge_for_pending(
+        &mut self,
+        now_us: u64,
+    ) -> Result<Option<[u8; 8]>, NetError> {
         // Check if there's already an active challenge
         if let Some(ref path) = self.pending_path {
             if path.challenge_data.is_some() && path.challenge_attempts > 0 {
-                return path.challenge_data;
+                return Ok(path.challenge_data);
             }
         } else {
-            return None;
+            return Ok(None);
         }
-        let challenge = self.generate_challenge();
+        let challenge = self.generate_challenge()?;
         let path = self.pending_path.as_mut().unwrap();
         path.challenge_data = Some(challenge);
         path.challenge_sent_us = now_us;
         path.challenge_attempts += 1;
-        Some(challenge)
+        Ok(Some(challenge))
     }
 
     /// Handle a received PATH_CHALLENGE (we must respond with PATH_RESPONSE).
@@ -210,16 +217,19 @@ impl MigrationManager {
     }
 
     /// Check if the pending path validation has timed out.
-    pub fn check_challenge_timeout(&mut self, now_us: u64) -> bool {
+    ///
+    /// Returns `true` when the path has failed. A path that is due for
+    /// another challenge gets one, or an error if none can be generated.
+    pub fn check_challenge_timeout(&mut self, now_us: u64) -> Result<bool, NetError> {
         // Early checks with immutable borrow
         let (should_fail, should_retry) = match self.pending_path.as_ref() {
-            None => return false,
+            None => return Ok(false),
             Some(path) => {
                 if path.state != PathState::Validating {
-                    return false;
+                    return Ok(false);
                 }
                 if now_us.saturating_sub(path.challenge_sent_us) < path.challenge_timeout_us {
-                    return false;
+                    return Ok(false);
                 }
                 if path.challenge_attempts >= path.max_challenge_attempts {
                     (true, false)
@@ -231,17 +241,17 @@ impl MigrationManager {
 
         if should_fail {
             self.pending_path.as_mut().unwrap().state = PathState::Failed;
-            return true;
+            return Ok(true);
         }
 
         if should_retry {
-            let challenge = self.generate_challenge();
+            let challenge = self.generate_challenge()?;
             let path = self.pending_path.as_mut().unwrap();
             path.challenge_data = Some(challenge);
             path.challenge_sent_us = now_us;
             path.challenge_attempts += 1;
         }
-        false
+        Ok(false)
     }
 
     /// Revert to the previous path if migration failed.
@@ -262,7 +272,8 @@ impl MigrationManager {
             .is_some_and(|p| p.state == PathState::Validating)
     }
 
-    fn generate_challenge(&mut self) -> [u8; 8] {
+    fn generate_challenge(&mut self) -> Result<[u8; 8], NetError> {
+        super::require_crypto()?;
         let mut data = [0u8; 8];
         let mut state = self.challenge_seed;
         for byte in &mut data {
@@ -272,7 +283,7 @@ impl MigrationManager {
             *byte = (state >> 33) as u8;
         }
         self.challenge_seed = state;
-        data
+        Ok(data)
     }
 }
 
@@ -333,7 +344,7 @@ mod tests {
     fn test_initiate_migration() {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
-        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000);
+        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
         assert!(mgr.has_pending_migration());
         assert_eq!(challenge.len(), 8);
     }
@@ -355,7 +366,7 @@ mod tests {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
 
-        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000);
+        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
 
         // Receive matching response
         assert!(mgr.on_path_response(challenge));
@@ -371,7 +382,7 @@ mod tests {
     fn test_wrong_response() {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
-        mgr.initiate_migration(b"local2", b"remote2", 1000);
+        mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
 
         // Wrong response data
         assert!(!mgr.on_path_response([0xFF; 8]));
@@ -382,19 +393,19 @@ mod tests {
     fn test_challenge_timeout() {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
-        mgr.initiate_migration(b"local2", b"remote2", 1000);
+        mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
 
         // Not timed out yet
-        assert!(!mgr.check_challenge_timeout(500_000));
+        assert!(!mgr.check_challenge_timeout(500_000).unwrap());
 
         // After timeout — should retry (attempt 2)
-        assert!(!mgr.check_challenge_timeout(1_100_000));
+        assert!(!mgr.check_challenge_timeout(1_100_000).unwrap());
 
         // After timeout again — retry (attempt 3 = max)
-        assert!(!mgr.check_challenge_timeout(2_200_000));
+        assert!(!mgr.check_challenge_timeout(2_200_000).unwrap());
 
         // After max attempts — should fail
-        assert!(mgr.check_challenge_timeout(3_300_000));
+        assert!(mgr.check_challenge_timeout(3_300_000).unwrap());
     }
 
     #[test]
@@ -402,7 +413,7 @@ mod tests {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
 
-        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000);
+        let challenge = mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
         mgr.on_path_response(challenge);
 
         // Now revert
@@ -422,10 +433,10 @@ mod tests {
     fn test_unique_challenges() {
         let mut mgr = MigrationManager::new();
         mgr.set_initial_path(b"local1", b"remote1");
-        let c1 = mgr.initiate_migration(b"local2", b"remote2", 1000);
+        let c1 = mgr.initiate_migration(b"local2", b"remote2", 1000).unwrap();
         // Reset pending for second challenge
         mgr.pending_path = None;
-        let c2 = mgr.initiate_migration(b"local3", b"remote3", 2000);
+        let c2 = mgr.initiate_migration(b"local3", b"remote3", 2000).unwrap();
         assert_ne!(c1, c2);
     }
 }

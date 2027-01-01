@@ -188,7 +188,7 @@ pub mod mldsa {
         for (i, slot) in seed.iter_mut().enumerate() {
             *slot = ((acc >> (i % 8 * 8)) & 0xFF) as u8;
         }
-        let sig = ml_dsa_65_sign(sk, signed_input.as_bytes(), &seed)
+        let sig = ml_dsa_65_sign(sk, signed_input.as_bytes(), b"", &seed)
             .map_err(|_| TokenError::SignatureInvalid)?;
         let sig_b64 = base64url_encode(sig.as_bytes());
         let mut out = signed_input;
@@ -224,7 +224,7 @@ pub mod mldsa {
         signed_input.push_str(claims_b64);
         let sig = smallaios_security::crypto::ml_dsa::MlDsaSignature::from_slice(&sig_bytes)
             .map_err(|_| TokenError::Malformed)?;
-        ml_dsa_65_verify(pk, signed_input.as_bytes(), &sig)
+        ml_dsa_65_verify(pk, signed_input.as_bytes(), b"", &sig)
             .map_err(|_| TokenError::SignatureInvalid)?;
         let claims = parse_claims(&claims_bytes).ok_or(TokenError::Malformed)?;
         if claims.exp <= now_unix {

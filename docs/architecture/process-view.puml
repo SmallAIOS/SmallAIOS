@@ -1,59 +1,70 @@
-@startuml SmallAIOS Process View
+@startuml SmallAIOS Process View Container
+' State of the develop branch.
+' Sources: container/src/main.rs (order of the steps),
+'          container/src/server.rs (request loop).
 !theme plain
-title SmallAIOS Process View — Boot to Inference
+title SmallAIOS Process View — Container, from Start to Answer\nworks today
 
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
+skinparam ActivityBackgroundColor #D5F5E3
+skinparam ActivityBorderColor #27AE60
 
-|Boot|
+|Start|
 start
-:Platform init (arch-specific);
-note right: x86: GDT/IDT/APIC\nARM: GICv3/MMU\nRISC-V: SBI/PLIC
-:Enable paging & map kernel;
-:Initialize buddy allocator;
-:Initialize slab allocator;
-:Initialize tensor pool;
-
-|Scheduler|
-:Create idle task;
-:Create init task;
-
-|Security|
-:Initialize capability registry;
-:Initialize CSPRNG (seed from RDRAND/TRNG);
-:Initialize key manager;
-if (verified-boot enabled?) then (yes)
-  :Verify boot measurements;
-  :Check kernel signature;
+if (--health-check?) then (yes)
+  :Ask the running server\nat /healthz;
+  note right: "ok" and exit code 0 only for\na good answer, else exit code 1.
+  stop
 else (no)
 endif
+:Start the audit exporter\n(only with feature audit-export);
+:Read SMALLAIOS_* environment variables;
+:Open the CUDA device\n(only with feature cuda\nand SMALLAIOS_GPU_BACKEND=cuda);
+note right: If this fails, the container\nwarns and uses the CPU.
 
-|Init|
-:Parse container config;
-:Initialize network stack;
-note right: ARP/NDP, DHCP/static IP\nTCP listeners, QUIC endpoints
-:Initialize IPC pub/sub;
-:Load ONNX model;
-note right: Parse protobuf\nBuild operator graph\nAllocate tensors
+|Models|
+:Find models in SMALLAIOS_MODEL_DIR,\nwithin the memory budget;
+:Parse each .onnx file\nand prepare a session;
 
-|Inference Loop|
+|Server|
+#FEF9E7:Start the bus runner thread\n(only if SMALLAIOS_BUS_BACKEND is set);
+note right
+  Library only. Zenoh and DDS have no
+  network transport. CAN uses a stand-in
+  controller and an empty routing table.
+end note
+:Bind 0.0.0.0, port SMALLAIOS_PORT\nplain HTTP, no TLS, no login;
+
+|Models|
+:Load tokenizers for chat;
+note right: Granite directories load on the CPU\nwith feature safetensors.
+
+|Server|
+:Register the routes;
+
+|Requests|
 repeat
-  :Receive input (IPC/network);
-  :Allocate input tensor;
-  :Execute ONNX graph;
+  :Accept one connection;
+  switch (Route)
+  case (inference)
+    :POST /v1/inference\n\nRun the ONNX graph,\noperator by operator;
+  case (chat)
+    :POST /v1/chat/completions\nPOST /v1/messages\n\nPrompt, tokens, generation loop,\nJSON or event stream;
+  case (status)
+    :GET /v1/models, /healthz,\n/readyz, /metrics\n\nAnswer from memory;
+  endswitch
+  :Write the response and close;
   note right
-    Cooperative scheduling:
-    yield between operators
-    (Conv → yield → MatMul → yield → ...)
+    One thread serves one request at a time.
+    /metrics gives the number of loaded models
+    and of inference requests.
   end note
-  :Send output (IPC/network);
-  :Free tensors;
-repeat while (running)
+repeat while (SIGTERM or SIGINT?) is (no) not (yes)
 
 |Shutdown|
-:Flush logs;
-:Release capabilities;
-:Halt CPU;
+:Join the runner threads;
+:Record the stop\n(only with feature audit-export);
 stop
 
 @enduml

@@ -518,7 +518,9 @@ mod tests {
         let batch = chain.seal_batch(vec![make_entry(0)]);
         let mut signed = SignedAuditBatch::new(batch);
         assert!(!signed.is_signed);
-        assert!(signed.set_signature(&[0u8; ML_DSA_65_SIG_SIZE], [0x01; 16]));
+        assert!(signed
+            .set_signature(&[0u8; ML_DSA_65_SIG_SIZE], [0x01; 16])
+            .is_ok());
         assert!(signed.is_signed);
     }
 
@@ -528,7 +530,7 @@ mod tests {
         let mut chain = IntegrityChain::new();
         let batch = chain.seal_batch(vec![make_entry(0)]);
         let mut signed = SignedAuditBatch::new(batch);
-        assert!(!signed.set_signature(&[0u8; 10], [0u8; 16]));
+        assert!(signed.set_signature(&[0u8; 10], [0u8; 16]).is_err());
         assert!(!signed.is_signed);
     }
 
@@ -538,7 +540,9 @@ mod tests {
         let mut chain = IntegrityChain::new();
         let batch = chain.seal_batch(vec![make_entry(0)]);
         let mut signed = SignedAuditBatch::new(batch);
-        assert!(!signed.set_signature(&[0u8; ML_DSA_65_SIG_SIZE + 1], [0u8; 16]));
+        assert!(signed
+            .set_signature(&[0u8; ML_DSA_65_SIG_SIZE + 1], [0u8; 16])
+            .is_err());
         assert!(!signed.is_signed);
     }
 
@@ -548,7 +552,7 @@ mod tests {
         let mut chain = IntegrityChain::new();
         let batch = chain.seal_batch(vec![make_entry(0)]);
         let mut signed = SignedAuditBatch::new(batch);
-        assert!(!signed.set_signature(&[], [0u8; 16]));
+        assert!(signed.set_signature(&[], [0u8; 16]).is_err());
         assert!(!signed.is_signed);
     }
 }

@@ -117,7 +117,7 @@ impl MessageMetadata {
     }
 }
 
-/// A formally verified message type.
+/// A message type with its invariants and the hash of the file with its proofs.
 #[derive(Debug, Clone, Copy)]
 pub struct VerifiedMessageType {
     /// Unique message type identifier.
@@ -138,8 +138,9 @@ pub struct VerifiedMessageType {
 }
 
 impl VerifiedMessageType {
-    /// Whether the formal proof is completed (schema_hash is non-zero).
-    pub fn is_verified(&self) -> bool {
+    /// Whether the type names a proof file by its hash. It does not say that
+    /// anybody checked the proof: CI does not run the Lean proofs.
+    pub fn has_proof_hash(&self) -> bool {
         self.schema_hash.iter().any(|&b| b != 0)
     }
 }
@@ -561,14 +562,14 @@ mod tests {
     // ── VerifiedMessageType ──
 
     #[test]
-    fn verified_hash_is_not_zero() {
+    fn proof_hash_is_not_zero() {
         let mt = &DEFAULT_MESSAGE_TYPES[0];
-        assert!(mt.is_verified());
+        assert!(mt.has_proof_hash());
         assert_ne!(mt.schema_hash, UNVERIFIED_HASH);
     }
 
     #[test]
-    fn verified_hash_is_verified() {
+    fn any_hash_but_zero_counts() {
         let mut hash = UNVERIFIED_HASH;
         hash[0] = 0xAB;
         let mt = VerifiedMessageType {
@@ -580,7 +581,7 @@ mod tests {
             mode: EnforcementMode::Enforcing,
             invariants: &[],
         };
-        assert!(mt.is_verified());
+        assert!(mt.has_proof_hash());
     }
 
     // ── MessageTypeRegistry ──
@@ -662,14 +663,25 @@ mod tests {
     }
 
     #[test]
-    fn default_types_all_verified() {
+    fn default_types_all_have_a_proof_hash() {
         for mt in DEFAULT_MESSAGE_TYPES {
             assert!(
-                mt.is_verified(),
+                mt.has_proof_hash(),
                 "Default type '{}' should have proof-derived hash",
                 mt.name
             );
         }
+    }
+
+    /// Fails when a proof file changes, so that the hashes get renewed only
+    /// after somebody has checked the proofs again.
+    #[test]
+    fn proof_hashes_match_the_proof_files() {
+        use crate::crypto::sha3::sha3_256;
+        let tensor = include_bytes!("../../formal/lean4/TensorTypeInvariants.lean");
+        let registry = include_bytes!("../../formal/lean4/MessageTypeProperties.lean");
+        assert_eq!(*sha3_256(tensor).as_bytes(), TENSOR_PROOF_HASH);
+        assert_eq!(*sha3_256(registry).as_bytes(), REGISTRY_PROOF_HASH);
     }
 
     #[test]

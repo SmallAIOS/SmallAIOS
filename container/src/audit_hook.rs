@@ -115,8 +115,8 @@ mod imp {
                 }),
                 port.parse().unwrap_or(0),
             )?;
-            // Every accepted model, serving or not: the metadata-only handler
-            // also answers for models without a session.
+            // Every accepted model, serving or not, so that requests for one
+            // without a session are counted under its name.
             let accepted = models.iter().filter(|model| model.loaded);
             audit.install(http.route_table(), accepted.map(|m| m.name.as_str()));
             http.set_request_observer(Arc::new(Observer(Arc::clone(audit))));
@@ -178,9 +178,8 @@ mod tests {
     fn server(manager: &Arc<ModelManager>) -> (HttpServer, Arc<AtomicBool>, SocketAddr) {
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut http = HttpServer::bind("127.0.0.1:0", Arc::clone(&shutdown)).unwrap();
-        let mgr = Arc::clone(manager);
         http.route_fn("POST", "/v1/inference", move |req| {
-            handlers::handle_inference(req, &mgr)
+            handlers::handle_inference_exec(req, &BTreeMap::new())
         });
         let mgr = Arc::clone(manager);
         http.route_fn("GET", "/v1/models/", move |req| {
@@ -251,7 +250,7 @@ mod tests {
         let running = std::thread::spawn(move || http.run());
 
         let prompt = r#"{"model":"known","prompt":"SENTINEL-PROMPT"}"#;
-        assert!(request(addr, "POST /v1/inference", prompt).contains("200 OK"));
+        assert!(request(addr, "POST /v1/inference", prompt).contains("404"));
         let long = format!(r#"{{"model":"SENTINEL{}"}}"#, "x".repeat(300));
         for body in [r#"{"model":"SENTINEL-MODEL"}"#, &long] {
             assert!(request(addr, "POST /v1/inference", body).contains("404"));
@@ -309,7 +308,7 @@ mod tests {
             summaries,
             [
                 ("POST /v1/inference", "-", 0, 2),
-                ("POST /v1/inference", "known", 1, 0),
+                ("POST /v1/inference", "known", 0, 1),
                 ("GET /v1/models/", "-", 0, 1),
                 ("unmatched", "-", 0, 1),
             ]

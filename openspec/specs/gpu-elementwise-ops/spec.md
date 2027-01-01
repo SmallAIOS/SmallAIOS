@@ -1,7 +1,12 @@
 # gpu-elementwise-ops Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+
+Defines the CUDA kernels for the element-wise operators `Add`, `Mul` and
+`Silu` in BF16 and F32, which keep transformer inference on the GPU without
+copies to host memory. They reject other data types before launching a
+kernel.
+
 ## Requirements
 ### Requirement: GPU element-wise Add
 The runtime SHALL provide a GPU implementation of `Add` for BF16 and F32 tensors, callable from `dispatch_gpu_node` with device-resident inputs and outputs.

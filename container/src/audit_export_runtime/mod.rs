@@ -445,7 +445,7 @@ fn apply_kv(cfg: &mut Config, key: &str, value: &TomlValue) -> Result<(), String
             cfg.auth_mode = match parse_string(value)?.as_str() {
                 "bearer" => AuthMode::Bearer,
                 "mtls" => AuthMode::Mtls,
-                other => return Err(format!("invalid auth_mode '{other}'")),
+                _ => return Err("invalid auth_mode: expected 'bearer' or 'mtls'".into()),
             }
         }
         "exporter.token_path" => cfg.token_path = parse_string(value)?,
@@ -1104,6 +1104,17 @@ exclude_actions = []
                 }
                 other => panic!("wrong field type accepted for {section}.{field}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn invalid_auth_mode_error_does_not_echo_the_input() {
+        match load_config(b"[exporter]\nauth_mode = 'pasted-token'\n") {
+            Err(RuntimeError::BadConfig(message)) => {
+                assert!(message.contains("exporter.auth_mode"), "{message}");
+                assert!(!message.contains("pasted-token"), "{message}");
+            }
+            _ => panic!("invalid auth_mode accepted"),
         }
     }
 

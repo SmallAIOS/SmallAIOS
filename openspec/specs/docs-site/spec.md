@@ -1,7 +1,11 @@
 # docs-site Specification
 
 ## Purpose
-TBD - created by archiving change github-pages-v1. Update Purpose after archive.
+
+Defines the look, navigation and content structure of the Sphinx
+documentation site, including requirement tables, PlantUML diagrams and the
+mix of Markdown and reStructuredText pages.
+
 ## Requirements
 ### Requirement: Dark-mode glass theme with Furo base
 The documentation site SHALL use the Furo Sphinx theme configured for dark mode as the default appearance. Custom CSS SHALL apply a glass/translucent effect to the sidebar and content areas using `backdrop-filter: blur(12px)`, `background: rgba(30, 30, 40, 0.75)`, and `border: 1px solid rgba(255, 255, 255, 0.08)`. The color scheme SHALL use dark backgrounds (#1a1a2e base, #16213e secondary) with light text (#e0e0e0) and accent colors for links and headings.

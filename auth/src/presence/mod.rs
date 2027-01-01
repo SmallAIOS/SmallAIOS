@@ -25,8 +25,8 @@
 //!
 //! ## Status
 //!
-//! The MMIO / fw_cfg reads are stubbed; the trait dispatch and
-//! aggregation logic is the load-bearing surface. Real GPIO probes will
+//! No provider reads its hardware signal yet. Each one therefore reports
+//! "not present", and the recovery path stays closed. Real GPIO probes will
 //! land alongside `embedded-filesystem-v1` Phase 7 / `unikernel-orin-bringup-v1`
 //! Phase 3.
 
@@ -109,19 +109,25 @@ impl PhysicalPresenceRegistry {
     }
 }
 
+/// The answer of a provider whose hardware signal is not read yet: "not
+/// present" in a product build, whatever its constructor got. The value of
+/// the constructor counts only in the unit tests of this crate.
+fn stand_in(value: bool) -> bool {
+    cfg!(test) && value
+}
+
 // ─── x86 GPIO line ───────────────────────────────────────────────────────────
 
-/// x86 GPIO presence provider. The actual MMIO read is stubbed for v1;
-/// the trait surface is the load-bearing piece. Set `assert` at
-/// construction so tests / kernel boot flag the line.
+/// x86 GPIO presence provider. The line is not read yet, so it reports
+/// "not present" in every product build.
 pub struct PresenceX86Gpio {
     assert: bool,
     line_id: u32,
 }
 
 impl PresenceX86Gpio {
-    /// Construct a provider for a specific GPIO line. `assert` is the
-    /// initial / stub state — production wire-up reads MMIO.
+    /// Construct a provider for a specific GPIO line. Only the tests of
+    /// this crate use `assert`.
     pub const fn new(line_id: u32, assert: bool) -> Self {
         Self { assert, line_id }
     }
@@ -138,9 +144,7 @@ impl PhysicalPresenceProvider for PresenceX86Gpio {
     }
 
     fn asserted(&self) -> bool {
-        // Production: read MMIO at base + (line_id / 32) * 4, mask
-        // bit (line_id % 32). Stubbed for v1.
-        self.assert
+        stand_in(self.assert)
     }
 }
 
@@ -148,13 +152,14 @@ impl PhysicalPresenceProvider for PresenceX86Gpio {
 
 /// QEMU `fw_cfg` presence provider — looks at the
 /// `opt/smallaios/phys-presence` flag passed via `qemu -fw_cfg
-/// name=opt/smallaios/phys-presence,string=1`.
+/// name=opt/smallaios/phys-presence,string=1`. Nothing reads the flag
+/// yet, so it reports "not present" in every product build.
 pub struct PresenceQemuFwCfg {
     assert: bool,
 }
 
 impl PresenceQemuFwCfg {
-    /// Construct with the `fw_cfg` value (`true` if the flag is `1`).
+    /// Construct the provider. Only the tests of this crate use `assert`.
     pub const fn new(assert: bool) -> Self {
         Self { assert }
     }
@@ -166,7 +171,7 @@ impl PhysicalPresenceProvider for PresenceQemuFwCfg {
     }
 
     fn asserted(&self) -> bool {
-        self.assert
+        stand_in(self.assert)
     }
 }
 
@@ -197,7 +202,7 @@ impl PhysicalPresenceProvider for PresenceRiscvGpio {
     }
 
     fn asserted(&self) -> bool {
-        self.assert
+        stand_in(self.assert)
     }
 }
 
@@ -206,7 +211,8 @@ impl PhysicalPresenceProvider for PresenceRiscvGpio {
 /// Honors the `auth.skip-firstboot` boot arg only when the kernel is
 /// signature-verified.
 ///
-/// In v1 this provider trusts the caller (boot path) to flip
+/// No boot path creates this provider today, and no boot path checks the
+/// kernel image. The provider trusts its caller to set
 /// `kernel_verified` to `true` only when the verified-boot stack
 /// confirmed the kernel image. Builds without the `verified-boot`
 /// feature SHALL pass `false` so the provider is permanently disabled.

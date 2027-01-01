@@ -32,8 +32,6 @@ use super::ActiveSquashfsSlot;
 ///
 /// The trailing GUID matches the boot-config GPT partition type
 /// GUID per `fs-ab-boot/spec.md`.
-//
-// lgtm[rust/hard-coded-cryptographic-value]
 pub const UEFI_VARIABLE_NAME: &str = "SmallAIOSBoot-A3F7C2E0-FACE-4FFF-BBBB-000000000000";
 
 /// Errors surfaced by an [`UefiMirror`] implementation.

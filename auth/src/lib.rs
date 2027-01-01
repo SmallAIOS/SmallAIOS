@@ -29,7 +29,7 @@
 //! 7. Zenoh admin keyspace + bearer-token wrapper.
 //! 8. Zenoh telemetry keyspace.
 //! 9. TOTP (RFC 6238) + `totp_setup` syscall.
-//! 10. Audit chain + signed checkpoints + denial audit.
+//! 10. Audit chain + denial audit (signed checkpoints: no signer yet).
 
 #![no_std]
 #![forbid(unsafe_code)]

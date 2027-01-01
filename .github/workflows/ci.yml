@@ -14,6 +14,13 @@ env:
   RUSTFLAGS: "-D warnings"
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
+# Every `run` step is `bash -eo pipefail`: a tool that fails in front of a
+# pipe (`tool | tee log`) fails its step. Without this line GitHub runs
+# `bash -e`, where only the last program of a pipe counts.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   container-audit-feature-off:
     name: Container Audit Export Feature Off
@@ -117,10 +124,14 @@ jobs:
             echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
             exit 1
           fi
-      - name: Build feature-on container and verify health-check startup bypass
+      - name: Build feature-on container and verify the health check
+        # --health-check asks the running server and starts nothing itself.
+        # Without a server it must fail; beside a server it must pass.
+        shell: bash
         run: |
+          set -euo pipefail
           cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
-          target/debug/smallaios-container --health-check
+          bash container/tests/scripts/health-check-smoke.sh target/debug/smallaios-container
 
   immudb-schema-pin:
     name: ImmuDB Schema Pin
@@ -147,14 +158,30 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check the openspec layout
+        run: |
+          python3 scripts/test_check_openspec_layout.py
+          python3 scripts/check_openspec_layout.py
       - run: cargo fmt --manifest-path gpu-kernels/Cargo.toml -- --check
       # orin-ga10b-compute-v1. Here, because this job blocks a merge.
       - name: NVIDIA's GPU firmware is not in the repository
         run: |
           scripts/test-check-no-gpu-firmware.sh
           scripts/check-no-gpu-firmware.sh
+      - name: Check the release file list
+        run: |
+          python3 scripts/test_release_files.py
+          python3 scripts/test_license_list.py
+          python3 scripts/test_release_workflow.py
+          python3 scripts/release_files.py matrix
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
+      # Here, because this job blocks a merge: no ignored error in a mandatory
+      # job, no job without a class, no text from outside in a script.
+      - name: The CI workflow keeps its gate rules
+        run: |
+          python3 scripts/test_check_ci_gates.py
+          python3 scripts/check_ci_gates.py
 
   clippy:
     name: Clippy Lint
@@ -270,8 +297,10 @@ jobs:
         run: python3 scripts/test_matrix.py --verify
       - id: emit
         # `default` runs as the long-standing required "Unit Tests" check
-        # below; the matrix job carries the remaining groups.
-        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default)" >> "$GITHUB_OUTPUT"
+        # below; the matrix job carries the remaining groups. Groups for a
+        # macOS machine (today `arch-apple`) are left out by their runner,
+        # not by name: they have a job of their own, `test-macos`.
+        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default --except-runner macos)" >> "$GITHUB_OUTPUT"
 
   test:
     name: Unit Tests
@@ -302,6 +331,25 @@ jobs:
           toolchain: nightly-2026-02-01
           components: rust-src
       - run: python3 scripts/test_matrix.py --run "${{ matrix.group }}"
+
+  # macOS machines are often not assigned: in December 2026, 5 of 14 runs
+  # of this group were cancelled after about 15 minutes of waiting, before
+  # any of our code ran. So the group has a job of its own, and that job is
+  # not part of "Change Gates": a cancelled run must not block a merge.
+  # A release needs a green run of it for the released commit.
+  test-macos:
+    name: Unit Tests (arch-apple)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      # Every group whose runner is a macOS machine, today only `arch-apple`.
+      - run: python3 scripts/test_matrix.py --run-runner macos
 
   cuda-check:
     name: CUDA Feature Check (cargo check --features cuda)
@@ -426,21 +474,28 @@ jobs:
           components: rust-src, llvm-tools
           targets: riscv64gc-unknown-none-elf
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc
+        # Newer Ubuntu releases ship the RISC-V emulator in its own package;
+        # older ones have it in qemu-system-misc. The last line fails the
+        # step if neither brought it.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          qemu-system-riscv64 --version
+      - name: Check the log checker against known-good and known-bad logs
+        run: scripts/check-riscv-boot.sh --self-test
       - name: Build RISC-V kernel
         run: cargo build --release --target riscv64gc-unknown-none-elf -p smallaios-arch-riscv64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
       - name: Boot in QEMU (timeout 30s)
         run: |
-          timeout 30 qemu-system-riscv64 \
-            -machine virt -cpu rv64 -m 512M -nographic \
-            -bios default \
-            -kernel target/riscv64gc-unknown-none-elf/release/smallaios-riscv64 \
-            -serial stdio 2>&1 | tee boot.log || true
+          # The kernel halts after "Boot complete." and never exits, so the
+          # run ends at the time limit. The log decides, not the exit code.
+          scripts/run-qemu-riscv.sh --log boot.log --timeout 30
           echo "=== Boot log ==="
           cat boot.log
-          echo "=== RISC-V QEMU smoke test completed ==="
+          echo "=== Judging the boot log ==="
+          scripts/check-riscv-boot.sh boot.log
 
   aarch64-qemu-smoke:
     name: AArch64 QEMU Smoke Test (Jetson KVM path)
@@ -469,6 +524,7 @@ jobs:
           # No KVM on GitHub runners — use TCG. Same machine + GIC version as
           # the Jetson recipe path so the kernel exercises the same init shape.
           # Asserts the boot banner that kernel_main() prints unconditionally.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 30 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -487,6 +543,7 @@ jobs:
         run: scripts/check-aarch64-irq-boot.sh --self-test
       - name: Timer interrupt is live and keeps time (GICv3, entered at EL1)
         run: |
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 12 qemu-system-aarch64 \
             -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -497,6 +554,7 @@ jobs:
           # virtualization=on makes QEMU enter the kernel at EL2, the way
           # firmware on real boards does. --entry-el 2 fails the step if
           # the run started at EL1 after all.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
           timeout 12 qemu-system-aarch64 \
             -M virt,gic-version=3,virtualization=on -cpu cortex-a72 -m 1G -nographic \
             -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -524,6 +582,7 @@ jobs:
           # banner and print no heartbeat.
           for run in "1 virt" "2 virt,virtualization=on"; do
             el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
@@ -543,12 +602,70 @@ jobs:
           # level the machine option is meant to give.
           for run in "1 virt,gic-version=3" "2 virt,gic-version=3,virtualization=on"; do
             el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
             timeout 10 qemu-system-aarch64 \
               -M "$machine" -cpu cortex-a72 -m 1G -nographic \
               -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
               -serial mon:stdio 2>&1 | tee selftest.log || true
             scripts/check-aarch64-irq-boot.sh selftest --entry-el "$el" selftest.log
           done
+
+  # ──────────────────────────────────────────────────────────────────────
+  # The release archive for the Jetson Orin NX (release-v0-3-0-readiness-v1,
+  # design decision 11, task 5.1). `scripts/orin_archive.py` builds the
+  # kernel of `just build-kernel-uefi-gpu-llm`, packs it with a README and
+  # the licences, unpacks the result and fails if it holds anything else:
+  # NVIDIA's GPU firmware (name, checksum), a compiled GPU kernel (name,
+  # first bytes) or a model (name, checksum, first bytes). The release
+  # workflow calls the same script, so what is checked here is what a
+  # release would carry.
+  orin-archive:
+    name: Orin Archive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/orin_archive.py build --version "$version" --out orin-archive
+          echo "ARCHIVE=orin-archive/$(python3 scripts/orin_archive.py name --version "$version")" >> "$GITHUB_ENV"
+      - name: The built archive passes the check a second time
+        run: python3 scripts/orin_archive.py check "$ARCHIVE"
+      # The same check on the same archive with one file too many. Status 1
+      # is "refused"; 0 would be a check that accepts everything, 2 a check
+      # that did not run.
+      - name: The built archive with a planted GPU kernel is refused
+        run: |
+          mkdir planted
+          cp "$ARCHIVE" planted/
+          printf 'a stand-in, not a GPU kernel' > kernels-sm_87.cubin
+          python3 - "planted/$(basename "$ARCHIVE")" <<'PLANT'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as archive:
+              archive.write("kernels-sm_87.cubin", "gpu/kernels-sm_87.cubin")
+          PLANT
+          status=0
+          python3 scripts/orin_archive.py check "planted/$(basename "$ARCHIVE")" > planted.log 2>&1 || status=$?
+          cat planted.log
+          if [ "$status" != 1 ] || ! grep -qF "is a compiled GPU kernel" planted.log; then
+            echo "::error::the check did not refuse an archive with a planted GPU kernel (status $status)"
+            exit 1
+          fi
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: orin-archive
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────────────────
   # Jetson Orin UEFI build — advisory.
@@ -1034,6 +1151,10 @@ jobs:
             target/x86_64-unknown-none/release/smallaios-x86_64 \
             target/aarch64-unknown-none/release/smallaios-aarch64 \
             target/riscv64gc-unknown-none-elf/release/smallaios-riscv64; do
+            if [ ! -f "$bin" ]; then
+              echo "FAIL: $bin is missing, so its size was not checked"
+              fail=1
+            fi
             if [ -f "$bin" ]; then
               size=$(stat --format=%s "$bin")
               kb=$((size / 1024))
@@ -1078,7 +1199,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -1090,79 +1210,17 @@ jobs:
           mkdir -p /tmp/tla
           curl -sSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      # One list of models for this job and `just tla-verify`:
+      # formal/models.toml. scripts/tla_verify.py runs TLC and judges the
+      # result. A model that fails or reaches the 5-minute limit is not
+      # verified, and the job is red.
+      - name: Check the runner against results it must accept and reject
+        env:
+          TLA2TOOLS: /tmp/tla/tla2tools.jar
+          REQUIRE_TLC: "1"
+        run: python3 scripts/test_tla_verify.py
       - name: Run TLC on all protocol models
-        run: |
-          models=(
-            CanArbitration
-            Arinc429Scheduler
-            AfdxVirtualLink
-            Mil1553Protocol
-            SpaceWireLink
-            DdsReliableDelivery
-            DdsDiscovery
-            QuicFlowControl
-            QuicMigration
-            BuddyAllocator
-            Scheduler
-            I2CArbitration
-            SPIProtocol
-            GPIOInterrupt
-            UARTFlowControl
-            CSIFrameBuffer
-            I2SRingBuffer
-            SecurityGate
-            PolicyUpdate
-            USBEnumeration
-            XhciTransferRing
-            IQRingBuffer
-            AuditExport
-            BpmpChannel
-          )
-          failed=()
-          timed_out=()
-          for model in "${models[@]}"; do
-            echo "=== Verifying $model ==="
-            set +e
-            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
-              formal/tla/${model}.tla \
-              -config formal/tla/${model}.cfg \
-              -workers auto \
-              -deadlock
-            rc=$?
-            set -e
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $model timed out (5 min limit) — state space too large for CI"
-              timed_out+=("$model")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $model verification failed (exit code $rc)"
-              failed+=("$model")
-            else
-              echo "OK: $model verified"
-            fi
-          done
-          echo ""
-          # Each of these leaves one rule out. TLC must find what goes wrong
-          # (exit code 12), or the model proves nothing about the rule.
-          for cfg in BpmpChannelNoReset BpmpChannelNoWithdraw; do
-            rc=0
-            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
-              formal/tla/BpmpChannel.tla -config "formal/tla/$cfg.cfg" \
-              -workers auto -deadlock -noGenerateSpecTE > /dev/null 2>&1 || rc=$?
-            if [ "$rc" -eq 12 ]; then
-              echo "OK: $cfg goes wrong, as it must"
-            else
-              echo "FAIL: $cfg should have violated an invariant (exit code $rc)"
-              failed+=("$cfg")
-            fi
-          done
-          echo "=== TLA+ Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "FAIL: ${#failed[@]} model(s) had verification errors"
-            exit 1
-          fi
-          echo "All TLA+ models verified or bounded by timeout."
+        run: python3 scripts/tla_verify.py --jar /tmp/tla/tla2tools.jar
 
   coverage:
     name: Code Coverage
@@ -1401,10 +1459,12 @@ jobs:
         run: |
           docker run --rm -d --name arm64-smoke -p 8080:8080 smallaios:arm64-ci
           sleep 3
+          # gate-ok: without an answer the text is "FAIL", which is judged below
           response=$(curl -sf http://localhost:8080/healthz || echo "FAIL")
+          # gate-ok: tidying up; the answer of the container is judged above and below
           docker stop arm64-smoke || true
           echo "Health response: ${response}"
-          if echo "$response" | grep -q "healthy"; then
+          if grep -q "healthy" <<<"$response"; then
             echo "PASS: ARM64 container health check passed"
           else
             echo "FAIL: ARM64 container health check failed"
@@ -1451,6 +1511,7 @@ jobs:
           echo "bump=$bump" >> "$GITHUB_OUTPUT"
       - name: Add semver label
         if: always()
+        # gate-ok: the label is a convenience; the step above judged the title
         continue-on-error: true
         uses: actions/github-script@v9
         with:
@@ -1500,7 +1561,7 @@ jobs:
           arguments: --all-features
 
   cargo-geiger:
-    name: Unsafe Usage Report (cargo-geiger)
+    name: Unsafe Usage Report (cargo-geiger, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1524,6 +1585,53 @@ jobs:
           name: geiger-report
           path: geiger-report.txt
           retention-days: 30
+
+  crypto-checks:
+    name: Crypto Checks
+    # What the Unit Tests job cannot show: the origin of the test vectors, the
+    # largest vectors, the machine code of ML-KEM and ML-DSA, and agreement with
+    # implementations of other origin.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none,aarch64-unknown-none,riscv64gc-unknown-none-elf
+      - name: Test vectors match their manifest
+        run: python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+      - name: No division of secret values in ML-KEM and ML-DSA
+        run: |
+          python3 scripts/test_check_secret_division.py
+          python3 scripts/check_secret_division.py
+      - name: NIST vectors for SHA-3 with messages of 1 to 8 GiB
+        run: |
+          python3 scripts/test_run_one_test.py
+          scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+      - name: Compare with libcrux, RustCrypto and dalek
+        run: cargo test --locked --manifest-path fuzz/oracles/Cargo.toml -- --nocapture
+        env:
+          ORACLE_SEED: ${{ github.run_id }}
+          ORACLE_ROUNDS: "10"
+      - name: No product crate depends on one of them
+        run: |
+          if grep -nE '^name = "(libcrux|ml-kem|ml-dsa|ed25519-dalek|x25519-dalek|curve25519-dalek|p256|ecdsa|rsa|pqcrypto)' Cargo.lock; then
+            echo "A comparison library is in the product workspace"; exit 1
+          fi
+      # Downloaded from go.dev by actions/setup-go. The server is a separate
+      # program and is never linked.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24.11"
+          cache: false
+      - name: TLS handshake X25519MLKEM768 with the server of the Go library
+        run: ./scripts/tls_interop.sh
 
   spec-exec-disasm-audit:
     name: Spec-Exec Barrier Disasm Audit (advisory)
@@ -1564,7 +1672,9 @@ jobs:
           # without an explicit --features flag. Build then assert the feature
           # was active via the emitted cfg.
           cargo build -p smallaios-kernel --target x86_64-unknown-none --release 2>&1 | tee build.log
-          if cargo build -p smallaios-kernel --target x86_64-unknown-none --release --features spec-exec-x86 2>&1 | grep -q "Compiling smallaios-kernel"; then
+          # `grep -q` reads a file: behind a pipe it would end the build early.
+          cargo build -p smallaios-kernel --target x86_64-unknown-none --release --features spec-exec-x86 > build-feature.log 2>&1
+          if grep -q "Compiling smallaios-kernel" build-feature.log; then
             echo "[spec-exec] release build accepts spec-exec-x86 (default-on wiring present)"
           fi
 
@@ -1582,7 +1692,7 @@ jobs:
         run: ./scripts/check-cycles.sh
 
   kani-verify:
-    name: Kani Model Checking
+    name: Kani Model Checking (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1610,7 +1720,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - name: Install SPIN
@@ -1623,62 +1732,20 @@ jobs:
             make
             sudo cp spin /usr/local/bin/
           }
+          spin -V
+      # `./pan` ends with status 0 even when it finds an error, so
+      # scripts/spin_verify.py reads its output. Models that are known to
+      # fail are named in formal/known-failures.toml; the job is red when
+      # the run and that list differ in either direction.
+      - name: Check the runner against models it must accept and reject
+        env:
+          REQUIRE_SPIN: "1"
+        run: python3 scripts/test_spin_verify.py
       - name: Verify all Promela models
-        run: |
-          failed=()
-          timed_out=()
-          for model in formal/spin/*.pml formal/promela/*.pml; do
-            [ -f "$model" ] || continue
-            name=$(basename "$model" .pml)
-            echo "=== Verifying $name ==="
-            set +e
-
-            # Generate verifier
-            spin -a "$model" 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to generate verifier (syntax error?)"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Compile verifier
-            cc -DMEMLIM=1024 -DVECTORSZ=4096 -o pan pan.c 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to compile verifier"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Run verification with 5 min timeout
-            timeout 300 ./pan -a 2>&1
-            rc=$?
-            set -e
-
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $name timed out (5 min limit)"
-              timed_out+=("$name")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $name verification found errors (exit $rc)"
-              failed+=("$name")
-            else
-              echo "OK: $name verified"
-            fi
-            rm -f pan.* *.trail
-          done
-
-          echo ""
-          echo "=== SPIN Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "WARNING: ${#failed[@]} model(s) had issues"
-          fi
-          echo "SPIN verification complete."
+        run: python3 scripts/spin_verify.py
 
   mutation-testing:
-    name: Mutation Testing (on-demand)
+    name: Mutation Testing (advisory, on-demand)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1776,7 +1843,7 @@ jobs:
           echo "All fuzz targets completed without crashes."
 
   bench:
-    name: Benchmark Regression Check
+    name: Benchmark Regression Check (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1800,7 +1867,7 @@ jobs:
           retention-days: 30
 
   dependency-analysis:
-    name: Dependency Analysis
+    name: Dependency Analysis (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1852,33 +1919,36 @@ jobs:
           toolchain: nightly-2026-02-01
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
+      - name: Check the report judge against reports it must accept and reject
+        run: python3 scripts/test_judge_semver_report.py
       - name: Check for API breakage
-        id: semver
-        continue-on-error: true
+        # The tool's exit code does not tell a breaking change from a crate
+        # that does not compile, so scripts/judge_semver_report.py reads the
+        # report. A breaking change needs `!` in front of the colon of the
+        # title; a tool failure is red whatever the title says.
+        # Title and branch name come in through `env`: they are text from
+        # outside and must never be part of the script.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          crates=(
+            smallaios-kernel
+            smallaios-security
+            smallaios-onnx-rt
+            smallaios-net
+            smallaios-ipc
+            smallaios-posix
+            smallaios-container
+          )
+          rc=0
           cargo semver-checks check-release \
-            --baseline-rev origin/${{ github.base_ref }} \
-            -p smallaios-kernel \
-            -p smallaios-security \
-            -p smallaios-onnx-rt \
-            -p smallaios-net \
-            -p smallaios-ipc \
-            -p smallaios-posix \
-            -p smallaios-container \
-            2>&1 | tee semver-report.txt
-      - name: Gate or warn based on PR title
-        if: steps.semver.outcome == 'failure'
-        run: |
-          PR_TITLE="${{ github.event.pull_request.title }}"
-          if echo "$PR_TITLE" | grep -q '!'; then
-            echo "::warning::API breaking changes detected — allowed because PR title contains '!'"
-            echo "Breaking changes are intentional per semver convention."
-          else
-            echo "::error::API breaking changes detected but PR title does not contain '!'"
-            echo "Either fix the breaking change or add '!' to the PR title (e.g., feat!: rename API)"
-            cat semver-report.txt
-            exit 1
-          fi
+            --baseline-rev "origin/$BASE_REF" \
+            "${crates[@]/#/--package=}" \
+            2>&1 | tee semver-report.txt || rc=$?
+          echo "=== Judging the report (cargo semver-checks ended with $rc) ==="
+          python3 scripts/judge_semver_report.py \
+            --report semver-report.txt --exit-code "$rc" "${crates[@]}"
       - name: Upload semver report
         if: always()
         uses: actions/upload-artifact@v7
@@ -1888,7 +1958,7 @@ jobs:
           retention-days: 30
 
   cargo-vet-check:
-    name: Dependency Audit (cargo-vet)
+    name: Dependency Audit (cargo-vet, advisory)
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
@@ -1904,7 +1974,7 @@ jobs:
         run: cargo vet check
 
   careful-test:
-    name: Careful UB Testing (cargo-careful)
+    name: Careful UB Testing (cargo-careful, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1973,12 +2043,68 @@ jobs:
           path: coverage-threshold.txt
           retention-days: 30
 
+  # The one job that says whether a change may be merged. It runs also when
+  # another job failed, was cancelled or was skipped (`always()`): without
+  # that, GitHub would skip this job, and a skipped required check counts
+  # as passed. scripts/judge_change_gates.py reads the result of every job
+  # in `needs`; anything but `success` fails, except a job whose own `if:`
+  # says that it does not run for this event.
+  #
+  # Every job of this file is in `needs`, or has "advisory" in its name, or
+  # is named in a `not-gated` line below with the reason.
+  # scripts/check_ci_gates.py keeps that true.
+  #
+  # not-gated: test-macos -- macOS machines are often not assigned; a release needs a green run
+  # not-gated: fuzz -- finds crashes by chance; a crash is real but may be old and must not block an unrelated change
+  # not-gated: miri -- runs weekly and by hand only, up to two hours for each crate
+  # not-gated: docker-build-gpu -- runs weekly and by hand only
+  # not-gated: crypto-checks -- the owner decided on 2026-12-31 that failed crypto checks warn for now
   change-gates:
     name: Change Gates
     runs-on: ubuntu-latest
-    permissions: {}
-    needs: [container-audit-feature-off, container-audit-runtime-off, immudb-schema-pin, check-format, clippy, test, test-matrix-setup, test-matrix-groups, test-formal-gate, cuda-check, build-x86_64, build-aarch64, build-riscv64, build-jetson, aarch64-qemu-smoke, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
-    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs:
+      - container-audit-feature-off
+      - container-audit-runtime-off
+      - immudb-schema-pin
+      - check-format
+      - clippy
+      - test
+      - test-matrix-setup
+      - test-matrix-groups
+      - test-formal-gate
+      - test-verified-boot
+      - cuda-check
+      - build-x86_64
+      - build-aarch64
+      - build-riscv64
+      - build-jetson
+      - orin-archive
+      - riscv-qemu-smoke
+      - aarch64-qemu-smoke
+      - neon-kernels
+      - contained-image
+      - image-size
+      - tla-verify
+      - spin-verify
+      - coverage
+      - sonarcloud
+      - docker-build-local
+      - docker-build-arm64
+      - semver-check
+      - cargo-deny
+      - check-cycles
+      - semver-api-check
+      - coverage-threshold
     steps:
-      - name: All gates passed
-        run: echo "All change gates passed — PR is mergeable"
+      - uses: actions/checkout@v7
+      - name: Check the judge against results it must accept and reject
+        run: python3 scripts/test_judge_change_gates.py
+      - name: Every mandatory job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: python3 scripts/judge_change_gates.py

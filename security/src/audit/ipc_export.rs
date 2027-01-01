@@ -1,9 +1,10 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Signed audit batch export via Zenoh IPC.
+//! Audit batch export via Zenoh IPC.
 //!
-//! Serializes signed audit batches for transport on
+//! Serializes audit batches, with a flag and room for a signature (no build can
+//! sign one yet), for transport on
 //! key expression `smallaios/v1/audit`.
 
 use super::batch_signing::SignedAuditBatch;
@@ -155,7 +156,7 @@ mod tests {
         let batch = chain.seal_batch(vec![make_entry(100), make_entry(200)]);
         let mut signed = SignedAuditBatch::new(batch);
         let sig = [0xBBu8; super::super::batch_signing::ML_DSA_65_SIG_SIZE];
-        signed.set_signature(&sig, [0x01u8; 16]);
+        signed.set_signature(&sig, [0x01u8; 16]).unwrap();
         signed
     }
 

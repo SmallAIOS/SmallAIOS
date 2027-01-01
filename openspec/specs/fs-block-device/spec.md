@@ -1,7 +1,11 @@
 # fs-block-device Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines the common interface through which the filesystems read, write and
+flush storage blocks, with its error types, timeouts and retries. The `fs`
+crate holds the interface; virtio-blk is the only driver so far.
+
 ## Requirements
 ### Requirement: BlockDevice trait
 The `fs` crate SHALL define a single `BlockDevice` trait used by every consumer (squashfs, F2FS, GPT parser, A/B boot, delta apply). The trait SHALL expose:
@@ -58,14 +62,17 @@ The enum SHALL be converted to POSIX-aligned errno (`-EIO`, `-ENXIO`, `-ETIMEDOU
 - **AND** the syscall boundary SHALL return `-EIO`
 
 ### Requirement: Per-op timeout and retry policy
-Block reads SHALL have a default 250 ms per-op timeout and SHALL retry up to 3 times with exponential backoff (500 ms, 1 s, 2 s) before returning `BlockError::Timeout`. Block writes SHALL have a default 1 s per-op timeout with the same retry schedule. Timeouts and retry counts SHALL be configurable via `mgmt/policy.toml` keys `fs.block.read_timeout_ms`, `fs.block.write_timeout_ms`, `fs.block.retry_count`, `fs.block.retry_backoff_ms`.
 
-The fail-after-retries behavior SHALL NOT be configurable: an unattended appliance SHALL NEVER block indefinitely on a single bad sector.
+Block reads SHALL have a default 250 ms per-op timeout and SHALL retry up to 3 times with exponential backoff (500 ms, 1 s, 2 s) before returning `BlockError::Timeout`. Block writes SHALL have a default 1 s per-op timeout with the same retry schedule. Timeouts and retry counts SHALL be configurable via `mgmt/policy.toml` keys `fs.block.read_timeout_ms`, `fs.block.write_timeout_ms`, `fs.block.retry_count`, `fs.block.retry_backoff_ms`.
 
 #### Scenario: Three retries then fail
 - **WHEN** a block read encounters transient failures and retry_count = 3
 - **THEN** the implementation SHALL retry 3 times with the configured backoff
 - **AND** the 4th failure SHALL return `Err(BlockError::Timeout)` to the caller
+
+### Requirement: No indefinite block retries
+
+The fail-after-retries behavior SHALL NOT be configurable: an unattended appliance SHALL NEVER block indefinitely on a single bad sector.
 
 #### Scenario: Indefinite retry rejected at config write
 - **WHEN** `mgmt/policy.toml` is written with `fs.block.retry_count = 0xFFFF_FFFF` or any "infinite" sentinel
