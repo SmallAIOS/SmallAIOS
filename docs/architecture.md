@@ -67,7 +67,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 0 | `smallaios-compute` | Interface for compute back ends: device registry, kernel dispatch, tensor buffers | library only |
 | 0 | `smallaios-sched-types` | Shared types: `OperatorClass`, `OperatorBudget`, `BudgetResult` | works |
 | 1 | `smallaios-onnx-rt` | ONNX runtime written from scratch: protobuf parser, optimizer, <!--count:onnx-operators-->136<!--/count--> operators, CUDA code, language models | works |
-| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/2 framing; QUIC/HTTP3 framing without cryptography (refuses to connect) | library only, except HTTP/2 framing for audit export |
+| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/1.1 server with a health endpoint; HTTP/2 framing; QUIC/HTTP3 framing without cryptography (refuses to connect) | library only, except HTTP/2 framing for audit export |
 | 1 | `smallaios-ipc` | Zenoh-inspired pub/sub messaging inside the process | library only |
 | 1 | `smallaios-posix` | Small POSIX compatibility layer | library only |
 | 1 | `smallaios-fs` | squashfs, F2FS and littlefs | library only |
@@ -99,7 +99,7 @@ Design Structure Matrix (DSM) of the workspace, made with `just dsm-analyze` on 
 
 | Crate | Layer | Fan-In | Fan-Out | Propagation Cost |
 |-------|-------|--------|---------|------------------|
-| `security` | 0 | 10 | 0 | 86% |
+| `security` | 0 | 11 | 0 | 86% |
 | `sched-types` | 0 | 2 | 0 | 82% |
 | `kernel` | 0 | 20 | 2 | 79% |
 | `compute` | 0 | 5 | 0 | 36% |
@@ -112,7 +112,7 @@ Design Structure Matrix (DSM) of the workspace, made with `just dsm-analyze` on 
 | `bus` | 2 | 1 | 1 | 7% |
 | `ipc` | 1 | 1 | 3 | 7% |
 | `mgmt` | 1 | 1 | 3 | 7% |
-| `net` | 1 | 1 | 1 | 7% |
+| `net` | 1 | 1 | 2 | 7% |
 | `posix` | 1 | 1 | 2 | 7% |
 | `tls-client` | 1 | 1 | 2 | 7% |
 | `usb` | 1 | 1 | 1 | 7% |
@@ -195,7 +195,7 @@ Layer 0:
 
 Layer 1:
   onnx-rt → kernel, sched-types, arch-apple (opt), arch-nvidia (opt), compute (opt), security (opt)
-  net → kernel
+  net → kernel, security
   ipc → kernel, security, onnx-rt (opt)
   posix → kernel, fs (opt)
   fs → auth, kernel, security
