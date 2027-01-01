@@ -16,9 +16,11 @@
 //!
 //! None of them can run under Miri, which cannot start a process.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_smallaios-container");
@@ -48,14 +50,36 @@ fn free_port() -> u16 {
 /// A running server that is stopped when the value is dropped.
 struct Server {
     child: Option<Child>,
+    stdout: Option<JoinHandle<Vec<u8>>>,
     port: u16,
 }
 
 impl Server {
-    /// Starts the binary on a free port and waits until it accepts
-    /// connections.
+    /// Starts the binary on a free port and waits until it says that it
+    /// listens there.
+    ///
+    /// A connection would be no proof: the tests run side by side, and the
+    /// port can go to another program between `free_port` and the start. The
+    /// server then ends with "failed to bind", and the next port is tried.
     fn start(model_dir: &std::path::Path, env: &[(&str, &str)]) -> Self {
-        let port = free_port();
+        for _ in 0..10 {
+            let mut server = Self::spawn(free_port(), model_dir, env);
+            let ready = server.wait_until_ready();
+            if ready == Ok(()) {
+                return server;
+            }
+            let output = server.stop();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                ready == Err(RecvTimeoutError::Disconnected) && stderr.contains("failed to bind"),
+                "server did not start ({ready:?})\nstdout:\n{}\nstderr:\n{stderr}",
+                String::from_utf8_lossy(&output.stdout),
+            );
+        }
+        panic!("ten ports in a row were taken by other programs");
+    }
+
+    fn spawn(port: u16, model_dir: &std::path::Path, env: &[(&str, &str)]) -> Self {
         let mut command = Command::new(BINARY);
         command
             .env("SMALLAIOS_PORT", port.to_string())
@@ -69,23 +93,35 @@ impl Server {
         for (name, value) in env {
             command.env(name, value);
         }
-        let mut server = Server {
+        Server {
             child: Some(command.spawn().expect("start smallaios-container")),
+            stdout: None,
             port,
-        };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            if Instant::now() > deadline {
-                let output = server.stop();
-                panic!(
-                    "server did not start on port {port}\nstdout:\n{}\nstderr:\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(25));
         }
-        server
+    }
+
+    /// Waits for the line that the server prints once the port is its own.
+    /// `Disconnected` means that it ended before that.
+    fn wait_until_ready(&mut self) -> Result<(), RecvTimeoutError> {
+        let stdout = self.child.as_mut().unwrap().stdout.take().unwrap();
+        let (ready, wait) = channel();
+        self.stdout = Some(std::thread::spawn(move || {
+            let mut ready = Some(ready);
+            let mut printed = Vec::new();
+            let mut stdout = BufReader::new(stdout);
+            loop {
+                let start = printed.len();
+                if stdout.read_until(b'\n', &mut printed).unwrap_or(0) == 0 {
+                    return printed;
+                }
+                if printed[start..].starts_with(b"Ready. Listening on ") {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                }
+            }
+        }));
+        wait.recv_timeout(Duration::from_secs(20))
     }
 
     /// Sends one request and returns (status code, body).
@@ -117,7 +153,11 @@ impl Server {
     fn stop(&mut self) -> Output {
         let mut child = self.child.take().expect("server is running");
         let _ = child.kill();
-        child.wait_with_output().expect("collect server output")
+        let mut output = child.wait_with_output().expect("collect server output");
+        if let Some(stdout) = self.stdout.take() {
+            output.stdout = stdout.join().expect("read the server's output");
+        }
+        output
     }
 }
 
@@ -154,6 +194,23 @@ fn metric_names(body: &str) -> Vec<&str> {
         .filter(|line| !line.starts_with('#') && !line.is_empty())
         .map(|line| line.split(' ').next().unwrap())
         .collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts a process")]
+fn a_taken_port_is_not_mistaken_for_the_server() {
+    let models = tempfile::tempdir().unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+
+    // A connection to this port works, and still it is not our server.
+    let mut server = Server::spawn(port, models.path(), &[]);
+    assert_eq!(
+        server.wait_until_ready(),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    let stderr = String::from_utf8_lossy(&server.stop().stderr).into_owned();
+    assert!(stderr.contains("failed to bind"), "{stderr}");
 }
 
 #[test]
@@ -260,7 +317,9 @@ fn health_check_fails_while_another_client_holds_the_server() {
 #[test]
 #[cfg_attr(miri, ignore = "starts a process")]
 fn health_check_fails_without_a_server() {
-    let output = health_check(free_port());
+    // Port 1 is for an old service that nobody runs. A port that is only free
+    // right now could go to the server of another test.
+    let output = health_check(1);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "nothing may look like success");
@@ -269,7 +328,7 @@ fn health_check_fails_without_a_server() {
 }
 
 /// A listener that gives each connection the same answer, or none.
-fn fake_server(answer: Option<&'static str>) -> (u16, std::thread::JoinHandle<()>) {
+fn fake_server(answer: Option<&'static str>) -> (u16, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let worker = std::thread::spawn(move || {
