@@ -36,6 +36,9 @@ pub mod quic;
 #[cfg(feature = "http2")]
 pub mod http2;
 
+#[cfg(feature = "rtl8168")]
+pub mod rtl8168;
+
 #[cfg(feature = "rtl8169")]
 pub mod rtl8169;
 

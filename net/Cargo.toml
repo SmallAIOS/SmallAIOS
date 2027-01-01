@@ -17,6 +17,7 @@ quic = []
 # pulls `net` with `features = ["http2"]`.
 http2 = []
 rtl8169 = []
+rtl8168 = []
 dhcp = []
 static-ip = []
 tegra-net = ["rtl8169", "dhcp", "static-ip"]
