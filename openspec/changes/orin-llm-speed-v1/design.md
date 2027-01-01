@@ -344,9 +344,9 @@ A table of the comparison is called "at equal clocks" only if each of our three 
 | Over-current: the alarms at `VDD_IN` are the firmware's and the hardware's (source). Whether they are armed without Linux is not known; their limits may sit in the sensor, unset (inferred) | The slowing is switched on for alarms 0, 1 and 2 (measured at V1, `over-current alarm 0: slows the chip: yes; fired 0 times` and two like it). The current at which they fire: unknown | T0 asked (message 84); T1 reads the sensor's two limit registers. We do not count on them either way, and we do not write them |
 | Voltage: Linux sets none of the core rails. The power controller has them (source), and for the CPU the hardware sets the voltage with the power controller's help when the rate register is written (source). Nothing we read ties either to Linux | The same as under Linux, as far as the sources say. Not seen on our board | We cannot read a core rail's voltage on the bare board. So every raise is to a rate Linux ran at, by the request Linux uses, with input current and temperature looked at before and after, and the answer compared: a rail that did not follow would most likely show as wrong results, which end the stage |
 | The memory at 2133 MHz through a whole answer. On the bare board it was there once, for 48 s, by the firmware's own choice | More power in memory and its controller than in any of our answers so far | T2 is its own visit, before CPU and GPU are raised, and T1's figures stand beside it |
-| The meter would also see carrier, fan and stick. The module's sensor does not | Nothing for the module; the supply's load stays unknown | The supply is rated 65 W by the owner's word. Module at 12 W at most (decision 15) plus 10 W for the rest (assumed, as in `llm-host-comparison-v1`) is a third of that |
+| The meter would also see carrier, fan and stick. The module's sensor does not | Nothing for the module; the supply's load stays unknown | The supply is rated 65 W by the owner's word. Module at 16 W at most (decision 15, since owner decision 23) plus 10 W for the rest (assumed, as in `llm-host-comparison-v1`) is 40 % of that (calculated) |
 
-**What V2 measured (2027-01-01, task 9.5).** The record is in `docs/benchmarks/granite-orin-speed.md`. At today's rates the module draws about 6.6 W idle, 8.3 W at most in the CPU's answer, 10.6 W at most while the GPU answers, and in the minute of steady launches 10.79 W in the mean and **13.29 W, 2.632 A at most**. That is above L-power and above decision 15's 12 W and 2.4 A, with no rate raised by us: the power controller took the memory to 2133 MHz by itself. So the first two rows of this table, and the one on few looks, were right to expect more than Linux showed. The sensor's two limits for `VDD_IN` are at full scale (0x7ff8), so it holds no alarm for it. By the spec's "Measured load above the plan" no stage that raises a rate is run until owner decision 23 is answered.
+**What V2 measured (2027-01-01, task 9.5).** The record is in `docs/benchmarks/granite-orin-speed.md`. At today's rates the module draws about 6.6 W idle, 8.3 W at most in the CPU's answer, 10.6 W at most while the GPU answers, and in the minute of steady launches 10.79 W in the mean and **13.29 W, 2.632 A at most**. That is above L-power and above decision 15's 12 W and 2.4 A, with no rate raised by us: the power controller took the memory to 2133 MHz by itself. So the first two rows of this table, and the one on few looks, were right to expect more than Linux showed. The sensor's two limits for `VDD_IN` are at full scale (0x7ff8), so it holds no alarm for it. By the spec's "Measured load above the plan" no stage that raises a rate is run on this. Owner decision 23 was answered yes on the same day: 16 W and 3.2 A for T1 to T5. V2 stays not passed; no stage that raises a rate runs before boot B has been run again within the new limits and `t1` is recorded.
 
 **So the answer is:** Linux's reading is enough to begin, and not enough to go without looking. It carries the plan as far as the same rates with the same number of GPU units, reached in steps, with the same sensor read on the bare board at every step. That sensor is what stands in for the meter, for the module's share. If it cannot be read on the bare board (T1), no clock is raised and the question goes back to the owner (decision 10 of the owner's list). Above the target the same reasoning is used once more and no further: a second reading under Linux, in the 25W mode, carries the plan to that mode's rates, units and cores (decision 18). Above those: meter first, and a decision by name.
 
@@ -366,7 +366,7 @@ A table of the comparison is called "at equal clocks" only if each of our three 
 
 | Sign | Value | Basis |
 |---|---|---|
-| Power or current at `VDD_IN` | above 12 W or 2.4 A in one look | 1.5 times L-power; our margin. Half of the module's 5 A |
+| Power or current at `VDD_IN` | above 16 W or 3.2 A in one look (12 W or 2.4 A until 2027-01-01) | Owner decision 23, for T1 to T5 only: 1.2 times the highest look of V2, 64 % of the module's 25 W and 5 A. Before: 1.5 times L-power |
 | Rise against the step before, same load | more than 3 W | our margin: L-power's whole rise from idle to load was 3 W |
 | Voltage at `VDD_IN` | below 4.75 V | Linux read 5.05 V; the firmware's own alarm is at about 4.5 V (source) |
 | Temperature | 70 °C or more | our margin: 49.7 °C under Linux, 37.8 °C here. The gate's 85 °C stays above it |
@@ -436,9 +436,18 @@ The first three each have a boot that fails without the repair; that was tried b
 | Three ends of `t1` are safe and easy to misread | Explained in `docs/jetson-orin-uefi-boot.md` and on V2's sheet |
 | Five wrong words in the record of V1, and a wrong boot named in the table above | Corrected |)
 
-The limits are a pure function of the looks and the time, as the temperature monitor's are, so every edge is tested on the PC. The figures are a proposal: owner decision 11. Readings may lower them, not raise them.
+The limits are a pure function of the looks and the time, as the temperature monitor's are, so every edge is tested on the PC. The figures are a proposal: owner decision 11. Readings may lower them, not raise them. (That sentence was set aside once, by name, for power and current: owner decision 23 of 2027-01-01. It holds again for the new figures.)
 
 (V2, 2027-01-01: the sensor answers, at a bus of 100 kHz from a clock of 136 MHz. Boot A kept every limit. Boot B did not: seven looks on serial above 12 W and 2.4 A, 13.29 W at most. V2 has therefore not passed, `RECORDED` does not get `t1`, and the two figures go back to the owner: point 23. Found with it: in a boot that raises nothing the kernel tells each sign of the table only once, and where power and current are both above it names the power only. So serial does not say how often the table was left. The kernel should tell each leaving of the table and each return, and after the minute the looks, the failed ones, the longest gap, the mean, the highest, and how many looks were above each limit: task 9.7.)
+
+(After V2, 2027-01-01, for boot B again. Built on the PC; not yet run on the board.
+
+- **The two figures.** 16 W and 3.2 A stand in `Limits::TARGET` (`kernel/src/tegra234/power.rs`). Only `Stage::limits` hands them out, and only to T1 to T5; for T0 and F1 to F5 it has none, so no later stage can run on them by mistake. The F stages get theirs from `Limits::full`, which takes nothing from `TARGET` but the voltage and the temperature. The stop is as it was: 25 W, 4.8 A, 85 °C.
+- **What serial tells of the table** in a boot that raises nothing. Each leaving, with every limit that the look passed; a limit that comes on top while the looks are outside, if it is new in this boot; and the return, with how many looks were outside and all that was passed meanwhile. A look that shows no power or no temperature is no return.
+- **The bound.** The first 20 leavings of a boot are told, each with its return. Then one line says that from here on they are counted, and told only for a limit that was not passed before in this boot. So there are 55 lines at most, whatever the looks show, and no limit is passed without a word. Serial says both the limits and this bound when the looks begin. The `power:` line beside an answer and the line after the minute give the number of leavings.
+- **After the minute of case 2** one line: looks, time, looks a second, failed looks, longest gap, mean and highest `VDD_IN`, and how many looks were above 16 W, above 3.2 A, below 4.75 V, and at 70 °C or more.
+- **The minute is 60 s.** In both runs on the board it ended after 120,000 launches, which was our own upper limit on the count: 48.0 s on 2026-12-30 and 46.2 s at V2. With the memory at 2133 MHz, which the power controller chooses by itself, a launch takes 385 us in the mean, so 60 s are about 156,000 launches. The upper limit is now 240,000. The minute ends with the first launch after 60 s; the limit of 90 s for the whole of step 9 stays, and at V2 the minute began within a second of that step (by the heartbeats). Nothing else of a launch changes: places and ring go round as before, and a launch's number has 32 bits. This replaces the 120,000 in the design of `orin-ga10b-compute-v1`. It is the same load for 14 s longer: the chip went from 39.2 to 41.1 °C in V2's 46 s.
+- **Found with it, and repaired:** (1) a look above a limit did not end a row of failed looks, so two failed looks with such a look between them counted as two in a row. (2) The PMU has to be looked after every 100 ms, and serial takes 87 us for each character. The new line after the minute with the two that follow it would have come close to that, and the lines after each part of case 1 already did. Now somebody looks after the PMU between them; a host test adds up the lines between two such looks and allows 60 ms, which leaves 40 for a heartbeat and a look at the sensor.)
 
 *Alternative:* no fall back, only the person at the power. Rejected: a person reads serial slower than four times a second.
 
@@ -553,7 +562,7 @@ The rules of decision 15 hold as they are: one stage for each boot, named in the
 
 | Sign | Target stages (decision 15) | F stages | Basis |
 |---|---|---|---|
-| Power or current at `VDD_IN`, one look | 12 W or 2.4 A | The lower of 20 W or 4.0 A, and 1.5 times the highest look of F0 for the same kind of run (the GPU run for F1 to F4, the CPU-alone run for F5) | 1.5 times Linux's reading, as before. 20 W is four fifths of the module's 25 W average limit: we fall back before the hardware would slow the chip, and do not count on the hardware |
+| Power or current at `VDD_IN`, one look | 16 W or 3.2 A (owner decision 23; these do not pass on to the F stages) | The lower of 20 W or 4.0 A, and 1.5 times the highest look of F0 for the same kind of run (the GPU run for F1 to F4, the CPU-alone run for F5) | 1.5 times Linux's reading, as before. 20 W is four fifths of the module's 25 W average limit: we fall back before the hardware would slow the chip, and do not count on the hardware |
 | Rise against the stage before, same load | 3 W | F0's rise from idle to load, and 5 W at most | As before: the whole rise that Linux showed. 5 W is our cap, a quarter of 20 W |
 | Voltage at `VDD_IN` | below 4.75 V | the same | The module's limit does not move with the stage |
 | Temperature | 70 °C | the same | Our fan runs at full speed. If F0 shows more than 70 °C under Linux, that is recorded and the limit stays |
@@ -638,7 +647,7 @@ Still open, each with a recommendation:
 8. **Tasks move here.** Recommended: yes, by decision 11. With it goes the agreement that the five requirements of decision 12 are changed in their own changes.
 9. *(Answered yes on 2026-12-31; see above.)* What was asked: Linux ran two of the four TPCs at 612 MHz. We run four. Four at 612 MHz would be more than Linux ran, no reading covers it, and none of NVIDIA's budgeted modes does it. Linux switches the two off with one message to the power controller before the GPU starts (message 68, "set a strap"). The registers behind it are called "fuse control" by NVIDIA; as far as the sources say they only stand in for fuse values until the GPU restarts, no fuse is burnt, and the bare board has always shown four TPCs again after Linux ran with two. What follows from the yes: that one message with Linux's value, first at 306 MHz, and 612 MHz only with two TPCs on. If the firmware refuses it, or the GPU does not come up with two, the GPU stays at 306 MHz with four in the target stages, the table says "not equal clocks for the GPU", and the question comes back. Four TPCs above 306 MHz come only in F2, at 408 MHz.
 10. **If the module's sensor cannot be read on the bare board,** or only after changing pin settings that UEFI left. Recommended: then no clock is raised by us and no pin is changed; the question comes back. The one exception we would propose then is to hold the memory at 2133 MHz, which the firmware already does by itself; the owner decides that when it arises. (V2, 2027-01-01: it did not arise. The sensor was read, and no pin was changed.)
-11. **The limits of decision 15:** fall back at 12 W, 2.4 A, a rise of 3 W in a step, 4.75 V or 70 °C; stop at 25 W, 4.8 A or 85 °C. Recommended: accept. They are ours, set from Linux's reading with room; the owner may set them lower. (Since V2, 2027-01-01: for 12 W and 2.4 A see point 23. Every look on serial kept the other figures.)
+11. **The limits of decision 15:** fall back at 12 W, 2.4 A, a rise of 3 W in a step, 4.75 V or 70 °C; stop at 25 W, 4.8 A or 85 °C. Recommended: accept. They are ours, set from Linux's reading with room; the owner may set them lower. (Since V2, 2027-01-01: for 12 W and 2.4 A see point 23, answered the same day: 16 W and 3.2 A. Every look on serial kept the other figures.)
 12. **If the boot firmware leaves the CPU faster than 1420.8 MHz.** It does: V1 read 1984 MHz in the working core, the highest rate the firmware allows (`docs/benchmarks/granite-orin-speed.md`). So this question is no longer an "if", and T3 waits for the answer. Recommended, as before: lower it to 1420.8 MHz for the comparison's runs, since that is the like-for-like figure and lowering is the safe direction; record both.
 13. **One core while the GPU works.** Linux had four cores online in the GPU run. Recommended: keep our rule of one working core beside the GPU; four cores only for the CPU-alone answer. The comparison says so in its table.
 14. **Is setting B of the comparison (Linux held down to our rates) still wanted?** Recommended: do C first; keep B as optional. That is `llm-host-comparison-v1`'s to record.
@@ -671,7 +680,7 @@ Still open, each with a recommendation:
 
     **Answered by the owner on 2027-01-01: yes to (a).** The strap may go while the power controller reports the GPU's power as on. The conditions, as put to the owner: one message (id 3, value 0xC), once in a boot, before this kernel starts the GPU; first at 306 MHz; only at a visit with somebody at the board; the GPU is not used unless it shows exactly two units; and the next cold start must show four. Way (b), switching the domain off first, was not asked for and is not permitted. The code still holds to "off" and is changed in the image for V5.
 
-23. **The limits of 12 W and 2.4 A: today's load already goes above them. Do they stay?** New on 2027-01-01, from V2. This replaces the recommendation of point 11 for these two figures only.
+23. *(Answered yes to (b) on 2027-01-01; see the end of this point.)* **The limits of 12 W and 2.4 A: today's load already goes above them. Do they stay?** New on 2027-01-01, from V2. This replaces the recommendation of point 11 for these two figures only.
 
     **Where they came from.** They are ours, not NVIDIA's (decision 15): 1.5 times the highest look under Linux. 1.5 x 8.04 W is 12.06 W and 1.5 x 1.59 A is 2.39 A. Decision 14 took Linux's reading as the measure because nothing had been measured on the bare board. That reading was 2 or 3 looks in each of 5 runs of half a second, and another load. Decision 19 sets the later stages by NVIDIA's own limits: 20 W or 4.0 A at most.
 
@@ -701,7 +710,19 @@ Still open, each with a recommendation:
 
     **Two smaller things to answer with it.** The minute ends after 120,000 launches, which was 46 s: recommended is to accept that as the minute. And for the reading under Linux in the 25W mode (point 18), the new finding is that a few looks can miss the high ones; the 10 looks a second already asked for there are needed.
 
-    **Open: the owner decides. No code was changed.**
+    **Answered by the owner on 2027-01-01: yes to (b).** The early warning of T1 to T5 is 16 W and 3.2 A in one look. Every other row stays, and the stop stays at 25 W, 4.8 A or 85 °C. The owner also approved preparing boot B again: T1 with case 2's minute, at today's rates.
+
+    **What this is, without varnish:** a limit of ours was raised after a run went over it. V2's boot B has not passed: it is judged by the limits it ran under, and the new ones do not make it a pass. The raise can be defended for these reasons, and no others:
+
+    - the highest look, 13.29 W and 2.632 A, is 53 % of where the kernel stops (25 W) and 55 % of its 4.8 A; the new early warning leaves 9 W and 1.6 A to the stop;
+    - the supply is rated 19 V and 3.43 A, which is 65 W. 16 W with 10 W assumed for the rest of the board is 26 W (calculated);
+    - the chip was at 41.1 °C at most, with the next limit at 70 °C;
+    - all 120,041 products were right, with equal bits;
+    - no rate was raised by us. The old figures came from a few looks at another load under Linux.
+
+    What speaks against it stays true: the warning comes 4 W later, the sensor holds no alarm of its own for `VDD_IN`, and the kernel's fall back and stop have not been needed on the board yet.
+
+    **The minute** was not accepted at 46 s: it only needed a larger count, so it is made to last 60 s (decision 15, "After V2"). In the code: task 9.7. Still to come: an independent reading, then boot B.
 
 ## Risks / Trade-offs
 
@@ -722,7 +743,7 @@ Still open, each with a recommendation:
 - **The CPU's rail does not follow its rate** → the guide says hardware and firmware see to it, and Linux does nothing more than we do; one step to a rate Linux ran at, only inside the firmware's own range and on Linux's steps; looks before and after; every result compared. Not seen on our board, and named as such.
 - **A look at the sensor disturbs it or the bus** → the kernel reads the configuration, the six measurement registers and two limit registers, and writes none; it never reads the register whose reading clears the alarm flags; the configuration and the alarm limits that the firmware set are never written. The I2C controller is set up by us and is gone after a power cut; no pin is changed.
 - **The firmware's alarms are not armed without Linux** → asked at T0; our limits lie far below them and do not count on them.
-- **The supply or the carrier is overloaded while the module's sensor reads low** → rated 65 W by the owner; 12 W for the module in the target stages and 20 W in the full-performance stages, plus an assumed 10 W for the rest, is less than half of it (calculated); the carrier's converter is not measured and its rating not looked up; a meter is still recommended.
+- **The supply or the carrier is overloaded while the module's sensor reads low** → rated 65 W by the owner; 16 W for the module in the target stages and 20 W in the full-performance stages, plus an assumed 10 W for the rest, is less than half of it (calculated); the carrier's converter is not measured and its rating not looked up; a meter is still recommended.
 - **R5 overheats or overloads** → not offered before owner decision 21; then P0 first, a burst with the meter, the ceiling of decision 9, 85 °C, one change per run, a person at the power.
 - **The module draws more than its 5 A while the meter at 19 V still reads below 35 W** → the ceiling counts the whole reading as the module's until the rest is measured.
 - **More cores overload the board before anything is measured** → S5 goes to the board after T1 and T3, one core for each run, four at most before Linux was read with eight busy cores (F0), and then one more for each run.
@@ -758,7 +779,7 @@ Each is an unknown with the measurement that resolves it. None changes the order
 | Granite 350M's number of key/value heads | Read from the model's configuration in S4 |
 | Power of the module at any stage | T1 at V2: 6.6 W idle, 10.79 W in the mean and 13.29 W at most in the minute, at today's rates; then every stage |
 | Which channel draws the power in the minute | Not planned: channels 2 and 3 are read once, at the start |
-| How many looks of the minute are above the limits | Task 9.7, and boot B again |
+| How many looks of the minute are above the limits | The line after the minute (task 9.7, built), when boot B runs again |
 | Power of the whole board | P0, when a meter exists |
 | What Linux runs at in its 25W mode under our load (GPU, CPU and memory rates, units, cores), and what the module draws there, on the GPU and with 8 busy cores | F0 |
 | Whether four TPCs at 408 MHz give our kernels more than two at 612 MHz | Case 2 at F2, beside T4's last step |

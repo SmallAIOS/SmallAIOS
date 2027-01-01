@@ -177,6 +177,10 @@ from the visit's sheet: the logs carry neither.
   product was wrong, nothing got hot, and no rate was raised by us.
 - The limits are ours. Whether they stay is a question to the owner: point 23 in
   the change's design.md. Until it is answered no stage that raises a rate runs.
+  *Answered later on 2027-01-01: 16 W and 3.2 A for T1 to T5; the stop stays at
+  25 W, 4.8 A and 85 °C. This run is judged by the limits that it ran under, so
+  boot B stays not passed, and it is run again with a new kernel. Nothing below
+  was changed for the new figures.*
 
 ### Did the visit pass?
 

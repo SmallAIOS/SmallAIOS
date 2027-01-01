@@ -86,6 +86,10 @@ The kernel SHALL read voltage and current at the module's input from the module'
 - **WHEN** ten looks in a row fail in a boot in which no rate is raised
 - **THEN** serial says that the sensor is not read again in this boot, and it is not
 
+#### Scenario: Limits left where no rate is raised
+- **WHEN** the looks leave the plan's limits in a boot in which no rate is raised, or return to within them
+- **THEN** serial tells it with every limit that was passed; if it happens so often that not each time is told, serial says so, counts every time, and still tells a limit that is passed for the first time in that boot
+
 #### Scenario: Bus error while reading
 - **WHEN** a bus error is pending at the CPU during the reading stage, or during the sensor's own stage while the sensor is being read
 - **THEN** the stage ends and says so, no register is read after it by the stage, no answer and no step of the GPU starts in that boot, and one that is running ends; if it had changed the GPU, the board is switched off
@@ -108,6 +112,14 @@ No stage SHALL raise a rate before the power of the present load was measured an
 #### Scenario: Measured load above the plan
 - **WHEN** the present load draws more than the plan's limit
 - **THEN** no stage that raises a rate is run, and the record says so
+
+#### Scenario: A limit is raised after a run went over it
+- **WHEN** a run went over one of the plan's limits and that limit is then raised
+- **THEN** the raise has a dated owner decision that names the new figure and the stages it is for, the run stays recorded as not passed, and the load is run again within the new limit before its stage is recorded as passed
+
+#### Scenario: The minute's looks are counted
+- **WHEN** the minute of steady launches ends in the sensor's own stage
+- **THEN** it has lasted at least 60 seconds by the clock, unless an upper limit on the number of launches ended it and serial says so, and serial shows its looks, the failed ones, the longest time without one, the mean and the highest power, and how many looks were above each limit
 
 #### Scenario: Above the target without a reading under Linux
 - **WHEN** a stage would go above the target and no Linux run at its rate, units and cores is recorded
@@ -204,6 +216,10 @@ The kernel SHALL ask for the rate before the stage, by itself, as soon as a look
 #### Scenario: Stop limit of a stage with higher rates
 - **WHEN** a stage with higher rates is built
 - **THEN** the limit at which the kernel stops and calls the person is not above the module's documented average power and input current, whatever the stage
+
+#### Scenario: Limits of the target stages
+- **WHEN** a stage other than the sensor's own and the target stages is built
+- **THEN** it does not get the limits that the owner set for those stages
 
 #### Scenario: Current above the limit
 - **WHEN** one look shows more current at the module's input than the plan's limit

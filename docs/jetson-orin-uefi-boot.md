@@ -1526,12 +1526,14 @@ sync && umount "$STICK"
 ```
 
 **Ten seconds without power,** then as before. New is that memory of launches is
-used again and that the GPU works for most of a minute. **It is the longest load so
+used again and that the GPU works for a minute. **It is the longest load so
 far:** watch `temp_c` and listen to the fan. If there is a wattmeter, note its highest
 value. If the board goes dark, do not repeat the run.
 
 On 2026-12-30 the memory's rate went from 204 to 2133 MHz by itself under this load,
-and back afterwards. The 120000 launches that are enough were then done after 48 s.
+and back afterwards. The minute ended after 48 s then, and after 46 s on 2027-01-01,
+because 120000 launches were the most. Since then 240000 are, so it lasts 60 s by
+the clock, with about 156000 launches at that speed.
 
 | Line | Meaning |
 |---|---|
@@ -1749,9 +1751,10 @@ above is the acceptance evidence.
 ## Rates and power: the stage file
 
 For OpenSpec `orin-llm-speed-v1`. **`t0` ran on the board on 2027-01-01 and
-passed:** see `docs/benchmarks/granite-orin-speed.md`. Everything else here is
-built and tested on the PC and in QEMU only (`scripts/test-orin-rates.sh`). The
-visit sheets come with the board tasks of that change.
+passed. `t1` ran there on the same day and has not passed:** see
+`docs/benchmarks/granite-orin-speed.md`. Everything else here is built and tested
+on the PC and in QEMU only (`scripts/test-orin-rates.sh`). The visit sheets come
+with the board tasks of that change.
 
 A kernel built with `just build-kernel-uefi-rates-llm`
 (`build/smallaios-rates-llm.efi`) looks for one more file on the stick,
@@ -1779,8 +1782,18 @@ What to know when reading serial in these two stages:
   row serial says that the sensor is not read again in this boot, and how
   often the controller was reset. "no look came in time" means
   that the kernel was busy for half a second or more, and says nothing about
-  the sensor. It is told only the first time; the longest gap stands beside each
-  answer.
+  the sensor. The longest gap stands beside each answer.
+- "outside the limits table, …" names every limit that the look passed: above
+  16 W or 3.2 A, below 4.75 V, 70 °C or more, two failed looks in a row, or no
+  look for half a second (16 W and 3.2 A since 2027-01-01, before 12 W and
+  2.4 A). Nothing was raised, so nothing is taken back, and the work goes on; the
+  stage is not within its limits. "within the limits table again after … looks"
+  is the return. The first 20 times are told. Then one line says that from there
+  on they are counted, and only a limit that was not passed before in the boot is
+  told: 55 lines at most.
+- After the minute of the GPU's step 9 one line begins with "power in the
+  minute:". It gives the looks, how many a second, the failed ones, the longest
+  gap, the mean and the highest power, and how many looks were above each limit.
 - "stage t1 ends" without a bus error is safe: the clock was refused or gives a
   bus that is too fast, a pin is not set, or the sensor does not answer. The
   boot goes on to the answer and the GPU, without a power figure. For a visit
@@ -1799,7 +1812,7 @@ What to know when reading serial in these two stages:
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 149 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 154 boots). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing; the code that changes a rate is
 not in its image at all. What is missing before they may
@@ -1829,7 +1842,7 @@ Rules that hold for each of these lines:
 - Each rate rises only after a load at the rate before, with looks at
   `VDD_IN` and the temperature five times a second, and is looked at for as
   long as it is raised. A step is asked for only if every look of the load
-  before it showed power and temperature. Outside the limits table (12 W, 2.4 A, 3 W above the
+  before it showed power and temperature. Outside the limits table (16 W, 3.2 A, 3 W above the
   step before, under 4.75 V, 70 °C, two looks lost, or no look for half a second): **FALL BACK**, every
   rate before is asked for and read, and no further answer or launch runs
   in the boot. At 25 W, 4.8 A or 85 °C, or if the request for the rate

@@ -69,7 +69,7 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 8 | May tasks 10.1, 10.1a, 10.2 move here, and five requirements of other changes be reworded there (design decision 12)? | Yes |
 | 9 | *(Answered yes on 2026-12-31, above.)* | |
 | 10 | What if the module's sensor cannot be read on the bare board, or only after changing pin settings? | Then no clock is raised and no pin is changed; the question comes back |
-| 11 | Do you accept the limits of the target stages: fall back at 12 W, 2.4 A, 3 W more in a step, 4.75 V or 70 °C; stop at 25 W, 4.8 A or 85 °C? | Accept; you may set them lower |
+| 11 | Do you accept the limits of the target stages: fall back at 12 W, 2.4 A (since point 23: 16 W, 3.2 A), 3 W more in a step, 4.75 V or 70 °C; stop at 25 W, 4.8 A or 85 °C? | Accept; you may set them lower |
 | 12 | The boot firmware leaves the CPU faster than 1420.8 MHz: V1 read 1984 MHz on 2027-01-01. What then? | Lower it to 1420.8 MHz for the comparison's runs, and record both |
 | 13 | One working core beside the GPU, although Linux had four online (eight in its 25W mode)? | Keep the rule; more cores only for the CPU-alone answer |
 | 14 | Is the comparison's setting B (Linux held down to our rates) still wanted? | The new settings first; B stays optional |
@@ -81,7 +81,7 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 20 | May the memory be held at 3199 MHz, if Linux is seen there in the 25W mode? One report, of another board, tells of a power controller that hung in memory training | Yes, in a visit of its own, only at a rate Linux was seen at here, with a check that the power controller still answers |
 | 21 | After that, do you want MAXN's rates as well (918 MHz with four units, 1984 MHz)? NVIDIA gives that mode no power budget | Not now. Ask again after F4 with its readings; then only with a meter and a reading under Linux in MAXN. Never 1173 MHz |
 | 22 | *(Answered yes to (a) on 2027-01-01: the strap may go while the power controller reports the GPU's power as on. The conditions are in design.md, point 22.)* | |
-| 23 | V2 measured 13.29 W and 2.63 A at most in the minute of steady launches, with no rate raised by us; the target stages' limits are 12 W and 2.4 A, set from Linux's reading. Keep them, or raise these two? | Raise them once, to 16 W and 3.2 A, for T1 to T5 only; the stop at 25 W, 4.8 A or 85 °C and all else stay. Then boot B of V2 runs again. Until you answer, no stage that raises a rate runs (design.md, point 23) |
+| 23 | *(Answered yes on 2027-01-01: the early warning of stages T1 to T5 rises from 12 W and 2.4 A to 16 W and 3.2 A; the stop at 25 W, 4.8 A or 85 °C and every other row stay. Boot B of V2 stays not passed and is run again. What was asked, what was measured and the reasons are in design.md, point 23.)* | |
 
 ## Impact
 
