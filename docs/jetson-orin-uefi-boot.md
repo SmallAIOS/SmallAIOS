@@ -283,22 +283,23 @@ Then go on at point 4 above.
 
    The new disk is the stick (below: `/dev/sdX`, with its partition
    `/dev/sdX1`). `TRAN` must be `usb`, and `SIZE` the stick's.
-2. Unmount it if it was mounted, and format the partition. **Look at the name
-   once more before you press Enter:**
-
-   ```bash
-   sudo umount /dev/sdX1
-   sudo mkfs.vfat -F 32 -n SMALLAIOS /dev/sdX1
-   ```
-
-   If `lsblk` shows no partition or several, make one first. This erases the
-   whole stick:
+2. Unmount whatever of it was mounted (`sudo umount /dev/sdX1`). If `lsblk`
+   shows exactly one partition on the stick, go on at point 3. If it shows none
+   or several, make one. **This erases the whole stick. Look at the name once
+   more before you press Enter:**
 
    ```bash
    echo 'type=c' | sudo sfdisk /dev/sdX
    ```
 
-3. Mount it (most desktops do so when you pull the stick and put it in again;
+   Check: it prints one line `/dev/sdX1 … W95 FAT32 (LBA)`.
+3. Format the partition. **Look at the name once more before you press Enter:**
+
+   ```bash
+   sudo mkfs.vfat -F 32 -n SMALLAIOS /dev/sdX1
+   ```
+
+4. Mount it (most desktops do so when you pull the stick and put it in again;
    it then appears as `/media/$USER/SMALLAIOS`), and copy the kernel:
 
    ```bash
@@ -565,16 +566,23 @@ cp build/gpu-kernels/kernels-sm_87.cubin build/gpu-kernels/kernels-sm_87.manifes
 If `ptxas` is somewhere else, add `--ptxas /path/to/ptxas`.
 
 Check: the build ends with
-`PASS: 6 kernels for sm_87: vector_add, block_dot, pass_on, write_last, mv_panel, endless`.
-The manifest names the SHA-256 of the image; compare:
+`PASS: 6 kernels for sm_87: block_dot, endless, mv_panel, pass_on, vector_add, write_last`.
+The manifest names the size and the SHA-256 of the image; compare:
 
 ```bash
 grep '^image ' build/stick/gpu/kernels-sm_87.manifest
 sha256sum build/stick/gpu/kernels-sm_87.cubin
 ```
 
-Then let the kernel's own reader look at the image on the PC. A refusal costs a
-minute here and a boot at the board:
+The same source and the same tools give the same bytes. When this section was
+tried, the image had 17,312 bytes and the SHA-256
+`e819a28377ec13d45793b649d8d71484fa2d3b604a4e7dd5712935e355496a72`, and 17,312
+bytes is also what the board's log of 2026-12-31 names. Another checksum with
+both lines above equal means that the source of the GPU kernels has changed
+since; it is no fault.
+
+Then let the kernel's own reader look at the image on the PC. It takes about
+two minutes; a refusal there would cost a boot at the board:
 
 ```bash
 ORIN_GPU_KERNELS="$PWD/build/stick/gpu" cargo test -p smallaios-arch-nvidia \
@@ -620,10 +628,21 @@ the archive is the one for every step**, and the stick already holds what the
 steps need. Only `step.txt` changes from boot to boot. A boot with a higher
 number does all lower steps first and stops at the first one that fails.
 
-For every boot of this stage the stick holds the kernel, `model` as made in
-step 6 **without** `prompt.txt`, the eleven firmware files, the two kernel
-files and `step.txt`. It must **not** hold `gpu\matrix.txt`, `gpu\copy.txt`,
-`gpu\launch.txt` or `gpu\probe.txt`; a stick made by this section has none.
+For every boot of this stage the stick holds this, and it is all the same
+from boot to boot but the number in `step.txt`:
+
+```text
+EFI\BOOT\BOOTAA64.EFI
+model\config.json  tokenizer.json  model.safetensors  SHA256SUMS  LICENSE  README.md
+gpu\step.txt
+gpu\kernels-sm_87.cubin  kernels-sm_87.manifest
+gpu\firmware\           eleven files
+```
+
+The three scripts of step 8 may lie in `gpu` as well, and a folder
+`gpu\baseline` with a report: the kernel reads neither. The stick must **not**
+hold `model\prompt.txt`, `gpu\matrix.txt`, `gpu\copy.txt`, `gpu\launch.txt` or
+`gpu\probe.txt`; a stick made by this section has none.
 
 What every boot of this stage shows before `[boot] Calling ExitBootServices`:
 
@@ -634,9 +653,11 @@ What every boot of this stage shows before `[boot] Calling ExitBootServices`:
 | eleven times `[gpu]  <name>: … bytes`, then `read in … ms, checksum right, …` | From `3` on: the firmware files are the known ones. A file that differs is named, and the step limit falls back |
 | `[gpu]  Our kernels: 17312 bytes at 0x…, 6 in it, checksum and shape right` | From `8` on: the image of step 9 above was read |
 
-After `ready` the kernel first answers on the CPU as in step 6, then prints
-`>> [gpu]  GPU power-up in 20 s. Cut the power now to stop.` **This is the
-last moment to stop before the GPU is touched.**
+After `ready` the kernel first answers on the CPU as in step 6. Then comes
+`[gpu]  GPU step 1: look. Changes nothing`, with a few lines of what it found,
+and then the countdown, from
+`>> [gpu]  GPU power-up in 20 s. Cut the power now to stop.` down to 1 s.
+**The countdown is the last moment to stop before the GPU is touched.**
 
 **When the power may be cut:**
 
@@ -717,9 +738,25 @@ Cut the power first, then read. Keep the serial log of every boot.
   **without** `gpu\step.txt`, has not been on the board when this was written:
   that boot is tasks 5.6 and 7.4 of the OpenSpec change
   `release-v0-3-0-readiness-v1`.
-- **In an emulator:** see the note under task 5.4 of that change.
-- **Not tried:** the Windows steps that format and copy to a real stick, and
-  any other board, carrier or firmware version.
+- **On a PC, word for word, on 2026-12-31,** with an archive built on that PC
+  and an image file in place of the stick: steps 1 and 2 on Linux and in
+  Windows PowerShell; step 3 on Linux, with `sfdisk` and `mkfs.vfat` on the
+  image file; step 6 with the download of the model; step 8 from a package
+  file; step 9 with the build and both checks; `step.txt` written both ways.
+  The files on that image were the ones the board's stick of 2026-12-31 holds,
+  but for the report in `gpu\baseline`.
+- **In an emulator (QEMU), from that image:** UEFI starts the kernel of the
+  archive from it, with and without a screen, at each of the three stages. QEMU
+  is no Orin, so that kernel stays inside UEFI there and reads neither the
+  model nor `gpu\step.txt`: the emulator shows that the stick starts and
+  nothing of what follows. With the kernel on the image replaced by the test
+  build for QEMU, the model was read from it and its checksums were right, and
+  Granite gave the recorded answer. Nothing in QEMU can use NVIDIA's firmware
+  or the compiled GPU kernels.
+- **Not tried by anyone:** the Windows steps on a real stick (File Explorer,
+  `diskpart`, the copy from WSL, PuTTY); `orin-gpu-firmware.sh` run in L4T by
+  itself (the board's files came through `orin-gpu-baseline.sh`, which calls
+  it); and any other board, carrier or firmware version.
 
 ## What the screen shows
 
