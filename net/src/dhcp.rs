@@ -861,9 +861,13 @@ impl DhcpClient {
             .get_option_ipv4(OPT_SUBNET_MASK)
             .unwrap_or([255, 255, 255, 0]);
         let host_bits = !u32::from_be_bytes(subnet_mask);
+        let host = u32::from_be_bytes(msg.yiaddr) & host_bits;
         if !is_host_address(msg.yiaddr)
             || host_bits == u32::MAX
             || host_bits & host_bits.wrapping_add(1) != 0
+            // The network itself or its broadcast address; a network of one
+            // or two addresses has neither
+            || (host_bits > 1 && (host == 0 || host == host_bits))
         {
             return None;
         }
@@ -1810,6 +1814,18 @@ mod tests {
             let ack = ack_with(client.xid, lease, mask);
             assert!(client.handle_ack(&ack).is_none());
             assert_eq!(client.current_state(), DhcpState::Requesting);
+        }
+    }
+
+    #[test]
+    fn test_ack_for_the_network_or_broadcast_address_ignored() {
+        for address in [[192, 0, 2, 0], [192, 0, 2, 255]] {
+            let mut client = DhcpClient::new([2, 0, 0, 0, 0, 1]);
+            client.start_discover();
+            let offer = make_offer(client.xid, address, SERVER);
+            client.handle_offer(&offer).unwrap();
+            let ack = make_ack(client.xid, address, SERVER);
+            assert!(client.handle_ack(&ack).is_none());
         }
     }
 
