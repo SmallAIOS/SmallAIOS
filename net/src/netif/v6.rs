@@ -356,7 +356,7 @@ impl Stack {
             }
             return Err(DropReason::AddressNotReady);
         }
-        if !self.neighbour_limit.allow(self.now_ms) {
+        if !self.solicitation_limit.allow(self.now_ms, link.src) {
             return Err(DropReason::RateLimited);
         }
 

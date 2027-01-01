@@ -66,7 +66,7 @@ pub use v6::Ipv6State;
 
 use filter::Filter;
 use lease::LeaseDriver;
-use limit::RateLimit;
+use limit::{RateLimit, StationLimit};
 use queue::TxQueue;
 use tcp_port::StackSink;
 
@@ -76,10 +76,22 @@ pub const RX_BUDGET: usize = 64;
 /// Echo replies per second, and the burst allowed on top.
 const ECHO_PER_SEC: u32 = 200;
 const ECHO_BURST: u32 = 32;
-/// Replies to address resolution and neighbour discovery per second. Kept
-/// apart from echo, so that a ping flood does not make the board unfindable.
+/// Replies per second to ARP requests, and as many to neighbour solicitations.
+/// Kept apart from each other and from echo, so that a flood of one kind does
+/// not make the board unfindable.
 const NEIGHBOUR_PER_SEC: u32 = 100;
 const NEIGHBOUR_BURST: u32 = 32;
+/// One station's share of each of the two. A station that looks for us asks
+/// about once a second.
+const STATION_PER_SEC: u32 = 10;
+const STATION_BURST: u32 = 10;
+
+/// For how many polls in a row time limits may wait for received frames that
+/// have not been read yet. That is enough to read everything that was waiting
+/// when the first of these polls began.
+const MAX_POLLS_BEHIND: usize = 8;
+#[cfg(feature = "rtl8168")]
+const _: () = assert!(MAX_POLLS_BEHIND * RX_BUDGET >= crate::rtl8168::memory::RING_ENTRIES);
 
 // A frame longer than we accept must not be cut to one that we do.
 const _: () = assert!(crate::MAX_DEVICE_FRAME > EthernetFrame::MAX_FRAME_LEN);
@@ -226,6 +238,11 @@ impl<D: NetworkDevice> Interface<D> {
         if emptied {
             stack.forget_old_questions();
         }
+        stack.polls_behind = if emptied {
+            0
+        } else {
+            stack.polls_behind.saturating_add(1)
+        };
         stack.run_duplicate_check(emptied);
         // After the received frames, so that a renewal among them counts. If
         // the lease has ended, replies just queued are withdrawn.
@@ -323,7 +340,10 @@ struct Stack {
     events: Events,
     filter: Filter,
     echo_limit: RateLimit,
-    neighbour_limit: RateLimit,
+    arp_limit: StationLimit,
+    solicitation_limit: StationLimit,
+    /// Polls in a row that did not get to the last waiting frame.
+    polls_behind: usize,
     resolving: [Option<Resolving>; MAX_RESOLVING],
     random: u64,
     v4: v4::V4,
@@ -357,7 +377,9 @@ impl Stack {
             events,
             filter: Filter::new(),
             echo_limit: RateLimit::new(ECHO_PER_SEC, ECHO_BURST),
-            neighbour_limit: RateLimit::new(NEIGHBOUR_PER_SEC, NEIGHBOUR_BURST),
+            arp_limit: neighbour_limit(),
+            solicitation_limit: neighbour_limit(),
+            polls_behind: 0,
             resolving: [None; MAX_RESOLVING],
             // The generator below stays at zero for ever if it starts there.
             random: random.max(1),
@@ -372,6 +394,7 @@ impl Stack {
             return;
         }
         self.link_up = up;
+        self.polls_behind = 0;
         self.events.push(if up {
             NetEvent::LinkUp
         } else {
@@ -487,6 +510,13 @@ impl Stack {
         self.random ^= self.random << 17;
         self.random
     }
+}
+
+fn neighbour_limit() -> StationLimit {
+    StationLimit::new(
+        RateLimit::new(NEIGHBOUR_PER_SEC, NEIGHBOUR_BURST),
+        RateLimit::new(STATION_PER_SEC, STATION_BURST),
+    )
 }
 
 /// Whether `mac` can be the address of one station.

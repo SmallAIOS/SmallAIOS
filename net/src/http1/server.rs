@@ -115,13 +115,14 @@ impl HttpServer {
 
     /// Read what has arrived and answer complete requests.
     pub fn poll(&mut self, now_ms: u64) {
+        let limit = (!self.listener.timers_held()).then_some(self.request_ms);
         while let Some(id) = self.listener.accept() {
             self.sessions[id.slot()].begin(now_ms, id);
         }
         for session in &mut self.sessions {
             let Some(id) = session.id else { continue };
             match self.listener.connection(id) {
-                Some(connection) => session.serve(now_ms, self.request_ms, connection),
+                Some(connection) => session.serve(now_ms, limit, connection),
                 None => session.id = None,
             }
         }
@@ -147,6 +148,12 @@ impl HttpServer {
         self.listener.give_up(local, remote);
     }
 
+    /// Let all time limits stand still, or run again; see
+    /// [`TcpListener::hold_timers`].
+    pub fn hold_timers(&mut self, hold: bool) {
+        self.listener.hold_timers(hold);
+    }
+
     /// Run the timers while nothing can be sent, as when the link is down.
     pub fn on_tick(&mut self, now_ms: u64) {
         self.listener.on_tick(now_ms);
@@ -161,10 +168,11 @@ impl Session {
         self.sent = None;
     }
 
-    fn serve(&mut self, now_ms: u64, request_ms: u64, connection: &mut TcpConnection) {
+    /// `request_ms` is the time limit, or `None` while it does not count.
+    fn serve(&mut self, now_ms: u64, request_ms: Option<u64>, connection: &mut TcpConnection) {
         if self.sent.is_none() {
             let ended = self.read(connection);
-            let late = now_ms.saturating_sub(self.since) >= request_ms;
+            let late = request_ms.is_some_and(|ms| now_ms.saturating_sub(self.since) >= ms);
             let answer = match self.answer() {
                 Some(answer) => answer,
                 None if late && self.parser.has_started() => Answer::Refused(Refusal::Timeout),

@@ -27,6 +27,11 @@ pub trait PortServer {
         segment: &[u8],
     ) -> Result<(), NetError>;
 
+    /// Whether the time limits wait from now on, because received segments
+    /// may not have been handed over yet; see [`SegmentSink::is_behind`].
+    /// Called before [`run`](Self::run) in every poll.
+    fn hold_timers(&mut self, hold: bool);
+
     /// Run the timers and the application. Called in every poll, also while
     /// nothing can be sent.
     fn run(&mut self, now_ms: u64);
@@ -54,6 +59,10 @@ impl PortServer for TcpListener {
         TcpListener::on_segment(self, now_ms, source, destination, segment)
     }
 
+    fn hold_timers(&mut self, hold: bool) {
+        TcpListener::hold_timers(self, hold);
+    }
+
     fn run(&mut self, now_ms: u64) {
         self.on_tick(now_ms);
     }
@@ -76,6 +85,10 @@ impl PortServer for HttpServer {
         segment: &[u8],
     ) -> Result<(), NetError> {
         HttpServer::on_segment(self, now_ms, source, destination, segment)
+    }
+
+    fn hold_timers(&mut self, hold: bool) {
+        HttpServer::hold_timers(self, hold);
     }
 
     fn run(&mut self, now_ms: u64) {
@@ -147,6 +160,7 @@ impl<S: PortServer> TcpService for PortService<S> {
     }
 
     fn poll(&mut self, now_ms: u64, out: &mut dyn SegmentSink) {
+        self.server.hold_timers(out.is_behind());
         self.server.run(now_ms);
         // A segment that is not queued leaves the room as it is, hence the
         // limit.

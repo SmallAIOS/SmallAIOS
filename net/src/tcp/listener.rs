@@ -76,6 +76,8 @@ pub struct TcpListener {
     answers: AnswerBudget,
     /// Slot that may send next, so that no connection keeps others waiting.
     turn: usize,
+    /// The timers stand still.
+    hold: bool,
     counters: ListenerCounters,
 }
 
@@ -111,6 +113,7 @@ impl TcpListener {
             refusals: [None; MAX_REFUSALS],
             answers: AnswerBudget::default(),
             turn: 0,
+            hold: false,
             counters: ListenerCounters::default(),
         })
     }
@@ -305,10 +308,26 @@ impl TcpListener {
         }
     }
 
+    /// Let the timers of all connections stand still, or run again. For a
+    /// caller that knows of received segments it has not handed over yet: one
+    /// of them may be just what a time limit waits for. Limits that pass
+    /// meanwhile take effect afterwards, unless such a segment came.
+    pub fn hold_timers(&mut self, hold: bool) {
+        self.hold = hold;
+    }
+
+    /// Whether the timers stand still.
+    pub fn timers_held(&self) -> bool {
+        self.hold
+    }
+
     /// Run the timers of all connections. [`poll_transmit`](Self::poll_transmit)
     /// does this too; call it directly only while nothing can be sent, as
     /// when the link is down.
     pub fn on_tick(&mut self, now_ms: u64) {
+        if self.hold {
+            return;
+        }
         for slot in &mut self.slots {
             if slot.connection.on_tick(now_ms) {
                 self.counters.timed_out += 1;
@@ -344,7 +363,7 @@ impl TcpListener {
         for _ in 0..self.slots.len() {
             let index = self.turn;
             self.turn = (index + 1) % self.slots.len();
-            let sent = self.slots[index].connection.poll_transmit(now_ms, out)?;
+            let sent = self.slots[index].connection.transmit(now_ms, out)?;
             if sent.is_some() {
                 return Ok(sent);
             }

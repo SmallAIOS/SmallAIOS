@@ -171,7 +171,7 @@ impl Stack {
         let sender = Ipv4Addr::from_bytes(&packet.sender_ip)?;
         match packet.operation {
             ArpOperation::Request => {
-                if !self.neighbour_limit.allow(self.now_ms) {
+                if !self.arp_limit.allow(self.now_ms, link.src) {
                     return Err(DropReason::RateLimited);
                 }
                 self.v4.learn(sender, packet.sender_hw, self.now_ms);
@@ -242,6 +242,10 @@ impl Stack {
             PROTOCOL_TCP if ours => {
                 let ports = tcp_port::ports(payload).ok_or(DropReason::BadLength)?;
                 self.filter.check_v4(Protocol::Tcp, src, dst, Some(ports))?;
+                // Nobody we could answer: not worth a connection slot.
+                if self.v4.config.and_then(|c| c.next_hop(src)).is_none() {
+                    return Err(DropReason::BadSource);
+                }
                 if upper_layer_checksum(src, dst, PROTOCOL_TCP, payload) != 0 {
                     return Err(DropReason::BadChecksum);
                 }

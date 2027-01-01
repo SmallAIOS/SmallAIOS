@@ -278,6 +278,8 @@ fn sizes_that_cannot_work_are_refused() {
             ..good
         },
         TcpConfig { mtu: 575, ..good },
+        // Does not fit into an Ethernet frame.
+        TcpConfig { mtu: 1501, ..good },
         TcpConfig {
             resend_ms: 0,
             ..good

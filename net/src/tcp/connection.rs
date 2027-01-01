@@ -18,6 +18,9 @@ const MIN_PEER_MSS: u16 = 64;
 /// Largest window that fits the header without window scaling.
 const MAX_WINDOW: usize = u16::MAX as usize;
 
+/// Largest IP packet in an Ethernet frame.
+pub const MAX_MTU: u16 = 1500;
+
 /// Largest buffer accepted, far below the 2^31 that sequence arithmetic can
 /// tell apart.
 const MAX_BUFFER: usize = 1 << 20;
@@ -35,7 +38,8 @@ pub struct TcpConfig {
     pub receive_buffer: usize,
     /// Bytes sent and not yet acknowledged.
     pub send_buffer: usize,
-    /// Largest IP packet the link carries, headers included.
+    /// Largest IP packet the link carries, headers included: 576 to
+    /// [`MAX_MTU`].
     pub mtu: u16,
     /// Time before unacknowledged data is sent again; doubles each time.
     ///
@@ -91,7 +95,7 @@ impl Default for TcpConfig {
         Self {
             receive_buffer: 16 * 1024,
             send_buffer: 16 * 1024,
-            mtu: 1500,
+            mtu: MAX_MTU,
             resend_ms: 500,
             resend_max_ms: 4_000,
             stall_ms: 60_000,
@@ -108,8 +112,9 @@ impl TcpConfig {
         let sizes_fit = (1..=MAX_BUFFER).contains(&self.receive_buffer)
             && (1..=MAX_BUFFER).contains(&self.send_buffer);
         // 576 is what every IPv4 host must take; it leaves room for data
-        // behind the headers of either IP version.
-        if sizes_fit && self.mtu >= 576 && self.resend_ms > 0 {
+        // behind the headers of either IP version. A longer segment than fits
+        // into a frame would end the connection that sends it.
+        if sizes_fit && (576..=MAX_MTU).contains(&self.mtu) && self.resend_ms > 0 {
             Ok(())
         } else {
             Err(NetError::BufferTooSmall)
@@ -203,8 +208,8 @@ impl TcpConnection {
     ///
     /// # Errors
     ///
-    /// [`NetError::BufferTooSmall`] if a size in `config` is zero, above one
-    /// MiB, or an MTU below 576.
+    /// [`NetError::BufferTooSmall`] if a buffer in `config` is empty or above
+    /// one MiB, the MTU is outside 576 to [`MAX_MTU`], or `resend_ms` is zero.
     pub fn new(config: TcpConfig) -> Result<Self, NetError> {
         config.check()?;
         let nowhere = TcpEndpoint {
@@ -885,6 +890,16 @@ impl TcpConnection {
             return Err(NetError::BufferTooSmall);
         }
         self.on_tick(now_ms);
+        self.transmit(now_ms, out)
+    }
+
+    /// As [`poll_transmit`](Self::poll_transmit), without the timers. `out`
+    /// has room for more than the headers.
+    pub(super) fn transmit(
+        &mut self,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<Option<Outgoing>, NetError> {
         if let Some(fields) = self.take_reset(now_ms) {
             return write_segment(out, self.local, self.remote, fields, 0, |_| {}).map(Some);
         }

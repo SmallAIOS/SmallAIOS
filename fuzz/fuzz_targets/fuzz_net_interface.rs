@@ -64,7 +64,8 @@ struct Bench {
     allowed: Vec<Answer>,
     injected: u64,
     echoes: u64,
-    discoveries: u64,
+    /// Answers to ARP requests and to neighbour solicitations.
+    discoveries: [u64; 2],
 }
 
 /// What a received frame may cause.
@@ -102,7 +103,7 @@ impl Bench {
             allowed: Vec::new(),
             injected: 0,
             echoes: 0,
-            discoveries: 0,
+            discoveries: [0; 2],
         };
         bench.poll();
         if setup & 4 == 0 {
@@ -180,7 +181,7 @@ impl Bench {
         let seconds = self.now / 1_000 + 1;
         assert!(self.echoes <= 32 + 200 * seconds, "too many echo replies");
         assert!(
-            self.discoveries <= 32 + 100 * seconds,
+            self.discoveries.iter().all(|n| *n <= 32 + 100 * seconds),
             "too many answers to neighbours"
         );
     }
@@ -197,7 +198,7 @@ impl Bench {
                 assert_eq!(packet[8..14], MAC);
                 assert_eq!(packet[14..18], *ours.as_bytes());
                 if packet[7] == 2 {
-                    self.discoveries += 1;
+                    self.discoveries[0] += 1;
                     self.was_allowed(Answer::Frame(frame.to_vec()));
                 } else {
                     assert_eq!(packet[7], 1);
@@ -250,7 +251,7 @@ impl Bench {
                         let to_all = ip.destination == ALL_NODES;
                         assert_eq!(ip.body[4] & 0x40 == 0, to_all);
                         assert_eq!(to_group, to_all);
-                        self.discoveries += 1;
+                        self.discoveries[1] += 1;
                         let to = ip.destination.try_into().unwrap();
                         self.was_allowed(Answer::Advertisement(to));
                     }
@@ -601,7 +602,12 @@ impl<'a> Reading<'a> {
     /// The TCP segment in the frame that our server may see.
     fn segment(&self) -> Option<Segment> {
         let ip = match self.kind {
-            IPV4 => self.packet_for_us()?,
+            // Without a router only our own network can be answered.
+            IPV4 => self.packet_for_us().filter(|ip| {
+                self.ipv4.is_some_and(|c| {
+                    c.gateway.is_some() || c.is_on_link(v4(ip.source.try_into().unwrap()))
+                })
+            })?,
             IPV6 => Ip::v6(self.packet).filter(|ip| {
                 self.to_us
                     && self.ipv6_ready

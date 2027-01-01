@@ -13,7 +13,9 @@ use crate::icmp;
 use crate::ipv4::{self, Ipv4Addr, Ipv4Header, PROTOCOL_ICMP, PROTOCOL_TCP, PROTOCOL_UDP};
 use crate::ipv6::{self, Ipv6Header};
 use crate::ndp;
-use crate::tcp::{Outgoing, TcpConfig, TcpFlags, TcpListener};
+use crate::tcp::{
+    Outgoing, TcpConfig, TcpConnection, TcpEndpoint, TcpFlags, TcpListener, TcpState,
+};
 use crate::udp::UdpHeader;
 use alloc::string::ToString;
 
@@ -662,19 +664,76 @@ fn echo_flood_is_limited_and_leaves_room_for_arp() {
     assert_eq!(not_answered, 20_000 - u64::from(replies));
 }
 
+/// The same frame from another station.
+fn sent_from(mut frame: Vec<u8>, station: u16) -> Vec<u8> {
+    frame[6..8].copy_from_slice(&[0x02, 0]);
+    frame[10..12].copy_from_slice(&station.to_be_bytes());
+    frame
+}
+
 #[test]
 fn arp_flood_is_limited() {
     let mut bench = Bench::ready();
     let mut replies = 0;
-    for _ in 0..1000 {
+    for ms in 0..1000 {
         bench.now_ms += 1;
-        for _ in 0..5 {
-            bench.interface.device_mut().inject(&arp_request(OUR_IP));
+        // More stations than the table holds
+        for i in 0..5 {
+            let request = sent_from(arp_request(OUR_IP), (ms * 5 + i) % 100);
+            bench.interface.device_mut().inject(&request);
         }
         replies += bench.poll().len() as u32;
     }
     assert!(replies <= NEIGHBOUR_PER_SEC + NEIGHBOUR_BURST, "{replies}");
     assert!(replies >= NEIGHBOUR_PER_SEC);
+}
+
+#[test]
+fn one_station_cannot_use_up_the_answers_for_others() {
+    let floods = [arp_request(OUR_IP), solicitation(peer_v6(), our_v6())];
+    for flood in floods {
+        let flood = sent_from(flood, 1);
+        for per_ms in [1, 20] {
+            let mut bench = Bench::ready();
+            let mut to_flooder = 0;
+            for ms in 0..5_000 {
+                bench.now_ms += 1;
+                for _ in 0..per_ms {
+                    bench.interface.device_mut().inject(&flood);
+                }
+                let asks = ms % 1_000 == 500;
+                if asks {
+                    let device = bench.interface.device_mut();
+                    device.inject(&sent_from(arp_request(OUR_IP), 2));
+                    device.inject(&sent_from(solicitation(peer_v6(), our_v6()), 3));
+                }
+                let sent = bench.poll().len() as u32;
+                assert!(!asks || sent >= 2, "no answer after {ms} ms");
+                to_flooder += sent - 2 * u32::from(asks);
+            }
+            let most = STATION_BURST + 5 * STATION_PER_SEC;
+            assert!((most - 10..=most).contains(&to_flooder), "{to_flooder}");
+        }
+    }
+}
+
+/// Invented addresses get no more than the common limit, and only of their
+/// own kind: the board can still be found over the other IP version.
+#[test]
+fn a_flood_from_invented_stations_leaves_the_other_ip_version_alone() {
+    let mut bench = Bench::ready();
+    for ms in 0..5_000u16 {
+        bench.now_ms += 1;
+        let flood = sent_from(arp_request(OUR_IP), ms);
+        bench.interface.device_mut().inject(&flood);
+        if ms % 1_000 == 500 {
+            let question = solicitation(peer_v6(), our_v6());
+            bench.interface.device_mut().inject(&question);
+            let sent = bench.poll();
+            assert!(sent.iter().any(|f| ether_type(f) == ETHERTYPE_IPV6));
+        }
+        bench.poll();
+    }
 }
 
 #[test]
@@ -939,9 +998,10 @@ fn ipv6_floods_are_limited() {
     ] {
         let mut bench = Bench::ready();
         let mut replies = 0;
-        for _ in 0..1000 {
+        for ms in 0..1000 {
             bench.now_ms += 1;
-            for _ in 0..5 {
+            for i in 0..5 {
+                let frame = sent_from(frame.clone(), (ms * 5 + i) % 100);
                 bench.interface.device_mut().inject(&frame);
             }
             replies += bench.poll().len() as u32;
@@ -1666,6 +1726,236 @@ fn a_client_behind_the_router_is_answered() {
     assert_eq!(&sent[0][0..6], PEER_MAC.as_bytes());
 }
 
+/// A connection to a far address could not be answered without a router. It
+/// must not take a slot, not even until the next poll.
+#[test]
+fn a_far_client_takes_no_slot_when_there_is_no_router() {
+    let mut bench = Bench::new(Ipv4Source::Static(Ipv4Config {
+        gateway: None,
+        ..STATIC
+    }));
+    bench.run_for(3_000);
+    bench.interface.listen(PORT).unwrap();
+    let config = HttpConfig {
+        connections: 1,
+        ..HttpConfig::default()
+    };
+    let mut tcp = PortService::new(HttpServer::new(config, sequence_source()).unwrap());
+    for (src, port) in [(FAR_IP, 40_000), (PEER_IP, 40_001)] {
+        let syn = ipv4_frame(src, OUR_IP, PROTOCOL_TCP, &syn_v4(src, port));
+        bench.interface.device_mut().inject(&syn);
+    }
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(tcp_flags(&sent[0]), SYN_ACK);
+    let counters = tcp.server().counters();
+    assert_eq!((counters.no_slot, counters.given_up), (0, 0));
+    let dropped = bench.interface.counters().dropped(DropReason::BadSource);
+    assert_eq!(dropped, 1);
+}
+
+/// A client on the cable, with the real TCP.
+struct Client {
+    connection: TcpConnection,
+    ip: IpAddress,
+    got: Vec<u8>,
+}
+
+impl Client {
+    fn new(bench: &Bench, ip: IpAddress) -> Self {
+        let server = match ip {
+            IpAddress::V4(_) => IpAddress::V4(OUR_IP),
+            IpAddress::V6(_) => IpAddress::V6(our_v6()),
+        };
+        let end = |address, port| TcpEndpoint { address, port };
+        let (local, remote) = (end(ip, 40_000), end(server, PORT));
+        let mut connection = TcpConnection::new(TcpConfig::default()).unwrap();
+        connection
+            .connect(bench.now_ms, &sequence_source(), local, remote)
+            .unwrap();
+        Client {
+            connection,
+            ip,
+            got: Vec::new(),
+        }
+    }
+
+    /// Put everything the client has to send on the cable.
+    fn send(&mut self, bench: &mut Bench) {
+        let mut out = [0; 1480];
+        while let Some(sent) = self
+            .connection
+            .poll_transmit(bench.now_ms, &mut out)
+            .unwrap()
+        {
+            let segment = &out[..sent.len];
+            let frame = match self.ip {
+                IpAddress::V4(ip) => ipv4_frame(ip, OUR_IP, PROTOCOL_TCP, segment),
+                IpAddress::V6(ip) => ipv6_frame(OUR_MAC, (ip, our_v6()), 6, 64, segment),
+            };
+            bench.interface.device_mut().inject(&frame);
+        }
+    }
+
+    /// Poll the server once; take what it sent. Returns the number of frames.
+    fn poll_server(&mut self, bench: &mut Bench, tcp: &mut dyn TcpService) -> usize {
+        let sent = bench.poll_tcp(tcp);
+        for frame in &sent {
+            let segment = match ether_type(frame) {
+                ETHERTYPE_IPV4 => Ipv4Header::parse(&frame[14..]).unwrap().1,
+                ETHERTYPE_IPV6 => Ipv6Header::parse(&frame[14..]).unwrap().1,
+                other => panic!("{other:#06x} was sent"),
+            };
+            self.connection.on_segment(bench.now_ms, segment).unwrap();
+        }
+        let mut piece = [0; 512];
+        while let Ok(count @ 1..) = self.connection.receive(&mut piece) {
+            self.got.extend_from_slice(&piece[..count]);
+        }
+        sent.len()
+    }
+
+    /// Several exchanges without delay, a millisecond each.
+    fn talk(&mut self, bench: &mut Bench, tcp: &mut dyn TcpService) {
+        for _ in 0..10 {
+            self.send(bench);
+            bench.now_ms += 1;
+            self.poll_server(bench, tcp);
+        }
+    }
+}
+
+const HEALTH: &[u8] = b"GET /health HTTP/1.1\r\nHost: board\r\n\r\n";
+
+/// Nobody polls for a while. What the client sent in time stands in the
+/// device behind more frames than one poll takes.
+#[test]
+fn a_request_behind_many_other_frames_is_in_time() {
+    for others in [0, RX_BUDGET - 1, RX_BUDGET, 4 * RX_BUDGET - 1] {
+        for gap_ms in [10_500, 70_000] {
+            let mut bench = Bench::ready();
+            bench.interface.listen(PORT).unwrap();
+            let mut tcp = http();
+            let mut client = Client::new(&bench, IpAddress::V4(PEER_IP));
+            client.talk(&mut bench, &mut tcp);
+            assert_eq!(client.connection.state(), TcpState::Established);
+
+            for _ in 0..others {
+                bench.interface.device_mut().inject(&arp_request(PEER_IP));
+            }
+            client.connection.send(HEALTH).unwrap();
+            client.send(&mut bench);
+            bench.now_ms += gap_ms;
+            for _ in 0..6 {
+                client.poll_server(&mut bench, &mut tcp);
+            }
+            assert!(
+                client.got.starts_with(b"HTTP/1.1 200 "),
+                "{others} frames, {gap_ms} ms"
+            );
+            assert_eq!(tcp.server().counters().timed_out, 0);
+        }
+    }
+}
+
+/// The same for the end of the handshake: neither is the answer repeated nor
+/// the connection given up.
+#[test]
+fn an_acknowledgement_behind_many_other_frames_is_in_time() {
+    for gap_ms in [600, 5_500] {
+        let mut bench = Bench::ready();
+        bench.interface.listen(PORT).unwrap();
+        let mut tcp = http();
+        let mut client = Client::new(&bench, IpAddress::V4(PEER_IP));
+        client.send(&mut bench);
+        assert_eq!(client.poll_server(&mut bench, &mut tcp), 1);
+        for _ in 0..2 * RX_BUDGET {
+            bench.interface.device_mut().inject(&arp_request(PEER_IP));
+        }
+        client.send(&mut bench);
+        bench.now_ms += gap_ms;
+        for _ in 0..4 {
+            assert_eq!(client.poll_server(&mut bench, &mut tcp), 0, "{gap_ms} ms");
+        }
+        let counters = tcp.server().counters();
+        assert_eq!((counters.accepted, counters.timed_out), (1, 0));
+    }
+}
+
+/// A flood that fills every poll delays the time limits only for a few polls.
+#[test]
+fn a_lasting_flood_does_not_stop_the_time_limits() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let mut tcp = http();
+    let mut client = Client::new(&bench, IpAddress::V4(PEER_IP));
+    client.talk(&mut bench, &mut tcp);
+    bench.now_ms += 10_500;
+    for poll in 1.. {
+        for _ in 0..RX_BUDGET {
+            bench.interface.device_mut().inject(&arp_request(PEER_IP));
+        }
+        client.poll_server(&mut bench, &mut tcp);
+        if client.connection.state() == TcpState::Closed {
+            assert_eq!(poll, MAX_POLLS_BEHIND + 1);
+            break;
+        }
+        assert!(poll <= MAX_POLLS_BEHIND, "never cut off");
+    }
+}
+
+/// A peer on a link with larger frames may offer more than ours carries.
+#[test]
+fn the_largest_segments_fit_over_both_ip_versions() {
+    for ip in [IpAddress::V4(PEER_IP), IpAddress::V6(peer_v6())] {
+        let mut bench = Bench::ready();
+        bench.interface.listen(PORT).unwrap();
+        let config = TcpConfig {
+            mtu: crate::tcp::MAX_MTU,
+            ..TcpConfig::default()
+        };
+        let listener = TcpListener::new(PORT, 1, config, sequence_source()).unwrap();
+        let mut tcp = PortService::new(listener);
+        // By hand, since our own TCP offers no more than fits.
+        let mut syn = tcp_segment(40_000, PORT, &[2, 4, 0x22, 0xec]);
+        (syn[7], syn[12]) = (1, 6 << 4);
+        syn[14..16].fill(0xff);
+        let mut ack = tcp_segment(40_000, PORT, b"");
+        (ack[7], ack[13]) = (2, TcpFlags::ACK);
+        ack[14..16].fill(0xff);
+        let deliver = |bench: &mut Bench, tcp: &mut PortService<_>, mut segment: Vec<u8>| {
+            let frame = match ip {
+                IpAddress::V4(ip) => {
+                    segment[16..18].fill(0);
+                    let sum = ipv4::upper_layer_checksum(ip, OUR_IP, PROTOCOL_TCP, &segment);
+                    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+                    ipv4_frame(ip, OUR_IP, PROTOCOL_TCP, &segment)
+                }
+                IpAddress::V6(ip) => ipv6_frame(OUR_MAC, (ip, our_v6()), 6, 64, &segment),
+            };
+            bench.interface.device_mut().inject(&frame);
+            bench.poll_tcp(tcp)
+        };
+        let answer = deliver(&mut bench, &mut tcp, syn).remove(0);
+        let start = if matches!(ip, IpAddress::V4(_)) {
+            34
+        } else {
+            54
+        };
+        let number = u32::from_be_bytes(answer[start + 4..start + 8].try_into().unwrap());
+        ack[8..12].copy_from_slice(&(number + 1).to_be_bytes());
+        deliver(&mut bench, &mut tcp, ack);
+        let id = tcp.server_mut().accept().unwrap();
+        let connection = tcp.server_mut().connection(id).unwrap();
+        assert_eq!(connection.send(&[7; 8_000]), Ok(8_000));
+        let sent = bench.poll_tcp(&mut tcp);
+        assert_eq!(sent[0].len(), EthernetFrame::MAX_FRAME_LEN);
+        let data: usize = sent.iter().map(|f| f.len() - start - 20).sum();
+        assert_eq!(data, 8_000);
+        assert_eq!(tcp.server().counters().given_up, 0);
+    }
+}
+
 /// Work per poll is bounded even if every segment finds the way closed.
 #[test]
 fn a_server_that_always_has_something_to_send_cannot_hold_the_poll() {
@@ -1680,6 +1970,7 @@ fn a_server_that_always_has_something_to_send_cannot_hold_the_poll() {
         ) -> Result<(), NetError> {
             Ok(())
         }
+        fn hold_timers(&mut self, _: bool) {}
         fn run(&mut self, _: u64) {}
         fn poll_transmit(&mut self, _: u64, _: &mut [u8]) -> Result<Option<Outgoing>, NetError> {
             self.0 += 1;

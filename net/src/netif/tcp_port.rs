@@ -11,14 +11,21 @@
 
 use crate::ipv4::{self, PROTOCOL_TCP};
 use crate::ipv6::{self, Ipv6Header};
+use crate::tcp::MAX_MTU;
 
 use super::queue::Kind;
-use super::{IpAddress, Stack};
+use super::{IpAddress, Stack, MAX_POLLS_BEHIND};
 
 /// Longest TCP segment, header included, over IPv4.
 pub const MAX_SEGMENT_V4: usize = 1480;
 /// Longest TCP segment, header included, over IPv6.
 pub const MAX_SEGMENT_V6: usize = 1460;
+
+// A connection never makes a longer segment than these, whatever its settings.
+const _: () = assert!(
+    MAX_SEGMENT_V4 == MAX_MTU as usize - ipv4::HEADER_MIN_LEN
+        && MAX_SEGMENT_V6 == MAX_MTU as usize - Ipv6Header::HEADER_LEN
+);
 
 /// Shortest TCP header, and the place of the checksum in it.
 const TCP_HEADER_LEN: usize = 20;
@@ -64,6 +71,12 @@ pub trait SegmentSink {
 
     /// Whether `address` is one of ours and in use.
     fn is_ours(&self, address: IpAddress) -> bool;
+
+    /// Whether received frames may be waiting that this poll did not get to.
+    /// One of them may be what a peer is about to be given up for, so time
+    /// limits should wait. True only for a few polls in a row: under a lasting
+    /// flood the limits count again.
+    fn is_behind(&self) -> bool;
 }
 
 /// Why a segment was not queued.
@@ -184,5 +197,9 @@ impl SegmentSink for StackSink<'_> {
             IpAddress::V4(a) => self.stack.v4.config.is_some_and(|c| c.addr == a),
             IpAddress::V6(a) => self.stack.v6.ready_addr() == Some(a),
         }
+    }
+
+    fn is_behind(&self) -> bool {
+        (1..=MAX_POLLS_BEHIND).contains(&self.stack.polls_behind)
     }
 }

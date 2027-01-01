@@ -48,7 +48,7 @@ mod seq;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use connection::{TcpConfig, TcpConnection};
+pub use connection::{TcpConfig, TcpConnection, MAX_MTU};
 pub use listener::{ConnectionId, ListenerCounters, TcpListener};
 pub use segment::{IpAddress, Outgoing, TcpEndpoint};
 pub use seq::SequenceSource;

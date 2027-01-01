@@ -195,7 +195,7 @@ fn arp_and_ping_are_answered_through_the_rings() {
         assert_eq!(sent[0][..6], PEER_MAC);
         let (_, reply) = Ipv4Header::parse(&sent[0][14..]).unwrap();
         assert_eq!(reply, icmp::create_echo_reply(5, round, &data).serialize());
-        board.poll_after(20); // stay below the limit on replies
+        board.poll_after(100); // stay below the limit on replies to one station
     }
     assert!(board.exchange(&arp_request(PEER_IP)).is_empty());
 }
