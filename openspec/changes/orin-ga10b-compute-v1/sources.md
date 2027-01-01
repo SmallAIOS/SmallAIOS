@@ -1003,7 +1003,7 @@ All are reads. The two "never sent" rows are numbers the kernel must know in ord
 | Flag: a change of state is denied | bit 31 | `abi:1138` | | `CLK_STATE_CHANGE_DENIED_BIT` 31 |
 | Clock command: highest rate at the lowest voltage | 16 | `abi:1116`; answer `:1297` | | `CLK_GET_FMAX_AT_VMIN` 16 |
 | Rates asked with "round rate", GPU clock | 408, 510 and 612 MHz | design decision 13 of `orin-llm-speed-v1`: 612 MHz is what L4T ran | asked, never set here | `ROUND_FIRST_MHZ` 408, `ROUND_SECOND_MHZ` 510, `ROUND_THIRD_MHZ` 612 |
-| Clock of the sensor's I2C controller | 49 | `dt-bindings/clock/tegra234-clock.h:111` | `soc-dts:3852` to `:3869` | `CLK_I2C2` 49 |
+| Clock of the sensor's I2C controller | 49 | `dt-bindings/clock/tegra234-clock.h:111` | `soc-dts:3852` to `:3869`. T1 asks for it to be switched on whatever "is enabled" answers: that is only what was asked for earlier, and our board answered 0 on 2027-01-01 | `CLK_I2C2` 49 |
 | Its reset | 29 | `dt-bindings/reset/tegra234-reset.h:41` | `soc-dts:3865` | `RESET_I2C2` 29 |
 
 ### The CPU's rate (T0)
@@ -1052,6 +1052,8 @@ The kernel reads the two pin registers and writes none. The controller is the va
 | Third word: signal at the end, repeated start, read | 0x20000, 0x10000, 0x80000 | `i2c:91`, `:92`, `:89` | | `I2C_HEAD_SIGNAL_END` 0x20000, `I2C_HEAD_REPEAT_START` 0x10000, `I2C_HEAD_READ` 0x80000 |
 | Words of 32 bits waiting to be read | mask 0xff | `i2c:135`; counted in words, `:757` to `:766` | | `I2C_RX_WAITING_MASK` 0xff |
 | After a message that got no answer, lost the bus or did not end | two bit times of waiting, the controller's reset, the whole set-up again | `i2c:1187` to `:1211`, with the set-up at `:1193` and the reset inside it at `:625`; the wait `:720` to `:726` | the kernel does the same after a message that ended without data, and waits in all four cases. The reset is message 20 for reset 29, as at the start. (Corrected on 2026-12-31: until the second read the reset was left out) | None: tested in `i2c.rs`, `after_a_failed_message_the_controller_is_reset_and_set_up_again` and `a_done_that_comes_late_is_not_taken_for_the_next_messages` |
+
+**No bus clear.** After a lost bus Linux does one thing more than the row above: once the controller is reset and set up again, and only if the device tree does not name the bus as one with several masters (`soc-dts:3852` to `:3869` does not), it has the controller send 9 clock pulses and a stop condition, so that a device that holds the data line lets go (`i2c:1195` to `:1198`, `:1099` to `:1135`; the variant supports it, `i2c:1615`); our kernel does not do this, so if a device holds the line every look stays "unknown", after ten of them in a row the sensor is given up for that boot, and no rate is raised. The INA3221 lets go of the bus by itself when the clock line stays low for more than 28 ms (35 ms at most; TI data sheet SBOS576, electrical characteristics, "SMBus timeout", and section 7.5.1); that does not help if the clock line is high, and it was not seen on our board.
 
 ### The power sensor (T1)
 

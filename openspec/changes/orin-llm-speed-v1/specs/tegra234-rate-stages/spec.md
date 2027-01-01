@@ -82,6 +82,14 @@ The kernel SHALL read voltage and current at the module's input from the module'
 - **WHEN** the sensor does not answer in its own stage
 - **THEN** the stage says so, changes nothing, and no stage that raises a rate is offered
 
+#### Scenario: Sensor silent for good
+- **WHEN** ten looks in a row fail in a boot in which no rate is raised
+- **THEN** serial says that the sensor is not read again in this boot, and it is not
+
+#### Scenario: Bus error while reading
+- **WHEN** a bus error is pending at the CPU during the reading stage or the sensor's own stage
+- **THEN** the stage ends and says so, no register is read after it, and no answer and no step of the GPU starts in that boot
+
 #### Scenario: Pins not set
 - **WHEN** the pins of the sensor's bus are not set as the bus needs them
 - **THEN** the stage says so, leaves them as they are, and no stage that raises a rate is offered

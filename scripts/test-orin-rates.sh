@@ -276,6 +276,12 @@ run t0-bus-error    't0\n'     none   rate-trace,bus-error-pins 'stage t0 ends|s
 run t0-bus-before   't0\n'     none   rate-trace,bus-error-before 'stage t0 ends|stage t0: the block'
 run t1-bus-error    't1\n'     none   $t1,bus-error-pins "$ends"
 run t1-bus-looks    't1\n'     none   $t1,bus-error-looks "$ends" 4
+# The same with the GPU's step 2 permitted: it must not begin.
+run t0-bus-gpu      't0\n'     '2'    rate-trace,bus-error-pins 'the GPU stays untouched|GPU step'
+run t1-bus-gpu      't1\n'     '2'    $t1,bus-error-look-1 'the GPU stays untouched|GPU step'
+run t1-bus-pins-gpu 't1\n'     '2'    $t1,bus-error-pins 'the GPU stays untouched|GPU step'
+# The sensor stops answering for good: given up after ten looks in a row.
+run t1-silent       't1\n'     none   $t1,ina-absent-looks 'the sensor is not read again' 4
 run t1-config       't1\n'     none   $t1,ina-config "$t1_looks"
 run t1-high         't1\n'     none   $t1,power=5064/2400 'outside the limits table'
 run t1-stop         't1\n'     '2'    $t1,power=5400/4640 'the GPU stays untouched|GPU step'
@@ -396,6 +402,7 @@ if [ -n "$with_model" ]; then
     quiet=llm-tiny,rate-recorded-all,gpu-power-off
     answers=yes run answer-alone none    none llm-tiny,rate-trace "$answer"
     answers=yes run answer-t0    't0\n'  none llm-tiny "$answer"
+    answers=yes run answer-bus   't1\n'  none llm-tiny,bus-error-look-1 'No answer|Highest temperature'
     answers=yes run answer-t1    't1\n'  none llm-tiny "$answer"
     answers=yes run answer-t2    't2\n'  none $quiet "$verdict"
     answers=yes run answer-t3    't3\n'  none $quiet "$verdict"
@@ -431,7 +438,9 @@ t0_requests='22: 0x1000029
 27: 0x4 0x8
 23: 0x44'
 bus_reset='20: 0x3 0x1d'
+# Its clock is asked for (command 7) whatever the answer about its state.
 t1_requests="22: 0x6000031
+22: 0x7000031
 22: 0x1000031
 $bus_reset"
 # What every stage that changes a rate asks first: T0's block and T1's sensor.
@@ -604,13 +613,13 @@ requests line-then-gpu "$gpu_steps"
 sensor='sensor: configuration 0x7127, critical limit of VDD_IN 0x7ff8, warning limit 0x7ff8; a limit is set in the sensor: no; all as after power on: yes'
 unwritten='sensor registers named: 0 7 8 1 2 3 4 5 6; one written: no; register 15 read: no'
 expect t1 'Stage t1, from' 'pin of the clock line: 0x440, set for the bus: yes' \
-    'clock 49 state: on' 'clock 49 rate: 136000000 Hz' 'the bus would run at 100000 Hz' \
+    'clock 49 state: on' 'clock 49, of the sensor.s bus controller, on: done' 'clock 49 rate: 136000000 Hz' 'the bus would run at 100000 Hz' \
     'reset 29 put on and taken off' 'A stand-in answers for the bus controller' "$sensor" \
     'sensor: VDD_IN: 5.064 V, 1.016 A, 5.145 W' 'sensor: VDD_CPU_GPU_CV: 0.800 V, 0.480 A, 0.384 W' \
     'sensor: VDD_SOC: 1.000 V, 0.240 A, 0.240 W' "$t1_looks" "$unwritten" \
     'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
     'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
-    '!clock 49 switched on' '!outside the limits' '!STOP' "$no_set"
+    '!outside the limits' '!STOP' '!not read again' "$no_set"
 requests t1 "$t1_requests"
 expect t1-clock-off 'clock 49 state: not asked on by this side' 'clock 49 switched on' 'clock 49 rate' "$sensor" "$t1_looks"
 # As a kernel for the board judges the file: t0 as ever, and t1 offered by the
@@ -619,10 +628,7 @@ expect board-t0 'Stage t0, from' "$t0_done" "$no_set" "$no_strap" "$no_floor_sen
 requests board-t0 "$t0_requests"
 expect board-t1 'Stage t1, from' "$sensor" "$t1_looks" "$no_set" "$no_strap" "$no_floor_sent" "$no_write"
 requests board-t1 "$t1_requests"
-requests t1-clock-off "22: 0x6000031
-22: 0x7000031
-22: 0x1000031
-20: 0x3 0x1d"
+requests t1-clock-off "$t1_requests"
 expect t1-pins 'pin of the data line: 0x450, set for the bus: no' \
     'stage t1 ends: the pins of the sensor.s bus are not set for it' \
     '!A stand-in answers for the bus' '!VDD_IN:'
@@ -656,8 +662,28 @@ requests t0-bus-before "$t0_requests"
 expect t1-bus-error 'pin of the clock line: not read: a bus error' 'stage t1 ends: the pins' \
     '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:'
 requests t1-bus-error ''
-expect t1-bus-looks "$t1_looks" "stage t1 ends: $pending.*The sensor is not read again in this boot" 'heartbeat'
+expect t1-bus-looks "$t1_looks" "stage t1 ends: $pending.*The sensor is not read again in this boot" \
+    'no work is accepted for the rest of this boot' 'heartbeat'
 requests t1-bus-looks "$t1_requests"
+# After a bus error the boot does not go on to the GPU, or to an answer: its
+# power is never asked for.
+no_work='no work is accepted for the rest of this boot'
+untouched='the GPU stays untouched: a stage fell back or stopped in this boot'
+expect t0-bus-gpu "stage t0 ends: $pending" "$no_work" "$untouched" '!GPU step [0-9]'
+requests t0-bus-gpu "$t0_requests"
+expect t1-bus-gpu "$t1_looks" "stage t1 ends: $pending" "$no_work" "$untouched" '!GPU step [0-9]'
+requests t1-bus-gpu "$t1_requests"
+expect t1-bus-pins-gpu 'stage t1 ends: the pins' "$no_work" "$untouched" '!GPU step [0-9]'
+requests t1-bus-pins-gpu ''
+# Ten failed looks in a row, each with one reset of the controller, and then
+# none for the rest of the boot. Without a bus error the boot goes on.
+expect t1-silent "$t1_looks" 'outside the limits table, two looks in a row failed' \
+    'the sensor is not read again in this boot: 10 looks in a row failed. Resets of its bus controller after a message that went wrong: 10$' \
+    'heartbeat' "!$no_work" '!STOP'
+requests t1-silent "$t1_requests$(printf "\n$bus_reset%.0s" 1 2 3 4 5 6 7 8 9 10)"
+if sed '1,/the sensor is not read again/d' "$logs/t1-silent.log" | grep -aq 'VDD_IN'; then
+    fail t1-silent 'the sensor was read after it was given up'
+fi
 expect t1-config 'configuration 0x7327, .*all as after power on: no' \
     'NOTE: the sensor is not set up as after power on: a look may show an old value' "$t1_looks"
 expect t1-high "$t1_looks" 'outside the limits table, power at the module.s input: 5.064 V, 2.400 A, 12.153 W' '!STOP'
@@ -1140,7 +1166,9 @@ if [ -n "$with_model" ]; then
     measured='\[rate\] power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed'
     expect answer-alone 'Highest temperature' "$no_rate"
     expect answer-t0 "$t0_done" 'Highest temperature' '\[rate\] power: not measured'
-    expect answer-t1 "$t1_looks" 'Highest temperature' "$measured, the longest gap [0-9]+ ms"
+    expect answer-t1 "$t1_looks" 'Highest temperature' "$measured, the longest gap [0-9]+ ms, 0 resets of the bus controller so far"
+    expect answer-bus "$t1_looks" "$no_work" 'No answer: a stage fell back or stopped in this boot' \
+        '!Answer tokens' '!Prompt tokens'
     # The answer runs at the raised rate, and the rate goes back after it.
     expect answer-t2 "$m_at" "stage t2: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
         'Highest temperature' "$measured" "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}"

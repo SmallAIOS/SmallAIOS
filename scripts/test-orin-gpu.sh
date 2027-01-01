@@ -422,9 +422,12 @@ if [ -n "${STAGES:-}" ]; then
     expect stage-answer "$looks" 'power: VDD_IN at most 5.064 V' "^.llm.  GPU answer tokens: $tokens" \
         'power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed' \
         'GPU step 10 of 10 done' "$cut_now" '!two looks in a row failed' "$well"
-    # The sensor dies while the GPU works: said once, and the answer is the same.
+    # The sensor dies while the GPU works: said once, given up after ten looks
+    # in a row, and the answer is the same.
     expect stage-dies "$looks" 'GPU step 8 of 10 done' \
-        'outside the limits table, two looks in a row failed: unknown' "${answered[@]}" "$well"
+        'outside the limits table, two looks in a row failed: unknown' \
+        'the sensor is not read again in this boot: 10 looks in a row failed' \
+        "${answered[0]}" 'power: not measured' "${answered[@]:2}" "$well"
     if [ "$(grep -c 'two looks in a row failed' "$logs/stage-dies.log")" -ne 1 ]; then
         fail stage-dies 'the lost sensor is not told exactly once'
     fi

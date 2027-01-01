@@ -53,6 +53,36 @@ pub const STOP_MILLIDEGREES: i32 = 85_000;
 /// Looks are due four times a second.
 pub const LOOKS_PER_SECOND: u64 = 4;
 
+/// After this many looks in a row that showed no power, the sensor is given
+/// up for the boot where no rate is raised. Each such look costs a reset of
+/// the bus controller, and a sensor that stayed silent for two seconds is not
+/// expected back. Where a rate is raised, two in a row are already a fall back.
+pub const GIVE_UP_AFTER: u32 = 10;
+
+/// Counts the looks in a row that showed no power.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Silence(u32);
+
+impl Silence {
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    /// One more look.
+    pub fn look(&mut self, showed_power: bool) {
+        self.0 = if showed_power {
+            0
+        } else {
+            self.0.saturating_add(1)
+        };
+    }
+
+    /// Whether the sensor is given up.
+    pub const fn is_final(&self) -> bool {
+        self.0 >= GIVE_UP_AFTER
+    }
+}
+
 /// The figures of one kind of stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -466,6 +496,24 @@ mod tests {
         assert_eq!(next(&mut watch, blind), Verdict::Within);
         assert_eq!(next(&mut watch, cold), Verdict::FallBack(Sign::Sensor));
         assert_eq!(watch.looks(), 6);
+    }
+
+    #[test]
+    fn ten_failed_looks_in_a_row_and_no_fewer_give_the_sensor_up() {
+        let mut silence = Silence::new();
+        assert!(!silence.is_final());
+        for _ in 0..9 {
+            silence.look(false);
+            assert!(!silence.is_final());
+        }
+        // One good look, and the count begins anew.
+        silence.look(true);
+        for _ in 0..9 {
+            silence.look(false);
+            assert!(!silence.is_final());
+        }
+        silence.look(false);
+        assert!(silence.is_final());
     }
 
     #[test]

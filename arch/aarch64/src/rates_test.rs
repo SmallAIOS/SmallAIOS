@@ -15,7 +15,8 @@
 //! | `rate-recorded-t1` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` needs none: the repository does record it (`RECORDED` in `rates.rs`) |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
-//! | `bus-error-before`, `bus-error-pins`, `bus-error-looks` | a bus error is pending at the CPU from the start; from the read of the clock line's pin on; once the sensor was read a few times |
+//! | `bus-error-before`, `bus-error-pins`, `bus-error-look-1`, `bus-error-looks` | a bus error is pending at the CPU from the start; from the read of the clock line's pin on; from the first look at the sensor on; once the sensor was read a few times |
+//! | `ina-absent-looks` | nobody answers at the sensor's address any more once the sensor was read a few times |
 //! | `ina-config` | the sensor's configuration is not the one after power on |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
 //! | `power=MV/MA` | what the module's input shows, in mV and mA; without it 5064 and 1016 |
@@ -122,8 +123,20 @@ static BUS_ERROR: AtomicBool = AtomicBool::new(false);
 pub fn bus_error() -> bool {
     BUS_ERROR.load(Relaxed)
         || has("bus-error-before")
-        // SAFETY: as for `Sync` of `Controller`; read only.
-        || (has("bus-error-looks") && unsafe { (*CONTROLLER.0.get()).names } > 14)
+        || (has("bus-error-look-1") && names() > NAMES_BEFORE_LOOKS)
+        || (has("bus-error-looks") && names() > A_FEW_LOOKS)
+}
+
+/// How many registers of the sensor were named before the first look: three
+/// settings and six values.
+const NAMES_BEFORE_LOOKS: usize = 9;
+/// Two looks further, with two registers each, and one register.
+const A_FEW_LOOKS: usize = 14;
+
+/// How often a register of the sensor was named so far.
+fn names() -> usize {
+    // SAFETY: as for `Sync` of `Controller`; read only.
+    unsafe { (*CONTROLLER.0.get()).names }
 }
 
 pub fn recorded(line: Line) -> bool {
@@ -314,9 +327,10 @@ fn input(text: &str) -> Option<(u32, u32)> {
 }
 
 fn controller() -> &'static mut StandIn {
+    let silent = has("ina-absent-looks") && names() > A_FEW_LOOKS;
     // SAFETY: as for `Sync` above; no reference outlives a call of `I2c`.
     let stand_in = unsafe { &mut *CONTROLLER.0.get() };
-    stand_in.mood = if has("ina-absent") || (raised() && has("ina-absent-raised")) {
+    stand_in.mood = if has("ina-absent") || silent || (raised() && has("ina-absent-raised")) {
         Mood::Absent
     } else if has("ina-busy") || (late() && has("ina-busy-late")) {
         Mood::Busy

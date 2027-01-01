@@ -1763,7 +1763,7 @@ stages in one file mean that neither runs.
 | Line | What the kernel does | Offered |
 |---|---|---|
 | `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
-| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
+| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it asks for clock 49 to be switched on and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
 
 No other line is taken by this kernel: it holds no stage that changes a rate,
 and no rate is on any of its lists. Every line that the kernel prints for a
@@ -1775,9 +1775,14 @@ What to know when reading serial in these two stages:
 - `t0` begins by saying whether a bus error is pending at the CPU. If it ends
   with "The block is NOT complete", the visit has not passed.
 - A failed look at the sensor is followed by a reset of the bus controller and
-  a new set-up; the next look may be good again. "no look came in time" means
+  a new set-up; the next look may be good again. After ten failed looks in a
+  row serial says that the sensor is not read again in this boot, and how
+  often the controller was reset. "no look came in time" means
   that the kernel was busy for half a second or more, and says nothing about
   the sensor.
+- After a bus error in `t0` or `t1` no answer and no GPU step runs in that
+  boot: serial says "no work is accepted for the rest of this boot" and "the
+  GPU stays untouched". Cut the power.
 - "NOTE: the sensor is not set up as after power on" means that a look may
   show an old value: note it, and do not use the readings for a later stage.
 - At "STOP" the board switches itself off if a GPU step is running that has
@@ -1786,7 +1791,7 @@ What to know when reading serial in these two stages:
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 133 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 145 boots). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing; the code that changes a rate is
 not in its image at all. What is missing before they may

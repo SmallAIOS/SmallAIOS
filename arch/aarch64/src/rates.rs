@@ -21,10 +21,13 @@
 //!   step 2 of the GPU, if `\gpu\step.txt` permits that step.
 //! - T1 is offered because T0 is recorded as passed on the board
 //!   ([`RECORDED`]). It reads the pins and ends if they are not set for the
-//!   bus; switches the bus controller's clock on if it is off, and resets the
-//!   controller as Linux's driver does; sets the controller up; and then
-//!   reads the sensor at least four times a second for the rest of the boot.
-//!   It writes no register of the sensor and no pin register.
+//!   bus; asks for the bus controller's clock, and resets the controller as
+//!   Linux's driver does; sets the controller up; and then reads the sensor
+//!   at least four times a second for the rest of the boot, or until ten
+//!   looks in a row have failed. It writes no register of the sensor and no
+//!   pin register.
+//! - After a bus error in either, no answer and no step of the GPU runs in
+//!   that boot.
 
 #![cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
 
@@ -38,7 +41,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::tegra234::i2c::{self, Bus};
 use smallaios_kernel::tegra234::ina3221::{self, Register};
-use smallaios_kernel::tegra234::power::{Limits, Look, Power, Verdict, Watch};
+use smallaios_kernel::tegra234::power::{
+    Limits, Look, Power, Silence, Verdict, Watch, GIVE_UP_AFTER,
+};
 #[cfg(not(feature = "rates-test"))]
 use smallaios_kernel::tegra234::raise::Floor;
 use smallaios_kernel::tegra234::rates::{self, CpuLimits, Read, Reply};
@@ -121,6 +126,9 @@ static STAGE: AtomicU8 = AtomicU8::new(NONE);
 static MHZ: AtomicU32 = AtomicU32::new(0);
 /// Set by a fall back or a stop: no answer and no launch runs in this boot.
 static NO_MORE_WORK: AtomicBool = AtomicBool::new(false);
+/// How often the sensor's bus controller was reset after a message that went
+/// wrong.
+static BUS_RESETS: AtomicU32 = AtomicU32::new(0);
 
 struct Console;
 
@@ -323,12 +331,15 @@ pub fn run() {
         T3 if RAISES => raise::begin(Stage::T3, 0),
         T4 if RAISES => raise::begin(Stage::T4, MHZ.load(Relaxed)),
         T5 if RAISES => raise::begin(Stage::T5, 0),
-        _ => {}
+        _ => return,
+    }
+    // Something on the chip's buses went wrong, and nobody knows what. The
+    // GPU is not started on top of that.
+    if hardware::bus_error() {
+        no_more_work();
     }
     #[cfg(feature = "rates-test")]
-    if STAGE.load(Relaxed) != NONE {
-        crate::rates_test::report();
-    }
+    crate::rates_test::report();
 }
 
 fn refusal(error: Error) -> impl fmt::Display {
@@ -719,6 +730,7 @@ struct Sensor {
     highest: Option<Power>,
     looks: u32,
     failed: u32,
+    silence: Silence,
     /// The signs that were told already, by bit.
     told: u8,
     /// Its configuration is the one after power on: it measures without
@@ -730,6 +742,7 @@ impl Sensor {
     fn look(&mut self) -> Look {
         let power = ina3221::look(&mut self.bus);
         self.looks += 1;
+        self.silence.look(power.is_some());
         match power {
             Some(power) => {
                 if self
@@ -789,9 +802,14 @@ static SENSOR: Slot<Sensor> = Slot::new();
 const FIRST_SHARED_IRQ: u32 = 32;
 
 /// The reset of the sensor's bus controller, and nothing else: after a
-/// message that went wrong. Not told on serial, as it may come with each look.
+/// message that went wrong. Not told on serial, as it may come with each look:
+/// the sum is told beside an answer and when the sensor is given up.
 pub(crate) fn reset_sensor_bus() -> bool {
-    heat::ask_for_power_sensor(Request::ResetModule(rates::RESET_I2C2)).is_ok()
+    let done = heat::ask_for_power_sensor(Request::ResetModule(rates::RESET_I2C2)).is_ok();
+    if done {
+        BUS_RESETS.fetch_add(1, Relaxed);
+    }
+    done
 }
 
 fn ask_sensor_bus(what: &str, request: Request) -> Result<(), &'static str> {
@@ -812,15 +830,15 @@ fn ask_sensor_bus(what: &str, request: Request) -> Result<(), &'static str> {
 fn begin_sensor() -> Result<Sensor, &'static str> {
     read_pins()?;
     breathe();
-    let on = heat::read_rates(Read::IsEnabled(rates::CLK_I2C2));
-    tell_answer(Read::IsEnabled(rates::CLK_I2C2), on);
-    let on = matches!(on, Ok(reply) if reply[0] != 0);
-    if !on {
-        ask_sensor_bus(
-            "clock 49, of the sensor's bus controller, on",
-            Request::ClockEnable(rates::CLK_I2C2),
-        )?;
-    }
+    let state = Read::IsEnabled(rates::CLK_I2C2);
+    tell_answer(state, heat::read_rates(state));
+    // Asked for whatever that answer was: it is only what this side asked for
+    // earlier, and no proof that the clock runs. A register of a controller
+    // without its clock would be a bus error.
+    ask_sensor_bus(
+        "clock 49, of the sensor's bus controller, on",
+        Request::ClockEnable(rates::CLK_I2C2),
+    )?;
     let rate = heat::read_rates(Read::Rate(rates::CLK_I2C2));
     tell_answer(Read::Rate(rates::CLK_I2C2), rate);
     let Some(hz) = rate.ok().and_then(|reply| rates::rate(&reply)) else {
@@ -900,6 +918,7 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         highest: None,
         looks: 0,
         failed: 0,
+        silence: Silence::new(),
         told: 0,
         as_started: settings.is_as_started(),
     })
@@ -919,6 +938,14 @@ pub(crate) fn poll() {
             if hardware::bus_error() {
                 say(format_args!(
                     "stage t1 ends: {BUS_ERROR}. The sensor is not read again in this boot"
+                ));
+                *slot = None;
+                no_more_work();
+            } else if sensor.silence.is_final() {
+                say(format_args!(
+                    "the sensor is not read again in this boot: {GIVE_UP_AFTER} looks in a row \
+                     failed. Resets of its bus controller after a message that went wrong: {}",
+                    BUS_RESETS.load(Relaxed)
                 ));
                 *slot = None;
             }
@@ -1000,7 +1027,11 @@ fn tell_power(sensor: &mut Sensor, with_gap: bool) {
     impl fmt::Display for Gap {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self.0 {
-                Some(ms) => write!(f, ", the longest gap {ms} ms"),
+                Some(ms) => write!(
+                    f,
+                    ", the longest gap {ms} ms, {} resets of the bus controller so far",
+                    BUS_RESETS.load(Relaxed)
+                ),
                 None => Ok(()),
             }
         }
