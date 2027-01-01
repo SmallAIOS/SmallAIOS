@@ -14,7 +14,7 @@
 SmallAIOS is a prototype of an operating system for one job: answering requests with an AI model.
 It is written from scratch in `#![no_std]` Rust, without C libraries for inference or cryptography
 (the optional NVIDIA path uses NVIDIA's CUDA libraries).
-Today the part that does this job is a container on Linux. Bare-metal kernels boot on AArch64 and RISC-V, but do not serve a model yet.
+Today the part that does this job is a container on Linux. The bare-metal kernels for AArch64 and RISC-V in QEMU boot and run no model. The kernel for the Jetson Orin NX answers one prompt per boot with a language model, only with someone beside it; it is not a server.
 
 ## What runs today
 
@@ -25,7 +25,7 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 |------|-------|--------------------|
 | Container (x86-64 and ARM64 Linux) | works | Loads ONNX models and answers over HTTP: `/v1/inference`, `/v1/chat/completions`, `/v1/messages` |
 | IBM Granite language model on the CPU | works, own build only | Container feature `safetensors`, which no published image contains; [measured](docs/benchmarks/granite-cpu-m0.md) with `granite-4.0-350m` |
-| NVIDIA GPU | works | Container feature `cuda`, through NVIDIA's CUDA libraries; validated on Jetson Orin NX |
+| NVIDIA GPU | works, own build only | Container feature `cuda`, which no published image contains; through NVIDIA's CUDA libraries; validated on Jetson Orin NX |
 | Audit log export | works, own build only | Container feature `audit-export`, which no published image contains; to an immudb server over TLS 1.3 |
 | AArch64 kernel in QEMU | works | Boots, sets up memory and interrupts, then runs a 1000 Hz timer tick; no inference |
 | RISC-V kernel in QEMU | works | Boots, prints the memory map and halts; no inference |
@@ -116,7 +116,7 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-arch-x86_64` | x86-64 boot, serial port and hardware support | builds in CI, no recorded boot |
 | `smallaios-arch-aarch64` | AArch64 boot, exceptions, GICv3 interrupts and timer; Tegra X1 and Tegra234 variants | works in QEMU and on Jetson Orin NX |
 | `smallaios-arch-riscv64` | RISC-V boot, serial port, SBI and hardware support | works in QEMU: boots and halts |
-| `smallaios-arch-nvidia` | NVIDIA GPU device model and Tegra X1 driver code. The CUDA path of the container is in `onnx-rt` | library only, except Tegra X1 status output |
+| `smallaios-arch-nvidia` | NVIDIA GPU device model, Tegra X1 driver code, and the GPU driver for the bare Jetson Orin NX (`src/tegra234`). The CUDA path of the container is in `onnx-rt` | the Orin NX driver works, attended only; the rest is library only, except Tegra X1 status output |
 | `smallaios-arch-amd` | AMD GPU device model | library only |
 | `smallaios-arch-intel-gpu` | Intel GPU device model | library only |
 | `smallaios-arch-apple` | Apple GPU back end (Metal) for macOS | library only |
