@@ -47,6 +47,10 @@ class LayoutTests(unittest.TestCase):
         (self.root / "notes.md").write_text("x", encoding="utf-8")
         self.assert_result(1, "not read by the openspec CLI")
 
+    def test_roadmap_file_is_allowed(self):
+        (self.root / "roadmap.toml").write_text("", encoding="utf-8")
+        self.assert_result(0, "1 main specs have a Purpose")
+
     def test_missing_specs_directory_fails(self):
         self.spec.unlink()
         self.spec.parent.rmdir()
