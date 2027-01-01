@@ -18,6 +18,8 @@ Reading the code and the sources for this plan turned up three things the owner 
 
 Decided by the owner on 2026-12-31: this change is part of release 0.4.0. Nothing of it is built before release 0.3.0 is out.
 
+Changed by the owner on 2027-01-01: the work that needs only a PC may start now, on its own branch. Nothing of it is merged into `develop` before release 0.3.0 is tagged, and nothing of it goes into 0.3.0.
+
 ## What Changes
 
 - **Read first.** One attended visit under Linux (commands typed by the owner) for the chip version, its PCIe capabilities and how Linux drives it. One probe image that prints, before and after leaving UEFI, what the firmware set up and what is left of it. Neither writes anything to the board.
