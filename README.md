@@ -32,8 +32,8 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | x86-64 kernel | builds in CI | No recorded boot. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts |
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
 | Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI, runs the fan at full speed, watches the temperature, shows a boot screen and runs a 1000 Hz timer tick on the board; the longest run was 64 minutes, with someone beside it. Nothing recovers a kernel that hangs, so do not leave it alone |
-| IBM Granite on the bare Jetson Orin NX, on the CPU | works, own build only | Kernel feature `llm`: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
-| The GPU on the bare Jetson Orin NX | works, own build only | Kernel features `orin-gpu` and `llm`: a GPU driver of our own does Granite's matrix products; [measured](docs/benchmarks/granite-orin-ga10b.md) in one attended run. The answer was faster than on the CPU, the prompt slower. Needs NVIDIA's GPU firmware and our compiled GPU kernels on the USB stick; neither is in this repository |
+| IBM Granite on the bare Jetson Orin NX, on the CPU | works, attended only | Kernel feature `llm`, which the Orin archive of v0.3.0 has: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
+| The GPU on the bare Jetson Orin NX | works, attended only | Kernel features `orin-gpu` and `llm`, which the Orin archive of v0.3.0 has: a GPU driver of our own does Granite's matrix products; [measured](docs/benchmarks/granite-orin-ga10b.md) in two attended boots. The answer was faster than on the CPU, the prompt slower. Needs NVIDIA's GPU firmware and our compiled GPU kernels on the USB stick; neither is in this repository |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
@@ -70,6 +70,10 @@ SmallAIOS is a prototype. Before you deploy it, know what is **not** protected t
   only by the outbound TLS client, and only when you switch it on. No program uses ML-DSA-65.
 - **No model is verified.** The container cannot check a model signature. It refuses a model that carries
   one, loads a model without one, and reports it as "not verified" in the log and under `/v1/models`.
+- **Smaller limits:** AES-256-GCM looks up a table with secret bytes, so its timing can leak a key on a shared
+  machine; RSA-PSS accepts 2048-bit keys; the bare-metal kernels have no random numbers; the tables in
+  `security/src/compliance` are not evidence; the files of a release are not signed. The
+  [notes of v0.3.0](docs/releases/v0.3.0.md#not-protected-today) have the full list.
 
 Code that is not finished returns an error instead of a false "yes" (change `security-honest-refusal-v1`).
 
@@ -174,7 +178,7 @@ docker compose --profile jetson up --build         # Jetson Orin (full JetPack b
 | QEMU RISC-V | `just run-riscv`, or the command under [Quick Start](#quick-start) | Any host with QEMU | Works: boots and halts; no inference |
 | QEMU x86-64 | `just run-x86` | Any host with QEMU | Builds; no recorded boot (see [What runs today](#what-runs-today)) |
 | Jetson Orin under KVM (smoke test) | `just run-jetson-kvm SSH_HOST=user@orin` | Jetson Orin (any carrier) on JetPack 6 / L4T R36.4+ | Phase 1 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) |
-| Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — leaves UEFI, drops from EL2 to EL1 and runs a 1000 Hz tick on real hardware; a run of ten minutes or more is still to do |
+| Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — leaves UEFI, drops from EL2 to EL1 and runs a 1000 Hz tick on real hardware; the longest run was 64 minutes, with someone beside it |
 
 See:
 - [docs/jetson-kvm-quickstart.md](docs/jetson-kvm-quickstart.md) — Jetson KVM unikernel workflow (Phase 1)
@@ -187,7 +191,7 @@ The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on ev
 - Format check (`cargo fmt`) and Clippy lint
 - Unit tests: the default group (at least <!--count:test-floor-->7,350<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
-- QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed on a PC, not yet in a CI run
+- QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed in CI since
 - TLA+ and SPIN models
 - Code coverage (Codecov) and static analysis (SonarCloud)
 
@@ -212,8 +216,7 @@ that fails or reaches its time limit fails the job. No model is checked for dead
 <!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. Two are verified (`TcpStateMachine`,
 `ipc_pubsub`). In three the checker finds an error (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`),
 `PubSubRouting` runs out of memory and `lockout` does not run. [formal/known-failures.toml](formal/known-failures.toml)
-names these five with the reason. The job fails when the result of any model differs from that list (Spin 6.5.4 on a PC,
-2026-12-31).
+names these five with the reason. The job fails when the result of any model differs from that list; on 2026-12-31 it passed on `develop`.
 
 The Lean 4 proofs in `formal/lean4/` are experimental; CI does not check them.
 
