@@ -38,6 +38,9 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | Without the file, reports differ: one board links at 1000 Mb/s, another only at 100 Mb/s | source: two user reports; weak evidence. Settled on our board |
 | The chip can take 64-bit memory addresses: Linux allows them from version 18 on, and writes both halves of each ring address. v6.12 defines a "dual address" bit in the C+ command register but never sets it | source: `r8169_main.c`. That no further switch is needed is assumed until the pattern test of visit 4 |
 | Descriptors are 16 bytes; a ring's start address must be a multiple of 256; the last entry carries an end mark | source: `r8169_main.c` |
+| The address registers at `0x00` hold the address after a reset | assumed. For this version Linux first reads the copy in the extended registers and falls back to `0x00` only if that is unusable (`r8169_main.c`, `rtl_init_mac_address`). Our driver reads `0x00` only and stops if it is unusable. Visit 4 |
+| A PHY without a patch gives `0` as its patch word | assumed; no source says so. The driver always prints the word. Visit 4, cold boot |
+| The chip does not say how many frames it lost when no buffer was free; it only raises a status bit (`0x3e`, bits 4 and 6) | source: `r8169_main.c`. It also keeps totals that it writes to memory on request; the driver does not ask for them. Its "overruns" count polls that saw the bit. Task 3.15 adds the number of frames |
 
 ### What the firmware does with the port
 

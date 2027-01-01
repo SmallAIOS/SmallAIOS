@@ -1,0 +1,982 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver against the model of the chip.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::model::{
+    Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
+};
+use super::regs::Width;
+use super::*;
+use crate::LinkSpeed;
+
+type Driver = Rtl8168<Model>;
+
+const GIGABIT: Link = Link::Up {
+    speed: LinkSpeed::Mbps1000,
+    full_duplex: true,
+};
+const PEER: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x02];
+
+fn driver(model: &Model) -> Driver {
+    model.driver()
+}
+
+/// Poll until running or stopped, checking every call on the way: at most
+/// one step, few register accesses, less than a millisecond.
+fn start(model: &Model, driver: &mut Driver) -> Result<(), Error> {
+    for _ in 0..3000 {
+        let (step, time, accesses) = (driver.step, model.time(), model.counters().accesses);
+        let outcome = driver.poll();
+        assert!(driver.step == step || driver.step == step.next());
+        assert!(model.time() - time < 1000, "{step:?} took too long");
+        assert!(model.counters().accesses - accesses <= 20, "{step:?}");
+        match outcome? {
+            Progress::Running => return Ok(()),
+            Progress::NeedsBusMaster => {
+                model.set_bus_master(true);
+                driver.bus_mastering_is_on();
+            }
+            Progress::Starting(_) => {}
+        }
+        model.advance(100);
+    }
+    panic!("start-up never ended, now {:?}", driver.step);
+}
+
+/// A running driver with the link up.
+fn running() -> (Model, Driver) {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
+    model.advance(10_000);
+    assert_eq!(driver.poll(), Ok(Progress::Running));
+    assert_eq!(driver.link(), GIGABIT);
+    (model, driver)
+}
+
+fn frame(to: [u8; 6], length: usize, seed: u8) -> Vec<u8> {
+    let mut frame = vec![0; length];
+    for (i, byte) in frame.iter_mut().enumerate() {
+        *byte = seed.wrapping_add((i * 7) as u8);
+    }
+    frame[..6].copy_from_slice(&to);
+    frame[6..12].copy_from_slice(&PEER);
+    frame
+}
+
+/// Bus addresses of the first buffer of each ring.
+const TX_BUFFERS: u64 = MODEL_BUS + 2 * 4096;
+const RX_BUFFERS: u64 = TX_BUFFERS + 256 * 2048;
+
+/// An entry as the driver writes it.
+fn fresh(flags: u32, address: u64) -> Entry {
+    Entry {
+        flags,
+        options: 0,
+        address,
+    }
+}
+
+fn receive(driver: &mut Driver) -> Option<Vec<u8>> {
+    let mut buf = [0; MAX_FRAME];
+    let length = driver.receive(&mut buf).unwrap()?;
+    Some(buf[..length].to_vec())
+}
+
+fn writes(log: &[Event]) -> Vec<(u16, u32)> {
+    log.iter()
+        .filter_map(|event| match *event {
+            Event::Write { offset, value, .. } => Some((offset, value)),
+            Event::Barrier { .. } => None,
+        })
+        .collect()
+}
+
+// ---- identification ----
+
+#[test]
+fn a_known_version_is_named_with_its_variant() {
+    for (variant, method) in [(0x00, 30), (0x01, 35), (0x03, 36)] {
+        let model = Model::new();
+        model.set_variant(variant);
+        let mut driver = driver(&model);
+        start(&model, &mut driver).unwrap();
+        let line = driver.status().to_string();
+        let expected = format!("RTL8168H (variant {variant:#04x}, Realtek method {method})");
+        assert!(line.starts_with(&expected), "{line}");
+    }
+}
+
+#[test]
+fn bits_outside_the_version_do_not_matter() {
+    // Bits 24 and 25 are settings; Linux also ignores bit 11 of the number.
+    for bits in [0x541, 0x571, 0xd41] {
+        let model = Model::new();
+        model.set_version(bits);
+        let mut driver = driver(&model);
+        assert_eq!(driver.poll(), Ok(Progress::Starting(Step::ReadVariant)));
+    }
+}
+
+#[test]
+fn an_unknown_version_is_reported_and_left_alone() {
+    for xid in [0x540, 0x6c0, 0x000, 0xfcf] {
+        let model = Model::new();
+        model.set_version(xid);
+        let mut driver = driver(&model);
+        assert_eq!(driver.poll(), Err(Error::UnknownVersion(xid)));
+        assert_eq!(model.take_log(), [], "something was written");
+        // Asking again changes nothing and does not touch the chip.
+        let accesses = model.counters().accesses;
+        assert_eq!(driver.poll(), Err(Error::UnknownVersion(xid)));
+        assert_eq!(model.counters().accesses, accesses);
+        assert!(driver.status().to_string().contains(&format!("{xid:#05x}")));
+    }
+}
+
+#[test]
+fn all_ones_is_a_missing_device_not_a_version() {
+    let model = Model::new();
+    model.set_faults(|f| f.gone = true);
+    let mut driver = driver(&model);
+    assert_eq!(driver.poll(), Err(Error::DeviceGone));
+    assert_eq!(model.take_log(), []);
+}
+
+#[test]
+fn a_chip_without_settings_is_refused_before_any_write() {
+    let model = Model::new();
+    let mut driver = model.driver_as_on_the_board();
+    assert_eq!(driver.poll(), Err(Error::SettingsMissing("RTL8168H")));
+    assert_eq!(model.take_log(), []);
+}
+
+// ---- start-up ----
+
+#[test]
+fn start_up_goes_through_every_step_in_order() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    let mut steps = vec![driver.step];
+    for _ in 0..1000 {
+        match driver.poll().unwrap() {
+            Progress::NeedsBusMaster => {
+                model.set_bus_master(true);
+                driver.bus_mastering_is_on();
+            }
+            Progress::Running => break,
+            Progress::Starting(step) => assert_eq!(step, driver.step),
+        }
+        if driver.step != *steps.last().unwrap() {
+            steps.push(driver.step);
+        }
+        model.advance(100);
+    }
+    assert_eq!(steps.len(), 19, "{steps:?}");
+    assert!(steps.is_sorted());
+    assert_eq!(driver.step, Step::Running);
+    assert_eq!(driver.mac_address().unwrap().octets(), MODEL_MAC);
+}
+
+#[test]
+fn a_chip_left_running_is_stopped_and_reset_first() {
+    let model = Model::left_running_by_firmware();
+    let mut driver = driver(&model);
+    assert!(model.has_traffic_on());
+    start(&model, &mut driver).unwrap();
+    assert!(model.belongs_to_driver());
+
+    let log = writes(&model.take_log());
+    let position = |offset: u16, value: u32| {
+        log.iter()
+            .position(|&w| w == (offset, value))
+            .unwrap_or_else(|| panic!("no write of {value:#x} to {offset:#x}"))
+    };
+    let mask = position(0x3c, 0);
+    let acknowledge = position(0x3e, 0x25);
+    let stop = position(0x37, 0);
+    let reset = position(0x37, 0x10);
+    let run = position(0x37, 0x0c);
+    assert!(mask < acknowledge && acknowledge < reset);
+    assert!(mask < stop && stop < reset && reset < run);
+    assert_eq!(run, log.len() - 1, "traffic is enabled last");
+}
+
+#[test]
+fn traffic_waits_for_bus_mastering() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    // Too early to count.
+    driver.bus_mastering_is_on();
+    for _ in 0..200 {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    assert_eq!(driver.poll(), Ok(Progress::NeedsBusMaster));
+    assert!(!model.has_traffic_on());
+    model.set_bus_master(true);
+    driver.bus_mastering_is_on();
+    start(&model, &mut driver).unwrap();
+    assert!(model.has_traffic_on());
+}
+
+#[test]
+fn a_reset_that_never_completes_ends_in_an_error() {
+    let model = Model::left_running_by_firmware();
+    model.set_faults(|f| f.reset_never_completes = true);
+    let mut driver = driver(&model);
+    let began = model.time();
+    assert_eq!(start(&model, &mut driver), Err(Error::ResetTimeout));
+    let took = model.time() - began;
+    assert!((100_000..110_000).contains(&took), "{took}");
+    assert!(!model.has_traffic_on());
+    let line = driver.status().to_string();
+    assert!(line.contains("did not finish its reset"), "{line}");
+}
+
+#[test]
+fn a_chip_that_just_keeps_its_limits_is_not_given_up() {
+    let model = Model::new();
+    model.set_faults(|f| (f.reset_takes, f.phy_takes) = (99_000, 900));
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
+}
+
+#[test]
+fn a_slow_caller_does_not_turn_success_into_a_timeout() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    for _ in 0..1000 {
+        match driver.poll().unwrap() {
+            Progress::Running => return,
+            Progress::NeedsBusMaster => {
+                model.set_bus_master(true);
+                driver.bus_mastering_is_on();
+            }
+            Progress::Starting(_) => {}
+        }
+        model.advance(10_000_000);
+    }
+    panic!("start-up never ended");
+}
+
+#[test]
+fn unusable_addresses_are_refused() {
+    let group = [0x01, 0x00, 0x5e, 0x90, 0x10, 0x00];
+    for mac in [[0; 6], [0xff; 6], group] {
+        let model = Model::new();
+        model.set_mac(mac);
+        let mut driver = driver(&model);
+        assert_eq!(start(&model, &mut driver), Err(Error::UnusableAddress));
+        assert_eq!(driver.mac_address(), None);
+        assert!(!model.has_traffic_on());
+    }
+}
+
+#[test]
+fn a_chip_that_vanishes_at_any_step_is_noticed() {
+    // After so many polls the chip is gone.
+    for polls in 0..60 {
+        let model = Model::new();
+        let mut driver = driver(&model);
+        for _ in 0..polls {
+            if driver.poll().unwrap() == Progress::NeedsBusMaster {
+                model.set_bus_master(true);
+                driver.bus_mastering_is_on();
+            }
+            model.advance(100);
+        }
+        model.set_faults(|f| f.gone = true);
+        let error = (0..100).find_map(|_| {
+            model.advance(100);
+            driver.poll().err()
+        });
+        assert_eq!(error, Some(Error::DeviceGone), "after {polls} polls");
+        assert_eq!(driver.link(), Link::Down);
+        assert_eq!(driver.send(&[0; 60]), Err(SendError::NotRunning));
+    }
+}
+
+#[test]
+fn rings_are_complete_before_the_chip_is_told_about_them() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    while driver.step != Step::SetUpRings {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    model.take_log();
+    driver.poll().unwrap();
+    let log = model.take_log();
+    // One barrier before each entry is given away, and one after the last.
+    assert_eq!(log.len(), RING_ENTRIES + 1);
+    let last = RING_ENTRIES - 1;
+    let flags = OWN | memory::END_OF_RING | 2048;
+    let expected = fresh(flags, RX_BUFFERS + 2048 * last as u64);
+    assert!(matches!(log[last], Event::Barrier { receive, .. }
+        if receive.address == expected.address && receive.flags & OWN == 0));
+    assert!(matches!(log[last + 1], Event::Barrier { receive, .. } if receive == expected));
+}
+
+// ---- register programming ----
+
+#[test]
+fn registers_are_programmed_in_the_planned_order() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    while driver.step != Step::Program {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    model.take_log();
+    driver.poll().unwrap();
+    let bus = MODEL_BUS;
+    let (high, low) = ((bus >> 32) as u32, bus as u32);
+    assert_eq!(
+        writes(&model.take_log()),
+        [
+            (0x50, 0xc0),        // unlock
+            (0xda, 2048),        // largest received frame
+            (0xec, 0x27),        // largest sent frame
+            (0x24, high),        // transmit ring, high half first
+            (0x20, low),         //
+            (0xe8, high),        // receive ring, high half first
+            (0xe4, low + 4096),  //
+            (0xe0, 0x2000),      // C+ without checksum and VLAN handling
+            (0x08, u32::MAX),    // all multicast groups
+            (0x0c, u32::MAX),    //
+            (0x44, 0xcf0e),      // receive settings and filter
+            (0x40, 0x0300_0780), // transmit settings
+            (0x50, 0x00),        // lock
+        ]
+    );
+}
+
+#[test]
+fn lock_and_filter_only_ever_take_allowed_values() {
+    let (model, mut driver) = running();
+    for i in 0..300 {
+        model.deliver(&frame(MODEL_MAC, 100, i as u8));
+        driver.poll().unwrap();
+        receive(&mut driver);
+        driver.send(&frame(PEER, 100, i as u8)).unwrap();
+        model.advance(10_000);
+    }
+    let log = writes(&model.take_log());
+    let mut locks = 0;
+    for (offset, value) in log {
+        match offset {
+            0x50 => {
+                assert!(matches!(value, 0x00 | 0xc0));
+                locks += 1;
+            }
+            0x44 => assert_eq!(value & 0x3f, 0x0e),
+            _ => {}
+        }
+    }
+    assert_eq!(locks, 2);
+    // And what the filter means on the chip.
+    let other = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x77];
+    assert_eq!(model.deliver(&frame(other, 60, 0)), Delivery::Filtered);
+    assert_eq!(model.deliver(&frame([0xff; 6], 60, 0)), Delivery::Stored);
+    let all_nodes = [0x33, 0x33, 0, 0, 0, 1];
+    assert_eq!(model.deliver(&frame(all_nodes, 60, 0)), Delivery::Stored);
+}
+
+// ---- PHY and link ----
+
+#[test]
+fn a_silent_phy_ends_start_up_with_an_error() {
+    let model = Model::new();
+    model.set_faults(|f| f.phy_never_ready = true);
+    let mut driver = driver(&model);
+    while driver.step != Step::PhyIdHigh {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    let began = model.time();
+    let error = Error::PhyTimeout(Step::PhyIdHigh);
+    assert_eq!(start(&model, &mut driver), Err(error));
+    let took = model.time() - began;
+    assert!((1_000..1_300).contains(&took), "{took}");
+    assert!(!model.has_traffic_on());
+    let line = driver.status().to_string();
+    assert!(line.contains("the PHY did not answer"), "{line}");
+}
+
+#[test]
+fn a_phy_that_falls_silent_later_is_named_with_its_step() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    while driver.step != Step::PhyNegotiate {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    model.set_faults(|f| f.phy_never_ready = true);
+    let error = Error::PhyTimeout(Step::PhyNegotiate);
+    assert_eq!(start(&model, &mut driver), Err(error));
+}
+
+#[test]
+fn an_unknown_phy_is_refused() {
+    for id in [0, 0xffff_ffff, 0x0141_0c00] {
+        let model = Model::new();
+        model.set_phy_id(id);
+        let mut driver = driver(&model);
+        assert_eq!(start(&model, &mut driver), Err(Error::UnknownPhy(id)));
+    }
+}
+
+#[test]
+fn the_phy_offers_all_speeds_with_energy_saving_off() {
+    let (model, _driver) = running();
+    assert_eq!(model.phy_register(0xa408), Some(0x01e1));
+    assert_eq!(model.phy_register(0xa412), Some(0x0200));
+    assert_eq!(model.phy_register(0xa400), Some(0x1200));
+    assert_eq!(model.phy_register(0xa5d0), Some(0));
+    // Only the doze bit of 0x1107 is gone.
+    assert_eq!(model.phy_register(0xa430), Some(0x1103));
+}
+
+#[test]
+fn a_patched_phy_is_reported_and_works_the_same() {
+    let model = Model::new();
+    model.set_patch_word(0x0019);
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
+    model.advance(10_000);
+    driver.poll().unwrap();
+    let line = driver.status().to_string();
+    assert!(line.contains("PHY patch present (word 0x0019)"), "{line}");
+    driver.send(&frame(PEER, 60, 1)).unwrap();
+    assert!(model.next_sent().is_some());
+
+    let (_model, driver) = running();
+    assert!(driver.status().to_string().contains("no PHY patch"));
+}
+
+#[test]
+fn the_link_is_reported_at_each_speed() {
+    let speeds = [LinkSpeed::Mbps10, LinkSpeed::Mbps100, LinkSpeed::Mbps1000];
+    for speed in speeds {
+        for full_duplex in [false, true] {
+            let model = Model::new();
+            model.set_cable(Some((speed, full_duplex)));
+            let mut driver = driver(&model);
+            start(&model, &mut driver).unwrap();
+            model.advance(10_000);
+            driver.poll().unwrap();
+            assert_eq!(driver.link(), Link::Up { speed, full_duplex });
+        }
+    }
+}
+
+#[test]
+fn no_cable_at_start_is_not_an_error() {
+    let model = Model::new();
+    model.set_cable(None);
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
+    assert_eq!(driver.poll(), Ok(Progress::Running));
+    assert_eq!(driver.link(), Link::Down);
+    assert_eq!(driver.send(&frame(PEER, 60, 0)), Err(SendError::LinkDown));
+
+    model.set_cable(Some((LinkSpeed::Mbps100, true)));
+    model.advance(1_100_000);
+    driver.poll().unwrap();
+    assert_ne!(driver.link(), Link::Down);
+    driver.send(&frame(PEER, 60, 0)).unwrap();
+}
+
+#[test]
+fn negotiation_may_take_seconds() {
+    let model = Model::new();
+    model.set_negotiation_time(3_000_000);
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
+    for _ in 0..2_900 {
+        let began = model.time();
+        assert_eq!(driver.poll(), Ok(Progress::Running));
+        assert!(model.time() - began < 1000);
+        assert_eq!(driver.link(), Link::Down);
+        model.advance(1_000);
+    }
+    model.advance(1_000_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), GIGABIT);
+}
+
+#[test]
+fn a_pulled_cable_is_noticed_and_traffic_resumes_when_it_is_back() {
+    let (model, mut driver) = running();
+    model.set_cable(None);
+    model.advance(1_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), Link::Down);
+    assert_eq!(driver.send(&frame(PEER, 60, 0)), Err(SendError::LinkDown));
+
+    model.set_cable(Some((LinkSpeed::Mbps1000, true)));
+    model.advance(10_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), GIGABIT);
+    driver.send(&frame(PEER, 60, 0)).unwrap();
+    assert!(model.next_sent().is_some());
+    model.deliver(&frame(MODEL_MAC, 60, 1));
+    assert_eq!(receive(&mut driver), Some(frame(MODEL_MAC, 60, 1)));
+    assert_eq!(driver.counters().link_changes, 3);
+}
+
+#[test]
+fn the_link_is_read_once_a_second_without_an_event() {
+    let (model, mut driver) = running();
+    // A status byte without the event bit: only the clock can find it.
+    model.set_faults(|f| f.phy_status = Some(0));
+    model.advance(900_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), GIGABIT);
+    model.advance(200_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), Link::Down);
+}
+
+#[test]
+fn a_flapping_link_is_followed_and_counted() {
+    let (model, mut driver) = running();
+    model.set_faults(|f| f.flaps_every = Some(5_000));
+    let mut seen = [0u32; 2];
+    for _ in 0..1_000 {
+        assert_eq!(driver.poll(), Ok(Progress::Running));
+        let up = driver.link() != Link::Down;
+        seen[usize::from(up)] += 1;
+        let sent = driver.send(&frame(PEER, 60, 0));
+        assert!(up || sent == Err(SendError::LinkDown));
+        model.advance(1_000);
+    }
+    assert!(seen[0] > 300 && seen[1] > 300, "{seen:?}");
+    assert!(driver.counters().link_changes > 100);
+    model.set_faults(|f| f.flaps_every = None);
+    model.advance(1_100_000);
+    driver.poll().unwrap();
+    assert_eq!(driver.link(), GIGABIT);
+}
+
+#[test]
+fn a_link_report_that_makes_no_sense_counts_as_down() {
+    for status in [0x02, 0x1e, 0x1a] {
+        let (model, mut driver) = running();
+        model.set_faults(|f| f.phy_status = Some(status));
+        model.advance(1_100_000);
+        driver.poll().unwrap();
+        assert_eq!(driver.link(), Link::Down, "{status:#x}");
+        assert_eq!(driver.counters().odd_link, 1);
+    }
+}
+
+// ---- receive ----
+
+#[test]
+fn good_frames_arrive_unchanged_and_in_order() {
+    let (model, mut driver) = running();
+    let lengths = [60, 61, 63, 64, 65, 128, 1000, 1514, MAX_FRAME];
+    for (i, &length) in lengths.iter().enumerate() {
+        let sent = frame(MODEL_MAC, length, i as u8);
+        assert_eq!(model.deliver(&sent), Delivery::Stored);
+    }
+    for (i, &length) in lengths.iter().enumerate() {
+        assert_eq!(
+            receive(&mut driver),
+            Some(frame(MODEL_MAC, length, i as u8))
+        );
+    }
+    assert_eq!(receive(&mut driver), None);
+    assert_eq!(driver.counters().received, lengths.len() as u64);
+    assert_eq!(driver.counters().dropped(), 0);
+}
+
+#[test]
+fn bad_descriptors_are_dropped_counted_and_handed_back() {
+    const WHOLE: u32 = FIRST | LAST;
+    const ERROR: u32 = 1 << 21;
+    type Count = fn(&Counters) -> u64;
+    let cases: [(u32, Count); 14] = [
+        (WHOLE | ERROR | 1 << 19 | 64, |c| c.bad_checksum),
+        (WHOLE | ERROR | 1 << 20 | 64, |c| c.bad_length),
+        (WHOLE | ERROR | 1 << 22 | 64, |c| c.bad_length),
+        (WHOLE | ERROR | 64, |c| c.other_error),
+        // A cause without the summary bit counts as an error too.
+        (WHOLE | 1 << 19 | 64, |c| c.bad_checksum),
+        (FIRST | 64, |c| c.split),
+        (LAST | 64, |c| c.split),
+        (64, |c| c.split),
+        (WHOLE | 0x3fff, |c| c.too_long),
+        (WHOLE | 2049, |c| c.too_long),
+        (WHOLE | (MAX_FRAME as u32 + 5), |c| c.too_long),
+        (WHOLE, |c| c.too_short),
+        (WHOLE | 3, |c| c.too_short),
+        (WHOLE | 63, |c| c.too_short),
+    ];
+    for (i, (flags, count)) in cases.into_iter().enumerate() {
+        let (model, mut driver) = running();
+        model.deliver_raw(&[0xee; 2048], flags);
+        let good = frame(MODEL_MAC, 80, 9);
+        model.deliver(&good);
+        assert_eq!(receive(&mut driver), Some(good), "case {i}");
+        let c = driver.counters();
+        assert_eq!((count(&c), c.dropped(), c.received), (1, 1, 1), "case {i}");
+        let back = fresh(OWN | 2048, RX_BUFFERS);
+        assert_eq!(model.receive_entry(0), back, "case {i}");
+    }
+}
+
+#[test]
+fn one_poll_hands_out_a_fixed_number_of_frames() {
+    let (model, mut driver) = running();
+    for i in 0..256 {
+        let stored = model.deliver(&frame(MODEL_MAC, 60, i as u8));
+        assert_eq!(stored, Delivery::Stored);
+    }
+    // The ring is full.
+    for _ in 0..5 {
+        assert_eq!(model.deliver(&frame(MODEL_MAC, 60, 0)), Delivery::Lost);
+    }
+    let mut next = 0u8;
+    for _ in 0..4 {
+        driver.poll().unwrap();
+        for _ in 0..FRAMES_PER_POLL {
+            assert_eq!(receive(&mut driver), Some(frame(MODEL_MAC, 60, next)));
+            next = next.wrapping_add(1);
+        }
+        assert_eq!(receive(&mut driver), None);
+    }
+    driver.poll().unwrap();
+    assert_eq!(receive(&mut driver), None);
+    assert_eq!(driver.counters().overruns, 1);
+    assert_eq!(model.counters().lost, 5);
+    // And it goes on.
+    model.deliver(&frame(MODEL_MAC, 60, 42));
+    assert_eq!(receive(&mut driver), Some(frame(MODEL_MAC, 60, 42)));
+}
+
+#[test]
+fn bad_frames_use_up_the_share_too() {
+    let (model, mut driver) = running();
+    for _ in 0..FRAMES_PER_POLL + 10 {
+        model.deliver_raw(&[0; 64], 64);
+    }
+    assert_eq!(receive(&mut driver), None);
+    assert_eq!(driver.counters().split, FRAMES_PER_POLL as u64);
+    driver.poll().unwrap();
+    assert_eq!(receive(&mut driver), None);
+    assert_eq!(driver.counters().split, FRAMES_PER_POLL as u64 + 10);
+}
+
+#[test]
+fn a_ring_refilled_while_it_is_drained_keeps_its_order() {
+    let (model, mut driver) = running();
+    for i in 0..200u32 {
+        model.deliver(&frame(MODEL_MAC, 60, i as u8));
+    }
+    let mut expected = 0u32;
+    let mut delivered = 200u32;
+    for _ in 0..40 {
+        driver.poll().unwrap();
+        for _ in 0..FRAMES_PER_POLL {
+            let got = receive(&mut driver).unwrap();
+            assert_eq!(got, frame(MODEL_MAC, 60, expected as u8));
+            expected += 1;
+            let refill = frame(MODEL_MAC, 60, delivered as u8);
+            assert_eq!(model.deliver(&refill), Delivery::Stored);
+            delivered += 1;
+        }
+        assert_eq!(receive(&mut driver), None, "the share is the limit");
+    }
+    assert!(expected > 2048, "several turns of the ring");
+}
+
+#[test]
+fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
+    let (model, mut driver) = running();
+    let sent = frame(MODEL_MAC, 500, 3);
+    model.deliver(&sent);
+    model.take_log();
+    // The model overwrites the buffer at the barrier before the hand-back.
+    assert_eq!(receive(&mut driver), Some(sent));
+    let flags = FIRST | LAST | 504;
+    let as_received = Entry {
+        flags,
+        options: SPOILED_OPTIONS,
+        address: SPOILED_ADDRESS,
+    };
+    let seen: Vec<Entry> = model
+        .take_log()
+        .into_iter()
+        .map(|event| match event {
+            Event::Barrier { receive, .. } => receive,
+            Event::Write { .. } => panic!("receiving needs no register"),
+        })
+        .collect();
+    // One between the look at the flags and the copy, one between the
+    // rewritten entry and the change of owner.
+    assert_eq!(seen, [as_received, fresh(flags, RX_BUFFERS)]);
+    assert_eq!(model.receive_entry(0), fresh(OWN | 2048, RX_BUFFERS));
+}
+
+#[test]
+fn either_overrun_bit_is_counted() {
+    for bit in [4, 6] {
+        let (model, mut driver) = running();
+        model.raise_events(1 << bit);
+        driver.poll().unwrap();
+        assert_eq!(driver.counters().overruns, 1, "bit {bit}");
+        driver.poll().unwrap();
+        assert_eq!(driver.counters().overruns, 1, "acknowledged");
+    }
+}
+
+#[test]
+fn a_short_buffer_is_refused_without_losing_the_frame() {
+    let (model, mut driver) = running();
+    let sent = frame(MODEL_MAC, 60, 3);
+    model.deliver(&sent);
+    let mut short = [0; MAX_FRAME - 1];
+    let refused = driver.receive(&mut short);
+    assert_eq!(refused, Err(ReceiveError::BufferTooSmall));
+    assert_eq!(receive(&mut driver), Some(sent));
+}
+
+#[test]
+fn a_long_gap_between_polls_needs_no_restart() {
+    let (model, mut driver) = running();
+    for i in 0..1_000 {
+        model.deliver(&frame(MODEL_MAC, 60, i as u8));
+        model.advance(10_000);
+    }
+    for _ in 0..5 {
+        driver.poll().unwrap();
+        while receive(&mut driver).is_some() {}
+    }
+    assert_eq!(driver.counters().received, 256);
+    model.deliver(&frame(MODEL_MAC, 60, 7));
+    assert_eq!(receive(&mut driver), Some(frame(MODEL_MAC, 60, 7)));
+}
+
+// ---- transmit ----
+
+#[test]
+fn frames_go_out_unchanged_and_short_ones_are_filled_with_zeros() {
+    let (model, mut driver) = running();
+    // Leave something in the buffers first.
+    for _ in 0..4 {
+        for _ in 0..FRAMES_PER_POLL {
+            driver.send(&frame(PEER, 200, 0x55)).unwrap();
+        }
+        driver.poll().unwrap();
+    }
+    while model.next_sent().is_some() {}
+    for length in [14, 15, 42, 59, 60, 61, 1000, 1514, MAX_FRAME] {
+        let sent = frame(PEER, length, 1);
+        driver.send(&sent).unwrap();
+        let mut expected = sent;
+        expected.resize(length.max(MIN_FRAME), 0);
+        assert_eq!(model.next_sent(), Some(expected));
+    }
+    driver.poll().unwrap();
+    assert_eq!(driver.counters().sent, 4 * 64 + 9);
+}
+
+#[test]
+fn a_transmit_entry_is_complete_before_the_chip_owns_it() {
+    let (model, mut driver) = running();
+    model.set_faults(|f| f.holds_transmit = true);
+    model.take_log();
+    driver.send(&frame(PEER, 100, 1)).unwrap();
+    let flags = FIRST | LAST | 100;
+    let receive = model.receive_entry(255);
+    let barrier = |flags| Event::Barrier {
+        transmit: fresh(flags, TX_BUFFERS),
+        receive,
+    };
+    assert_eq!(
+        model.take_log(),
+        [
+            barrier(flags),
+            barrier(flags | OWN),
+            Event::Write {
+                offset: 0x38,
+                width: Width::Bits8,
+                value: 0x40
+            },
+        ]
+    );
+}
+
+#[test]
+fn sent_entries_are_taken_back_behind_a_barrier() {
+    let (model, mut driver) = running();
+    driver.send(&frame(PEER, 100, 1)).unwrap();
+    model.take_log();
+    driver.poll().unwrap();
+    assert_eq!(driver.counters().sent, 1);
+    let log = model.take_log();
+    assert!(
+        matches!(
+            log[..],
+            [Event::Write { offset: 0x3e, .. }, Event::Barrier { .. }]
+        ),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn bad_lengths_are_not_sent() {
+    let (model, mut driver) = running();
+    for length in [0, 13, MAX_FRAME + 1, 4096, 0x1_0000] {
+        let refused = driver.send(&vec![0; length]);
+        assert_eq!(refused, Err(SendError::BadLength), "{length}");
+    }
+    assert_eq!(model.next_sent(), None);
+}
+
+#[test]
+fn a_chip_that_keeps_every_entry_makes_sending_busy() {
+    let (model, mut driver) = running();
+    model.set_faults(|f| f.holds_transmit = true);
+    for i in 0..256 {
+        if i % FRAMES_PER_POLL == 0 {
+            driver.poll().unwrap();
+        }
+        driver.send(&frame(PEER, 60, i as u8)).unwrap();
+    }
+    for _ in 0..3 {
+        driver.poll().unwrap();
+        assert_eq!(driver.send(&frame(PEER, 60, 0)), Err(SendError::Busy));
+    }
+    assert_eq!(driver.counters().busy, 3);
+    assert_eq!(driver.counters().stalls, 0);
+    for _ in 0..3 {
+        model.advance(1_000_000);
+        assert_eq!(driver.poll(), Ok(Progress::Running));
+    }
+    assert_eq!(driver.counters().stalls, 3);
+    assert_eq!(driver.counters().sent, 0);
+
+    // When the chip wakes up, everything goes out in order.
+    model.set_faults(|f| f.holds_transmit = false);
+    driver.poll().unwrap();
+    for polls in 1..=4 {
+        driver.poll().unwrap();
+        let share = FRAMES_PER_POLL as u64;
+        assert_eq!(driver.counters().sent, polls * share, "one share a poll");
+    }
+    for i in 0..256 {
+        assert_eq!(model.next_sent(), Some(frame(PEER, 60, i as u8)));
+    }
+    assert_eq!(driver.counters().sent, 256);
+    driver.send(&frame(PEER, 60, 1)).unwrap();
+}
+
+#[test]
+fn one_poll_allows_a_fixed_number_of_sends() {
+    let (_model, mut driver) = running();
+    for _ in 0..FRAMES_PER_POLL {
+        driver.send(&frame(PEER, 60, 0)).unwrap();
+    }
+    assert_eq!(driver.send(&frame(PEER, 60, 0)), Err(SendError::Busy));
+    driver.poll().unwrap();
+    driver.send(&frame(PEER, 60, 0)).unwrap();
+}
+
+#[test]
+fn sending_runs_around_the_ring() {
+    let (model, mut driver) = running();
+    let frames = if cfg!(miri) { 300 } else { 1_000 };
+    for i in 0..frames {
+        driver.poll().unwrap();
+        let sent = frame(PEER, 60 + i % 1400, i as u8);
+        driver.send(&sent).unwrap();
+        assert_eq!(model.next_sent(), Some(sent));
+    }
+    assert_eq!(driver.counters().sent, frames as u64 - 1);
+}
+
+#[test]
+fn nothing_is_sent_or_received_before_start_up_is_done() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    assert_eq!(driver.send(&[0; 60]), Err(SendError::NotRunning));
+    let mut buf = [0; MAX_FRAME];
+    assert_eq!(driver.receive(&mut buf), Err(ReceiveError::NotRunning));
+}
+
+// ---- status line ----
+
+/// Whether the text holds six hex pairs in a row, with any or no separator,
+/// that spell the model's address, or its last three bytes.
+fn holds_address(text: &str) -> bool {
+    let digits: String = text
+        .to_lowercase()
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
+    let lists = [format!("{MODEL_MAC:?}"), format!("{MODEL_MAC:x?}")];
+    digits.contains("00005e005301") || lists.iter().any(|list| text.contains(list))
+}
+
+#[test]
+fn the_status_line_shows_state_and_counters_but_not_the_address() {
+    let (model, mut driver) = running();
+    model.deliver(&frame(MODEL_MAC, 60, 0));
+    receive(&mut driver);
+    model.deliver_raw(&[0; 64], 64);
+    receive(&mut driver);
+    driver.send(&frame(PEER, 60, 0)).unwrap();
+    driver.poll().unwrap();
+    assert_eq!(
+        driver.status().to_string(),
+        "RTL8168H (variant 0x00, Realtek method 30), link 1000 Mb/s full duplex, \
+         sent 1, received 1, dropped 1 (checksum 0, length 0, other 0, too long 0, \
+         too short 0, split 1), overruns 0, busy 0, stalls 0, link changes 1, \
+         odd link reports 0, no PHY patch (word 0x0000), MAC 00:00:5e:xx:xx:xx"
+    );
+}
+
+#[test]
+fn no_way_of_printing_gives_the_full_address() {
+    // The check itself finds an address in each spelling.
+    assert!(holds_address("mac 00:00:5E:00:53:01"));
+    assert!(holds_address("00-00-5e-00-53-01"));
+    assert!(holds_address(&format!("{MODEL_MAC:?}")));
+
+    let (_model, driver) = running();
+    let mac = driver.mac_address().unwrap();
+    let status = driver.status();
+    for text in [
+        format!("{mac}"),
+        format!("{mac:?}"),
+        format!("{status}"),
+        format!("{status:?}"),
+        format!("{status:#?}"),
+    ] {
+        assert!(!holds_address(&text), "an address was printed");
+        assert!(text.contains("00:00:5e:xx:xx:xx"));
+    }
+}
+
+#[test]
+fn the_status_line_before_and_during_start_up() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    let line = driver.status().to_string();
+    let expected = "network chip not identified, starting: reading the chip version";
+    assert!(line.starts_with(expected), "{line}");
+    driver.poll().unwrap();
+    driver.poll().unwrap();
+    let line = driver.status().to_string();
+    assert!(line.contains("starting: stopping the chip"), "{line}");
+}
