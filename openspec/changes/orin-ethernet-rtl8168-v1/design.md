@@ -120,7 +120,18 @@ A read that simply never returns cannot be caught. That is why each first access
 - `ISR_EL1` bit A is confirmed in QEMU with a virtual abort at EL1 (`HCR_EL2.VSE`): the flag shows, the abort is taken, and the boot goes on. A physical abort of the Orin's bus has not been tried.
 - Tighter than step 4 above: if UEFI did not list the chip, or if the device tree does not give this kernel's addresses, clock, power domain and window, no register is read after the handover either, whatever the power controller says. The questions to it are still asked.
 - Between the control block and configuration space the probe also checks that the control block still points to ECAM. Without that, nobody knows what would answer there.
-- The first read without an answer is the last one of the whole boot.
+- The first read without an answer is the last one of the whole boot. The SMMU is another block: it is read even if the port or the chip turned out not to be usable, but not after a read without an answer.
+- A `>>` line also comes before each further group of reads in a block, so that a hang is named to within a few reads.
+- The result after the handover is one of these. Only the first is way A of D2.
+
+| `RESULT:` line | Meaning |
+|---|---|
+| the port answers …, and the chip is configured | power, clock and link are up, the chip is the one we know, its regions are in the window and reach it, its memory access is on and it is awake |
+| the port answers …, but NOT configured: *reason* | the reason decides. "memory access is off in the chip" is said only if nothing else is missing; the driver may switch that on by itself (D4), so it does not rule out A |
+| the port is NOT usable | an answer forbids to go on, or there was none; the `STOP` line says which |
+| the port is OFF, *reason* | the power controller said so |
+| UNKNOWN, *reason* | the power controller gave no clear answer, no register could be read for a reason given before the handover, or a page is not mapped as this kernel needs it. Says nothing for or against A |
+
 - The memory pattern is 16 MiB that UEFI gave to the probe, written right after the handover and compared ten or more seconds later from memory, not from the cache.
 
 **What the gate cannot catch:**
@@ -128,7 +139,8 @@ A read that simply never returns cannot be caught. That is why each first access
 - A load that never ends. The `>>` line names it, and someone has to cut the power.
 - An error that the firmware at EL3 takes for itself. Trusted Firmware-A v2.10 does so on the chip before this one (`HANDLE_EA_EL3_FIRST_NS` in `plat/nvidia/tegra/soc/t194/platform_t194.mk`); for the Orin's this is not known.
 - A port held in reset with power and clock on. The resets cannot be asked about, and the power controller's answers say what was last asked for, not what is measured.
-- Before the handover the only gate is that UEFI lists the chip. The power controller is not asked then, because UEFI's service for it has no time limit.
+- UEFI's own reads in step 1. To show the IDs and regions, the probe asks UEFI for the first 64 bytes of each function in segment 8, and UEFI gets them with ordinary loads. They are not marked reads, not in the count of registers read, and also happen if the device tree differs. A `>>` line comes before each. UEFI made the same reads when it listed the device.
+- Before the handover the only gate for our own reads is that UEFI lists the chip. The power controller is not asked then, because UEFI's service for it has no time limit.
 - The SMMU's register has no clock or power question of its own, only the mapping check. It is read last before the handover.
 - A device that writes to memory outside the pattern. UEFI's old network buffers are elsewhere, so "intact" is no proof; "DAMAGED" is one.
 
