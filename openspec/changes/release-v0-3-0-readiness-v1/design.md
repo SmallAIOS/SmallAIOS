@@ -116,6 +116,49 @@ The README on this branch calls all of these "library only", so nothing more is 
 | E8 | Signatures | None. **Checked** | Downloads cannot be tied to us | **SAY**: checksums only; signatures: P 4.11 |
 | E9 | Pinned CI actions | By tag, not by commit | A changed action could alter a release | **LATER**, P 4.11 |
 
+### State of each row, 2026-12-31
+
+Read on the branch `release/0.3.0`, which holds `develop` up to #308 and the head of #309. "CI" is run `53063140643` on `develop` (`10f6a0d`). **Open** rows keep task 7.1 open. "Roadmap" is the section "Gaps known at v0.3.0 without a plan of their own" of `docs/advanced-features-roadmap.md`. "Notes" is `docs/releases/v0.3.0.md`.
+
+| Row | Treatment | State |
+|---|---|---|
+| A1, A2, A17 | FIX | Done: #305 (1.2, 1.3) |
+| A3 | FIX | Done: #305; the CI job shows the boot log and passes (1.4) |
+| A4 | FIX, LATER | Done: #305; the CI job names 2 verified and 5 known failing models (1.5). Models: roadmap |
+| A5, A6 | FIX | Done: #305 (1.6) |
+| A7, A9 | FIX, LATER | Done: #305 (1.7). Rest: roadmap |
+| A8 | LATER | Roadmap |
+| A10, A12 | FIX | **Open**: the jobs are rewritten (#305); the trial pull request with a failing job and a run with a cancelled macOS job are missing (1.8) |
+| A11 | FIX | **Open**: the script and the advice are done (1.9); `Change Gates` is a required check on neither branch (1.10, owner) |
+| A13 | FIX | Done: #305 (1.7) and #304 (3.1) |
+| A14, A16 | LATER | Roadmap |
+| A15 | SAY, LATER | Notes and README; `formal-proving-and-redteam-v1` |
+| B1 | FIX | Done: #302 (1.1) |
+| B2, B3, B5, B10 | FIX | Done: #306 (2.1, 2.2, 2.4, 2.6) |
+| B4 | FIX, LATER | Done: #306 (2.3). Hints: roadmap |
+| B6 | SAY, DROP, LATER | Notes and README; not in `ci/release-files.toml`; roadmap. **Open**: a rehearsal that no longer lists the file (5.2) |
+| B7, B8, B12 | SAY, LATER | Notes and README. B7, B8: roadmap |
+| B9 | SAY | Notes and README; the tables are corrected in #309. **Open** until #309 is merged (2.5) |
+| B11 | SAY, LATER | Log line in #306 (2.7), notes; roadmap |
+| B13 | LATER | Roadmap |
+| C1, C2, C3, C4, C12, C13, C14 | FIX | Each refuses and has a refusal test on this branch. **Open** until #309 is merged (2.5, 6.6) |
+| C5 | LATER | Roadmap; QUIC refuses |
+| C6 | SAY, LATER | Notes; "SmallAIOS-verified" is gone from `docs/boot-security-matrix.md`; P 4.8 and `boot-root-of-trust-v1`. **Open** until #309 is merged (2.5) |
+| C7, C8 | SAY | Repaired in #309, so the notes name what remains. **Open** until #309 is merged (2.5) |
+| C9, C10, C15 | SAY | Notes and README; P 6.8, 5.3, 6.2 |
+| C11 | P | The spec is changed; nothing to do here |
+| D1, D2, D3, D4 | SAY, LATER | Notes and the README's words "library only"; roadmap |
+| D5, D6 | LATER | Roadmap |
+| E1 | FIX | Done: notes (4.1) and changelog (4.4, 7.2) are on this branch |
+| E2, E5 | FIX | **Open**: the runbook is rewritten (#307); steps 4, 7, 8 and 10 are not walked yet (4.5) |
+| E3, E4 | FIX | **Open**: written (#307); a rehearsal on GitHub is missing (4.2, 4.3) |
+| E6 | FIX | **Open**: the `github-pages` environment still allows only `develop` (4.6, owner) |
+| E7 | FIX | **Open**: archive and guide are done (#308; 5.1, 5.3); the trial with a rehearsal archive and the boot by the owner are missing (5.4, 5.6) |
+| E8 | SAY | Notes and README; P 4.11 |
+| E9 | LATER | P 4.11 |
+
+Found while the notes were checked, not in the table above: the Go program in `kubelet/` reports made-up health, status and resources, and the kernel feature `fs-block-virtio` does not build. Both are in the notes; no change is planned for them yet.
+
 ## Decisions
 
 ### 1. The must-list
