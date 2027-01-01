@@ -86,7 +86,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 2 | `smallaios-peripheral` | I2C, SPI, GPIO, UART, CSI camera, I2S audio | library only |
 | 2 | `smallaios-bus` | CAN, ARINC 429/664, MIL-STD-1553, SpaceWire, CCSDS, DDS | library only; the container starts it with a stand-in controller |
 | 2 | `smallaios-sdr` | Software-defined radio: HackRF One, ADALM-Pluto | library only |
-| 3 | `smallaios-container` | HTTP server, model loading, chat, health checks, metrics (fixed values) | works |
+| 3 | `smallaios-container` | HTTP server, model loading, chat, health checks, metrics (loaded models and inference requests) | works |
 | 3 | `smallaios-bench` | Benchmarks | developer use |
 
 ## DSM Evidence

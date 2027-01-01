@@ -27,7 +27,7 @@
 - Audit log export: to immudb, with the container feature `audit-export` (works); `smallaios/v1/audit` Zenoh subscription (planned)
 - Evidence preservation: `security::incident::evidence` module (library only; audit logs, task snapshots, memory stats, capability registry)
 - Containment APIs: `security::incident::containment` (library only; capability revocation, task termination, connection reset)
-- Monitoring dashboards: the `/metrics` endpoint exists but returns fixed values; Grafana integration is planned
+- Monitoring dashboards: the `/metrics` endpoint reports only the number of loaded models and of inference requests; no security metric, and Grafana integration is planned
 
 ### 1.3 Communication Channels
 - Primary: out-of-band messaging between people (automated Zenoh messages are planned; they would not be encrypted today)

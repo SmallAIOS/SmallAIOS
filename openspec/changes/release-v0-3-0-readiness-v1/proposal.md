@@ -30,6 +30,7 @@ Not part of this change: the cryptography work. `security-honest-refusal-v1`, `p
 
 ### Modified Capabilities
 - `formal-verification`: "Model Checking CI Integration" gets a public list of known failing models and counts unfinished runs as not verified.
+- `coverage-integration-tests`: "Container Boot Sequence Tests" follows the repaired container. `--health-check` is tested against a running server and must fail without one, and `/metrics` must report counted values only, without memory usage and uptime.
 
 The rule "unfinished security code refuses" is a requirement of `crypto-algorithm-policy` in `security-honest-refusal-v1` and is not repeated here.
 

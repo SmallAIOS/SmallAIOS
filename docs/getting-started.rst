@@ -49,7 +49,22 @@ Docker
    just docker-build           # Multi-arch container build
    docker run --rm smallaios:latest
 
-The Docker image is built ``FROM scratch`` and supports ``--health-check`` for readiness probes.
+The Docker image is built ``FROM scratch``, so it has no shell and no ``curl``. For a
+liveness probe, run the binary with ``--health-check`` inside the running container
+(the compose file does this). It asks the server on ``SMALLAIOS_PORT`` at ``/healthz``,
+prints ``ok`` for a good answer, and ends with exit code 1 otherwise, also when no
+server runs. ``/readyz`` is not asked: a server without models counts as alive.
+
+.. warning::
+
+   The check also fails while the server is busy. The server answers one request
+   at a time, and the check waits 3 seconds. During a long chat answer, or while
+   another client holds a connection open, every check fails although the server
+   works. So "unhealthy" means "no answer in time", not "dead". The compose file
+   allows 30 failed checks in a row, about 5 minutes, before it shows "unhealthy".
+   Do not let a supervisor restart the container on a few failed checks: it would
+   stop a working server in the middle of an answer. Answering ``/healthz`` beside
+   a running request is planned and not built.
 
 Testing
 -------

@@ -351,10 +351,12 @@ from environment variables:
 | `SMALLAIOS_MAX_MODEL_MB` | megabytes | Memory budget for model weights at load, cumulative across models (default: 80% of available memory; `0` = default) |
 | `SMALLAIOS_BUS_BACKEND` | `none`, `zenoh`, `dds`, `can` | Optional bus-backed dataflow runner |
 | `SMALLAIOS_CAN_DEVICE` | `loopback`, `mcp2515:<path>`, `axi:<addr>` | CAN controller for `bus_backend=can` |
-| `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference |
+| `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference. **Not read yet:** the container prints "routing file is not read yet, no CAN message reaches a model" |
 
 See `docs/can-inference.md` for the CAN bus inference bridge and
-`examples/can-routes.toml` for a routing table example.
+`examples/can-routes.toml` for a routing table example. With
+`SMALLAIOS_BUS_BACKEND=can` the container uses a stand-in controller and an
+empty routing table, so no CAN message reaches a model.
 
 ## Crate Feature Flags
 
