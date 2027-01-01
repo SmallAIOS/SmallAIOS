@@ -138,9 +138,11 @@ boot network "$el2" "$virtio" none "$ends"
 boot listed "$el2" "$e1000e" pcie-memory "$ends"
 boot chip-asleep "$el2" "$rtl8139" none "$ends"
 boot chip "$el2" "$rtl8139" pcie-memory "$ends"
+boot control-down "$el2" "$rtl8139" pcie-control-down "$ends"
 boot chip-el1 "$el1" "$rtl8139" pcie-memory "$ends"
 boot other-tree "$el2" "$e1000e" pcie-tree "$ends"
-for flag in clock-off power-off refuses silent dead dead-early abort abort-late spoil; do
+for flag in clock-off power-off refuses silent dead dead-early abort abort-late spoil \
+    unmapped not-device ecam-off link-down; do
     boot "$flag" "$el2" "$e1000e" "pcie-$flag" "$ends"
 done
 boot unmarked "$el2" "$e1000e" pcie-unmarked 'halted|off in 1 s|Switch off by hand'
@@ -150,15 +152,19 @@ marked='good address: its value, bad address: no answer, and goes on'
 port_read='>> .pcie. reading'
 intact='memory pattern: intact'
 off='RESULT: the port is OFF'
-answers='RESULT: the port answers'
+unknown='RESULT: UNKNOWN'
+answers='RESULT: the port answers after leaving UEFI, but NOT configured: not the chip this kernel knows'
+configured='RESULT: the port answers after leaving UEFI, and the chip is configured'
 mac='!(52:?54:?00|56:?34:?12|12:?34:?56|123456|12005452|5634)'
 
 expect not-an-orin 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
     'After leaving UEFI' 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
     'heartbeat 3 ' "!$port_read" '!ask the power controller' '!STOP' '!FATAL'
 expect no-device 'in ours the port: yes, a device behind it: none' 'no register is read' \
-    'registers read so far: 0,' 'After' 'no register is read' "$intact" 'registers read so far: 0,' "!$port_read"
-expect network 'ACPI table installed: no' 'started the ports of segments: 0' 'UEFI lists 0:1:0.0 IDs 1AF4:1041' \
+    'registers read so far: 0,' 'After' "$unknown.* no register is read" \
+    "$intact" 'registers read so far: 0,' "!$port_read"
+expect network 'ACPI table installed: no' 'started the ports of segments: 0' \
+    '>> .pcie. UEFI reads .* 0:1:0.0' 'UEFI lists 0:1:0.0 IDs 1AF4:1041' \
     'a device behind it: yes' "network services: 1, on this device: 1" 'not the chip this kernel knows' \
     "$answers" "$intact" "$mac"
 expect listed "at EL2, $marked" 'no abort is pending' 'reading the port' 'port: link .*, active' 'reading the chip' \
@@ -166,29 +172,51 @@ expect listed "at EL2, $marked" 'no abort is pending' 'reading the port' 'port: 
     '>> .pcie. ask .*domain 13.* -> 0x1$' '>> .pcie. ask .*clock 172.* -> 0x1$' "at EL1, $marked" \
     "reading the port's control block" 'link status 0x1 .up' "reading the port's conf" "reading the chip's conf" \
     "$answers" 'waiting 10 s' "$alive" "$intact" "$mac" '!STOP' '!FATAL'
-expect chip-asleep 'NOT READ: memory access is off in the chip' 'After' 'NOT READ: memory access is off' "$answers"
+expect chip-asleep 'NOT READ: memory access is off in the chip' 'After' 'NOT READ: memory access is off' \
+    'RESULT: .*but NOT configured: memory access is off in the chip'
 for name in chip chip-el1; do
     expect $name 'it is the one' "reading the chip's registers" 'transmit configuration' 'receiver off transmitter off' \
         'PHY status' 'MAC address set' 'After' "reading the chip's registers" 'receiver off transmitter off' \
-        "$answers" "$intact" "$mac" '!STOP'
+        "$configured" "$intact" "$mac" '!STOP'
 done
 expect chip-el1 "at EL1, $marked" 'After' "at EL1, $marked"
 expect other-tree 'segment is 0x9, expected 0x0' 'the device tree differs: no register' 'registers read so far: 0,' \
-    'After' 'no register is read' 'registers read so far: 0,' "!$port_read"
+    'After' "$unknown.* no register is read" 'registers read so far: 0,' "!$port_read"
 expect clock-off 'After' "$off.* its clock is off" "$intact" "!reading the port's control"
 expect power-off 'After' "$off.* its power domain is off" "$intact" "!reading the port's control"
-expect refuses 'After' 'NO ANSWER: refused' "$off.* nobody knows" "!reading the port's control"
-expect silent 'After' 'NO ANSWER: timeout' "$off.* nobody knows" 'heartbeat' "!reading the port's control"
+expect refuses 'After' 'NO ANSWER: refused' "$unknown, the power controller" "!$off" "!reading the port's control"
+expect silent 'After' 'NO ANSWER: timeout' "$unknown, the power controller" 'heartbeat' "!$off" "!reading the port's control"
 expect dead 'After' "reading the port's control block" 'STOP: no answer, the read faulted @ 0xB000000 syndrome 0x96' \
     'NOT usable' "$alive" "$intact" 'done' '!FATAL'
 expect dead-early "reading the port's conf" 'STOP: no answer, the read faulted' 'registers read so far: 1,' 'After' \
-    'no register is read' "$intact" 'registers read so far: 1,' '!FATAL'
-expect abort 'After' 'WARNING: an abort was pending before the first read' "$answers" "$intact" '!FATAL'
+    "$unknown.* no register is read" "$intact" 'registers read so far: 1,' '!reading the SMMU' '!FATAL'
+expect abort 'After' 'NOTE: an abort was pending before the first read' "$answers" "$intact" '!FATAL'
 expect abort-late 'After' "reading the port's control block" 'STOP: no answer, an abort was pending after' 'NOT usable' "$intact" '!FATAL'
+# A mapping that is missing is our fault, not the port's.
+expect unmapped 'After' "control block @ 0x9030000: not mapped" 'STOP: not mapped' "$unknown, this kernel" "$intact" \
+    '!reading the port.s control' '!NOT usable' '!FATAL'
+expect not-device 'After' "reading the port's control block" 'STOP: not device memory' "$unknown, this kernel" "$intact" \
+    '!NOT usable' '!FATAL'
+expect ecam-off 'After' 'place of configuration space' 'STOP: the port no longer offers' 'NOT usable' "$intact" '!FATAL'
+expect control-down 'reading the SMMU' 'After' 'link status 0x0 .DOWN' 'NOT READ: memory access is off' \
+    'RESULT: .*but NOT configured: the control block says that the link is down'
+# The SMMU is another block, so it is still read.
+expect link-down 'port: link .*NOT ACTIVE' 'STOP: the port says its link is not active' 'SMMU: control 0x400' 'After' \
+    'link status 0x1' 'port: link .*NOT ACTIVE' 'STOP: the port says its link' 'NOT usable' "$intact" \
+    "!reading the chip" '!FATAL'
 expect spoil "$answers" 'memory pattern: DAMAGED, words: 1 first'
 expect unmarked 'an ordinary read where nothing is' 'exc. FATAL' '!TEST FAILED' '!memory pattern: intact'
+sed -n '/After leaving UEFI/,$p' "$logs/ecam-off.log" | grep -aqE "reading the (port's conf|chip)" \
+    && fail ecam-off "configuration space was read although it is not there"
+# The load that hangs must be the one after the last line of the console.
+for name in chip chip-el1; do
+    for what in 'port, capabilities' 'port, link' 'port, extended' 'chip, capabilities' 'chip, link' 'chip, power' \
+        'chip, extended' 'chip, command' 'chip, PHY' 'chip, whether'; do
+        grep -aq ">> .pcie. next: $what" "$logs/$name.log" || fail "$name" "no line before reading $what"
+    done
+done
 # With the port off, not one register is read after leaving UEFI.
-for name in clock-off power-off refuses silent; do
+for name in clock-off power-off refuses silent unmapped not-device; do
     [ "$(grep -a 'registers read so far' "$logs/$name.log" | sort | uniq -c | awk '{print $1}')" = 2 ] \
         || fail "$name" "a register was read after leaving UEFI"
 done

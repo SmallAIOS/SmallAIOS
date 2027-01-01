@@ -16,7 +16,8 @@
 //! 2. UEFI lists the chip. So it started the port. After leaving UEFI, the
 //!    power controller says as well that the port has power and a clock.
 //! 3. The MMU maps the page at its own address as device memory.
-//! 4. A `>>` line names the block, and has left the console.
+//! 4. A `>>` line names the block, and has left the console. Another one
+//!    follows before each further group of reads in it.
 //!
 //! Then each read is a marked one (`marked_read.rs`, which also says what
 //! that cannot catch). The first read without an answer is the last one.
@@ -29,7 +30,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use smallaios_kernel::fdt::Fdt;
 use smallaios_kernel::tegra234::bpmp::Request;
-use smallaios_kernel::tegra234::pcie::{self, Ecam, Function, ReadError, Region, Space};
+use smallaios_kernel::tegra234::pcie::{
+    self, Ecam, Function, PortPower, Problem, ReadError, Region, Space,
+};
 
 use crate::boot_uefi::dtb_blob;
 use crate::marked_read::{self, NoAnswer, Width};
@@ -71,8 +74,10 @@ static PATTERN: AtomicU64 = AtomicU64::new(0);
 
 /// Why the probe reads nothing more.
 enum Stop {
-    /// Nothing was read.
+    /// An answer that forbids to go on.
     Unusable(&'static str),
+    /// This kernel cannot look there. Says nothing about the port.
+    Blind(&'static str),
     NoAnswer(NoAnswer),
 }
 
@@ -102,8 +107,15 @@ pub unsafe fn before_exit(system_table: *const SystemTable, dtb: *const c_void) 
         #[cfg(feature = "pcie-probe-test")]
         crate::pcie_test::before_exit();
         look_for_old_abort();
-        if let Err(stop) = read_port_and_chip(true).and_then(|()| read_smmu()) {
+        if let Err(stop) = read_port_and_chip(true) {
             show_stop(stop);
+        }
+        // Another block with its own checks. But after a read without an
+        // answer there is no other.
+        if MAY_READ.load(Relaxed) {
+            if let Err(stop) = read_smmu() {
+                show_stop(stop);
+            }
         }
     }
     show_reads();
@@ -121,30 +133,63 @@ pub unsafe fn after_exit(dtb: *const c_void) {
         show_reads();
         return;
     }
-    let is_on = ask_power_controller();
+    let power = ask_power_controller();
     pump();
-    if !MAY_READ.load(Relaxed) {
-        line("no register is read, for the reason given before leaving UEFI");
-    } else if let Err(why) = is_on {
-        uart::puts("[pcie] RESULT: the port is OFF after leaving UEFI, ");
-        uart::puts(why);
-        uart::puts(". Not read\n");
-    } else {
-        #[cfg(feature = "pcie-probe-test")]
-        crate::pcie_test::after_exit();
-        look_for_old_abort();
-        match read_control().and_then(|()| read_port_and_chip(false)) {
-            Ok(()) => line("RESULT: the port answers after leaving UEFI"),
-            Err(stop) => {
-                show_stop(stop);
-                line("RESULT: the port is NOT usable after leaving UEFI");
-            }
+    match power {
+        PortPower::Off(why) => {
+            uart::puts("[pcie] RESULT: the port is OFF after leaving UEFI, ");
+            uart::puts(why);
+            uart::puts(". Not read\n");
+        }
+        PortPower::Unknown => {
+            line("RESULT: UNKNOWN, the power controller gave no clear answer. Not read");
+        }
+        PortPower::On if !MAY_READ.load(Relaxed) => {
+            line("RESULT: UNKNOWN, power and clock are on, but no register is read, for the reason given before leaving UEFI");
+        }
+        PortPower::On => {
+            #[cfg(feature = "pcie-probe-test")]
+            crate::pcie_test::after_exit();
+            look_for_old_abort();
+            show_result(read_all_again());
         }
     }
     pump();
     check_pattern();
     show_reads();
     line("done. The kernel goes on as usual");
+}
+
+/// Step 4. Returns what is missing for a driver, if anything.
+fn read_all_again() -> Result<Option<&'static str>, Stop> {
+    let link_is_up = read_control()?;
+    let problem = read_port_and_chip(false)?;
+    Ok(if link_is_up {
+        problem.map(Problem::name)
+    } else {
+        Some("the control block says that the link is down")
+    })
+}
+
+/// Only the first of these is way A of design D2.
+fn show_result(result: Result<Option<&'static str>, Stop>) {
+    match result {
+        Ok(None) => line("RESULT: the port answers after leaving UEFI, and the chip is configured"),
+        Ok(Some(why)) => {
+            uart::puts("[pcie] RESULT: the port answers after leaving UEFI, but NOT configured: ");
+            uart::puts(why);
+            uart::puts("\n");
+        }
+        Err(stop) => {
+            let is_blind = matches!(stop, Stop::Blind(_));
+            show_stop(stop);
+            line(if is_blind {
+                "RESULT: UNKNOWN, this kernel could not look. Says nothing about the port"
+            } else {
+                "RESULT: the port is NOT usable after leaving UEFI"
+            });
+        }
+    }
 }
 
 /// Let the temperature be looked at and the heartbeat be printed.
@@ -235,7 +280,7 @@ fn tree_agrees(fdt: &Fdt) -> bool {
 }
 
 /// Step 3. The answers say what was last asked for, not what is measured.
-fn ask_power_controller() -> Result<(), &'static str> {
+fn ask_power_controller() -> PortPower {
     let ask = |what: &str, request| {
         uart::puts(">> [pcie] ask the power controller: ");
         uart::puts(what);
@@ -263,17 +308,20 @@ fn ask_power_controller() -> Result<(), &'static str> {
         "is clock 172 on (0 is off)",
         Request::ClockIsEnabled(pcie::CLK_PORT),
     );
-    match (power, clock) {
-        (Some(power), Some(clock)) => pcie::may_read_port(power, clock),
-        _ => Err("or nobody knows"),
-    }
+    pcie::port_power(power, clock)
 }
 
 // ─── Registers ───────────────────────────────────────────────────────────────
 
+fn check_page(address: u64) -> Result<(), &'static str> {
+    #[cfg(feature = "pcie-probe-test")]
+    let address = crate::pcie_test::page(address);
+    check_device_page(address)
+}
+
 /// Every register access of the probe.
 fn load(address: u64, width: Width) -> Result<u32, Stop> {
-    check_device_page(address).map_err(Stop::Unusable)?;
+    check_page(address).map_err(Stop::Blind)?;
     READS.fetch_add(1, Relaxed);
     #[cfg(feature = "pcie-probe-test")]
     let (asked, address) = (address, crate::pcie_test::divert(address));
@@ -288,20 +336,30 @@ fn load(address: u64, width: Width) -> Result<u32, Stop> {
 /// Name a block before its first access. If the board stops here, the last
 /// line on the console says where.
 fn announce(what: &str, address: u64) -> Result<(), Stop> {
-    let usable = check_device_page(address);
+    let usable = check_page(address);
     uart::puts("[pcie] mapping of ");
     uart::puts(what);
     show(" @", address);
     uart::puts(": ");
     uart::puts(usable.err().unwrap_or("device memory"));
     uart::puts("\n");
-    usable.map_err(Stop::Unusable)?;
+    usable.map_err(Stop::Blind)?;
     uart::puts(">> [pcie] reading ");
     uart::puts(what);
     show(" @", address);
     uart::puts("\n");
     uart::flush();
     Ok(())
+}
+
+/// Name the next reads in a block that was announced, for the same reason.
+fn next(who: &str, what: &str) {
+    uart::puts(">> [pcie] next: ");
+    uart::puts(who);
+    uart::puts(", ");
+    uart::puts(what);
+    uart::puts("\n");
+    uart::flush();
 }
 
 /// Take an abort that was there before, so that no read here is blamed.
@@ -313,7 +371,7 @@ fn look_for_old_abort() {
     match marked_read::take_pending() {
         Some(syndrome) => {
             show(
-                "[pcie] WARNING: an abort was pending before the first read, syndrome",
+                "[pcie] NOTE: an abort was pending before the first read, syndrome",
                 syndrome,
             );
             uart::puts("\n");
@@ -322,23 +380,23 @@ fn look_for_old_abort() {
     }
 }
 
-/// The port's control block: one read first, then the rest.
-fn read_control() -> Result<(), Stop> {
+/// The port's control block: one read first, then the rest. Returns whether
+/// it says that the link is up.
+fn read_control() -> Result<bool, Stop> {
     let read = |offset| load(MACHINE.control + offset, Width::Word);
     announce("the port's control block", MACHINE.control)?;
     let status = read(pcie::CONTROL_LINK_STATUS)?;
     show("[pcie] control block: link status", status as u64);
-    uart::puts(if pcie::control_says_link_up(status) {
-        " (up)\n"
-    } else {
-        " (DOWN)\n"
-    });
+    let link_is_up = pcie::control_says_link_up(status);
+    uart::puts(if link_is_up { " (up)\n" } else { " (DOWN)\n" });
+    next("control block", "training state");
     let debug = read(pcie::CONTROL_DEBUG)?;
     show(
         "[pcie] control block: training state",
         pcie::training_state(debug) as u64,
     );
     uart::puts(" (0x11 is running)\n");
+    next("control block", "place of configuration space");
     let low = read(pcie::CONTROL_ECAM_LOW)?;
     let high = read(pcie::CONTROL_ECAM_HIGH)?;
     let config = read(pcie::CONTROL_ECAM_CONFIG)?;
@@ -350,7 +408,7 @@ fn read_control() -> Result<(), Stop> {
     uart::puts("\n");
     pump();
     if pcie::is_ecam_on(low, high, config, MACHINE.ecam) {
-        Ok(())
+        Ok(link_is_up)
     } else {
         Err(Stop::Unusable(
             "the port no longer offers configuration space there",
@@ -383,15 +441,15 @@ impl Ecam for Registers {
 impl From<ReadError<Stop>> for Stop {
     fn from(error: ReadError<Stop>) -> Self {
         match error {
-            ReadError::Refused => Self::Unusable("refused: not the port or its device"),
+            ReadError::Refused => Self::Blind("refused: not the port or its device"),
             ReadError::Failed(stop) => stop,
         }
     }
 }
 
 /// Step 2, and after leaving UEFI the last part of step 4. `firmware_runs`
-/// says which.
-fn read_port_and_chip(firmware_runs: bool) -> Result<(), Stop> {
+/// says which. Returns why the chip's own registers were not read, if so.
+fn read_port_and_chip(firmware_runs: bool) -> Result<Option<Problem>, Stop> {
     // Nobody else runs the timer's business once UEFI is gone.
     let pump = || {
         if !firmware_runs {
@@ -405,10 +463,13 @@ fn read_port_and_chip(firmware_runs: bool) -> Result<(), Stop> {
         return Err(Stop::Unusable("the port answers with all ones"));
     };
     show_header("port", &port);
+    next("port", "capabilities");
     let list = space.capabilities(pcie::PORT, &port)?;
     show_capabilities("port", "capabilities", &list);
+    next("port", "link");
     let link = space.link(pcie::PORT, &list)?;
     show_link("port", link);
+    next("port", "extended capabilities");
     show_capabilities(
         "port",
         "extended capabilities",
@@ -424,15 +485,19 @@ fn read_port_and_chip(firmware_runs: bool) -> Result<(), Stop> {
         return Err(Stop::Unusable("the chip answers with all ones"));
     };
     show_header("chip", &chip);
+    next("chip", "capabilities");
     let list = space.capabilities(pcie::CHIP, &chip)?;
     show_capabilities("chip", "capabilities", &list);
+    next("chip", "link");
     show_link("chip", space.link(pcie::CHIP, &list)?);
+    next("chip", "power state");
     let power = space.power_state(pcie::CHIP, &list)?;
     if let Some(power) = power {
         uart::puts("[pcie] chip: power state D");
         uart::put_dec(power as u64);
         uart::puts("\n");
     }
+    next("chip", "extended capabilities");
     show_capabilities(
         "chip",
         "extended capabilities",
@@ -448,13 +513,14 @@ fn read_port_and_chip(firmware_runs: bool) -> Result<(), Stop> {
     match registers {
         Ok(registers) => {
             line("chip: it is the one this kernel knows, its regions are in the window");
-            read_chip(registers, firmware_runs)
+            read_chip(registers, firmware_runs)?;
+            Ok(None)
         }
         Err(problem) => {
             uart::puts("[pcie] chip: own registers NOT READ: ");
             uart::puts(problem.name());
             uart::puts("\n");
-            Ok(())
+            Ok(Some(problem))
         }
     }
 }
@@ -468,6 +534,7 @@ fn read_chip(registers: u64, all: bool) -> Result<(), Stop> {
         show("[pcie] chip: transmit configuration", config as u64);
         show(" version", pcie::version(config) as u64);
         uart::puts("\n");
+        next("chip", "command register");
     }
     let command = load(registers + pcie::COMMAND_8, Width::Byte)? as u8;
     let (receives, transmits) = pcie::running(command);
@@ -483,6 +550,7 @@ fn read_chip(registers: u64, all: bool) -> Result<(), Stop> {
         " transmitter off\n"
     });
     if all {
+        next("chip", "PHY status");
         let status = load(registers + pcie::PHY_STATUS_8, Width::Byte)? as u8;
         show("[pcie] chip: PHY status", status as u64);
         match pcie::cable(status) {
@@ -493,6 +561,7 @@ fn read_chip(registers: u64, all: bool) -> Result<(), Stop> {
                 uart::puts("\n");
             }
         }
+        next("chip", "whether it has a MAC address");
         // Never the address itself.
         let low = load(registers + pcie::MAC_LOW_32, Width::Word)?;
         let high = load(registers + pcie::MAC_HIGH_32, Width::Word)?;
@@ -614,7 +683,7 @@ fn check_pattern() {
 
 fn show_stop(stop: Stop) {
     let (what, syndrome) = match stop {
-        Stop::Unusable(why) => {
+        Stop::Unusable(why) | Stop::Blind(why) => {
             uart::puts("[pcie] STOP: ");
             uart::puts(why);
             uart::puts("\n");

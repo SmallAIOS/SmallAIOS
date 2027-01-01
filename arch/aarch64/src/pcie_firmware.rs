@@ -6,8 +6,12 @@
 //! in `pcie-probe` builds.
 //!
 //! Questions to the firmware's own services. None of them starts a driver,
-//! connects a device or writes anything. The layouts are those of the UEFI
-//! specification 2.10, §14.2 (root bridge) and §14.4 (device).
+//! connects a device or writes anything. One of them reaches the hardware:
+//! UEFI reads configuration space for us, with an ordinary load that nobody
+//! can catch. It made the same reads when it listed the device.
+//!
+//! The layouts are those of the UEFI specification 2.10, §14.2 (root bridge)
+//! and §14.4 (device).
 
 #![cfg(all(feature = "pcie-probe", target_os = "uefi"))]
 
@@ -182,16 +186,23 @@ unsafe fn show_root_bridges(services: &BootServices) {
 }
 
 unsafe fn show_device(device: *mut PciIo, at: &[usize; 4]) {
-    uart::puts("[pcie] UEFI lists ");
-    for (i, number) in at.iter().enumerate() {
-        uart::puts(["", ":", ":", "."][i]);
-        uart::put_dec(*number as u64);
-    }
+    let put_place = || {
+        for (i, number) in at.iter().enumerate() {
+            uart::puts(["", ":", ":", "."][i]);
+            uart::put_dec(*number as u64);
+        }
+    };
+    uart::puts(">> [pcie] UEFI reads the configuration space of ");
+    put_place();
+    uart::puts("\n");
+    uart::flush();
     let mut words = [0u32; 16];
     // SAFETY: the interface has this layout, and there is room for 16 words.
     let status = unsafe {
         ((*device).read_configuration)(device, WIDTH_32, 0, words.len(), words.as_mut_ptr())
     };
+    uart::puts("[pcie] UEFI lists ");
+    put_place();
     if !status.is_success() {
         show(" configuration space not readable, status", status.0 as u64);
         uart::puts("\n");

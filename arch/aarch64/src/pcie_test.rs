@@ -14,6 +14,11 @@
 //! | `pcie-clock-off`, `pcie-power-off`, `pcie-refuses`, `pcie-silent` | that answer of the power controller |
 //! | `pcie-dead` | the port's control block faults after leaving UEFI |
 //! | `pcie-dead-early` | the port's configuration space faults before |
+//! | `pcie-unmapped` | the control block is not mapped |
+//! | `pcie-not-device` | the control block's start is mapped as it should be, its first register to be read is in ordinary memory |
+//! | `pcie-ecam-off` | the control block no longer offers configuration space |
+//! | `pcie-control-down` | the control block says that the link is down |
+//! | `pcie-link-down` | the port says that its link is not active, before and after leaving UEFI |
 //! | `pcie-memory` | the device's memory access is on, as if it had a driver |
 //! | `pcie-abort`, `pcie-abort-late` | an abort is pending when the kernel enters EL1; with `late` the probe does not look for it before its first read |
 //! | `pcie-unmarked` | an ordinary read of an address that faults |
@@ -80,15 +85,34 @@ pub(crate) fn divert(address: u64) -> u64 {
     }
 }
 
+/// The address whose mapping is looked at instead.
+pub(crate) fn page(address: u64) -> u64 {
+    /// Above everything that QEMU has at these addresses.
+    const UNMAPPED: u64 = 0x60_0000_0000;
+    const RAM: u64 = 0x4800_0000;
+    const CONTROL: u64 = MACHINE.control;
+    const FIRST: u64 = CONTROL + pcie::CONTROL_LINK_STATUS;
+    match address {
+        CONTROL if has("pcie-unmapped") => UNMAPPED,
+        FIRST if has("pcie-not-device") => RAM,
+        _ => address,
+    }
+}
+
+/// The link's state in the configuration space of QEMU's root port: its PCI
+/// Express capability is at 0x54.
+const PORT_LINK: u64 = MACHINE.ecam + (1 << 15) + 0x54 + 0x10;
+
 /// What the blocks that QEMU does not have would hold.
 pub(crate) fn replace(address: u64, value: u32) -> u32 {
     const CONTROL: u64 = MACHINE.control;
     match address.wrapping_sub(CONTROL) {
-        pcie::CONTROL_LINK_STATUS => 1,
+        pcie::CONTROL_LINK_STATUS => !has("pcie-control-down") as u32,
         pcie::CONTROL_DEBUG => 0x11 << 3,
         pcie::CONTROL_ECAM_LOW => MACHINE.ecam as u32,
         pcie::CONTROL_ECAM_HIGH => (MACHINE.ecam >> 32) as u32,
-        pcie::CONTROL_ECAM_CONFIG => 1 << 31,
+        pcie::CONTROL_ECAM_CONFIG => (!has("pcie-ecam-off") as u32) << 31,
+        _ if address == PORT_LINK && has("pcie-link-down") => value & !(1 << 29),
         _ if address == MACHINE.smmu => 1 << 10,
         _ => value,
     }
