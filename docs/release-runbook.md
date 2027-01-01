@@ -58,6 +58,16 @@ just release "$V"             # asks once; with "y" it sets the version in every
 
 `just release` makes no tag and pushes nothing (`release.toml`).
 
+It sets the version in this workspace only. `fuzz/oracles` is a workspace of its own whose
+checked-in `Cargo.lock` names the version of `smallaios-security`, and the CI job "Crypto Checks"
+builds it with `--locked`. Set it too and put it into the same commit:
+
+```bash
+cargo update --manifest-path fuzz/oracles/Cargo.toml -p smallaios-security
+git add fuzz/oracles/Cargo.lock
+git commit --amend --no-edit
+```
+
 Changelog. Normally:
 
 ```bash
@@ -80,7 +90,8 @@ Notes. `docs/releases/v$V.md` is written by hand and becomes the text of the rel
 what works and where it was seen, what is only a library, what is not protected, what was
 removed, what breaks, and which problems are known. A statement about speed or hardware names
 its record. No line may still say "to be confirmed", the block "**Draft.**" must be gone, and
-every relative link must lead to a file of the repository. Links to files stay relative in
+every relative link must lead to a file of the repository. The check also asks for one dated
+section for `$V` in `CHANGELOG.md`. Links to files stay relative in
 this file; the workflow turns them into full links at the tag for the release page. Check:
 
 ```bash
@@ -173,7 +184,17 @@ to `develop` in step 9, after the tag.
 
 ## 6. Release pull request and tag **[OWNER]**
 
-The owner reads `docs/releases/v$V.md` and gives the go for this version. Then:
+The owner reads `docs/releases/v$V.md` and gives the go for this version.
+
+The date in the changelog must be the day of the tag; no script checks this. Compare:
+
+```bash
+grep -F "## [$V]" CHANGELOG.md
+date +%F
+```
+
+If the tag will be set on another day, correct the date on `develop` through a pull request and
+repeat step 4 first. Then:
 
 ```bash
 gh pr create --base main --head develop \
@@ -219,8 +240,14 @@ Board image: compare the kernel inside the draft's image with the one that was b
 step 5.
 
 ```bash
-sha256sum "draft-v$V"/* "rehearsal-v$V"/*
+for d in draft rehearsal; do
+  unzip -q "$d-v$V/smallaios-orin-nx-v$V.zip" -d "$d-orin-v$V"
+done
+sha256sum "draft-orin-v$V/EFI/BOOT/BOOTAA64.EFI" "rehearsal-orin-v$V/EFI/BOOT/BOOTAA64.EFI"
 ```
+
+Compare the kernels and not the zip files: those always differ, because `README.txt` names the
+commit, and the merge commit on `main` is not the commit of the rehearsal.
 
 Same SHA-256: no boot is needed. Different: repeat the two boots of step 5 with the draft's
 image, and write its SHA-256 into the record. The kernel in a published release must have a

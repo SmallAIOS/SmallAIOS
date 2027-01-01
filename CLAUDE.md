@@ -177,7 +177,7 @@ gh workflow run release.yml --ref develop -f version=0.3.0 -f leave_out=nothing 
 
 - **Version:** all <!--count:workspace-members-->28<!--/count--> workspace members share one version. [`cargo-release`](https://github.com/crate-ci/cargo-release) (`release.toml`) only sets it: it makes no tag, pushes nothing and runs no hook.
 - **Notes:** `docs/releases/v<version>.md`, written by hand, is the text of the release. The words "to be confirmed" or the block "**Draft.**" mark a draft, and the workflow refuses it, as it refuses a relative link that leads to no file. `scripts/release_files.py release-text` turns the relative links into full links at the tag for the release page.
-- **Files:** `ci/release-files.toml` is the one list. `scripts/release_files.py assemble` stops the workflow before a draft exists if a listed file, the notes or a test result is missing, and writes `SHA256SUMS`. A test result is written only from a log of `scripts/test_matrix.py` with a passed group and no failed one. `scripts/license_list.py` writes the licence list.
+- **Files:** `ci/release-files.toml` is the one list. `scripts/release_files.py assemble` stops the workflow before a draft exists if a listed file, the notes or a test result is missing, and writes `SHA256SUMS`. A test result is written only from a log of `scripts/test_matrix.py` in which no group failed and every group of `ci/test-matrix.toml` for that runner passed; a skipped group stops it. `scripts/license_list.py` writes the licence list.
 - **A tag is never moved or used twice.** A repair after the tag is the next patch version.
 
 **Development dependencies for releases:** `git-cliff` (changelog generation), `cargo-release` (version management).

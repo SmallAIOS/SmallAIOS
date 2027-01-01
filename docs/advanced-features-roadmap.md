@@ -174,6 +174,25 @@ Not roadmapped here (independent cadence): `llm-api-translation-v1`,
 `onnx-full-coverage-roadmap-v1`, `codeql-quality-cleanup-v1`,
 `project-usage-telemetry-v1`.
 
+### Gaps known at v0.3.0 without a plan of their own
+
+Found while v0.3.0 was prepared (gap table in the design of `release-v0-3-0-readiness-v1`; the last
+column names its rows). None of these changes has been written yet, and none has a date.
+
+| Change to write | Purpose | Gaps |
+|---|---|---|
+| `spin-models-repair-v1` | Repair five SPIN models, first `scheduler_fairness`, whose cycle may be a real way to starve a task | A4 |
+| `x86-64-boot-repair-v1` | 32-bit entry and a boot test in CI; then the x86-64 kernel can be a release file again | B6 |
+| `container-access-control-v1` | Login and TLS for the HTTP service, or a tested proxy set-up; no chat text in debug output | B7, B13 |
+| `quic-real-crypto-v1` | Real key schedule, encryption and random IDs, or remove QUIC | C4, C5 |
+| `kernel-role-enforcement-v1` | Connect roles and system calls before any kernel runs tasks | D1 |
+| `peripheral-mmio-v1` | Real register access for eleven drivers, starting with one that a board needs | D2 |
+| `squashfs-zstd-full-v1` | Read ordinary zstd images; test with `mksquashfs` | D3 |
+| `driver-truth-and-wiring-v1` | Per driver: connect it, or drop it and its spec. First: xHCI returns "unsupported"; then the CAN routing file | B8, B11, D4, D5 |
+| `spec-truth-cleanup-v1` | Compare the main specs with the code; keep or remove each claim | A16, D6 |
+| Branch `fix/ci-small-checks` | Measure the Jetson and Orin kernels; give the speculation smoke test, Kani and mutation jobs a real result; remove the last hints to `make` | A7, A8, A9, B4 |
+| Branch `fix/miri-kernel-time` | Let the Miri run of `kernel` finish inside its two-hour limit with the code of #295; a run by hand on that branch did not | A14 |
+
 ## Dependency Graph
 
 ASCII below, redrawn on 2026-12-30. Read top to bottom as order, not as dates.

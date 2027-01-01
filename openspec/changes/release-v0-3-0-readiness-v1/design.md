@@ -44,7 +44,7 @@ Treatments:
 | A11 | `CLAUDE.md` "Known gap" | Nine mandatory jobs, `cargo-deny` and coverage among them, are not required on `develop`. `main` requires "Semver PR Title Check", `develop` does not. **Checked through the GitHub API** | A merge with a known vulnerability is possible | **FIX** 1.9 and 1.10 |
 | A12 | "Unit Tests (arch-apple)" | Cancelled in 5 of 14 recent runs, each after about 15 minutes with no machine assigned. Our code never started. **Checked** | Would block merges by chance once A10 is done | **FIX** 1.8: own job, not mandatory; needed for a release |
 | A13 | Pre-commit hook: "WARNING: Known vulnerabilities in dependencies" | **False alarm.** `cargo-audit` 0.21.2 cannot read entries with CVSS 4.0 and stops before it looks at anything. The hook reports every error as a vulnerability. `cargo deny check advisories` finds none; GitHub lists none. `serde` 1.0.229 is withdrawn by its authors ("yanked"). **Checked** | People learn to ignore the warning | **FIX** 1.7 (the message), 3.1 |
-| A14 | "Miri UB Detection (kernel)", weekly | Cancelled at the two-hour limit on 2026-12-28; the weekly run is red. **Checked** | A red run hides the next real error | **LATER**, normal fix branch `fix/miri-kernel-time` |
+| A14 | "Miri UB Detection (kernel)", weekly | Cancelled at the two-hour limit in a run started by hand on `change/orin-boot-screen` on 2026-12-28 (`52345267008`). The weekly run of that day on `develop`, without that code, passed for `kernel` in 25 minutes and was red because its macOS job was cancelled (`52322326795`). No weekly run since #295. **Checked** | A red run hides the next real error | **LATER**, normal fix branch `fix/miri-kernel-time` |
 | A15 | `formal-verification` spec, Lean proofs | No CI job, and `CapabilityNonForgery.lean:144` contains `sorry`. **Checked** | A proof with a hole is called a proof | **SAY** in the notes; **LATER** `formal-proving-and-redteam-v1`, phase 1 |
 | A16 | `coverage-ci-gates` spec, patch coverage | `codecov.yml:21` has `informational: true`. **Checked** | Low | **LATER** `spec-truth-cleanup-v1` |
 | A17 | "API Semver Check", `ci.yml:1614` | The title of the pull request is pasted into the shell script, so its text can run as a command. The step does not start today; repairing A2 starts it. The title check at `ci.yml:1188` does it safely. **Checked** | A stranger could run commands in the job. Limited: its token can only read | **FIX** 1.3, in the same commit as A2 |
@@ -115,6 +115,49 @@ The README on this branch calls all of these "library only", so nothing more is 
 | E7 | Orin image | No release job builds it. **Checked** | The main feature of v0.3.0 is not in the release | **FIX** package 5 |
 | E8 | Signatures | None. **Checked** | Downloads cannot be tied to us | **SAY**: checksums only; signatures: P 4.11 |
 | E9 | Pinned CI actions | By tag, not by commit | A changed action could alter a release | **LATER**, P 4.11 |
+
+### State of each row, 2026-12-31
+
+Read on the branch `release/0.3.0`, which holds `develop` up to #309. "CI" is run `53063140643` on `develop` (`10f6a0d`). **Open** rows keep task 7.1 open. "Roadmap" is the section "Gaps known at v0.3.0 without a plan of their own" of `docs/advanced-features-roadmap.md`. "Notes" is `docs/releases/v0.3.0.md`.
+
+| Row | Treatment | State |
+|---|---|---|
+| A1, A2, A17 | FIX | Done: #305 (1.2, 1.3) |
+| A3 | FIX | Done: #305; the CI job shows the boot log and passes (1.4) |
+| A4 | FIX, LATER | Done: #305; the CI job names 2 verified and 5 known failing models (1.5). Models: roadmap |
+| A5, A6 | FIX | Done: #305 (1.6) |
+| A7, A9 | FIX, LATER | Done: #305 (1.7). Rest: roadmap |
+| A8 | LATER | Roadmap |
+| A10, A12 | FIX | **Open**: the jobs are rewritten (#305); the trial pull request with a failing job and a run with a cancelled macOS job are missing (1.8) |
+| A11 | FIX | **Open**: the script and the advice are done (1.9); `Change Gates` is a required check on neither branch (1.10, owner) |
+| A13 | FIX | Done: #305 (1.7) and #304 (3.1) |
+| A14, A16 | LATER | Roadmap |
+| A15 | SAY, LATER | Notes and README; `formal-proving-and-redteam-v1` |
+| B1 | FIX | Done: #302 (1.1) |
+| B2, B3, B5, B10 | FIX | Done: #306 (2.1, 2.2, 2.4, 2.6) |
+| B4 | FIX, LATER | Done: #306 (2.3). Hints: roadmap |
+| B6 | SAY, DROP, LATER | Notes and README; not in `ci/release-files.toml`; roadmap. **Open**: a rehearsal that no longer lists the file (5.2) |
+| B7, B8, B12 | SAY, LATER | Notes and README. B7, B8: roadmap |
+| B9 | SAY | Notes and README; the tables are corrected in #309. #309 is merged as `86ffb11` |
+| B11 | SAY, LATER | Log line in #306 (2.7), notes; roadmap |
+| B13 | LATER | Roadmap |
+| C1, C2, C3, C4, C12, C13, C14 | FIX | Each refuses and has a refusal test on this branch. #309 is merged as `86ffb11` |
+| C5 | LATER | Roadmap; QUIC refuses |
+| C6 | SAY, LATER | Notes; "SmallAIOS-verified" is gone from `docs/boot-security-matrix.md`; P 4.8 and `boot-root-of-trust-v1`. #309 is merged as `86ffb11` |
+| C7, C8 | SAY | Repaired in #309, so the notes name what remains. #309 is merged as `86ffb11` |
+| C9, C10, C15 | SAY | Notes and README; P 6.8, 5.3, 6.2 |
+| C11 | P | The spec is changed; nothing to do here |
+| D1, D2, D3, D4 | SAY, LATER | Notes and the README's words "library only"; roadmap |
+| D5, D6 | LATER | Roadmap |
+| E1 | FIX | Done: notes (4.1) and changelog (4.4, 7.2) are on this branch |
+| E2, E5 | FIX | **Open**: the runbook is rewritten (#307); steps 4, 7, 8 and 10 are not walked yet (4.5) |
+| E3, E4 | FIX | **Open**: written (#307); a rehearsal on GitHub is missing (4.2, 4.3) |
+| E6 | FIX | **Open**: the `github-pages` environment still allows only `develop` (4.6, owner) |
+| E7 | FIX | **Open**: archive and guide are done (#308; 5.1, 5.3); the trial with a rehearsal archive and the boot by the owner are missing (5.4, 5.6) |
+| E8 | SAY | Notes and README; P 4.11 |
+| E9 | LATER | P 4.11 |
+
+Found while the notes were checked, not in the table above: the Go program in `kubelet/` reports made-up health, status and resources, and the kernel feature `fs-block-virtio` does not build. Both are in the notes; no change is planned for them yet.
 
 ## Decisions
 

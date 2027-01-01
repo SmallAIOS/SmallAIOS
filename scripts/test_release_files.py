@@ -7,6 +7,7 @@
 import hashlib
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,13 +22,13 @@ notes = "docs/releases/v{version}.md"
 
 [[kernel]]
 name = "kernel-a"
-target = "a-unknown-none"
+target = "aarch64-unknown-none"
 package = "pkg-a"
 rustflags = "-D warnings"
 
 [[kernel]]
 name = "kernel-b"
-target = "b-unknown-none"
+target = "riscv64gc-unknown-none-elf"
 package = "pkg-b"
 rustflags = "-D warnings -C link-arg=-Tb.ld"
 
@@ -46,6 +47,39 @@ name = "test-result-linux.txt"
 [[test_result]]
 name = "test-result-macos.txt"
 """
+MATRIX = """\
+[[group]]
+name = "default"
+crates = ["a"]
+
+[[group]]
+name = "arch-pc"
+crates = ["b"]
+host_arch = "x86_64"
+
+[[group]]
+name = "by-hand"
+crates = ["c"]
+ci = false
+
+[[group]]
+name = "conformance"
+crates = ["c"]
+ci = false
+test_targets = ["t"]
+
+[[group]]
+name = "arch-apple"
+crates = ["d"]
+runner = "macos-latest"
+"""
+DEFAULT_OK = "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
+REST_OK = (
+    "[test-matrix] group 'arch-pc': OK — 5 tests executed (floor 4)\n"
+    "[test-matrix] group 'conformance': OK — 170 tests executed (floor 170)\n"
+)
+APPLE_SKIPPED = "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macos-latest)\n"
+APPLE_OK = "[test-matrix] group 'arch-apple': OK — 8 tests executed (floor 8)\n"
 ARCHIVE = """
 [[archive]]
 name = "board-v{version}.zip"
@@ -56,7 +90,14 @@ bin = "kernel-uefi"
 features = "board,gpu"
 rustflags = "-D warnings"
 """
-FILES = {"kernel-a": b"\x7fELF a", "kernel-b": b"\x7fELF b", "LICENSES.md": b"# Licences\n"}
+
+
+def elf(machine):
+    """The header of a 64-bit ELF file; the rest is zero."""
+    return b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HH", 2, machine) + bytes(44)
+
+
+FILES = {"kernel-a": elf(183), "kernel-b": elf(243), "LICENSES.md": b"# Licences\n"}
 RESULTS = ("test-result-linux.txt", "test-result-macos.txt")
 
 
@@ -71,8 +112,13 @@ class ReleaseFilesTests(unittest.TestCase):
         (self.root / "docs/releases").mkdir(parents=True)
         self.list = self.root / "ci/release-files.toml"
         self.list.write_text(LIST, encoding="utf-8")
+        self.matrix = self.root / "ci/test-matrix.toml"
+        self.matrix.write_text(MATRIX, encoding="utf-8")
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text('[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8")
+        self.changelog = self.root / "CHANGELOG.md"
+        self.changelog.write_text("# Changelog\n\n## [0.3.0] - 2027-01-02\n\n- A line\n\n"
+                                  "## [0.2.1] - 2026-04-11\n", encoding="utf-8")
         self.notes = self.root / "docs/releases/v0.3.0.md"
         self.notes.write_text("# Demo v0.3.0\n\nIt works.\n", encoding="utf-8")
         for name, content in FILES.items():
@@ -150,6 +196,17 @@ class ReleaseFilesTests(unittest.TestCase):
         self.put("kernel-a", b"")
         self.assert_stops("the release file is empty: kernel-a")
 
+    def test_kernel_that_is_no_elf_file_stops(self):
+        for content in (b"not a kernel\n" * 20, elf(183)[:20], b"\x7fELF\x01\x01" + elf(183)[6:]):
+            self.put("kernel-a", content)
+            self.assert_stops("the release file is no 64-bit ELF file: kernel-a")
+
+    def test_swapped_kernels_stop(self):
+        self.put("kernel-a", FILES["kernel-b"])
+        self.put("kernel-b", FILES["kernel-a"])
+        self.assert_stops("kernel-a is for ELF machine 243, but aarch64-unknown-none is 183")
+        self.assert_stops("kernel-b is for ELF machine 183, but riscv64gc-unknown-none-elf is 243")
+
     def test_missing_notes_stop(self):
         self.notes.unlink()
         self.assert_stops("the release notes are missing: docs/releases/v0.3.0.md")
@@ -172,6 +229,28 @@ class ReleaseFilesTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assert_stops('is still a draft: "to be confirmed" in 1 line(s): 5')
+
+    def test_missing_changelog_stops(self):
+        self.changelog.unlink()
+        self.assert_stops("CHANGELOG.md is missing")
+
+    def test_changelog_without_the_section_stops(self):
+        self.changelog.write_text("## [0.3.0-rc1] - 2027-01-01\n## [0.2.1] - 2026-04-11\n",
+                                  encoding="utf-8")
+        self.assert_stops('must have one section "## [0.3.0]"; it has 0')
+        result = self.run_script("notes", "--version", "0.3.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('must have one section "## [0.3.0]"', result.stdout)
+
+    def test_changelog_with_the_section_twice_stops(self):
+        self.changelog.write_text("## [0.3.0] - 2027-01-01\n## [0.3.0] - 2027-01-02\n",
+                                  encoding="utf-8")
+        self.assert_stops("it has 2")
+
+    def test_changelog_section_without_a_date_stops(self):
+        for heading in ("## [0.3.0]", "## [0.3.0] - soon", "## [0.3.0] - 2027-01-02 or later"):
+            self.changelog.write_text(heading + "\n", encoding="utf-8")
+            self.assert_stops("the heading must be")
 
     def test_missing_test_result_stops(self):
         (self.artifacts / "test-result-macos.txt" / "test-result-macos.txt").unlink()
@@ -222,6 +301,7 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertNotIn("kernel-c", (self.out / "SHA256SUMS").read_text(encoding="utf-8"))
 
     def test_prerelease_version(self):
+        self.changelog.write_text("## [0.3.0-rc1] - 2027-01-01\n", encoding="utf-8")
         self.manifest.write_text('[workspace.package]\nversion = "0.3.0-rc1"\n', encoding="utf-8")
         (self.root / "docs/releases/v0.3.0-rc1.md").write_text("# Demo v0.3.0-rc1\n", "utf-8")
         result = self.assemble(version="0.3.0-rc1")
@@ -245,9 +325,9 @@ class ReleaseFilesTests(unittest.TestCase):
         result = self.run_script("matrix")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"include": [
-            {"name": "kernel-a", "target": "a-unknown-none", "package": "pkg-a",
+            {"name": "kernel-a", "target": "aarch64-unknown-none", "package": "pkg-a",
              "rustflags": "-D warnings"},
-            {"name": "kernel-b", "target": "b-unknown-none", "package": "pkg-b",
+            {"name": "kernel-b", "target": "riscv64gc-unknown-none-elf", "package": "pkg-b",
              "rustflags": "-D warnings -C link-arg=-Tb.ld"},
         ]})
 
@@ -281,8 +361,12 @@ class ReleaseFilesTests(unittest.TestCase):
                              "do not list it")
 
     def test_kernel_without_target_is_rejected(self):
-        self.assert_bad_list(LIST.replace('target = "a-unknown-none"\n', ""),
+        self.assert_bad_list(LIST.replace('target = "aarch64-unknown-none"\n', ""),
                              "has no `target`")
+
+    def test_kernel_for_an_unknown_machine_is_rejected(self):
+        self.assert_bad_list(LIST.replace('"aarch64-unknown-none"', '"mips-unknown-none"'),
+                             "no ELF machine number is known for the target mips-unknown-none")
 
     def with_archive(self):
         self.list.write_text(LIST + ARCHIVE, encoding="utf-8")
@@ -318,16 +402,15 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assert_bad_list(LIST.split("[[test_result]]")[0], "names no test result")
 
     def test_write_test_result_is_accepted_by_the_check(self):
-        log = self.root / "run.log"
-        log.write_text(
-            "running 3 tests\n"
-            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n",
-            encoding="utf-8",
-        )
-        for name in RESULTS:
+        logs = {"linux": "running 3 tests\n" + DEFAULT_OK + REST_OK + APPLE_SKIPPED,
+                "macos": APPLE_OK}
+        for name, (runner, text) in zip(RESULTS, logs.items()):
             (self.artifacts / name / name).unlink()
+            log = self.root / "run.log"
+            log.write_text(text, encoding="utf-8")
             result = self.run_script("test-result", "--name", name, "--commit", COMMIT,
-                                     "--log", str(log), "--out", str(self.artifacts / name))
+                                     "--log", str(log), "--runner", runner,
+                                     "--out", str(self.artifacts / name))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         text = (self.artifacts / RESULTS[0] / RESULTS[0]).read_text(encoding="utf-8")
         self.assertIn("7320 tests executed", text)
@@ -337,15 +420,17 @@ class ReleaseFilesTests(unittest.TestCase):
         log = self.root / "run.log"
         log.write_text("nothing ran\n", encoding="utf-8")
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--log", str(log), "--out", str(self.root))
+                                 "--log", str(log), "--runner", "linux",
+                                 "--out", str(self.root))
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.root / "r.txt").exists())
 
-    def write_result(self, log_text):
+    def write_result(self, log_text, runner="linux"):
         log = self.root / "run.log"
         log.write_text(log_text, encoding="utf-8")
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--log", str(log), "--out", str(self.root))
+                                 "--log", str(log), "--runner", runner,
+                                 "--out", str(self.root))
         return result, (self.root / "r.txt")
 
     def test_write_test_result_refuses_a_log_with_a_failed_group(self):
@@ -378,18 +463,44 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(target.exists())
 
-    def test_write_test_result_accepts_skipped_groups_beside_passed_ones(self):
-        result, target = self.write_result(
-            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
-            "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macOS)\n"
-        )
+    def test_write_test_result_accepts_a_skipped_macos_group_on_linux(self):
+        result, target = self.write_result(DEFAULT_OK + REST_OK + APPLE_SKIPPED)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("groups passed: 1", target.read_text(encoding="utf-8"))
+        self.assertIn("groups passed: 3", target.read_text(encoding="utf-8"))
+
+    def test_write_test_result_refuses_a_skipped_group_of_its_runner(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'default': SKIPPED on this host (needs host_arch aarch64)\n"
+            + REST_OK
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: default;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_group_that_is_not_in_the_log(self):
+        result, target = self.write_result(DEFAULT_OK)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: arch-pc, conformance;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_on_macos_needs_the_macos_group(self):
+        result, target = self.write_result(DEFAULT_OK + REST_OK + APPLE_SKIPPED, "macos")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: arch-apple;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_matrix_without_a_group_for_the_runner(self):
+        self.matrix.write_text(MATRIX.split('[[group]]\nname = "arch-apple"')[0], encoding="utf-8")
+        result, target = self.write_result(DEFAULT_OK, "macos")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("has 0 group(s) for macos", result.stdout)
+        self.assertFalse(target.exists())
 
     def test_write_test_result_needs_a_log(self):
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--out", str(self.root))
+                                 "--runner", "linux", "--out", str(self.root))
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("required: --log", result.stderr)
         self.assertFalse((self.root / "r.txt").exists())
 
     def test_draft_mark_split_over_two_lines_stops(self):
@@ -432,7 +543,6 @@ class ReleaseFilesTests(unittest.TestCase):
 
     def test_release_text_has_full_links_at_the_tag(self):
         (self.root / "docs/guide.md").write_text("# Guide\n", encoding="utf-8")
-        (self.root / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
         self.notes.write_text(
             "# Demo v0.3.0\n\n"
             "Read the [guide](../guide.md#safety), the [list](../../CHANGELOG.md \"all\"),\n"

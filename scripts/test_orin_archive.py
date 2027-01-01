@@ -132,6 +132,20 @@ class OrinArchiveTests(unittest.TestCase):
         shutil.rmtree(self.out)
         self.assertEqual(self.good_archive().read_bytes(), first)
 
+    def test_another_commit_changes_the_archive_but_not_the_kernel(self):
+        # Step 7 of docs/release-runbook.md compares the kernel of the draft
+        # with the one of the rehearsal. The commits differ, so the zips do.
+        packed = []
+        for commit in ("1" * 40, "2" * 40):
+            out = self.work / commit
+            result = self.run_script("build", "--version", "0.3.0", "--out", str(out),
+                                     "--efi", str(self.kernel), "--commit", commit)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with zipfile.ZipFile(out / NAME) as archive:
+                packed.append(((out / NAME).read_bytes(), archive.read("EFI/BOOT/BOOTAA64.EFI")))
+        self.assertNotEqual(packed[0][0], packed[1][0])
+        self.assertEqual(packed[0][1], packed[1][1])
+
     def test_the_readme_names_files_that_exist(self):
         text = orin_archive.readme_text("0.3.0", "c" * 40, "0" * 64, 1, "SmallAIOS/SmallAIOS")
         for path in re.findall(r"`(scripts/[^`]+)`", text) + [orin_archive.GUIDE]:

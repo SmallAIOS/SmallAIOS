@@ -12,14 +12,15 @@ Spec: release-process. The list is `ci/release-files.toml`.
         Print the container image and its platforms as JSON.
 
     release_files.py test-result --name NAME --commit SHA --log FILE
+            --runner linux|macos
         Read the log of `scripts/test_matrix.py` and write a test result
-        file, but only if the log shows at least one group that passed and
-        no group that failed.
+        file, but only if no group failed and every group passed that
+        `ci/test-matrix.toml` has for this runner. A skipped group stops it.
 
     release_files.py notes --version V
         Check on your own machine, before a rehearsal, that Cargo.toml has
-        version V and that the notes for V exist, are no draft and have no
-        link that leads nowhere.
+        version V, that CHANGELOG.md has one dated section for V, and that the
+        notes for V exist, are no draft and have no link that leads nowhere.
 
     release_files.py release-text --version V --repository OWNER/NAME --out FILE
         Write the notes as the text of the release page: a link to a file of
@@ -33,8 +34,8 @@ Spec: release-process. The list is `ci/release-files.toml`.
         older than the releases published so far.
 
     release_files.py assemble --version V --commit SHA --artifacts DIR --out DIR
-        Check the version, the notes, every listed file and every test
-        result. Only if all are there: copy the files to DIR and write
+        Check the version, the changelog, the notes, every listed file and every
+        test result. A kernel must be an ELF file for its target. Only if all are there: copy the files to DIR and write
         SHA256SUMS. Any problem is printed with the name of what is missing,
         and the exit code is 1.
 
@@ -51,12 +52,18 @@ import json
 import pathlib
 import re
 import shutil
+import struct
 import sys
 import tomllib
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_matrix  # noqa: E402  (same folder)
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_LIST = "ci/release-files.toml"
+TEST_MATRIX = "ci/test-matrix.toml"
 CHECKSUM_FILE = "SHA256SUMS"
+CHANGELOG = "CHANGELOG.md"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -73,6 +80,9 @@ SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 FENCE = re.compile(r"^\s*(```|~~~)")
 TEST_LINE = "[test-matrix]"
 KERNEL_KEYS = ("name", "target", "package", "rustflags")
+# The machine number in the ELF header (e_machine) for the first part of a
+# kernel's target.
+ELF_MACHINES = {"aarch64": 183, "riscv64gc": 243, "x86_64": 62}
 # An archive is made by a script of its own from one kernel build. Its name
 # has the version in it.
 ARCHIVE_KEYS = ("name", "script", "target", "package", "bin", "features", "rustflags")
@@ -98,6 +108,10 @@ def load_list(path):
         for key in KERNEL_KEYS:
             if not kernel.get(key):
                 problems.append(f"a [[kernel]] entry has no `{key}`: {kernel}")
+        target = kernel.get("target")
+        if target and target.split("-")[0] not in ELF_MACHINES:
+            problems.append(f"no ELF machine number is known for the target {target}; "
+                            "add it to ELF_MACHINES in scripts/release_files.py")
     for archive in archives:
         for key in ARCHIVE_KEYS:
             if not archive.get(key):
@@ -276,8 +290,28 @@ def check_test_result(path, name, commit):
     return problems
 
 
+def check_changelog(root, version):
+    """Return the problems of the changelog's section for this version.
+
+    Only the form of the date is checked. That it is the day of the tag is a
+    step of docs/release-runbook.md, because a rehearsal comes before that day.
+    """
+    path = root / CHANGELOG
+    if not path.is_file():
+        return [f"{CHANGELOG} is missing"]
+    start = f"## [{version}]"
+    headings = [line.rstrip() for line in path.read_text(encoding="utf-8").splitlines()
+                if line.startswith(start)]
+    if len(headings) != 1:
+        return [f"{CHANGELOG} must have one section \"{start}\"; it has {len(headings)}"]
+    if not re.fullmatch(r" - [0-9]{4}-[0-9]{2}-[0-9]{2}", headings[0][len(start):]):
+        return [f"{CHANGELOG}: the heading must be \"{start} - YYYY-MM-DD\"; "
+                f"it is: {headings[0]!r}"]
+    return []
+
+
 def check_version_and_notes(root, release_list, version):
-    """Return the problems of the version, the manifest and the notes."""
+    """Return the problems of the version, the manifest, the changelog and the notes."""
     if not VERSION.match(version):
         return [f"not a version like 0.3.0 or 0.3.0-rc1: {version!r}"]
     problems = []
@@ -286,6 +320,7 @@ def check_version_and_notes(root, release_list, version):
         problems.append(
             f"the version to release is {version}, but Cargo.toml says {in_manifest}"
         )
+    problems.extend(check_changelog(root, version))
     problems.extend(check_notes(root, release_list, version))
     return problems
 
@@ -300,7 +335,7 @@ def notes(args):
             print(f"  - {problem}")
         return 1
     print(
-        f"release-files: Cargo.toml has {args.version}, and "
+        f"release-files: Cargo.toml and {CHANGELOG} have {args.version}, and "
         f"{release_list['notes'].format(version=args.version)} is there and no draft"
     )
     return 0
@@ -383,6 +418,21 @@ def print_image_tags(args):
     return 0
 
 
+def check_kernel(path, name, target):
+    """Return the problems of a kernel file: it must be ELF for its target."""
+    with open(path, "rb") as handle:
+        header = handle.read(64)
+    # 64-bit, little-endian; all targets of the list are.
+    if len(header) < 64 or header[:6] != b"\x7fELF\x02\x01":
+        return [f"the release file is no 64-bit ELF file: {name}"]
+    machine = struct.unpack_from("<H", header, 18)[0]
+    expected = ELF_MACHINES[target.split("-")[0]]
+    if machine != expected:
+        return [f"the release file {name} is for ELF machine {machine}, "
+                f"but {target} is {expected}"]
+    return []
+
+
 def assemble(args):
     root = pathlib.Path(args.root).resolve()
     artifacts = pathlib.Path(args.artifacts)
@@ -393,12 +443,15 @@ def assemble(args):
         problems.append(f"not a full commit id: {args.commit!r}")
 
     names = release_file_names(release_list, args.version)
+    targets = {kernel["name"]: kernel["target"] for kernel in release_list["kernels"]}
     for name in names:
         source = artifacts / name / name
         if not source.is_file():
             problems.append(f"the release file is missing: {name}")
         elif source.stat().st_size == 0:
             problems.append(f"the release file is empty: {name}")
+        elif name in targets:
+            problems.extend(check_kernel(source, name, targets[name]))
     for entry in release_list["test_results"]:
         name = entry["name"]
         problems.extend(check_test_result(artifacts / name / name, name, args.commit))
@@ -438,6 +491,21 @@ def assemble(args):
     return 0
 
 
+def expected_groups(root, runner):
+    """The test groups that a release needs from this runner.
+
+    The same choice as `test_matrix.py --run-all`, but without a look at the
+    machine: a group with a wrong `host_arch` is then missed and not skipped.
+    Each group that is not for macOS belongs to the Linux job.
+    """
+    groups, _ = test_matrix.load_matrix(root / TEST_MATRIX)
+    return sorted(
+        name for name, group in groups.items()
+        if (group.get("ci", True) or group.get("test_targets"))
+        and test_matrix.on_runner(group, ["macos"]) == (runner == "macos")
+    )
+
+
 def write_test_result(args):
     if not FILE_NAME.match(args.name):
         print(f"release-files: not a plain file name: {args.name!r}")
@@ -449,7 +517,12 @@ def write_test_result(args):
     # ends with one line: "OK — n tests executed", "FAIL ..." or "SKIPPED ...".
     log = pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")
     summary = [line for line in log.splitlines() if line.startswith(TEST_LINE)]
-    passed = [line for line in summary if re.search(r": OK — [1-9][0-9]* tests executed", line)]
+    passed = {
+        match.group(1) for match in
+        (re.match(r"\[test-matrix\] group '([^']+)': OK — [1-9][0-9]* tests executed", line)
+         for line in summary)
+        if match
+    }
     failed = [line for line in summary if "FAIL" in line]
     if failed:
         print(f"release-files: {args.log} shows {len(failed)} failed line(s); no result written:")
@@ -460,6 +533,14 @@ def write_test_result(args):
         print(
             f"release-files: {args.log} shows no test group that passed "
             f"({len(summary)} line(s) of the test matrix); no result written"
+        )
+        return 1
+    expected = expected_groups(pathlib.Path(args.root).resolve(), args.runner)
+    missed = [name for name in expected if name not in passed]
+    if missed or not expected:
+        print(
+            f"release-files: {TEST_MATRIX} has {len(expected)} group(s) for {args.runner}, and "
+            f"{args.log} shows no pass of: {', '.join(missed) or '(no group)'}; no result written"
         )
         return 1
     lines = [f"commit: {args.commit}\n", "result: passed\n", f"groups passed: {len(passed)}\n", "\n"]
@@ -483,6 +564,7 @@ def main(argv=None):
     result.add_argument("--name", required=True)
     result.add_argument("--commit", required=True)
     result.add_argument("--log", required=True)
+    result.add_argument("--runner", required=True, choices=("linux", "macos"))
     result.add_argument("--out", default=".")
     only_notes = commands.add_parser("notes")
     only_notes.add_argument("--version", required=True)

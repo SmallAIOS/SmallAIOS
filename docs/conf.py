@@ -13,7 +13,10 @@ from sphinx.errors import ExtensionError
 project = "SmallAIOS"
 copyright = "2026, SmallAIOS Contributors"
 author = "SmallAIOS Contributors"
-release = "0.1.0"
+# The version of the workspace, so that `just release` also sets it here.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Cargo.toml"),
+          encoding="utf-8") as _manifest:
+    release = re.search(r'^version = "([^"]+)"', _manifest.read(), re.MULTILINE).group(1)
 
 extensions = [
     "sphinx_needs",

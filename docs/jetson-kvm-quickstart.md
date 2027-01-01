@@ -87,7 +87,7 @@ Cold-cache build on M-series Mac ≈ 2 min; incremental ≈ 5–30 s. The Orin-s
 ```
 
 ========================================
-  SmallAIOS 0.1.0
+  SmallAIOS 0.3.0
   Platform: AArch64 (QEMU virt)
 ========================================
 
@@ -118,7 +118,7 @@ recipe) wraps these assertions and exits non-zero if either is missing.
 ### Timer interrupt and heartbeat
 
 After memory detection the kernel brings up the GICv3 and a 1000 Hz timer
-interrupt, then idles and prints one line a second:
+interrupt, then idles and prints one line a second (this output is from a build of 0.2.1):
 
 ```
 [boot] Entered at EL1

@@ -52,6 +52,13 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(job, assemble.split("needs: [")[1].split("]")[0])
         self.assertIn("release_files.py assemble", assemble)
 
+    def test_each_test_result_names_its_runner(self):
+        text = re.sub(r"\s+", " ", self.text)
+        for runner in ("linux", "macos"):
+            self.assertIn(f'--name test-result-{runner}.txt --commit "$GITHUB_SHA" '
+                          f"--log test-run.log --runner {runner}", text)
+        self.assertEqual(text.count("release_files.py test-result"), 2)
+
     def test_the_orin_archive_is_checked_before_the_draft(self):
         build = self.job("orin-archive")
         self.assertIn("python3 scripts/orin_archive.py build --version \"$VERSION\"", build)
