@@ -42,7 +42,10 @@ target = "aarch64-unknown-uefi"
 package = "smallaios-arch-aarch64"
 bin = "smallaios-uefi"
 features = "tegra234,boot-screen,orin-gpu,llm"
-rustflags = "-D warnings"
+# /Brepro: the linker writes a hash of the program where it would write the
+# time. The same source then gives the same file, so the SHA-256 of the kernel
+# shows whether a release holds the kernel that was booted on the board.
+rustflags = "-D warnings -C link-arg=/Brepro"
 config = ["profile.release.package.smallaios-onnx-rt.opt-level=3"]
 
 # The container image is not a release file: it goes to the registry when the

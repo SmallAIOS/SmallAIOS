@@ -128,7 +128,7 @@ Read on the branch `release/0.3.0`, which holds `develop` up to #309. "CI" is ru
 | A5, A6 | FIX | Done: #305 (1.6) |
 | A7, A9 | FIX, LATER | Done: #305 (1.7). Rest: roadmap |
 | A8 | LATER | Roadmap |
-| A10, A12 | FIX | **Open**: the jobs are rewritten (#305); the trial pull request with a failing job and a run with a cancelled macOS job are missing (1.8) |
+| A10, A12 | FIX | **Open**: the jobs are rewritten (#305); the trial pull request #311 turned the gate red; a run with a cancelled macOS job is missing (1.8) |
 | A11 | FIX | **Open**: the script and the advice are done (1.9); `Change Gates` is a required check on neither branch (1.10, owner) |
 | A13 | FIX | Done: #305 (1.7) and #304 (3.1) |
 | A14, A16 | LATER | Roadmap |
@@ -136,7 +136,7 @@ Read on the branch `release/0.3.0`, which holds `develop` up to #309. "CI" is ru
 | B1 | FIX | Done: #302 (1.1) |
 | B2, B3, B5, B10 | FIX | Done: #306 (2.1, 2.2, 2.4, 2.6) |
 | B4 | FIX, LATER | Done: #306 (2.3). Hints: roadmap |
-| B6 | SAY, DROP, LATER | Notes and README; not in `ci/release-files.toml`; roadmap. **Open**: a rehearsal that no longer lists the file (5.2) |
+| B6 | SAY, DROP, LATER | Notes and README; not in `ci/release-files.toml`; roadmap. the rehearsal of 2027-01-01 does not list the file (5.2) |
 | B7, B8, B12 | SAY, LATER | Notes and README. B7, B8: roadmap |
 | B9 | SAY | Notes and README; the tables are corrected in #309. #309 is merged as `86ffb11` |
 | B11 | SAY, LATER | Log line in #306 (2.7), notes; roadmap |
@@ -151,7 +151,7 @@ Read on the branch `release/0.3.0`, which holds `develop` up to #309. "CI" is ru
 | D5, D6 | LATER | Roadmap |
 | E1 | FIX | Done: notes (4.1) and changelog (4.4, 7.2) are on this branch |
 | E2, E5 | FIX | **Open**: the runbook is rewritten (#307); steps 4, 7, 8 and 10 are not walked yet (4.5) |
-| E3, E4 | FIX | **Open**: written (#307); a rehearsal on GitHub is missing (4.2, 4.3) |
+| E3, E4 | FIX | written (#307) and seen in four rehearsals on GitHub on 2027-01-01 (4.2, 4.3) |
 | E6 | FIX | **Open**: the `github-pages` environment still allows only `develop` (4.6, owner) |
 | E7 | FIX | **Open**: archive and guide are done (#308; 5.1, 5.3); the trial with a rehearsal archive and the boot by the owner are missing (5.4, 5.6) |
 | E8 | SAY | Notes and README; P 4.11 |
