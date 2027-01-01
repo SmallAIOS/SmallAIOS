@@ -47,6 +47,8 @@ pub enum Protocol {
     Udp,
     /// ICMP (protocol number 1).
     Icmp,
+    /// ICMPv6 (protocol number 58).
+    Icmpv6,
 }
 
 // ---------------------------------------------------------------------------
@@ -75,13 +77,15 @@ pub struct FirewallRule {
 }
 
 impl FirewallRule {
-    /// Check whether this rule matches the given packet metadata.
+    /// Check whether this rule matches the given packet metadata. The
+    /// addresses are `None` for an IPv6 packet, which no rule that names an
+    /// IPv4 address matches.
     fn matches(
         &self,
         direction: FirewallDirection,
         protocol: Protocol,
-        src_addr: [u8; 4],
-        dst_addr: [u8; 4],
+        src_addr: Option<[u8; 4]>,
+        dst_addr: Option<[u8; 4]>,
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> bool {
@@ -96,17 +100,13 @@ impl FirewallRule {
         }
 
         // Source address (if the rule specifies one).
-        if let Some(rule_src) = self.src_addr {
-            if rule_src != src_addr {
-                return false;
-            }
+        if self.src_addr.is_some() && self.src_addr != src_addr {
+            return false;
         }
 
         // Destination address (if the rule specifies one).
-        if let Some(rule_dst) = self.dst_addr {
-            if rule_dst != dst_addr {
-                return false;
-            }
+        if self.dst_addr.is_some() && self.dst_addr != dst_addr {
+            return false;
         }
 
         // Source port (if the rule specifies one).
@@ -201,10 +201,36 @@ impl Firewall {
         src_port: Option<u16>,
         dst_port: Option<u16>,
     ) -> FirewallAction {
+        self.first_match(|rule| {
+            rule.matches(
+                direction,
+                protocol,
+                Some(src_addr),
+                Some(dst_addr),
+                src_port,
+                dst_port,
+            )
+        })
+    }
+
+    /// Evaluate an IPv6 packet against the rule set. Rules hold IPv4 addresses
+    /// only: one that names an address never matches here, so it can neither
+    /// admit nor drop IPv6 traffic by accident.
+    pub fn evaluate_ipv6(
+        &self,
+        direction: FirewallDirection,
+        protocol: Protocol,
+        src_port: Option<u16>,
+        dst_port: Option<u16>,
+    ) -> FirewallAction {
+        self.first_match(|rule| rule.matches(direction, protocol, None, None, src_port, dst_port))
+    }
+
+    fn first_match(&self, matches: impl Fn(&FirewallRule) -> bool) -> FirewallAction {
         let mut best: Option<&FirewallRule> = None;
 
         for rule in &self.rules {
-            if rule.matches(direction, protocol, src_addr, dst_addr, src_port, dst_port) {
+            if matches(rule) {
                 match best {
                     None => best = Some(rule),
                     Some(current) if rule.priority > current.priority => {
@@ -546,5 +572,32 @@ mod tests {
     #[test]
     fn test_max_rules_constant() {
         assert_eq!(Firewall::MAX_RULES, 256);
+    }
+
+    #[test]
+    fn test_ipv6_ignores_rules_that_name_an_ipv4_address() {
+        let rule = |protocol, src_addr, dst_port| FirewallRule {
+            direction: FirewallDirection::Inbound,
+            protocol,
+            src_port: None,
+            dst_port,
+            src_addr,
+            dst_addr: None,
+            action: FirewallAction::Allow,
+            priority: 1,
+        };
+        let mut fw = Firewall::new(FirewallAction::Drop);
+        fw.add_rule(rule(Protocol::Any, Some([0, 0, 0, 0]), None))
+            .unwrap();
+        fw.add_rule(rule(Protocol::Tcp, None, Some(80))).unwrap();
+        fw.add_rule(rule(Protocol::Icmpv6, None, None)).unwrap();
+
+        let v6 =
+            |protocol, port| fw.evaluate_ipv6(FirewallDirection::Inbound, protocol, Some(1), port);
+        assert_eq!(v6(Protocol::Tcp, Some(80)), FirewallAction::Allow);
+        assert_eq!(v6(Protocol::Tcp, Some(81)), FirewallAction::Drop);
+        assert_eq!(v6(Protocol::Icmpv6, None), FirewallAction::Allow);
+        assert_eq!(v6(Protocol::Udp, Some(80)), FirewallAction::Drop);
+        assert_eq!(v6(Protocol::Icmp, None), FirewallAction::Drop);
     }
 }
