@@ -141,6 +141,16 @@ features = ["smallaios-kernel/orin-pcie", "smallaios-kernel/no-global-alloc"]
 min_tests = 810
 
 [[group]]
+# The empty ACPI entry that keeps that port on, and the sums that show who
+# still writes to memory (same change, way B). Only for a board test, so no
+# other group sees them.
+name = "orin-pcie-keep"
+crates = ["smallaios-kernel"]
+features = ["smallaios-kernel/orin-pcie-keep", "smallaios-kernel/no-global-alloc"]
+# 836 observed 2027-01-01
+min_tests = 822
+
+[[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist
 # on a macOS host.
 name = "arch-apple"

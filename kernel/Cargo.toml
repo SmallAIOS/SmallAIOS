@@ -44,6 +44,12 @@ orin-gpu = []
 # The two questions about the PCIe port of the Orin's network chip, and the
 # reader for its configuration space (OpenSpec `orin-ethernet-rtl8168-v1`).
 orin-pcie = []
+# Sums over the memory that UEFI did not leave free, to notice a device that
+# still writes there. Same change.
+orin-page-watch = []
+# The empty ACPI tables that make NVIDIA's UEFI leave its PCIe ports on. Same
+# change, design D2, way B. Only for a board test.
+orin-pcie-keep = ["orin-pcie", "orin-page-watch"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -11,9 +11,13 @@
 //! BSD-licensed UEFI (`edk2-nvidia`, r36.4.5).
 
 pub mod bpmp;
+#[cfg(feature = "orin-pcie-keep")]
+pub mod empty_acpi;
 pub mod fan;
 #[cfg(feature = "orin-gpu")]
 pub mod gpu;
+#[cfg(feature = "orin-page-watch")]
+pub mod page_watch;
 #[cfg(feature = "orin-pcie")]
 pub mod pcie;
 pub mod tach;
