@@ -266,6 +266,9 @@ pub struct Client<C> {
 struct Changes {
     /// Whether this kernel has asked for the GPU's power.
     gpu_power_asked: bool,
+    /// Whether the last answer about the state of the GPU's power domain in
+    /// this boot was "off". False while nobody has asked.
+    gpu_power_seen_off: bool,
     /// Whether the strap was sent, whatever the answer was.
     strap_sent: bool,
     /// The last rate that the power controller gave the GPU's core clock on
@@ -325,6 +328,7 @@ impl<C: Channel> Client<C> {
             #[cfg(feature = "orin-rates")]
             changes: Changes {
                 gpu_power_asked: false,
+                gpu_power_seen_off: false,
                 strap_sent: false,
                 gpc_given: 0,
             },
@@ -403,6 +407,12 @@ impl<C: Channel> Client<C> {
         if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
             self.established = false;
         }
+        // The strap goes only while the power controller says that the GPU's
+        // power is off: an answer of "on", or none, is not that.
+        #[cfg(feature = "orin-rates")]
+        if matches!(request, Request::PowerState(gpu::PG_DOMAIN_GPU)) {
+            self.changes.gpu_power_seen_off = matches!(result, Ok([0, _]));
+        }
         result
     }
 
@@ -431,8 +441,9 @@ impl<C: Channel> Client<C> {
     /// `orin-llm-speed-v1`, T2 to T5), with its whole answer. Beyond what
     /// [`raise::Change::is_listed`] says:
     ///
-    /// - the strap is sent once in a boot, and not after this kernel has
-    ///   asked for the GPU's power;
+    /// - the strap is sent once in a boot, not after this kernel has asked
+    ///   for the GPU's power, and only if the power controller's last answer
+    ///   about that power domain in this boot was "off";
     /// - 612 MHz is asked for only when the request before it for the GPU's
     ///   core clock was given 408 MHz.
     #[cfg(feature = "orin-rates")]
@@ -442,7 +453,10 @@ impl<C: Channel> Client<C> {
         }
         match change {
             raise::Change::TwoUnits => {
-                if self.changes.gpu_power_asked || self.changes.strap_sent {
+                if self.changes.gpu_power_asked
+                    || self.changes.strap_sent
+                    || !self.changes.gpu_power_seen_off
+                {
                     return Err(Error::NotPermitted);
                 }
                 self.changes.strap_sent = true;
@@ -632,6 +646,9 @@ pub(crate) mod tests {
         /// The error with which the strap is answered.
         #[cfg(feature = "orin-rates")]
         pub refuse_strap: Option<i32>,
+        /// What "state of the GPU's power domain" answers: 1 is on, as on the
+        /// board at every start.
+        pub gpu_power: u32,
         #[cfg(feature = "orin-rates")]
         last_long: [u32; 8],
     }
@@ -656,6 +673,7 @@ pub(crate) mod tests {
                 long_log: Vec::new(),
                 #[cfg(feature = "orin-rates")]
                 refuse_strap: None,
+                gpu_power: 1,
                 #[cfg(feature = "orin-rates")]
                 last_long: [0; 8],
             }
@@ -781,7 +799,7 @@ pub(crate) mod tests {
                 (66, 0, 1) => assert_eq!((b, c), (35, 1)),
                 (66, 0, 2) => {
                     assert_eq!((b, c), (35, 0));
-                    data[0] = 1;
+                    data[0] = self.gpu_power;
                 }
                 (22, 7, 304 | 41 | 236 | 40) => {}
                 (22, 6, 304 | 41 | 236 | 40 | 31) => data[0] = 1,

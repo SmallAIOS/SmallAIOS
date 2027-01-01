@@ -153,6 +153,12 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
     }
 }
 
+/// How many of the GPU's steps `\gpu\step.txt` permits in this boot.
+#[cfg(feature = "orin-rates")]
+pub(crate) fn permitted_steps() -> u32 {
+    LIMIT.load(Relaxed)
+}
+
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
 /// it had changed the GPU: then the board is switched off. After steps

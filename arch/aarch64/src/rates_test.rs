@@ -11,7 +11,7 @@
 //! | `rate-trace` | every request that reaches the power controller is printed word for word, the temperature's apart |
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
-//! | `rate-recorded-t0` … `-t4`, `rate-recorded-all` | as if the repository recorded that stage, or every stage, as passed on the board |
+//! | `rate-recorded-t0` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
@@ -26,6 +26,7 @@
 //! | `ina-absent-raised` | the sensor stops answering |
 //! | `load-wrong` | a result of the load is wrong |
 //! | `power-at-work=MV/MA` | the module's input from the moment the stage has raised its rates and the boot goes on with its work |
+//! | `power-at-end=MV/MA` | the module's input once the boot's work is over and the rates are still raised |
 //!
 //! The memory (stage T2):
 //!
@@ -44,11 +45,18 @@
 //! | `cpu-fast`, `cpu-wide` | the boot left the number 117, which is 1497.6 MHz; the register holds a bit above the number |
 //! | `cpu-stuck`, `cpu-slow` | the register does not take a write; it does, and the counters go on as before |
 //! | `cpu-second-core` | as if a second core started once the first is at the target |
+//! | `cpu-counters=N` | once a number was written, the counters run at N thousandths of what the number gives |
+//! | `cpu-other-cluster` | the working core says that it is in cluster 1 |
+//!
+//! A core's counters follow a written number only 300 µs later, as Linux
+//! allows the real ones to.
 //!
 //! The GPU (stage T4):
 //!
 //! | Flag | Effect |
 //! |---|---|
+//! | `gpu-power-off` | the GPU's power domain reads "off" until its power is asked for; without it it reads "on" from the start, as the board's, and the strap is not sent |
+//! | `gpu-power-on-later` | with `gpu-power-off`: "off" is the answer to the first question only |
 //! | `strap-refuse`, `strap-unknown` | the strap is answered with "not permitted"; with "not known" |
 //! | `strap-ignored`, `strap-one` | the strap is taken and the GPU shows four TPCs all the same; it shows three |
 //! | `rate-round-up`, `rate-round-up-612` | 408 MHz is not offered: "round rate" answers 612 MHz; 612 MHz is not offered: it answers 918 MHz |
@@ -70,7 +78,7 @@ use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::tegra234::i2c::stand_in::{Mood, StandIn};
 use smallaios_kernel::tegra234::i2c::{Registers, PIN_I2C2_SCL, PIN_I2C2_SDA};
 use smallaios_kernel::tegra234::rates::{CCPLEX_BASE, REPLY_WORDS};
-use smallaios_kernel::tegra234::stage::{Image, Stage};
+use smallaios_kernel::tegra234::stage::{Image, Line};
 
 use crate::cooling_test::{has, has_parts, value_of};
 use crate::{interrupts, uart};
@@ -90,14 +98,21 @@ static GPC: AtomicBool = AtomicBool::new(false);
 static FLOOR: AtomicBool = AtomicBool::new(false);
 static STRAP: AtomicBool = AtomicBool::new(false);
 static WORK: AtomicBool = AtomicBool::new(false);
+static WORK_OVER: AtomicBool = AtomicBool::new(false);
 /// Whether the stage file names a stage that is offered. Without one the
 /// power controller's stand-in answers as it does in an image without the
 /// stages.
 static STAGE: AtomicBool = AtomicBool::new(false);
 static I2C_ASKED_ON: AtomicBool = AtomicBool::new(false);
 
-pub fn recorded(stage: Stage) -> bool {
-    has("rate-recorded-all") || has_parts("rate-recorded-", stage.name())
+pub fn recorded(line: Line) -> bool {
+    has("rate-recorded-all")
+        || match line.mhz {
+            None => has_parts("rate-recorded-", line.stage.name()),
+            Some(408) => has_parts("rate-recorded-", "t4-408"),
+            Some(612) => has_parts("rate-recorded-", "t4-612"),
+            Some(_) => false,
+        }
 }
 
 pub fn stage_named() {
@@ -113,6 +128,11 @@ pub fn gpc_begins() {
 /// The stage has raised what it raises, and the boot's work begins.
 pub fn work_begins() {
     WORK.store(true, Relaxed);
+}
+
+/// The boot's work is over, and the stage is about to take its rates back.
+pub fn work_ends() {
+    WORK_OVER.store(true, Relaxed);
 }
 
 pub fn second_core_starts() -> bool {
@@ -155,6 +175,21 @@ fn boot_n() -> u32 {
 
 /// What was written to each core's rate register, or 0 for nothing yet.
 static CPU_N: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The number before the last write, and the counter at that write: the
+/// counters follow a write only [`SETTLE_MICROSECONDS`] later.
+static CPU_N_BEFORE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static CPU_WRITTEN_AT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static CPU_WRITTEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+const SETTLE_MICROSECONDS: u64 = 300;
+
+/// The working core's `MPIDR_EL1`, as the test wants it seen.
+pub fn mpidr(real: u64) -> u64 {
+    if has("cpu-other-cluster") {
+        real | 1 << 16
+    } else {
+        real
+    }
+}
 
 fn core_n(core: usize) -> u32 {
     match CPU_N[core].load(Relaxed) {
@@ -193,6 +228,9 @@ pub fn write32(address: u64, value: u32) -> Result<(), &'static str> {
     uart::put_dec(u64::from(value));
     uart::puts("\n");
     if !has("cpu-stuck") {
+        CPU_N_BEFORE[core].store(core_n(core), Relaxed);
+        CPU_WRITTEN_AT[core].store(interrupts::vcounter(), Relaxed);
+        CPU_WRITTEN[core].store(true, Relaxed);
         // The boot's own number again counts as nothing written.
         CPU_N[core].store(if value == boot_n() { 0 } else { value }, Relaxed);
     }
@@ -205,17 +243,28 @@ pub fn read64(address: u64) -> Result<u64, &'static str> {
     let Some(core) = core_at(address, 0x39000) else {
         return Err("the stand-in has no such register");
     };
+    let since = interrupts::vcounter().wrapping_sub(CPU_WRITTEN_AT[core].load(Relaxed));
+    let settled = !CPU_WRITTEN[core].load(Relaxed)
+        || since >= read_cntfrq() * SETTLE_MICROSECONDS / 1_000_000;
     let n = if has("cpu-slow") {
         boot_n()
-    } else {
+    } else if settled {
         core_n(core)
+    } else {
+        CPU_N_BEFORE[core].load(Relaxed)
+    };
+    // `cpu-counters=N`: once a number was written, the counters run at N
+    // thousandths of what the number gives.
+    let permille = match value_of("cpu-counters=").and_then(|text| text.parse::<u128>().ok()) {
+        Some(permille) if CPU_N[core].load(Relaxed) != 0 => permille,
+        _ => 1000,
     };
     let (now, second) = (
         u128::from(interrupts::vcounter()),
         u128::from(read_cntfrq()),
     );
     let reference = (now * 408_000_000 / second) as u32;
-    let clock = (now * u128::from(n) * 12_800_000 / second) as u32;
+    let clock = (now * u128::from(n) * 12_800_000 * permille / 1000 / second) as u32;
     Ok(u64::from(reference) << 32 | u64::from(clock))
 }
 
@@ -258,8 +307,13 @@ fn controller() -> &'static mut StandIn {
     } else {
         None
     };
+    let at_end = if raised() && WORK_OVER.load(Relaxed) {
+        value_of("power-at-end=")
+    } else {
+        None
+    };
     let raised = if raised() {
-        at_work.or(gpc).or(value_of("power-raised="))
+        at_end.or(at_work).or(gpc).or(value_of("power-raised="))
     } else {
         None
     };

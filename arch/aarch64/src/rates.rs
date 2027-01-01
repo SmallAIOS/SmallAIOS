@@ -54,16 +54,28 @@ use crate::rates_test as hardware;
 #[cfg(not(feature = "rates-test"))]
 use board as hardware;
 
-/// The stages that the repository records as passed on the board. A stage
+/// The lines that the repository records as passed on the board. A line
 /// enters this list in the commit that records its board task (8.4 for T0),
 /// and only then is the stage after it offered.
-const RECORDED: &[Stage] = &[];
+const RECORDED: &[stage::Line] = &[];
 
 /// What this image holds.
 #[cfg(not(feature = "rates-test"))]
 const IMAGE: Image<'static> = Image::READS;
 #[cfg(feature = "rates-test")]
 const IMAGE: Image<'static> = crate::rates_test::IMAGE;
+
+// A kernel for the board offers no stage that changes a rate, a number of
+// units or a number of cores. Whoever adds one must take this away in the
+// same commit, on purpose.
+#[cfg(not(feature = "rates-test"))]
+const _: () = {
+    let mut i = 0;
+    while i < IMAGE.stages.len() {
+        assert!(!IMAGE.stages[i].0.changes_a_rate());
+        i += 1;
+    }
+};
 
 const NONE: u8 = 0;
 const T0: u8 = 1;
@@ -139,12 +151,12 @@ impl fmt::Display for Degrees {
     }
 }
 
-fn recorded(stage: Stage) -> bool {
+fn recorded(line: stage::Line) -> bool {
     #[cfg(feature = "rates-test")]
-    if crate::rates_test::recorded(stage) {
+    if crate::rates_test::recorded(line) {
         return true;
     }
-    RECORDED.contains(&stage)
+    RECORDED.contains(&line)
 }
 
 /// Read the stage file. Without one nothing is said and nothing is done.
@@ -402,9 +414,16 @@ fn tell_answer(read: Read, answer: Result<Reply, Error>) {
             Some(hz) => say(format_args!("clock {clock} rate: {hz} Hz")),
             None => say(format_args!("clock {clock} rate: the answer is no rate")),
         },
+        // The answer is what this side asked for earlier, and "may not
+        // reflect the physical state" (`bpmp-abi.h`, the answer to "is
+        // enabled"): so not "off".
         Read::IsEnabled(clock) => say(format_args!(
             "clock {clock} state: {}",
-            if reply[0] != 0 { "on" } else { "off" }
+            if reply[0] != 0 {
+                "on"
+            } else {
+                "not asked on by this side"
+            }
         )),
         Read::Info(clock) => {
             let info = rates::clock_info(&reply);
@@ -518,16 +537,34 @@ fn tell_answer(read: Read, answer: Result<Reply, Error>) {
     }
 }
 
-/// The working core's rate number and the rate that its two counters show.
-fn tell_cpu(block: &mut Block) {
-    let limits = block.limits;
+/// The cluster of the core that this code runs on, and its number in it.
+fn this_core() -> (u32, u32) {
     let mpidr: u64;
     // SAFETY: reading this register has no side effects.
     unsafe {
         core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr,
             options(nomem, nostack, preserves_flags))
     };
-    let (cluster, core) = rates::core_of(mpidr);
+    #[cfg(feature = "rates-test")]
+    let mpidr = crate::rates_test::mpidr(mpidr);
+    rates::core_of(mpidr)
+}
+
+/// The working core's rate number and the rate that its two counters show.
+fn tell_cpu(block: &mut Block) {
+    let (cluster, core) = this_core();
+    // The limits were asked for cluster 0. For a core of another cluster
+    // they say nothing: its number is read and not turned into a rate.
+    let limits = if rates::limits_are_for(cluster) {
+        block.limits
+    } else {
+        say(format_args!(
+            "CPU: the working core is in cluster {cluster}, and the limits were asked for cluster \
+             {}: its rate is not computed from them",
+            rates::CPU_CLUSTER
+        ));
+        None
+    };
     let (Some(number), Some(counters)) = (
         rates::cpu_number_offset(cluster, core),
         rates::cpu_counters_offset(cluster, core),
@@ -637,6 +674,9 @@ struct Sensor {
     failed: u32,
     /// The signs that were told already, by bit.
     told: u8,
+    /// Its configuration is the one after power on: it measures without
+    /// pause, so each look is a new measurement.
+    as_started: bool,
 }
 
 impl Sensor {
@@ -796,6 +836,7 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         looks: 0,
         failed: 0,
         told: 0,
+        as_started: settings.is_as_started(),
     })
 }
 

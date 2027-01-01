@@ -356,6 +356,14 @@ impl CpuLimits {
     }
 }
 
+/// Whether the limits that this kernel asks for, those of cluster 0, are
+/// the limits of a core of this cluster. A core of another cluster has
+/// limits of its own, which nobody asked for: its rate is neither computed
+/// nor written.
+pub const fn limits_are_for(cluster: u32) -> bool {
+    cluster == CPU_CLUSTER
+}
+
 /// Which cluster and which core of it, from a core's `MPIDR_EL1`.
 pub const fn core_of(mpidr: u64) -> (u32, u32) {
     ((mpidr >> 16 & 0xFF) as u32, (mpidr >> 8 & 0xFF) as u32)
@@ -732,5 +740,16 @@ mod tests {
         assert_eq!(cpu_counters_offset(1, 2), Some(0x49010));
         assert_eq!(cpu_number_offset(3, 0), None);
         assert_eq!(cpu_counters_offset(0, 4), None);
+    }
+
+    /// The limits are asked for cluster 0 alone. The Orin NX's second
+    /// cluster has its own, and the register is chosen by the core.
+    #[test]
+    fn limits_of_cluster_0_are_not_used_for_a_core_of_another_cluster() {
+        assert!(limits_are_for(core_of(0x8000_0000).0));
+        assert!(limits_are_for(core_of(0x8000_0300).0));
+        assert!(!limits_are_for(core_of(0x8001_0000).0));
+        assert!(!limits_are_for(core_of(0x8002_0100).0));
+        assert!(Read::CpuLimits(CPU_CLUSTER).is_listed() && !Read::CpuLimits(1).is_listed());
     }
 }

@@ -47,6 +47,9 @@ crate::sourced! {
     MEMORY_TARGET_KHZ: u32 = 2_133_000;
     /// The CPU's target in kHz.
     CPU_TARGET_KHZ: u32 = 1_420_800;
+    /// The time Linux gives a cluster to get to a new rate number. Its two
+    /// counters are not believed before it has passed.
+    CPU_SETTLE_MICROSECONDS: u32 = 300;
     /// `MRQ_BWMGR_INT`, "calculate and set": the two units a floor can have.
     BWMGR_UNIT_KBPS: u32 = 0;
     BWMGR_UNIT_KHZ: u32 = 1;
@@ -98,7 +101,9 @@ impl Floor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     /// Two of the GPU's four units off, by the strap. Only before this
-    /// kernel has asked for the GPU's power, and once in a boot.
+    /// kernel has asked for the GPU's power, only while the power
+    /// controller's last answer for the GPU's power domain was "off", and
+    /// once in a boot.
     TwoUnits,
     /// The memory's floor that gives 2133 MHz.
     HoldMemory,
@@ -250,6 +255,18 @@ mod tests {
 
     const MHZ: u64 = 1_000_000;
 
+    /// A client that has asked for the state of the GPU's power domain and
+    /// was told "off": the only one that may send the strap.
+    fn client_that_saw_the_gpu_off(mut sim: Sim) -> super::super::bpmp::Client<Sim> {
+        sim.gpu_power = 0;
+        let mut c = client(sim);
+        assert_eq!(
+            c.request_for_gpu(Request::PowerState(PG_DOMAIN_GPU)),
+            Ok([0, 0])
+        );
+        c
+    }
+
     fn bytes(change: Change) -> (u32, Vec<u8>) {
         let (number, words, length) = change.encode();
         let all: Vec<u8> = words[..length]
@@ -299,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_same_words_arrive() {
-        let mut c = client(Sim::new());
+        let mut c = client_that_saw_the_gpu_off(Sim::new());
         for change in [
             Change::TwoUnits,
             Change::HoldMemory,
@@ -356,13 +373,13 @@ mod tests {
     #[test]
     fn the_strap_goes_once_and_only_before_the_gpus_power() {
         // Once.
-        let mut c = client(Sim::new());
+        let mut c = client_that_saw_the_gpu_off(Sim::new());
         assert!(c.change(Change::TwoUnits).is_ok());
         let sent = c.sim().long_log.len();
         assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
         assert_eq!(c.sim().long_log.len(), sent);
         // Not after the GPU's power was asked for, whatever the answer was.
-        let mut c = client(Sim::new());
+        let mut c = client_that_saw_the_gpu_off(Sim::new());
         c.request_for_gpu(Request::SetPower(PG_DOMAIN_GPU, 1))
             .unwrap();
         let writes = c.sim().writes;
@@ -371,9 +388,34 @@ mod tests {
         // A refusal is an answer; it is not asked again.
         let mut sim = Sim::new();
         sim.refuse_strap = Some(-13);
-        let mut c = client(sim);
+        let mut c = client_that_saw_the_gpu_off(sim);
         assert_eq!(c.change(Change::TwoUnits), Err(Error::Refused(-13)));
         assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
+    }
+
+    /// The owner's yes of 2026-12-31 holds "only before the GPU's power is
+    /// on". On the board the power controller has answered "on" for the
+    /// GPU's domain at every start (`sources.md`, row "State on").
+    #[test]
+    fn the_strap_is_not_sent_while_the_gpus_power_reads_on_or_was_not_read() {
+        // Not read in this boot: nobody knows.
+        let mut c = client(Sim::new());
+        assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
+        assert!(c.sim().long_log.is_empty());
+        // Read, and it is on.
+        let mut c = client(Sim::new());
+        assert_eq!(
+            c.request_for_gpu(Request::PowerState(PG_DOMAIN_GPU)),
+            Ok([1, 0])
+        );
+        assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
+        assert!(c.sim().long_log.is_empty());
+        // Read as off, and then read again as on: the last answer counts.
+        let mut c = client_that_saw_the_gpu_off(Sim::new());
+        c.sim().gpu_power = 1;
+        let _ = c.request_for_gpu(Request::PowerState(PG_DOMAIN_GPU));
+        assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
+        assert!(c.sim().long_log.is_empty());
     }
 
     #[test]

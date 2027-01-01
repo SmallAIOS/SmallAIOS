@@ -165,6 +165,10 @@ pub struct Watch {
     last: Option<u64>,
     longest_gap: u64,
     looks: u32,
+    /// In this step: looks that showed both power and temperature, and looks
+    /// that did not.
+    seen: u32,
+    unknown: u32,
 }
 
 impl Watch {
@@ -177,6 +181,8 @@ impl Watch {
             last: None,
             longest_gap: 0,
             looks: 0,
+            seen: 0,
+            unknown: 0,
         }
     }
 
@@ -198,8 +204,17 @@ impl Watch {
         self.longest_gap
     }
 
+    /// Whether this step was looked at, and every look of it showed both
+    /// power and temperature. A step that follows needs that: a look that
+    /// failed is unknown, not within the limits.
+    pub const fn step_was_seen(&self) -> bool {
+        self.seen > 0 && self.unknown == 0
+    }
+
     /// A step begins at `now`: what was seen so far is "the step before".
     pub fn next_step(&mut self, now: u64) {
+        self.seen = 0;
+        self.unknown = 0;
         if let Some(highest) = self.highest.take() {
             self.before = Some(highest.milliwatts());
         }
@@ -216,6 +231,11 @@ impl Watch {
         self.last = Some(now);
         self.longest_gap = self.longest_gap.max(gap);
         let late = gap >= 2 * due && due != 0;
+        if look.power.is_some() && look.millidegrees.is_some() {
+            self.seen += 1;
+        } else {
+            self.unknown += 1;
+        }
 
         if let Some(power) = look.power {
             if self

@@ -986,7 +986,7 @@ All are reads. The two "never sent" rows are numbers the kernel must know in ord
 |---|---|---|---|---|
 | Message: does the firmware know a message | 23 | `abi:320`; request and answer `:1458` to `:1473` | answer 0, or -19 for "not known" | `MRQ_QUERY_ABI` 23 |
 | Message: memory rate table | 31 | `abi:324`; pairs of kHz and ns `:2085` to `:2101` | | `MRQ_EMC_DVFS_LATENCY` 31 |
-| Rows in that table at most | 14 | `abi:2085` | | `EMC_TABLE_ROWS` 14 |
+| Rows in that table at most | 14 | `abi:2092` | | `EMC_TABLE_ROWS` 14 |
 | Message: limits of the CPU number N | 67 | `abi:327`; request `:2659`, answer `:2667` to `:2676` | `cpufreq:237` to `:241` for the rate from N | `MRQ_CPU_NDIV_LIMITS` 67 |
 | CPU cluster asked about | 0 | `abi:2659`; `cpufreq:699`, cluster from the core's number | the Orin NX's first four cores | `CPU_CLUSTER` 0 |
 | Message: the strap, only asked whether known, never sent | 68 | `abi:328` | design decision 9: a later stage | `MRQ_STRAP` 68 |
@@ -1013,9 +1013,9 @@ Two reads of registers; nothing is written.
 | Constant | Value | Primary | Also | In code, with `orin-rates` |
 |---|---|---|---|---|
 | CPU complex | 0x0e000000 | `soc-dts:4004` | | `CCPLEX_BASE` 0x0e000000 |
-| Number N of a core: offset, then 0x10000 per cluster and 8 per core | 0x2000 | `cpufreq:31`, `:30` | `:34` for the cluster | `CPU_N_OFFSET` 0x2000, `CPU_CLUSTER_STRIDE` 0x10000, `CPU_CORE_STRIDE` 8 |
+| Number N of a core: offset 0x2000, then 8 for each core counted through all clusters (cluster times 4, plus the core) | 0x2000 | `cpufreq:31`, `:30` | `:699` to `:703`: no step per cluster here | `CPU_N_OFFSET` 0x2000, `CPU_CORE_STRIDE` 8 |
 | N is the low 9 bits | 0x1ff | `cpufreq:28` | | `CPU_N_MASK` 0x1ff |
-| Counters of a core | 0x30000 + 0x9000 = 0x39000 | `cpufreq:34`, `:193` | bits 63 to 32 count the reference, 31 to 0 the core, `:143` to `:148` | `CPU_COUNTERS_OFFSET` 0x39000 |
+| Counters of a core: 0x39000, then 0x10000 per cluster and 8 per core of it | 0x30000 + 0x9000 = 0x39000 | `cpufreq:34` to `:37`, `:193` | bits 63 to 32 count the reference, 31 to 0 the core, `:143` to `:148` | `CPU_COUNTERS_OFFSET` 0x39000, `CPU_CLUSTER_STRIDE` 0x10000 |
 | Cores in a cluster | 4 | `cpufreq:194` | | `CPU_CORES_IN_CLUSTER` 4 |
 | Reference the counters use | 408 MHz | `cpufreq:22`, `:354` | | `CPU_REFERENCE_MHZ` 408 |
 | Reference counts between the two reads at least | 16000 | `cpufreq:196` | | `CPU_REFERENCE_COUNTS` 16000 |
@@ -1042,13 +1042,14 @@ The kernel reads the two pin registers and writes none. The controller is the va
 | Divisor written | 0x4f0001: 0x4f above, 1 below | `i2c:65`, `:66`, `:1603` to `:1625` | | `I2C_CLK_DIVISOR_VALUE` 0x4f0001 |
 | Timing written | 0x708: low 8, high 7; and 0x8080808 | `i2c:1603` to `:1625` | | `I2C_TIMING_0_VALUE` 0x708, `I2C_TIMING_1_VALUE` 0x8080808 |
 | Clock periods per bit | 1360 = (low 8 + high 7 + 2 = 17) times (0x4f + 1 = 80) | `i2c:684` to `:687`, with the numbers of `:1603` to `:1625` | the kernel does not set the clock's rate: it reads it and refuses a bus faster than the limit below | `I2C_CLOCK_PER_BIT` 1360 |
-| Fastest bus the sensor is read at | 400000 Hz | TI INA3221 data sheet (SBOS576): fast mode | Linux's node asks for 100 kHz or 400 kHz | `I2C_FASTEST_HZ` 400000 |
+| Fastest bus the sensor is read at | 360000 Hz | TI INA3221 data sheet (SBOS576), timing table: in fast mode (up to 400 kHz) the clock line must stay low for 1300 ns at least | our own choice below the sensor's 400 kHz: the timings written are the standard mode's, with the clock low for 8 of a bit's 17 periods, which is 1300 ns or more only up to 361 kHz. Whether the controller counts 8 or 9 periods was not found, so 8 is assumed. At the 100 kHz expected on the board this never matters | `I2C_FASTEST_HZ` 360000 |
 | Empty both queues | bits 0x3 | `i2c:128`, `:129`, `:560` to `:586` | | `I2C_FLUSH_BITS` 0x3 |
 | Load the configuration | bit 0, value 0x1 | `i2c:105`, `:588` to `:605` | | `I2C_LOAD_BIT` 0x1 |
 | Status: packet done, no answer, bus lost | 0x80, 0x8, 0x4 | `i2c:59`, `:60`, `:61` | | `I2C_INT_DONE` 0x80, `I2C_INT_NO_ACK` 0x8, `I2C_INT_LOST` 0x4 |
-| First word of a packet | 0x10010: packet 1, protocol 1 | `i2c:83`, `:85`, `:86`, `:1136` to `:1185` | | `I2C_HEAD_0` 0x10010 |
+| First word of a packet | 0x1f010: packet 1, controller 0xf, protocol 1 | `i2c:83` to `:86`, `:1136` to `:1185` | the controller number is the platform device's, `:1759`, which is -1 for a controller made from the device tree, so its four bits are 0xf: the word Linux sends on this board | `I2C_HEAD_0` 0x1f010 |
 | Third word: signal at the end, repeated start, read | 0x20000, 0x10000, 0x80000 | `i2c:91`, `:92`, `:89` | | `I2C_HEAD_SIGNAL_END` 0x20000, `I2C_HEAD_REPEAT_START` 0x10000, `I2C_HEAD_READ` 0x80000 |
 | Bytes waiting to be read | mask 0xff | `i2c:135` | | `I2C_RX_WAITING_MASK` 0xff |
+| After a message that got no answer, lost the bus or did not end | the whole set-up again | `i2c:1186` to `:1209` | Linux also pulls the controller's reset there; our kernel writes the registers again and leaves the reset alone | None: tested in `i2c.rs`, `after_a_failed_message_the_controller_is_set_up_again` |
 
 ### The power sensor (T1)
 
@@ -1082,11 +1083,15 @@ For `orin-llm-speed-v1`, stages T2 to T5 (its design decisions 13 and 15): the f
 | Unit of a memory floor: kB/s | 0 | `abi:2370` | what Linux sends, `drivers/memory/tegra/tegra234.c:1070` | `BWMGR_UNIT_KBPS` 0 |
 | Unit of a memory floor: kHz | 1 | `abi:2372` | no sender of it was read | `BWMGR_UNIT_KHZ` 1 |
 | Memory request "calculate and set", layout | command 2, then client, two bandwidths, the floor, and the floor's unit in one byte: 21 bytes | `abi:2379` to `:2399`, inside `abi:2425` to `:2432`; the answer is the memory's rate in Hz, `abi:2409` to `:2412` | `drivers/memory/tegra/tegra234.c:1038` to `:1097` | None: tested word by word in `raise.rs`. Client, unit and figure are not chosen: task 8.6 of `orin-llm-speed-v1` |
+| CPU rate, time to get to a new number | 300 µs | `cpufreq:41` | our kernel waits three times as long after each write before it believes the counters | `CPU_SETTLE_MICROSECONDS` 300 |
 | CPU rate, the write | the rate number alone, as the whole 32-bit register of each core of the cluster | `cpufreq:133` to `:140` | the register's place: the section before | None: `raise::CpuPlan`, tested there |
 | Strap, the answers a sender must expect | -22 wrong parameters, -19 not known, -13 not permitted | `driver:360` to `:367`; the numbers `abi:3937` to `:3947` | the driver goes on after the last two, `driver:484` to `:502` | None: printed as answered |
 
 **What the files say beyond the numbers** (for the independent reader of task 12.1 of `orin-llm-speed-v1`, who has not read this yet):
 
 - Linux's driver does not send one strap but four in a row: id 1 (the GPCs), id 2 (the FBPs), id 3 and id 4 (the TPCs of GPC 0 and of GPC 1), `driver:424` to `:458`, each with the mask it has computed, also when that mask is 0. Our kernel sends id 3 alone, as the owner's answer of 2026-12-31 permits: one message, one id, one value. So the FBP mask stays what the board starts with, where Linux had one FBP off.
-- It sends them at the start of its "unrailgate" routine and switches the GPU's clocks on after them (`driver:484`, then `:507`). Where the switching-on of the GPU's power domain lies relative to that was not read: under Linux that is done outside this file. Our kernel sends the strap before its own request for the power domain. On our board that domain's state has read "on" before our request at every start (the row "State on" above), so our order may not be the order the power controller needs. The first run on the board says: the kernel reads the GPU's mask afterwards and does not use the GPU unless it shows two TPCs.
+- It sends them at the start of its "unrailgate" routine and switches the GPU's clocks on after them (`driver:484`, then `:507`). That routine is called from the driver's own resume path (`os/linux/module.c:1263`, reached from `:1377` on, same mirror and branch). Linux's framework for power domains switches a device's domain on before it calls the driver's resume; that last point is from memory of the framework, no file was opened for it. So under Linux the strap most likely goes out **with the power domain already on**, and before the GPU's clocks.
+- What the power controller answers for a domain's state is "the state of the power partition that has been successfully requested by the master earlier", and it "may not reflect the physical state" (`abi:1582` to `:1590`). On our board that answer has been "on" before our own request at every start (the row "State on" above): the boot firmware asked for it.
+- **Our rule is stricter than Linux's order, and on today's board it does not let the strap go.** The owner's yes of 2026-12-31 holds "only before the GPU's power is on". The kernel asks for the domain's state before anything of a stage with the strap is changed, and again right before the strap; the client refuses the strap unless its last answer in this boot was "off" (`bpmp.rs`, `Client::change`; tests `the_strap_is_not_sent_while_the_gpus_power_reads_on_or_was_not_read`, QEMU boots `t4-power-on`, `t5-power-on`, `t4-power-later`). With the answer "on" the stage ends with nothing changed. Whether the strap may go while the domain reads "on", as Linux most likely sends it, or whether the domain may be asked off first, is the owner's to decide; neither is built.
+- What is not known either way: whether the boot firmware left the GPU's clocks on or its reset released. A strap is taken when the unit starts (next point), so that decides whether a strap sent then has any effect. The kernel reads the GPU's mask afterwards and does not use the GPU unless it shows exactly two TPCs.
 - A strap "is sampled by a hardware unit during the unit's startup process" and holds "until the unit is restarted" (`abi:2921` to `:2924`). Nothing in the two files says that it is stored anywhere.

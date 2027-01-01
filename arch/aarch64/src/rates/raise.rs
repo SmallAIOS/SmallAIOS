@@ -7,9 +7,13 @@
 //! |---|---|
 //! | `t2` | holds the memory at 2133 MHz by a floor, and takes the floor back |
 //! | `t3` | writes the working core's rate number for 1420.8 MHz, and writes the old number back |
-//! | `t4` | sends the one strap that switches two of the GPU's four units off, before the GPU's power is asked for, and looks at what the GPU then shows. No clock is raised |
+//! | `t4` | asks for the state of the GPU's power domain and, only if the answer is "off", sends the one strap that switches two of the GPU's four units off; then looks at what the GPU shows. No clock is raised |
 //! | `t4 408`, `t4 612` | the same, and then the GPU's core clock in steps to that rate and back to 306 MHz |
 //! | `t5` | all three in one boot |
+//!
+//! On the board the power controller has answered "on" for the GPU's power
+//! domain at every start. So, as things stand, no strap is sent there: `t4`
+//! and `t5` end with nothing changed (owner decision 22 of the change).
 //!
 //! Each line is its own switch, and without one nothing here runs. A line
 //! acts only if this boot has read for itself what stages T0 and T1 read, and
@@ -143,7 +147,9 @@ impl Cpu {
         hardware::write32(address, value).map_err(|why| {
             say(format_args!("CPU: rate register not written: {why}"));
             Error::BadReply
-        })
+        })?;
+        settle();
+        Ok(())
     }
 
     /// A further core is about to compute: its register is written first,
@@ -181,6 +187,18 @@ impl Rate for Cpu {
         }
         result?;
         self.by_number(self.core)
+    }
+}
+
+/// Wait after a write of a rate number: three times the time that Linux
+/// gives the cluster to get there, which is 0.9 ms. Without it the counters
+/// may still show the rate before, and a good rate would be taken for a
+/// wrong one.
+fn settle() {
+    let wait = frequency() * u64::from(raise::CPU_SETTLE_MICROSECONDS) * 3 / 1_000_000 + 1;
+    let start = counter();
+    while counter().wrapping_sub(start) < wait {
+        core::hint::spin_loop();
     }
 }
 
@@ -290,6 +308,10 @@ impl Bench for Table {
             Event::NotAsked(step) => say(format_args!(
                 "{what}: the step to {step} Hz is not asked for: it would be rounded to another \
                  rate"
+            )),
+            Event::NotSeen(step) => say(format_args!(
+                "{what}: the step to {step} Hz is not asked for: the load before it had a look \
+                 that failed, or no look"
             )),
             Event::Asked(step, answer) => say(format_args!(
                 "{what}: asked for {step} Hz: {}",
@@ -434,15 +456,18 @@ impl Active {
         self.judge(end)
     }
 
-    /// The one strap, before this kernel asks for the GPU's power.
+    /// The one strap. It goes only while the power controller says that the
+    /// GPU's power is off: the question is asked again here, right before it,
+    /// and the client refuses the strap after any other answer.
     fn send_strap(&mut self) {
-        match heat::ask_for_gpu(Request::PowerState(PG_DOMAIN_GPU)) {
-            Ok([state, _]) => say(format_args!(
-                "GPU power domain, as it was last asked to be: {} (answer {state}). This kernel \
-                 has not asked for it yet",
-                if state == 1 { "on" } else { "off" }
-            )),
-            Err(error) => say(format_args!("GPU power domain: {}", refusal(error))),
+        if !gpu_power_reads_off() {
+            say(format_args!(
+                "strap: not sent. It may go only before the GPU's power is on, and the power \
+                 controller does not say that it is off. The GPU is not started in this boot"
+            ));
+            self.strap = Strap::Refused;
+            self.failed = true;
+            return;
         }
         say_next(format_args!(
             "asking the power controller for the strap: TPCs 2 and 3 of the GPU off (message 68, \
@@ -645,6 +670,8 @@ impl Active {
 
     /// The work of the boot is over: every rate goes back.
     fn finish(&mut self) {
+        #[cfg(feature = "rates-test")]
+        crate::rates_test::work_ends();
         if !self.failed {
             self.last_look();
         }
@@ -729,6 +756,29 @@ impl Active {
     }
 }
 
+/// Ask the power controller for the state of the GPU's power domain, and say
+/// the answer. True only for the answer "off": an answer of "on", a refusal
+/// and silence are all not that. The answer is what this side last asked the
+/// domain to be, and the header says that it "may not reflect the physical
+/// state" (`bpmp-abi.h`, `cmd_pg_get_state_response`): "off" is the best
+/// this kernel can know, and what the GPU shows afterwards is the proof.
+fn gpu_power_reads_off() -> bool {
+    match heat::ask_for_gpu(Request::PowerState(PG_DOMAIN_GPU)) {
+        Ok([state, _]) => {
+            say(format_args!(
+                "GPU power domain, as it was last asked to be: {} (answer {state}). \
+                 This kernel has not asked for it yet",
+                if state == 0 { "off" } else { "on" }
+            ));
+            state == 0
+        }
+        Err(error) => {
+            say(format_args!("GPU power domain: {}", refusal(error)));
+            false
+        }
+    }
+}
+
 /// Begin the stage that the file names. Call once, with the fan and the
 /// timer running, before any answer and before the GPU's power is asked for.
 pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
@@ -765,11 +815,39 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
         Shown(look.power),
         Degrees(look.millidegrees)
     ));
-    readings.sensor = sensor.watch.look(look, counter(), frequency()) == Verdict::Within;
+    if !sensor.as_started {
+        say(format_args!(
+            "the sensor is not set up as after power on, so a look may be an old value: no rate \
+             is raised on it. A cold start sets it up anew"
+        ));
+    }
+    let verdict = sensor.watch.look(look, counter(), frequency());
+    readings.sensor = Readings::sensor_read(sensor.as_started, look, verdict);
     if let Err(why) = readings.permit(stage) {
         say(format_args!(
             "stage {name} ends: {why}. Nothing is asked for, and the boot goes on as without the \
              line"
+        ));
+        SENSOR.put(sensor);
+        return;
+    }
+    // The strap is sent only in a boot that will also read what it did.
+    if matches!(stage, Stage::T4 | Stage::T5) && gpu::permitted_steps() < IDENTIFY_STEP {
+        say(format_args!(
+            "stage {name} ends: \\gpu\\step.txt does not permit the GPU's step {IDENTIFY_STEP}, so \
+             nobody would see what the strap did. Nothing is asked for, and the boot goes on as \
+             without the line"
+        ));
+        SENSOR.put(sensor);
+        return;
+    }
+    // And only while the GPU's power is off. That is asked before anything is
+    // raised, so that a boot in which the strap may not go changes nothing.
+    if matches!(stage, Stage::T4 | Stage::T5) && !gpu_power_reads_off() {
+        say(format_args!(
+            "stage {name} ends: the strap may go only before the GPU's power is on, and the power \
+             controller does not say that it is off. Nothing is asked for, and the boot goes on \
+             as without the line"
         ));
         SENSOR.put(sensor);
         return;
@@ -826,6 +904,17 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
 
 /// The one write that stage T3 may make, from this boot's readings.
 fn cpu_of(block: &Block) -> Option<Cpu> {
+    // The register is the working core's own, and the limits are cluster
+    // 0's: the two must belong together before a number is computed.
+    let (cluster, core) = this_core();
+    if !rates::limits_are_for(cluster) {
+        say(format_args!(
+            "CPU: the working core is in cluster {cluster}, and the limits were asked for cluster \
+             {}: nothing may be written",
+            rates::CPU_CLUSTER
+        ));
+        return None;
+    }
     let (limits, (_, value)) = (block.limits?, block.register?);
     block.counters?;
     let plan = match CpuPlan::new(&limits, value) {
@@ -844,13 +933,6 @@ fn cpu_of(block: &Block) -> Option<Cpu> {
         ));
         return None;
     }
-    let mpidr: u64;
-    // SAFETY: reading this register has no side effects.
-    unsafe {
-        core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr,
-            options(nomem, nostack, preserves_flags))
-    };
-    let (cluster, core) = rates::core_of(mpidr);
     Some(Cpu {
         plan,
         limits,

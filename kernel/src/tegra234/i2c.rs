@@ -73,16 +73,21 @@ crate::sourced! {
     I2C_INT_DONE: u32 = 0x80;
     I2C_INT_NO_ACK: u32 = 0x8;
     I2C_INT_LOST: u32 = 0x4;
-    /// A packet's three head words: protocol I2C with packet number 1; then
-    /// the length less one; then the address and these flags.
-    I2C_HEAD_0: u32 = 0x10010;
+    /// A packet's three head words: protocol I2C with packet number 1 and
+    /// controller number 0xf, which is what Linux sends on this board (its
+    /// number for a controller from the device tree is -1); then the length
+    /// less one; then the address and these flags.
+    I2C_HEAD_0: u32 = 0x1f010;
     I2C_HEAD_SIGNAL_END: u32 = 0x20000;
     I2C_HEAD_REPEAT_START: u32 = 0x10000;
     I2C_HEAD_READ: u32 = 0x80000;
     /// Words waiting in the receive queue: the lowest byte of its status.
     I2C_RX_WAITING_MASK: u32 = 0xff;
-    /// The fastest bus this sensor is read at, in Hz.
-    I2C_FASTEST_HZ: u32 = 400_000;
+    /// The fastest bus this sensor is read at, in Hz. The sensor takes 400
+    /// kHz, but the timings above are the standard mode's: the clock line is
+    /// low for 8 of a bit's 17 periods, and the sensor needs 1.3 µs of it.
+    /// That holds up to 361 kHz.
+    I2C_FASTEST_HZ: u32 = 360_000;
 }
 
 /// What the bus needs from the hardware.
@@ -150,6 +155,9 @@ pub struct Bus<R> {
     /// Longest wait for one thing, in counts of [`Registers::now`].
     limit: u64,
     ready: bool,
+    /// A message failed and the set-up after it did too: the next read
+    /// begins with the set-up.
+    again: bool,
 }
 
 impl<R: Registers> Bus<R> {
@@ -158,6 +166,7 @@ impl<R: Registers> Bus<R> {
             registers,
             limit,
             ready: false,
+            again: false,
         }
     }
 
@@ -269,11 +278,25 @@ impl<R: Registers> Reads for Bus<R> {
     type Error = Error;
 
     fn read(&mut self, register: Register) -> Result<u16, Error> {
+        if self.again {
+            self.set_up()?;
+            self.again = false;
+        }
         let result = self.read_register(register);
-        if result.is_err() && self.ready {
+        match result {
+            // After a message that went wrong on the bus the controller is
+            // set up anew, as Linux does (`i2c-tegra.c`, its routine for
+            // recovery after an error): one bad message must not cost every
+            // look after it. The look that failed stays failed.
+            Err(Error::NoAnswer | Error::Lost | Error::Busy) => {
+                self.again = self.set_up().is_err();
+            }
             // Leave nothing queued for the next look. If even that fails,
             // the next look says so.
-            let _ = self.flush();
+            Err(Error::NoData) => {
+                let _ = self.flush();
+            }
+            Err(Error::NotSetUp) | Ok(_) => {}
         }
         result
     }
@@ -382,8 +405,13 @@ pub mod stand_in {
 
         /// A complete packet arrived: do what the bus would.
         fn run(&mut self) {
-            let [_, length, head, data] = self.packet;
+            let [first, length, head, data] = self.packet;
             self.filled = 0;
+            if first != I2C_HEAD_0 {
+                // Not the word that is known to work on this controller.
+                self.status |= I2C_INT_NO_ACK;
+                return;
+            }
             let bytes = length + 1;
             let address = head >> 1 & 0x7F;
             let reads = head & I2C_HEAD_READ != 0;
@@ -548,7 +576,7 @@ mod tests {
                 // Packet 1: one byte to address 0x40, keep the bus: the
                 // register's number.
                 (0x64, 0x8C),
-                (0x50, 0x0001_0010),
+                (0x50, 0x0001_F010),
                 (0x50, 0),
                 (0x50, 0x0003_0080),
                 (0x50, 2),
@@ -556,7 +584,7 @@ mod tests {
                 (0x64, 0),
                 // Packet 2: read two bytes from address 0x40.
                 (0x64, 0x8C),
-                (0x50, 0x0001_0010),
+                (0x50, 0x0001_F010),
                 (0x50, 1),
                 (0x50, 0x000A_0080),
                 (0x68, 0x80),
@@ -622,6 +650,55 @@ mod tests {
         assert_eq!(bus.registers().written, before);
     }
 
+    /// Linux's first word on this board: protocol I2C in bits 7 to 4,
+    /// controller number 0xf in bits 15 to 12, packet number 1 in bits 23 to
+    /// 16. The stand-in answers no other.
+    #[test]
+    fn the_first_word_of_a_packet_is_the_one_linux_sends_on_this_board() {
+        assert_eq!(I2C_HEAD_0, 1 << 4 | 0xF << 12 | 1 << 16);
+        let mut stand_in = StandIn::new();
+        stand_in.write(I2C_TX_FIFO, 0x10010);
+        stand_in.write(I2C_TX_FIFO, 1);
+        stand_in.write(I2C_TX_FIFO, I2C_HEAD_READ | INA_ADDRESS << 1);
+        assert_eq!(stand_in.read(I2C_INT_STATUS), I2C_INT_NO_ACK);
+    }
+
+    /// One bad message must not cost every look after it: the controller is
+    /// set up again after it, and once more before the next read if that
+    /// set-up was not taken.
+    #[test]
+    fn after_a_failed_message_the_controller_is_set_up_again() {
+        let set_ups = |bus: &mut Bus<StandIn>| {
+            let stand_in = bus.registers();
+            stand_in.writes[..stand_in.written]
+                .iter()
+                .filter(|write| **write == (I2C_CNFG, I2C_CNFG_VALUE))
+                .count()
+        };
+        for mood in [Mood::Absent, Mood::Lost, Mood::Busy] {
+            let mut failed = bus(mood);
+            assert_eq!(set_ups(&mut failed), 1);
+            assert!(failed.read(Register::Shunt1).is_err());
+            assert_eq!(set_ups(&mut failed), 2, "{mood:?}");
+            failed.registers().mood = Mood::Normal;
+            assert_eq!(failed.read(Register::Shunt1), Ok(127 << 3));
+            assert_eq!(set_ups(&mut failed), 2, "{mood:?}");
+        }
+        // The set-up after the failure is not taken either: the next read
+        // begins with it, and reads once it is taken.
+        let mut deaf = bus(Mood::Absent);
+        assert_eq!(deaf.read(Register::Shunt1), Err(Error::NoAnswer));
+        deaf.registers().mood = Mood::Deaf;
+        assert_eq!(deaf.read(Register::Shunt1), Err(Error::Busy));
+        assert_eq!(deaf.read(Register::Shunt1), Err(Error::NotSetUp));
+        deaf.registers().mood = Mood::Normal;
+        assert_eq!(deaf.read(Register::Shunt1), Ok(127 << 3));
+        // A read without data is no fault of the bus: no set-up follows.
+        let mut empty = bus(Mood::Empty);
+        assert_eq!(empty.read(Register::Shunt1), Err(Error::NoData));
+        assert_eq!(set_ups(&mut empty), 1);
+    }
+
     /// Everything the bus can be asked for, and what then went over it.
     #[test]
     fn no_register_of_the_sensor_is_written_and_the_flag_register_is_never_read() {
@@ -666,6 +743,10 @@ mod tests {
         assert_eq!(bus_hz(136_000_000), 100_000);
         assert!(clock_is_usable(136_000_000) && clock_is_usable(408_000_000));
         assert!(!clock_is_usable(0) && !clock_is_usable(1359));
-        assert!(clock_is_usable(544_000_000) && !clock_is_usable(545_360_000));
+        // The edge is 360 kHz: up to there the clock line stays low for the
+        // 1.3 µs the sensor needs, with 8 of a bit's 17 periods low.
+        assert!(clock_is_usable(489_600_000) && !clock_is_usable(490_960_000));
+        let low_ns = |hz: u64| 1_000_000_000 * 8 / 17 / hz;
+        assert!(low_ns(u64::from(I2C_FASTEST_HZ)) >= 1_300 && low_ns(400_000) < 1_300);
     }
 }

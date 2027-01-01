@@ -83,6 +83,9 @@ static GPC_HZ: AtomicU32 = AtomicU32::new(918_000_000);
 
 /// Whether the GPU's power was asked for.
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// Whether the state of the GPU's power domain was asked for.
+#[cfg(feature = "rates-test")]
+static STATE_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the GPU's power was asked for.
 #[cfg(feature = "rates-test")]
@@ -129,6 +132,17 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
         uart::puts(" Hz\n");
     }
     let low = match (number, first >> 24) {
+        // `gpu-power-off`: the domain reads "off" until its power is asked
+        // for. Without the flag it reads "on" from the start, as the board's.
+        #[cfg(feature = "rates-test")]
+        (66, _)
+            if first == 2
+                && has("gpu-power-off")
+                && !ASKED.load(Relaxed)
+                && !(has("gpu-power-on-later") && STATE_ASKED.swap(true, Relaxed)) =>
+        {
+            0
+        }
         (66, _) => 1,
         (22, 6) => u32::from(clock == 31),
         (22, 1) if has("gpu-fast") && ON.load(Relaxed) & GPC != 0 => 918_000_000,

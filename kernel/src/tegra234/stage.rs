@@ -153,6 +153,19 @@ pub struct Readings {
 }
 
 impl Readings {
+    /// What [`Readings::sensor`] must be: the sensor measures as it does from
+    /// its start, so that every look is a new measurement; the first look
+    /// showed both power and temperature; and it was within the limits. A
+    /// look that failed is judged "within" by [`Watch`] until a second one
+    /// fails, which is right while a rate is held and wrong before one is
+    /// raised.
+    pub const fn sensor_read(as_started: bool, look: Look, verdict: Verdict) -> bool {
+        as_started
+            && look.power.is_some()
+            && look.millidegrees.is_some()
+            && matches!(verdict, Verdict::Within)
+    }
+
     /// Whether this stage may act. The error is for serial; nothing is sent.
     pub const fn permit(&self, stage: Stage) -> Result<(), &'static str> {
         if stage.is_full_performance() {
@@ -207,6 +220,27 @@ impl Readings {
 pub struct Line {
     pub stage: Stage,
     pub mhz: Option<u32>,
+}
+
+impl Line {
+    /// The line that must be recorded as passed on the board before this one
+    /// is offered. Stage T4 has three lines, and each needs the one before:
+    /// two units at 306 MHz come before any raised clock with two units, 408
+    /// MHz before 612 MHz, and all three rates together only after 612 MHz.
+    pub const fn before(&self) -> Option<Self> {
+        const fn of(stage: Stage, mhz: Option<u32>) -> Option<Line> {
+            Some(Line { stage, mhz })
+        }
+        match (self.stage, self.mhz) {
+            (Stage::T4, Some(super::raise::GPC_STEP_MHZ)) => of(Stage::T4, None),
+            (Stage::T4, Some(_)) => of(Stage::T4, Some(super::raise::GPC_STEP_MHZ)),
+            (Stage::T5, _) => of(Stage::T4, Some(TARGET_GPC_MHZ)),
+            (stage, _) => match stage.before() {
+                Some(before) => of(before, None),
+                None => None,
+            },
+        }
+    }
 }
 
 /// Read the stage file. `Ok(None)` for a file without a line: lines that are
@@ -279,11 +313,11 @@ impl Image<'_> {
 }
 
 /// Whether a line may run. `recorded` says whether the repository records a
-/// stage as passed on the board. The error is for serial; nothing is sent.
+/// line as passed on the board. The error is for serial; nothing is sent.
 pub fn offer(
     line: Line,
     image: &Image<'_>,
-    recorded: impl Fn(Stage) -> bool,
+    recorded: impl Fn(Line) -> bool,
 ) -> Result<Stage, &'static str> {
     if line.mhz == Some(NEVER_GPC_MHZ) {
         return Err("1173 MHz is never asked for");
@@ -316,7 +350,7 @@ pub fn offer(
         }
         _ => {}
     }
-    if let Some(before) = line.stage.before() {
+    if let Some(before) = line.before() {
         if !recorded(before) {
             return Err("the stage before it is not recorded as passed on the board");
         }
@@ -438,6 +472,9 @@ pub enum Event {
     Rounded(u64, Result<u64, Error>),
     /// The answer is another rate, so the step is not asked for.
     NotAsked(u64),
+    /// The load before this step had a look that failed, or no look at all,
+    /// so the step is not asked for.
+    NotSeen(u64),
     /// A step was asked for, and what the request reported.
     Asked(u64, Result<u64, Error>),
     /// The rate read after it.
@@ -587,6 +624,12 @@ impl<'a> Run<'a> {
             return end;
         }
         for &step in self.plan.steps {
+            // A step follows only a load that was looked at, with every look
+            // showing power and temperature.
+            if !self.watch.step_was_seen() {
+                bench.tell(Event::NotSeen(step));
+                break;
+            }
             let rounded = rate.round(step);
             bench.tell(Event::Rounded(step, rounded));
             match rounded {
@@ -914,7 +957,7 @@ mod tests {
             Err("this image does not hold that stage")
         );
         // The stage before, by the record.
-        let only_t1 = |stage| stage == Stage::T1;
+        let only_t1 = |line: Line| line.stage == Stage::T1;
         let line = Line {
             stage: Stage::T3,
             mhz: None,
@@ -984,10 +1027,38 @@ mod tests {
         ] {
             let line = Line { stage, mhz: None };
             assert_eq!(
-                offer(line, &Image::TARGET, |recorded| recorded != before),
+                offer(line, &Image::TARGET, |recorded| recorded.stage != before),
                 Err("the stage before it is not recorded as passed on the board")
             );
         }
+    }
+
+    /// "First run with fewer units: the GPU's clock is 306 MHz." So a line
+    /// of stage T4 that raises the clock needs the record of the line before
+    /// it: `t4` before `t4 408`, and `t4 408` before `t4 612`.
+    #[test]
+    fn a_line_with_a_rate_needs_the_line_before_it_on_record() {
+        let ask = |text: &[u8], recorded: &[&[u8]]| {
+            let line = |text: &[u8]| parse(text).unwrap().unwrap();
+            offer(line(text), &Image::TARGET, |before| {
+                recorded.iter().any(|r| line(r) == before)
+            })
+        };
+        const NOT: Result<Stage, &str> =
+            Err("the stage before it is not recorded as passed on the board");
+        let to_t3: [&[u8]; 4] = [b"t0", b"t1", b"t2", b"t3"];
+        assert_eq!(ask(b"t4", &to_t3), Ok(Stage::T4));
+        assert_eq!(ask(b"t4 408", &to_t3), NOT);
+        assert_eq!(ask(b"t4 612", &to_t3), NOT);
+        let two_units: [&[u8]; 5] = [b"t0", b"t1", b"t2", b"t3", b"t4"];
+        assert_eq!(ask(b"t4 408", &two_units), Ok(Stage::T4));
+        assert_eq!(ask(b"t4 612", &two_units), NOT);
+        assert_eq!(ask(b"t5", &two_units), NOT);
+        let at_408: [&[u8]; 6] = [b"t0", b"t1", b"t2", b"t3", b"t4", b"t4 408"];
+        assert_eq!(ask(b"t4 612", &at_408), Ok(Stage::T4));
+        assert_eq!(ask(b"t5", &at_408), NOT);
+        let at_612: [&[u8]; 7] = [b"t0", b"t1", b"t2", b"t3", b"t4", b"t4 408", b"t4 612"];
+        assert_eq!(ask(b"t5", &at_612), Ok(Stage::T5));
     }
 
     #[test]
@@ -1365,6 +1436,91 @@ mod tests {
         let (end, _) = go(&mut clock, &mut table);
         assert_eq!(end, End::FellBack);
         assert!(table.has(|e| matches!(e, Event::FallBack(Cause::Limit(Sign::Sensor, _)))));
+    }
+
+    /// "Next step: when a step's 10 seconds of load end with every look
+    /// within the limits." A look that failed is unknown, not within.
+    #[test]
+    fn no_step_follows_a_load_in_which_a_look_failed() {
+        let blind = Look {
+            power: None,
+            millidegrees: Some(40_000),
+        };
+        // Every other look of the load at the rate before fails: never two
+        // in a row, so it is no fall back. But half the load went unseen.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.script = (0..200).step_by(2).map(|n| (1, n, blind)).collect();
+        let (end, boot) = go(&mut clock, &mut table);
+        assert_eq!(
+            clock.sets(),
+            Vec::<u64>::new(),
+            "asked after a half-blind load"
+        );
+        assert_eq!(end, End::NotRaised);
+        assert!(boot.may_work());
+        // The same in the first step: it is held, the second is not asked for.
+        let (mut clock, mut table) = (Clock::new(), Table::new());
+        table.script = vec![(2, 20, blind)];
+        let (end, _) = go(&mut clock, &mut table);
+        assert_eq!(clock.sets(), [408 * MHZ]);
+        assert_eq!(end, End::Held(408 * MHZ));
+        assert!(table.has(|e| *e == Event::NotSeen(612 * MHZ)));
+    }
+
+    /// Before a rate is raised, "the sensor was read" means a reading.
+    #[test]
+    fn a_first_look_that_failed_is_no_reading_of_the_sensor() {
+        let blind = Look {
+            power: None,
+            millidegrees: Some(40_000),
+        };
+        let no_heat = Look {
+            millidegrees: None,
+            ..good()
+        };
+        let judge = |look| Watch::new(Limits::TARGET).look(look, 0, HZ);
+        // The watch calls one failed look "within": it waits for the second.
+        assert_eq!(judge(blind), Verdict::Within);
+        assert!(!Readings::sensor_read(true, blind, judge(blind)));
+        assert!(!Readings::sensor_read(true, no_heat, judge(no_heat)));
+        assert!(Readings::sensor_read(true, good(), judge(good())));
+        // A sensor that was set up otherwise may hand out old values.
+        assert!(!Readings::sensor_read(false, good(), judge(good())));
+        let hot = look(5_000, 1_000, 70_000);
+        assert!(!Readings::sensor_read(true, hot, judge(hot)));
+    }
+
+    /// A counter that gives no time gives no load and no look: nothing may be
+    /// asked for then.
+    #[test]
+    fn a_clock_without_a_rate_raises_nothing() {
+        struct Still(Table);
+        impl Bench for Still {
+            fn now(&mut self) -> u64 {
+                self.0.now()
+            }
+            fn frequency(&self) -> u64 {
+                0
+            }
+            fn look(&mut self) -> Look {
+                self.0.look()
+            }
+            fn load(&mut self) -> Result<(), &'static str> {
+                self.0.load()
+            }
+            fn fan_full(&mut self) {
+                self.0.fan_full()
+            }
+            fn tell(&mut self, event: Event) {
+                self.0.tell(event)
+            }
+        }
+        let (mut clock, mut table) = (Clock::new(), Still(Table::new()));
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        let end = run.raise(&mut clock, &mut table, &mut boot);
+        assert_eq!(clock.sets(), Vec::<u64>::new(), "asked without one look");
+        assert_eq!(end, End::NotRaised);
     }
 
     #[test]

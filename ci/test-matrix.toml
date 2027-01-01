@@ -124,7 +124,7 @@ min_tests = 1378
 name = "orin-rates"
 crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
 features = ["smallaios-arch-nvidia/orin-rates"]
-min_tests = 1455
+min_tests = 1465
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist
