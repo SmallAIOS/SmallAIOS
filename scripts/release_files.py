@@ -4,7 +4,9 @@
 Spec: release-process. The list is `ci/release-files.toml`.
 
     release_files.py matrix
-        Print the kernels of the list as a GitHub Actions matrix.
+        Print the kernels of the list as a GitHub Actions matrix. An
+        `[[archive]]` entry is not in it: its own script builds and checks
+        it (`scripts/orin_archive.py` for the Orin NX).
 
     release_files.py containers
         Print the container image and its platforms as JSON.
@@ -71,6 +73,9 @@ SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 FENCE = re.compile(r"^\s*(```|~~~)")
 TEST_LINE = "[test-matrix]"
 KERNEL_KEYS = ("name", "target", "package", "rustflags")
+# An archive is made by a script of its own from one kernel build. Its name
+# has the version in it.
+ARCHIVE_KEYS = ("name", "script", "target", "package", "bin", "features", "rustflags")
 
 
 class ListError(Exception):
@@ -82,6 +87,7 @@ def load_list(path):
         data = tomllib.load(handle)
     kernels = data.get("kernel", [])
     generated = data.get("generated", [])
+    archives = data.get("archive", [])
     results = data.get("test_result", [])
     container = data.get("container", {})
     notes = data.get("notes", "")
@@ -92,10 +98,17 @@ def load_list(path):
         for key in KERNEL_KEYS:
             if not kernel.get(key):
                 problems.append(f"a [[kernel]] entry has no `{key}`: {kernel}")
+    for archive in archives:
+        for key in ARCHIVE_KEYS:
+            if not archive.get(key):
+                problems.append(f"an [[archive]] entry has no `{key}`: {archive}")
+        if "{version}" not in archive.get("name", ""):
+            problems.append(f"the name of an [[archive]] must have {{version}} in it: {archive}")
     for key in ("image", "package", "platforms", "targets"):
         if not container.get(key):
             problems.append(f"[container] has no `{key}`")
     names = [entry.get("name", "") for entry in kernels + generated + results]
+    names += [entry.get("name", "").replace("{version}", "0.0.0") for entry in archives]
     for name in names:
         if not FILE_NAME.match(name):
             problems.append(f"not a plain file name: {name!r}")
@@ -103,7 +116,7 @@ def load_list(path):
             problems.append(f"{CHECKSUM_FILE} is written by this script; do not list it")
     for name in sorted({name for name in names if names.count(name) > 1}):
         problems.append(f"listed twice: {name}")
-    if not kernels and not generated:
+    if not kernels and not generated and not archives:
         problems.append("the list names no release file")
     if not results:
         problems.append("the list names no test result")
@@ -113,13 +126,16 @@ def load_list(path):
         "notes": notes,
         "kernels": kernels,
         "generated": generated,
+        "archives": archives,
         "test_results": results,
         "container": container,
     }
 
 
-def release_file_names(release_list):
-    return [entry["name"] for entry in release_list["kernels"] + release_list["generated"]]
+def release_file_names(release_list, version):
+    """The files of the release of `version`. An archive has it in its name."""
+    names = [entry["name"] for entry in release_list["kernels"] + release_list["generated"]]
+    return names + [entry["name"].format(version=version) for entry in release_list["archives"]]
 
 
 def workspace_version(root):
@@ -376,7 +392,7 @@ def assemble(args):
     if not COMMIT.match(args.commit):
         problems.append(f"not a full commit id: {args.commit!r}")
 
-    names = release_file_names(release_list)
+    names = release_file_names(release_list, args.version)
     for name in names:
         source = artifacts / name / name
         if not source.is_file():

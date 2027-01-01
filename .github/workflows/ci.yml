@@ -611,6 +611,63 @@ jobs:
           done
 
   # ──────────────────────────────────────────────────────────────────────
+  # The release archive for the Jetson Orin NX (release-v0-3-0-readiness-v1,
+  # design decision 11, task 5.1). `scripts/orin_archive.py` builds the
+  # kernel of `just build-kernel-uefi-gpu-llm`, packs it with a README and
+  # the licences, unpacks the result and fails if it holds anything else:
+  # NVIDIA's GPU firmware (name, checksum), a compiled GPU kernel (name,
+  # first bytes) or a model (name, checksum, first bytes). The release
+  # workflow calls the same script, so what is checked here is what a
+  # release would carry.
+  orin-archive:
+    name: Orin Archive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/orin_archive.py build --version "$version" --out orin-archive
+          echo "ARCHIVE=orin-archive/$(python3 scripts/orin_archive.py name --version "$version")" >> "$GITHUB_ENV"
+      - name: The built archive passes the check a second time
+        run: python3 scripts/orin_archive.py check "$ARCHIVE"
+      # The same check on the same archive with one file too many. Status 1
+      # is "refused"; 0 would be a check that accepts everything, 2 a check
+      # that did not run.
+      - name: The built archive with a planted GPU kernel is refused
+        run: |
+          mkdir planted
+          cp "$ARCHIVE" planted/
+          printf 'a stand-in, not a GPU kernel' > kernels-sm_87.cubin
+          python3 - "planted/$(basename "$ARCHIVE")" <<'PLANT'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as archive:
+              archive.write("kernels-sm_87.cubin", "gpu/kernels-sm_87.cubin")
+          PLANT
+          status=0
+          python3 scripts/orin_archive.py check "planted/$(basename "$ARCHIVE")" > planted.log 2>&1 || status=$?
+          cat planted.log
+          if [ "$status" != 1 ] || ! grep -qF "is a compiled GPU kernel" planted.log; then
+            echo "::error::the check did not refuse an archive with a planted GPU kernel (status $status)"
+            exit 1
+          fi
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: orin-archive
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  # ──────────────────────────────────────────────────────────────────────
   # Jetson Orin UEFI build — advisory.
   #
   # Builds the `aarch64-unknown-uefi` PE32+ artifact (`smallaios-uefi.efi`)
@@ -1976,6 +2033,7 @@ jobs:
       - build-aarch64
       - build-riscv64
       - build-jetson
+      - orin-archive
       - riscv-qemu-smoke
       - aarch64-qemu-smoke
       - neon-kernels

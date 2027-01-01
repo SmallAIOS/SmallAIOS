@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Write the list of crates in the released binaries, with their licences.
 
-Spec: release-process. The binaries are the kernels and the container of
-`ci/release-files.toml`. For each one Cargo is asked which crates it links
-(`cargo tree`, normal dependencies only, for that target and with the default
-features, as the release builds them).
+Spec: release-process. The binaries are the kernels, the kernel inside each
+archive and the container of `ci/release-files.toml`. For each one Cargo is
+asked which crates it links (`cargo tree`, normal dependencies only, for that
+target and with the features that the release builds it with: the default
+ones, or those of the `[[archive]]` entry).
 
     license_list.py --out THIRD-PARTY-LICENSES.md
         Write the list. Fails if a crate has no licence in its manifest.
@@ -61,15 +62,35 @@ def builds(release_list):
         (kernel["name"], kernel["package"], kernel["target"])
         for kernel in release_list["kernels"]
     ]
+    for archive in release_list.get("archives", []):
+        result.append((archive_binary(archive), archive["package"], archive["target"]))
     container = release_list["container"]
     for platform, target in zip(container["platforms"], container["targets"], strict=True):
         result.append((f"container ({platform})", container["package"], target))
     return result
 
 
+def archive_binary(archive):
+    """How the list calls the kernel inside an archive."""
+    return f"{archive['bin']} in {archive['name'].replace('{version}', '*')}"
+
+
+def feature_options(release_list):
+    """{binary: (options for `cargo tree`, more options for the build plan)}
+    for the binaries that are not built with the default features."""
+    return {
+        archive_binary(archive): (
+            ["--no-default-features", "--features", archive["features"]],
+            ["--bin", archive["bin"]],
+        )
+        for archive in release_list.get("archives", [])
+    }
+
+
 def run_cargo(root, arguments):
     result = subprocess.run(
-        ["cargo", *arguments], cwd=root, capture_output=True, text=True, check=False,
+        # CI sets CARGO_TERM_COLOR=always, and colour codes would end up in the list.
+        ["cargo", "--color", "never", *arguments], cwd=root, capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:
         raise LicenceError(f"cargo {' '.join(arguments)} failed:\n{result.stderr.strip()}")
@@ -102,9 +123,9 @@ def parse_tree(output):
     return crates
 
 
-def crates_of(root, package, target):
+def crates_of(root, package, target, features=()):
     return parse_tree(run_cargo(root, [
-        "tree", "--locked", "-p", package, "--target", target,
+        "tree", "--locked", "-p", package, "--target", target, *features,
         "-e", "normal", "--prefix", "none", "--format", TREE_FORMAT,
     ]))
 
@@ -119,10 +140,10 @@ def parse_package_id(package_id):
     return name, version
 
 
-def planned_crates(root, package, target):
+def planned_crates(root, package, target, features=()):
     """Crates that Cargo would compile for the target itself (not for the build host)."""
     graph = json.loads(run_cargo(root, [
-        "build", "--locked", "--release", "-p", package, "--target", target,
+        "build", "--locked", "--release", "-p", package, "--target", target, *features,
         "--unit-graph", "-Z", "unstable-options",
     ]))
     crates = set()
@@ -138,10 +159,12 @@ def planned_crates(root, package, target):
 def collect(root, release_list, verify):
     """{(name, version): {"licence", "place", "repository", "binaries": [...]}}."""
     table = {}
+    options = feature_options(release_list)
     for binary, package, target in builds(release_list):
-        listed = crates_of(root, package, target)
+        features, only_bin = options.get(binary, ([], []))
+        listed = crates_of(root, package, target, features)
         if verify:
-            planned = planned_crates(root, package, target)
+            planned = planned_crates(root, package, target, [*features, *only_bin])
             if not planned:
                 raise LicenceError(f"Cargo plans no crate for {binary}; the check is broken")
             missing = sorted(planned - set(listed))

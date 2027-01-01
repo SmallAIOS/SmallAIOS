@@ -46,6 +46,16 @@ name = "test-result-linux.txt"
 [[test_result]]
 name = "test-result-macos.txt"
 """
+ARCHIVE = """
+[[archive]]
+name = "board-v{version}.zip"
+script = "scripts/board_archive.py"
+target = "b-unknown-uefi"
+package = "pkg-b"
+bin = "kernel-uefi"
+features = "board,gpu"
+rustflags = "-D warnings"
+"""
 FILES = {"kernel-a": b"\x7fELF a", "kernel-b": b"\x7fELF b", "LICENSES.md": b"# Licences\n"}
 RESULTS = ("test-result-linux.txt", "test-result-macos.txt")
 
@@ -274,6 +284,36 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assert_bad_list(LIST.replace('target = "a-unknown-none"\n', ""),
                              "has no `target`")
 
+    def with_archive(self):
+        self.list.write_text(LIST + ARCHIVE, encoding="utf-8")
+
+    def test_archive_is_a_release_file_with_the_version_in_its_name(self):
+        self.with_archive()
+        self.put("board-v0.3.0.zip", b"PK archive")
+        result = self.assemble()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in self.out.iterdir()),
+                         sorted([*FILES, "board-v0.3.0.zip", "SHA256SUMS"]))
+        self.assertIn(f"{hashlib.sha256(b'PK archive').hexdigest()}  board-v0.3.0.zip\n",
+                      (self.out / "SHA256SUMS").read_text(encoding="utf-8"))
+
+    def test_missing_archive_stops_and_is_named(self):
+        self.with_archive()
+        self.assert_stops("the release file is missing: board-v0.3.0.zip")
+
+    def test_archive_of_another_version_does_not_count(self):
+        self.with_archive()
+        self.put("board-v0.2.9.zip", b"PK archive")
+        self.assert_stops("the release file is missing: board-v0.3.0.zip")
+
+    def test_archive_without_the_version_in_its_name_is_rejected(self):
+        self.assert_bad_list(LIST + ARCHIVE.replace("board-v{version}.zip", "board.zip"),
+                             "must have {version} in it")
+
+    def test_archive_without_its_script_is_rejected(self):
+        self.assert_bad_list(LIST + ARCHIVE.replace('script = "scripts/board_archive.py"\n', ""),
+                             "has no `script`")
+
     def test_list_without_test_results_is_rejected(self):
         self.assert_bad_list(LIST.split("[[test_result]]")[0], "names no test result")
 
@@ -489,6 +529,16 @@ class RepositoryListTests(unittest.TestCase):
 
     def test_containers(self):
         self.assertEqual(self.run_script("containers")["platforms"], "linux/amd64,linux/arm64")
+
+    def test_the_real_list_has_the_orin_archive_and_no_x86_64_kernel(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import release_files  # noqa: E402  (same folder)
+        release_list = release_files.load_list(REPOSITORY / "ci/release-files.toml")
+        names = release_files.release_file_names(release_list, "0.3.0")
+        self.assertIn("smallaios-orin-nx-v0.3.0.zip", names)
+        self.assertNotIn("smallaios-x86_64", names)
+        for archive in release_list["archives"]:
+            self.assertTrue((REPOSITORY / archive["script"]).is_file(), archive["script"])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,39 @@ after the repository owner has explicitly allowed it.
 
 None.
 
+## State after the merge of #303
+
+Read from GitHub on 2026-12-31, after the analysis of `develop` at `6a4bc30`
+(task 6.5 of `release-v0-3-0-readiness-v1`). #303 was merged as `25359eb` at
+20:10 UTC that day.
+
+- **No alert is open.** `gh api 'repos/SmallAIOS/SmallAIOS/code-scanning/alerts?state=open'`
+  returns an empty list.
+- **Alert 204 closed by itself.** `rust/cleartext-logging` in
+  `mgmt/src/config.rs`: GitHub set it to `fixed` at 20:18 UTC, with the first
+  analysis of `develop` after the merge. Nobody dismissed it. It was the return
+  of the dismissed alert 169.
+- **Alert 249 never reached `develop`.** `rust/hard-coded-cryptographic-value`
+  in `net/src/quic/protection.rs`, line 436, bytes of a test. It was reported
+  only in the analyses of the pull requests #303 and #305 and is `fixed` in
+  both since the test bytes moved. Nobody dismissed it.
+- **No dismissed alert returned.** GitHub lists 32 dismissed alerts: 197 and
+  198 below, and the 30 of "Dismissed before this record existed". All 32 are
+  still `dismissed`, and no new alert reports one of their places under another
+  number, as 204 did for 169. The Rust analysis of `develop` at `6a4bc30` has
+  nine results, and they are the nine dismissed alerts whose places are still
+  reported: 135, 136, 144, 150, 170, 189, 190, 197 and 198.
+
+To repeat the comparison:
+
+```bash
+gh api 'repos/SmallAIOS/SmallAIOS/code-scanning/alerts?state=open' --jq 'length'
+gh api 'repos/SmallAIOS/SmallAIOS/code-scanning/alerts?state=dismissed&per_page=100' --jq '.[].number'
+```
+
+The first must print 0. The second must print the numbers of this file and no
+other.
+
 ## Dismissed
 
 | Alert | File | Constant | Standard | Reason | State |
@@ -64,7 +97,7 @@ analysis of `develop` at commit `b5405c4` still finds the place.
 | 150, 170 | `kernel/src/syscall/auth.rs` | Zeroed salt buffers that the CSPRNG overwrites | Yes |
 | 135, 136, 144 | `kernel/src/syscall/auth.rs` | Literal passwords in unit tests | Yes |
 | 149 | `kernel/src/syscall/auth.rs` | Zeroed salt buffer, later moved and reported as 170 | No |
-| 169 | `mgmt/src/config.rs` | Test that prints a configuration value, came back as 204 | No |
+| 169 | `mgmt/src/config.rs` | Test that prints a configuration value, came back as 204. 204 closed by itself on 2026-12-31 | No |
 | 45, 52, 86–91 | `security/src/argon2id.rs` | Integer parser and base64 alphabet (RFC 4648) | No |
 | 19–21, 42–44 | `net/src/quic/protection.rs` | Assignment of keys to fields, no logging | No |
 | 27, 28 | `net/src/quic/protection.rs` | See the note below | No |
