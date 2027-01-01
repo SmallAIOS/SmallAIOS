@@ -1838,6 +1838,30 @@ mod tests {
     }
 
     #[test]
+    fn test_nak_from_another_server_ignored() {
+        let nak_from = |client: &DhcpClient, id: [u8; 4]| {
+            let mut nak = make_reply(client.xid, [0; 4], [0; 4]);
+            nak.options_len = 0;
+            nak.add_option(OPT_MSG_TYPE, &[MSG_TYPE_NAK]).unwrap();
+            nak.add_option(OPT_SERVER_ID, &id).unwrap();
+            nak.add_end_option().unwrap();
+            nak
+        };
+        let mut renewing = bound_client(1000);
+        renewing.check_renewal(500);
+        for (mut client, state) in [
+            (requesting_client(), DhcpState::Requesting),
+            (renewing, DhcpState::Renewing),
+        ] {
+            let chosen = client.server_id;
+            client.handle_nak(&nak_from(&client, [203, 0, 113, 99]));
+            assert_eq!(client.current_state(), state);
+            client.handle_nak(&nak_from(&client, chosen));
+            assert_eq!(client.current_state(), DhcpState::Init);
+        }
+    }
+
+    #[test]
     fn test_longest_finite_lease_does_not_overflow() {
         let mut client = bound_client(u32::MAX - 1);
         assert!(client.check_renewal(1).is_none());

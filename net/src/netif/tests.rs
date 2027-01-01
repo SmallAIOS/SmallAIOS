@@ -673,6 +673,14 @@ fn another_station_with_our_ipv4_address_is_counted() {
     bench.expect_drop(&claim, DropReason::AddressConflict, "claim");
 }
 
+#[test]
+fn arp_to_a_multicast_group_is_dropped() {
+    let mut bench = Bench::ready();
+    let mut request = arp_request(OUR_IP);
+    request[0..6].copy_from_slice(ALL_NODES_MAC.as_bytes());
+    bench.expect_drop(&request, DropReason::NotForUs, "arp to all nodes");
+}
+
 // --- IPv6 -------------------------------------------------------------------
 
 #[test]
@@ -902,6 +910,45 @@ fn invalid_objections_do_not_stop_the_duplicate_check() {
     }
     bench.run_for(3_000);
     assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+}
+
+#[test]
+fn ipv6_floods_are_limited() {
+    let ping = ping_v6(OUR_MAC, peer_v6(), our_v6(), b"flood");
+    let question = solicitation(peer_v6(), our_v6());
+    for (frame, per_sec, burst) in [
+        (ping, ECHO_PER_SEC, ECHO_BURST),
+        (question, NEIGHBOUR_PER_SEC, NEIGHBOUR_BURST),
+    ] {
+        let mut bench = Bench::ready();
+        let mut replies = 0;
+        for _ in 0..1000 {
+            bench.now_ms += 1;
+            for _ in 0..5 {
+                bench.interface.device_mut().inject(&frame);
+            }
+            replies += bench.poll().len() as u32;
+        }
+        assert!((per_sec..=per_sec + burst).contains(&replies), "{replies}");
+    }
+}
+
+#[test]
+fn no_answer_to_our_own_mac_address_over_ipv6() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let segment = tcp_segment(1, PORT, b"");
+    for (mut frame, what) in [
+        (ping_v6(OUR_MAC, peer_v6(), our_v6(), b"x"), "echo"),
+        (solicitation(peer_v6(), our_v6()), "question"),
+        (
+            ipv6_frame(OUR_MAC, (peer_v6(), our_v6()), 6, 64, &segment),
+            "TCP",
+        ),
+    ] {
+        frame[6..12].copy_from_slice(OUR_MAC.as_bytes());
+        bench.expect_drop(&frame, DropReason::BadSource, what);
+    }
 }
 
 #[test]
@@ -1345,6 +1392,14 @@ fn question_stays_open_while_received_frames_wait() {
     bench.poll(); // does not reach the answer, and nobody asks again
     bench.poll_tcp(&mut sender);
     assert_eq!(sender.result, Some(Ok(())));
+}
+
+#[test]
+fn late_answers_are_not_believed() {
+    let mut bench = Bench::ready();
+    bench.poll_tcp(&mut Sender::v4(OUR_IP, PEER_IP));
+    bench.run_for(RESOLVE_VALID_MS + 100);
+    bench.expect_drop(&arp_answer(), DropReason::Unexpected, "late");
 }
 
 #[test]
