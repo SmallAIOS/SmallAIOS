@@ -6,6 +6,7 @@ See `proposal.md` for why. This section holds the facts the plan rests on. Each 
 
 - **source** — read in a named public source (list at the end);
 - **board** — read on the project's board under its own Linux on 2026-12-31;
+- **visit 2** — printed by the probe on that board on 2027-01-01 (log outside the repository, SHA-256 `b987e5444b88…0112fb`); all answers are under "What visit 2 showed" in D1;
 - **code** — read in this repository at `ed9249c`;
 - **assumed** — not yet confirmed; the visit or probe that settles it is named.
 
@@ -19,17 +20,17 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | The device hangs under `140a0000.pcie`, PCI domain 8. The NVMe drive is on another root port, domain 4 | board |
 | The Realtek chip is on the Orin NX module, not on the carrier. NVIDIA staff: "the PHY is built-in inside the module and it is a PCIe based card from Realtek", "that one is on PCIe controller #8", and "There is only PCIe/USB interface you can use for ethernet card on Orin NX/Nano" (so no MAC of the SoC reaches the module's connector) | source: NVIDIA forum (read) |
 | The carrier supplies only the transformer and the socket | assumed: design guide DG-10931 and the J401 schematic were found by search but did not load. Task 1.4 reads them |
-| Controller 8 in the device tree: `pcie@140a0000`, two lanes (`p2u_gbe_2`, `p2u_gbe_3`), commented "C8 - Ethernet" | source: Linux v6.12 `tegra234-p3768-0000+p3767.dtsi`. That file is for NVIDIA's own carrier; that the J401 carrier matches it is assumed (visit 1 lists the node) |
+| Controller 8 in the device tree: `pcie@140a0000`, two lanes (`p2u_gbe_2`, `p2u_gbe_3`), commented "C8 - Ethernet" | source: Linux v6.12 `tegra234-p3768-0000+p3767.dtsi`. That file is for NVIDIA's own carrier; that the J401 carrier matches it is assumed (visit 1 lists the node). Visit 2: the device tree the firmware hands over has the port, enabled, with the addresses, clock, power domain and window of this table |
 | The same node names two supplies for the port: a 1.8 V control supply (`vdd_1v8_ao`), and a 3.3 V supply `vdd_3v3_pcie` that is a regulator switched by a pin (always-on GPIO AA.05, active high) | source: same file. Whether this board switches the chip's supply the same way, and what state the firmware leaves the pin in, is not known (visit 1 reads the regulator and the pin) |
 | Its register blocks: control ("appl") at `0x140a0000` (128 KiB); configuration window at `0x2a000000`; address translation at `0x2a040000`; port registers ("dbi") at `0x2a080000`; ECAM at `0x35_3000_0000` (256 MiB) | source: `tegra234.dtsi` |
 | Device memory window: PCI addresses from `0x4000_0000` appear to the CPU at `0x35_2800_0000` (128 MiB, not prefetchable) | source: `tegra234.dtsi` |
 | Clock `PEX2_C8_CORE` = 172; resets `PEX2_CORE_8` = 25 and `PEX2_CORE_8_APB` = 26; power domain `PCIEX4CA` = 13; BPMP controller number 8; interrupts SPI 356 (port, also carries the legacy pin) and SPI 357 (MSI) | source: `tegra234.dtsi` and the three `dt-bindings` headers |
 | SMMU: the port's traffic is tagged with stream ID `0x09` (`TEGRA234_SID_PCIE8`) on the SMMU at `0x8000000`. The node is marked `dma-coherent` and has no `dma-ranges` | source: `tegra234.dtsi`, `tegra234-mc.h` |
 | Neither driver chooses the chip version from the PCI revision. Linux takes bits 20 to 31 of the transmit configuration register, keeps them under the mask `0xfcf` (the "XID"), and compares under `0x7cf` with a table | source: `r8169_main.c` |
-| Revision 15 with ID `10ec:8168` is a chip of the RTL8168H / RTL8111H family | assumed: user reports only, among them another hobby kernel on an Orin Nano ("10ec:8168 rev 15, RTL8168H/8111H"). No source read ties the revision to the family. Settled by the Linux visit |
+| Revision 15 with ID `10ec:8168` is a chip of the RTL8168H / RTL8111H family | assumed: user reports only, among them another hobby kernel on an Orin Nano ("10ec:8168 rev 15, RTL8168H/8111H"). No source read ties the revision to the family. **Visit 2 settles it:** the transmit configuration register reads `0x57100f80`, which is XID `541`, and Linux calls that RTL8168H |
 | Within that family Linux v6.12 knows two XIDs, `541` (RTL8168H) and `6c0` (which Realtek calls RTL8168M), and treats both as its version 46. XID `540` is in the table but switched off; such a chip is refused as unknown | source: `r8169_main.c` |
 | Realtek's driver tells five variants apart: methods 29 and 30 by the version bits, methods 35 and 36 by a further register (MAC OCP `0xD006`) on what would otherwise be method 30, and method 37 for the RTL8168M | source: `r8168_n.c` (a mirror of Realtek's release; the board's copy may be a different release) |
-| Which variant is on the board | not known. Assumed XID `541` until visit 1 |
+| Which variant is on the board | XID `541`: visit 2. Which of Realtek's methods 30, 35 and 36 it is, is not known: that takes the further register, which the probe does not read (it would need a write first). Visit 1 tells |
 | For version 46 Linux asks for the file `rtl_nic/rtl8168h-2.fw`. It holds writes to the PHY. If the file is missing Linux carries on | source: `r8169_main.c`, `r8169_firmware.c` |
 | Realtek's own driver, which the board uses, names files `rtl8168h-1.fw` to `rtl8168h-4.fw` for methods 29, 30, 35 and 36, but only uses files when built with a special option. Built the usual way it carries the PHY patch inside its source as tables of register writes, one routine per variant (none for method 36), and writes them at start-up unless the PHY already reports the patch's version number | source: `r8168_n.c` |
 | So under the board's Linux the chip most likely runs with a patch, loaded without any file and without a kernel message | assumed, from the row above. Visit 1 reads the driver's own status (`hw_ram_code_ver`, `sw_ram_code_ver`) |
@@ -54,10 +55,10 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | The shutdown code does not touch the port's 3.3 V supply | source: `UninitializeController` has no regulator call. What state the supply is in afterwards is not known |
 | The BPMP can be asked whether a clock is on and what state a power domain is in. It cannot be asked whether a reset is on: its reset request knows "put on", "release", "pulse" and "highest number" only | source: `bpmp-abi.h` |
 | The board boots with a device tree: the kernel finds one in UEFI's table | code: `arch/aarch64/src/boot_uefi.rs` |
-| Whether an ACPI table is installed as well | assumed not; the probe prints it |
-| The board's firmware is L4T 36.4.7; the nearest published source is tag `r36.4.5` | board; source. The probe confirms the behaviour, not the tag |
-| Whether UEFI starts port 8 and the Realtek chip on a boot from the USB stick, and whether it gives the chip its memory addresses | not known. The port is started when the firmware connects its driver to it, and the Jetson build has "quick boot" on (`CONFIG_BOOT_QUICK_BOOT_ENABLED=y`), which is assumed to connect only what the chosen boot entry needs. The probe asks the firmware and prints the answer |
-| UEFI has no SMMU driver in that source tree, and its Realtek driver still works. So at that moment the SMMU lets the chip's memory traffic through | source (inference). The probe reads the SMMU's control register |
+| No ACPI table is installed on a boot from the USB stick | visit 2 |
+| The board's firmware is L4T 36.4.7; the nearest published source is tag `r36.4.5` | board; source. Visit 2: the firmware names itself 36.4.7 and did at the handover what that source says (port 8 off) |
+| On a boot from the USB stick UEFI starts the ports of segments 1, 4, 7 and 8 and the Realtek chip, gives the chip its memory addresses, and binds three network services to it | visit 2. So the quick boot of the Jetson build (`CONFIG_BOOT_QUICK_BOOT_ENABLED=y`) does not skip them, at least on that boot |
+| UEFI has no SMMU driver in that source tree, and its Realtek driver still works. So at that moment the SMMU lets the chip's memory traffic through | source (inference). Visit 2 could **not** confirm it: the page is not mapped for writing (most likely not mapped at all), so the register was not read (D12) |
 | A different hobby kernel reports this chip working after a UEFI boot on an Orin Nano, with region 2 at `0x35_2800_4000`, at 941 Mbit/s | source: an issue in another project. Shows it can be done; nothing else is taken from it |
 
 ### What SmallAIOS has
@@ -116,6 +117,67 @@ What the BPMP's answer does not cover: the two resets, which it cannot be asked 
 
 A read that simply never returns cannot be caught. That is why each first access prints a `>>` line beforehand, as elsewhere in the board code, so a hang names its cause, and why the visit is attended.
 
+**As built (tasks 2.1 to 2.7).**
+
+- The reader, the decisions and the numbers are in `kernel/src/tegra234/pcie.rs` behind the kernel feature `orin-pcie`, so that they are tested on a PC. `pcie-probe` switches it on; `orin-net` is to do the same. Register access is in `arch/aarch64/src/pcie_probe.rs`, the questions to UEFI in `pcie_firmware.rs`, the marked read in `marked_read.rs`.
+- The marked read does not change the kernel's fault handler. For one load, with all interrupts masked, the CPU uses a small vector table of its own, before the handover at UEFI's exception level as well. So any other fault ends as it always did. Right after the load it looks at the abort flag and, if one is pending, takes it there.
+- `ISR_EL1` bit A is confirmed in QEMU with a virtual abort at EL1 (`HCR_EL2.VSE`): the flag shows, the abort is taken, and the boot goes on. A physical abort of the Orin's bus has not been tried.
+- Tighter than step 4 above: if UEFI did not list the chip, or if the device tree does not give this kernel's addresses, clock, power domain and window, no register is read after the handover either, whatever the power controller says. The questions to it are still asked.
+- Between the control block and configuration space the probe also checks that the control block still points to ECAM. Without that, nobody knows what would answer there.
+- The first read without an answer is the last one of the whole boot. The SMMU is another block: it is read even if the port or the chip turned out not to be usable, but not after a read without an answer.
+- A `>>` line also comes before each further group of reads in a block, so that a hang is named to within a few reads.
+- The result after the handover is one of these. Only the first is way A of D2.
+
+| `RESULT:` line | Meaning |
+|---|---|
+| the port answers …, and the chip is configured | power, clock and link are up, the chip is the one we know, its regions are in the window and reach it, its memory access is on and it is awake |
+| the port answers …, but NOT configured: *reason* | the reason decides. "memory access is off in the chip" is said only if nothing else is missing; the driver may switch that on by itself (D4), so it does not rule out A |
+| the port is NOT usable | an answer forbids to go on, or there was none; the `STOP` line says which |
+| the port is OFF, *reason* | the power controller said so |
+| UNKNOWN, *reason* | the power controller gave no clear answer, no register could be read for a reason given before the handover, or a page is not mapped as this kernel needs it. Says nothing for or against A |
+
+- The memory pattern is 16 MiB that UEFI gave to the probe, written right after the handover and compared ten or more seconds later from memory, not from the cache.
+
+**What the gate cannot catch:**
+
+- A load that never ends. The `>>` line names it, and someone has to cut the power.
+- An error that the firmware at EL3 takes for itself. Trusted Firmware-A v2.10 does so on the chip before this one (`HANDLE_EA_EL3_FIRST_NS` in `plat/nvidia/tegra/soc/t194/platform_t194.mk`); for the Orin's this is not known.
+- A port held in reset with power and clock on. The resets cannot be asked about, and the power controller's answers say what was last asked for, not what is measured.
+- UEFI's own reads in step 1. To show the IDs and regions, the probe asks UEFI for the first 64 bytes of each function in segment 8, and UEFI gets them with ordinary loads. They are not marked reads, not in the count of registers read, and also happen if the device tree differs. A `>>` line comes before each. UEFI made the same reads when it listed the device.
+- Before the handover the only gate for our own reads is that UEFI lists the chip. The power controller is not asked then, because UEFI's service for it has no time limit.
+- The SMMU's register has no clock or power question of its own, only the mapping check. It is read last before the handover.
+- A device that writes to memory outside the pattern. UEFI's old network buffers are elsewhere, so "intact" is no proof; "DAMAGED" is one.
+
+**What visit 2 showed (2027-01-01, probe image `d0e3b158…`).** 55 registers read, 0 written. No read went without an answer, and no abort was pending.
+
+| The probe asks | Answer |
+|---|---|
+| Device tree | the port is there, enabled; addresses, clock, power domain and window as this design has them |
+| ACPI table installed | no |
+| Ports UEFI started | segments 1, 4, 7 and 8 |
+| PCI devices | 8 in all segments. In segment 8 the port `8:0:0.0` (`10DE:229C`, class `060400`) and the chip `8:1:0.0` (`10EC:8168`, class `020000`) |
+| Network services | 3, all on the chip |
+| Port, before the handover | revision `A1`, command `0x0107`: memory access and bus mastering on. Buses 0, 1, 1; passes on the megabyte from `0x4000_0000` |
+| Port, capabilities | power management at `0x40`, MSI at `0x50`, PCI Express at `0x70`, MSI-X at `0xB0`. Extended: `01`@`100` `19`@`148` `26`@`168` `27`@`18C` `1E`@`1AC` `0B`@`1BC` `0B`@`2BC` `25`@`2F4` `1F`@`300` `0B`@`30C` `0B`@`374` |
+| Chip, before the handover | revision `15`, command `0x0007`: I/O, memory access and bus mastering on; power state D0 |
+| Chip, regions | I/O at `0x2A10_0000`; region 2 at `0x4000_4000` and region 4 at `0x4000_0000`, both 64-bit. Region 2 appears to the CPU at `0x35_2800_4000` and answers there |
+| Chip, capabilities | power management at `0x40`, MSI at `0x50`, PCI Express at `0x70`, MSI-X at `0xB0`, vital product data at `0xD0`. Extended: error reporting `0x100`, virtual channel `0x140`, device serial number `0x160` (there; not read, because it holds the MAC address), latency tolerance `0x170`, L1 substates `0x178` |
+| PCIe link | active, generation 1, one lane. At best: port generation 4 and two lanes, chip generation 1 and one lane |
+| Chip version | transmit configuration `0x57100f80`: XID `541`, RTL8168H |
+| Receiver and transmitter, before the handover | both on |
+| Cable | link at 1000 Mb/s (PHY status `0x93`) |
+| MAC address | set |
+| SMMU's control register | **not read.** The probe's mapping check said "not mapped for writing" (D12) |
+| After the handover: power domain 13 | `0x0`, off |
+| After the handover: clock 172 | `0x0`, off |
+| `RESULT` | the port is OFF after leaving UEFI, its power domain is off |
+| Port and chip after the handover, control block | not read, because the port is off |
+| 16 MiB pattern after 10 s | intact |
+
+The rest was as in a normal boot: fan at full speed 249 ms after the handover and turning at 6,219 to 6,311 rpm, 90 heartbeats with `unexpected=0`, work accepted, 37.8 to 38.3 °C, live panel on, no `FATAL`.
+
+The PHY patch word and Realtek's name for the variant are not among the probe's questions. They stay open until visit 1 or visit 4.
+
 *Alternative:* skip the probe and write the bring-up code straight away. Rejected: it is the large branch, and the probe may show a cheaper one.
 
 ### D2. Three ways to a live port; the probe picks
@@ -128,8 +190,10 @@ A read that simply never returns cannot be caught. That is why each first access
 
 Decision:
 
-- Visit 2 answers A. If A holds, go on.
-- If not, visit 3 tries B, with the probe's step 4 as the test, and compares everything that already works (fan, tick, BPMP, screen, files read from the stick, GPU build, idle temperature) with and without the table entry. B is acceptable for reaching the first milestones because it is not permanent and is one small, well-marked piece of loader code. It is not acceptable as the final answer for a board that must be containable: a later firmware may behave otherwise, and a contained guest does not own the port anyway.
+- Visit 2 answers A. If A holds, go on. **Answered 2027-01-01: A is out.** The power controller reports the port's power domain and its clock as off after the handover.
+- **Chosen now: B.** Reason: it is small, it is undone by a power cycle, and UEFI had started port and chip by itself, so there is something to keep alive. For the same reason **B2 is not needed**. The owner approved B on 2027-01-01 for one attended visit, and nothing else: no write to a register of the port or the chip.
+- **C follows as its own change** (`tegra234-pcie-root-port-v1`) for the final product, whatever visit 3 shows.
+- Visit 3 tries B, with the probe's step 4 as the test, and compares everything that already works (fan, tick, BPMP, screen, files read from the stick, GPU build, idle temperature) with and without the table entry. B is acceptable for reaching the first milestones because it is not permanent and is one small, well-marked piece of loader code. It is not acceptable as the final answer for a board that must be containable: a later firmware may behave otherwise, and a contained guest does not own the port anyway.
 
 **What B changes besides port 8** (source: `r36.4.5`, facts table). The firmware makes the same "is there an ACPI entry" test in the exit step shared by its controller drivers, in the USB host and USB device controller drivers and in the display driver. With the entry present:
 
@@ -137,9 +201,54 @@ Decision:
 - the USB host controller is left active on purpose;
 - the screen is left running if a display mode is active, instead of by the device-tree rule used today. The boot screen may behave differently.
 
-Not known, and the reason B needs its own attended visit: whether the drivers above those (USB, NVMe, the Realtek network driver) still stop their devices' memory traffic at the handover when the power-down is skipped. A device left running would go on writing into memory that then belongs to the kernel. Upstream EDK2's drivers are believed to stop their devices themselves at the handover (from memory, not read for this build). So in visit 3 the probe also prints, after the handover, whether the chip's receiver and transmitter are still enabled, and it lays a pattern over a block of free memory right after the handover and checks it again before it ends.
+The reason B needs its own attended visit: a device left running would go on writing into memory that then belongs to the kernel. What the sources say about each is under "Who may still write to memory" below; whether it holds on the board is open. So in visit 3 the probe also prints, after the handover, whether the chip's receiver and transmitter are still enabled, and it lays a pattern over a block of free memory right after the handover and checks it again before it ends.
 
 Other firmware code tests for the entry earlier (device-tree fix-ups made for the operating system at "ready to boot"). Installing the entry as the very last step before the handover leaves those as they are today. The installation itself may allocate memory, so it comes before the final memory-map read.
+
+**B as built (task 2.10).** Two features of `arch/aarch64`, each with its own image (`just build-kernel-uefi-pcie-keep` builds both):
+
+- `pcie-keep`: the probe of D1, plus the entry (`pcie_keep.rs`), plus a watch over memory (below).
+- `memory-watch`: the same without the entry. It is the comparison, and its log says so.
+
+The normal image and the plain probe image hold none of it, and the comparison image nothing of the entry. CI checks that by symbols and texts.
+
+What is installed (`kernel/src/tegra234/empty_acpi.rs`, tested on a PC): a root pointer of revision 2 with both checksums, and an extended system table with a header and no entry (ACPI 6.5, §5.2.5.3 and §5.2.8). NVIDIA's test does not look at the content; it is valid because someone else may follow the pointer. It lies in one page of type "ACPI reclaim", which the kernel never uses. It is the last thing done before the final memory map is read.
+
+| Question | Answer |
+|---|---|
+| Who in UEFI is told when the entry is installed? | The core signals the event group that carries the entry's identifier (`InstallConfigurationTable.c`). In the open tree only `EqosDeviceDxe` listens, once per started MAC of the SoC. It would put the MAC's address into an ACPI table, looks for that table in the firmware's own list and not behind our pointer, finds none and returns. In visit 2 all network services were on the Realtek chip, so most likely it is not even registered. Upstream's `PcatRealTimeClock` listens too, but is for PCs and not in this firmware's file list. Binary drivers (Realtek, display) cannot be checked |
+| And an entry that is there already? | It is left alone, nothing is installed, and the log says so. It does the same work |
+| `ExitBootServices` may fail once and be repeated | The entry is installed once, outside that loop. Between the tries only the memory map is read again. Tested in QEMU with a wrong map key |
+| The installation fails | `NOT INSTALLED` with the reason; the boot goes on as an ordinary probe |
+| Does UEFI code that stores settings see the entry? | The code that tests for the entry and may store something (platform configuration in `PlatformBm.c`, `NvidiaConfigDxe`, boot managers) runs before our image is started. After the installation the kernel calls only `GetMemoryMap` and `ExitBootServices`, and it never returns to UEFI: if the handover fails for good, it stops with `FATAL`. No runtime service is called; the field that leads to them is private to `uefi.rs` and read nowhere, which the check script tests |
+| Does our kernel look for ACPI? | No. It takes everything from the device tree. Only the probe asks whether the entry is there |
+
+**Who may still write to memory** (source: `r36.4.5` of edk2-nvidia and of NVIDIA's EDK2, unless marked). The danger of B: with the power on, a device that nobody stops goes on writing.
+
+| Device | At the handover, with the entry |
+|---|---|
+| Network chip | EDK2's network layer (`SnpDxe/Snp.c`) shuts the driver below it down and stops it at the handover. That helps only if Realtek's driver is of that kind; its name `RtkUndiDxe` says so, the binary cannot be read. The image prints before the handover how many drivers on the chip are under that layer. What the chip then does is the binary's affair, so after the handover the image prints whether **receiver and transmitter are still on** |
+| USB host | `XhciDxe` halts the controller itself |
+| NVMe (port 4) | `NvmExpressDxe` does nothing at the handover. The controller stays on, with no command open, so it has nothing to write |
+| Display | reads memory, does not write it |
+| Ports 1 and 7 | what sits there is not known. EDK2's PCI driver switches bus mastering on only for devices whose driver asks, and does not switch it off at the handover |
+
+What limits the damage without touching a register:
+
+- EDK2 gives PCI devices shared memory only as types 4 and 6 (`PciRootBridgeIo.c`). In the map our kernel gets at the handover, that memory is not free, even where a driver frees it during the exit. The kernel's heap takes only memory that this last map calls free. So leftover writes land in old buffers that nobody uses, as long as the device keeps to them.
+- A receiver left on stops by itself when its ring is used up, because nobody hands the entries back.
+- Neither is certain. To be certain, bus mastering would have to be switched off: one register write, which is **not approved and not built in**.
+
+So the image looks. Right after the handover it takes a sum of every page UEFI did not leave free (types 2 to 6, 9 and 10), and compares when the kernel is up, after the probe's ten seconds, and after five minutes. It prints how many pages changed and where, never what is in them. An abort that arrives during such a pass is printed with its syndrome, and the page is read again, so it is neither lost nor taken for a change. A `>>` line comes right after the handover and before each pass, so that a stop there is not blamed on UEFI's exit. It **cannot see**: writes before the first sum; the pages it leaves out because the kernel writes there (page tables, the stack and its surroundings); free memory, with the heap in it, outside the 16 MiB pattern; the kernel's own image; memory UEFI calls reserved.
+
+**What else stays on** (source; the board has to show it):
+
+- *Power and heat.* Ports 1, 4, 7 and 8, USB, the fan's PWM, I2C, SD, pin control, display and the SoC's MACs keep power, clock and reset as UEFI had them. The module may idle warmer. Our cooling limits apply unchanged.
+- *Fan.* Without the entry UEFI stops the PWM at the handover; with it the fan goes on turning until our driver sets it to full speed.
+- *Screen.* In the firmware's automatic mode, with an ACPI entry, the display is kept if a display mode is set, else it is reset. We expect it to stay on. If it is reset the screen is dark, and our live panel writes only to memory.
+- *Our drivers.* Clock, reset and rate of the fan are set again from scratch by ours, as today.
+
+**What visit 3 must compare, with and without the entry:** port, link, regions and `RESULT`; receiver and transmitter; the 16 MiB pattern and the three looks at UEFI's old memory; time of the fan's start and its speed; tick; the power controller's answers; temperature, also after five idle minutes; screen and live panel; the model files read from the stick, which stay in watched memory. The log of visit 2 is a third comparison, but it lacks the five minutes, the looks at memory and the model files. The GPU build is **not** compared in this visit: it is another image.
 
 **If the firmware never started the port** (probe step 1), B has nothing to keep alive. The loader would then first ask the firmware to connect its drivers to that port (a standard UEFI call; nothing is stored), let it train the link and assign the regions, and then apply B. This is "B2". It makes the firmware's Realtek driver touch the chip, which may leave a PHY patch in it (D7).
 - C is written as a separate change, `tegra234-pcie-root-port-v1`, when visit 2 or 3 shows it is needed or when the owner wants B replaced. This change's board stages then wait for it; all PC-side work goes on.
@@ -284,6 +393,9 @@ Order of service, each a milestone the owner can see from another machine:
 A device that masters the bus can write wherever its addresses point. Today nothing stands between this chip and all of memory except the driver giving it the right addresses.
 
 - The probe reads the SMMU's global control register and reports whether it translates, passes through or blocks unknown streams. The driver does not program it.
+- **Visit 2: not read.** The probe stopped at "not mapped for writing". Most likely the page is not mapped at all: UEFI maps the devices named in `T234ResourceConfig.c` and those its drivers ask for, the SMMU is not in that list, and this firmware has no driver for it (source: edk2-nvidia `r36.4.5`). The check asks the MMU about a write, because all device pages the kernel uses are also written. For a pure read that is stricter than needed, and it cannot tell "read-only" from "not mapped".
+- The check is **left as it is**. Asking about a read instead would not help, as there is most likely nothing mapped to read. What would help is a page-table entry of our own after the handover. `one_page::map_like` can add one, but only once per boot, and the fan's speed signal uses that. Proposal for a later image, not for visit 3: let it take its one spare table only when it needs one (on the board the fan's page needed none), then make one marked read as the last act of the probe. Linux reads this register at every start and its device tree gives the SMMU no clock or power domain of its own, so the read should be safe.
+- Until then it is **open** whether the SMMU lets stream `0x09` pass without set-up. That UEFI's network driver works speaks for it, but is no proof for the time after the handover.
 - If it passes through (expected): we say plainly in the guide that the chip is not confined.
 - If it blocks stream `0x09`: receive would fail silently. Then this change stops at the board stage until `tegra-smmu-isolation-v1` can attach that stream, and the SMMU work is pulled forward.
 - `tegra-smmu-isolation-v1` lists the PCIe stream IDs as `0x10` to `0x17`. The device tree says `0x09` for this port and `0x13` for the NVMe port. A task corrects that text.
@@ -297,6 +409,7 @@ A device that masters the bus can write wherever its addresses point. Today noth
 | **Interface layer and TCP on the PC**, with a loop-back device and with the model, including loss, reordering and duplication | Protocol behaviour, limits, timeouts | Timing on the board |
 | **Fuzzing** (D11) | No panic or out-of-bounds access on hostile input | Correct protocol behaviour |
 | **QEMU: marked read and the question to the firmware.** A read that faults on purpose; QEMU's UEFI asked for its PCI devices with and without a network device attached | That a fault on a probe read is caught and reported, and that "the firmware lists nothing" leads to no raw read | That a dead Tegra block faults rather than hangs, or that NVIDIA's firmware answers like QEMU's |
+| **QEMU: way B.** The entry installed for real in QEMU's UEFI; also refused, already there, a failed first `ExitBootServices`, a chip left running, and old memory changed on purpose | That the entry is at the handover and is valid, that every failure leaves an ordinary probe, and that the watch finds a changed page | That NVIDIA's firmware then leaves the port on: QEMU's has no such code. That the watch finds a device's write: the test changes the page with the CPU |
 | **QEMU: ECAM reader** against the `virt` machine's own host bridge with any PCI device attached | The reader, capability walk and limits on a second, independent implementation of configuration space | Anything about the Tegra port |
 | **QEMU: the stack end to end** through `rtl8139` in C+ mode, driven by a small test-only front end that shares the ring code (same descriptor format; ring address and command registers at the same offsets; transmit-poll at `0xD9` instead of `0x38`) | Ring handling, 64-bit addresses, barriers and DMA against QEMU's implementation; ARP, ping, TCP and HTTP from a real client (the test runner) in CI | The 8168's start-up, its PHY, its version settings. It is a relative, not the chip. The front end is test-only and is never built into a board image |
 | **The board** | Everything else | — |
@@ -311,7 +424,7 @@ Every visit is attended from power-on to power-off. Each ends at once on: a miss
 |-------|------|-------|----------------|-----------|
 | 0a | Facts under Linux | **1** (Linux, owner types) | command output on the terminal | all commands have run; output kept outside the repository |
 | 0b | Probe image | **2** | lines `[pcie]` before and after the handover: port up or down, IDs, link, chip version, SMMU state | the probe's last line, or 60 s |
-| gate | A, B or C (D2) | **3**, only if A failed and the owner agreed to B | the same lines with the table entry installed; whether the chip was left running; screen, fan, temperature and stick files as before | probe's last line; one more boot without the entry to compare |
+| gate | A, B or C (D2) | **3**, only if A failed and the owner agreed to B | the same lines with the table entry installed; whether the chip was left running; whether UEFI's old memory changes; screen, fan, temperature and stick files as before | the watch's last line, after five minutes; before it one boot without the entry to compare |
 | 1 | Driver, model, fuzz targets, QEMU tests (PC only; may start before visit 1) | — | CI results | — |
 | 2 | Chip start-up on the board, first boot from power off | **4** | chip version and variant, the PHY's patch word, link speed, MAC shown as "set", counters; a pattern test sent to and from a machine on the cable; the same once more after a warm restart from Linux | link and pattern results printed for both boots |
 | 3 | Interface layer | **5 — M1** | `ping` from the other machine is answered, IPv6 first, then IPv4 | 1,000 pings each, loss and times recorded |
@@ -397,7 +510,7 @@ What we want out of it: the chip name and variant as Realtek's driver gives it; 
 - [A read of a dead block hangs the kernel or raises a fault] → the firmware is asked before the handover and the BPMP after it; each first access is announced; faults on probe reads are caught and pending aborts are looked for (D1); the probe is its own image. A read that never returns ends the visit by hand.
 - [The chip is not the variant we plan for] → the version table is keyed by what the chip says; an unknown version stops with its number; visit 1 tells us before any driver code is written for the wrong one. For a variant Linux v6.12 does not know, the settings have no clean source yet (D7).
 - [The link stays at 100 Mb/s without the patch] → measured in visit 4; owner decision (D7).
-- [The SMMU blocks the chip's stream] → read by the probe; stop and pull the SMMU work forward (D12).
+- [The SMMU blocks the chip's stream] → still open, visit 2 could not read its register (D12); if it does, stop and pull the SMMU work forward.
 - [The chip writes outside its buffers] → not preventable here. One fixed block, correct sizes checked at build time, and a canary pattern around the block that the soak test checks.
 - [Frames from the cable crash a parser] → fuzzing before the cable is used; copy-out before parsing; fixed-size tables.
 - [Polling starves during a long operator] → drops are counted and shown; the measured numbers decide about D9's later steps.
@@ -416,7 +529,7 @@ What we want out of it: the chip name and variant as Realtek's driver gives it; 
 
 Decisions for the owner. Work can start on stage 0 and stage 1 without them; each is needed by the stage named.
 
-1. **May we try way B (keep the port alive with a temporary table entry in memory), and B2 (first ask the firmware to start the port) if the firmware did not start it?** Needed after visit 2 if the port is found off. *Recommendation: yes, on one attended visit, as a step to the first milestones, with C planned as its own change afterwards.* It writes nothing to the board, but it also keeps USB and every other block the firmware used powered, and may change how the screen is handed over (D2). If visit 3 shows any device still writing to memory, B is dropped.
+1. **May we try way B (keep the port alive with a temporary table entry in memory), and B2 (first ask the firmware to start the port) if the firmware did not start it?** **Answered 2027-01-01: B yes, on one attended visit. B2 is not needed, because the firmware had started the port. No write to a register of the port or the chip is approved.** *Recommendation was: yes, on one attended visit, as a step to the first milestones, with C planned as its own change afterwards.* It writes nothing to the board, but it also keeps USB and every other block the firmware used powered, and may change how the screen is handed over (D2). If visit 3 shows any device still writing to memory, B is dropped.
 2. **If C is needed, is it wanted now or after M1 via B?** *Recommendation: after M1 if B works; at once if B fails, since nothing on the board can go on without a live port.* C is the largest item (1,500 to 2,500 lines and four to eight visits, estimated) and needs the BPMP list opened to power, clock and reset changes for this port.
 3. **If the link will not reach 1000 Mb/s without Realtek's PHY patch: accept 100 Mb/s, or allow the file on the USB stick?** Needed after visit 4. *Recommendation: accept 100 Mb/s; it is far more than the chat endpoint needs, and it keeps the board free of blobs for networking.*
 4. **Is the board's network a bench network where plain HTTP without login is acceptable?** Needed before visit 6. *Recommendation: yes for the bench; nothing else until TLS and login exist on the board.*
@@ -436,6 +549,9 @@ Decisions for the owner. Work can start on stage 0 and stage 1 without them; eac
 - [Linux v6.12 `pcie-tegra194.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/pci/controller/dwc/pcie-tegra194.c) — order of the port's bring-up, supplies, pins and reference clock, for sizing way C
 - [edk2-nvidia `r36.4.5`, `PcieDWControllerDxe/PcieControllerDxe.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Drivers/PcieDWControllerDxe/PcieControllerDxe.c) — ECAM set-up, shutdown at the handover; [`Jetson.defconfig`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Platform/NVIDIA/Jetson/Jetson.defconfig) and [`NVIDIA.fvmain.fdf.inc`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Platform/NVIDIA/NVIDIA.fvmain.fdf.inc) — which drivers the firmware contains
 - edk2-nvidia `r36.4.5`, the other places that test for an ACPI entry at the handover: [`DeviceDiscoveryDriverLib.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Library/DeviceDiscoveryDriverLib/DeviceDiscoveryDriverLib.c), [`XhciControllerDxe.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Drivers/XhciControllerDxe/XhciControllerDxe.c), [`XusbControllerDxe.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Drivers/XusbControllerDxe/XusbControllerDxe.c), [`NvDisplayControllerDxe.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Drivers/NvDisplayControllerDxe/NvDisplayControllerDxe.c); lane PHY and lane-group drivers for sizing: [`TegraP2UDxe`](https://github.com/NVIDIA/edk2-nvidia/tree/r36.4.5/Silicon/NVIDIA/Drivers/TegraP2UDxe), [`UphyConfigurationDxe`](https://github.com/NVIDIA/edk2-nvidia/tree/r36.4.5/Silicon/NVIDIA/Drivers/UphyConfigurationDxe); [`NVIDIA.common.dsc.inc`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Platform/NVIDIA/NVIDIA.common.dsc.inc) — the quick-boot setting
+- edk2-nvidia `r36.4.5`, for way B: [`EqosDeviceDxe`](https://github.com/NVIDIA/edk2-nvidia/tree/r36.4.5/Silicon/NVIDIA/Drivers/EqosDeviceDxe) — the one listener to the ACPI entry; [`PlatformBm.c`](https://github.com/NVIDIA/edk2-nvidia/blob/r36.4.5/Silicon/NVIDIA/Library/PlatformBootManagerLib/PlatformBm.c) — who tests for it and stores settings, and when; `T234ResourceConfig.c` and `SystemResourceLib.c` — which device pages are mapped
+- NVIDIA's EDK2 [`r36.4.5`](https://github.com/NVIDIA/edk2/tree/r36.4.5): `MdeModulePkg/Core/Dxe` (`InstallConfigurationTable.c`, `DxeMain.c`, `Event.c`), `NetworkPkg/SnpDxe/Snp.c`, `MdeModulePkg/Bus/Pci` (`XhciDxe`, `NvmExpressDxe`, `PciBusDxe`, `PciHostBridgeDxe/PciRootBridgeIo.c`) — what happens when the entry is installed and at the handover
+- ACPI specification 6.5, §5.2.5.3, §5.2.6 and §5.2.8 — root pointer, table header, extended system table
 - [NVIDIA forum: "Enable Ethernet Controller in Orin NX 8GB Devicetree"](https://forums.developer.nvidia.com/t/enable-ethernet-controller-in-orin-nx-8gb-devicetree/286982) — the chip is on the module, on controller 8
 - [Jetson Orin NX and Orin Nano Design Guide DG-10931-001](https://www.mouser.com/pdfDocs/Jetson_Orin_NX_Series_and_Orin_Nano_Series_Design_Guide_DG-10931-001_v11.pdf) — Ethernet pins of the module (search result only)
 - [Jetson Linux Developer Guide r36.4, Orin NX and Nano adaptation](https://docs.nvidia.com/jetson/archives/r36.4/DeveloperGuide/HR/JetsonModuleAdaptationAndBringUp/JetsonOrinNxNanoSeries.html) — lane configurations

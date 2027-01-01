@@ -17,7 +17,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-#[cfg(feature = "orin-gpu")]
+#[cfg(any(feature = "orin-gpu", feature = "pcie-probe"))]
 use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::tegra234::tach::{self, Speed, StartError};
 use smallaios_kernel::tegra234::{bpmp::Client, ZONE_TJ_MAX};
@@ -282,6 +282,15 @@ pub fn ask_for_gpu(request: Request) -> Result<[u32; 2], Error> {
             sensor.client.request_for_gpu(request)
         })
         // Nobody watches the temperature: then nobody may use the GPU.
+        .unwrap_or(Err(Error::NotPermitted))
+}
+
+/// Ask the power controller about the network chip's PCIe port. Questions
+/// only: the client refuses everything else.
+#[cfg(feature = "pcie-probe")]
+pub fn ask_for_pcie(request: Request) -> Result<[u32; 2], Error> {
+    SENSOR
+        .with(|sensor| sensor.client.request_for_pcie(request))
         .unwrap_or(Err(Error::NotPermitted))
 }
 
