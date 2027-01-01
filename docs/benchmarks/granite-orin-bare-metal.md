@@ -58,3 +58,26 @@ for token, and was on the screen as well:
 
 The answers have different lengths (7 and 31 steps), so the rates are not of
 exactly the same work.
+
+## Board record of v0.3.0
+
+2027-01-01, attended. The kernel is the one of the rehearsal of the release
+workflow (run 53122440531, commit `e07441d`), taken from
+`smallaios-orin-nx-v0.3.0.zip`. SHA-256 of `EFI/BOOT/BOOTAA64.EFI`:
+`8af51b7bc8e4a932d13859ac7cf516a7e09a3a1b9a8697f5c715497c62c51816`. Two boots,
+each from a cold start, the same model and question as above. Both show
+"SmallAIOS 0.3.0", and every answer is the reference's 7 tokens.
+
+| Measure | Boot 1, no GPU settings | Boot 2, CPU | Boot 2, GPU for the matrix products |
+|---|---|---|---|
+| Prompt, 37 tokens | 12.38 tokens/s | 12.41 tokens/s | 10.83 tokens/s |
+| Answer, 7 steps | 6.18 tokens/s | 6.11 tokens/s | 8.48 tokens/s |
+
+- Boot 1 did not touch the GPU. Highest temperature in a heartbeat: 38.0 °C.
+- Boot 2: all ten GPU steps passed. In the second pass 7,400 of 7,400 products
+  were compared, all with the CPU's bits. Highest temperature in a heartbeat:
+  39.7 °C.
+- Fan at full speed in both.
+- Serial logs, not in the repository: `2027-01-01-release-boot1-cpu.log`
+  (SHA-256 `cd3bf9c4…`) and `2027-01-01-release-boot2-gpu.log` (`7da0f0f2…`).
+- Not shown: power was not measured, and the GPU ran at 306 MHz.
