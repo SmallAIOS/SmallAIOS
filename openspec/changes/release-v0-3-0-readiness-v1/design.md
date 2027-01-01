@@ -185,13 +185,15 @@ Contents: `EFI/BOOT/BOOTAA64.EFI` from `just build-kernel-uefi-gpu-llm`, a one-p
 
 Supported and tested: Orin NX 16 GB, firmware 36.4.7. Other Orins are "not tried".
 
+**As built (task 5.1, 2026-12-31).** `scripts/orin_archive.py` makes and checks the archive; the CI job "Orin Archive" and `release.yml` call it, and `ci/release-files.toml` names the archive and the build of its kernel in an `[[archive]]` entry. The archive has five files and no top folder, so that the folder `EFI` can be copied straight to a stick: `EFI/BOOT/BOOTAA64.EFI`, `README.txt`, `LICENSE.txt` (Apache-2.0), `LICENSES/Inter-OFL-1.1.txt`, `LICENSES/MIT-nvgpu.txt`. The kernel links no third-party crate, and the build fails if that changes. The scripts that fetch the model, copy the firmware and build the GPU kernels are not in the archive: they come from the source at the tag, and the guide of task 5.3 must say so. The check cannot find a firmware file that is built into the kernel, because only the checksums of the firmware are known; it limits the kernel to 16 MiB and looks for the start of a compiled GPU kernel at every place of every file.
+
 **What may be shipped** (reading of the texts, not legal advice):
 
 | Part | Licence as read | v0.3.0 |
 |---|---|---|
 | Our kernel, sources, the PTX that our Rust compiler writes | Ours, Apache-2.0 | ship the kernel and sources |
-| GPU kernels after `ptxas` or `nvcc` | The CUDA EULA names no general right to pass on compiler output. It only forbids translating output for other platforms, and lists distributable parts, to which `ptxas` does not belong. Our images contain only our code, but the right is **not clearly stated**. Section 1.3 says that you hold the rights in your own applications. That speaks for shipping, but it does not name compiler output | do not ship; the user runs `scripts/build_gpu_kernels.py` |
-| GPU firmware | The "NVIDIA Driver License Agreement" of L4T r36.4, section 1.1(d), allows unchanged copies for use with systems under an OSI licence if the licence goes along. So shipping is **probably allowed**. But the licence can be withdrawn, disclaims critical use and makes the user liable; the text of our exact package (36.4.7) was not compared | do not ship; the owner decided so on 2026-12-28. The user runs `scripts/orin-gpu-firmware.sh` with an own L4T package |
+| GPU kernels after `ptxas` or `nvcc` | Text: the CUDA Toolkit End User License Agreement, "Last updated: January 12, 2024", as installed with CUDA 12.6.3 (`EULA.txt`). It names no general right to pass on compiler output. Section 1.1.1 allows to "Distribute those portions of the SDK that are identified in this Agreement as distributable"; Attachment A (2.6) lists them, all libraries and headers, and neither `ptxas` nor `nvcc` is among them (the word `ptxas` is not in the text). Section 1.1.2 point 4: "Unless a developer tool is identified in this Agreement as distributable, it is delivered for your internal use only"; that speaks of the tool, not of what it writes. Output is named once, in 1.2 point 8: no reverse engineering of "the output generated using SDK elements for the purpose of translating such output artifacts to target a non-NVIDIA platform". Section 1.3 point 2: "You hold all rights, title and interest in and to your applications". That speaks for shipping, but it does not name compiler output. Section 2.1 fits our use: "to develop applications only for use in systems with NVIDIA GPUs". Our images contain only our code, but the right is **not clearly stated** | do not ship; the user runs `scripts/build_gpu_kernels.py` |
+| GPU firmware | Text: the "NVIDIA Driver License Agreement (v. November 23, 2023)" in `/usr/share/doc/nvidia-l4t-firmware/copyright` of the package `nvidia-l4t-firmware` 36.4.7-20250918154033. It is the same agreement, word for word, as the Tegra licence file of L4T r36.4. The package has no other licence for the files in `ga10b`, and its header says: "If the License or Copyright for a file is not available, the file is packaged under the NVIDIA EULA License described below." Section 1.1 grants a "non-exclusive, revocable, non-transferable" licence, and 1.1(d) allows to "Distribute the SOFTWARE provided for use with operating systems distributed under the terms of an OSI-approved open source license", if "the binary files thereof are not modified in any way" and "this Agreement is provided to each SOFTWARE recipient". So shipping is **probably allowed**. But: the licence is revocable and ends by itself on a breach (section 7; "Your prior distributions according to this Agreement are not affected by termination"); 2.10 says the software "is not tested or certified by NVIDIA" for a "Critical Application", with avionics as an example; 2.11 makes the user "defend, indemnify and hold harmless NVIDIA". Not in this table before: 2.1 allows firmware "only ... in NVIDIA Platforms", which an Orin is, and names no operating system, so use under SmallAIOS is inside it as read; 2.9 forbids use "in any manner that would cause it to become subject to an open source software license", so the files would have to stay apart from our Apache-2.0 parts under their own licence; 2.2 and 2.6 forbid reverse engineering and getting around "encryption, security ... or authentication", and our driver loads the files unchanged and looks into none | do not ship; the owner decided so on 2026-12-28. The user runs `scripts/orin-gpu-firmware.sh` with an own L4T package |
 | Granite 4.0 350M weights | Apache-2.0, may be passed on with its licence | do not ship: about 0.7 GB, and the original source with a checksum is better. `scripts/make-model-dir.py` fetches and checks it |
 | Third-party Rust crates in the binaries | Permissive only, enforced by `cargo-deny` | ship a generated list of licences |
 
@@ -229,7 +231,7 @@ The plan assumes the recommendation in each row.
 - [The refusal tasks belong to another change and could be late] → Task 2.5 checks them, merge group 6 brings them in. Without them, no tag.
 - [Users run the board image without supervision] → Warning on the first line of the archive's README, the notes and the boot screen guide.
 - [A failed board check after the tag leaves a public v0.3.0 tag without a release] → The rehearsal's file is booted first; what remains is a difference between two builds of the same content.
-- [Licence reading is wrong] → Nothing in question is shipped.
+- [Licence reading is wrong] → Nothing in question is shipped, and the check of the Orin archive refuses it (task 5.1).
 
 ## Migration Plan
 
@@ -265,3 +267,20 @@ Existing changes that take gaps: the three security changes (section C, B9, E8, 
 
 - [CUDA EULA](https://docs.nvidia.com/cuda/eula/index.html), and the copy installed with CUDA 12.6
 - [Tegra licence of L4T r36.4](https://developer.download.nvidia.com/embedded/L4T/r36_Release_v4.0/release/Tegra_Software_License_Agreement-Tegra-Linux.txt)
+
+**The texts behind the table in decision 11** (task 5.5, read on 2026-12-31). They were downloaded to a temporary folder and are not in the repository. Quotes in the table are from these files. The comparison is a reading, not legal advice.
+
+| Text | Where from | SHA-256 |
+|---|---|---|
+| Package `nvidia-l4t-firmware` 36.4.7-20250918154033, 2,295,804 bytes | <https://repo.download.nvidia.com/jetson/t234/pool/main/n/nvidia-l4t-firmware/nvidia-l4t-firmware_36.4.7-20250918154033_arm64.deb>; the index <https://repo.download.nvidia.com/jetson/t234/dists/r36.4/main/binary-arm64/Packages.gz> states the same checksum | `38dc5a85b4519a6ba1ff2792ae1e00baabbf12e1b7438b9aefdce424da154acb` |
+| Its licence file, 23,174 bytes | `/usr/share/doc/nvidia-l4t-firmware/copyright` inside the package | `26c3970822512de854f41c4bf8818b73a00d35eb311047ff1266ac5800014dbd` |
+| Tegra licence file of L4T r36.4, 22,742 bytes | the link above | `608b4d67aa47337bc9bd50425647715db99eec08a9c02e59e3abe258681fbb5b` |
+| CUDA EULA as installed with CUDA 12.6.3 (`nvcc` 12.6.85), 63,021 bytes | `/usr/local/cuda-12.6/EULA.txt` on the build PC | `e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07` |
+| CUDA EULA page of 12.6.3 | <https://docs.nvidia.com/cuda/archive/12.6.3/eula/index.html> | `676a5b14c2d308fb2ee868b12e20c266251a53a933a116a5b68a5413e9016af0` (the page as served that day) |
+
+What was compared, by a script, after making spaces and quotation marks alike:
+- The agreement in the package's licence file is contained word for word in the Tegra licence file. Both end with "(v. November 23, 2023)".
+- All 11 files of `scripts/orin-gpu-firmware.list` are in `/lib/firmware/nvidia/ga10b` of this package with the listed size and SHA-256. They were hashed from the package's stream and not unpacked. The folder has 17 files.
+- The six sentences quoted from the CUDA EULA are in the installed file and in the page of 12.6.3 alike, and both say "Last updated: January 12, 2024". The current page (<https://docs.nvidia.com/cuda/eula/index.html>, "Last updated: January 26, 2026") has the same six sentences; it is a later text and not the one of the installed tools.
+
+Still open after the comparison, and therefore not shipped: whether the CUDA EULA allows passing on what `ptxas` writes. The firmware is not shipped by the owner's decision, whatever section 1.1(d) allows.

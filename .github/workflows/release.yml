@@ -1,40 +1,128 @@
 name: Release
 
+# Spec: release-process. Three ways in, and what each one does:
+#
+#   A version tag is pushed   Build and check everything, then create a DRAFT
+#                             with the files, SHA256SUMS and the notes.
+#                             Nothing else becomes public.
+#   The owner publishes the   Build the container image of that version again
+#   draft                     and push it. `latest` moves only for a full
+#                             release that is not older than the published ones.
+#   Started by hand           The rehearsal: build and check everything as
+#                             for a tag. No draft, no push, nothing public.
+#
+# The release files are listed in ci/release-files.toml. The job "Check and
+# collect the release files" fails before a draft exists if a listed file,
+# the notes (docs/releases/v<version>.md) or a test result is missing.
+
 on:
   push:
     tags: ["v*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to rehearse, without v, as in Cargo.toml (0.3.0). Nothing is published."
+        required: true
+        type: string
+      leave_out:
+        description: "Proof that the check stops: leave this out on purpose. The run must then fail."
+        required: true
+        default: nothing
+        type: choice
+        options: [nothing, file, notes, test-result]
+
+# Every `run` step is `bash -eo pipefail`: a tool that fails in front of a
+# pipe (`tool | tee log`) fails its step. Without this block GitHub runs
+# `bash -e`, where only the last program of a pipe counts. The block must be
+# here once only: GitHub does not start a workflow file with a key twice.
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
-# Every `run` step is `bash -eo pipefail`: a tool that fails in front of a
-# pipe (`tool | tee log`) fails its step. Without this line GitHub runs
-# `bash -e`, where only the last program of a pipe counts.
-defaults:
-  run:
-    shell: bash
-
 jobs:
+  plan:
+    name: Plan the release
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      kernels: ${{ steps.list.outputs.kernels }}
+      image: ${{ steps.list.outputs.image }}
+      platforms: ${{ steps.list.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The whole history: the step "A release tag is on main" needs it.
+          fetch-depth: 0
+      - name: Mode and version
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) mode=rehearsal; version="$INPUT_VERSION" ;;
+            push)              mode=draft;     version="${GITHUB_REF_NAME#v}" ;;
+            release)           mode=publish;   version="${RELEASE_TAG#v}" ;;
+            *) echo "::error::This workflow does not know the event '$EVENT'"; exit 1 ;;
+          esac
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Not a version like 0.3.0 or 0.3.0-rc1 (without v): '$version'"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          echo "mode=$mode version=$version prerelease=$prerelease commit=$GITHUB_SHA"
+          {
+            echo "mode=$mode"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+      # The runbook sets the tag on the merge commit on `main`. A tag anywhere
+      # else gives no draft. A rehearsal may run on any branch.
+      - name: A release tag is on main
+        if: steps.plan.outputs.mode == 'draft'
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          commit=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::The tag $GITHUB_REF_NAME is on $commit, which is not on main. No draft is created. Do not move the tag: see 'Withdraw' in docs/release-runbook.md."
+            exit 1
+          fi
+          echo "$GITHUB_REF_NAME is on main ($commit)"
+      - name: Read ci/release-files.toml
+        id: list
+        run: |
+          kernels=$(python3 scripts/release_files.py matrix)
+          containers=$(python3 scripts/release_files.py containers)
+          image=$(jq -er .image <<< "$containers")
+          platforms=$(jq -er .platforms <<< "$containers")
+          echo "$kernels"
+          echo "$containers"
+          {
+            echo "kernels=$kernels"
+            echo "image=$image"
+            echo "platforms=$platforms"
+          } >> "$GITHUB_OUTPUT"
+
   build-kernels:
     name: Build Release Kernels
-    permissions:
-      contents: read
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
     strategy:
-      matrix:
-        # No x86-64 kernel: no boot of it is recorded, so it is not a
-        # release file (docs/local-testing.md, "QEMU Bare-Metal Boot").
-        # CI still builds it.
-        include:
-          - target: aarch64-unknown-none
-            package: smallaios-arch-aarch64
-            binary: smallaios-aarch64
-            rustflags: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
-          - target: riscv64gc-unknown-none-elf
-            package: smallaios-arch-riscv64
-            binary: smallaios-riscv64
-            rustflags: "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
+      matrix: ${{ fromJSON(needs.plan.outputs.kernels) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -44,20 +132,57 @@ jobs:
           components: rust-src, llvm-tools
           targets: ${{ matrix.target }}
       - name: Build release kernel
-        run: cargo build --release --target ${{ matrix.target }} -p ${{ matrix.package }} $BUILD_STD
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
+          TARGET: ${{ matrix.target }}
+          PACKAGE: ${{ matrix.package }}
+        run: cargo build --release --target "$TARGET" -p "$PACKAGE" $BUILD_STD
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.binary }}
-          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          name: ${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.name }}
+          if-no-files-found: error
 
-  test:
-    name: Pre-release Tests
+  # The archive for the Jetson Orin NX: one kernel, a README and licences.
+  # The same script makes and checks it in ci.yml (job "Orin Archive"). It
+  # fails if the archive holds anything else: NVIDIA's GPU firmware, a
+  # compiled GPU kernel or a model may not be passed on.
+  orin-archive:
+    name: Build the Orin NX archive
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: |
+          scripts/test-check-no-gpu-firmware.sh
+          python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: python3 scripts/orin_archive.py build --version "$VERSION" --out orin-archive
+      - name: Name of the archive
+        id: archive
+        run: echo "name=$(python3 scripts/orin_archive.py name --version "$VERSION")" >> "$GITHUB_OUTPUT"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.archive.outputs.name }}
+          path: orin-archive/${{ steps.archive.outputs.name }}
+          if-no-files-found: error
+
+  test-linux:
+    name: Pre-release Tests
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -68,91 +193,278 @@ jobs:
       # (spec: ci-test-matrix): verify workspace classification, then run
       # every host-compatible group before releasing.
       - run: python3 scripts/test_matrix.py --verify
-      - run: python3 scripts/test_matrix.py --run-all
+      - run: python3 scripts/test_matrix.py --run-all 2>&1 | tee test-run.log
+      - name: Write the test result
+        run: >
+          python3 scripts/release_files.py test-result
+          --name test-result-linux.txt --commit "$GITHUB_SHA" --log test-run.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-result-linux.txt
+          path: test-result-linux.txt
+          if-no-files-found: error
 
-  release:
-    name: Create GitHub Release
-    needs: [build-kernels, test]
+  # The groups that need a macOS runner. In ci.yml they do not block a merge,
+  # because GitHub often cancels the job before a machine is assigned. A
+  # release needs them: if this job is cancelled, run it again.
+  test-macos:
+    name: Pre-release Tests (macOS)
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      # Only the groups whose runner is macOS; the others ran in the job above.
+      - name: Run the macOS test groups
+        run: |
+          groups=$(python3 scripts/test_matrix.py --emit gha | jq -r '[.include[] | select(.runner | startswith("macos")) | .group] | join(" ")')
+          if [ -z "$groups" ]; then
+            echo "::error::ci/test-matrix.toml names no test group for macOS"
+            exit 1
+          fi
+          for group in $groups; do
+            python3 scripts/test_matrix.py --run "$group" || exit 1
+          done 2>&1 | tee test-run.log
+      - name: Write the test result
+        run: >
+          python3 scripts/release_files.py test-result
+          --name test-result-macos.txt --commit "$GITHUB_SHA" --log test-run.log
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-result-macos.txt
+          path: test-result-macos.txt
+          if-no-files-found: error
+
+  licences:
+    name: List the licences of the crates in the binaries
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Unit tests of the script
+        run: python3 scripts/test_license_list.py
+      # --verify asks Cargo a second way which crates each binary is built
+      # from, and fails if the list lacks one.
+      - run: python3 scripts/license_list.py --out THIRD-PARTY-LICENSES.md --verify
+      - run: cat THIRD-PARTY-LICENSES.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: THIRD-PARTY-LICENSES.md
+          path: THIRD-PARTY-LICENSES.md
+          if-no-files-found: error
+
+  # Builds the image for every platform and pushes nothing. The push comes
+  # with the job "Publish the container image", after the owner has published.
+  container-build:
+    name: Build the container image (no push)
+    needs: plan
+    if: needs.plan.outputs.mode != 'publish'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          platforms: ${{ needs.plan.outputs.platforms }}
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  assemble:
+    name: Check and collect the release files
+    needs: [plan, build-kernels, orin-archive, test-linux, test-macos, licences, container-build]
+    if: needs.plan.outputs.mode != 'publish'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      MODE: ${{ needs.plan.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
-      - name: Prepare release assets
+      - name: "Rehearsal only: leave one thing out on purpose"
+        if: needs.plan.outputs.mode == 'rehearsal' && inputs.leave_out != 'nothing'
+        env:
+          LEAVE_OUT: ${{ inputs.leave_out }}
         run: |
-          mkdir -p release
-          for arch in aarch64 riscv64; do
-            bin="artifacts/smallaios-${arch}/smallaios-${arch}"
-            if [ -f "$bin" ]; then
-              size=$(stat --format=%s "$bin")
-              kb=$((size / 1024))
-              echo "smallaios-${arch}: ${kb} KB"
-              cp "$bin" "release/smallaios-${arch}"
-            fi
-          done
-          ls -la release/
-      - name: Extract changelog for this version
-        id: changelog
+          case "$LEAVE_OUT" in
+            file)
+              name=$(python3 scripts/release_files.py matrix | jq -er '.include[0].name')
+              rm -r "artifacts/$name"
+              echo "Left out the release file $name. The next step must fail." ;;
+            notes)
+              rm "docs/releases/v$VERSION.md"
+              echo "Left out the notes. The next step must fail." ;;
+            test-result)
+              rm -r artifacts/test-result-linux.txt
+              echo "Left out the Linux test result. The next step must fail." ;;
+            *) echo "::error::Unknown choice '$LEAVE_OUT'"; exit 1 ;;
+          esac
+      - name: Notes, files and test results are all there
+        run: >
+          python3 scripts/release_files.py assemble
+          --version "$VERSION" --commit "$GITHUB_SHA"
+          --artifacts artifacts --out release
+      - name: The checksums fit the files
+        working-directory: release
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          # Extract section for this version from CHANGELOG.md
-          awk "/^## \[${tag}\]/{found=1; next} /^## \[/{if(found) exit} found{print}" CHANGELOG.md > release_notes.md
-          if [ ! -s release_notes.md ]; then
-            echo "Release ${GITHUB_REF_NAME}" > release_notes.md
-          fi
-          cat release_notes.md
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+          sha256sum --check --strict SHA256SUMS
+          cat SHA256SUMS
+      # Once more on the file that will be published: no GPU firmware, no
+      # compiled GPU kernel and no model in the Orin NX archive.
+      - name: The Orin NX archive holds only what may be passed on
+        run: >
+          python3 scripts/orin_archive.py check
+          "release/$(python3 scripts/orin_archive.py name --version "$VERSION")"
+      # The notes link to files of the repository with relative paths. On the
+      # release page those lead nowhere, so each becomes a full link at the tag.
+      - name: Write the text of the release page
+        run: >
+          python3 scripts/release_files.py release-text
+          --version "$VERSION" --repository "$GITHUB_REPOSITORY"
+          --out release-text/notes.md
+      - name: Upload the release files
+        uses: actions/upload-artifact@v7
         with:
-          body_path: release_notes.md
-          files: release/*
-          draft: false
-          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          name: release-v${{ needs.plan.outputs.version }}
+          path: release/
+          if-no-files-found: error
+      - name: Upload the text of the release page
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-text-v${{ needs.plan.outputs.version }}
+          path: release-text/notes.md
+          if-no-files-found: error
+      - name: Say what happened
+        run: |
+          {
+            echo "### v$VERSION: $MODE"
+            echo
+            echo '```'
+            cat release/SHA256SUMS
+            echo '```'
+            if [ "$MODE" = rehearsal ]; then
+              echo "Rehearsal: no draft was created and no image was pushed."
+              echo "The files are in the artifact release-v$VERSION of this run,"
+              echo "the text of the release page in release-text-v$VERSION."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  docker-publish:
-    name: Publish Docker Images
-    needs: test
+  draft:
+    name: Create the draft
+    needs: [plan, assemble]
+    if: needs.plan.outputs.mode == 'draft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the checked release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-v${{ needs.plan.outputs.version }}
+          path: release
+      - name: Download the text of the release page
+        uses: actions/download-artifact@v8
+        with:
+          name: release-text-v${{ needs.plan.outputs.version }}
+          path: release-text
+      - name: The checksums still fit
+        working-directory: release
+        run: sha256sum --check --strict SHA256SUMS
+      # A draft is not public. The owner reads it and publishes it. If a
+      # release for this tag exists already, this step fails and changes nothing.
+      - name: Create the draft
+        run: |
+          options=(--draft --verify-tag --title "v$VERSION" --notes-file release-text/notes.md)
+          if [ "$PRERELEASE" = true ]; then options+=(--prerelease); fi
+          gh release create "v$VERSION" "${options[@]}" release/*
+
+  publish-container:
+    name: Publish the container image
+    needs: plan
+    if: needs.plan.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      IMAGE: ${{ needs.plan.outputs.image }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
-
+      # Only a release that came out of the draft job has SHA256SUMS. A
+      # release made by hand must not move `latest`.
+      - name: The published release is the checked draft
+        run: |
+          assets=$(gh release view "v$VERSION" --json assets --jq '.assets[].name')
+          echo "$assets"
+          if ! grep -qx SHA256SUMS <<< "$assets"; then
+            echo "::error::Release v$VERSION has no SHA256SUMS, so it did not come from this workflow. No image is pushed."
+            exit 1
+          fi
+      # `latest` and the minor tag move only for a full release that is not
+      # older than the releases published so far. A pre-release, by its name
+      # or marked so by hand on the release page, gets only its own tag.
+      - name: Image tags
+        id: tags
+        run: |
+          marked=$(gh release view "v$VERSION" --json isPrerelease --jq '.isPrerelease')
+          published=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
+          echo "marked as pre-release: $marked"
+          echo "published full releases:" $published
+          tags=$(python3 scripts/release_files.py image-tags --version "$VERSION" --image "$IMAGE" --marked-prerelease "$marked" --published "$published")
+          echo "$tags"
+          {
+            echo "tags<<END_OF_TAGS"
+            echo "$tags"
+            echo "END_OF_TAGS"
+          } >> "$GITHUB_OUTPUT"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-
       - name: Login to GHCR
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ghcr.io/smallaios/smallaios
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, 'alpha') && !contains(github.ref_name, 'beta') && !contains(github.ref_name, 'rc') }}
-
+      # The image is built again here, from the commit of the tag. It is not
+      # the image that the tag's run built and did not push.
       - name: Build and push
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ needs.plan.outputs.platforms }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=SmallAIOS
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha
-          cache-to: type=gha,mode=max

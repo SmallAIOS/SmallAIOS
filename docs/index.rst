@@ -85,3 +85,4 @@ Quick Links
    :hidden:
 
    changelog
+   releases/v0.3.0

@@ -1,11 +1,14 @@
 # cargo-release configuration for SmallAIOS workspace
+#
+# cargo-release only sets the version here: on a branch for `develop`, in the
+# pull request that prepares a release (docs/release-runbook.md, step 3).
+# It makes no tag and pushes nothing. The tag is set by hand on the merge
+# commit on `main`, after the owner's go. The changelog is written before,
+# with `just changelog <version>`; tests run in CI and in the rehearsal.
 
 publish = false                              # no_std kernel crates, not on crates.io
-push = false                                 # user reviews then pushes to trigger release.yml
-tag-name = "v{{version}}"                    # v0.1.1, v0.2.0, etc.
-tag-message = "chore: release v{{version}}"
-consolidate-commits = true                   # one commit for all 18 crates
+push = false                                 # nothing leaves the machine
+tag = false                                  # the tag is set by hand on main
+consolidate-commits = true                   # one commit for all crates
 pre-release-commit-message = "chore: release v{{version}}"
 shared-version = true                        # all crates share one version
-allow-branch = ["main"]                      # Gitflow: only release from main
-pre-release-hook = ["bash", "-c", "ROOT=$(git rev-parse --show-toplevel) && cd $ROOT && just test && if [ \"${DRY_RUN:-}\" != \"true\" ]; then just changelog && git add $ROOT/CHANGELOG.md; else echo 'Dry-run: skipping changelog generation'; fi"]
