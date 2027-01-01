@@ -2,8 +2,9 @@
 """Check that openspec/ holds only what the openspec CLI reads.
 
 Fails when:
-  * openspec/ holds anything besides config.yaml, specs and changes. The CLI
-    ignores other files, so specs put there are never validated.
+  * openspec/ holds anything besides config.yaml, specs, changes and
+    roadmap.toml (read by scripts/roadmap_sync.py). The CLI ignores other
+    files, so specs put there are never validated.
   * openspec/specs/ holds anything besides <name>/spec.md.
   * a main spec has no Purpose, or still the placeholder that
     `openspec archive` writes for a new capability.
@@ -18,7 +19,8 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-ALLOWED = {"config.yaml", "specs", "changes"}
+REQUIRED = {"config.yaml", "specs", "changes"}
+ALLOWED = REQUIRED | {"roadmap.toml"}
 PURPOSE = re.compile(r"^## Purpose[ \t]*\n(.*?)(?=^## |\Z)", re.M | re.S)
 PLACEHOLDER = re.compile(r"\A(TBD|TODO)\b|Update Purpose after archive", re.I)
 
@@ -26,7 +28,7 @@ PLACEHOLDER = re.compile(r"\A(TBD|TODO)\b|Update Purpose after archive", re.I)
 def find_problems(openspec):
     """Return one message per problem below the given openspec directory."""
     problems = []
-    for name in sorted(ALLOWED):
+    for name in sorted(REQUIRED):
         if not (openspec / name).exists():
             problems.append(f"{openspec / name}: missing")
     if problems:
