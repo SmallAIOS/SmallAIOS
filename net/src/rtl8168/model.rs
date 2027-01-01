@@ -225,6 +225,9 @@ struct Chip {
     rx_ring: u64,
     tx_next: u64,
     rx_next: u64,
+    /// Transmit entries the chip has written over on request, and the flags
+    /// it put there.
+    tx_rewritten: BTreeMap<u64, u32>,
     /// Entries received into and not yet seen back.
     rx_filled: u64,
     mac_ocp: u32,
@@ -291,6 +294,7 @@ impl Model {
             rx_ring: 0,
             tx_next: 0,
             rx_next: 0,
+            tx_rewritten: BTreeMap::new(),
             rx_filled: 0,
             mac_ocp: 0,
             phy,
@@ -461,6 +465,16 @@ impl Model {
         chip.store(bytes, flags)
     }
 
+    /// Write over an entry of the transmit ring, at any time and with any
+    /// flags, ownership and end mark included. The rest of the entry is
+    /// spoiled. The chip does not send from an entry it has written itself.
+    pub fn rewrite_transmit_entry(&self, index: u64, flags: u32) {
+        let mut chip = self.0.borrow_mut();
+        let ring = chip.tx_ring;
+        chip.finish(ring, index, flags);
+        chip.tx_rewritten.insert(index, flags);
+    }
+
     /// Set bits in the interrupt status, as if the chip had.
     pub fn raise_events(&self, events: u16) {
         self.0.borrow_mut().events |= events;
@@ -470,6 +484,19 @@ impl Model {
     pub fn receive_entry(&self, index: u64) -> Entry {
         let chip = self.0.borrow();
         chip.entry(chip.rx_ring, index)
+    }
+
+    /// An entry in the transmit ring.
+    pub fn transmit_entry(&self, index: u64) -> Entry {
+        let chip = self.0.borrow();
+        chip.entry(chip.tx_ring, index)
+    }
+
+    /// What the receive buffer of an entry holds now.
+    pub fn receive_buffer(&self, index: u64) -> Vec<u8> {
+        let first = MODEL_BUS + 2 * 4096 + 256 * 2048;
+        let chip = self.0.borrow();
+        chip.memory.read_bytes(first + index * 2048, 2048)
     }
 
     /// Value of a PHY register.
@@ -744,6 +771,7 @@ impl Chip {
             self.events = 0;
             (self.tx_ring, self.rx_ring) = (0, 0);
             (self.tx_next, self.rx_next, self.rx_filled) = (0, 0, 0);
+            self.tx_rewritten.clear();
             (self.tx_config, self.rx_config) = (0, 0);
             return;
         }
@@ -783,7 +811,8 @@ impl Chip {
         // One turn of the ring at most.
         for _ in 0..256 {
             let Entry { flags, address, .. } = self.entry(self.tx_ring, self.tx_next);
-            if flags & OWN == 0 {
+            let own_writing = self.tx_rewritten.get(&self.tx_next) == Some(&flags);
+            if flags & OWN == 0 || own_writing && address == SPOILED_ADDRESS {
                 return;
             }
             assert_eq!(flags & (FIRST | LAST), FIRST | LAST, "one entry per frame");

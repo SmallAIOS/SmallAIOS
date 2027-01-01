@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::memory::END_OF_RING;
 use super::model::{
     Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
 };
@@ -879,6 +880,36 @@ fn a_chip_that_keeps_every_entry_makes_sending_busy() {
     }
     assert_eq!(driver.counters().sent, 256);
     driver.send(&frame(PEER, 60, 1)).unwrap();
+}
+
+/// The chip may write anything over a transmit entry. Only the ownership bit
+/// counts, and the next frame rewrites the entry in full.
+#[test]
+fn what_the_chip_writes_over_a_transmit_entry_does_no_harm() {
+    for garbage in [0, END_OF_RING, LENGTH, OWN - 1] {
+        let (model, mut driver) = running();
+        model.set_faults(|f| f.holds_transmit = true);
+        driver.send(&frame(PEER, 60, 1)).unwrap();
+        // Given back unsent.
+        model.rewrite_transmit_entry(0, garbage);
+        driver.poll().unwrap();
+        assert_eq!(driver.counters().sent, 1);
+        // Claimed again, before it was ever used for the next frame.
+        model.rewrite_transmit_entry(1, garbage | OWN);
+        model.set_faults(|f| f.holds_transmit = false);
+        driver.poll().unwrap();
+        assert_eq!((driver.counters().sent, model.next_sent()), (1, None));
+
+        for i in 0..256 {
+            driver.poll().unwrap();
+            driver.send(&frame(PEER, 60, i as u8)).unwrap();
+        }
+        assert_eq!(model.counters().sent, 256);
+        assert_eq!(model.transmit_entry(0).flags & END_OF_RING, 0);
+        // Entry 0 was filled last but is the first the chip looks at.
+        assert_eq!(model.next_sent(), Some(frame(PEER, 60, 255)));
+        assert_eq!(model.next_sent(), Some(frame(PEER, 60, 0)));
+    }
 }
 
 #[test]
