@@ -234,10 +234,16 @@ impl core::fmt::Display for StaticIpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    // Reset global state between tests
-    fn reset_state() {
+    /// Clear the global state, and keep other tests away from it while the
+    /// result lives.
+    fn reset_state() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         clear_config();
+        guard
     }
 
     // -----------------------------------------------------------------------
@@ -363,7 +369,7 @@ mod tests {
 
     #[test]
     fn test_apply_and_get_static_config() {
-        reset_state();
+        let _guard = reset_state();
 
         assert!(get_applied_config().is_none());
 
@@ -379,12 +385,12 @@ mod tests {
         assert!(stored.is_some());
         assert_eq!(stored.unwrap(), cfg);
 
-        reset_state();
+        clear_config();
     }
 
     #[test]
     fn test_apply_and_get_ipv6() {
-        reset_state();
+        let _guard = reset_state();
 
         assert!(get_applied_ipv6().is_none());
 
@@ -395,12 +401,12 @@ mod tests {
         assert!(stored.is_some());
         assert_eq!(stored.unwrap(), ipv6);
 
-        reset_state();
+        clear_config();
     }
 
     #[test]
     fn test_clear_config() {
-        reset_state();
+        let _guard = reset_state();
 
         let cfg = StaticIpConfig::new(
             [10, 0, 0, 1],
