@@ -45,6 +45,9 @@ pub mod dhcp;
 #[cfg(feature = "static-ip")]
 pub mod static_ip;
 
+#[cfg(feature = "netif")]
+pub mod netif;
+
 use core::fmt;
 
 /// Link speed for network devices.

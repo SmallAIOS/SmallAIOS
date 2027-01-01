@@ -19,7 +19,10 @@ http2 = []
 rtl8169 = []
 dhcp = []
 static-ip = []
-tegra-net = ["rtl8169", "dhcp", "static-ip"]
+# Interface layer over one device: ARP, ping, IPv6 link-local, DHCP, filter,
+# hand-off of TCP segments.
+netif = ["dhcp"]
+tegra-net = ["rtl8169", "dhcp", "static-ip", "netif"]
 
 [dependencies]
 smallaios-kernel = { path = "../kernel" }

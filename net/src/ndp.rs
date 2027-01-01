@@ -137,6 +137,11 @@ impl NeighborTable {
         self.entries.iter().find(|e| e.ip == *ip).map(|e| &e.mac)
     }
 
+    /// Look up the whole entry for an IPv6 address, with its timestamp.
+    pub fn entry(&self, ip: &Ipv6Addr) -> Option<&NeighborEntry> {
+        self.entries.iter().find(|e| e.ip == *ip)
+    }
+
     /// Insert or update a neighbor entry.
     ///
     /// If an entry with the same `ip` already exists it is updated in place.

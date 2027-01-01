@@ -212,6 +212,11 @@ impl ArpTable {
         self.entries.iter().find(|e| &e.ip == ip).map(|e| &e.mac)
     }
 
+    /// Look up the whole entry for an IPv4 address, with its timestamp.
+    pub fn entry(&self, ip: &[u8; 4]) -> Option<&ArpEntry> {
+        self.entries.iter().find(|e| &e.ip == ip)
+    }
+
     /// Insert or update an entry. If the IP already exists its MAC and
     /// timestamp are updated. Returns [`NetError::TableFull`] if the table is
     /// at capacity and the IP is not already present.
