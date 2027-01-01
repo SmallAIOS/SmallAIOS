@@ -262,6 +262,11 @@ run t1-busy         't1\n'     none   $t1,ina-busy "$ends"
 run t1-lost         't1\n'     none   $t1,ina-lost "$ends"
 run t1-empty        't1\n'     none   $t1,ina-empty "$ends"
 run t1-deaf         't1\n'     none   $t1,ina-deaf "$ends"
+run t0-bus-error    't0\n'     none   rate-trace,bus-error-pins 'stage t0 ends|stage t0: the block'
+run t0-bus-before   't0\n'     none   rate-trace,bus-error-before 'stage t0 ends|stage t0: the block'
+run t1-bus-error    't1\n'     none   $t1,bus-error-pins "$ends"
+run t1-bus-looks    't1\n'     none   $t1,bus-error-looks "$ends" 4
+run t1-config       't1\n'     none   $t1,ina-config "$t1_looks"
 run t1-high         't1\n'     none   $t1,power=5064/2400 'outside the limits table'
 run t1-stop         't1\n'     '2'    $t1,power=5400/4640 'the GPU stays untouched|GPU step'
 
@@ -315,6 +320,7 @@ run t2-no-target    't2\n'     none   $all,memory-no-target "$verdict"
 run t2-no-floor     't2\n'     none   $all,rate-no-floor "$verdict"
 run t2-old          't2\n'     none   $all,rate-old-firmware "$verdict"
 run t2-no-sensor    't2\n'     none   $all,ina-absent "$verdict"
+run t2-config       't2\n'     none   $all,ina-config "$verdict"
 run t2-high-before  't2\n'     none   $all,power=5064/2400 "$verdict"
 run t2-then-gpu     't2\n'     '2'    $all,power-raised=5064/2400 'the GPU stays untouched|GPU step'
 run t2-work-gpu     't2\n'     '2'    $all,power-at-work=5064/2400 "$verdict"
@@ -414,9 +420,10 @@ t0_requests='22: 0x1000029
 84:
 27: 0x4 0x8
 23: 0x44'
-t1_requests='22: 0x6000031
+bus_reset='20: 0x3 0x1d'
+t1_requests="22: 0x6000031
 22: 0x1000031
-20: 0x3 0x1d'
+$bus_reset"
 # What every stage that changes a rate asks first: T0's block and T1's sensor.
 first="$t0_requests
 $t1_requests"
@@ -493,10 +500,10 @@ requests gpu-alone "$gpu_steps"
 
 expect t0 'Stage t0, from' 'stage t0: questions and reads only' \
     'clock 41 rate: 918000000 Hz' 'clock 41 state: ' \
-    'clock 41 info: name gpc0clk, parent 102, 2 parents, flags 0x0; rate change of the parent denied: no; change of state denied: no' \
+    'clock 41 info: name gpc0clk, parent 102, 2 parents, flags 0x0; change of its rate or parent denied: no; change of state denied: no' \
     'clock 304 rate: 918000000 Hz' 'clock 304 info: name gpusysclk' \
     'clock 31 rate: 204000000 Hz' 'clock 31 state: on' \
-    'clock 31 info: name emc, parent 15, 1 parents, flags 0xc0000000; rate change of the parent denied: yes; change of state denied: yes' \
+    'clock 31 info: name emc, parent 15, 1 parents, flags 0xc0000000; change of its rate or parent denied: yes; change of state denied: yes' \
     'clock 49 state: on' \
     'clock 41 round rate for 408 MHz: 408000000 Hz, exactly' \
     'clock 41 round rate for 510 MHz: 612000000 Hz, another rate' \
@@ -597,7 +604,8 @@ expect t1-pins 'pin of the data line: 0x450, set for the bus: no' \
     '!A stand-in answers for the bus' '!VDD_IN:'
 requests t1-pins ''
 expect t1-fast 'clock 49 rate: 800000000 Hz' 'the bus would run at 588235 Hz' \
-    'stage t1 ends: the bus controller.s clock gives no bus, or one faster than 400000 Hz' \
+    'the sensor is read at 360000 Hz at most' \
+    'stage t1 ends: the bus controller.s clock gives no bus, or one faster than that' \
     '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:'
 expect t1-absent 'sensor: nobody answered at the sensor.s address' \
     'stage t1 ends: the sensor does not answer' 'one written: no; register 15 read: no' '!VDD_IN:'
@@ -606,9 +614,31 @@ expect t1-lost 'sensor: the bus was lost to somebody else' 'stage t1 ends' '!VDD
 expect t1-empty 'sensor: the message ended without data' 'stage t1 ends' '!VDD_IN:'
 expect t1-deaf 'bus controller: the controller did not take its set-up' \
     'stage t1 ends: the bus controller could not be set up' '!VDD_IN:'
+# After the one message that went wrong the controller is reset once more:
+# the second "20".
+requests t1-absent "$t1_requests
+$bus_reset"
+requests t1-empty "$t1_requests
+$bus_reset"
+# A bus error pending at the CPU: no value is believed, no further register
+# is read, and the stage says that it is not complete.
+pending='a bus error \(SError\) is pending at the CPU'
+expect t0-bus-error 'bus error \(SError\) pending at the CPU: no' 'CPU: rate register reads 0x4b' \
+    'pin of the clock line: not read: a bus error' 'pin of the data line: not read: a bus error' \
+    "stage t0 ends: $pending.*The block is NOT complete" "!$t0_done" '!set for the bus: yes'
+expect t0-bus-before 'bus error \(SError\) pending at the CPU: yes' 'message 68: known' \
+    'CPU: rate register not read: a bus error' "stage t0 ends: $pending" "!$t0_done" '!rate register reads'
+requests t0-bus-before "$t0_requests"
+expect t1-bus-error 'pin of the clock line: not read: a bus error' 'stage t1 ends: the pins' \
+    '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:'
+requests t1-bus-error ''
+expect t1-bus-looks "$t1_looks" "stage t1 ends: $pending.*The sensor is not read again in this boot" 'heartbeat'
+requests t1-bus-looks "$t1_requests"
+expect t1-config 'configuration 0x7327, .*all as after power on: no' \
+    'NOTE: the sensor is not set up as after power on: a look may show an old value' "$t1_looks"
 expect t1-high "$t1_looks" 'outside the limits table, power at the module.s input: 5.064 V, 2.400 A, 12.153 W' '!STOP'
-expect t1-stop "$t1_looks" 'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W; 40.2 C. No further answer or launch in this boot; the fan is at full speed. Cut the power' \
-    'the GPU stays untouched: a stage fell back or stopped in this boot' '!GPU step'
+expect t1-stop "$t1_looks" 'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W; 40.2 C. No further answer or launch in this boot; the fan is at full speed. Cut the power, unless the board has switched itself off' \
+    'the GPU stays untouched: a stage fell back or stopped in this boot' '!GPU step [0-9]'
 
 # What every stage that changes a rate shows first, and what its end says.
 begins() { # <stage>
@@ -662,19 +692,22 @@ $hold
 $gpu_steps
 $release"
 # Each row of the table, with the floor taken back and the rate read.
-row2() { # <name> <what serial says of the cause>
+row2() { # <name> <what serial says of the cause> [requests of the looks]
     expect "$1" "${m_up[@]}" "memory: FALL BACK, $2" "$fan_full" "$m_free" "$m_back" "$cut" \
         "$(fell t2)" '!STOP' '!memory: held 2133000000' "$no_error"
     requests "$1" "$first
 $hold
-$release"
+${3:+$3
+}$release"
 }
 row2 t2-power   'power at the module.s input: 5.064 V, 2.400 A, 12.153 W'
 row2 t2-current 'current at the module.s input: 4.800 V, 2.456 A, 11.788 W'
 row2 t2-rise    'rise of power against the step before: 5.064 V, 1.656 A, 8.385 W'
 row2 t2-voltage 'voltage at the module.s input: 4.744 V, 1.016 A, 4.819 W'
 row2 t2-heat    'temperature: 5.064 V, 1.016 A, 5.145 W; 70.0 C'
-row2 t2-sensor  'two looks in a row failed, or none came in time: unknown; 40.2 C'
+# Each of the two looks that failed has the controller reset.
+row2 t2-sensor  'two looks in a row failed: unknown; 40.2 C' "$bus_reset
+$bus_reset"
 row2 t2-wrong   'a wrong result: a compared result differs'
 # Exactly at a limit is within it: 12.000 W and 2.400 A.
 expect t2-at-edge 'memory: held 204000000 Hz: at most 5.000 V, 1.904 A, 9.520 W' "$m_seen" \
@@ -727,14 +760,18 @@ expect t2-old 'message 83: not known' \
 requests t2-old "$first"
 expect t2-no-sensor 'stage t2 ends: the sensor does not answer. Without the sensor no rate is raised, and nothing is asked for' \
     "${unchanged[@]}"
-requests t2-no-sensor "$first"
+requests t2-no-sensor "$first
+$bus_reset"
+expect t2-config 'all as after power on: no' 'the sensor is not set up as after power on' \
+    'stage t2 ends: ' "${unchanged[@]}"
+requests t2-config "$first"
 expect t2-high-before 'VDD_IN: 5.064 V, 2.400 A, 12.153 W' \
     'stage t2 ends: the module.s power sensor was not read within its limits in this boot, as stage T1 reads it. Nothing is asked for' \
     "${unchanged[@]}"
 requests t2-high-before "$first"
 # After a fall back no launch runs in the boot.
 expect t2-then-gpu "$cut" 'the GPU stays untouched: a stage fell back or stopped in this boot' \
-    "$(fell t2)" '!GPU step' "$no_power"
+    "$(fell t2)" '!GPU step [0-9]' "$no_power"
 
 # Stage T3: the working core's rate number, computed from the power
 # controller's answer, and the number read before written back.
@@ -920,7 +957,7 @@ for case in t4-refuse:'strap: refused, error -13' t4-unknown:'strap: not known';
     name=${case%%:*}
     expect $name "${asks[@]}" "${case#*:}. The GPU is not started in this boot" \
         "The GPU is not started in this boot: stage t4 did not get its strap" "$(short t4)" \
-        "$no_power" '!GPU step' '!strap taken' '!the strap is not taken back' "$no_set"
+        "$no_power" '!GPU step [0-9]' '!strap taken' '!the strap is not taken back' "$no_set"
     requests $name "$first
 $state
 $strap"

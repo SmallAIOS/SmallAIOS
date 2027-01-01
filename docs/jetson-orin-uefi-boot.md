@@ -1769,12 +1769,26 @@ and no rate is on any of its lists. Every line that the kernel prints for a
 stage begins with `[rate]`, and each access that could stop the chip is
 announced first on a line that begins with `>> [rate]`.
 
+What to know when reading serial in these two stages:
+
+- `t0` begins by saying whether a bus error is pending at the CPU. If it ends
+  with "The block is NOT complete", the visit has not passed.
+- A failed look at the sensor is followed by a reset of the bus controller and
+  a new set-up; the next look may be good again. "no look came in time" means
+  that the kernel was busy for half a second or more, and says nothing about
+  the sensor.
+- "NOTE: the sensor is not set up as after power on" means that a look may
+  show an old value: note it, and do not use the readings for a later stage.
+- At "STOP" the board switches itself off if a GPU step is running that has
+  changed the GPU. If it has not done so, cut the power.
+
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 127 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 133 boots). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
-not hold that stage", and asks for nothing. What is missing before they may
+not hold that stage", and asks for nothing; the code that changes a rate is
+not in its image at all. What is missing before they may
 be offered is listed after the table.
 
 | Line | What the test image does |
@@ -1802,7 +1816,7 @@ Rules that hold for each of these lines:
   `VDD_IN` and the temperature five times a second, and is looked at for as
   long as it is raised. A step is asked for only if every look of the load
   before it showed power and temperature. Outside the limits table (12 W, 2.4 A, 3 W above the
-  step before, under 4.75 V, 70 °C, or two looks lost): **FALL BACK**, every
+  step before, under 4.75 V, 70 °C, two looks lost, or no look for half a second): **FALL BACK**, every
   rate before is asked for and read, and no further answer or launch runs
   in the boot. At 25 W, 4.8 A or 85 °C, or if the request for the rate
   before is not answered: **STOP**, and serial asks for the power to be cut.

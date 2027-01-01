@@ -16,6 +16,7 @@
 //! | Voltage | below 4.75 V | fall back |
 //! | Temperature | 70 °C or more | fall back |
 //! | The sensor | two looks in a row fail | fall back |
+//! | Time | no look for as long as two take (half a second) | fall back |
 //! | Power or current, one look | 25 W or 4.8 A | stop, call the person |
 //! | Temperature | 85 °C | stop, call the person |
 //!
@@ -116,8 +117,13 @@ pub enum Sign {
     Rise,
     Voltage,
     Heat,
-    /// Two looks in a row failed, or none came for as long.
+    /// Two looks in a row failed.
     Sensor,
+    /// The sensor answered, and for this many milliseconds nobody looked:
+    /// as long as two looks take, or longer.
+    Late {
+        ms: u32,
+    },
 }
 
 impl Sign {
@@ -128,7 +134,32 @@ impl Sign {
             Self::Rise => "rise of power against the step before",
             Self::Voltage => "voltage at the module's input",
             Self::Heat => "temperature",
-            Self::Sensor => "two looks in a row failed, or none came in time",
+            Self::Sensor => "two looks in a row failed",
+            Self::Late { .. } => "no look came in time, which says nothing about the sensor",
+        }
+    }
+
+    /// A bit of its own, to tell each sign once. Bit 7 is nobody's.
+    pub const fn bit(&self) -> u8 {
+        match self {
+            Self::Power => 1,
+            Self::Current => 1 << 1,
+            Self::Rise => 1 << 2,
+            Self::Voltage => 1 << 3,
+            Self::Heat => 1 << 4,
+            Self::Sensor => 1 << 5,
+            Self::Late { .. } => 1 << 6,
+        }
+    }
+}
+
+/// The name, and for a look that came late how long there was none.
+impl core::fmt::Display for Sign {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())?;
+        match self {
+            Self::Late { ms } => write!(f, ", none for {ms} ms"),
+            _ => Ok(()),
         }
     }
 }
@@ -286,8 +317,13 @@ impl Watch {
         } else {
             self.failed = 0;
         }
-        if self.failed >= 2 || late {
+        if self.failed >= 2 {
             return Verdict::FallBack(Sign::Sensor);
+        }
+        if late {
+            // `late` needs a frequency above zero.
+            let ms = u64::min(gap.saturating_mul(1000) / frequency, u32::MAX as u64) as u32;
+            return Verdict::FallBack(Sign::Late { ms });
         }
         Verdict::Within
     }
@@ -433,19 +469,53 @@ mod tests {
     }
 
     #[test]
-    fn a_look_that_comes_too_late_counts_as_two_that_failed() {
+    fn a_look_that_comes_too_late_falls_back_and_says_how_late() {
         let good = look(5_000, 1_000, 40_000);
         let mut watch = Watch::new(Limits::TARGET);
         watch.next_step(0);
         assert_eq!(watch.look(good, 250, HZ), Verdict::Within);
         // Just under two periods is within; two periods are not.
         assert_eq!(watch.look(good, 749, HZ), Verdict::Within);
-        assert_eq!(watch.look(good, 1_249, HZ), Verdict::FallBack(Sign::Sensor));
+        assert_eq!(
+            watch.look(good, 1_249, HZ),
+            Verdict::FallBack(Sign::Late { ms: 500 })
+        );
         assert_eq!(watch.longest_gap(), 500);
         // The counter may wrap.
         let mut watch = Watch::new(Limits::TARGET);
         watch.next_step(u64::MAX - 100);
         assert_eq!(watch.look(good, 100, HZ), Verdict::Within);
+        // The sensor's own failure is named before the time.
+        let blind = Look {
+            power: None,
+            ..good
+        };
+        let mut watch = Watch::new(Limits::TARGET);
+        assert_eq!(watch.look(blind, 0, HZ), Verdict::Within);
+        assert_eq!(watch.look(blind, 900, HZ), Verdict::FallBack(Sign::Sensor));
+    }
+
+    #[test]
+    fn every_sign_has_its_own_bit_and_a_late_look_names_the_gap() {
+        let signs = [
+            Sign::Power,
+            Sign::Current,
+            Sign::Rise,
+            Sign::Voltage,
+            Sign::Heat,
+            Sign::Sensor,
+            Sign::Late { ms: 568 },
+        ];
+        let all = signs.iter().fold(0, |all, sign| {
+            assert_eq!((sign.bit().count_ones(), all & sign.bit()), (1, 0));
+            all | sign.bit()
+        });
+        assert_eq!(all, 0x7F);
+        assert_eq!(
+            alloc::format!("{}", signs[6]),
+            "no look came in time, which says nothing about the sensor, none for 568 ms"
+        );
+        assert_eq!(alloc::format!("{}", signs[5]), "two looks in a row failed");
     }
 
     #[test]

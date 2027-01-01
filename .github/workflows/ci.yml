@@ -1035,6 +1035,9 @@ jobs:
           RUSTFLAGS: "-D warnings"
       - name: Stages that read rates and power, and the rules for raising a rate, with one failure per boot
         run: scripts/test-orin-rates.sh build/rates.efi rates-logs build/rates-llm.efi
+      - name: The GPU's steps to the answer while the power sensor is looked at
+        if: success() || failure()
+        run: STAGES=1 scripts/test-orin-gpu.sh build/rates.efi rates-logs build/rates-llm.efi
       - name: Show the logs of a failed rates test
         # gate-ok: only prints logs after a failure; the step above is the verdict
         if: failure()

@@ -1435,7 +1435,7 @@ mod tests {
         table.slow_at = Some((2, 30));
         let (end, _) = go(&mut clock, &mut table);
         assert_eq!(end, End::FellBack);
-        assert!(table.has(|e| matches!(e, Event::FallBack(Cause::Limit(Sign::Sensor, _)))));
+        assert!(table.has(|e| matches!(e, Event::FallBack(Cause::Limit(Sign::Late { .. }, _)))));
     }
 
     /// "Next step: when a step's 10 seconds of load end with every look

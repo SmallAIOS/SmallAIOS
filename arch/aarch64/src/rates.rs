@@ -39,6 +39,8 @@ use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::tegra234::i2c::{self, Bus};
 use smallaios_kernel::tegra234::ina3221::{self, Register};
 use smallaios_kernel::tegra234::power::{Limits, Look, Power, Verdict, Watch};
+#[cfg(not(feature = "rates-test"))]
+use smallaios_kernel::tegra234::raise::Floor;
 use smallaios_kernel::tegra234::rates::{self, CpuLimits, Read, Reply};
 use smallaios_kernel::tegra234::stage::{self, Image, Stage, MAX_STAGE_FILE, TARGET_CPU_KHZ};
 
@@ -47,7 +49,7 @@ pub use raise::{after_gpu_steps, gpu_steps, units_shown, work_ended};
 
 use crate::cooling::{counter, frequency};
 use crate::uefi::{Handle, Status, SystemTable};
-use crate::{gpu, heat, tick, uart};
+use crate::{gicv3, gpu, heat, tick, uart};
 
 #[cfg(feature = "rates-test")]
 use crate::rates_test as hardware;
@@ -65,17 +67,30 @@ const IMAGE: Image<'static> = Image::READS;
 #[cfg(feature = "rates-test")]
 const IMAGE: Image<'static> = crate::rates_test::IMAGE;
 
-// A kernel for the board offers no stage that changes a rate, a number of
-// units or a number of cores. Whoever adds one must take this away in the
-// same commit, on purpose.
-#[cfg(not(feature = "rates-test"))]
-const _: () = {
+/// Whether this image holds a stage that changes a rate, a number of units or
+/// a number of cores. Without one the code of those stages is not called, and
+/// the compiler leaves it out.
+const RAISES: bool = {
+    let mut raises = false;
     let mut i = 0;
     while i < IMAGE.stages.len() {
-        assert!(!IMAGE.stages[i].0.changes_a_rate());
+        raises |= IMAGE.stages[i].0.changes_a_rate();
         i += 1;
     }
+    raises
 };
+
+// A kernel for the board offers no such stage, and knows no memory floor,
+// also not the made-up one of the tests. Whoever adds one must take this away
+// in the same commit, on purpose.
+#[cfg(not(feature = "rates-test"))]
+const _: () = assert!(!RAISES && Floor::chosen().is_none());
+
+/// An SError is masked in this kernel and cannot be taken, so one that an
+/// access raised only stays pending at the CPU. Where the board's firmware
+/// sends bus errors is not known: one that goes to the firmware is not seen.
+const BUS_ERROR: &str =
+    "a bus error (SError) is pending at the CPU, so no register is read or believed";
 
 const NONE: u8 = 0;
 const T0: u8 = 1;
@@ -244,7 +259,8 @@ fn no_more_work() -> bool {
         smallaios_kernel::work_gate::stop(smallaios_kernel::work_gate::Reason::PoweringOff);
         say(format_args!(
             "no work is accepted for the rest of this boot: the gate is closed as it is before a \
-             power-off. The kernel does not switch the board off"
+             power-off. If a GPU step is running that has changed the GPU, the board now switches \
+             itself off; if not, it runs on until its power is cut"
         ));
     }
     first
@@ -269,6 +285,12 @@ pub fn run() {
             ));
             match begin_sensor() {
                 Ok(sensor) => {
+                    if !sensor.as_started {
+                        say(format_args!(
+                            "NOTE: the sensor is not set up as after power on: a look may show \
+                             an old value, and its readings are no basis for a later stage"
+                        ));
+                    }
                     SENSOR.put(sensor);
                     say(format_args!(
                         "stage t1: VDD_IN is looked at from now on, and told once a second"
@@ -282,10 +304,10 @@ pub fn run() {
                 )),
             }
         }
-        T2 => raise::begin(Stage::T2, 0),
-        T3 => raise::begin(Stage::T3, 0),
-        T4 => raise::begin(Stage::T4, MHZ.load(Relaxed)),
-        T5 => raise::begin(Stage::T5, 0),
+        T2 if RAISES => raise::begin(Stage::T2, 0),
+        T3 if RAISES => raise::begin(Stage::T3, 0),
+        T4 if RAISES => raise::begin(Stage::T4, MHZ.load(Relaxed)),
+        T5 if RAISES => raise::begin(Stage::T5, 0),
         _ => {}
     }
     #[cfg(feature = "rates-test")]
@@ -340,6 +362,10 @@ fn read_first() -> Block {
     say(format_args!(
         "stage t0: questions and reads only, nothing is changed"
     ));
+    say(format_args!(
+        "before the first read of a register: bus error (SError) pending at the CPU: {}",
+        yes(hardware::bus_error())
+    ));
     let mut block = Block::default();
     for read in Read::ALL.into_iter().chain([Read::KNOWS_STRAP]) {
         let answer = heat::read_rates(read);
@@ -369,6 +395,12 @@ fn read_first() -> Block {
     }
     tell_cpu(&mut block);
     let _ = read_pins();
+    if hardware::bus_error() {
+        say(format_args!(
+            "stage t0 ends: {BUS_ERROR}. The block is NOT complete"
+        ));
+        return Block::default();
+    }
     say(format_args!(
         "stage t0: the block is complete but for the GPU's two masks of units, which step 2 of \
          the GPU reads if \\gpu\\step.txt permits it"
@@ -428,8 +460,8 @@ fn tell_answer(read: Read, answer: Result<Reply, Error>) {
         Read::Info(clock) => {
             let info = rates::clock_info(&reply);
             say(format_args!(
-                "clock {clock} info: name {}, parent {}, {} parents, flags {:#x}; rate change of \
-                 the parent denied: {}; change of state denied: {}",
+                "clock {clock} info: name {}, parent {}, {} parents, flags {:#x}; change of \
+                 its rate or parent denied: {}; change of state denied: {}",
                 info.name(),
                 info.parent,
                 info.parents,
@@ -738,6 +770,15 @@ impl<T> Slot<T> {
 
 static SENSOR: Slot<Sensor> = Slot::new();
 
+/// Where the shared interrupts begin (GICv3 architecture: 32 to 1019).
+const FIRST_SHARED_IRQ: u32 = 32;
+
+/// The reset of the sensor's bus controller, and nothing else: after a
+/// message that went wrong. Not told on serial, as it may come with each look.
+pub(crate) fn reset_sensor_bus() -> bool {
+    heat::ask_for_power_sensor(Request::ResetModule(rates::RESET_I2C2)).is_ok()
+}
+
 fn ask_sensor_bus(what: &str, request: Request) -> Result<(), &'static str> {
     say_next(format_args!("asking the power controller: {what}"));
     match heat::ask_for_power_sensor(request) {
@@ -775,9 +816,13 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         i2c::bus_hz(hz)
     ));
     if !i2c::clock_is_usable(hz) {
+        say(format_args!(
+            "the sensor is read at {} Hz at most",
+            i2c::I2C_FASTEST_HZ
+        ));
         return Err(
-            "the bus controller's clock gives no bus, or one faster than 400000 Hz; the \
-                    controller is not touched",
+            "the bus controller's clock gives no bus, or one faster than that; the controller \
+             is not touched",
         );
     }
     ask_sensor_bus(
@@ -789,7 +834,12 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         "setting up the bus controller at {:#x}",
         i2c::I2C2_BASE
     ));
-    let mut bus = Bus::new(hardware::i2c()?, frequency() / 100);
+    // Its interrupt is never used. UEFI's driver for the interrupt controller
+    // switches every shared interrupt off when it ends; this makes sure.
+    gicv3::disable_irq(FIRST_SHARED_IRQ + i2c::I2C2_SPI);
+    // Two bit times, rounded up.
+    let two_bits = (2 * frequency()).div_ceil(i2c::bus_hz(hz));
+    let mut bus = Bus::new(hardware::i2c()?, frequency() / 100, two_bits);
     if let Err(error) = bus.set_up() {
         say(format_args!("bus controller: {}", error.name()));
         return Err("the bus controller could not be set up");
@@ -851,6 +901,12 @@ pub(crate) fn poll() {
     let _ = SENSOR.with(|slot| {
         if let Some(sensor) = slot {
             look_and_tell(sensor);
+            if hardware::bus_error() {
+                say(format_args!(
+                    "stage t1 ends: {BUS_ERROR}. The sensor is not read again in this boot"
+                ));
+                *slot = None;
+            }
         }
     });
 }
@@ -879,15 +935,15 @@ fn look_and_tell(sensor: &mut Sensor) {
         Verdict::FallBack(sign) => (sign, false),
         Verdict::Stop(sign) => (sign, true),
     };
-    let bit = if stops { 0x80 } else { 1 << (sign as u8) };
+    let bit = if stops { 0x80 } else { sign.bit() };
     let news = sensor.told & bit == 0;
     sensor.told |= bit;
     if stops {
         if no_more_work() || news {
             say(format_args!(
                 "STOP, {}: {}; {}. No further answer or launch in this boot; the fan is at \
-                     full speed. Cut the power",
-                sign.name(),
+                     full speed. Cut the power, unless the board has switched itself off",
+                sign,
                 Shown(look.power),
                 Degrees(look.millidegrees)
             ));
@@ -896,7 +952,7 @@ fn look_and_tell(sensor: &mut Sensor) {
         say(format_args!(
             "outside the limits table, {}: {}; {}. No rate is raised, so none is taken \
                  back; the stage is not within its limits",
-            sign.name(),
+            sign,
             Shown(look.power),
             Degrees(look.millidegrees)
         ));
@@ -952,14 +1008,19 @@ fn tell_power(sensor: &mut Sensor, with_gap: bool) {
 mod board {
     use smallaios_kernel::tegra234::i2c::{Registers, I2C2_BASE};
 
+    use super::{BUS_ERROR, RAISES};
     use crate::cooling::counter;
-    use crate::{one_page, platform};
+    use crate::{interrupts, one_page, platform};
 
     /// A device page in use, to map others like it.
     const LIKE: u64 = platform::UART_BASE as u64;
 
-    /// Make sure the page of a register is mapped as device memory.
+    /// Make sure the page of a register is mapped as device memory. Nothing
+    /// is touched with a bus error pending.
     fn reach(address: u64) -> Result<(), &'static str> {
+        if bus_error() {
+            return Err(BUS_ERROR);
+        }
         // SAFETY: every caller passes the address of a device register of
         // this chip, the serial port is in use, and the kernel runs on
         // UEFI's tables, mapped one to one. Only the one working core calls.
@@ -968,7 +1029,22 @@ mod board {
 
     fn finish() {
         // SAFETY: a barrier has no other effect.
-        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        unsafe { core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags)) };
+    }
+
+    /// Whether an SError is pending, after every access so far has ended.
+    pub fn bus_error() -> bool {
+        finish();
+        interrupts::pending_at_cpu() & interrupts::ISR_EL1_SERROR != 0
+    }
+
+    /// A value just read, unless its read raised a bus error.
+    fn believed<T>(value: T) -> Result<T, &'static str> {
+        if bus_error() {
+            Err(BUS_ERROR)
+        } else {
+            Ok(value)
+        }
     }
 
     /// Read a 32-bit register of the CPU's block or of the pins.
@@ -977,8 +1053,7 @@ mod board {
         // SAFETY: mapped as device memory just now; reading these registers
         // changes nothing (sources.md, "Reading stage and power sensor").
         let value = unsafe { core::ptr::read_volatile(address as *const u32) };
-        finish();
-        Ok(value)
+        believed(value)
     }
 
     /// Read a core's two counters with one access, as Linux does.
@@ -986,19 +1061,21 @@ mod board {
         reach(address)?;
         // SAFETY: as above.
         let value = unsafe { core::ptr::read_volatile(address as *const u64) };
-        finish();
-        Ok(value)
+        believed(value)
     }
 
     /// Write a core's rate register. Only `raise::Cpu` calls, with a value
-    /// of `CpuPlan`.
+    /// of `CpuPlan`. In an image without a stage that changes a rate there
+    /// is no such write at all.
     pub fn write32(address: u64, value: u32) -> Result<(), &'static str> {
+        if !RAISES {
+            return Err("this kernel holds no stage that writes it");
+        }
         reach(address)?;
         // SAFETY: mapped as device memory just now; the register and the
         // value are those of sources.md, "Target stages".
         unsafe { core::ptr::write_volatile(address as *mut u32, value) };
-        finish();
-        Ok(())
+        believed(())
     }
 
     /// A piece of the steady load after a step. Not wired to the board's
@@ -1035,6 +1112,12 @@ mod board {
         }
         fn now(&mut self) -> u64 {
             counter()
+        }
+        fn reset(&mut self) -> bool {
+            super::reset_sensor_bus()
+        }
+        fn fault(&mut self) -> bool {
+            bus_error()
         }
     }
 }

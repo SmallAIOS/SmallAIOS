@@ -110,6 +110,12 @@ pub fn is_hot() -> bool {
             || wrong_answer("checked-hot"))
 }
 
+/// Step 9 has started its first matrix product.
+#[cfg(feature = "rates-test")]
+pub fn matrix_begun() -> bool {
+    STARTED.load(Relaxed) > BEFORE
+}
+
 /// After the first launches the log would only repeat itself.
 pub fn is_quiet() -> bool {
     STARTED.load(Relaxed) >= 2

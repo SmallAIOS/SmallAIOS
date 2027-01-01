@@ -244,7 +244,7 @@ impl fmt::Display for Why {
             Cause::Limit(sign, look) => write!(
                 f,
                 "{}: {}; {}",
-                sign.name(),
+                sign,
                 Shown(look.power),
                 Degrees(look.millidegrees)
             ),
@@ -942,57 +942,67 @@ fn cpu_of(block: &Block) -> Option<Cpu> {
     })
 }
 
+/// Every look at the stage that has begun goes through here. An image without
+/// a stage that changes a rate can have none: then what such a stage would do
+/// is not called from anywhere, and the compiler leaves its requests out.
+fn with_active<R>(use_it: impl FnOnce(&mut Option<Active>) -> R) -> Option<R> {
+    if RAISES {
+        ACTIVE.with(use_it)
+    } else {
+        None
+    }
+}
+
 /// The looks of a stage that has begun. False if there is none, so that the
 /// looks of stage T1 run instead.
 pub(super) fn poll() -> bool {
     // Busy means: the stage itself is at work, and looks for itself.
-    ACTIVE
-        .with(|slot| match slot {
-            Some(active) => {
-                active.look();
-                true
-            }
-            None => false,
-        })
-        .unwrap_or(true)
+    if !RAISES {
+        return false;
+    }
+    with_active(|slot| match slot {
+        Some(active) => {
+            active.look();
+            true
+        }
+        None => false,
+    })
+    .unwrap_or(true)
 }
 
 /// The sensor of a stage that has begun.
 #[cfg(feature = "llm")]
 pub(super) fn with_sensor<R>(use_it: impl FnOnce(&mut Sensor) -> R) -> Option<R> {
-    ACTIVE
-        .with(|slot| slot.as_mut().map(|active| use_it(&mut active.table.sensor)))
-        .flatten()
+    with_active(|slot| slot.as_mut().map(|active| use_it(&mut active.table.sensor))).flatten()
 }
 
 /// How many of the GPU's steps may run in this boot.
 pub fn gpu_steps(limit: u32) -> u32 {
-    ACTIVE
-        .with(|slot| match slot {
-            Some(active) if matches!(active.stage, Stage::T4 | Stage::T5) => {
-                if active.strap != Strap::Taken {
-                    say(format_args!(
-                        "The GPU is not started in this boot: stage {} did not get its strap",
-                        active.name()
-                    ));
-                    return 0;
-                }
-                if limit > IDENTIFY_STEP {
-                    say(format_args!(
-                        "The GPU's start with two units is not built yet: its steps end after \
-                         step {IDENTIFY_STEP} in this boot"
-                    ));
-                }
-                limit.min(IDENTIFY_STEP)
+    with_active(|slot| match slot {
+        Some(active) if matches!(active.stage, Stage::T4 | Stage::T5) => {
+            if active.strap != Strap::Taken {
+                say(format_args!(
+                    "The GPU is not started in this boot: stage {} did not get its strap",
+                    active.name()
+                ));
+                return 0;
             }
-            _ => limit,
-        })
-        .unwrap_or(limit)
+            if limit > IDENTIFY_STEP {
+                say(format_args!(
+                    "The GPU's start with two units is not built yet: its steps end after \
+                         step {IDENTIFY_STEP} in this boot"
+                ));
+            }
+            limit.min(IDENTIFY_STEP)
+        }
+        _ => limit,
+    })
+    .unwrap_or(limit)
 }
 
 /// From the GPU's step 2: the masks of the units that are switched off.
 pub fn units_shown(tpcs_off: Option<u32>, fbps_off: Option<u32>) {
-    let _ = ACTIVE.with(|slot| {
+    let _ = with_active(|slot| {
         if let Some(active) = slot {
             active.units = Some((tpcs_off, fbps_off));
         }
@@ -1002,7 +1012,7 @@ pub fn units_shown(tpcs_off: Option<u32>, fbps_off: Option<u32>) {
 /// After the GPU's steps: its clock, if the stage has one to raise, and then
 /// the end of the stage.
 pub fn after_gpu_steps() {
-    let _ = ACTIVE.with(|slot| {
+    let _ = with_active(|slot| {
         if let Some(active) = slot {
             active.after_gpu();
         }
@@ -1013,7 +1023,7 @@ pub fn after_gpu_steps() {
 /// The work of the boot is over: the stage asks for every rate before, and
 /// says how it ended. Does nothing in a boot without such a stage, or twice.
 pub fn work_ended() {
-    let Some(Some(mut active)) = ACTIVE.with(Option::take) else {
+    let Some(Some(mut active)) = with_active(Option::take) else {
         return;
     };
     active.finish();

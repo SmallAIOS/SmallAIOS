@@ -15,8 +15,10 @@
 //! - The controller's clock is not set to a rate: [`bus_hz`] says what the
 //!   clock as found gives on the bus, and [`clock_is_usable`] whether that
 //!   will do.
-//! - The controller's interrupt line stays off at the interrupt controller;
-//!   its status is looked at instead.
+//! - The controller's interrupt line ([`I2C2_SPI`]) is switched off at the
+//!   interrupt controller by the caller; its status is looked at instead.
+//! - No message begins with a status bit of an older one, and after a message
+//!   that went wrong the controller is reset before the next.
 //!
 //! Register numbers, bits and their order are facts from Linux v6.12
 //! `drivers/i2c/busses/i2c-tegra.c` (GPL-2.0, read for facts only) for the
@@ -30,6 +32,8 @@ crate::sourced! {
     I2C2_BASE: u64 = 0x0c24_0000;
     PIN_I2C2_SCL: u64 = 0x0c30_2030;
     PIN_I2C2_SDA: u64 = 0x0c30_2040;
+    /// The controller's interrupt, counted among the shared ones. Never used.
+    I2C2_SPI: u32 = 26;
     /// A pin setting: which function (two bits; 0 is this bus), output
     /// switched off, input switched on, and "a function, not a plain pin".
     PIN_FUNCTION_MASK: u32 = 0x3;
@@ -73,6 +77,8 @@ crate::sourced! {
     I2C_INT_DONE: u32 = 0x80;
     I2C_INT_NO_ACK: u32 = 0x8;
     I2C_INT_LOST: u32 = 0x4;
+    /// Written to the status: every bit that is set is cleared.
+    I2C_INT_ALL: u32 = 0xffffffff;
     /// A packet's three head words: protocol I2C with packet number 1 and
     /// controller number 0xf, which is what Linux sends on this board (its
     /// number for a controller from the device tree is -1); then the length
@@ -96,6 +102,12 @@ pub trait Registers {
     fn write(&mut self, offset: u32, value: u32);
     /// A counter that always runs.
     fn now(&mut self) -> u64;
+    /// Put the controller's reset on and take it off again. False if that
+    /// was not done.
+    fn reset(&mut self) -> bool;
+    /// Whether the CPU has a bus error pending: then what was read is not to
+    /// be believed, and nothing more is touched.
+    fn fault(&mut self) -> bool;
 }
 
 /// Why a register of the sensor could not be read.
@@ -111,6 +123,10 @@ pub enum Error {
     Busy,
     /// The message ended and no data came.
     NoData,
+    /// After a message that went wrong the controller could not be reset.
+    NotReset,
+    /// The CPU has a bus error pending.
+    Fault,
 }
 
 impl Error {
@@ -121,6 +137,8 @@ impl Error {
             Self::Lost => "the bus was lost to somebody else",
             Self::Busy => "the bus stays busy",
             Self::NoData => "the message ended without data",
+            Self::NotReset => "the controller was not reset after a message that went wrong",
+            Self::Fault => "a bus error (SError) is pending at the CPU",
         }
     }
 }
@@ -154,17 +172,20 @@ pub struct Bus<R> {
     registers: R,
     /// Longest wait for one thing, in counts of [`Registers::now`].
     limit: u64,
+    /// Two bit times of the bus, in the same counts.
+    two_bits: u64,
     ready: bool,
-    /// A message failed and the set-up after it did too: the next read
-    /// begins with the set-up.
+    /// A message failed and the recovery after it did too: the next read
+    /// begins with the recovery.
     again: bool,
 }
 
 impl<R: Registers> Bus<R> {
-    pub const fn new(registers: R, limit: u64) -> Self {
+    pub const fn new(registers: R, limit: u64, two_bits: u64) -> Self {
         Self {
             registers,
             limit,
+            two_bits,
             ready: false,
             again: false,
         }
@@ -216,7 +237,32 @@ impl<R: Registers> Bus<R> {
         if !self.until_clear(I2C_CONFIG_LOAD, u32::MAX) {
             return Err(Error::NotSetUp);
         }
+        if self.registers.fault() {
+            return Err(Error::Fault);
+        }
         self.ready = true;
+        Ok(())
+    }
+
+    /// After a message that went wrong, as Linux does it (`i2c-tegra.c`,
+    /// `tegra_i2c_error_recover`): the controller's reset, then the set-up.
+    /// A message that is still under way cannot end later and be taken for
+    /// the next one's end.
+    fn recover(&mut self) -> Result<(), Error> {
+        self.ready = false;
+        self.again = true;
+        // "No answer" is reported before the bus is given back: two bit
+        // times for that, as Linux waits.
+        let wait = self.two_bits.min(self.limit);
+        let start = self.registers.now();
+        while self.registers.now().wrapping_sub(start) < wait {
+            core::hint::spin_loop();
+        }
+        if !self.registers.reset() {
+            return Err(Error::NotReset);
+        }
+        self.set_up()?;
+        self.again = false;
         Ok(())
     }
 
@@ -225,6 +271,8 @@ impl<R: Registers> Bus<R> {
     fn packet(&mut self, flags: u32, length: u32, byte: Option<u8>) -> Result<(), Error> {
         const WATCHED: u32 = I2C_INT_DONE | I2C_INT_NO_ACK | I2C_INT_LOST;
         let r = &mut self.registers;
+        // Nothing of an older message may count for this one.
+        r.write(I2C_INT_STATUS, I2C_INT_ALL);
         r.write(I2C_INT_MASK, WATCHED);
         r.write(I2C_TX_FIFO, I2C_HEAD_0);
         r.write(I2C_TX_FIFO, length - 1);
@@ -278,25 +326,21 @@ impl<R: Registers> Reads for Bus<R> {
     type Error = Error;
 
     fn read(&mut self, register: Register) -> Result<u16, Error> {
+        if self.registers.fault() {
+            return Err(Error::Fault);
+        }
         if self.again {
-            self.set_up()?;
-            self.again = false;
+            self.recover()?;
         }
         let result = self.read_register(register);
-        match result {
-            // After a message that went wrong on the bus the controller is
-            // set up anew, as Linux does (`i2c-tegra.c`, its routine for
-            // recovery after an error): one bad message must not cost every
-            // look after it. The look that failed stays failed.
-            Err(Error::NoAnswer | Error::Lost | Error::Busy) => {
-                self.again = self.set_up().is_err();
-            }
-            // Leave nothing queued for the next look. If even that fails,
-            // the next look says so.
-            Err(Error::NoData) => {
-                let _ = self.flush();
-            }
-            Err(Error::NotSetUp) | Ok(_) => {}
+        if self.registers.fault() {
+            return Err(Error::Fault);
+        }
+        if let Err(Error::NoAnswer | Error::Lost | Error::Busy | Error::NoData) = result {
+            // One bad message must not cost every look after it. The look
+            // that failed stays failed. If the recovery fails as well, the
+            // next look begins with it, and says so if it fails again.
+            let _ = self.recover();
         }
         result
     }
@@ -324,6 +368,13 @@ pub mod stand_in {
         Empty,
     }
 
+    /// What a packet leaves behind when it is done.
+    #[derive(Clone, Copy)]
+    struct Done {
+        status: u32,
+        received: Option<u32>,
+    }
+
     /// The controller's registers and the sensor's. Time passes with each
     /// look at the clock.
     pub struct StandIn {
@@ -332,7 +383,7 @@ pub mod stand_in {
         pub sensor: [u16; 16],
         time: u64,
         pointer: u8,
-        status: u32,
+        pub status: u32,
         mask: u32,
         control: u32,
         loading: bool,
@@ -340,8 +391,18 @@ pub mod stand_in {
         packet: [u32; 4],
         filled: usize,
         received: Option<u32>,
+        /// After how many looks at the status a packet is done.
+        pub takes: u32,
+        /// The packet on the bus, with the looks it still takes, and the one
+        /// that waits behind it.
+        running: Option<(u32, Done)>,
+        waiting: Option<Done>,
+        /// How often the controller was reset, and whether it can be.
+        pub resets: u32,
+        pub reset_refused: bool,
+        pub fault: bool,
         /// Every write to the controller, in order.
-        pub writes: [(u32, u32); 64],
+        pub writes: [(u32, u32); 128],
         pub written: usize,
         /// Every register of the sensor that was named, in order.
         pub named: [u8; 64],
@@ -384,7 +445,13 @@ pub mod stand_in {
                 packet: [0; 4],
                 filled: 0,
                 received: None,
-                writes: [(0, 0); 64],
+                takes: 0,
+                running: None,
+                waiting: None,
+                resets: 0,
+                reset_refused: false,
+                fault: false,
+                writes: [(0, 0); 128],
                 written: 0,
                 named: [0; 64],
                 names: 0,
@@ -403,41 +470,64 @@ pub mod stand_in {
             self.time
         }
 
-        /// A complete packet arrived: do what the bus would.
+        /// A complete packet arrived: do what the bus would, and say so when
+        /// its time is over.
         fn run(&mut self) {
-            let [first, length, head, data] = self.packet;
             self.filled = 0;
+            let Some(done) = self.outcome() else {
+                return;
+            };
+            if self.running.is_none() {
+                self.running = Some((self.takes, done));
+            } else {
+                self.waiting = Some(done);
+            }
+        }
+
+        /// One look at the status: the packet on the bus gets on.
+        fn advance(&mut self) {
+            match &mut self.running {
+                Some((0, done)) => {
+                    self.status |= done.status;
+                    self.received = done.received.or(self.received);
+                    self.running = self.waiting.take().map(|next| (self.takes, next));
+                }
+                Some((left, _)) => *left -= 1,
+                None => {}
+            }
+        }
+
+        /// What the packet comes to. `None`: it never ends.
+        fn outcome(&mut self) -> Option<Done> {
+            let [first, length, head, data] = self.packet;
+            let only = |status| {
+                Some(Done {
+                    status,
+                    received: None,
+                })
+            };
             if first != I2C_HEAD_0 {
                 // Not the word that is known to work on this controller.
-                self.status |= I2C_INT_NO_ACK;
-                return;
+                return only(I2C_INT_NO_ACK);
             }
             let bytes = length + 1;
             let address = head >> 1 & 0x7F;
             let reads = head & I2C_HEAD_READ != 0;
             match self.mood {
-                Mood::Busy => return,
-                Mood::Lost => {
-                    self.status |= I2C_INT_LOST;
-                    return;
-                }
-                Mood::Absent => {
-                    self.status |= I2C_INT_NO_ACK;
-                    return;
-                }
-                _ if address != INA_ADDRESS => {
-                    self.status |= I2C_INT_NO_ACK;
-                    return;
-                }
+                Mood::Busy => return None,
+                Mood::Lost => return only(I2C_INT_LOST),
+                Mood::Absent => return only(I2C_INT_NO_ACK),
+                _ if address != INA_ADDRESS => return only(I2C_INT_NO_ACK),
                 _ => {}
             }
+            let mut received = None;
             if reads {
                 if self.pointer == INA_MASK_ENABLE as u8 {
                     self.cleared_flags = true;
                 }
                 let value = self.sensor[usize::from(self.pointer & 0xF)];
                 if self.mood != Mood::Empty {
-                    self.received = Some(u32::from(value >> 8) | u32::from(value & 0xFF) << 8);
+                    received = Some(u32::from(value >> 8) | u32::from(value & 0xFF) << 8);
                 }
             } else {
                 self.pointer = data as u8;
@@ -452,7 +542,10 @@ pub mod stand_in {
                     self.sensor[usize::from(self.pointer & 0xF)] = (data >> 8) as u16;
                 }
             }
-            self.status |= I2C_INT_DONE;
+            Some(Done {
+                status: I2C_INT_DONE,
+                received,
+            })
         }
     }
 
@@ -462,7 +555,10 @@ pub mod stand_in {
     impl Registers for StandIn {
         fn read(&mut self, offset: u32) -> u32 {
             match offset {
-                I2C_INT_STATUS => self.status,
+                I2C_INT_STATUS => {
+                    self.advance();
+                    self.status
+                }
                 I2C_INT_MASK => self.mask,
                 // Flushing and loading take until the next look.
                 I2C_MST_FIFO_CONTROL if self.mood != Mood::Deaf => {
@@ -515,6 +611,27 @@ pub mod stand_in {
             self.time += 1;
             self.time
         }
+
+        /// Nothing that was under way or reported is left.
+        fn reset(&mut self) -> bool {
+            if self.reset_refused {
+                return false;
+            }
+            self.resets += 1;
+            self.status = 0;
+            self.mask = 0;
+            self.control = 0;
+            self.loading = false;
+            self.filled = 0;
+            self.received = None;
+            self.running = None;
+            self.waiting = None;
+            true
+        }
+
+        fn fault(&mut self) -> bool {
+            self.fault
+        }
     }
 }
 
@@ -527,11 +644,12 @@ mod tests {
     use alloc::vec::Vec;
 
     const LIMIT: u64 = 500;
+    const TWO_BITS: u64 = 20;
 
     fn bus(mood: Mood) -> Bus<StandIn> {
         let mut stand_in = StandIn::new();
         stand_in.mood = mood;
-        let mut bus = Bus::new(stand_in, LIMIT);
+        let mut bus = Bus::new(stand_in, LIMIT, TWO_BITS);
         if mood != Mood::Deaf {
             bus.set_up().unwrap();
         }
@@ -573,8 +691,9 @@ mod tests {
             [
                 // Empty the queues.
                 (0xB4, 0x3),
-                // Packet 1: one byte to address 0x40, keep the bus: the
-                // register's number.
+                // Packet 1: clear the status; then one byte to address
+                // 0x40, keep the bus: the register's number.
+                (0x68, 0xFFFF_FFFF),
                 (0x64, 0x8C),
                 (0x50, 0x0001_F010),
                 (0x50, 0),
@@ -582,7 +701,9 @@ mod tests {
                 (0x50, 2),
                 (0x68, 0x80),
                 (0x64, 0),
-                // Packet 2: read two bytes from address 0x40.
+                // Packet 2: clear the status; then read two bytes from
+                // address 0x40.
+                (0x68, 0xFFFF_FFFF),
                 (0x64, 0x8C),
                 (0x50, 0x0001_F010),
                 (0x50, 1),
@@ -629,9 +750,9 @@ mod tests {
             let mut bus = bus(mood);
             let start = bus.registers().time();
             assert_eq!(bus.read(Register::Shunt1), Err(error), "{mood:?}");
-            // One wait at most, and the flushes around it.
+            // One wait at most, two bit times, and the flushes around it.
             let took = bus.registers().time() - start;
-            assert!(took <= LIMIT + 20, "{mood:?} took {took}");
+            assert!(took <= LIMIT + TWO_BITS + 20, "{mood:?} took {took}");
             assert_eq!(ina3221::look(&mut bus), None);
             // It reads again as soon as the bus does.
             bus.registers().mood = Mood::Normal;
@@ -664,10 +785,10 @@ mod tests {
     }
 
     /// One bad message must not cost every look after it: the controller is
-    /// set up again after it, and once more before the next read if that
-    /// set-up was not taken.
+    /// reset and set up again after it, and once more before the next read if
+    /// that set-up was not taken.
     #[test]
-    fn after_a_failed_message_the_controller_is_set_up_again() {
+    fn after_a_failed_message_the_controller_is_reset_and_set_up_again() {
         let set_ups = |bus: &mut Bus<StandIn>| {
             let stand_in = bus.registers();
             stand_in.writes[..stand_in.written]
@@ -675,11 +796,15 @@ mod tests {
                 .filter(|write| **write == (I2C_CNFG, I2C_CNFG_VALUE))
                 .count()
         };
-        for mood in [Mood::Absent, Mood::Lost, Mood::Busy] {
+        for mood in [Mood::Absent, Mood::Lost, Mood::Busy, Mood::Empty] {
             let mut failed = bus(mood);
             assert_eq!(set_ups(&mut failed), 1);
+            assert_eq!(failed.registers().resets, 0);
+            let before = failed.registers().time();
             assert!(failed.read(Register::Shunt1).is_err());
+            assert!(failed.registers().time() - before >= TWO_BITS);
             assert_eq!(set_ups(&mut failed), 2, "{mood:?}");
+            assert_eq!(failed.registers().resets, 1, "{mood:?}");
             failed.registers().mood = Mood::Normal;
             assert_eq!(failed.read(Register::Shunt1), Ok(127 << 3));
             assert_eq!(set_ups(&mut failed), 2, "{mood:?}");
@@ -693,10 +818,53 @@ mod tests {
         assert_eq!(deaf.read(Register::Shunt1), Err(Error::NotSetUp));
         deaf.registers().mood = Mood::Normal;
         assert_eq!(deaf.read(Register::Shunt1), Ok(127 << 3));
-        // A read without data is no fault of the bus: no set-up follows.
-        let mut empty = bus(Mood::Empty);
-        assert_eq!(empty.read(Register::Shunt1), Err(Error::NoData));
-        assert_eq!(set_ups(&mut empty), 1);
+        // The reset is not done: the controller is not touched again until
+        // it is, and no register is set up without it.
+        let mut stuck = bus(Mood::Absent);
+        stuck.registers().reset_refused = true;
+        assert_eq!(stuck.read(Register::Shunt1), Err(Error::NoAnswer));
+        stuck.registers().mood = Mood::Normal;
+        let before = stuck.registers().written;
+        assert_eq!(stuck.read(Register::Shunt1), Err(Error::NotReset));
+        assert_eq!(stuck.registers().written, before);
+        stuck.registers().reset_refused = false;
+        assert_eq!(stuck.read(Register::Shunt1), Ok(127 << 3));
+    }
+
+    /// A message that was given up and is done only later: its "done" must
+    /// not count for the next message, which would then be one behind, find
+    /// no data or take the data of another register for its own.
+    #[test]
+    fn a_done_that_comes_late_is_not_taken_for_the_next_messages() {
+        for late in [0, 1, 5, 40] {
+            let mut slow = bus(Mood::Normal);
+            // Longer than the reader waits.
+            slow.registers().takes = LIMIT as u32 + late;
+            assert_eq!(slow.read(Register::Shunt1), Err(Error::Busy), "{late}");
+            slow.registers().takes = 3;
+            for _ in 0..3 {
+                assert_eq!(slow.read(Register::Bus1), Ok(633 << 3), "{late}");
+                assert_eq!(slow.read(Register::Shunt1), Ok(127 << 3), "{late}");
+            }
+        }
+        // And a status bit that is already set when a message begins.
+        let mut stale = bus(Mood::Normal);
+        stale.registers().takes = 3;
+        stale.registers().status = I2C_INT_DONE;
+        assert_eq!(stale.read(Register::Bus1), Ok(633 << 3));
+        stale.registers().status = I2C_INT_NO_ACK | I2C_INT_LOST;
+        assert_eq!(stale.read(Register::Shunt1), Ok(127 << 3));
+    }
+
+    #[test]
+    fn with_a_bus_error_pending_nothing_more_is_touched() {
+        let mut faulty = bus(Mood::Normal);
+        faulty.registers().fault = true;
+        let before = faulty.registers().written;
+        assert_eq!(faulty.read(Register::Bus1), Err(Error::Fault));
+        assert_eq!(faulty.registers().written, before);
+        assert_eq!(faulty.registers().resets, 0);
+        assert_eq!(faulty.set_up(), Err(Error::Fault));
     }
 
     /// Everything the bus can be asked for, and what then went over it.

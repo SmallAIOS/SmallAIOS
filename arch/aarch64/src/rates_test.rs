@@ -14,8 +14,18 @@
 //! | `rate-recorded-t0` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
+//! | `bus-error-before`, `bus-error-pins`, `bus-error-looks` | a bus error is pending at the CPU from the start; from the read of the clock line's pin on; once the sensor was read a few times |
+//! | `ina-config` | the sensor's configuration is not the one after power on |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
 //! | `power=MV/MA` | what the module's input shows, in mV and mA; without it 5064 and 1016 |
+//!
+//! In a boot that goes on to the GPU's step 9 (`scripts/test-orin-gpu.sh`
+//! with `STAGES=1`), from the first of that step's matrix products on:
+//!
+//! | Flag | Effect |
+//! |---|---|
+//! | `ina-busy-late` | no message to the sensor ends any more |
+//! | `power-late=MV/MA` | what the module's input shows |
 //!
 //! While a stage has something raised (the memory's floor held, the CPU's
 //! rate number changed, or the GPU's core clock above 306 MHz):
@@ -104,6 +114,16 @@ static WORK_OVER: AtomicBool = AtomicBool::new(false);
 /// stages.
 static STAGE: AtomicBool = AtomicBool::new(false);
 static I2C_ASKED_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether a bus error is pending at the CPU, as the flags say.
+static BUS_ERROR: AtomicBool = AtomicBool::new(false);
+
+pub fn bus_error() -> bool {
+    BUS_ERROR.load(Relaxed)
+        || has("bus-error-before")
+        // SAFETY: as for `Sync` of `Controller`; read only.
+        || (has("bus-error-looks") && unsafe { (*CONTROLLER.0.get()).names } > 14)
+}
 
 pub fn recorded(line: Line) -> bool {
     has("rate-recorded-all")
@@ -205,6 +225,13 @@ fn core_at(address: u64, first: u64) -> Option<usize> {
 }
 
 pub fn read32(address: u64) -> Result<u32, &'static str> {
+    const WHY: &str = "a bus error, as the test asked";
+    if address == PIN_I2C2_SCL && has("bus-error-pins") {
+        BUS_ERROR.store(true, Relaxed);
+    }
+    if bus_error() {
+        return Err(WHY);
+    }
     if let Some(core) = core_at(address, 0x2000) {
         let wide = if has("cpu-wide") { 1 << 9 } else { 0 };
         return Ok(core_n(core) | wide);
@@ -286,7 +313,7 @@ fn controller() -> &'static mut StandIn {
     let stand_in = unsafe { &mut *CONTROLLER.0.get() };
     stand_in.mood = if has("ina-absent") || (raised() && has("ina-absent-raised")) {
         Mood::Absent
-    } else if has("ina-busy") {
+    } else if has("ina-busy") || (late() && has("ina-busy-late")) {
         Mood::Busy
     } else if has("ina-lost") {
         Mood::Lost
@@ -317,7 +344,16 @@ fn controller() -> &'static mut StandIn {
     } else {
         None
     };
+    let late = if late() {
+        value_of("power-late=")
+    } else {
+        None
+    };
+    if has("ina-config") {
+        stand_in.sensor[0] = 0x7327;
+    }
     let (millivolts, milliamps) = raised
+        .or(late)
         .or(value_of("power="))
         .and_then(input)
         .unwrap_or((5064, 1016));
@@ -339,9 +375,22 @@ impl Registers for I2c {
     fn write(&mut self, offset: u32, value: u32) {
         controller().write(offset, value);
     }
+    /// The real time, as on the board: a wait for a sensor that does not
+    /// answer takes what it takes there.
     fn now(&mut self) -> u64 {
-        controller().now()
+        interrupts::vcounter()
     }
+    fn reset(&mut self) -> bool {
+        crate::rates::reset_sensor_bus() && controller().reset()
+    }
+    fn fault(&mut self) -> bool {
+        bus_error()
+    }
+}
+
+/// Whether the GPU is at its matrix products.
+fn late() -> bool {
+    crate::gpu_test_launch::matrix_begun()
 }
 
 /// What the stand-in saw of the sensor so far.

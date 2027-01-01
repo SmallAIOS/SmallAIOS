@@ -397,6 +397,15 @@ impl<C: Channel> Client<C> {
         if matches!(request, Request::SetPower(..)) {
             self.changes.gpu_power_asked = true;
         }
+        // The strap goes only while the power controller says that the GPU's
+        // power is off: an answer of "on", or none, is not that. So what an
+        // earlier answer said ends here, before anything can fail.
+        #[cfg(feature = "orin-rates")]
+        let asks_gpu_power = matches!(request, Request::PowerState(gpu::PG_DOMAIN_GPU));
+        #[cfg(feature = "orin-rates")]
+        if asks_gpu_power {
+            self.changes.gpu_power_seen_off = false;
+        }
         let started = self.channel.now();
         if !self.is_idle() {
             self.established = false;
@@ -407,10 +416,8 @@ impl<C: Channel> Client<C> {
         if matches!(result, Err(Error::Timeout | Error::ChannelBroken)) {
             self.established = false;
         }
-        // The strap goes only while the power controller says that the GPU's
-        // power is off: an answer of "on", or none, is not that.
         #[cfg(feature = "orin-rates")]
-        if matches!(request, Request::PowerState(gpu::PG_DOMAIN_GPU)) {
+        if asks_gpu_power {
             self.changes.gpu_power_seen_off = matches!(result, Ok([0, _]));
         }
         result
@@ -654,6 +661,12 @@ pub(crate) mod tests {
     }
 
     impl Sim {
+        /// A reply that nobody asked for: the channel is no longer idle.
+        #[cfg(feature = "orin-rates")]
+        pub fn reply_unasked(&mut self) {
+            self.receive[WRITE_COUNT / 4] += 1;
+        }
+
         pub fn new() -> Self {
             Self {
                 send: [0; 64],

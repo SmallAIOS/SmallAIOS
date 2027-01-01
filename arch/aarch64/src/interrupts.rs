@@ -261,6 +261,9 @@ impl Timer {
 /// `ISR_EL1.I`: an IRQ is pending at the CPU, whether or not it is masked.
 pub const ISR_EL1_IRQ: u64 = 1 << 7;
 
+/// `ISR_EL1.A`: an SError is pending at the CPU, whether or not it is masked.
+pub const ISR_EL1_SERROR: u64 = 1 << 8;
+
 /// Read `ISR_EL1`: which interrupt kinds are pending at this CPU.
 pub fn pending_at_cpu() -> u64 {
     let val: u64;

@@ -13,7 +13,7 @@ Rules:
 
 | Short name | What | Licence | How used |
 |---|---|---|---|
-| `nvgpu` | NVIDIA's kernel driver in L4T r36.4.4 `public_sources.tbz2` (SHA-256 begins `cd4fa3bd`); same as OE4T `linux-nvgpu`, branch rel-36, `a4145c7b`. Paths below start at `drivers/gpu/nvgpu/`; `hw/` means `include/nvgpu/hw/ga10b/` | MIT, checked per file. All 33 `hw/` headers carry the MIT text | Primary for registers. Files with a GPL header are used for facts only |
+| `nvgpu` | NVIDIA's kernel driver in L4T r36.4.4 `public_sources.tbz2` (SHA-256 begins `cd4fa3bd`); in OE4T's mirror `linux-nvgpu` this is `8a0a5345705e`, which also carries the tag for 36.4.7. (Corrected on 2026-12-31: `a4145c7b`, named here before, is release r36.5.) Paths below start at `drivers/gpu/nvgpu/`; `hw/` means `include/nvgpu/hw/ga10b/` | MIT, checked per file. All 33 `hw/` headers carry the MIT text | Primary for registers. Files with a GPL header are used for facts only |
 | `open-gpu-doc` | NVIDIA `open-gpu-doc` `9fdf5c40`, `classes/compute/clc7c0.h`, `clc7c0qmd.h` | MIT | Primary for launch methods |
 | `linux` | Linux v6.12: `bpmp-abi.h`, `dt-bindings/{clock,power,reset,memory}/tegra234-*.h` | GPL-2.0 | Numbers and message layout only |
 | `t23x-dts` | OE4T `t23x-public-dts`, l4t-r36.4.4: `tegra234-soc-overlay.dtsi`, `tegra234-p3767-0000.dtsi` | GPL-2.0 | Facts only |
@@ -987,7 +987,7 @@ All are reads. The two "never sent" rows are numbers the kernel must know in ord
 | Message: does the firmware know a message | 23 | `abi:320`; request and answer `:1458` to `:1473` | answer 0, or -19 for "not known" | `MRQ_QUERY_ABI` 23 |
 | Message: memory rate table | 31 | `abi:324`; pairs of kHz and ns `:2085` to `:2101` | | `MRQ_EMC_DVFS_LATENCY` 31 |
 | Rows in that table at most | 14 | `abi:2092` | | `EMC_TABLE_ROWS` 14 |
-| Message: limits of the CPU number N | 67 | `abi:327`; request `:2659`, answer `:2667` to `:2676` | `cpufreq:237` to `:241` for the rate from N | `MRQ_CPU_NDIV_LIMITS` 67 |
+| Message: limits of the CPU number N | 67 | `abi:327`; request `:2659`, answer `:2667` to `:2678` | `cpufreq:237` to `:241` for the rate from N | `MRQ_CPU_NDIV_LIMITS` 67 |
 | CPU cluster asked about | 0 | `abi:2659`; `cpufreq:699`, cluster from the core's number | the Orin NX's first four cores | `CPU_CLUSTER` 0 |
 | Message: the strap, only asked whether known, never sent | 68 | `abi:328` | design decision 9: a later stage | `MRQ_STRAP` 68 |
 | Message: memory rate manager | 83 | `abi:342` | | `MRQ_BWMGR_INT` 83 |
@@ -999,7 +999,7 @@ All are reads. The two "never sent" rows are numbers the kernel must know in ord
 | Clock command: everything about a clock | 14 | `abi:1114`; answer `:1275` to `:1281` | | `CLK_GET_ALL_INFO` 14 |
 | Bytes of a clock's name | 40 | `abi:1140` | | `CLK_NAME_BYTES` 40 |
 | Parents listed at most | 16 | `abi:1141` | | `CLK_PARENTS` 16 |
-| Flag: a rate change of the parent is denied | bit 30 | `abi:1130` | | `CLK_RATE_CHANGE_DENIED_BIT` 30 |
+| Flag: a change of the clock's rate or of its parent is denied | bit 30 | `abi:1124` to `:1130` | | `CLK_RATE_CHANGE_DENIED_BIT` 30 |
 | Flag: a change of state is denied | bit 31 | `abi:1138` | | `CLK_STATE_CHANGE_DENIED_BIT` 31 |
 | Clock command: highest rate at the lowest voltage | 16 | `abi:1116`; answer `:1297` | | `CLK_GET_FMAX_AT_VMIN` 16 |
 | Rates asked with "round rate", GPU clock | 408, 510 and 612 MHz | design decision 13 of `orin-llm-speed-v1`: 612 MHz is what L4T ran | asked, never set here | `ROUND_FIRST_MHZ` 408, `ROUND_SECOND_MHZ` 510, `ROUND_THIRD_MHZ` 612 |
@@ -1030,10 +1030,10 @@ The kernel reads the two pin registers and writes none. The controller is the va
 | Controller | 0x0c240000 | `soc-dts:3852` | | `I2C2_BASE` 0x0c240000 |
 | Pin register of the clock line | 0x0c300000 + 0x2030 = 0x0c302030 | `pins:1893`; pin controller `soc-dts:3935` | | `PIN_I2C2_SCL` 0x0c302030 |
 | Pin register of the data line | 0x0c300000 + 0x2040 = 0x0c302040 | `pins:1895` | | `PIN_I2C2_SDA` 0x0c302040 |
-| Pin: function, 0 is I2C2 | bits 1 to 0, mask 0x3 | `pins:1893`, first function; `drivers/pinctrl/tegra/pinctrl-tegra.c:316` to `:347` | | `PIN_FUNCTION_MASK` 0x3 |
+| Pin: function, 0 is I2C2 | bits 1 to 0, mask 0x3 | `pins:1893`, first function; `drivers/pinctrl/tegra/pinctrl-tegra.c:270` to `:273` | | `PIN_FUNCTION_MASK` 0x3 |
 | Pin: output off (tristate) | bit 4 | `pins:1425` to `:1444` | | `PIN_TRISTATE_BIT` 4 |
 | Pin: input on | bit 6 | same | | `PIN_INPUT_BIT` 6 |
-| Pin: used by its function, not as a plain pin | bit 10 | `pins:1893`, the column before last | | `PIN_FUNCTION_BIT` 10 |
+| Pin: used by its function, not as a plain pin | bit 10 | `pins:1893`, the column before last; `drivers/pinctrl/tegra/pinctrl-tegra.c:316` to `:347` | | `PIN_FUNCTION_BIT` 10 |
 | Registers | 0x00, 0x20, 0x2c, 0x30 | `i2c:33`, `:39`, `:42`, `:43` | | `I2C_CNFG` 0x00, `I2C_SL_CNFG` 0x20, `I2C_SL_ADDR1` 0x2c, `I2C_SL_ADDR2` 0x30 |
 | Registers | 0x50, 0x54, 0x64, 0x68, 0x6c | `i2c:45`, `:46`, `:56`, `:57`, `:64` | | `I2C_TX_FIFO` 0x50, `I2C_RX_FIFO` 0x54, `I2C_INT_MASK` 0x64, `I2C_INT_STATUS` 0x68, `I2C_CLK_DIVISOR` 0x6c |
 | Registers | 0x8c, 0x94, 0x98, 0xb4, 0xb8 | `i2c:104`, `:110`, `:113`, `:127`, `:133` | | `I2C_CONFIG_LOAD` 0x8c, `I2C_TIMING_0` 0x94, `I2C_TIMING_1` 0x98, `I2C_MST_FIFO_CONTROL` 0xb4, `I2C_MST_FIFO_STATUS` 0xb8 |
@@ -1046,10 +1046,12 @@ The kernel reads the two pin registers and writes none. The controller is the va
 | Empty both queues | bits 0x3 | `i2c:128`, `:129`, `:560` to `:586` | | `I2C_FLUSH_BITS` 0x3 |
 | Load the configuration | bit 0, value 0x1 | `i2c:105`, `:588` to `:605` | | `I2C_LOAD_BIT` 0x1 |
 | Status: packet done, no answer, bus lost | 0x80, 0x8, 0x4 | `i2c:59`, `:60`, `:61` | | `I2C_INT_DONE` 0x80, `I2C_INT_NO_ACK` 0x8, `I2C_INT_LOST` 0x4 |
+| Interrupt of the controller, switched off by the kernel at the interrupt controller before the set-up | shared interrupt 26, which is number 58 | `soc-dts:3855` | UEFI's driver for the interrupt controller switches every shared interrupt off when it ends; the kernel makes sure | `I2C2_SPI` 26 |
+| Status, all bits cleared before each packet | 0xffffffff | NVIDIA's UEFI driver does so, `TegraI2cDxe.c:333` in `edk2-nvidia` r36.4.0 | a set bit is cleared by writing it; Linux writes back the bits it saw | `I2C_INT_ALL` 0xffffffff |
 | First word of a packet | 0x1f010: packet 1, controller 0xf, protocol 1 | `i2c:83` to `:86`, `:1136` to `:1185` | the controller number is the platform device's, `:1759`, which is -1 for a controller made from the device tree, so its four bits are 0xf: the word Linux sends on this board | `I2C_HEAD_0` 0x1f010 |
 | Third word: signal at the end, repeated start, read | 0x20000, 0x10000, 0x80000 | `i2c:91`, `:92`, `:89` | | `I2C_HEAD_SIGNAL_END` 0x20000, `I2C_HEAD_REPEAT_START` 0x10000, `I2C_HEAD_READ` 0x80000 |
-| Bytes waiting to be read | mask 0xff | `i2c:135` | | `I2C_RX_WAITING_MASK` 0xff |
-| After a message that got no answer, lost the bus or did not end | the whole set-up again | `i2c:1186` to `:1209` | Linux also pulls the controller's reset there; our kernel writes the registers again and leaves the reset alone | None: tested in `i2c.rs`, `after_a_failed_message_the_controller_is_set_up_again` |
+| Words of 32 bits waiting to be read | mask 0xff | `i2c:135`; counted in words, `:757` to `:766` | | `I2C_RX_WAITING_MASK` 0xff |
+| After a message that got no answer, lost the bus or did not end | two bit times of waiting, the controller's reset, the whole set-up again | `i2c:1187` to `:1211`, with the set-up at `:1193` and the reset inside it at `:625`; the wait `:720` to `:726` | the kernel does the same after a message that ended without data, and waits in all four cases. The reset is message 20 for reset 29, as at the start. (Corrected on 2026-12-31: until the second read the reset was left out) | None: tested in `i2c.rs`, `after_a_failed_message_the_controller_is_reset_and_set_up_again` and `a_done_that_comes_late_is_not_taken_for_the_next_messages` |
 
 ### The power sensor (T1)
 
@@ -1090,8 +1092,11 @@ For `orin-llm-speed-v1`, stages T2 to T5 (its design decisions 13 and 15): the f
 **What the files say beyond the numbers** (for the independent reader of task 12.1 of `orin-llm-speed-v1`, who has not read this yet):
 
 - Linux's driver does not send one strap but four in a row: id 1 (the GPCs), id 2 (the FBPs), id 3 and id 4 (the TPCs of GPC 0 and of GPC 1), `driver:424` to `:458`, each with the mask it has computed, also when that mask is 0. Our kernel sends id 3 alone, as the owner's answer of 2026-12-31 permits: one message, one id, one value. So the FBP mask stays what the board starts with, where Linux had one FBP off.
-- It sends them at the start of its "unrailgate" routine and switches the GPU's clocks on after them (`driver:484`, then `:507`). That routine is called from the driver's own resume path (`os/linux/module.c:1263`, reached from `:1377` on, same mirror and branch). Linux's framework for power domains switches a device's domain on before it calls the driver's resume; that last point is from memory of the framework, no file was opened for it. So under Linux the strap most likely goes out **with the power domain already on**, and before the GPU's clocks.
+- It sends them at the start of its "unrailgate" routine and switches the GPU's clocks on after them (`driver:484`, then `:507`). That routine is called from the driver's own resume path (`os/linux/module.c:1263`, reached from `:1377` on, same mirror and branch). Linux's framework for power domains switches a device's domain on before it calls the driver's resume: `drivers/base/power/domain.c`, `genpd_runtime_resume` (`:942`) calls `genpd_power_on` (`:969`), which reaches `drivers/soc/tegra/powergate-bpmp.c:149`, and only then the driver's resume (`:987`). So at each resume the straps go out **with the power domain on, and before the GPU's clocks**. (Read on 2026-12-31 in kernel 5.15.148, OE4T `linux-jammy-nvidia-tegra` `1a9075adac17`, GPL-2.0, facts only; this point was from memory before.)
+- **That domain was off just before.** At suspend the framework switches the clocks off through the driver (`domain.c:897`) and then the domain (`:928`); the GPU's driver allows this by default (`platform_ga10b_tegra.c:744` to `:745`) and its probe ends by letting the GPU sleep (`driver_common.c:526` to `:536`). So Linux's strap normally meets a GPU whose power has just come back. On our board the domain has read "on" since the boot firmware.
+- **Linux has a second path, with the domain normally off.** A write to `tpc_pg_mask` in sysfs (`os/linux/sysfs.c:1091`, `:1131`), which `nvpmodel` makes, sends the straps at once (`platform_ga10b_tegra.c:627`) and does not wake the GPU. The file of `nvpmodel` lists the GPU's `power/control` "on" after that write, not before. So the strap is sent in both states, and the files do not say at which of the two it takes effect.
+- Not found: who releases the GPU's reset when its domain goes on. The driver's own reset routines for this chip have no caller in the files read.
 - What the power controller answers for a domain's state is "the state of the power partition that has been successfully requested by the master earlier", and it "may not reflect the physical state" (`abi:1582` to `:1590`). On our board that answer has been "on" before our own request at every start (the row "State on" above): the boot firmware asked for it.
-- **Our rule is stricter than Linux's order, and on today's board it does not let the strap go.** The owner's yes of 2026-12-31 holds "only before the GPU's power is on". The kernel asks for the domain's state before anything of a stage with the strap is changed, and again right before the strap; the client refuses the strap unless its last answer in this boot was "off" (`bpmp.rs`, `Client::change`; tests `the_strap_is_not_sent_while_the_gpus_power_reads_on_or_was_not_read`, QEMU boots `t4-power-on`, `t5-power-on`, `t4-power-later`). With the answer "on" the stage ends with nothing changed. Whether the strap may go while the domain reads "on", as Linux most likely sends it, or whether the domain may be asked off first, is the owner's to decide; neither is built.
+- **Our rule is stricter than Linux's order, and on today's board it does not let the strap go.** The owner's yes of 2026-12-31 holds "only before the GPU's power is on". The kernel asks for the domain's state before anything of a stage with the strap is changed, and again right before the strap; the client refuses the strap unless its last answer in this boot was "off" (`bpmp.rs`, `Client::change`; tests `the_strap_is_not_sent_while_the_gpus_power_reads_on_or_was_not_read`, QEMU boots `t4-power-on`, `t5-power-on`, `t4-power-later`). With the answer "on" the stage ends with nothing changed. Whether the strap may go while the domain reads "on", as Linux does at each resume, or whether the domain may be asked off first, is the owner's to decide (owner decision 22 of `orin-llm-speed-v1`); neither is built.
 - What is not known either way: whether the boot firmware left the GPU's clocks on or its reset released. A strap is taken when the unit starts (next point), so that decides whether a strap sent then has any effect. The kernel reads the GPU's mask afterwards and does not use the GPU unless it shows exactly two TPCs.
 - A strap "is sampled by a hardware unit during the unit's startup process" and holds "until the unit is restarted" (`abi:2921` to `:2924`). Nothing in the two files says that it is stored anywhere.

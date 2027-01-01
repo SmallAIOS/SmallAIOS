@@ -248,7 +248,7 @@ impl CpuPlan {
 
 #[cfg(test)]
 mod tests {
-    use super::super::bpmp::{tests::client, tests::Sim, Error, Request};
+    use super::super::bpmp::{tests::client, tests::Mood, tests::Sim, Error, Request};
     use super::super::gpu::PG_DOMAIN_GPU;
     use super::*;
     use alloc::{vec, vec::Vec};
@@ -416,6 +416,27 @@ mod tests {
         let _ = c.request_for_gpu(Request::PowerState(PG_DOMAIN_GPU));
         assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
         assert!(c.sim().long_log.is_empty());
+        // Read as off, and then asked again without an answer: the older
+        // "off" is not the last word. Also if the question never went out,
+        // because the channel had to be reset and was not.
+        for broken in [false, true] {
+            let mut c = client_that_saw_the_gpu_off(Sim::new());
+            c.sim().mood = Mood::Silent;
+            if broken {
+                // A reply nobody asked for: the channel is not idle.
+                c.sim().reply_unasked();
+            }
+            let answer = c.request_for_gpu(Request::PowerState(PG_DOMAIN_GPU));
+            let wanted = if broken {
+                Error::ResetTimeout
+            } else {
+                Error::Timeout
+            };
+            assert_eq!(answer, Err(wanted));
+            c.sim().mood = Mood::Normal;
+            assert_eq!(c.change(Change::TwoUnits), Err(Error::NotPermitted));
+            assert!(c.sim().long_log.is_empty());
+        }
     }
 
     #[test]

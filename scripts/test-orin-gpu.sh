@@ -18,6 +18,10 @@
 # wrong is chosen by flags in the device tree, see arch/aarch64/src/gpu_test.rs.
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
 # JOBS boots at a time (default: half the processors). Each takes up to a minute.
+#
+# With STAGES=1 in the environment only four boots are made, of steps 1 to 10
+# beside the stages of `\gpu\stage.txt` (OpenSpec orin-llm-speed-v1). Both
+# images must then be built with `rates-test` instead of `cooling-test,orin-gpu`.
 
 set -uo pipefail
 
@@ -305,7 +309,7 @@ good_node='gpu@17000000 { compatible = "nvidia,ga10b"; reg = <0x0 0x17000000 0x0
 # compiled kernels>, memory=<size>, model=yes, answers=yes for the image and the
 # files of the tiny language model, answers=nothing for the image only,
 # prompt=<content of prompt.txt beside that model>,
-# screen=yes, copy=, launch=, probe= and matrix=<content of copy.txt, launch.txt,
+# stage=<content of stage.txt>, screen=yes, copy=, launch=, probe= and matrix=<content of copy.txt, launch.txt,
 # probe.txt and matrix.txt>.
 boot_once() {
     local name=$1 step=$2 node=$3 flags=$4 until=$5 linger=${6:-3}
@@ -342,7 +346,7 @@ boot_once() {
         mcopy -s -i "$d/img" "$work/files-$fw" ::/gpu/firmware
     fi
     [ -z "${kernels:-}" ] || mcopy -i "$d/img" "$work/kernels-$kernels"/* ::/gpu/
-    for file in copy launch probe matrix; do
+    for file in copy launch probe matrix stage; do
         [ -n "${!file+set}" ] || continue
         printf "${!file}" > "$d/$file.txt"
         mcopy -i "$d/img" "$d/$file.txt" "::/gpu/$file.txt"
@@ -394,6 +398,54 @@ run() {
     while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
     boot "$@" &
 }
+
+# Step 10 in a boot of stage t1, in which the module's power sensor is looked
+# at from before the first answer on.
+if [ -n "${STAGES:-}" ]; then
+    [ -n "$with_model" ] || { echo "FAIL: STAGES needs the image with a language model"; exit 1; }
+    flags=llm-tiny,rate-recorded-t0
+    cut_now="DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW"
+    off='PSCI SYSTEM_OFF'
+    staged() { # <name> <flags> <pattern that ends the run>
+        stage='t1\n' fw=acr kernels=good answers=yes memory=10G run "stage-$1" '10\r\n' good "$2" "$3"
+    }
+    staged answer    $flags "$cut_now|$off"
+    staged dies      $flags,ina-busy-late "$cut_now|$off"
+    staged stop      $flags,power-late=5400/4640 "$off"
+    staged above     $flags,power-late=5064/2400 "$cut_now|$off"
+    wait
+    tokens='\[5, 58, 28, 27, 27, 27, 27, 27\]'
+    looks='stage t1: VDD_IN is looked at'
+    answered=("^.llm.  GPU answer tokens: $tokens" 'power: VDD_IN at most ' 'GPU step 10 of 10 done' "$cut_now")
+    well='!FAILED|STOP,|SYSTEM_OFF|Switching off|PANIC|FATAL|\[test\] ERROR'
+    # The GPU's answer with the module's input beside it.
+    expect stage-answer "$looks" 'power: VDD_IN at most 5.064 V' "^.llm.  GPU answer tokens: $tokens" \
+        'power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed' \
+        'GPU step 10 of 10 done' "$cut_now" '!two looks in a row failed' "$well"
+    # The sensor dies while the GPU works: said once, and the answer is the same.
+    expect stage-dies "$looks" 'GPU step 8 of 10 done' \
+        'outside the limits table, two looks in a row failed: unknown' "${answered[@]}" "$well"
+    if [ "$(grep -c 'two looks in a row failed' "$logs/stage-dies.log")" -ne 1 ]; then
+        fail stage-dies 'the lost sensor is not told exactly once'
+    fi
+    # Above the plan's limits: said, and nothing ends, as no rate is raised.
+    expect stage-above "$looks" 'outside the limits table, power at the module.s input: 5.064 V, 2.400 A' \
+        "${answered[@]}" "$well"
+    # At the module's own limit, once the GPU was changed: the work ends and the
+    # board switches itself off, and what serial says before that is true.
+    expect stage-stop "$looks" 'GPU step 8 of 10 done' \
+        'If a GPU step is running that has changed the GPU, the board now switches itself off' \
+        'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W.*unless the board has switched itself off' \
+        'GPU step 9 of 10 FAILED: .*told to stop' 'Switching off: ' "$off" '\[host\] switched-off' \
+        '!GPU step 10|PANIC|FATAL|\[test\] ERROR|does not switch the board off'
+    aavmf_summary || echo firmware >> "$failures"
+    if [ -s "$failures" ]; then
+        echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
+        exit 1
+    fi
+    echo "PASS: GPU steps 1 to 10 beside stage t1, 4 boots"
+    exit 0
+fi
 
 beat='heartbeat 3 '
 failed='FAILED'
