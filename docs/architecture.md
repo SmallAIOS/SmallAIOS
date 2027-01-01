@@ -67,7 +67,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 0 | `smallaios-compute` | Interface for compute back ends: device registry, kernel dispatch, tensor buffers | library only |
 | 0 | `smallaios-sched-types` | Shared types: `OperatorClass`, `OperatorBudget`, `BudgetResult` | works |
 | 1 | `smallaios-onnx-rt` | ONNX runtime written from scratch: protobuf parser, optimizer, <!--count:onnx-operators-->136<!--/count--> operators, CUDA code, language models | works |
-| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/2 framing; QUIC/HTTP3 framing without cryptography (refuses to connect) | library only, except HTTP/2 framing for audit export |
+| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/1.1 server with a health endpoint; HTTP/2 framing; QUIC/HTTP3 framing without cryptography (refuses to connect) | library only, except HTTP/2 framing for audit export |
 | 1 | `smallaios-ipc` | Zenoh-inspired pub/sub messaging inside the process | library only |
 | 1 | `smallaios-posix` | Small POSIX compatibility layer | library only |
 | 1 | `smallaios-fs` | squashfs, F2FS and littlefs | library only |

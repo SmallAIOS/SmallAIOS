@@ -9,6 +9,7 @@
 //! - IPv6 with NDP, SLAAC, static routing
 //! - TCP that carries data: in-order delivery, resending, a listener with fixed
 //!   slots; no congestion control, SACK or window scaling (see [`tcp`])
+//! - A small HTTP/1.1 server on that TCP (see [`http1`])
 //! - UDP for DNS/NTP
 //! - ICMPv4/ICMPv6 (echo, neighbor discovery)
 //! - Built-in packet filter / firewall
@@ -23,6 +24,7 @@ extern crate alloc;
 pub mod arp;
 pub mod ethernet;
 pub mod firewall;
+pub mod http1;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
