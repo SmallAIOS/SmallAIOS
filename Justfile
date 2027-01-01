@@ -92,7 +92,7 @@ build-kernel-uefi-gpu:
 # Both in one: the GPU steps up to 10, in which the language model on the stick
 # answers with its matrix products on the GPU. Output: build/smallaios-gpu-llm.efi
 build-kernel-uefi-gpu-llm:
-    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
+    RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu-llm.efi
 
 # The release archive for the Jetson Orin NX: the kernel of

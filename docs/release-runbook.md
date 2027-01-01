@@ -153,11 +153,14 @@ less "rehearsal-text-v$V/notes.md"
 ```
 
 Check the public interface against the last release. A step from 0.2 to 0.3 may break it;
-read what the tool reports and name each break in the notes:
+read what the tool reports and name each break in the notes. `--release-type minor` is needed:
+before 1.0 the tool takes a step like 0.2 to 0.3 for one that may break everything, and without
+the option it makes no check at all and still ends well. With it, each break makes the command
+end with an error, which is expected here. Read the line "Checked": it must not say "0 checks":
 
 ```bash
 cargo install cargo-semver-checks --locked
-cargo semver-checks check-release --baseline-rev v0.2.1 \
+cargo semver-checks check-release --release-type minor --baseline-rev v0.2.1 \
   -p smallaios-kernel -p smallaios-security -p smallaios-onnx-rt -p smallaios-net \
   -p smallaios-ipc -p smallaios-posix -p smallaios-container
 ```
@@ -247,7 +250,9 @@ sha256sum "draft-orin-v$V/EFI/BOOT/BOOTAA64.EFI" "rehearsal-orin-v$V/EFI/BOOT/BO
 ```
 
 Compare the kernels and not the zip files: those always differ, because `README.txt` names the
-commit, and the merge commit on `main` is not the commit of the rehearsal.
+commit, and the merge commit on `main` is not the commit of the rehearsal. The kernels are equal
+if the source and the build machine's folders are: the linker writes a hash where it would write
+the time (`/Brepro` in `ci/release-files.toml`).
 
 Same SHA-256: no boot is needed. Different: repeat the two boots of step 5 with the draft's
 image, and write its SHA-256 into the record. The kernel in a published release must have a
