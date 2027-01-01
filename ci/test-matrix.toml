@@ -130,6 +130,17 @@ features = ["smallaios-arch-nvidia/tegra234"]
 min_tests = 1378
 
 [[group]]
+# The reader for the network chip's PCIe port and its questions to the power
+# controller (orin-ethernet-rtl8168-v1). Off by default as well, and without
+# the GPU's wider list of requests. Alone, the kernel crate would bring its
+# own allocator into the tests.
+name = "orin-pcie"
+crates = ["smallaios-kernel"]
+features = ["smallaios-kernel/orin-pcie", "smallaios-kernel/no-global-alloc"]
+# 818 observed 2027-01-01
+min_tests = 810
+
+[[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist
 # on a macOS host.
 name = "arch-apple"

@@ -14,6 +14,8 @@ pub mod bpmp;
 pub mod fan;
 #[cfg(feature = "orin-gpu")]
 pub mod gpu;
+#[cfg(feature = "orin-pcie")]
+pub mod pcie;
 pub mod tach;
 
 /// Message types.
@@ -48,6 +50,22 @@ pub const RESET_MODULE: u32 = 3;
 pub const CLK_GET_RATE: u32 = 1;
 pub const CLK_SET_RATE: u32 = 2;
 pub const CLK_ENABLE: u32 = 7;
+
+/// For questions about power domains and clocks (Linux v6.12 `bpmp-abi.h`:
+/// `MRQ_PG`, `CMD_PG_GET_STATE`, `CMD_CLK_IS_ENABLED`).
+#[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+pub const MRQ_PG: u32 = 66;
+#[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+pub const PG_GET_STATE: u32 = 2;
+#[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+pub const CLK_IS_ENABLED: u32 = 6;
+// The GPU's table of sourced numbers has the same three.
+#[cfg(feature = "orin-gpu")]
+const _: () = assert!(
+    MRQ_PG == gpu::MRQ_PG
+        && PG_GET_STATE == gpu::PG_GET_STATE
+        && CLK_IS_ENABLED == gpu::CLK_IS_ENABLED
+);
 
 /// First word of an `MRQ_CLK` request.
 pub const fn clk_command(command: u32, clock: u32) -> u32 {

@@ -28,11 +28,15 @@
 
 #[cfg(feature = "orin-gpu")]
 use super::gpu;
+#[cfg(feature = "orin-pcie")]
+use super::pcie;
 use super::{
     clk_command, ping_reply, CLK_ENABLE, CLK_GET_RATE, CLK_PWM3, CLK_PWM3_HZ, CLK_SET_RATE,
     CLK_TACH0, CLK_TACH0_HZ, MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3,
     RESET_TACH0, THERMAL_GET_TEMP, ZONE_TJ_MAX,
 };
+#[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+use super::{CLK_IS_ENABLED, MRQ_PG, PG_GET_STATE};
 
 /// Offsets in channel 0, the same in both pages. Each page's owner writes
 /// the first two and the message; the other side writes the read count.
@@ -87,12 +91,14 @@ pub enum Request {
     #[cfg(feature = "orin-gpu")]
     SetPower(u32, u32),
     /// The state a power domain was last brought into. Not proof of power.
-    #[cfg(feature = "orin-gpu")]
+    #[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
     PowerState(u32),
     /// The rate a clock would get if asked for this one. Changes nothing.
     #[cfg(feature = "orin-gpu")]
     RoundClockRate(u32, u64),
-    #[cfg(feature = "orin-gpu")]
+    /// Whether this kernel or UEFI before it has a clock switched on. Not
+    /// proof that it runs.
+    #[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
     ClockIsEnabled(u32),
 }
 
@@ -102,6 +108,10 @@ impl Request {
     pub const fn is_permitted(&self) -> bool {
         #[cfg(feature = "orin-gpu")]
         if self.is_for_gpu() {
+            return true;
+        }
+        #[cfg(feature = "orin-pcie")]
+        if self.is_for_pcie() {
             return true;
         }
         match *self {
@@ -117,7 +127,18 @@ impl Request {
             }
             Self::ResetModule(reset) => matches!(reset, RESET_PWM3 | RESET_TACH0),
             Self::Temperature(zone) => zone == ZONE_TJ_MAX,
-            #[cfg(feature = "orin-gpu")]
+            #[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+            _ => false,
+        }
+    }
+
+    /// Whether this is one of the two questions about the PCIe port that the
+    /// network chip is on. Both only ask; no change of that port exists.
+    #[cfg(feature = "orin-pcie")]
+    pub const fn is_for_pcie(&self) -> bool {
+        match *self {
+            Self::PowerState(domain) => domain == pcie::PG_DOMAIN_PORT,
+            Self::ClockIsEnabled(clock) => clock == pcie::CLK_PORT,
             _ => false,
         }
     }
@@ -160,12 +181,10 @@ impl Request {
             Self::ResetModule(reset) => (MRQ_RESET, [RESET_MODULE, reset, 0, 0], 2),
             Self::Temperature(zone) => (MRQ_THERMAL, [THERMAL_GET_TEMP, zone, 0, 0], 2),
             #[cfg(feature = "orin-gpu")]
-            Self::SetPower(domain, state) => {
-                (gpu::MRQ_PG, [gpu::PG_SET_STATE, domain, state, 0], 3)
-            }
+            Self::SetPower(domain, state) => (MRQ_PG, [gpu::PG_SET_STATE, domain, state, 0], 3),
             // The third word is unused.
-            #[cfg(feature = "orin-gpu")]
-            Self::PowerState(domain) => (gpu::MRQ_PG, [gpu::PG_GET_STATE, domain, 0, 0], 3),
+            #[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+            Self::PowerState(domain) => (MRQ_PG, [PG_GET_STATE, domain, 0, 0], 3),
             #[cfg(feature = "orin-gpu")]
             Self::RoundClockRate(clock, rate) => (
                 MRQ_CLK,
@@ -177,12 +196,10 @@ impl Request {
                 ],
                 4,
             ),
-            #[cfg(feature = "orin-gpu")]
-            Self::ClockIsEnabled(clock) => (
-                MRQ_CLK,
-                [clk_command(gpu::CLK_IS_ENABLED, clock), 0, 0, 0],
-                1,
-            ),
+            #[cfg(any(feature = "orin-gpu", feature = "orin-pcie"))]
+            Self::ClockIsEnabled(clock) => {
+                (MRQ_CLK, [clk_command(CLK_IS_ENABLED, clock), 0, 0, 0], 1)
+            }
         }
     }
 }
@@ -267,6 +284,16 @@ impl<C: Channel> Client<C> {
     #[cfg(feature = "orin-gpu")]
     pub fn request_for_gpu(&mut self, request: Request) -> Result<[u32; 2], Error> {
         if !request.is_for_gpu() {
+            return Err(Error::NotPermitted);
+        }
+        self.request(request)
+    }
+
+    /// Pass on a question about the network chip's PCIe port, and nothing
+    /// else. For the owner of the client to lend it out.
+    #[cfg(feature = "orin-pcie")]
+    pub fn request_for_pcie(&mut self, request: Request) -> Result<[u32; 2], Error> {
+        if !request.is_for_pcie() {
             return Err(Error::NotPermitted);
         }
         self.request(request)
@@ -451,6 +478,9 @@ pub(crate) mod tests {
         pub rate: u64,
         pub tach_rate: u64,
         pub temperature: i32,
+        /// Power domain 13 and clock 172.
+        pub port_power: u32,
+        pub port_clock: u32,
         time: u64,
         next_step: u64,
         taken: Option<(u64, [u32; 6])>,
@@ -470,6 +500,8 @@ pub(crate) mod tests {
                 rate: CLK_PWM3_HZ,
                 tach_rate: CLK_TACH0_HZ,
                 temperature: 40_250,
+                port_power: 1,
+                port_clock: 1,
                 time: u64::MAX - 100, // wraps during the first tests
                 next_step: 0,
                 taken: None,
@@ -531,10 +563,15 @@ pub(crate) mod tests {
                 (22, 2, 152) => assert_eq!((b, c, d), (0, 1_010_526, 0)),
                 (27, 0, 1) => data[0] = self.temperature as u32,
                 (66, 0, 1) => assert_eq!((b, c), (35, 1)),
-                (66, 0, 2) => {
-                    assert_eq!((b, c), (35, 0));
+                (66, 0, 2) if b == 35 => {
+                    assert_eq!(c, 0);
                     data[0] = 1;
                 }
+                (66, 0, 2) => {
+                    assert_eq!((b, c), (13, 0));
+                    data[0] = self.port_power;
+                }
+                (22, 6, 172) => data[0] = self.port_clock,
                 (22, 7, 304 | 41 | 236 | 40) => {}
                 (22, 6, 304 | 41 | 236 | 40 | 31) => data[0] = 1,
                 (22, 1, 304 | 41 | 236 | 40 | 31) => data = [204_000_000, 0],
@@ -965,5 +1002,84 @@ pub(crate) mod tests {
         wanted.extend([40, 41, 236, 304].map(|clock| (7, clock)));
         wanted.sort();
         assert_eq!(seen, wanted);
+    }
+
+    /// Byte layouts written out by hand from the interface description.
+    #[cfg(feature = "orin-pcie")]
+    #[test]
+    fn port_questions_are_permitted_and_have_the_documented_layout() {
+        let cases: [(Request, u32, Vec<u8>); 2] = [
+            (Request::ClockIsEnabled(172), 22, vec![172, 0, 0, 6]),
+            (
+                Request::PowerState(13),
+                66,
+                vec![2, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0],
+            ),
+        ];
+        let mut c = client(Sim::new());
+        for (request, number, bytes) in cases {
+            let (n, words, len) = request.encode();
+            let encoded: Vec<u8> = words[..len].iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!((n, &encoded), (number, &bytes), "{request:?}");
+            assert!(request.is_permitted() && request.is_for_pcie());
+            for answer in [0, 1] {
+                c.sim().port_power = answer;
+                c.sim().port_clock = answer;
+                assert_eq!(c.request_for_pcie(request), Ok([answer, 0]));
+            }
+            assert_eq!(c.sim().log.last().unwrap()[0], number);
+        }
+    }
+
+    /// The same questions with any other number in them.
+    #[cfg(all(feature = "orin-pcie", not(feature = "orin-gpu")))]
+    #[test]
+    fn no_other_clock_or_domain_may_be_asked_about() {
+        let mut c = client(Sim::new());
+        // All numbers there are, and a command hidden above the number.
+        let numbers = (0..1024)
+            .chain((0..256).flat_map(|command| [13, 172].map(|number| number | command << 24)));
+        for number in numbers {
+            if number != 172 {
+                let request = Request::ClockIsEnabled(number);
+                assert_eq!(c.request(request), Err(Error::NotPermitted), "{number}");
+            }
+            if number != 13 {
+                let request = Request::PowerState(number);
+                assert_eq!(c.request(request), Err(Error::NotPermitted), "{number}");
+            }
+        }
+        assert_eq!(c.sim().writes, 0);
+    }
+
+    /// Every change there is a request for, with the numbers of the port: its
+    /// clock, its power domain and its two resets.
+    #[cfg(feature = "orin-pcie")]
+    #[test]
+    fn nothing_changes_the_port() {
+        let mut c = client(Sim::new());
+        for number in [13, 25, 26, 172] {
+            let mut changes = vec![Request::ClockEnable(number), Request::ResetModule(number)];
+            for rate in [0, 1, 250_000_000, CLK_PWM3_HZ, CLK_TACH0_HZ, 306_000_000] {
+                changes.push(Request::SetClockRate(number, rate));
+            }
+            #[cfg(feature = "orin-gpu")]
+            changes.extend([0, 1, 2].map(|state| Request::SetPower(number, state)));
+            for request in changes {
+                assert_eq!(c.request(request), Err(Error::NotPermitted), "{request:?}");
+                assert_eq!(c.request_for_pcie(request), Err(Error::NotPermitted));
+            }
+        }
+        // The borrower does not get at the fan and the sensor.
+        for request in [
+            Request::Ping(1),
+            Request::ResetModule(70),
+            Request::ClockEnable(107),
+            Request::Temperature(8),
+        ] {
+            assert!(request.is_permitted());
+            assert_eq!(c.request_for_pcie(request), Err(Error::NotPermitted));
+        }
+        assert_eq!(c.sim().writes, 0);
     }
 }

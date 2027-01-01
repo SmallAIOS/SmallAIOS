@@ -41,6 +41,9 @@ test-mocks = []
 # `orin-ga10b-compute-v1`). Off by default: without it those requests do not
 # exist.
 orin-gpu = []
+# The two questions about the PCIe port of the Orin's network chip, and the
+# reader for its configuration space (OpenSpec `orin-ethernet-rtl8168-v1`).
+orin-pcie = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
