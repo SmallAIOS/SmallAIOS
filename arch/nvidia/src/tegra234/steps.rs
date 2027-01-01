@@ -109,6 +109,14 @@ pub trait Board {
     /// the module's input in it are counted.
     #[cfg(feature = "orin-rates")]
     fn minute(&mut self, _begins: bool) {}
+    /// Step 9's case 1 has passed, and step 10 follows: a stage that raises a
+    /// rate does so now, with `launch` as its steady load. Each call is one
+    /// matrix product like those of Granite, compared with the CPU's. An error
+    /// says that the GPU has failed: then nothing is launched any more.
+    ///
+    /// It has no `self`, as the launches need the board themselves.
+    #[cfg(feature = "orin-rates")]
+    fn raise_with(_launch: &mut dyn FnMut() -> Result<(), &'static str>) {}
     /// Called right before the first write that a power cycle alone can undo.
     /// From now on a crash of the kernel must switch the board off, too.
     fn changes_now(&mut self);

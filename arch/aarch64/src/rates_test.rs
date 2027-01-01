@@ -42,7 +42,7 @@
 //! |---|---|
 //! | `power-raised=MV/MA`, `heat-raised=T` | the module's input; the chip's temperature in thousandths of a degree |
 //! | `ina-absent-raised` | the sensor stops answering |
-//! | `load-wrong` | a result of the load is wrong |
+//! | `load-wrong` | a result of the load is wrong; with the GPU's launches as the load, one row of a product |
 //! | `power-at-work=MV/MA` | the module's input from the moment the stage has raised its rates and the boot goes on with its work |
 //! | `power-at-end=MV/MA` | the module's input once the boot's work is over and the rates are still raised |
 //!
@@ -54,6 +54,8 @@
 //! | `memory-moves` | the memory is at 665.6 MHz before the stage, by the power controller's own choice |
 //! | `floor-refuse`, `floor-other`, `floor-not-held` | the floor is refused; it is answered with 665.6 MHz; it is answered with 2133 MHz and the memory then reads 665.6 MHz |
 //! | `floor-back-silent` | the request that takes the floor back is never answered |
+//! | `floor-silent` | the floor is held, and its request is never answered |
+//! | `floor-late` | the floor is held, and the power controller does nothing else for half as long again as the kernel waits for an answer |
 //!
 //! The CPU (stage T3):
 //!
@@ -217,6 +219,14 @@ fn raised() -> bool {
         || CPU_N[0].load(Relaxed) != 0
         || (GPC.load(Relaxed) && GPC_HZ.load(Relaxed) > FIRST_HZ)
 }
+
+/// Whether the stage file names a stage that is offered.
+pub fn is_staged() -> bool {
+    STAGE.load(Relaxed)
+}
+
+/// A boot without the GPU's steps has this load, which takes only time.
+pub const HAS_STAND_IN_LOAD: bool = true;
 
 /// A piece of load. Its result is wrong if a flag says so.
 pub fn load() -> Result<(), &'static str> {
@@ -508,6 +518,34 @@ fn set_hz(data: &mut [u32; REPLY_WORDS], hz: u64) {
     data[1] = (hz >> 32) as u32;
 }
 
+/// Until when the power controller is at work and hears nobody, or 0.
+static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn floor_without_an_answer() {
+    FLOOR.store(true, Relaxed);
+    uart::puts("[test] memory floor now held, and nobody is told\n");
+}
+
+/// Whether the power controller still works at a request that takes long.
+pub fn is_busy() -> bool {
+    interrupts::vcounter() < BUSY_UNTIL.load(Relaxed)
+}
+
+/// Whether this request takes longer than the kernel waits. It is done all the
+/// same, and the kernel has given the channel up by the time of its answer.
+pub fn takes_long(word: &dyn Fn(usize) -> u32) -> bool {
+    let is_floor = word(0) == 83 && word(2) == 2 && word(6) != 0;
+    if !is_floor || !has("floor-late") || BUSY_UNTIL.load(Relaxed) != 0 {
+        return false;
+    }
+    BUSY_UNTIL.store(
+        interrupts::vcounter() + crate::cooling::bpmp_limit() * 3 / 2,
+        Relaxed,
+    );
+    floor_without_an_answer();
+    true
+}
+
 /// What the power controller answers. `None`: not ours, somebody else
 /// answers. `Some(None)`: taken, and never answered.
 pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
@@ -646,11 +684,15 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
                 0
             }
         }
-        // The floor, for the made-up client 77 in kHz, or its taking back.
+        // The floor, for the CPU's cluster 0 (client 2) in kHz, or its taking back.
         (83, ..) if first == 2 => {
             let (figure, unit) = (word(6), word(7) & 0xFF);
-            let known = (second, word(4), word(5), unit) == (77, 0, 0, 1)
-                && matches!(figure, 0 | 2_133_000);
+            if figure != 0 && has("floor-silent") {
+                floor_without_an_answer();
+                return Some(None);
+            }
+            let known =
+                (second, word(4), word(5), unit) == (2, 0, 0, 1) && matches!(figure, 0 | 2_133_000);
             if !known {
                 uart::puts("[test] ERROR: a memory request that is not the floor\n");
                 -22

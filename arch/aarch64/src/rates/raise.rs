@@ -22,15 +22,23 @@
 //! is looked at and goes back are `stage::Run`'s, and the requests are those
 //! of `smallaios_kernel::tegra234::raise` and no others.
 //!
-//! **No kernel for the board holds these stages yet.** Three things are
-//! missing, and until they exist `IMAGE` leaves the stages out:
+//! **Where `t2` raises.** With `10` in `\gpu\step.txt` the stage only reads at
+//! first. The GPU's step 9 calls [`raise_with`] once its case 1 has passed, and
+//! gives its own launches as the load: 10 s at the memory's own rate, the
+//! floor, and 10 s with it. Step 10 then answers with the floor held, and
+//! [`after_gpu_steps`] takes it back, whatever the steps' end was. If they
+//! failed, that is a wrong result to the stage. In QEMU a boot without step 10
+//! raises at once, with a load that only takes time.
 //!
-//! - the load of a step is a stand-in's. On the board it must be the GPU's
-//!   steady launches, or the CPU's answer, between the looks;
-//! - the GPU driver starts four units and no other number. So in a boot with
-//!   the strap the GPU's steps end after step 2, which only identifies it;
-//! - a wrong token or compared result of the real answer does not reach the
-//!   stage. Only the load's result does.
+//! **No kernel for the board holds these stages yet.** `t2` waits for its gate
+//! (task 10.4: an independent review and the owner's answers). For the others
+//! something is missing as well:
+//!
+//! - `t3` has only the stand-in's load. On the board it must be the CPU's
+//!   answer, and a wrong token of it must reach the stage;
+//! - `t4`: the GPU driver starts four units and no other number. So in a boot
+//!   with the strap the GPU's steps end after step 2, which only identifies it;
+//! - `t5` needs both.
 //!
 //! Lowering a CPU that the boot left above the target is not built either: it
 //! waits for owner decision 12.
@@ -53,6 +61,9 @@ const CPU_STEPS: [u64; 1] = [CPU_TARGET_HZ];
 const GPC_STEPS: [u64; 2] = [GPC_STEP_HZ, GPC_TARGET_HZ];
 /// The last step of the GPU that only identifies it.
 const IDENTIFY_STEP: u32 = 2;
+/// The step in which the model answers on the GPU. The one before it gives the
+/// load of `t2`.
+const ANSWER_STEP: u32 = smallaios_arch_nvidia::tegra234::ANSWER_STEP;
 /// The units of GPC 0.
 const TPCS: u32 = 4;
 
@@ -273,6 +284,41 @@ struct Table {
     stopped: bool,
 }
 
+/// The table with its load: the GPU's launches, or the stand-in's.
+struct Loaded<'t, 'l> {
+    table: &'t mut Table,
+    launch: Option<Launch<'l>>,
+}
+
+/// One launch of the GPU, from its step 9. An error says that the GPU failed.
+type Launch<'l> = &'l mut (dyn FnMut() -> Result<(), &'static str> + 'l);
+
+impl Bench for Loaded<'_, '_> {
+    fn now(&mut self) -> u64 {
+        self.table.now()
+    }
+    fn frequency(&self) -> u64 {
+        self.table.frequency()
+    }
+    fn look(&mut self) -> Look {
+        self.table.look()
+    }
+    /// A launch takes half a millisecond, and looks after temperature, PMU and
+    /// heartbeat itself.
+    fn load(&mut self) -> Result<(), &'static str> {
+        match &mut self.launch {
+            Some(launch) => launch(),
+            None => self.table.load(),
+        }
+    }
+    fn fan_full(&mut self) {
+        self.table.fan_full();
+    }
+    fn tell(&mut self, event: Event) {
+        self.table.tell(event);
+    }
+}
+
 impl Bench for Table {
     fn now(&mut self) -> u64 {
         counter()
@@ -376,6 +422,8 @@ struct Active {
     gpc_held: u64,
     /// A part fell back, stopped, was refused or was not raised.
     failed: bool,
+    /// The memory's floor comes only with the GPU's launches as its load.
+    waits_for_gpu: bool,
 }
 
 impl Active {
@@ -430,14 +478,15 @@ impl Active {
         }
     }
 
-    fn raise_memory(&mut self) -> bool {
+    fn raise_memory(&mut self, launch: Option<Launch<'_>>) -> bool {
         self.table.what = "memory";
         // No one rate before: see `Memory`.
         let plan = Plan::new(0, &MEMORY_STEPS, &MEMORY_STEPS, MEMORY_TARGET_HZ);
         let Some(mut run) = self.join(plan) else {
             return false;
         };
-        let end = run.raise(&mut Memory, &mut self.table, &mut self.boot);
+        let table = &mut self.table;
+        let end = run.raise(&mut Memory, &mut Loaded { table, launch }, &mut self.boot);
         self.memory = Some(run);
         self.judge(end)
     }
@@ -670,11 +719,33 @@ impl Active {
         }
     }
 
-    /// The work of the boot is over: every rate goes back.
-    fn finish(&mut self) {
+    /// The stage's rates are held: what every look of the boot's work begins
+    /// with.
+    fn work_begins(&mut self) {
+        say(format_args!(
+            "stage {}: the boot goes on with what was changed, with looks; every rate before is \
+             asked for when its work ends",
+            self.name()
+        ));
+        #[cfg(feature = "rates-test")]
+        crate::rates_test::work_begins();
+        // What is told beside an answer counts from here.
+        let sensor = &mut self.table.sensor;
+        (sensor.highest, sensor.looks, sensor.failed) = (None, 0, 0);
+    }
+
+    /// The work of the boot is over: every rate goes back. `wrong` names a
+    /// wrong result of that work.
+    fn finish(&mut self, wrong: Option<&'static str>) {
         #[cfg(feature = "rates-test")]
         crate::rates_test::work_ends();
-        if !self.failed {
+        if self.waits_for_gpu {
+            say(format_args!(
+                "memory: the GPU's steps did not get to the load, so no floor was asked for"
+            ));
+            self.failed = true;
+        }
+        if wrong.is_none() && !self.failed {
             self.last_look();
         }
         if self.failed {
@@ -693,19 +764,19 @@ impl Active {
         if let Some((rate, run)) = gpc {
             if run.is_raised() {
                 table.what = "GPU core clock";
-                done(run.finish(None, rate, table, boot));
+                done(run.finish(wrong, rate, table, boot));
             }
         }
         if let Some((rate, run)) = cpu {
             if run.is_raised() {
                 table.what = "CPU";
-                done(run.finish(None, rate, table, boot));
+                done(run.finish(wrong, rate, table, boot));
             }
         }
         if let Some(run) = memory {
             if run.is_raised() {
                 table.what = "memory";
-                done(run.finish(None, &mut Memory, table, boot));
+                done(run.finish(wrong, &mut Memory, table, boot));
             }
         }
         if !boot.may_work() {
@@ -854,6 +925,17 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
         SENSOR.put(sensor);
         return;
     }
+    // The memory's floor is for the GPU, so its load is the GPU's.
+    let waits_for_gpu = stage == Stage::T2 && gpu::permitted_steps() >= ANSWER_STEP;
+    if !waits_for_gpu && !hardware::HAS_STAND_IN_LOAD {
+        say(format_args!(
+            "stage {name} ends: it has no load. Stage t2 needs \\gpu\\step.txt with {ANSWER_STEP}, \
+             and the others have none yet. Nothing is asked for, and the boot goes on as without \
+             the line"
+        ));
+        SENSOR.put(sensor);
+        return;
+    }
     let mut active = Active {
         stage,
         gpc_mhz: if stage == Stage::T5 {
@@ -876,10 +958,20 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
         units: None,
         gpc_held: 0,
         failed: false,
+        waits_for_gpu,
     };
+    if waits_for_gpu {
+        say(format_args!(
+            "stage {name}: the memory's floor comes after the GPU's step {}, with its launches as \
+             the load. Until then nothing is changed",
+            ANSWER_STEP - 1
+        ));
+        ACTIVE.put(active);
+        return;
+    }
     let mut goes_on = true;
     if matches!(stage, Stage::T2 | Stage::T5) {
-        goes_on = active.raise_memory();
+        goes_on = active.raise_memory(None);
     }
     if let (true, Stage::T3 | Stage::T5, Some(cpu)) = (goes_on, stage, cpu) {
         goes_on = active.raise_cpu(cpu);
@@ -891,15 +983,7 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
         // Says at the end of the boot's work how the stage ended.
         active.give_up();
     } else {
-        say(format_args!(
-            "stage {name}: the boot goes on with what was changed, with looks; every rate before \
-             is asked for when its work ends"
-        ));
-        #[cfg(feature = "rates-test")]
-        crate::rates_test::work_begins();
-        // What is told beside an answer counts from here.
-        let sensor = &mut active.table.sensor;
-        (sensor.highest, sensor.looks, sensor.failed) = (None, 0, 0);
+        active.work_begins();
     }
     ACTIVE.put(active);
 }
@@ -1010,24 +1094,48 @@ pub fn units_shown(tpcs_off: Option<u32>, fbps_off: Option<u32>) {
     });
 }
 
+/// From the GPU's step 9, before step 10: a stage that waited for it raises
+/// its rate now, and `launch` is the load. If it goes back, the gate for work is
+/// closed when this returns, and the GPU's steps end.
+pub fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
+    let _ = with_active(|slot| {
+        let Some(active) = slot else {
+            return;
+        };
+        if !core::mem::take(&mut active.waits_for_gpu) {
+            return;
+        }
+        active.raise_memory(Some(launch));
+        if active.failed {
+            active.give_up();
+        } else {
+            active.work_begins();
+        }
+    });
+}
+
 /// After the GPU's steps: its clock, if the stage has one to raise, and then
-/// the end of the stage.
-pub fn after_gpu_steps() {
+/// the end of the stage. `wrong` says that they failed.
+pub fn after_gpu_steps(wrong: Option<&'static str>) {
     let _ = with_active(|slot| {
         if let Some(active) = slot {
             active.after_gpu();
         }
     });
-    work_ended();
+    end(wrong);
 }
 
 /// The work of the boot is over: the stage asks for every rate before, and
 /// says how it ended. Does nothing in a boot without such a stage, or twice.
 pub fn work_ended() {
+    end(None);
+}
+
+fn end(wrong: Option<&'static str>) {
     let Some(Some(mut active)) = with_active(Option::take) else {
         return;
     };
-    active.finish();
+    active.finish(wrong);
     // The looks go on, as after stage T1, and begin anew.
     let now = counter();
     let mut sensor = active.table.sensor;

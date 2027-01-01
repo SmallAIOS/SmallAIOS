@@ -43,6 +43,10 @@ use super::vector_run::{first_and_second, OnTheWindow, Times};
 const PRODUCTS_MS: u64 = 20_000;
 const MINUTE_MS: u64 = 90_000;
 const WINDOW_MS: u64 = 30_000;
+/// For a stage that raises a rate between case 1 and step 10: 10 s of launches
+/// before the one step of the memory, 10 s after it, and its requests.
+#[cfg(feature = "orin-rates")]
+const STAGE_MS: u64 = 40_000;
 /// A launch takes from 80 us to some milliseconds, and its time shall say how
 /// fast the memory is.
 const ROUND_US: u64 = 20;
@@ -249,7 +253,54 @@ impl<B: Board> Step<'_, '_, B> {
         if self.own.case == Case::Minute {
             self.run_minute(submitted)?;
         }
+        #[cfg(feature = "orin-rates")]
+        if self.own.case == Case::Products && self.own.model.is_some() {
+            self.run_for_stage(submitted)?;
+        }
         Ok(())
+    }
+
+    /// The steady load of a stage that raises a rate: the launches of case 2,
+    /// for as long as the stage wants them. None without such a stage. What it
+    /// raised stays for step 10.
+    #[cfg(feature = "orin-rates")]
+    #[inline(never)]
+    fn run_for_stage(&mut self, submitted: &Submitted) -> Result<(), Failure> {
+        let mut times = Times::NONE;
+        let mut number = 0;
+        let mut failure = None;
+        B::raise_with(&mut || {
+            const FAILED: &str = "a launch of the GPU has failed";
+            if failure.is_some() {
+                return Err(FAILED);
+            }
+            // Only with the first launch: a boot without a stage keeps its time.
+            if number == 0 {
+                self.reached = Reached::Minute;
+                self.going.renew(STAGE_MS);
+            }
+            match self.timed_product(submitted, task_of_minute(number)) {
+                Ok(took) => {
+                    times.add(took.kernel);
+                    number += 1;
+                    Ok(())
+                }
+                Err(why) => {
+                    failure = Some(why);
+                    Err(FAILED)
+                }
+            }
+        });
+        if let Some(why) = failure {
+            return Err(why);
+        }
+        if number == 0 {
+            return Ok(());
+        }
+        // A stage that went back has closed the gate for work: the looks below
+        // still run, and the next launch does not.
+        self.look_in_minute(&times, number)?;
+        self.going.board.may_begin().map_err(Failure::NotAccepted)
     }
 
     /// The rest of case 1.

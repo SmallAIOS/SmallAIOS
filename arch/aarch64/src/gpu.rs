@@ -220,9 +220,13 @@ pub fn run() {
     );
     let end = tegra234::run(&mut board, limit);
     // A stage that changed a rate ends here, whatever follows: the rates
-    // before are asked for.
+    // before are asked for. Steps that failed are a wrong result to it: a
+    // wrong token, a product or a logit with other bits, a launch without an
+    // end.
     #[cfg(feature = "orin-rates")]
-    crate::rates::after_gpu_steps();
+    crate::rates::after_gpu_steps(
+        matches!(end, End::SwitchOff(_)).then_some("the GPU's steps did not end well"),
+    );
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::stack_ends();
     match end {
@@ -311,6 +315,11 @@ impl Board for Orin {
     #[cfg(feature = "orin-rates")]
     fn minute(&mut self, begins: bool) {
         crate::rates::minute(begins);
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
+        crate::rates::raise_with(launch);
     }
 
     fn changes_now(&mut self) {

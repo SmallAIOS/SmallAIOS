@@ -19,7 +19,7 @@
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
 # JOBS boots at a time (default: half the processors). Each takes up to a minute.
 #
-# With STAGES=1 in the environment only eleven boots are made, of steps 1 to 10
+# With STAGES=1 in the environment only 21 boots are made, of steps 1 to 10
 # beside the stages of `\gpu\stage.txt` (OpenSpec orin-llm-speed-v1). Both
 # images must then be built with `rates-test` instead of `cooling-test,orin-gpu`.
 
@@ -418,6 +418,21 @@ if [ -n "${STAGES:-}" ]; then
     staged stop      $flags,power-late=5400/4640 "$off"
     staged above     $flags,power-late=5000/3208 "$cut_now|$off"
     staged bus       $flags,bus-error-late "$off"
+    # Stage t2: the memory's floor, with the GPU's own launches as the load.
+    floor() { # as `staged`
+        stage='t2\n' fw=acr kernels=good answers=yes memory=10G run "stage-t2-$1" '10\r\n' good "$2" "$3"
+    }
+    floor answer  $flags,rate-trace "$cut_now|$off"
+    floor load    $flags,power-raised=5064/3200 "$cut_now|$off"
+    floor wrong   $flags,load-wrong "$cut_now|$off"
+    floor work    $flags,power-at-work=5064/3200 "$cut_now|$off"
+    floor row     $flags,gpu-answer@wrong-row "$cut_now|$off"
+    floor word    $flags,gpu-answer@wrong-word "$cut_now|$off"
+    floor hang    $flags,gpu-answer@hang "$cut_now|$off"
+    floor refuse  $flags,floor-refuse "$cut_now|$off"
+    floor late    $flags,floor-late "$cut_now|$off"
+    stage='t2\n' fw=acr kernels=good answers=yes memory=10G \
+        run stage-t2-nine '9\r\n' good $flags "$cut_now|$off"
     minute minute      $flags "$cut_now|$off"
     minute minute-dies $flags,ina-busy-late "$cut_now|$off"
     minute minute-edge $flags,power-late=5000/3200 "$cut_now|$off"
@@ -459,6 +474,44 @@ if [ -n "${STAGES:-}" ]; then
     expect stage-bus "$looks" 'GPU step 8 of 10 done' \
         'stage t1 ends: a bus error \(SError\) is pending at the CPU.*The sensor is not read again in this boot' \
         'GPU step 9 of 10 FAILED: .*told to stop' "${goes_off[@]}" '!GPU step 10|STOP,'
+    # Stage t2. Nothing is asked for before the GPU's launches are there as the
+    # load, the floor is held over step 10, and it is taken back after it.
+    waits="stage t2: the memory's floor comes after the GPU's step 9"
+    asked='memory: asked for 2133000000 Hz: 2133000000 Hz'
+    held=("$waits" 'GPU step 8 of 10 done' 'the largest shape: ' 'memory: load at the rate before, with looks'
+        'memory: held 204000000 Hz: at most 5.064 V, 1.016 A, 5.145 W' "$asked"
+        'memory: rate seen after it: 2133000000 Hz')
+    at_work=('memory: held 2133000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
+        'stage t2: the boot goes on with what was changed' 'launches of the minute, whole tokens')
+    back='memory: asked for the rate before; seen after it: 204000000 Hz'
+    no_further='No further answer or launch in this boot. Cut the power'
+    fell='stage t2: not passed: it fell back'
+    gone=("$off" '\[host\] switched-off' '!PANIC|FATAL|\[test\] ERROR|does not switch the board off|CUT THE POWER NOW')
+    expect stage-t2-answer "${held[@]}" "${at_work[@]}" 'GPU step 10: the model answers' \
+        "^.llm.  GPU answer tokens: $tokens" 'GPU step 10 of 10 done' "$back" \
+        'stage t2: passed, and every rate before is back' "$cut_now" '!FALL BACK' "$well"
+    # Outside a limit in the load, a wrong result in it, and outside a limit in
+    # step 10: back at once, and the GPU, which was changed, goes off.
+    expect stage-t2-load "${held[@]}" 'memory: FALL BACK, power at the module.s input: 5.064 V, 3.200 A' \
+        "$back" "$no_further" 'GPU step 9 of 10 FAILED: ' "$fell" "${gone[@]}" '!GPU step 10: '
+    expect stage-t2-wrong "${held[@]}" 'memory: FALL BACK, a wrong result: a launch of the GPU has failed' \
+        "$back" "$no_further" 'GPU step 9 of 10 FAILED: ' "$fell" "${gone[@]}" '!GPU step 10: '
+    expect stage-t2-work "${held[@]}" 'memory: FALL BACK, power at the module.s input: 5.064 V, 3.200 A' \
+        "$back" "$no_further" 'GPU step (9|10) of 10 FAILED: ' "$fell" "${gone[@]}"
+    # A wrong product, wrong words and a launch without an end in step 10 reach
+    # the stage as a wrong result.
+    for name in row word hang; do
+        expect stage-t2-$name "${held[@]}" "${at_work[@]}" 'GPU step 10: the model answers' 'GPU step 10 of 10 FAILED: ' \
+            "memory: FALL BACK, a wrong result: the GPU.s steps did not end well" "$back" "$no_further" "$fell" "${gone[@]}"
+    done
+    expect stage-t2-refuse "$waits" 'memory: asked for 2133000000 Hz: refused, error -22' 'memory: FALL BACK, the request was not done: ' \
+        "$back" "$no_further" "$fell" "${gone[@]}" "!$asked" '!GPU step 10: '
+    expect stage-t2-late "$waits" 'memory floor now held, and nobody is told' 'memory: asked for 2133000000 Hz: no answer' \
+        'memory: FALL BACK, the request was not done: ' "$back" "$no_further" "$fell" "${gone[@]}" "!$asked" '!GPU step 10: '
+    # Without step 10 in the step file the board's T2 has no load. The stand-in
+    # has one that only takes time, and the GPU's steps then run at the target.
+    expect stage-t2-nine "$asked" 'stage t2: the boot goes on' 'GPU step 9 of 9 done' "$back" \
+        'stage t2: passed' "$cut_now" "!$waits" "$well"
     # The minute of case 2, with the sensor good, lost, and at the limit.
     minute_looks=("$looks" 'power: VDD_IN at most 5.064 V' 'GPU step 9: case 2')
     counted='power in the minute: [0-9]+ looks in 12[0-9]{3} ms, [0-9]+[.][0-9] a second, 0 of them failed, the longest gap [0-9]+ ms[.]'
@@ -523,7 +576,7 @@ PY
         echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
         exit 1
     fi
-    echo "PASS: GPU steps 1 to 10 beside stage t1, 11 boots"
+    echo "PASS: GPU steps 1 to 10 beside stages t1 and t2, 21 boots"
     exit 0
 fi
 

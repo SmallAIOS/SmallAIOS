@@ -346,6 +346,8 @@ run t2-other        't2\n'     none   $all,floor-other "$verdict"
 run t2-not-held     't2\n'     none   $all,floor-not-held "$verdict"
 run t2-back-silent  't2\n'     none   $all,floor-back-silent "$verdict"
 run t2-fall-silent  't2\n'     none   $all,power-raised=5064/3200,floor-back-silent "$verdict"
+run t2-silent       't2\n'     none   $all,floor-silent "$verdict"
+run t2-late         't2\n'     none   $all,floor-late "$verdict"
 run t2-no-target    't2\n'     none   $all,memory-no-target "$verdict"
 run t2-no-floor     't2\n'     none   $all,rate-no-floor "$verdict"
 run t2-old          't2\n'     none   $all,rate-old-firmware "$verdict"
@@ -461,12 +463,12 @@ $bus_reset"
 # What every stage that changes a rate asks first: T0's block and T1's sensor.
 first="$t0_requests
 $t1_requests"
-# The memory's floor: message 83, command 2, client 77 (made up for the
-# test), no other figure, the floor of 2133000 in kHz (unit 1); and the same
+# The memory's floor: message 83, command 2, client 2 (the CPU's
+# cluster 0), no other figure, the floor of 2133000 in kHz (unit 1); and the same
 # with a floor of 0, which takes it back. The memory's rate is read before
 # and after each.
-floor='83: 0x2 0x4d 0x0 0x0 0x208c08 0x1'
-no_floor='83: 0x2 0x4d 0x0 0x0 0x0 0x1'
+floor='83: 0x2 0x2 0x0 0x0 0x208c08 0x1'
+no_floor='83: 0x2 0x2 0x0 0x0 0x0 0x1'
 memory_rate='22: 0x100001f'
 hold="$memory_rate
 $floor
@@ -834,6 +836,13 @@ $release"
 expect t2-other "$m_round" 'memory: asked for 2133000000 Hz: 665600000 Hz' \
     'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
     "$m_free" "$m_back" "$cut" "$(fell t2)"
+# The request is done and its answer does not come, or too late: nobody knows
+# that the floor is held, and it is taken back all the same.
+for name in t2-silent t2-late; do
+    expect $name "$m_round" 'memory floor now held, and nobody is told' \
+        'memory: asked for 2133000000 Hz: no answer' \
+        'memory: FALL BACK, the request was not done: ' "$m_free" "$m_back" "$cut" "$(fell t2)" '!STOP,'
+done
 expect t2-not-held "$m_asked" 'memory: rate seen after it: 665600000 Hz' \
     'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
     "$m_free" "$m_back" "$cut" "$(fell t2)"

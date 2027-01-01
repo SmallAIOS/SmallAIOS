@@ -16,6 +16,9 @@
 //! for each part; and the CPU sees what the GPU wrote to memory only after it
 //! has invalidated its caches.
 
+#[cfg(feature = "orin-rates")]
+extern crate std;
+
 use alloc::{
     boxed::Box,
     format,
@@ -995,6 +998,13 @@ impl Orin {
     }
 }
 
+#[cfg(feature = "orin-rates")]
+std::thread_local! {
+    /// How many launches a stage wants as its load before step 10, and how many
+    /// of them went well.
+    pub static LOAD: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
 impl Board for Orin {
     #[cfg(feature = "orin-rates")]
     fn reads_units(&self) -> bool {
@@ -1013,6 +1023,14 @@ impl Board for Orin {
             // As long as the kernel's own line.
             self.say(format_args!("power in the minute: {:.<380}", ""));
         }
+    }
+    #[cfg(feature = "orin-rates")]
+    fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
+        LOAD.with(|load| {
+            let (wanted, _) = load.get();
+            let done = (0..wanted).filter(|_| launch().is_ok()).count();
+            load.set((wanted, done));
+        });
     }
 
     type Registers = Gpu;

@@ -11,8 +11,8 @@
 //! - the one strap that switches two of the GPU's four units off: one
 //!   message, one id, one value, and none of the three is a parameter;
 //! - the memory's floor and its taking back, for the one client, unit and
-//!   figure that task 8.6 writes down. Until then [`Floor::CHOSEN`] is empty
-//!   and neither can be sent by a kernel for the board;
+//!   figure of [`Floor::CHOSEN`], which task 8.6 of that change set from a
+//!   public source. No kernel for the board holds a stage that sends either;
 //! - the GPU's core clock at 306 MHz, and at 408 or 612 MHz only while the
 //!   caller states that the GPU shows two units.
 //!
@@ -53,6 +53,9 @@ crate::sourced! {
     /// `MRQ_BWMGR_INT`, "calculate and set": the two units a floor can have.
     BWMGR_UNIT_KBPS: u32 = 0;
     BWMGR_UNIT_KHZ: u32 = 1;
+    /// For whom a floor is asked: the CPU's cluster 0, the cluster that this
+    /// kernel works on.
+    BWMGR_CLIENT_CPU_CLUSTER0: u32 = 2;
 }
 
 pub const GPC_STEP_HZ: u64 = GPC_STEP_MHZ as u64 * 1_000_000;
@@ -64,7 +67,8 @@ pub const CPU_TARGET_HZ: u64 = CPU_TARGET_KHZ as u64 * 1000;
 pub const CHANGE_WORDS: usize = 6;
 
 /// The memory request that holds 2133 MHz: who asks, in which unit, and the
-/// figure. Linux sends its floors in kB/s; the message also allows kHz.
+/// figure. Linux sends its floors in kB/s; the message also allows kHz, and
+/// another bare-metal kernel on this chip (SLM-OS) holds its floor that way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Floor {
     client: u32,
@@ -73,26 +77,17 @@ pub struct Floor {
 }
 
 impl Floor {
-    /// What task 8.6 chooses from the board's answers at stage T0, with its
-    /// row in `sources.md`. Nothing is chosen yet: no kernel for the board
-    /// can send a floor.
-    pub const CHOSEN: Option<Self> = None;
-
-    /// Made up, for the tests and for QEMU's stand-in only. No board ever
-    /// gets it: client 77 is nobody's number.
-    #[cfg(any(test, feature = "rates-stand-in"))]
-    pub const MADE_UP: Self = Self {
-        client: 77,
+    /// The choice of task 8.6, with its rows in `sources.md`: for the CPU's
+    /// cluster 0, a clock rate in kHz, and the rate that the table of this
+    /// board's memory holds (read at stage T0, 2027-01-01).
+    pub const CHOSEN: Option<Self> = Some(Self {
+        client: BWMGR_CLIENT_CPU_CLUSTER0,
         unit: BWMGR_UNIT_KHZ,
         figure: MEMORY_TARGET_KHZ,
-    };
+    });
 
     /// The floor that this kernel may send.
     pub const fn chosen() -> Option<Self> {
-        #[cfg(any(test, feature = "rates-stand-in"))]
-        if Self::CHOSEN.is_none() {
-            return Some(Self::MADE_UP);
-        }
         Self::CHOSEN
     }
 }
@@ -286,10 +281,10 @@ mod tests {
             (68, vec![1, 0, 0, 0, 3, 0, 0, 0, 0xC, 0, 0, 0])
         );
         // Message 83: command 2, client, two bandwidths of 0, the floor, its
-        // unit. 2,133,000 = 0x00208C08. The made-up client is 77.
+        // unit. 2,133,000 = 0x00208C08. Client 2 is the CPU's cluster 0.
         let floor = |figure: [u8; 4]| {
             [
-                &[2, 0, 0, 0, 77, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+                &[2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
                 &figure[..],
                 &[1, 0, 0, 0][..],
             ]
@@ -336,10 +331,16 @@ mod tests {
         }
     }
 
-    /// No board kernel has a floor before task 8.6 wrote one down.
+    /// The one floor: what task 8.6 wrote down, and not in kB/s.
     #[test]
-    fn no_floor_is_chosen_for_the_board() {
-        assert!(Floor::CHOSEN.is_none());
+    fn the_floor_is_2133_mhz_for_the_cpus_first_cluster() {
+        let chosen = Floor {
+            client: 2,
+            unit: 1,
+            figure: 2_133_000,
+        };
+        assert_eq!(Floor::CHOSEN, Some(chosen));
+        assert_eq!(Floor::chosen(), Floor::CHOSEN);
     }
 
     /// Every pair of rate and units: 306 MHz always, 408 and 612 MHz with two

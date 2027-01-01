@@ -961,13 +961,14 @@ fn the_reading_stage_also_reads_the_units_in_force_and_changes_nothing_else() {
 }
 
 /// This crate's tests link the kernel as a kernel for the board is built:
-/// not as its own tests are, and without QEMU's stand-in. Such a kernel has
-/// no memory request to send, whatever a stage asks for.
+/// not as its own tests are, and without QEMU's stand-in. Such a kernel knows
+/// the one memory floor, and its image offers no stage that sends it.
 #[cfg(feature = "orin-rates")]
 #[test]
-fn a_kernel_without_the_stand_in_has_no_memory_floor_to_send() {
-    use smallaios_kernel::tegra234::raise::{Change, Floor};
-    assert!(Floor::chosen().is_none());
-    assert!(!Change::HoldMemory.is_listed());
-    assert!(!Change::ReleaseMemory.is_listed());
+fn a_kernel_for_the_board_knows_one_floor_and_offers_no_stage_with_it() {
+    use smallaios_kernel::tegra234::raise::Floor;
+    use smallaios_kernel::tegra234::stage::Image;
+    assert!(Floor::chosen().is_some());
+    let mut stages = Image::READS.stages.iter();
+    assert!(!stages.any(|(stage, _)| stage.changes_a_rate()));
 }

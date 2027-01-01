@@ -269,6 +269,10 @@ impl FakeBpmp {
         if crate::gpu_test::since_power("gpu-mute") {
             return;
         }
+        #[cfg(feature = "rates-test")]
+        if crate::rates_test::is_busy() {
+            return;
+        }
         let ours = RECEIVE[STATE / 4].load(Relaxed);
         let next = match (ours, SEND[STATE / 4].load(Relaxed)) {
             (_, SYNC) => ACK,
@@ -289,6 +293,10 @@ impl FakeBpmp {
         }
         let word = |i: usize| SEND[MESSAGE / 4 + i].load(Relaxed);
         // The stages that read rates and power, with answers of many words.
+        #[cfg(feature = "rates-test")]
+        if crate::rates_test::takes_long(&word) {
+            return;
+        }
         #[cfg(feature = "rates-test")]
         if let Some(answer) = crate::rates_test::answer(&word) {
             if let Some((error, data)) = answer {

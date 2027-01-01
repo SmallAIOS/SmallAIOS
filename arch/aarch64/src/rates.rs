@@ -47,13 +47,11 @@ use smallaios_kernel::tegra234::power::{
     Border, Look, News, Power, Silence, Tally, Verdict, Watch, GIVE_UP_AFTER, MOST_LEAVINGS_TOLD,
     STOP_MILLIAMPS, STOP_MILLIDEGREES, STOP_MILLIWATTS,
 };
-#[cfg(not(feature = "rates-test"))]
-use smallaios_kernel::tegra234::raise::Floor;
 use smallaios_kernel::tegra234::rates::{self, CpuLimits, Read, Reply};
 use smallaios_kernel::tegra234::stage::{self, Image, Stage, MAX_STAGE_FILE, TARGET_CPU_KHZ};
 
 mod raise;
-pub use raise::{after_gpu_steps, gpu_steps, units_shown, work_ended};
+pub use raise::{after_gpu_steps, gpu_steps, raise_with, units_shown, work_ended};
 
 use crate::cooling::{counter, frequency};
 use crate::uefi::{Handle, Status, SystemTable};
@@ -113,11 +111,11 @@ const RAISES: bool = {
     raises
 };
 
-// A kernel for the board offers no such stage, and knows no memory floor,
-// also not the made-up one of the tests. Whoever adds one must take this away
-// in the same commit, on purpose.
+// A kernel for the board offers no such stage, so nothing in it sends the
+// memory's floor. Whoever adds one must take this away in the same commit, on
+// purpose, and only when the gate of that stage is open (task 10.4 for T2).
 #[cfg(not(feature = "rates-test"))]
-const _: () = assert!(!RAISES && Floor::chosen().is_none());
+const _: () = assert!(!RAISES);
 
 /// An SError is masked in this kernel and cannot be taken, so one that an
 /// access raised only stays pending at the CPU. Where the board's firmware
@@ -1255,11 +1253,12 @@ mod board {
         believed(())
     }
 
-    /// A piece of the steady load after a step. Not wired to the board's
-    /// GPU and model yet, which is why no kernel for the board holds a stage
-    /// that raises a rate. An error ends such a stage at once.
+    /// Only QEMU has a load that is none. On the board T2's is the GPU's
+    /// launches, see `raise::raise_with`, and the other stages have none yet.
+    pub const HAS_STAND_IN_LOAD: bool = false;
+
     pub fn load() -> Result<(), &'static str> {
-        Err("no load is wired to this board's stages yet")
+        Err("no load is wired to this stage of the board yet")
     }
 
     /// The sensor's bus controller. Made only after its clock runs and its

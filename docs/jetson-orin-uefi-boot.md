@@ -2519,7 +2519,8 @@ What to know when reading serial in these two stages:
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 154 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 157 boots, and for `t2` with the GPU's own
+launches `STAGES=1 scripts/test-orin-gpu.sh`, 10 of its 21). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing; the code that changes a rate is
 not in its image at all. What is missing before they may
@@ -2527,7 +2528,7 @@ be offered is listed after the table.
 
 | Line | What the test image does |
 |---|---|
-| `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0 |
+| `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0. With `10` in `step.txt` nothing is asked for before the GPU's step 9 has passed its case 1; then the GPU's launches are the load, 10 s before the floor and 10 s with it, step 10 runs with the floor held, and it is taken back before serial says DONE |
 | `t3` | Computes the rate number for 1420.8 MHz from the power controller's answer (111 if the step is 12.8 MHz), writes it to the working core's rate register, measures the rate with the core's two counters, and writes the number read before back |
 | `t4` | Asks the power controller for the state of the GPU's power domain. Only if the answer is "off": sends the one strap (message 68, command 1, id 3, value 0xC: units 2 and 3 of the GPU off), and reads in the GPU's step 2 which units it shows. No clock is raised. Needs step 2 in `step.txt`; without it the stage ends before anything is sent |
 | `t4 408`, `t4 612` | The same, and then the GPU's core clock from 306 MHz to that rate, through 408 MHz, and back to 306 MHz |
@@ -2575,15 +2576,17 @@ Rules that hold for each of these lines:
 
 What is missing before a board kernel may hold these lines:
 
-- The memory request's client number, unit and figure. `t0` showed that the
-  firmware knows the request and has 2133 MHz in its table, and not which
-  client number to use. The test uses a made-up client (77).
-- The load of a step. On the board it must be the GPU's steady launches, or
-  the CPU's answer, between the looks; today it is a stand-in's.
+- For `t2` the gate of its visit: an independent review of the code and the
+  visit sheet, and the owner's answers (tasks 10.3 and 10.4 of
+  `orin-llm-speed-v1`). The memory request itself is chosen: client 2 (the
+  CPU's cluster 0), in kHz, 2133000, from a public source and not from our
+  board.
+- The load of `t3` and `t5`. On the board it must be the CPU's answer between
+  the looks; today it is a stand-in's.
 - The GPU's start with two units. The driver starts four and no other
   number, so in a boot with the strap the GPU's steps end after step 2.
-- A wrong token or compared result of the real answer does not reach the
-  stage yet.
+- A wrong token of the CPU's answer does not reach `t3` yet. A GPU step that
+  fails does reach the stage.
 - Lowering a CPU that the boot left above 1420.8 MHz (owner decision 12).
   `t0` showed that our board does: 1984 MHz.
 - An answer to owner decision 22: without it no strap is sent on the board,

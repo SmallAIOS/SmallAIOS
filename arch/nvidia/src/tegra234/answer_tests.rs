@@ -511,6 +511,60 @@ fn a_model_answers_with_the_gpu() {
     assert!(!events[..at].iter().any(touched));
 }
 
+/// A stage that raises the memory's rate gets the launches of a token as its
+/// load, between case 1 and step 10, each with its own vector and compared.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn a_stage_gets_its_load_before_the_answer() {
+    use super::matrix_run::{shape_in_round, task_of_minute};
+    use super::simulator::LOAD;
+    const WANTED: usize = 200;
+    LOAD.set((WANTED, 0));
+    let (result, _) = go(None, |_| {});
+    assert_eq!(LOAD.take(), (WANTED, WANTED));
+    let (board, end) = &result;
+    assert_eq!(*end, Ok(true), "{}", board.text());
+    let all = board.text();
+    for line in [
+        "200 launches of the minute, whole tokens: 1\n",
+        "THE MATRIX PRODUCT IS RIGHT: 241 of 241, bits equal in 241 of 241. ",
+        "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 300 products in 300",
+    ] {
+        assert!(all.contains(line), "no '{line}' in:\n{all}");
+    }
+    no_long_gap(board);
+    let chip = board.chip.borrow();
+    let launches = &chip.copy.as_ref().unwrap().kernels.launches[EARLIER..];
+    assert_eq!(launches.len(), WANTED + ALL);
+    for (number, (program, places, rows)) in launches[..WANTED].iter().enumerate() {
+        let shape = super::matrix::SHAPES[shape_in_round(number % 184)];
+        assert_eq!((*program, *rows), (Program::Product, shape.rows.min(128)));
+        let copy = task_of_minute(number).copy.unwrap() as u64;
+        assert_eq!(places[1], 0x100e_8000 + 0x2000 * copy, "{number}");
+    }
+}
+
+/// The launch that fails is the last one, whatever the stage asks for after it,
+/// and step 10 does not begin. The failure is the launch's own.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn a_launch_that_fails_in_a_stages_load_is_the_last_one() {
+    use super::simulator::LOAD;
+    LOAD.set((50, 0));
+    let faults = vec![(EARLIER + 10, Fault::Nothing)];
+    let (result, _) = go(None, |board| {
+        change_kernels(board, |kernels| kernels.faults = faults)
+    });
+    assert_eq!(LOAD.take(), (50, 10));
+    let (board, end) = &result;
+    assert!(matches!(end, Err(End::SwitchOff(_))), "{end:?}");
+    let all = board.text();
+    assert!(all.contains("GPU step 9 of 10 FAILED: "), "{all}");
+    assert!(!all.contains("GPU step 10: "), "{all}");
+    let chip = board.chip.borrow();
+    assert_eq!(chip.copy.as_ref().unwrap().doorbells, 2 + EARLIER + 11);
+}
+
 /// Up to the first doorbell of step 10 nothing of the chip notices the limit. The
 /// weights are in the tables, so only what is written there may differ.
 #[test]
