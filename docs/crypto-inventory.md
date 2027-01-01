@@ -152,6 +152,8 @@ one. ML-DSA-65 is below CNSA 2.0 and needs more stack than the kernel has.
   (`scripts/check-no-gpu-firmware.sh`), and write the lists that F6 and F8 check
   (`SHA256SUMS` by `scripts/make-model-dir.py`, the manifest of the GPU kernels by
   `scripts/build_gpu_kernels.py`). `tools/brand/` ties pictures to their source.
+  `scripts/release_files.py` and `scripts/orin_archive.py` write and check the
+  SHA-256 lists of a release.
 - The checksum that `arch/nvidia/src/tegra234/acr.rs` computes over the firmware
   image in memory. It is printed and compared with nothing.
 - The signatures of NVIDIA's GPU firmware. The boot ROM of the GPU checks them,
