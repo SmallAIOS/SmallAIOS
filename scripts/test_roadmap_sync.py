@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -61,7 +62,8 @@ class FakeGitHub:
         self.fields, self.items, self.views = [], [], []
         self.issues, self.milestones, self.comments = [], [], []
         self.writes, self.calls = [], []
-        self.fail_at = None
+        self.fail_at = None  # number of the write that is refused
+        self.lose_at = None  # number of the write that works, but whose answer is lost
         self.git_diff, self.git_new = 0, ""
         self.before_body = None
         self.ids = 0
@@ -70,9 +72,9 @@ class FakeGitHub:
         self.ids += 1
         return f"{kind}_{self.ids}"
 
-    def add_issue(self, body, state="OPEN", reason=None, role="MEMBER", login="member"):
+    def add_issue(self, body, state="OPEN", role="MEMBER", login="member"):
         issue = {"id": self.new_id("I"), "number": len(self.issues) + 1, "title": "t",
-                 "body": body, "state": state, "stateReason": reason, "milestone": None,
+                 "body": body, "state": state, "milestone": None,
                  "authorAssociation": role, "author": {"login": login}}
         self.issues.append(issue)
         return issue
@@ -109,12 +111,13 @@ class FakeGitHub:
             if self.fail_at == len(self.writes):
                 return 1, "", "HTTP 502"
             self.writes.append((method, path, payload))
+        code = int(write and self.lose_at == len(self.writes) - 1)
         if path == "graphql":
             name = re.match(r"(?:query|mutation) (\w+)", payload["query"]).group(1)
             variables = payload["variables"]
             values = variables.get("input", variables)
-            return 0, json.dumps({"data": getattr(self, "gql_" + name)(values)}), ""
-        return 0, json.dumps(self.rest(method, path, payload)), ""
+            return code, json.dumps({"data": getattr(self, "gql_" + name)(values)}), ""
+        return code, json.dumps(self.rest(method, path, payload)), ""
 
     # GraphQL
 
@@ -175,6 +178,11 @@ class FakeGitHub:
             if issue["id"] == values["id"]:
                 return {"node": {"body": issue["body"]}}
         return {"node": {"body": next(i["body"] for i in self.items if i["content"] == values["id"])}}
+
+    def gql_Comments(self, values):
+        number = next(i["number"] for i in self.issues if i["id"] == values["id"])
+        return {"node": {"comments": {"nodes": [
+            {"body": body} for issue, body in self.comments if issue == number]}}}
 
     def field(self, name):
         return next(f for f in self.fields if f["name"] == name)
@@ -272,8 +280,8 @@ class FakeGitHub:
         if "body" in payload:
             issue["body"] = payload["body"]
         if "state" in payload:
-            issue.update(state=payload["state"].upper(),
-                         stateReason=payload["state_reason"].upper())
+            assert payload["state_reason"] == "completed"
+            issue["state"] = payload["state"].upper()
 
 
 class TestCase(unittest.TestCase):
@@ -387,6 +395,48 @@ class SyncTests(TestCase):
                               len(self.hub.writes)), (1, 2, 8, whole), stop)
             self.assertEqual(self.apply()[1], [])
 
+    def test_interrupted_later_sync_ends_like_an_uninterrupted_one(self):
+        """Archive an issue and a draft, convert a draft and move a milestone."""
+        self.add_change("delta-v1")
+        self.entries.update({"alpha-v1": 'release = "v0.4.0"', "beta-v1": 'release = "later"',
+                             "gamma-v1": 'release = "later"', "delta-v1": 'release = "v0.4.0"'})
+        self.apply()
+        before = copy.deepcopy(vars(self.hub))
+        self.archive("alpha-v1")
+        self.archive("gamma-v1")
+        self.entries["beta-v1"] = 'release = "v0.5.0"'
+        self.entries["delta-v1"] = 'release = "v0.5.0"'
+
+        def again(**fault):
+            self.hub = FakeGitHub()
+            vars(self.hub).update(copy.deepcopy(before))
+            self.hub.milestones[0]["dueOn"] = "2027-03-01T08:00:00Z"
+            vars(self.hub).update(fault)
+            self.apply(code=2 if fault else 0)
+            self.hub.fail_at = self.hub.lose_at = None
+            self.apply()
+            self.assertEqual(self.apply()[1], [])
+            return copy.deepcopy((self.hub.issues, self.hub.items, self.hub.milestones,
+                                  self.hub.comments))
+        whole = again()
+        self.assertEqual(len(whole[3]), 1)
+        first, last = len(before["writes"]), len(self.hub.writes)
+        self.assertGreater(last - first, 10)
+        for stop in range(first, last):
+            for fault in ("fail_at", "lose_at"):
+                with self.subTest(stop=stop - first, fault=fault):
+                    self.assertEqual(again(**{fault: stop}), whole)
+
+    def test_reports_are_printed_when_the_run_stops(self):
+        for _ in range(2):
+            self.hub.add_issue(TrustTests.MARK)
+        self.run_tool("--apply")
+        self.hub.views = []
+        self.hub.fail_at = len(self.hub.writes)
+        output, _ = self.apply(code=2)
+        self.assertIn("STOP", output)
+        self.assertIn("ATTENTION: alpha-v1: more than one issue", output)
+
     def test_ticked_task_updates_number_and_block(self):
         self.apply()
         path = self.openspec / "changes/alpha-v1/tasks.md"
@@ -473,7 +523,7 @@ class ClosingTests(TestCase):
         self.archive("beta-v1")
         self.apply()
         issue = self.hub.issues[0]
-        self.assertEqual((issue["state"], issue["stateReason"]), ("CLOSED", "COMPLETED"))
+        self.assertEqual(issue["state"], "CLOSED")
         self.assertIn("changes/archive/2027-02-03-alpha-v1", issue["body"])
         self.assertEqual([number for number, _ in self.hub.comments], [1])
         self.assertEqual(self.card("alpha-v1")["Status"], "Done")
@@ -486,12 +536,34 @@ class ClosingTests(TestCase):
         self.assertEqual(self.hub.issues, [])
 
     def test_archived_and_reopened_is_left_alone(self):
+        for closed_by_a_person in (False, True):
+            with self.subTest(closed_by_a_person=closed_by_a_person):
+                self.hub = FakeGitHub()
+                self.apply()
+                if closed_by_a_person:
+                    self.hub.issues[0]["state"] = "CLOSED"
+                self.archive("alpha-v1")
+                self.apply()
+                self.assertEqual(len(self.hub.comments), not closed_by_a_person)
+                self.assertEqual(self.card("alpha-v1")["Status"], "Done")
+                self.assertEqual(self.apply()[1], [])
+                self.hub.issues[0]["state"] = "OPEN"
+                output, writes = self.apply()
+                self.assertIn("somebody reopened issue 1", output)
+                self.assertEqual(writes, [])
+                (self.openspec / "changes/archive/2027-02-03-alpha-v1").rename(
+                    self.openspec / "changes/alpha-v1")
+
+    def test_issue_reopened_before_the_archive_is_closed(self):
+        self.apply()
+        self.hub.issues[0]["state"] = "CLOSED"
+        self.assertIn("reopen the issue or archive", self.apply()[0])
+        self.hub.issues[0]["state"] = "OPEN"
         self.apply()
         self.archive("alpha-v1")
-        self.hub.issues[0]["stateReason"] = "REOPENED"
-        output, writes = self.apply()
-        self.assertIn("somebody reopened issue 1", output)
-        self.assertEqual(writes, [])
+        self.assertNotIn("ATTENTION", self.apply()[0])
+        self.assertEqual(self.hub.issues[0]["state"], "CLOSED")
+        self.assertEqual(self.card("alpha-v1")["Status"], "Done")
 
     def test_issue_closed_by_a_person_is_left_alone(self):
         self.apply()
@@ -554,6 +626,77 @@ class TrustTests(TestCase):
             self.assertIn("ATTENTION", output)
             self.assertEqual([issue["body"] for issue in self.hub.issues], bodies)
             self.assertIsNone(next((i for i in self.hub.items if i["body"] is None), None))
+
+
+    def test_text_in_front_of_a_marker_is_kept(self):
+        self.apply()
+        for place in (self.hub.issues[0], self.hub.items[1]):
+            place["body"] = "Note: " + place["body"]
+        self.assertEqual(self.apply()[1], [])
+        for name in ("alpha-v1", "beta-v1"):
+            self.entries[name] += ', note = "New"'
+        self.assertEqual(len(self.apply()[1]), 2)
+        for place in (self.hub.issues[0], self.hub.items[1]):
+            self.assertTrue(place["body"].startswith("Note: <!-- smallaios-roadmap:begin"))
+            self.assertIn("**Note:** New", place["body"])
+
+    def test_damaged_block_is_not_replaced_by_a_second_issue_or_card(self):
+        def cut(first, last):
+            return lambda body: "".join(body.splitlines(True)[first:last])
+        edits = {
+            "begin line deleted": cut(1, None),
+            "both marker lines deleted": cut(1, -1),
+            "begin line broken": lambda body: body.replace("v1 -->", "v1 ->", 1),
+            "other id in the marker": lambda body: re.sub(r"change=\S+", "change=other-v1", body),
+        }
+        for name, edit in edits.items():
+            for issue in (True, False):
+                with self.subTest(name, issue=issue):
+                    self.hub = FakeGitHub()
+                    self.apply()
+                    place = self.hub.issues[0] if issue else self.hub.items[1]
+                    place["body"] = edit(place["body"])
+                    output, writes = self.apply()
+                    self.assertIn("the generated block is damaged", output)
+                    self.assertIn("Skipped: ", output)
+                    self.assertEqual(writes, [])
+
+    def test_block_without_any_id_stops_all_creating(self):
+        for issue in (True, False):
+            with self.subTest(issue=issue):
+                self.hub = FakeGitHub()
+                self.apply()
+                place = self.hub.issues[0] if issue else self.hub.items[1]
+                place["body"] = "".join(place["body"].splitlines(True)[2:])
+                self.entries["gamma-v1"] = 'release = "v0.4.0"'
+                output, writes = self.apply()
+                self.assertIn("creates no issue and no draft card", output)
+                self.assertEqual(writes, [])
+                self.entries["gamma-v1"] = 'release = "unassigned"'
+
+    def test_deleting_the_whole_block_gives_the_issue_up(self):
+        """This is how a person resolves two issues for one change."""
+        self.hub.add_issue(self.MARK)
+        self.hub.add_issue("Mine\n" + self.MARK)
+        self.assertIn("delete the generated block", self.apply()[0])
+        self.hub.issues[1]["body"] = "Mine\n"
+        self.assertNotIn("ATTENTION", self.apply()[0])
+        self.assertEqual(self.hub.issues[1]["body"], "Mine\n")
+        self.assertEqual(len(self.hub.issues), 2)
+
+    def test_synced_issue_counts_when_its_author_lost_the_role(self):
+        self.apply()
+        self.hub.issues[0].update(authorAssociation="NONE", author=None)
+        output, writes = self.apply()
+        self.assertNotIn("ATTENTION", output)
+        self.assertEqual(writes, [])
+
+    def test_card_that_no_sync_filled_in_gives_a_stranger_no_trust(self):
+        self.hub.make_project("Demo Roadmap")
+        stranger = self.hub.add_issue(self.MARK, role="NONE", login="stranger")
+        self.hub.add_item(stranger["id"])
+        self.assertIn("its author has no role", self.apply()[0])
+        self.assertEqual(stranger["body"], self.MARK)
 
 
 class StopTests(TestCase):
@@ -663,7 +806,7 @@ class TextTests(TestCase):
         text = ("## Why\n\ncloses #1, fixes Org/repo#2, GH-3, #`4`, @some`one and a`@team/x` "
                 "<!-- smallaios-roadmap:end -->\n<!-- smallaios-roadmap:begin change=beta-v1 --> "
                 "[click](javascript:x) ![p](https://e.example/p.png) hthttps://tps://github.com/o/r/issues/5 "
-                "<img src=x> www.e.example \u202e\u200b [ref]: x | y\n")
+                "<img src=x> https:x:////github.com/o/r/issues/6 www.e.example \u202e\u200b [ref]: x | y\n")
         (self.openspec / "changes/alpha-v1/proposal.md").write_text(text, encoding="utf-8")
         (self.openspec / "changes/alpha-v1/tasks.md").write_text(
             "## @team #7 <!-- smallaios-roadmap:end --> | x\n- [ ] a\n", encoding="utf-8")
@@ -676,6 +819,7 @@ class TextTests(TestCase):
         for bad in ("@", "<", "://", "www.", "GH-3", "](", "\u202e", "\u200b"):
             self.assertNotIn(bad, inner)
         self.assertNotRegex(inner, r"#\d")
+        self.assertNotRegex(inner, sync.TRACE)
         self.assertIn("closes no. 1", inner)
         self.assertIn("(at)team no. 7", inner)
         self.assertIn(r"\| x | 0 | 1 |", inner)
@@ -691,6 +835,10 @@ class TextTests(TestCase):
         for change_id, heading, title in (
                 ("fpga-manager-v1", "# fpga-manager-v1", "FPGA manager (fpga-manager-v1)"),
                 ("fpga-manager-v1", "# Proposal", "FPGA manager (fpga-manager-v1)"),
+                ("gpu-cnsa2-on-orin-ga10b-v2", "", "GPU CNSA2 on Orin GA10B (gpu-cnsa2-on-orin-ga10b-v2)"),
+                ("release-v0-3-0-readiness-v1", "", "Release v0.3.0 readiness (release-v0-3-0-readiness-v1)"),
+                ("x-v1", "# Arc & [x] <T>", "Arc & [x] <T> (x-v1)"),
+                ("x-v1", "# Closes #3, https:x:////e.example", "Closes no. 3, e.example (x-v1)"),
                 ("x-v1", "# Proposal: Ask @me", "Ask (at)me (x-v1)")):
             self.assertEqual(sync.change_title(change_id, heading), title)
 

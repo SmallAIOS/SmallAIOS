@@ -56,7 +56,8 @@ After the first sync, do two things by hand:
 
 - **Issue.** The tool writes only between its two hidden marker lines. Text above
   and below, title, labels and assignees belong to people. Do not copy the marker
-  lines into another issue.
+  lines into another issue. To take an issue away from the tool, delete the
+  whole block with both marker lines.
 - **Status.** Planned: no task is done. In progress: some are. Needs board visit:
   some are done, some are open, and `needs_board` is set. Done: the change is
   archived. When all tasks are ticked the status stays In progress until then.
@@ -71,10 +72,15 @@ and left for a person:
 - the issue of an active change is closed, or the issue of an archived one is
   open again
 - a change disappeared without being archived
-- two issues carry the marker of one change, or a marker line is damaged
-- an author without a role in the repository used a marker
+- two issues carry the marker of one change, or a marker line is damaged; if the
+  rest of the block does not show its change, the run creates no issue or card
+- an author without a role in the repository used a marker, in an issue that was
+  never synced
 - an issue is in a milestone that the roadmap file does not know, or a card is
   archived in the project
+
+The issue of an archived change is closed with a comment. If a person had closed
+it before, the tool only writes the archive date into its block.
 
 If you delete an issue or a card, the next sync creates it again. Set the change
 to `later` or `unassigned` first.

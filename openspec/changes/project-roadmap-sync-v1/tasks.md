@@ -13,6 +13,7 @@
 - [x] 2.3 Report and leave alone: strangers' markers, double or damaged blocks, closed, reopened and vanished; one unit test each
 - [x] 2.4 Stop early: missing scope, checkout that differs from `develop`; unit tests show that nothing was written
 - [x] 2.5 Compare the reading queries with the real GitHub in a dry run, and the names in the writing requests with GitHub's schema, without a write
+- [x] 2.6 Repair the findings of an independent review (lost markers, reopened before the archive, author without a role, joined links, double comment, lost reports, titles); each has a unit test that fails without the repair
 
 ## 3. Use in the project
 

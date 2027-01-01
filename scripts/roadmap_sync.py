@@ -39,14 +39,23 @@ RELEASE_NAME = re.compile(r"v\d+\.\d+\.\d+")
 ARCHIVED_DIR = re.compile(r"(\d{4}-\d{2}-\d{2})-(.+)")
 CHECKBOX = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+\[([^\]]{0,3})\](?:\s|$)")
 FENCE = re.compile(r"\s{0,3}(```|~~~)")
-ACRONYMS = set("""api ccsds cheri cnsa cpu dpu ecc fips fp8 fpga fs hal llm mig mte npu numa onnx
-    otel pac pqc smmu tee tsn""".split())
+ACRONYMS = set("""api ccsds cheri cnsa cnsa2 cpu dpu ecc fips fp8 fpga fs ga10b gpu hal llm mig mte
+    npu numa onnx op otel pac pqc smmu tee tsn""".split())
+NAMES = {"aarch64": "AArch64", "codeql": "CodeQL", "openspec": "OpenSpec", "orin": "Orin"}
 GOAL_LIMIT = 700
 PAUSE = 1.0  # GitHub asks for a second between requests that create content
 
-BEGIN = re.compile(r"^<!-- smallaios-roadmap:begin change=([a-z0-9-]+) -->", re.M)
+# People edit around the markers, so they count anywhere in a line.
+BEGIN = re.compile(r"<!-- smallaios-roadmap:begin change=([a-z0-9-]+) -->")
 END_TEXT = "<!-- smallaios-roadmap:end -->"
-END = re.compile("^" + re.escape(END_TEXT), re.M)
+END = re.compile(re.escape(END_TEXT))
+# What is left of a damaged block: pieces of a marker, and the line below it.
+TRACE = re.compile(r"smallaios-roadmap:(?:begin|end)")
+TRACE_ID = re.compile(r"smallaios-roadmap:begin\s+change=([a-z0-9-]+)")
+SOURCE_ID = re.compile(r"Generated from \[openspec/changes/"
+                       r"(?:archive/\d{4}-\d{2}-\d{2}-)?([a-z0-9-]+)\]")
+# Written in the same request that closes the issue, see Sync.sync_issue.
+ARCHIVED_LINE = re.compile(r"^\*\*Archived:\*\* \d", re.M)
 
 # Anyone can write an issue in a public repository, also one with our marker.
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -130,10 +139,12 @@ def change_title(change_id, proposal):
     heading = re.search(r"^# (.+)", proposal, re.M)
     title = re.sub(r"^Proposal\b[:\s]*", "", heading.group(1)) if heading else ""
     if not title or change_id.startswith(title.strip("` ").lower()):
-        words = " ".join(word.upper() if word in ACRONYMS else word for word in
-                         re.sub(r"-v\d+$", "", change_id).split("-"))
-        title = words[:1].upper() + words[1:]
-    return f"{harmless(title, 120)} ({change_id})"
+        words = re.sub(r"-v\d+$", "", change_id)
+        words = re.sub(r"\bv(\d+)-(\d+)-(\d+)\b", r"v\1.\2.\3", words).split("-")
+        title = " ".join(word.upper() if word in ACRONYMS else NAMES.get(word, word)
+                         for word in words)
+        title = title[:1].upper() + title[1:]
+    return f"{plain(title, 120)} ({change_id})"
 
 
 def read_changes(openspec):
@@ -275,10 +286,10 @@ def compare(roadmap, changes):
 # --- Text for GitHub ------------------------------------------------------
 
 
-def harmless(text, limit=GOAL_LIMIT):
-    """Turn untrusted Markdown into one line of plain text without side effects.
+def plain(text, limit):
+    """Turn untrusted Markdown into one line without a mention, link or reference
+    to an issue. GitHub shows titles as plain text, so this is enough for them.
 
-    No HTML and no marker, no mention, no link, no reference to an issue. So
     "closes #12" stays readable but does nothing. Deletions come first: a later
     step must not see something that a deletion put together.
     """
@@ -286,14 +297,21 @@ def harmless(text, limit=GOAL_LIMIT):
     text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
     text = re.sub(r"!?\[([^\[\]]*)\]\([^()]*\)", r"\1", text)
     text = re.sub(r"[`*\\]", "", text)
-    text = re.sub(r"\w*://", "", text)
+    while "://" in text:  # a deletion can join the parts of a new one
+        text = re.sub(r"\w*://", "", text)
     text = text.strip()
     if len(text) > limit:
         text = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:") + " ..."
     text = re.sub(r"www\.", "www ", text, flags=re.I)
     text = re.sub(r"\bGH-(?=\d)", "GH ", text, flags=re.I)
     text = re.sub(r"#(?=\d)", "no. ", text)
-    text = text.replace("@", "(at)")
+    return text.replace("@", "(at)")
+
+
+def harmless(text, limit=GOAL_LIMIT):
+    """The same for the text of an issue: also no HTML, no marker, no Markdown."""
+    text = plain(text, limit)
+    text = text.replace("smallaios-roadmap:", "smallaios-roadmap ")  # see TRACE
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return re.sub(r"([\[\]|])", r"\\\1", text)
 
@@ -337,13 +355,18 @@ def block(change, entry, roadmap):
 
 
 def marked(body):
-    """Return (change ids, span) of our block; span is None if it is damaged."""
+    """Return (change ids, span) of our block; span is None if it is damaged.
+
+    The ids of a damaged block come from whatever is left of it.
+    """
     begins = list(BEGIN.finditer(body))
     ends = list(END.finditer(body))
-    ids = sorted({match.group(1) for match in begins})
+    span = None
     if len(begins) == len(ends) == 1 and begins[0].end() < ends[0].start():
-        return ids, (begins[0].start(), ends[0].end())
-    return ids, None
+        span = begins[0].start(), ends[0].end()
+    part = body[slice(*span)] if span else body
+    ids = sorted({*TRACE_ID.findall(part), *SOURCE_ID.findall(part)})
+    return ids, span if len(ids) == 1 else None
 
 
 def replace_block(body, new):
@@ -411,7 +434,7 @@ REPOSITORY = """query Repository($owner: String!, $name: String!) {
     target { oid } } } }""" % BRANCH
 ISSUES = """query Issues($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) { issues(first: 100, after: $after) {
-    nodes { id number body state stateReason authorAssociation author { login }
+    nodes { id number body state authorAssociation author { login }
       milestone { number title } }
     pageInfo { hasNextPage endCursor } } } }"""
 MILESTONES = """query Milestones($owner: String!, $name: String!, $after: String) {
@@ -441,6 +464,8 @@ ITEMS = """query Items($id: ID!, $after: String) {
     pageInfo { hasNextPage endCursor } } } } }"""
 BODY = """query Body($id: ID!) { node(id: $id) {
   ... on Issue { body } ... on DraftIssue { body } } }"""
+COMMENTS = """query Comments($id: ID!) { node(id: $id) {
+  ... on Issue { comments(last: 100) { nodes { body } } } } }"""
 
 CREATE_PROJECT = """mutation CreateProject($input: CreateProjectV2Input!) {
   createProjectV2(input: $input) { projectV2 { id number title closed public } } }"""
@@ -553,6 +578,7 @@ class Sync:
         self.project, self.fields, self.views = None, {}, set()
         self.issues, self.cards, self.drafts, self.milestones = {}, {}, {}, {}
         self.skip, self.repository_id = set(), None
+        self.lost = False  # a damaged block may belong to any change
 
     def do(self, text, write):
         """Every write passes here. A dry run prints it and goes on."""
@@ -579,9 +605,9 @@ class Sync:
         where = {"owner": self.owner, "name": self.name}
         self.milestones = {node["title"]: node for node in self.github.pages(
             MILESTONES, "repository", "milestones", **where)}
-        self.find_issues(self.github.pages(ISSUES, "repository", "issues", **where), login)
         if self.project:
             self.read_project()
+        self.find_issues(self.github.pages(ISSUES, "repository", "issues", **where), login)
 
     def require_branch_state(self, repository):
         """Publish only what is merged: openspec/ as on the head of develop."""
@@ -614,29 +640,47 @@ class Sync:
             raise Stop(f"project {found[0]['number']} is closed; reopen it on GitHub first")
         self.project = found[0] if found else None
 
+    def damaged(self, where, ids):
+        text = f"{where}: the generated block is damaged; repair its two marker lines. "
+        if self.changes.keys() & set(ids):
+            self.report(f"{text}Skipped: {', '.join(ids)}")
+        else:
+            self.report(f"{text}It does not say which change it belongs to, so this run "
+                        "creates no issue and no draft card")
+            self.lost = True
+        self.skip.update(ids)
+
+    def trusted(self, node, login):
+        """Written by somebody with a role or by this login, or synced before:
+        the author may have left since. A card alone is not enough, a project
+        can add every new issue by itself; only a sync fills in the numbers."""
+        card = self.cards.get(node["id"])
+        return (node["authorAssociation"] in TRUSTED
+                or (node["author"] or {}).get("login") == login
+                or card is not None and card["values"].get("Tasks total") is not None)
+
     def find_issues(self, nodes, login):
         seen = {}
         for node in nodes:
-            ids, span = marked(node["body"] or "")
-            if not ids:
+            body = node["body"] or ""
+            ids, span = marked(body)
+            if not ids and not TRACE.search(body):
                 continue
             number = node["number"]
-            author = (node["author"] or {}).get("login")
-            if node["authorAssociation"] not in TRUSTED and author != login:
-                self.report(f"issue {number}: has our marker ({', '.join(ids)}) but its author has "
-                            "no role in the repository; ignored")
+            if not self.trusted(node, login):
+                self.report(f"issue {number}: has our marker ({', '.join(ids) or 'damaged'}) but "
+                            "its author has no role in the repository; ignored")
                 continue
             for change_id in ids:
                 seen.setdefault(change_id, []).append(node)
             if span is None:
-                self.report(f"issue {number}: the generated block is damaged; repair its two "
-                            f"marker lines. Skipped: {', '.join(ids)}")
-                self.skip.update(ids)
+                self.damaged(f"issue {number}", ids)
         for change_id, found in seen.items():
             if len(found) > 1:
                 numbers = ", ".join(str(node["number"]) for node in found)
                 self.report(f"{change_id}: more than one issue has its marker ({numbers}); "
-                            "remove the marker from all but one. Skipped")
+                            "delete the generated block, with both markers, from all but one. "
+                            "Skipped")
                 self.skip.add(change_id)
             self.issues[change_id] = found[0]
 
@@ -658,9 +702,11 @@ class Sync:
                 self.cards[card["content"]] = card
                 continue
             ids, span = marked(card["body"])
+            if span is None and (ids or TRACE.search(card["body"])):
+                self.damaged(f"draft card {item['id']}", ids)
             for change_id in ids:
-                if span is None or change_id in self.drafts:
-                    self.report(f"{change_id}: its draft card is damaged or there are two; skipped")
+                if change_id in self.drafts:
+                    self.report(f"{change_id}: more than one draft card has its marker; skipped")
                     self.skip.add(change_id)
                 self.drafts[change_id] = card
 
@@ -792,7 +838,7 @@ class Sync:
                                        "convertProjectV2DraftIssueItemToIssue"]["item"])
                 self.set_milestone(change, release, {
                     "number": made["content"]["number"] if made else None, "milestone": None})
-        elif change.archived or release == UNASSIGNED:
+        elif change.archived or release == UNASSIGNED or self.lost:
             return
         elif release == LATER:
             made = self.do(f"{change.id}: create a draft card", lambda: self.github.mutate(
@@ -819,25 +865,49 @@ class Sync:
         """Update an issue. Return False if its card must be left alone too."""
         number = issue["number"]
         path = f"repos/{self.roadmap.repository}/issues/{number}"
+        # A block with the archive date means that the sync closed this issue
+        # for the archive, or found it closed then. Whoever opens it later wins.
+        _, span = marked(issue["body"])
+        settled = ARCHIVED_LINE.search(issue["body"][slice(*span)])
+
+        def update():
+            self.update_body(change, issue["id"], issue["body"], new, f"issue {number}",
+                             lambda body: self.github.write("PATCH", path, {"body": body}))
         if issue["state"] == "CLOSED":
             if not change.archived:
                 self.report(f"{change.id}: issue {number} is closed but the change is active; "
                             "reopen the issue or archive the change")
+            elif not settled:
+                update()
             return bool(change.archived)
-        if change.archived and issue["stateReason"] == "REOPENED":
+        if change.archived and settled:
             self.report(f"{change.id}: is archived, but somebody reopened issue {number}; left alone")
             return False
-        self.update_body(change, issue["id"], issue["body"], new, f"issue {number}",
-                         lambda body: self.github.write("PATCH", path, {"body": body}))
         self.set_milestone(change, release, issue)
         if change.archived:
-            self.do(f"{change.id}: comment on issue {number}", lambda: self.github.write(
-                "POST", f"{path}/comments",
-                {"body": f"The OpenSpec change `{change.id}` was archived on {change.archived}. "
-                         "Closed by the roadmap sync."}))
-            self.do(f"{change.id}: close issue {number}", lambda: self.github.write(
-                "PATCH", path, {"state": "closed", "state_reason": "completed"}))
+            self.close_issue(change, issue, new, path)
+        else:
+            update()
         return True
+
+    def close_issue(self, change, issue, new, path):
+        text = (f"The OpenSpec change `{change.id}` was archived on {change.archived}. "
+                "Closed by the roadmap sync.")
+
+        def comment():
+            # An earlier run may have broken off after the comment.
+            comments = self.github.query(COMMENTS, id=issue["id"])["node"]["comments"]["nodes"]
+            if text not in (node["body"].strip() for node in comments):
+                self.github.write("POST", f"{path}/comments", {"body": text})
+
+        def close():
+            # One request, so that the archive date is never in an issue that
+            # the sync has still to close.
+            current = self.github.query(BODY, id=issue["id"])["node"]["body"]
+            self.github.write("PATCH", path, {"body": replace_block(current, new) or current,
+                                              "state": "closed", "state_reason": "completed"})
+        self.do(f"{change.id}: comment on issue {issue['number']}", comment)
+        self.do(f"{change.id}: update the block in issue {issue['number']} and close it", close)
 
     def set_milestone(self, change, release, issue):
         current = (issue["milestone"] or {}).get("title")
@@ -904,6 +974,13 @@ class Sync:
                     view, headers=["X-GitHub-Api-Version: 2026-03-10"]))
 
     def run(self):
+        try:
+            self.sync()
+        finally:  # also when the run stops: the reports may explain why
+            for text in self.reports:
+                self.out(f"ATTENTION: {text}")
+
+    def sync(self):
         self.read()
         self.ensure_project()
         self.ensure_fields()
@@ -923,8 +1000,6 @@ class Sync:
         self.ensure_views()
         if waiting:
             self.out(f"{len(waiting)} changes are {UNASSIGNED} and get no issue or card")
-        for text in self.reports:
-            self.out(f"ATTENTION: {text}")
 
 
 def require_scope(github):

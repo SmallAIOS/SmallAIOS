@@ -40,11 +40,19 @@ A change with a numbered release SHALL have one issue with the milestone of the 
 - **THEN** the draft is converted to an issue and the card is kept
 
 ### Requirement: The tool owns only its marked block
-The tool SHALL find the issue of a change by the change id in a hidden marker, and SHALL change only the text between its two markers. It SHALL ignore and report markers in issues by authors without a role in the repository, and SHALL skip and report a change with a damaged block or more than one issue.
+The tool SHALL find the issue of a change by the change id in a hidden marker, and SHALL change only the text between its two markers. It SHALL ignore and report markers in issues by authors without a role in the repository, unless an earlier sync filled in the card of the issue, and SHALL skip and report a change with a damaged block or more than one issue. When a damaged block does not show its change, the run SHALL create no issue and no draft card.
 
 #### Scenario: Text by people
 - **WHEN** a person wrote text above or below the block, or renamed the issue
 - **THEN** a sync updates the block and keeps that text and the title
+
+#### Scenario: Marker line is lost
+- **WHEN** a person deleted or broke a marker line of an issue or draft card
+- **THEN** the tool reports it and creates no second issue or card for the change
+
+#### Scenario: Author left the organization
+- **WHEN** the author of a synced issue has no role in the repository any more and another account runs the tool
+- **THEN** the issue is still the issue of its change
 
 #### Scenario: Marker in a stranger's issue
 - **WHEN** an outside author opens an issue that holds the marker of a change
@@ -69,7 +77,11 @@ The tool SHALL close an issue, with a comment, only when its change is archived,
 
 #### Scenario: Change is archived
 - **WHEN** the change of an open issue is in `openspec/changes/archive/`
-- **THEN** the issue is closed with a comment and the card is Done
+- **THEN** the issue is closed with one comment and the card is Done, also if the issue was closed and reopened before the archive or an earlier run broke off
+
+#### Scenario: Issue reopened after the archive
+- **WHEN** a person reopens an issue after a sync saw it closed for an archived change
+- **THEN** the tool reports it and does not write to the issue or its card
 
 #### Scenario: Change vanished
 - **WHEN** an issue exists for a change that is neither active nor archived
@@ -78,6 +90,13 @@ The tool SHALL close an issue, with a comment, only when its change is archived,
 #### Scenario: Person closed the issue
 - **WHEN** the issue of an active change is closed
 - **THEN** the tool reports it and does not write to the issue or its card
+
+### Requirement: Reports survive a failed run
+The tool SHALL print the cases it left for a person also when the run stops with an error.
+
+#### Scenario: Request fails after a report
+- **WHEN** two issues carry one marker and a later request is refused
+- **THEN** the output holds the report about the two issues and the reason for the stop
 
 ### Requirement: Missing rights stop the run early
 The tool SHALL stop before the first write, with the command that repairs it, when the login of `gh` lacks the `project` scope.
