@@ -145,8 +145,13 @@ are not tried. What of this section was tried, and how, is at
   `Jetson System firmware version 36.4.7-…`.
 - **A USB stick** of 2 to 32 GB. Everything on it is erased in step 3.
 - **A serial console** at 115200 baud, 8 data bits, no parity, 1 stop bit, and a
-  terminal program that writes a log file. Step 4 tells how to know that you
-  have the right port.
+  terminal program that writes a log file. It is the board's own debug
+  console, the one on which NVIDIA's firmware reports from the first moment of
+  power. Which socket of your carrier carries it, and which cable it takes, is
+  in the carrier's own documents; the older part of this page
+  ([Hardware](#hardware)) names a USB-to-TTL cable on the J401's UART header.
+  If yours is such a cable, it must be one for 3.3 V, and only TX, RX and GND
+  are connected. Step 4 tells how to know that you have the right port.
 - **A screen** on the board, if you have one. It shows a picture and a few
   facts; everything else is on the serial console.
 - **A PC.** Windows or Linux for steps 1 to 5. Step 6 and stage C run scripts
@@ -228,7 +233,8 @@ printed on the stick. If you are not sure, stop.
    ```
 
 2. Put the stick in and run the same line again. The new line is the stick.
-   Note its drive letter (below: `E`), its label and its size.
+   Note its drive letter (below: `E`), its label and its size. If no new line
+   appears, the stick reports itself as a fixed drive: take another stick.
 3. Open File Explorer, "This PC". Right-click the drive with **that letter**,
    choose "Format…". The window names the capacity: it must be the stick's.
    Choose file system "FAT32", volume label `SMALLAIOS`, leave "Quick Format"
@@ -236,7 +242,7 @@ printed on the stick. If you are not sure, stop.
 4. Check, and copy the kernel:
 
    ```powershell
-   Get-Volume -DriveLetter E      # FileSystemType FAT32, FileSystemLabel SMALLAIOS, the stick's size
+   Get-Volume -DriveLetter E      # FriendlyName SMALLAIOS, FileSystemType FAT32, DriveType Removable, the stick's size
    Copy-Item -Recurse smallaios-orin-nx-v0.3.0\EFI E:\
    (Get-FileHash -Algorithm SHA256 E:\EFI\BOOT\BOOTAA64.EFI).Hash.ToLower()
    ```
@@ -278,7 +284,7 @@ Then go on at point 4 above.
 1. Without the stick, then with it:
 
    ```bash
-   lsblk -o NAME,SIZE,TRAN,MODEL,LABEL,MOUNTPOINTS
+   lsblk -o NAME,SIZE,TRAN,MODEL,LABEL,MOUNTPOINT
    ```
 
    The new disk is the stick (below: `/dev/sdX`, with its partition
@@ -341,7 +347,12 @@ does.
 3. Plug the power in, and stay.
 
 If the board starts L4T instead, see
-[Forcing the UEFI boot menu](#forcing-the-uefi-boot-menu). Secure Boot must be
+[Forcing the UEFI boot menu](#forcing-the-uefi-boot-menu): press `F11` for
+this one boot. Do not change the boot order in Setup; that is a permanent
+setting of the board. **L4T is the one thing you do not end by pulling the
+plug:** it writes to the board's own storage. Log in, run
+`sudo shutdown -h now`, wait until the board is off, and only then pull the
+plug for ten seconds. Secure Boot must be
 off, as it is on a board that was set up in the usual way: see
 [Orin UEFI configuration](#orin-uefi-configuration).
 
@@ -355,13 +366,13 @@ thousand lines first.
 | `[uart] TCU mailbox @ 0xC168000: console no longer uses UEFI` | The kernel prints through its own driver |
 | `[scrn] SmallAIOS picture shown: …` or `[scrn] No picture: …` | The picture is on the screen, or why not. Both are good |
 | `[model] No directory 'model' on this volume; boot goes on without a model` | Right for stage A |
-| `[gpu]  No \gpu\step.txt: step limit 0, the GPU stays untouched` | **Must be there in stages A and B.** With any other `[gpu]` line here, cut the power: this is not the stick of this step |
+| `[gpu]  No \gpu\step.txt: step limit 0, the GPU stays untouched` | **Must be there in stages A and B.** If the stick has a `gpu\step.txt` that holds `0`, the line is `[gpu]  Step limit 0, the GPU stays untouched`, which is as good. With any other `[gpu]` line here, cut the power: this is not the stick of this step |
 | `[boot] Calling ExitBootServices` | The kernel leaves UEFI. From here the fan is the kernel's |
 | `[fan]  Full speed: …` | **Look at the fan: it must turn.** If it does not within a few seconds, cut the power |
 | `[temp] 41.5. Work is accepted` | The first temperature reading |
 | `SmallAIOS 0.3.0 ready` | Start-up is complete |
 | `[llm]  No model, no answer` | Right for stage A |
-| `[tick] heartbeat 5 … temp_c=40.2 fan=full rotation=turning rpm=5000 work=accepted` | One line a second, for as long as the kernel runs |
+| `[tick] heartbeat 5 … temp_c=40.2 fan=full rotation=turning rpm=5000 work=accepted` | One line a second, for as long as the kernel runs. The first heartbeat may say `rotation=not-checked`; from the second on it must be `turning` |
 
 On the screen: NVIDIA's logo, a black screen with a few lines, then the
 SmallAIOS picture with `starting`, and after `ready` the live panel with status
@@ -369,12 +380,13 @@ SmallAIOS picture with `starting`, and after `ready` the live panel with status
 [What the screen shows](#what-the-screen-shows).
 
 Stage A has passed when the heartbeats come once a second with
-`rotation=turning` and `work=accepted`, the temperature is steady (35 to 50 °C
+`rotation=turning` (from the second heartbeat on) and `work=accepted`, the temperature is steady (35 to 50 °C
 with the fan at full speed in a room), and the uptime on the screen counts. Two
 minutes are enough.
 
-**To end a run, pull the power plug.** In stages A and B that is safe at any
-line and at any time: nothing is being written anywhere. There is no other way
+**To end a run of SmallAIOS, pull the power plug.** In stages A and B that is safe at any
+line and at any time: nothing is being written anywhere. (This is for
+SmallAIOS only. L4T is shut down first, as said above.) There is no other way
 to end: the kernel has no shutdown command and idles until the power goes.
 Then wait ten seconds before the next start.
 
@@ -422,16 +434,20 @@ from its publisher and checks it.
    | `tokenizer.json` | 7,153,421 | `e2bad66439538cb4d5a7580680932432ed9ece9d3b8577e675512bdf11599253` |
    | `model.safetensors` | 704,786,224 | `21bc1ccaf0eb6a8a503addd93cb7422df71129de0a641a5525e4a665813b6dfc` |
 
-3. Copy the folder `model` to the top of the stick, beside `EFI`. On Linux:
+3. Put the stick into the PC again. Copy the folder `model` to the top of the
+   stick, beside `EFI`. On Linux (`STICK` is where the stick is mounted, as in
+   step 3; set it again in a new terminal):
 
    ```bash
+   STICK=/media/$USER/SMALLAIOS
    cp -r build/stick/model "$STICK/"
    (cd "$STICK/model" && sha256sum -c SHA256SUMS)
    sync && umount "$STICK"
    ```
 
-   On Windows, from WSL: `cd build/stick && explorer.exe .` opens the folder in
-   File Explorer; drag `model` onto the stick. Then check the large file in
+   On Windows, from WSL: `(cd build/stick && explorer.exe .)` opens the folder
+   in File Explorer (with the brackets, so that the terminal stays in the
+   folder of the source); drag `model` onto the stick. Then check the large file in
    PowerShell, and eject the stick:
 
    ```powershell
@@ -512,15 +528,25 @@ cp scripts/orin-gpu-firmware.sh scripts/orin-gpu-firmware.list \
    scripts/orin-gpu-baseline.sh build/stick/gpu/
 ```
 
-and copy the folder `gpu` to the top of the stick. Then start the board
-**without the stick**, so that L4T starts, log in, put the stick in, and with
-the folder where L4T mounted it (here `/media/you/SMALLAIOS`):
+and copy the folder `gpu` to the top of the stick, and eject it. Then start
+the board **without the stick**, so that L4T starts, log in, put the stick in,
+and with the folder where L4T mounted it (here `/media/you/SMALLAIOS`):
 
 ```bash
 dpkg-query -W nvidia-l4t-firmware      # 36.4.7-20250918154033
 bash /media/you/SMALLAIOS/gpu/orin-gpu-firmware.sh /lib/firmware/nvidia/ga10b /media/you/SMALLAIOS
 sudo umount /media/you/SMALLAIOS
 ```
+
+If L4T did not mount the stick (no desktop, or a login over the network):
+`lsblk` shows its partition, for example `/dev/sda1`; then
+`sudo mount /dev/sda1 /mnt`, use `/mnt` in place of `/media/you/SMALLAIOS`, and
+put `sudo` before `bash`. Check with `lsblk` that it is the stick, by its size
+and label, before you mount.
+
+**Then end L4T properly: `sudo shutdown -h now`, wait until the board is off,
+and only then pull the plug for ten seconds.** Pulling the plug on a running
+L4T can damage the system on the board's own storage.
 
 `orin-gpu-baseline.sh` is not needed for the files. It also writes a report of
 how NVIDIA's own driver finds the GPU, which helps when a GPU step fails later:
@@ -548,6 +574,8 @@ On the PC, on Linux or in WSL, in the folder of the source. It needs:
 
 - **Rust** through `rustup`. The version is fixed by `rust-toolchain.toml` in
   the source (`nightly-2026-02-01`), and `rustup` fetches it by itself.
+- **A C linker**, for the check with `cargo test` below. A new Ubuntu or WSL
+  has none: `sudo apt install build-essential`.
 - **NVIDIA's CUDA Toolkit 12.6**, whose assembler says exactly this:
 
   ```bash
@@ -555,7 +583,11 @@ On the PC, on Linux or in WSL, in the folder of the source. It needs:
   ```
 
   That is the `ptxas` of CUDA 12.6.3. The build refuses any other version of
-  either tool. No GPU is needed in the PC.
+  either tool. No GPU is needed in the PC. If the line above finds no such
+  file: install CUDA Toolkit 12.6.3 from NVIDIA's download page, choosing
+  Linux, x86_64, and "WSL-Ubuntu" or your Ubuntu, and accepting NVIDIA's
+  licence there. On the PC of the trial `ptxas` belongs to the package
+  `cuda-nvcc-12-6`. Installing it on a new PC was not tried for this section.
 
 ```bash
 python3 scripts/build_gpu_kernels.py
@@ -600,15 +632,19 @@ GPU; never put a file for another GPU there.
 GPU step that this boot may do. Without the file, with `0`, or with anything
 that is not a number from 0 to 10, the GPU stays untouched.
 
+Put the stick into the PC again. On Linux, with `STICK` set as in step 6:
+
 ```bash
 echo 2 > "$STICK/gpu/step.txt"
+sync && umount "$STICK"
 ```
 
-On Windows, in PowerShell: `Set-Content -Encoding Ascii E:\gpu\step.txt 2`.
+On Windows, in PowerShell: `Set-Content -Encoding Ascii E:\gpu\step.txt 2`,
+then eject the stick.
 
 **Go up one number at a time, each boot from a cold start,** and read the sheet
-of each step before its boot. That is how the board was brought up, and each
-sheet says what its step changes, what to note and when to cut the power:
+of each step before its boot. That is how the board was brought up, step by
+step with the kernels of those days, and each sheet says what its step changes, what to note and when to cut the power:
 
 | `step.txt` | What the boot does | Its sheet |
 |---|---|---|
@@ -649,8 +685,8 @@ What every boot of this stage shows before `[boot] Calling ExitBootServices`:
 | Line | Meaning |
 |---|---|
 | `[model] Model in memory: 3 files, …` | As in step 6 |
-| `[gpu]  Step limit 2, from \gpu\step.txt` | **The number you wrote.** Another number, or `the GPU stays untouched`: cut the power and look at the file |
-| eleven times `[gpu]  <name>: … bytes`, then `read in … ms, checksum right, …` | From `3` on: the firmware files are the known ones. A file that differs is named, and the step limit falls back |
+| `[gpu]  Step limit 2, from \gpu\step.txt` | **The number you wrote.** Another number: cut the power and look at the file. `the GPU stays untouched` is right only if you wrote `0` |
+| `[gpu]  <name>: … bytes`, then `read in … ms, checksum right, …` | With `3`: once, for the one file `NETC_img_prod_encrypted.bin`. From `4` on: eleven times, once for each firmware file. The files are the known ones. A file that differs is named, and the step limit falls back |
 | `[gpu]  Our kernels: 17312 bytes at 0x…, 6 in it, checksum and shape right` | From `8` on: the image of step 9 above was read |
 
 After `ready` the kernel first answers on the CPU as in step 6. Then comes
@@ -666,8 +702,9 @@ and then the countdown, from
   minutes and watch the heartbeat, then pull the plug.
 - **With `5` or more:** wait for the line
   `[gpu]  DONE. … CUT THE POWER NOW. Do not restart without that. The board stays cooled`,
-  which repeats, and pull the plug then. After step 10 it comes about 3.5
-  minutes after the kernel left UEFI, 7 at the most. NVIDIA's programs are
+  which repeats, and pull the plug then. After step 10 it comes about 3
+  minutes after the kernel left UEFI (at heartbeat 179 in both boots of
+  2026-12-31), 7 at the most. NVIDIA's programs are
   still running on the GPU at that moment, so the board must lose its power
   before anything else is started.
 - **At once, at any step,** in the cases listed at the end of step 5, and when
@@ -723,8 +760,9 @@ Cut the power first, then read. Keep the serial log of every boot.
 | `[llm]  No answer: refused, …` | Too hot, or temperature or fan unknown | Look at the heartbeat. Cut the power if it does not say `work=accepted` again |
 | The answer is another one | A `model\prompt.txt` is there, or the model is not the pinned one | Remove `prompt.txt`; check `SHA256SUMS` |
 | `[gpu]  \gpu\step.txt: … step limit 0, the GPU stays untouched` | The file holds something that is not a number from 0 to 10 | Write it again as in step 10 |
-| A `[gpu]` line other than `No \gpu\step.txt` in stage A or B | A `gpu\step.txt` is on the stick | Cut the power before the countdown ends. Delete the file |
+| A `[gpu]` line other than `No \gpu\step.txt` or `Step limit 0, the GPU stays untouched` in stage A or B | A `gpu\step.txt` with a number above 0 is on the stick | Cut the power before the countdown ends. Delete the file |
 | `… step limit 2 instead of …`, or a firmware file named as different | A firmware file is missing or is not the one of L4T 36.4.7 | Step 8 again. The GPU was left as the lower limit allows |
+| `… step limit 5 instead of …`, or the same with 6, 7, 8 or 9 | Something a higher step needs is missing or was refused: the line names it (the GPU kernels of step 9, for example) | This boot does the steps up to the lower number, and **the power rules of that lower number apply**. Then repair what the line names |
 | `GPU step … FAILED: …` | The line says why | Do not repeat it. `step.txt` to `0`, keep the log, read "What a failure points to" on the step's sheet |
 | `[power] FAILED …` or `STILL ON` | The firmware did not switch the board off | Cut the power at once |
 
@@ -734,7 +772,14 @@ Cut the power first, then read. Keep the serial log of every boot.
   with kernels built from the same source on a PC: the plain boot with screen
   and heartbeat (2026-12-28), the answer on the CPU (2026-12-28), and step 10
   with the stick of stage C (2026-12-31). The lines in the tables are taken
-  from the serial log of 2026-12-31. The kernel of this archive, started
+  from the serial log of 2026-12-31, but for three of stage A that a stick
+  with a model and GPU settings never prints; these are taken from the source:
+  `No directory 'model' …`, `No \gpu\step.txt: …` and `No model, no answer`.
+  The steps `2` to `9` were each booted while the GPU work was built, with the
+  kernels of those days; their sheets hold what was seen. With a kernel of
+  today's source, only `10` was booted, which does the steps 2 to 9 on its
+  way. So a boot that **stops** at `2` to `9` with today's kernel, a model on
+  the stick, is not tried. The kernel of this archive, started
   **without** `gpu\step.txt`, has not been on the board when this was written:
   that boot is tasks 5.6 and 7.4 of the OpenSpec change
   `release-v0-3-0-readiness-v1`.
@@ -754,9 +799,12 @@ Cut the power first, then read. Keep the serial log of every boot.
   Granite gave the recorded answer. Nothing in QEMU can use NVIDIA's firmware
   or the compiled GPU kernels.
 - **Not tried by anyone:** the Windows steps on a real stick (File Explorer,
-  `diskpart`, the copy from WSL, PuTTY); `orin-gpu-firmware.sh` run in L4T by
+  `diskpart`, the copy from WSL, PuTTY; only the column heads of `Get-Volume`
+  were read on a Windows PC); `orin-gpu-firmware.sh` run in L4T by
   itself (the board's files came through `orin-gpu-baseline.sh`, which calls
-  it); and any other board, carrier or firmware version.
+  it), and mounting the stick by hand there; installing CUDA and a C linker on
+  a new PC; which socket and cable the serial console takes on a carrier other
+  than the one at hand; and any other board, carrier or firmware version.
 
 ## What the screen shows
 
@@ -2310,7 +2358,8 @@ sync && umount "$STICK"
 ### The boot
 
 **Ten seconds without power,** then stick in, log running, plug in. From leaving UEFI
-to `CUT THE POWER NOW` it takes about 3.5 minutes, two of them for the watch. If the
+to `CUT THE POWER NOW` it takes about 3 minutes (heartbeat 179 in both boots of
+2026-12-31), two of them for the watch. If the
 CPU's comparison is slow, it may be up to 7. Reading the model
 takes about 8 seconds. Before `Calling ExitBootServices` there must be all of these:
 
