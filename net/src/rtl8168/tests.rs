@@ -13,7 +13,7 @@ use super::model::{
 };
 use super::regs::Width;
 use super::*;
-use crate::LinkSpeed;
+use crate::{LinkSpeed, NetError, NetworkDevice};
 
 type Driver = Rtl8168<Model>;
 
@@ -979,4 +979,89 @@ fn the_status_line_before_and_during_start_up() {
     driver.poll().unwrap();
     let line = driver.status().to_string();
     assert!(line.contains("starting: stopping the chip"), "{line}");
+}
+
+// --- As a network device ----------------------------------------------------
+
+#[test]
+fn as_a_device_it_has_no_address_and_no_link_before_start_up() {
+    let model = Model::new();
+    let mut device = driver(&model);
+    assert_eq!(NetworkDevice::mac_address(&device), [0; 6]);
+    assert_eq!(device.link_status(), None);
+    let nothing = NetworkDevice::receive(&mut device, &mut [0; MAX_FRAME]);
+    assert_eq!(nothing, Err(NetError::DeviceNotReady));
+    let sent = NetworkDevice::send(&mut device, &frame(PEER, 60, 1));
+    assert_eq!(sent, Err(NetError::DeviceNotReady));
+}
+
+#[test]
+fn as_a_device_it_sends_and_receives() {
+    let (model, mut device) = running();
+    device.upkeep();
+    assert_eq!(NetworkDevice::mac_address(&device), MODEL_MAC);
+    assert_eq!(device.link_status(), Some(LinkSpeed::Mbps1000));
+
+    let out = frame(PEER, 100, 1);
+    assert_eq!(NetworkDevice::send(&mut device, &out), Ok(()));
+    assert_eq!(model.next_sent(), Some(out));
+    for (length, what) in [(HEADER - 1, "short"), (MAX_FRAME + 1, "long")] {
+        let sent = NetworkDevice::send(&mut device, &vec![0; length]);
+        assert_eq!(sent, Err(NetError::InvalidHeader), "{what}");
+    }
+
+    let longest = frame(MODEL_MAC, MAX_FRAME, 2);
+    model.deliver(&longest);
+    let mut buf = [0; crate::MAX_DEVICE_FRAME];
+    let mut take = |buf: &mut [u8]| NetworkDevice::receive(&mut device, buf);
+    assert_eq!(take(&mut buf[1..]), Err(NetError::BufferTooSmall));
+    assert_eq!(take(&mut buf), Ok(MAX_FRAME));
+    assert_eq!(buf[..], longest);
+    assert_eq!(take(&mut buf), Err(NetError::NoData));
+}
+
+/// Whoever reads "no data" may conclude that nobody has objected to an
+/// address, so it must not be said while frames may be waiting.
+#[test]
+fn as_a_device_it_tells_an_empty_ring_from_a_used_up_share() {
+    let (model, mut device) = running();
+    let mut buf = [0; MAX_FRAME];
+    for _ in 0..FRAMES_PER_POLL {
+        model.deliver_raw(&[0; 64], 64);
+    }
+    model.deliver(&frame(MODEL_MAC, 60, 9));
+    device.upkeep();
+    let mut take = |device: &mut Driver| NetworkDevice::receive(device, &mut buf);
+    assert_eq!(take(&mut device), Err(NetError::DeviceNotReady));
+    device.upkeep();
+    assert_eq!(take(&mut device), Ok(60));
+    assert_eq!(take(&mut device), Err(NetError::NoData));
+}
+
+#[test]
+fn as_a_device_it_is_full_when_busy_and_down_without_a_cable() {
+    let (model, mut device) = running();
+    device.upkeep();
+    for _ in 0..FRAMES_PER_POLL {
+        NetworkDevice::send(&mut device, &frame(PEER, 60, 0)).unwrap();
+    }
+    let sent = NetworkDevice::send(&mut device, &frame(PEER, 60, 0));
+    assert_eq!(sent, Err(NetError::RingFull));
+
+    model.set_cable(None);
+    device.upkeep();
+    assert_eq!(device.link_status(), None);
+    let sent = NetworkDevice::send(&mut device, &frame(PEER, 60, 0));
+    assert_eq!(sent, Err(NetError::DeviceNotReady));
+}
+
+#[test]
+fn as_a_device_its_link_is_down_once_the_chip_is_gone() {
+    let (model, mut device) = running();
+    model.set_faults(|f| f.gone = true);
+    device.upkeep();
+    assert_eq!(device.link_status(), None);
+    assert_eq!(device.status().failure, Some(Error::DeviceGone));
+    let nothing = NetworkDevice::receive(&mut device, &mut [0; MAX_FRAME]);
+    assert_eq!(nothing, Err(NetError::DeviceNotReady));
 }

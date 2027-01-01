@@ -16,7 +16,9 @@ use crate::udp::UdpHeader;
 
 use super::queue::Kind;
 use super::tcp_port::{self, StackSink, TcpSegment, TcpService};
-use super::{is_station, DropReason, IpAddr, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS};
+use super::{
+    is_station, DropReason, IpAddress, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS,
+};
 
 /// Length of an echo header: type, code, checksum, identifier, sequence.
 pub(super) const ECHO_HEADER_LEN: usize = 8;
@@ -178,7 +180,7 @@ impl Stack {
                     .ok_or(DropReason::QueueFull)
             }
             ArpOperation::Reply => {
-                if !self.was_resolving(IpAddr::V4(sender)) {
+                if !self.was_resolving(IpAddress::V4(sender)) {
                     return Err(DropReason::Unexpected);
                 }
                 self.v4.learn(sender, packet.sender_hw, self.now_ms);
@@ -245,8 +247,8 @@ impl Stack {
                 }
                 self.v4.learn_from_packet(src, link.src, self.now_ms);
                 let segment = TcpSegment {
-                    src: IpAddr::V4(src),
-                    dst: IpAddr::V4(dst),
+                    src: IpAddress::V4(src),
+                    dst: IpAddress::V4(dst),
                     bytes: payload,
                 };
                 tcp.segment(self.now_ms, &segment, &mut StackSink { stack: self });

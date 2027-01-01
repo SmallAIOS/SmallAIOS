@@ -141,6 +141,12 @@ impl HttpServer {
         self.listener.poll_transmit(now_ms, out)
     }
 
+    /// End every connection between these two addresses without telling the
+    /// peer; see [`TcpListener::give_up`].
+    pub fn give_up(&mut self, local: IpAddress, remote: IpAddress) {
+        self.listener.give_up(local, remote);
+    }
+
     /// Run the timers while nothing can be sent, as when the link is down.
     pub fn on_tick(&mut self, now_ms: u64) {
         self.listener.on_tick(now_ms);

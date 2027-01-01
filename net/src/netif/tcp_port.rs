@@ -13,7 +13,7 @@ use crate::ipv4::{self, PROTOCOL_TCP};
 use crate::ipv6::{self, Ipv6Header};
 
 use super::queue::Kind;
-use super::{IpAddr, Stack};
+use super::{IpAddress, Stack};
 
 /// Longest TCP segment, header included, over IPv4.
 pub const MAX_SEGMENT_V4: usize = 1480;
@@ -30,9 +30,9 @@ const TCP_CHECKSUM: core::ops::Range<usize> = 16..18;
 #[derive(Debug, Clone, Copy)]
 pub struct TcpSegment<'a> {
     /// The peer.
-    pub src: IpAddr,
+    pub src: IpAddress,
     /// The address of ours it was sent to.
-    pub dst: IpAddr,
+    pub dst: IpAddress,
     /// TCP header and data, without padding.
     pub bytes: &'a [u8],
 }
@@ -57,10 +57,13 @@ pub trait SegmentSink {
     /// # Errors
     ///
     /// The segment was not queued; see [`SendError`] for what may help.
-    fn send(&mut self, src: IpAddr, dst: IpAddr, segment: &[u8]) -> Result<(), SendError>;
+    fn send(&mut self, src: IpAddress, dst: IpAddress, segment: &[u8]) -> Result<(), SendError>;
 
     /// Whether the queue would take a segment now. Ask before building one.
     fn has_room(&self) -> bool;
+
+    /// Whether `address` is one of ours and in use.
+    fn is_ours(&self, address: IpAddress) -> bool;
 }
 
 /// Why a segment was not queued.
@@ -105,33 +108,33 @@ pub(super) struct StackSink<'a> {
 }
 
 impl SegmentSink for StackSink<'_> {
-    fn send(&mut self, src: IpAddr, dst: IpAddr, segment: &[u8]) -> Result<(), SendError> {
+    fn send(&mut self, src: IpAddress, dst: IpAddress, segment: &[u8]) -> Result<(), SendError> {
         let stack = &mut *self.stack;
         if !stack.link_up {
             return Err(SendError::LinkDown);
         }
         let max = match dst {
-            IpAddr::V4(_) => MAX_SEGMENT_V4,
-            IpAddr::V6(_) => MAX_SEGMENT_V6,
+            IpAddress::V4(_) => MAX_SEGMENT_V4,
+            IpAddress::V6(_) => MAX_SEGMENT_V6,
         };
         if segment.len() < TCP_HEADER_LEN || segment.len() > max {
             return Err(SendError::BadLength);
         }
         let next_hop = match (src, dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => match stack.v4.config {
+            (IpAddress::V4(src), IpAddress::V4(dst)) => match stack.v4.config {
                 Some(config) if config.addr == src => {
-                    IpAddr::V4(config.next_hop(dst).ok_or(SendError::NoRoute)?)
+                    IpAddress::V4(config.next_hop(dst).ok_or(SendError::NoRoute)?)
                 }
                 _ => return Err(SendError::NotOurAddress),
             },
-            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            (IpAddress::V6(src), IpAddress::V6(dst)) => {
                 if stack.v6.ready_addr() != Some(src) {
                     return Err(SendError::NotOurAddress);
                 }
                 if !dst.is_link_local() {
                     return Err(SendError::NoRoute);
                 }
-                IpAddr::V6(dst)
+                IpAddress::V6(dst)
             }
             _ => return Err(SendError::NoRoute),
         };
@@ -142,10 +145,10 @@ impl SegmentSink for StackSink<'_> {
 
         let len = segment.len();
         let packet = match (src, dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            (IpAddress::V4(src), IpAddress::V4(dst)) => {
                 stack.packet_v4(Kind::Tcp, mac, src, dst, PROTOCOL_TCP, len)
             }
-            (IpAddr::V6(src), IpAddr::V6(dst)) => stack.packet_v6(
+            (IpAddress::V6(src), IpAddress::V6(dst)) => stack.packet_v6(
                 Kind::Tcp,
                 mac,
                 src,
@@ -160,10 +163,10 @@ impl SegmentSink for StackSink<'_> {
         packet.copy_from_slice(segment);
         packet[TCP_CHECKSUM].fill(0);
         let sum = match (src, dst) {
-            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            (IpAddress::V4(src), IpAddress::V4(dst)) => {
                 ipv4::upper_layer_checksum(src, dst, PROTOCOL_TCP, packet)
             }
-            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            (IpAddress::V6(src), IpAddress::V6(dst)) => {
                 ipv6::upper_layer_checksum(&src, &dst, Ipv6Header::NEXT_HEADER_TCP, packet)
             }
             _ => 0,
@@ -174,5 +177,12 @@ impl SegmentSink for StackSink<'_> {
 
     fn has_room(&self) -> bool {
         self.stack.link_up && self.stack.tx.has_room(Kind::Tcp)
+    }
+
+    fn is_ours(&self, address: IpAddress) -> bool {
+        match address {
+            IpAddress::V4(a) => self.stack.v4.config.is_some_and(|c| c.addr == a),
+            IpAddress::V6(a) => self.stack.v6.ready_addr() == Some(a),
+        }
     }
 }

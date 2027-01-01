@@ -18,7 +18,9 @@ use crate::ndp::{self, NeighborState, NeighborTable};
 use super::queue::Kind;
 use super::tcp_port::{self, StackSink, TcpSegment, TcpService};
 use super::v4::ECHO_HEADER_LEN;
-use super::{is_station, DropReason, IpAddr, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS};
+use super::{
+    is_station, DropReason, IpAddress, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS,
+};
 
 /// Questions sent in the duplicate check, and the wait after each has gone to
 /// the device (RFC 4862 asks for at least one, with one second).
@@ -274,8 +276,8 @@ impl Stack {
                 }
                 self.v6.learn_from_packet(src, link.src, self.now_ms);
                 let segment = TcpSegment {
-                    src: IpAddr::V6(src),
-                    dst: IpAddr::V6(dst),
+                    src: IpAddress::V6(src),
+                    dst: IpAddress::V6(dst),
                     bytes: payload,
                 };
                 tcp.segment(self.now_ms, &segment, &mut StackSink { stack: self });
@@ -406,7 +408,7 @@ impl Stack {
         if !is_station(&mac) {
             return Err(DropReason::BadSource);
         }
-        if !self.was_resolving(IpAddr::V6(answer.target)) {
+        if !self.was_resolving(IpAddress::V6(answer.target)) {
             return Err(DropReason::Unexpected);
         }
         self.v6.learn(answer.target, mac, self.now_ms);

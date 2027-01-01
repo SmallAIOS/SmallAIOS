@@ -493,6 +493,12 @@ impl TcpConnection {
         self.cut_off();
     }
 
+    /// End the connection without a word to the peer, who cannot be reached.
+    pub(super) fn give_up(&mut self) {
+        self.cut_off();
+        self.reset_due = false;
+    }
+
     /// Closed without an orderly end: what was received is not complete.
     fn cut_off(&mut self) {
         self.state = TcpState::Closed;

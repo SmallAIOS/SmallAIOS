@@ -16,7 +16,7 @@ use crate::dhcp::{
 use crate::ethernet::MacAddress;
 use crate::ipv4::Ipv4Addr;
 
-use super::{DropReason, IpAddr, Ipv4Config, NetEvent, Stack};
+use super::{DropReason, IpAddress, Ipv4Config, NetEvent, Stack};
 
 /// Pause after the first unanswered message; doubles up to the longest one
 /// (RFC 2131 section 4.1). A random part of up to a second is added.
@@ -218,7 +218,7 @@ impl Stack {
                 let Some(hop) = config.next_hop(server) else {
                     return Sent::NoWay;
                 };
-                match self.resolve(IpAddr::V4(hop)) {
+                match self.resolve(IpAddress::V4(hop)) {
                     Some(mac) => (mac, server),
                     None => return Sent::Resolving,
                 }

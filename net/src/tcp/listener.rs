@@ -44,6 +44,8 @@ pub struct ListenerCounters {
     pub dropped: u64,
     /// Connections ended by a time limit.
     pub timed_out: u64,
+    /// Connections ended by [`TcpListener::give_up`].
+    pub given_up: u64,
 }
 
 struct Slot {
@@ -286,6 +288,21 @@ impl TcpListener {
         let slot = self.slots.get_mut(id.slot)?;
         (slot.generation == id.generation && !slot.connection.has_ended())
             .then_some(&mut slot.connection)
+    }
+
+    /// End every connection between these two addresses without telling the
+    /// peer: our address is gone, or there is no way to the peer.
+    pub fn give_up(&mut self, local: IpAddress, remote: IpAddress) {
+        for slot in &mut self.slots {
+            let connection = &mut slot.connection;
+            if connection.state() != TcpState::Closed
+                && connection.local().address == local
+                && connection.remote().address == remote
+            {
+                connection.give_up();
+                self.counters.given_up += 1;
+            }
+        }
     }
 
     /// Run the timers of all connections. [`poll_transmit`](Self::poll_transmit)

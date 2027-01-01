@@ -8,10 +8,12 @@
 use super::*;
 use crate::arp::{self, ArpOperation, ArpPacket};
 use crate::dhcp::*;
+use crate::http1::{HttpConfig, HttpServer};
 use crate::icmp;
-use crate::ipv4::{self, Ipv4Header, PROTOCOL_ICMP, PROTOCOL_TCP, PROTOCOL_UDP};
+use crate::ipv4::{self, Ipv4Addr, Ipv4Header, PROTOCOL_ICMP, PROTOCOL_TCP, PROTOCOL_UDP};
 use crate::ipv6::{self, Ipv6Header};
 use crate::ndp;
+use crate::tcp::{Outgoing, TcpConfig, TcpFlags, TcpListener};
 use crate::udp::UdpHeader;
 use alloc::string::ToString;
 
@@ -418,13 +420,28 @@ impl NetworkDevice for LyingDevice {
 
 #[test]
 fn lying_device_cannot_break_or_hold_the_loop() {
-    for answer in [Ok(usize::MAX), Ok(1516), Err(NetError::ChecksumMismatch)] {
+    let too_long = crate::MAX_DEVICE_FRAME + 1;
+    for answer in [
+        Ok(usize::MAX),
+        Ok(too_long),
+        Err(NetError::ChecksumMismatch),
+    ] {
         let mut interface = Interface::new(LyingDevice(answer), Ipv4Source::Dhcp, 0).unwrap();
         assert_eq!(interface.poll(0, &mut NoTcp), RX_BUDGET);
         let counters = interface.counters();
         assert_eq!(counters.dropped(DropReason::DeviceError), RX_BUDGET as u64);
         assert_eq!(counters.send_errors, 2);
         assert_eq!(counters.sent, 0);
+    }
+}
+
+#[test]
+fn a_frame_longer_than_ours_is_dropped_and_not_cut() {
+    for length in EthernetFrame::MAX_FRAME_LEN + 1..=crate::MAX_DEVICE_FRAME {
+        let mut bench = Bench::ready();
+        let mut long = ping_v4(PEER_IP, OUR_IP, b"abc");
+        long.resize(length, 0);
+        bench.expect_drop(&long, DropReason::BadLength, "too long");
     }
 }
 
@@ -1014,8 +1031,8 @@ fn bad_neighbour_messages() {
 
     // Answers to a question of ours that cannot be true
     bench.poll_tcp(&mut Sender {
-        src: IpAddr::V6(our_v6()),
-        dst: IpAddr::V6(peer_v6()),
+        src: IpAddress::V6(our_v6()),
+        dst: IpAddress::V6(peer_v6()),
         len: 20,
         result: None,
     });
@@ -1205,7 +1222,7 @@ fn random_damage_never_panics() {
 /// Sends every segment back with the ports swapped, and keeps a copy.
 #[derive(Default)]
 struct EchoTcp {
-    seen: Vec<(IpAddr, IpAddr, Vec<u8>)>,
+    seen: Vec<(IpAddress, IpAddress, Vec<u8>)>,
     results: Vec<Result<(), SendError>>,
 }
 
@@ -1224,8 +1241,8 @@ impl TcpService for EchoTcp {
 
 /// Tries to send one segment per poll.
 struct Sender {
-    src: IpAddr,
-    dst: IpAddr,
+    src: IpAddress,
+    dst: IpAddress,
     len: usize,
     result: Option<Result<(), SendError>>,
 }
@@ -1233,8 +1250,8 @@ struct Sender {
 impl Sender {
     fn v4(src: Ipv4Addr, dst: Ipv4Addr) -> Self {
         Sender {
-            src: IpAddr::V4(src),
-            dst: IpAddr::V4(dst),
+            src: IpAddress::V4(src),
+            dst: IpAddress::V4(dst),
             len: 20,
             result: None,
         }
@@ -1259,8 +1276,8 @@ fn tcp_segments_in_and_out() {
     bench.interface.device_mut().inject(&request);
     let sent = bench.poll_tcp(&mut tcp);
     assert_eq!(tcp.results, [Ok(())]);
-    assert_eq!(tcp.seen[0].0, IpAddr::V4(PEER_IP));
-    assert_eq!(tcp.seen[0].1, IpAddr::V4(OUR_IP));
+    assert_eq!(tcp.seen[0].0, IpAddress::V4(PEER_IP));
+    assert_eq!(tcp.seen[0].1, IpAddress::V4(OUR_IP));
     assert_eq!(tcp.seen[0].2, request[34..], "no padding, whole header");
     let (header, payload) = Ipv4Header::parse(&sent[0][14..]).unwrap();
     assert_eq!((header.src_addr, header.dst_addr), (OUR_IP, PEER_IP));
@@ -1353,8 +1370,8 @@ fn arp_answer() -> Vec<u8> {
 #[test]
 fn answers_are_found_when_polls_are_far_apart() {
     let v6 = Sender {
-        src: IpAddr::V6(our_v6()),
-        dst: IpAddr::V6(peer_v6()),
+        src: IpAddress::V6(our_v6()),
+        dst: IpAddress::V6(peer_v6()),
         len: 20,
         result: None,
     };
@@ -1406,8 +1423,8 @@ fn late_answers_are_not_believed() {
 fn unknown_ipv6_neighbour_is_asked_for_first() {
     let mut bench = Bench::ready();
     let mut sender = Sender {
-        src: IpAddr::V6(our_v6()),
-        dst: IpAddr::V6(peer_v6()),
+        src: IpAddress::V6(our_v6()),
+        dst: IpAddress::V6(peer_v6()),
         len: MAX_SEGMENT_V6,
         result: None,
     };
@@ -1444,8 +1461,8 @@ fn packets_do_not_replace_a_known_neighbour() {
     bench.interface.device_mut().inject(&forged);
     let accepted = bench.interface.counters().accepted;
     let sent = bench.poll_tcp(&mut Sender {
-        src: IpAddr::V6(our_v6()),
-        dst: IpAddr::V6(peer_v6()),
+        src: IpAddress::V6(our_v6()),
+        dst: IpAddress::V6(peer_v6()),
         len: 20,
         result: None,
     });
@@ -1494,6 +1511,193 @@ fn reasons_for_not_sending() {
         bench.poll_tcp(&mut sender);
     }
     assert_eq!(sender.result, Some(Err(SendError::QueueFull)));
+}
+
+// --- A server behind the hand-off --------------------------------------------
+
+fn sequence_source() -> crate::tcp::SequenceSource {
+    crate::tcp::testutil::sequence_source(1)
+}
+
+fn http() -> PortService<HttpServer> {
+    PortService::new(HttpServer::new(HttpConfig::default(), sequence_source()).unwrap())
+}
+
+/// A connection request without options, checksum filled in.
+fn syn_v4(src: Ipv4Addr, src_port: u16) -> Vec<u8> {
+    let mut segment = tcp_segment(src_port, PORT, b"");
+    segment[13] = TcpFlags::SYN;
+    segment[16..18].fill(0);
+    let sum = ipv4::upper_layer_checksum(src, OUR_IP, PROTOCOL_TCP, &segment);
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    segment
+}
+
+/// The flags of a TCP segment in an IPv4 frame, if it is one.
+fn tcp_flags(frame: &[u8]) -> Option<u8> {
+    (ether_type(frame) == ETHERTYPE_IPV4 && frame[23] == PROTOCOL_TCP).then(|| frame[47])
+}
+
+const SYN_ACK: Option<u8> = Some(TcpFlags::SYN | TcpFlags::ACK);
+
+#[test]
+fn a_port_service_takes_only_segments_for_our_addresses() {
+    let mut bench = Bench::ready();
+    let mut tcp = http();
+    let syn = syn_v4(PEER_IP, 40_000);
+    let mut deliver = |bench: &mut Bench, dst: IpAddress| {
+        // The checksum covers the sum of both addresses, so an exchanged pair
+        // passes TCP's own check: only the address check can refuse it.
+        let src = match dst {
+            IpAddress::V4(OUR_IP) => PEER_IP,
+            _ => OUR_IP,
+        };
+        let segment = TcpSegment {
+            src: IpAddress::V4(src),
+            dst,
+            bytes: &syn,
+        };
+        let stack = &mut bench.interface.stack;
+        tcp.segment(bench.now_ms, &segment, &mut StackSink { stack });
+        (tcp.misdirected(), tcp.server().counters().dropped)
+    };
+    assert_eq!(deliver(&mut bench, IpAddress::V4(PEER_IP)), (1, 0));
+    assert_eq!(deliver(&mut bench, IpAddress::V6(peer_v6())), (2, 0));
+    assert_eq!(deliver(&mut bench, IpAddress::V4(OUR_IP)), (2, 0));
+    bench.exchange(&arp_request(OUR_IP));
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(sent.len(), 1, "one answer, to the one that was for us");
+    assert_eq!(tcp_flags(&sent[0]), SYN_ACK);
+}
+
+#[test]
+fn our_ipv6_address_is_ours_only_after_its_check() {
+    let mut bench = Bench::new(Ipv4Source::Static(STATIC));
+    bench.poll();
+    let is_ours = |bench: &mut Bench, address| {
+        let stack = &mut bench.interface.stack;
+        StackSink { stack }.is_ours(address)
+    };
+    assert!(is_ours(&mut bench, IpAddress::V4(OUR_IP)));
+    assert!(!is_ours(&mut bench, IpAddress::V6(our_v6())));
+    bench.run_for(3_000);
+    assert!(is_ours(&mut bench, IpAddress::V6(our_v6())));
+    assert!(!is_ours(&mut bench, IpAddress::V6(peer_v6())));
+    assert!(!is_ours(&mut bench, IpAddress::V4(ROUTER_IP)));
+}
+
+#[test]
+fn a_listener_works_behind_the_hand_off_too() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let listener = TcpListener::new(PORT, 2, TcpConfig::default(), sequence_source()).unwrap();
+    let mut tcp = PortService::new(listener);
+    let syn = ipv4_frame(PEER_IP, OUR_IP, PROTOCOL_TCP, &syn_v4(PEER_IP, 40_000));
+    bench.interface.device_mut().inject(&syn);
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(tcp_flags(&sent[0]), SYN_ACK);
+    assert!(tcp.server_mut().accept().is_none(), "not open yet");
+}
+
+/// The address goes while a connection is open, as when a lease ends. Nothing
+/// can be sent from it any more, so the slot is given back at once.
+#[test]
+fn connections_of_a_lost_address_are_given_up() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let mut tcp = http();
+    for port in 40_000..40_003 {
+        let syn = ipv4_frame(PEER_IP, OUR_IP, PROTOCOL_TCP, &syn_v4(PEER_IP, port));
+        bench.interface.device_mut().inject(&syn);
+    }
+    assert_eq!(bench.poll_tcp(&mut tcp).len(), 3);
+    let syn = tcp_segment(40_000, PORT, b"");
+    let syn = ipv6_frame(OUR_MAC, (peer_v6(), our_v6()), 6, 64, &syn);
+    bench.interface.device_mut().inject(&syn);
+    assert_eq!(bench.poll_tcp(&mut tcp).len(), 1);
+
+    bench.interface.stack.v4.config = None;
+    bench.now_ms += 500; // the answers are due again
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(tcp.server().counters().given_up, 3);
+    assert_eq!(sent.len(), 1, "the other address still works");
+    assert_eq!(ether_type(&sent[0]), ETHERTYPE_IPV6);
+    bench.now_ms += 60_000;
+    assert!(bench.poll_tcp(&mut tcp).is_empty());
+    assert_eq!(tcp.server().counters().timed_out, 1, "the other one");
+}
+
+#[test]
+fn time_limits_hold_while_the_link_is_down() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let mut tcp = http();
+    let syn = ipv4_frame(PEER_IP, OUR_IP, PROTOCOL_TCP, &syn_v4(PEER_IP, 40_000));
+    bench.interface.device_mut().inject(&syn);
+    assert_eq!(bench.poll_tcp(&mut tcp).len(), 1);
+    bench.interface.device_mut().set_link(false);
+    for _ in 0..60 {
+        bench.now_ms += 100;
+        assert!(bench.poll_tcp(&mut tcp).is_empty());
+    }
+    assert_eq!(tcp.server().counters().timed_out, 1);
+}
+
+/// The router's link-layer address is not learned from a packet that came
+/// through it. So it is asked for, and TCP repeats the answer that was lost.
+#[test]
+fn a_client_behind_the_router_is_answered() {
+    let mut bench = Bench::ready();
+    bench.interface.listen(PORT).unwrap();
+    let mut tcp = http();
+    let syn = ipv4_frame(FAR_IP, OUR_IP, PROTOCOL_TCP, &syn_v4(FAR_IP, 40_000));
+    bench.interface.device_mut().inject(&syn);
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(sent.len(), 1);
+    let question = ArpPacket::parse(&sent[0][14..]).unwrap();
+    assert_eq!(question.target_ip, *ROUTER_IP.as_bytes());
+    let answer = arp::create_reply(PEER_MAC, *ROUTER_IP.as_bytes(), OUR_MAC, *OUR_IP.as_bytes());
+    let answer = frame(OUR_MAC, PEER_MAC, ETHERTYPE_ARP, &answer.serialize());
+    bench.interface.device_mut().inject(&answer);
+    assert!(bench.poll_tcp(&mut tcp).is_empty());
+    bench.now_ms += 500;
+    let sent = bench.poll_tcp(&mut tcp);
+    assert_eq!(tcp_flags(&sent[0]), SYN_ACK);
+    assert_eq!(&sent[0][0..6], PEER_MAC.as_bytes());
+}
+
+/// Work per poll is bounded even if every segment finds the way closed.
+#[test]
+fn a_server_that_always_has_something_to_send_cannot_hold_the_poll() {
+    struct Chatterbox(usize, Outgoing);
+    impl PortServer for Chatterbox {
+        fn on_segment(
+            &mut self,
+            _: u64,
+            _: IpAddress,
+            _: IpAddress,
+            _: &[u8],
+        ) -> Result<(), NetError> {
+            Ok(())
+        }
+        fn run(&mut self, _: u64) {}
+        fn poll_transmit(&mut self, _: u64, _: &mut [u8]) -> Result<Option<Outgoing>, NetError> {
+            self.0 += 1;
+            Ok(Some(self.1))
+        }
+        fn give_up(&mut self, _: IpAddress, _: IpAddress) {}
+    }
+    let mut bench = Bench::ready();
+    for (source, destination) in [(OUR_IP, PEER_IP), (ROUTER_IP, PEER_IP)] {
+        let outgoing = Outgoing {
+            source: IpAddress::V4(source),
+            destination: IpAddress::V4(destination),
+            len: 20,
+        };
+        let mut tcp = PortService::new(Chatterbox(0, outgoing));
+        bench.poll_tcp(&mut tcp);
+        assert_eq!(tcp.server().0, TX_QUEUE_LEN);
+    }
 }
 
 // --- DHCP -------------------------------------------------------------------

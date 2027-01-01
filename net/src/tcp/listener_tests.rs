@@ -545,6 +545,24 @@ fn abort_tells_the_peer_once() {
     }
 }
 
+#[test]
+fn giving_up_is_silent_and_frees_the_slot_in_every_state() {
+    let (ours, peers) = (server_end().address, client_end(0).address);
+    for state in STATES {
+        let (mut listener, _, id) = bring_to(state);
+        for (local, remote) in [(ours, ours), (peers, peers), (peers, ours)] {
+            listener.give_up(local, remote);
+        }
+        assert_eq!(listener.counters().given_up, 0, "{state:?}: another pair");
+        listener.give_up(ours, peers);
+        listener.give_up(ours, peers);
+        assert_eq!(listener.counters().given_up, 1, "{state:?}");
+        assert!(id.is_none_or(|id| listener.connection(id).is_none()));
+        assert!(sent_by(&mut listener, 10_000).is_empty(), "{state:?}");
+        assert!(slot_is_free(&mut listener), "{state:?}");
+    }
+}
+
 fn our_fin_in_flight(state: TcpState) -> u32 {
     u32::from(matches!(
         state,

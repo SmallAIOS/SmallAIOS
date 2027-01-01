@@ -21,12 +21,15 @@
 //! Use: poll until [`Progress::NeedsBusMaster`], switch bus mastering on,
 //! call [`Rtl8168::bus_mastering_is_on`], and go on polling. After each poll
 //! take frames with [`Rtl8168::receive`] and send with [`Rtl8168::send`].
+//! Once it is running, the driver can go into a `netif::Interface` instead: it
+//! is a [`NetworkDevice`](crate::NetworkDevice).
 //!
 //! Not finished: the start-up settings of the chip on the board (task 3.7).
 //! Until they are in, [`Rtl8168::new`] refuses every chip.
 
 use core::fmt;
 
+mod device;
 pub mod memory;
 #[cfg(not(any(target_os = "none", target_os = "uefi")))]
 pub mod model;

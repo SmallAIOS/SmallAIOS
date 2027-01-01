@@ -18,6 +18,7 @@
 //! | `lease` | drives the DHCP client |
 //! | `filter` | default drop, and the short list of what is let in |
 //! | `tcp_port` | the hand-off of TCP segments in both directions |
+//! | `serve` | puts a TCP listener or the HTTP server behind that hand-off |
 //! | `file` | parser of the network file |
 //! | `show` | addresses for the log, shortened |
 //! | `loopback` | a device without hardware, for tests and fuzzing |
@@ -33,6 +34,7 @@ mod lease;
 mod limit;
 mod loopback;
 mod queue;
+mod serve;
 mod show;
 mod tcp_port;
 mod v4;
@@ -45,15 +47,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ethernet::{EthernetFrame, MacAddress, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6};
-use crate::ipv4::Ipv4Addr;
 use crate::ipv6::Ipv6Addr;
 use crate::{NetError, NetworkDevice};
 
+pub use crate::tcp::IpAddress;
 pub use counters::{Counters, DropReason};
 pub use file::{parse_network_file, FileError, FileProblem, NetworkFile, MAX_FILE_LEN};
 pub use filter::MAX_LISTEN_PORTS;
 pub use loopback::LoopbackDevice;
 pub use queue::TX_QUEUE_LEN;
+pub use serve::{PortServer, PortService};
 pub use show::ShownAddr;
 pub use tcp_port::{
     NoTcp, SegmentSink, SendError, TcpSegment, TcpService, MAX_SEGMENT_V4, MAX_SEGMENT_V6,
@@ -78,6 +81,9 @@ const ECHO_BURST: u32 = 32;
 const NEIGHBOUR_PER_SEC: u32 = 100;
 const NEIGHBOUR_BURST: u32 = 32;
 
+// A frame longer than we accept must not be cut to one that we do.
+const _: () = assert!(crate::MAX_DEVICE_FRAME > EthernetFrame::MAX_FRAME_LEN);
+
 /// How long a learned link-layer address is used without being confirmed.
 const NEIGHBOUR_TTL_MS: u64 = 300_000;
 /// Pause between two questions for the same neighbour, and how long an answer
@@ -86,15 +92,6 @@ const RESOLVE_PAUSE_MS: u64 = 1_000;
 const RESOLVE_VALID_MS: u64 = 3_000;
 /// Neighbours being asked for at the same time.
 const MAX_RESOLVING: usize = 4;
-
-/// An address of either IP version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpAddr {
-    /// IPv4.
-    V4(Ipv4Addr),
-    /// IPv6.
-    V6(Ipv6Addr),
-}
 
 /// Where the IPv4 address comes from. There is no built-in address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,8 +177,8 @@ impl<D: NetworkDevice> Interface<D> {
         let stack = Stack::new(mac, ipv4, seed)?;
         Ok(Interface {
             device,
-            // One byte more than we accept, so that a longer frame shows.
-            rx: vec![0; EthernetFrame::MAX_FRAME_LEN + 1],
+            // Longer than what we accept, so that a longer frame shows.
+            rx: vec![0; crate::MAX_DEVICE_FRAME],
             stack,
         })
     }
@@ -195,12 +192,14 @@ impl<D: NetworkDevice> Interface<D> {
         self.stack.filter.listen(port)
     }
 
-    /// Do all work that is due, within the fixed limits, and return.
+    /// Do all work that is due, within the fixed limits, and return. Calls the
+    /// device's [`NetworkDevice::upkeep`] first.
     ///
     /// `now_ms` is a clock that does not run backwards; if it does, the last
     /// value is used. Returns how many frames were received, so a caller can
     /// tell whether more may be waiting (`== RX_BUDGET`).
     pub fn poll(&mut self, now_ms: u64, tcp: &mut dyn TcpService) -> usize {
+        self.device.upkeep();
         let stack = &mut self.stack;
         stack.now_ms = stack.now_ms.max(now_ms);
         stack.set_link(self.device.link_status().is_some());
@@ -310,7 +309,7 @@ impl Events {
 /// A question for a neighbour's link-layer address that is under way.
 #[derive(Clone, Copy)]
 struct Resolving {
-    target: IpAddr,
+    target: IpAddress,
     asked_ms: u64,
 }
 
@@ -426,10 +425,10 @@ impl Stack {
 
     /// Link-layer address of a neighbour. When it is not known, asks for it,
     /// at most once a second, and returns `None`: the caller tries again later.
-    fn resolve(&mut self, target: IpAddr) -> Option<MacAddress> {
+    fn resolve(&mut self, target: IpAddress) -> Option<MacAddress> {
         let (mac, learned_ms) = match target {
-            IpAddr::V4(ip) => self.v4.neighbour(ip),
-            IpAddr::V6(ip) => self.v6.neighbour(ip),
+            IpAddress::V4(ip) => self.v4.neighbour(ip),
+            IpAddress::V6(ip) => self.v6.neighbour(ip),
         }
         .unwrap_or((MacAddress::BROADCAST, 0));
         if mac.is_unicast() && self.now_ms.saturating_sub(learned_ms) < NEIGHBOUR_TTL_MS {
@@ -457,14 +456,14 @@ impl Stack {
             asked_ms: now,
         });
         match target {
-            IpAddr::V4(ip) => self.send_arp_request(ip),
-            IpAddr::V6(ip) => self.send_neighbour_solicitation(ip),
+            IpAddress::V4(ip) => self.send_arp_request(ip),
+            IpAddress::V6(ip) => self.send_neighbour_solicitation(ip),
         }
         None
     }
 
     /// Whether we asked for `target` a moment ago. Forgets the question.
-    fn was_resolving(&mut self, target: IpAddr) -> bool {
+    fn was_resolving(&mut self, target: IpAddress) -> bool {
         self.resolving
             .iter_mut()
             .find(|slot| slot.is_some_and(|r| r.target == target))

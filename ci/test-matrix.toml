@@ -30,8 +30,9 @@ schema = 1
 name = "default"
 crates = ["smallaios-kernel", "smallaios-security", "smallaios-compute", "smallaios-sched-types", "smallaios-onnx-rt", "smallaios-ipc", "smallaios-net", "smallaios-posix", "smallaios-container", "smallaios-bus", "smallaios-peripheral", "smallaios-usb", "smallaios-sdr", "smallaios-bench", "smallaios-auth", "smallaios-mgmt", "smallaios-fs", "xtask"]
 features = ["smallaios-net/tegra-net", "smallaios-peripheral/full-peripheral"]
-# 7392 observed 2026-12-31
-min_tests = 7350
+# 7392 observed 2026-12-31; 7599 on 2027-01-01 (network interface layer, TCP
+# with data, HTTP server, RTL8168 driver against the model of its chip)
+min_tests = 7560
 
 [[group]]
 # The replay of the official cryptographic vectors, which "default" also runs.
@@ -83,8 +84,8 @@ min_tests = 150
 name = "net-http2"
 crates = ["smallaios-net"]
 features = ["smallaios-net/http2"]
-# 533 observed 2026-12-20
-min_tests = 460
+# 533 observed 2026-12-20; 655 on 2027-01-01
+min_tests = 610
 
 [[group]]
 # smallaios-container appears here a second time (also in "default")
