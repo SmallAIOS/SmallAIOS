@@ -3,8 +3,9 @@
 ## Purpose
 Defines the network stack: IPv4, IPv6, TCP, UDP, a packet filter and network
 drivers. The `net` crate implements packet formats, address tables, filter
-rules and a basic TCP state machine; congestion control and the drivers' data
-paths are not implemented.
+rules and a small TCP that carries data. Parts of the requirements below are not
+implemented, among them congestion control and SACK; `docs/tcp.md` lists what
+TCP has, what it leaves out and why.
 
 ## Requirements
 ### Requirement: IPv4 Networking

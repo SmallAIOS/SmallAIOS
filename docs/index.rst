@@ -68,6 +68,8 @@ Quick Links
    :hidden:
 
    api-reference
+   rtl8168-driver
+   tcp
    requirements
    traceability
    misra-rust-policy

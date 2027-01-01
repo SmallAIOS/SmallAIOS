@@ -20,7 +20,8 @@
 //! Left out on purpose: congestion control (the fixed buffers are the only
 //! limit on data in flight), selective acknowledgement, window scaling, round
 //! trip measurement (the first resend comes after a fixed time), fast
-//! retransmit, timestamps, urgent data and simultaneous open.
+//! retransmit, timestamps, urgent data and simultaneous open. `docs/tcp.md`
+//! gives the reason for each and what it costs.
 //!
 //! Different from the RFCs on purpose: most time limits are shorter, because a
 //! few slots have to serve everyone. An unfinished opening, a closed window
