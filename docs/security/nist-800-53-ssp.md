@@ -101,7 +101,7 @@ enforced in the kernel syscalls only; the container does not use it.
 |---------|-------|--------|---------------------|----------|
 | AU-2 | Event Logging | Partial | Feature `audit-export`: container start and stop, HTTP requests, console sessions and commands. The wider event taxonomy is library only. The default build writes no audit log | `mgmt/src/audit/`, `container/src/audit_export_runtime/events.rs`, `security/src/audit/taxonomy.rs` |
 | AU-3 | Content of Audit Records | Partial | The records of feature `audit-export` are written. The format with task and capability IDs is library only | `mgmt/src/audit/`, `security/src/audit/entry.rs` |
-| AU-6 | Audit Record Review, Analysis, and Reporting | Partial | Feature `audit-export`: export to an immudb server. The Zenoh export and the security metrics are library only; `/metrics` returns fixed values | `container/src/audit_export_runtime/`, `container/src/handlers.rs` (`handle_metrics`), `security/src/audit/ipc_export.rs` |
+| AU-6 | Audit Record Review, Analysis, and Reporting | Partial | Feature `audit-export`: export to an immudb server. The Zenoh export and the security metrics are library only; `/metrics` reports only the number of loaded models and of inference requests | `container/src/audit_export_runtime/`, `container/src/handlers.rs` (`handle_metrics`), `security/src/audit/ipc_export.rs` |
 | AU-8 | Time Stamps | Partial | Records of feature `audit-export` carry the time of the host clock. The nanosecond monotonic format is library only | `mgmt/src/audit/`, `security/src/audit/entry.rs` |
 | AU-9 | Protection of Audit Information | Partial | Feature `audit-export`: SHA-3-256 hash chain, and verified writes to immudb. No record is signed | `mgmt/src/audit/chain.rs`, `audit-export/src/immudb/`, `security/src/audit/batch_signing.rs` |
 | AU-10 | Non-repudiation | Planned | No signer exists. Signed checkpoints are off by default, and the setting that asks for them is refused. Audit batches cannot be marked as signed | `security/src/audit/batch_signing.rs`, `mgmt/src/audit/checkpoint.rs` (`NoopSigner`) |
@@ -111,7 +111,7 @@ enforced in the kernel syscalls only; the container does not use it.
 
 | Control | Title | Status | SmallAIOS Mechanism | Evidence |
 |---------|-------|--------|---------------------|----------|
-| CA-2 | Control Assessments | Partial | Unit tests block a merge. The TLA+ job runs TLC, but with `continue-on-error`, so a failure does not block. The Lean 4 proofs are not run in CI. No independent assessment | `.github/workflows/ci.yml`, `formal/` |
+| CA-2 | Control Assessments | Partial | Unit tests block a merge. The TLA+ job runs TLC and is a required check. It was repaired on 2026-12-31 so that a failed or unfinished model fails it; that has been seen on a PC, not yet in a CI run. Five of the seven SPIN models fail and are listed in `formal/known-failures.toml`. The Lean 4 proofs are not run in CI. No independent assessment | `.github/workflows/ci.yml`, `formal/` |
 | CA-7 | Continuous Monitoring | Library only | Trackers for denial rate, memory failures and latency exist. No program feeds them | `security/src/monitoring/` |
 | CA-8 | Penetration Testing | Planned | Security test categories defined: capability bypass, crypto validation, timing side-channel, resource exhaustion | `security/src/compliance/test_categories.rs` |
 

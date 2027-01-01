@@ -54,7 +54,7 @@ split again
   :Exception vectors, heap;
   :GICv3 and\n1000 Hz timer tick;
   :Idle loop with a\nheartbeat every second;
-  #E5E8E8:Longest run on the board:\njust under six minutes.\nStill uses UEFI's page tables.\nStays inside UEFI if the\nserial mailbox does not work;
+  #E5E8E8:Longest run on the board:\n64 minutes, with someone beside it.\nStill uses UEFI's page tables.\nStays inside UEFI if the\nserial mailbox does not work;
   kill
 end split
 
@@ -65,7 +65,7 @@ legend bottom
   |<#E5E8E8> gray | remark |
   **Planned for bare metal, called by no kernel today:** scheduler, capabilities, verified boot, network,
   IPC, file systems, device drivers, and inference beyond the Jetson Nano demo.
-  The next steps on the Orin are in **orin-path.puml** (in progress, not merged).
+  Fan control, the boot screen and Granite on the CPU are in **orin-path.puml**, with the GPU steps that are not merged.
 endlegend
 
 @enduml

@@ -31,8 +31,9 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | RISC-V kernel in QEMU | works | Boots, prints the memory map and halts; no inference |
 | x86-64 kernel | builds in CI | No recorded boot. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts |
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
-| Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI and runs a 1000 Hz timer tick on the board; the longest run was just under six minutes. No fan control, so do not leave it alone; no inference |
-| Granite and the GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #290 to #301): fan control, Granite on the CPU, a GPU driver of our own |
+| Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI, runs the fan at full speed, watches the temperature, shows a boot screen and runs a 1000 Hz timer tick on the board; the longest run was 64 minutes, with someone beside it. Nothing recovers a kernel that hangs, so do not leave it alone |
+| IBM Granite on the bare Jetson Orin NX, on the CPU | works, own build only | Kernel feature `llm`: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
+| The GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #297 to #301): a GPU driver of our own |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
@@ -103,7 +104,7 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-mgmt` | Typed configuration and audit ring | works in part: used by audit export |
 | `smallaios-audit-export` | Client that sends the audit log to an immudb server | works, optional |
 | `smallaios-tls-client` | TLS 1.3 client over TCP | works, optional |
-| `smallaios-container` | HTTP server, model loading, health checks | works; `/metrics` returns fixed values |
+| `smallaios-container` | HTTP server, model loading, health checks | works; `/metrics` counts loaded models and inference requests, nothing else |
 | `smallaios-bus` | CAN, ARINC 429/664, MIL-STD-1553, SpaceWire, CCSDS, DDS, FPGA | library only: the container can start a CAN bridge, but only with a simulated controller |
 | `smallaios-peripheral` | I2C, SPI, GPIO, UART, CSI camera, I2S audio | library only |
 | `smallaios-usb` | xHCI host controller, descriptors, gadget framework | library only |
@@ -170,7 +171,7 @@ docker compose --profile jetson up --build         # Jetson Orin (full JetPack b
 | Surface | Build / run | Hardware | Status |
 |---------|-------------|----------|--------|
 | QEMU ARM64 | `just run-arm` | Any host with QEMU | Works: runs a timer tick; no inference |
-| QEMU RISC-V | The command under [Quick Start](#quick-start). `just run-riscv` fails today: it connects the terminal twice | Any host with QEMU | Works: boots and halts; no inference |
+| QEMU RISC-V | `just run-riscv`, or the command under [Quick Start](#quick-start) | Any host with QEMU | Works: boots and halts; no inference |
 | QEMU x86-64 | `just run-x86` | Any host with QEMU | Builds; no recorded boot (see [What runs today](#what-runs-today)) |
 | Jetson Orin under KVM (smoke test) | `just run-jetson-kvm SSH_HOST=user@orin` | Jetson Orin (any carrier) on JetPack 6 / L4T R36.4+ | Phase 1 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) |
 | Jetson Orin bare metal (UEFI USB) | `just build-jetson-usb-image` then `dd` | Jetson Orin via USB stick | Phase 2 of [`unikernel-orin-bringup-v1`](openspec/changes/unikernel-orin-bringup-v1/) — leaves UEFI, drops from EL2 to EL1 and runs a 1000 Hz tick on real hardware; a run of ten minutes or more is still to do |
@@ -186,7 +187,7 @@ The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on ev
 - Format check (`cargo fmt`) and Clippy lint
 - Unit tests: the default group (at least <!--count:test-floor-->7,200<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
-- QEMU boot test for AArch64. A RISC-V job exists, but in the run of 2026-12-28 QEMU did not start and the job still passed
+- QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed on a PC, not yet in a CI run
 - TLA+ and SPIN models
 - Code coverage (Codecov) and static analysis (SonarCloud)
 
@@ -198,18 +199,21 @@ See [docs/code-quality.md](docs/code-quality.md) for how to handle a CodeQL aler
 ## Formal Verification
 
 <!--count:tla-models-->24<!--/count--> TLA+ models of protocols and algorithms are checked in CI. A model checker tries every state of a
-**small model**; it does not check the Rust code. In the run of 2026-12-25 on `develop` all of them passed. The job
-reports success even if a model fails, so read its log.
+**small model**; it does not check the Rust code. In the run of 2026-12-31 on `develop` (`e938b9b`) all of them passed. A model
+that fails or reaches its time limit fails the job. No model is checked for deadlocks: TLC runs with that check switched off.
 
-- **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate, BpmpChannel
+- **Kernel**: BuddyAllocator, Scheduler, SecurityGate, PolicyUpdate
 - **Bus protocols**: CanArbitration, Arinc429Scheduler, AfdxVirtualLink, Mil1553Protocol, SpaceWireLink, DdsReliableDelivery, DdsDiscovery
 - **Networking**: QuicFlowControl, QuicMigration
 - **Peripherals**: I2CArbitration, SPIProtocol, GPIOInterrupt, UARTFlowControl, CSIFrameBuffer, I2SRingBuffer, USBEnumeration, XhciTransferRing, IQRingBuffer
 - **Audit export**: AuditExport
+- **Jetson Orin**: BpmpChannel
 
-<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. In the log of the same run, two
-finished without an error (`TcpStateMachine`, `ipc_pubsub`). In three the checker found an error and the job still printed
-"OK" (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`). `PubSubRouting` ran out of memory and `lockout` gave no result.
+<!--count:spin-models-->7<!--/count--> SPIN models also run in CI, but **most of them do not pass today**. Two are verified (`TcpStateMachine`,
+`ipc_pubsub`). In three the checker finds an error (`InferencePipeline`, `quic_handshake`, `scheduler_fairness`),
+`PubSubRouting` runs out of memory and `lockout` does not run. [formal/known-failures.toml](formal/known-failures.toml)
+names these five with the reason. The job fails when the result of any model differs from that list (Spin 6.5.4 on a PC,
+2026-12-31).
 
 The Lean 4 proofs in `formal/lean4/` are experimental; CI does not check them.
 

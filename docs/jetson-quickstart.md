@@ -138,8 +138,34 @@ and falling back to CPU, the most common causes are:
   `runtime: nvidia`; verify the override didn't get clobbered.
 - `nvidia-container-toolkit` isn't installed. Fix:
   `sudo apt install nvidia-container-toolkit && sudo systemctl restart docker`.
-- The Jetson is running in low-power mode and `nvgpu` isn't loaded. Fix:
-  `sudo nvpmodel -m 0 && sudo jetson_clocks` (production-mode clocks).
+- The `nvgpu` driver isn't loaded. Check with `lsmod | grep nvgpu`.
+  Earlier versions of this page named a low-power mode as the cause and
+  advised `sudo nvpmodel -m 0 && sudo jetson_clocks`. We have no record
+  that a power mode ever was the cause. **Do not run that command without
+  looking first**, see the warning below.
+
+> **Warning: power mode 0 can be MAXN SUPER.** The number of a power mode
+> depends on the module and on the flash. NVIDIA's announcement of
+> JetPack 6.2 gives `sudo nvpmodel -m 0` as the command for MAXN SUPER on
+> Orin NX modules. Seeed's flashing guide for the reComputer J4012 (Orin NX
+> on the J401 carrier) says "do not enable MAXN SUPER mode" for Orin NX
+> modules, because the carrier's cooling is not enough and forcing the mode
+> "may result in permanent damage to the module".
+>
+> Before any `nvpmodel -m <number>` or `jetson_clocks`:
+>
+> ```bash
+> sudo nvpmodel -q                         # the mode that is set now, by name
+> grep 'POWER_MODEL ID' /etc/nvpmodel.conf # every mode of this board, number and name
+> ```
+>
+> Choose a mode by its name, and one that your carrier board's maker allows.
+> `jetson_clocks` holds the highest rates of the mode that is set, so the
+> same check comes first. On a reComputer J4012 stay at or below the 25 W
+> mode and do not run `jetson_clocks`. Sources, both read on 2026-12-31:
+> [NVIDIA's announcement, in the copy of the Edge AI and Vision Alliance](https://www.edge-ai-vision.com/2025/01/nvidia-jetpack-6-2-brings-super-mode-to-nvidia-jetson-orin-nano-and-jetson-orin-nx-modules/),
+> and [Seeed's "Flash JetPack OS to reComputer J4012"](https://wiki.seeedstudio.com/reComputer_J4012_Flash_Jetpack/).
+> The entry for this board is in `bench/configs/HARDWARE-SETUP.md`.
 
 ### Image is huge
 

@@ -58,8 +58,11 @@ if command -v cargo >/dev/null 2>&1; then
     # 4. Known vulnerability check
     if command -v cargo-audit >/dev/null 2>&1; then
         echo "[4/7] cargo-audit (CVE check)"
+        # A failure is not always a vulnerability: cargo-audit 0.21.2 stops
+        # before it looks at anything, because it cannot read advisories
+        # with a CVSS 4.0 score.
         if ! cargo audit --quiet 2>/dev/null; then
-            echo "WARNING: Known vulnerabilities in dependencies. Run 'cargo audit' for details."
+            echo "WARNING: cargo-audit reported a problem or could not run. Run 'cargo audit' to see which."
         fi
     else
         echo "[4/7] cargo-audit (skipped — not installed)"

@@ -26,6 +26,8 @@
 //! the Linux v6.12 header `bpmp-abi.h`, the reset sequence from the comments
 //! in Linux's `ivc.c` and from NVIDIA's BSD-licensed `BpmpIpc.c`.
 
+#[cfg(feature = "orin-gpu")]
+use super::gpu;
 use super::{
     clk_command, ping_reply, CLK_ENABLE, CLK_GET_RATE, CLK_PWM3, CLK_PWM3_HZ, CLK_SET_RATE,
     CLK_TACH0, CLK_TACH0_HZ, MRQ_CLK, MRQ_PING, MRQ_RESET, MRQ_THERMAL, RESET_MODULE, RESET_PWM3,
@@ -81,12 +83,27 @@ pub enum Request {
     ResetModule(u32),
     /// Temperature of a zone in thousandths of a degree Celsius.
     Temperature(u32),
+    /// Bring a power domain into a state.
+    #[cfg(feature = "orin-gpu")]
+    SetPower(u32, u32),
+    /// The state a power domain was last brought into. Not proof of power.
+    #[cfg(feature = "orin-gpu")]
+    PowerState(u32),
+    /// The rate a clock would get if asked for this one. Changes nothing.
+    #[cfg(feature = "orin-gpu")]
+    RoundClockRate(u32, u64),
+    #[cfg(feature = "orin-gpu")]
+    ClockIsEnabled(u32),
 }
 
 impl Request {
     /// Whether this kernel may send it. A clock or reset number that is not
     /// ours could stop something the board depends on.
     pub const fn is_permitted(&self) -> bool {
+        #[cfg(feature = "orin-gpu")]
+        if self.is_for_gpu() {
+            return true;
+        }
         match *self {
             Self::Ping(_) => true,
             Self::ClockEnable(clock) | Self::ClockRate(clock) => {
@@ -100,6 +117,26 @@ impl Request {
             }
             Self::ResetModule(reset) => matches!(reset, RESET_PWM3 | RESET_TACH0),
             Self::Temperature(zone) => zone == ZONE_TJ_MAX,
+            #[cfg(feature = "orin-gpu")]
+            _ => false,
+        }
+    }
+
+    /// Whether this is one of the GPU's permitted requests. Its power and its
+    /// clocks can be switched on, never off, and its reset is not among them.
+    #[cfg(feature = "orin-gpu")]
+    pub const fn is_for_gpu(&self) -> bool {
+        match *self {
+            Self::SetPower(domain, state) => {
+                domain == gpu::PG_DOMAIN_GPU && state == gpu::PG_STATE_ON
+            }
+            Self::PowerState(domain) => domain == gpu::PG_DOMAIN_GPU,
+            Self::ClockEnable(clock) => gpu::may_enable(clock),
+            Self::ClockRate(clock) | Self::ClockIsEnabled(clock) => gpu::may_look_at(clock),
+            Self::RoundClockRate(clock, rate) | Self::SetClockRate(clock, rate) => {
+                gpu::may_set(clock, rate)
+            }
+            Self::Ping(_) | Self::ResetModule(_) | Self::Temperature(_) => false,
         }
     }
 
@@ -122,6 +159,30 @@ impl Request {
             ),
             Self::ResetModule(reset) => (MRQ_RESET, [RESET_MODULE, reset, 0, 0], 2),
             Self::Temperature(zone) => (MRQ_THERMAL, [THERMAL_GET_TEMP, zone, 0, 0], 2),
+            #[cfg(feature = "orin-gpu")]
+            Self::SetPower(domain, state) => {
+                (gpu::MRQ_PG, [gpu::PG_SET_STATE, domain, state, 0], 3)
+            }
+            // The third word is unused.
+            #[cfg(feature = "orin-gpu")]
+            Self::PowerState(domain) => (gpu::MRQ_PG, [gpu::PG_GET_STATE, domain, 0, 0], 3),
+            #[cfg(feature = "orin-gpu")]
+            Self::RoundClockRate(clock, rate) => (
+                MRQ_CLK,
+                [
+                    clk_command(gpu::CLK_ROUND_RATE, clock),
+                    0,
+                    rate as u32,
+                    (rate >> 32) as u32,
+                ],
+                4,
+            ),
+            #[cfg(feature = "orin-gpu")]
+            Self::ClockIsEnabled(clock) => (
+                MRQ_CLK,
+                [clk_command(gpu::CLK_IS_ENABLED, clock), 0, 0, 0],
+                1,
+            ),
         }
     }
 }
@@ -199,6 +260,16 @@ impl<C: Channel> Client<C> {
             return Err(Error::BadReply);
         }
         Ok((high as u64) << 32 | low as u64)
+    }
+
+    /// Pass on a request for the GPU, and nothing else. For the owner of the
+    /// client to lend it out, one request at a time.
+    #[cfg(feature = "orin-gpu")]
+    pub fn request_for_gpu(&mut self, request: Request) -> Result<[u32; 2], Error> {
+        if !request.is_for_gpu() {
+            return Err(Error::NotPermitted);
+        }
+        self.request(request)
     }
 
     /// Temperature of a zone in thousandths of a degree Celsius.
@@ -459,6 +530,18 @@ pub(crate) mod tests {
                 (22, 1, 152) => data = [self.tach_rate as u32, (self.tach_rate >> 32) as u32],
                 (22, 2, 152) => assert_eq!((b, c, d), (0, 1_010_526, 0)),
                 (27, 0, 1) => data[0] = self.temperature as u32,
+                (66, 0, 1) => assert_eq!((b, c), (35, 1)),
+                (66, 0, 2) => {
+                    assert_eq!((b, c), (35, 0));
+                    data[0] = 1;
+                }
+                (22, 7, 304 | 41 | 236 | 40) => {}
+                (22, 6, 304 | 41 | 236 | 40 | 31) => data[0] = 1,
+                (22, 1, 304 | 41 | 236 | 40 | 31) => data = [204_000_000, 0],
+                (22, 2 | 3, 41 | 236) => {
+                    assert_eq!((b, d), (0, 0));
+                    data[0] = c;
+                }
                 _ => error = -22,
             }
             if let Mood::Refuses(e) = self.mood {
@@ -744,5 +827,143 @@ pub(crate) mod tests {
             assert_eq!(c.request(request), Err(Error::NotPermitted), "{request:?}");
         }
         assert_eq!(c.sim().writes, 0);
+    }
+
+    /// Byte layouts written out by hand from the interface description.
+    #[cfg(feature = "orin-gpu")]
+    #[test]
+    fn gpu_messages_have_the_documented_layout() {
+        // 306,000,000 = 0x123D3080: 18 * 2^24 + 61 * 2^16 + 48 * 2^8 + 128
+        let rate = [0, 0, 0, 0, 0x80, 0x30, 0x3D, 0x12, 0, 0, 0, 0];
+        let with_rate = |head: [u8; 4]| [&head[..], &rate[..]].concat();
+        let cases: [(Request, u32, Vec<u8>); 13] = [
+            (
+                Request::SetPower(35, 1),
+                66,
+                vec![1, 0, 0, 0, 35, 0, 0, 0, 1, 0, 0, 0],
+            ),
+            (
+                Request::PowerState(35),
+                66,
+                vec![2, 0, 0, 0, 35, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (Request::ClockEnable(304), 22, vec![0x30, 1, 0, 7]),
+            (Request::ClockEnable(41), 22, vec![41, 0, 0, 7]),
+            (Request::ClockEnable(236), 22, vec![236, 0, 0, 7]),
+            (Request::ClockEnable(40), 22, vec![40, 0, 0, 7]),
+            (Request::ClockIsEnabled(304), 22, vec![0x30, 1, 0, 6]),
+            (Request::ClockIsEnabled(31), 22, vec![31, 0, 0, 6]),
+            (Request::ClockRate(31), 22, vec![31, 0, 0, 1]),
+            (Request::ClockRate(304), 22, vec![0x30, 1, 0, 1]),
+            (
+                Request::RoundClockRate(41, 306_000_000),
+                22,
+                with_rate([41, 0, 0, 3]),
+            ),
+            (
+                Request::SetClockRate(41, 306_000_000),
+                22,
+                with_rate([41, 0, 0, 2]),
+            ),
+            (
+                Request::SetClockRate(236, 306_000_000),
+                22,
+                with_rate([236, 0, 0, 2]),
+            ),
+        ];
+        let mut c = client(Sim::new());
+        for (request, number, bytes) in cases {
+            let (n, words, len) = request.encode();
+            let encoded: Vec<u8> = words[..len].iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!((n, &encoded), (number, &bytes), "{request:?}");
+            assert!(request.is_for_gpu() && request.is_permitted());
+            // The same words arrive at the other end.
+            assert!(c.request_for_gpu(request).is_ok(), "{request:?}");
+            let arrived = *c.sim().log.last().unwrap();
+            assert_eq!(arrived[0], number);
+            for (i, word) in bytes.chunks(4).enumerate() {
+                assert_eq!(arrived[2 + i].to_le_bytes(), word);
+            }
+        }
+    }
+
+    #[cfg(feature = "orin-gpu")]
+    #[test]
+    fn nothing_switches_the_gpu_off_or_makes_it_fast() {
+        let mut c = client(Sim::new());
+        for request in [
+            Request::SetPower(35, 0),
+            Request::SetPower(35, 2),
+            Request::SetPower(35, u32::MAX),
+            Request::SetPower(34, 1),
+            Request::PowerState(34),
+            Request::ResetModule(19),
+            Request::ClockEnable(31),
+            // Command 8, "disable", hidden in the clock number.
+            Request::ClockEnable(41 | 8 << 24),
+            Request::ClockRate(41 | 8 << 24),
+            Request::ClockIsEnabled(42),
+            Request::SetClockRate(41, 0),
+            Request::SetClockRate(41, 408_000_001),
+            Request::SetClockRate(236, 408_000_001),
+            Request::SetClockRate(41, 918_000_000),
+            Request::SetClockRate(41, 1 << 32),
+            Request::SetClockRate(304, 306_000_000),
+            Request::SetClockRate(40, 306_000_000),
+            Request::SetClockRate(31, 204_000_000),
+            Request::RoundClockRate(41, 408_000_001),
+            Request::RoundClockRate(31, 204_000_000),
+        ] {
+            assert_eq!(c.request(request), Err(Error::NotPermitted), "{request:?}");
+            assert_eq!(c.request_for_gpu(request), Err(Error::NotPermitted));
+        }
+        // The borrower does not get at the fan and the sensor.
+        for request in [
+            Request::Ping(1),
+            Request::ResetModule(70),
+            Request::ClockEnable(107),
+            Request::SetClockRate(107, 19_200_000),
+            Request::Temperature(8),
+        ] {
+            assert!(request.is_permitted());
+            assert_eq!(c.request_for_gpu(request), Err(Error::NotPermitted));
+        }
+        assert_eq!(c.sim().writes, 0);
+        for clock in [41, 236] {
+            assert!(Request::SetClockRate(clock, 408_000_000).is_permitted());
+        }
+    }
+
+    /// Whatever number is put into a permitted request, its command is one of
+    /// these. "Clock off" is not, and has no request of its own.
+    #[cfg(feature = "orin-gpu")]
+    #[test]
+    fn permitted_commands_are_these() {
+        let mut seen = Vec::new();
+        for command in 0..=255u32 {
+            for clock in 0..512 {
+                let id = clock | command << 24;
+                for request in [
+                    Request::ClockEnable(id),
+                    Request::ClockRate(id),
+                    Request::ClockIsEnabled(id),
+                    Request::SetClockRate(id, 306_000_000),
+                    Request::RoundClockRate(id, 306_000_000),
+                ] {
+                    if request.is_for_gpu() {
+                        let (_, words, _) = request.encode();
+                        seen.push((words[0] >> 24, words[0] & 0xFF_FFFF));
+                    }
+                }
+            }
+        }
+        seen.sort();
+        let mut wanted = vec![(2, 41), (2, 236), (3, 41), (3, 236)];
+        for clock in [31, 40, 41, 236, 304] {
+            wanted.extend([(1, clock), (6, clock)]);
+        }
+        wanted.extend([40, 41, 236, 304].map(|clock| (7, clock)));
+        wanted.sort();
+        assert_eq!(seen, wanted);
     }
 }

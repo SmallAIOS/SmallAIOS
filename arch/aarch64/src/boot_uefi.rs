@@ -236,7 +236,7 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
             // handle one yet.
             unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
             unsafe { record_regions(&map) };
-            #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+            #[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
             unsafe {
                 FINAL_MAP = Some(map)
             };
@@ -413,6 +413,11 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::model::load(image_handle, system_table)
         };
         // SAFETY: as above.
+        #[cfg(all(feature = "orin-gpu", target_os = "uefi"))]
+        unsafe {
+            crate::gpu::read_limit(image_handle, system_table)
+        };
+        // SAFETY: as above.
         #[cfg(feature = "thermal-probe")]
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
@@ -520,11 +525,16 @@ pub fn heap_region() -> Option<EfiMemRegion> {
         .max_by_key(|region| region.size)
 }
 
+/// Free memory in one region that must be left for the heap, whatever else is
+/// read or set aside before leaving UEFI.
+#[cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
+pub(crate) const HEAP_AT_LEAST: u64 = 256 * 1024 * 1024;
+
 /// How much memory the heap could have if the kernel left UEFI now.
 ///
 /// # Safety
 /// As for [`get_memory_map`].
-#[cfg(all(feature = "model-files", target_os = "uefi"))]
+#[cfg(all(any(feature = "model-files", feature = "orin-gpu"), target_os = "uefi"))]
 pub(crate) unsafe fn heap_after_exit(system_table: *const SystemTable) -> u64 {
     if !unsafe { harvest_efi_memory_map(system_table) }.is_success() {
         return 0;
@@ -549,12 +559,12 @@ struct MemoryMap {
 }
 
 /// The map UEFI left behind. Nothing writes to its buffer after this is set.
-#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
 static mut FINAL_MAP: Option<MemoryMap> = None;
 
 /// All of the memory map as UEFI left it: type, first address and number of
 /// pages. Empty while UEFI is running.
-#[cfg(all(feature = "boot-screen", target_os = "uefi"))]
+#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
 pub fn final_memory_map() -> impl Iterator<Item = (u32, u64, u64)> {
     // SAFETY: set once, before anything calls this.
     let (count, step) = match unsafe { FINAL_MAP } {

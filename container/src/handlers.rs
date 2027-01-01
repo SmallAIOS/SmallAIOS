@@ -14,6 +14,7 @@ use crate::server::{HttpRequest, HttpResponse};
 use smallaios_onnx_rt::session::{InferenceInput, Session, SessionError};
 use smallaios_onnx_rt::tensor::{DataType, Tensor, TensorShape};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// POST /v1/chat/completions — OpenAI Chat Completions.
@@ -368,16 +369,52 @@ pub fn handle_ready(manager: &ModelManager) -> HttpResponse {
     }
 }
 
-/// GET /metrics — Prometheus-format metrics (stub).
-pub fn handle_metrics() -> HttpResponse {
+/// What `/metrics` reports. Both values are counted by the running
+/// server; nothing here is a fixed number.
+#[derive(Debug)]
+pub struct ServiceMetrics {
+    models_loaded: usize,
+    inference_requests: AtomicU64,
+}
+
+impl ServiceMetrics {
+    /// `models_loaded` is the number of models that can answer a
+    /// request. It is fixed at start: models are loaded once.
+    pub fn new(models_loaded: usize) -> Self {
+        Self {
+            models_loaded,
+            inference_requests: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts one request handed to the handler of an inference endpoint.
+    pub fn count_inference_request(&self) {
+        self.inference_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Requests counted so far.
+    pub fn inference_requests(&self) -> u64 {
+        self.inference_requests.load(Ordering::Relaxed)
+    }
+}
+
+/// GET /metrics — the counted values in Prometheus text format.
+pub fn handle_metrics(metrics: &ServiceMetrics) -> HttpResponse {
     HttpResponse::text(
         200,
-        "# HELP models_loaded Number of loaded models\n\
-         # TYPE models_loaded gauge\n\
-         models_loaded 0\n\
-         # HELP inference_requests_total Total inference requests\n\
-         # TYPE inference_requests_total counter\n\
-         inference_requests_total 0\n",
+        &format!(
+            "# HELP models_loaded Models that can answer a request\n\
+             # TYPE models_loaded gauge\n\
+             models_loaded {}\n\
+             # HELP inference_requests_total Requests handed to the handlers of \
+             /v1/inference, /v1/chat/completions and /v1/messages, whatever the answer. \
+             A path is matched by its beginning. A request refused before that, \
+             as too large or malformed, is not counted\n\
+             # TYPE inference_requests_total counter\n\
+             inference_requests_total {}\n",
+            metrics.models_loaded,
+            metrics.inference_requests()
+        ),
     )
 }
 
@@ -540,14 +577,28 @@ mod tests {
 
     #[test]
     fn test_handle_metrics() {
-        let resp = handle_metrics();
+        let metrics = ServiceMetrics::new(3);
+        metrics.count_inference_request();
+        metrics.count_inference_request();
+        let resp = handle_metrics(&metrics);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "text/plain");
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("models_loaded"));
-        assert!(body.contains("inference_requests_total"));
+        assert!(body.contains("\nmodels_loaded 3\n"), "{body}");
+        assert!(body.contains("\ninference_requests_total 2\n"), "{body}");
         assert!(body.contains("# HELP"));
         assert!(body.contains("# TYPE"));
+        // Each line is a comment or a counted value.
+        let values: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(values, ["models_loaded 3", "inference_requests_total 2"]);
+    }
+
+    #[test]
+    fn test_metrics_start_at_zero() {
+        let resp = handle_metrics(&ServiceMetrics::new(0));
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("\nmodels_loaded 0\n"), "{body}");
+        assert!(body.contains("\ninference_requests_total 0\n"), "{body}");
     }
 
     // --- Chat endpoints ---

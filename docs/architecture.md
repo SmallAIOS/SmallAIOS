@@ -15,12 +15,13 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | Audit export over TLS 1.3 (feature `audit-export`, off by default and in no published image) | works | `container/src/audit_export_runtime/` |
 | AArch64 kernel under QEMU: heap, GICv3, 1000 Hz tick, then idle | works | `arch/aarch64/src/lib.rs` |
 | RISC-V kernel under QEMU: prints the memory map and halts | works | `arch/riscv64/src/lib.rs` |
-| Jetson Orin NX through UEFI: leaves UEFI, runs at EL1 with a 1000 Hz tick; longest run just under six minutes, still uses UEFI's page tables | works | `arch/aarch64/src/boot_uefi.rs`, [`jetson-orin-uefi-boot.md`](jetson-orin-uefi-boot.md) |
+| Jetson Orin NX through UEFI: leaves UEFI, runs at EL1 with a 1000 Hz tick; runs the fan and watches the temperature, shows a boot screen; longest run 64 minutes with someone beside it, still uses UEFI's page tables | works | `arch/aarch64/src/boot_uefi.rs`, [`jetson-orin-uefi-boot.md`](jetson-orin-uefi-boot.md) |
 | x86-64 kernel: written to print the memory map and halt. The entry code expects 64-bit mode, but a Multiboot2 loader starts it in 32-bit mode, and the file has no header that QEMU's `-kernel` accepts | built, no recorded boot | `arch/x86_64/src/boot.rs` |
 | Jetson Nano kernel: small demo of three operators on the CPU | built, no boot test in CI | `arch/aarch64/src/onnx_demo.rs` |
 | TCP/IP and QUIC, IPC transport, POSIX calls, file systems, bus, USB, SDR and peripheral drivers | library only | the crates below |
 | Task scheduler, capabilities, verified boot, network, IPC and storage in a bare-metal kernel | planned | no `kernel_main` calls them |
-| Granite on the bare Jetson Orin (open pull requests #290 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
+| Granite on the bare Jetson Orin NX, on the CPU (feature `llm`): one prompt, one core, answer on serial | works, own build only | `arch/aarch64/src/boot_uefi.rs`, [`benchmarks/granite-orin-bare-metal.md`](benchmarks/granite-orin-bare-metal.md) |
+| The GPU on the bare Jetson Orin (open pull requests #297 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
 
 "Library only" means: the code is built and tested, but no program does its real work with it yet. The diagrams in [`docs/architecture/`](architecture/README.md) show the same states in color.
 
@@ -85,7 +86,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 2 | `smallaios-peripheral` | I2C, SPI, GPIO, UART, CSI camera, I2S audio | library only |
 | 2 | `smallaios-bus` | CAN, ARINC 429/664, MIL-STD-1553, SpaceWire, CCSDS, DDS | library only; the container starts it with a stand-in controller |
 | 2 | `smallaios-sdr` | Software-defined radio: HackRF One, ADALM-Pluto | library only |
-| 3 | `smallaios-container` | HTTP server, model loading, chat, health checks, metrics (fixed values) | works |
+| 3 | `smallaios-container` | HTTP server, model loading, chat, health checks, metrics (loaded models and inference requests) | works |
 | 3 | `smallaios-bench` | Benchmarks | developer use |
 
 ## DSM Evidence

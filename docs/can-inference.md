@@ -8,8 +8,15 @@ avionics.
 the container is not yet connected to a real bus. It always uses an
 in-process stand-in controller, also for `mcp2515` and `axi`, and prints a
 warning for these two. It does not read the routing file: the routing table is
-empty, so no received frame starts an inference
-(`start_can_dataflow_runner` in `container/src/main.rs`).
+empty, so no CAN message reaches a model
+(`start_can_dataflow_runner` in `container/src/main.rs`). The log says so at
+start. With `SMALLAIOS_CAN_ROUTING` set it prints:
+
+```
+WARNING: SMALLAIOS_CAN_ROUTING=<path>: routing file is not read yet, no CAN message reaches a model
+```
+
+and without it `WARNING: no routing table, no CAN message reaches a model`.
 
 ## Architecture
 
@@ -72,7 +79,7 @@ Set environment variables in your container:
 |----------|-------------|---------|
 | `SMALLAIOS_BUS_BACKEND` | Set to `can` to enable | `can` |
 | `SMALLAIOS_CAN_DEVICE` | CAN controller spec | `loopback`, `mcp2515:/dev/spidev0.0`, `axi:0x40000000` |
-| `SMALLAIOS_CAN_ROUTING` | Path to routing TOML (printed, not read yet) | `/etc/smallaios/can-routes.toml` |
+| `SMALLAIOS_CAN_ROUTING` | Path to routing TOML. **Not read yet:** the container only prints a warning that names it, and no CAN message reaches a model | `/etc/smallaios/can-routes.toml` |
 
 ## Routing Table Format
 

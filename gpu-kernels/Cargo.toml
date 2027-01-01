@@ -1,0 +1,15 @@
+# SmallAIOS's own GPU kernels (OpenSpec orin-ga10b-compute-v1). For the GPU
+# only, so outside the workspace. scripts/build-gpu-kernels.py builds them.
+[package]
+name = "smallaios-gpu-kernels"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"

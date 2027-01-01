@@ -235,6 +235,13 @@ SMALLAIOS_GRANITE_DIR=$PWD/granite-4.0-350m \
   --test granite_checkpoint -- --ignored --nocapture
 ```
 
+Two of these tests let the model answer from its weights in the order of our
+GPU kernel `mv_panel`, once with a stand-in on the CPU and once with the kernel
+on this PC's NVIDIA GPU. The second needs the kernels as well
+(`python3 scripts/build_gpu_kernels.py --gpu sm_86 --out DIR`, then
+`SMALLAIOS_KERNELS=DIR/kernels-sm_86.cubin`); skip it with
+`--skip gpu_of_this_pc`.
+
 Results of the first run — same answer and logits as the reference, a
 few tokens per second on four CPU cores — are in
 `docs/benchmarks/granite-cpu-m0.md`. To chat with it, put the same

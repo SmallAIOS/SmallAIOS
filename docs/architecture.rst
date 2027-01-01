@@ -31,10 +31,11 @@ Bare-Metal Kernels
 
 .. uml:: architecture/process-view-bare-metal.puml
 
-Granite on the Bare Jetson Orin (in Progress, not Merged)
----------------------------------------------------------
+Granite on the Bare Jetson Orin
+-------------------------------
 
-The blue steps exist only in open pull requests. They are not part of ``develop``.
+The green steps are on ``develop``. The blue GPU steps exist only in open pull
+requests.
 
 .. uml:: architecture/orin-path.puml
 

@@ -445,9 +445,9 @@ mod tests {
     #[test]
     fn debug_output_hides_packet_keys() {
         let keys = PacketProtectionKeys::new(
-            &[199u8; 32],
-            &[198u8; 12],
-            &[197u8; 16],
+            &TEST_DEBUG_KEY_199,
+            &TEST_DEBUG_IV_198,
+            &TEST_DEBUG_HP_KEY_197,
             CipherSuite::Aes256Gcm,
         );
         let text = alloc::format!("{keys:?}");

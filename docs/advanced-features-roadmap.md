@@ -52,8 +52,8 @@ What we have right now, on `origin/develop`:
   banner-via-`con_out` are landed. The post-`ExitBootServices` serial
   console, long the open blocker, was resolved on 2026-12-27: the driver
   had been using the SPE's UART address instead of the CPU's mailbox.
-  The timer tick at EL1 followed on the same day (2.15). Left: a run of ten
-  minutes or more (2.16).
+  The timer tick at EL1 followed on the same day (2.15), and a run of 64
+  minutes on 2026-12-28 (2.16).
 - **Formal verification scaffolding:** CI runs <!--count:tla-models-->24<!--/count--> TLA+ models and
   <!--count:spin-models-->7<!--/count--> SPIN/Promela models, 6 Lean 4 proofs (not yet CI-gated — that's
   Phase 1 of `formal-proving-and-redteam-v1`).
@@ -185,15 +185,15 @@ progress is in each `tasks.md`. Brackets mean that work has started.
  ORIN AND LANGUAGE MODELS                  EVIDENCE AND x86
 
  [unikernel-orin-bringup-v1]               formal-proving-and-redteam-v1
-   on develop: EL1 and timer tick            Lean in CI, SMT, TLA+
-   left: a run of ten minutes                (evidence for all safety claims)
+   on develop: EL1, timer tick, fan          Lean in CI, SMT, TLA+
+   64-minute run done                        (evidence for all safety claims)
            |                               deterministic-scheduling-v1
            |                                 --> watchdog-lockstep-v1
            |
            +------------------------+      boot-root-of-trust-v1
            v                        v      (x86, TPM2)
  [orin-baremetal-llm-cpu-v1]   op-tee-bridge-v1       |
-   (in progress, not merged)   (ARM trust)            |
+   (on develop, #296)          (ARM trust)            |
            |                        |                 |
            v                        +--------+--------+
  [orin-ga10b-compute-v1]                     v
@@ -206,9 +206,9 @@ progress is in each `tasks.md`. Brackets mean that work has started.
  LANGUAGE MODEL MILESTONES
  M0 Granite in the container, CPU     shown 2026-12-20
   --> M1 llm-operator-contract-v1    (kernels, quantized weights)
-  --> M2 orin-baremetal-llm-cpu-v1   (pull request #296)
-  --> M3 orin-ga10b-compute-v1       (pull requests #297 to #301)
- The pull requests for M2 and M3 are open before M1 is merged.
+  --> M2 orin-baremetal-llm-cpu-v1   (merged, pull request #296)
+  --> M3 orin-ga10b-compute-v1       (open pull requests #297 to #301)
+ M2 is merged and M3 is open before M1 is merged.
 
  ALSO AFTER EL1 ON THE ORIN        NEEDS OTHER HARDWARE
    aarch64-mte-pac-hardening-v1      ecc-scrubbing-v1, watchdog-lockstep-v1

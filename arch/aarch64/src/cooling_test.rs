@@ -32,6 +32,7 @@
 //! | `screen-bad-write` | a write to the screen faults, 4 s after the timer started |
 //! | `llm-tiny`, `llm-slow` | with `llm`: the prompt of the tiny test model; 20 ms more before every operator |
 //! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
+//! | `gpu-…` | with `orin-gpu`: see `gpu_test.rs` |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -41,7 +42,10 @@
 
 #![cfg(all(feature = "cooling-test", target_os = "uefi"))]
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::tegra234::bpmp::{
@@ -56,15 +60,31 @@ pub fn has(flag: &str) -> bool {
     has_parts(flag, "")
 }
 
-fn has_parts(first: &str, second: &str) -> bool {
-    crate::cooling::device_tree()
-        .and_then(|fdt| fdt.by_path("/smallaios-test")?.property("flags"))
-        .is_some_and(|flags| {
-            flags.split(|&b| b == 0).any(|f| {
-                f.strip_prefix(first.as_bytes())
-                    .is_some_and(|rest| rest == second.as_bytes())
-            })
+pub fn has_parts(first: &str, second: &str) -> bool {
+    flags().is_some_and(|flags| {
+        flags.split(|&b| b == 0).any(|f| {
+            f.strip_prefix(first.as_bytes())
+                .is_some_and(|rest| rest == second.as_bytes())
         })
+    })
+}
+
+/// The flags in the device tree. Looked for once: that takes most of a
+/// millisecond, and the pretended GPU asks with each access to a register.
+fn flags() -> Option<&'static [u8]> {
+    static PLACE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+    static LENGTH: AtomicUsize = AtomicUsize::new(0);
+    let place = PLACE.load(Acquire);
+    if !place.is_null() {
+        // SAFETY: both are from the slice below, and the device tree stays.
+        return Some(unsafe { core::slice::from_raw_parts(place, LENGTH.load(Relaxed)) });
+    }
+    let found = crate::cooling::device_tree()?
+        .by_path("/smallaios-test")?
+        .property("flags")?;
+    LENGTH.store(found.len(), Relaxed);
+    PLACE.store(found.as_ptr().cast_mut(), Release);
+    Some(found)
 }
 
 /// Fail here if a flag asks for it. Points: `before-fan`, `after-fan`,
@@ -236,6 +256,10 @@ impl FakeBpmp {
         if has("silent") || slow {
             return;
         }
+        #[cfg(feature = "orin-gpu")]
+        if crate::gpu_test::since_power("gpu-mute") {
+            return;
+        }
         let ours = RECEIVE[STATE / 4].load(Relaxed);
         let next = match (ours, SEND[STATE / 4].load(Relaxed)) {
             (_, SYNC) => ACK,
@@ -257,6 +281,10 @@ impl FakeBpmp {
         let word = |i: usize| SEND[MESSAGE / 4 + i].load(Relaxed);
         let (error, low): (i32, u32) = match (word(0), word(2)) {
             _ if has("refuses") => (-22, 0),
+            #[cfg(feature = "orin-gpu")]
+            (27, _) if crate::gpu_test::since_power("gpu-blind") => (-22, 0),
+            #[cfg(feature = "orin-gpu")]
+            (27, 1) if crate::gpu_test::is_hot() => (0, 96_000),
             (27, 1) if word(3) == 8 => match temperature() {
                 Some(answer) => answer,
                 None => {
@@ -274,6 +302,19 @@ impl FakeBpmp {
             (22, 0x0700_006B) => (0, 0),
             (22, 0x0200_006B) if word(4) == 19_200_000 => (0, 19_200_000),
             (22, 0x0100_006B) => (0, 19_200_000),
+            #[cfg(feature = "orin-gpu")]
+            (number, first) => {
+                match crate::gpu_test::answer(number, first, word(3), word(4)) {
+                    Some(Some(answer)) => answer,
+                    Some(None) => {
+                        // Taken, and never answered.
+                        SEND[READ_COUNT / 4].store(sent, Relaxed);
+                        return;
+                    }
+                    None => (-38, 0),
+                }
+            }
+            #[cfg(not(feature = "orin-gpu"))]
             _ => (-38, 0),
         };
         RECEIVE[MESSAGE / 4].store(error as u32, Relaxed);

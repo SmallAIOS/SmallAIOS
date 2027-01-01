@@ -12,6 +12,8 @@
 
 pub mod bpmp;
 pub mod fan;
+#[cfg(feature = "orin-gpu")]
+pub mod gpu;
 pub mod tach;
 
 /// Message types.

@@ -29,6 +29,8 @@ model=${4:-}
 mkdir -p "$logs"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+. "$(dirname "$0")/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
 
 img=$work/boot.img
 dd if=/dev/zero of="$img" bs=1M count=64 status=none
@@ -62,7 +64,7 @@ PY
 #      [display memory for the device tree: address, width, height, bytes per
 #      line] [temperatures] [fan speeds]
 # A second screenshot, <name>-later, is taken at the end if there is one.
-boot() {
+boot_once() {
     local name=$1 device=$2 flags=$3 shoot=$4 until=${5:-heartbeat 3 }
     local memory=${6:-} temperatures=${7:-40250} speeds=${8:-5000} orin=', "nvidia,tegra234"'
     [ "$flags" = "${flags#-}" ] || { orin=''; flags=${flags#-}; }
@@ -113,6 +115,8 @@ boot() {
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
+# A boot in which the firmware never got to our image is repeated.
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
 
 # With `llm`, the picture has room for a prompt and its answer.
 # Without a model it says so there, once it has a live panel.
@@ -318,5 +322,6 @@ if [ -n "$model" ]; then
     panel badprompt badprompt-later - '4|5'
 fi
 
+aavmf_summary || failed=1
 [ $failed = 0 ] || exit 1
 echo "PASS: boot screen, $boots boots"

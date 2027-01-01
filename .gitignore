@@ -29,6 +29,10 @@ states/
 *_TTrace_*.bin
 *_TTrace_*.tla
 
+# Compiled GPU kernels: NVIDIA's licence does not clearly allow passing them on
+*.cubin
+*.fatbin
+
 # Compiled device tree blobs (built from dts/ sources)
 *.dtb
 
@@ -63,5 +67,5 @@ tests/fixtures/onnx-models/
 .claude/worktrees/
 proxmox_mcp.log
 
-# Python bytecode
+# Python bytecode of the scripts and their tests
 __pycache__/

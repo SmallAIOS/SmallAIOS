@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 SmallAIOS is a minimal, secure, Rust-based OS kernel purpose-built for AI inference workloads. Goal: boot directly to ONNX inference with a small syscall interface (<!--count:syscalls-->73<!--/count--> numbers defined, some handlers are stubs; Linux has ~450). Today inference runs in the container; the AArch64 and RISC-V kernels boot but serve no model, and the x86-64 kernel builds but has no recorded boot. Targets x86-64, ARM64, and RISC-V. Deploys as either a container (Docker/K8s) or bare-metal/VM via QEMU.
 
-**Current state:** Prototype phase — ~9,300 test executions passing across the CI matrix (`just test-all`, 2026-07-03; 6,917 in the default group, the rest in feature-gated groups that were dark before `ci-test-gates-v1`). Networking library (IPv4/IPv6/TCP/ARP/NDP), protobuf parser, ONNX runtime with <!--count:onnx-operators-->136<!--/count--> operators, crypto library (SHA-3, AES-256-GCM, Ed25519, X25519; ML-KEM-768 and ML-DSA-65 with the limits below), capability system. **Security limits:** the container serves plain HTTP without login (no TLS server); QUIC/HTTP3 in `net`, DDS security in `bus`, TLS in `ipc`, policy blobs, checkpoint and model signatures have no working cryptography and **return an error** (`security-honest-refusal-v1`); never make such code report success; the real TLS 1.3 is the outbound client in `tls-client`; ML-KEM-768 and ML-DSA-65 pass the official NIST and Wycheproof vectors (`docs/crypto-validation.md`) but are not FIPS validated and are below CNSA 2.0 (larger sets are planned in `pqc-cnsa2-migration-v1`); ML-DSA needs more stack than the 64 KiB kernel stack, so no kernel path may call it. Every use of cryptography is listed in `docs/crypto-inventory.md`; update it with the code. Per-control status: `docs/security/nist-800-53-ssp.md`. NVIDIA CUDA container path validated on Jetson Orin NX (compute 8.7) via `Dockerfile.jetson` — cuDNN-backed Conv, cuBLAS-backed GEMM, captured CUDA Graphs, multi-stream overlap. AMD and Intel GPU crates remain architectural stubs. Jetson Orin **unikernel** path: Phase 1 (`unikernel-orin-bringup-v1`) lands a KVM-on-L4T smoke-test workflow — `just run-jetson-kvm SSH_HOST=user@orin` cross-builds the AArch64 kernel from any host and boots it under `qemu-system-aarch64 -accel kvm -cpu host` on the Orin's Cortex-A78AE cores; CI gate `aarch64-qemu-smoke` validates the same path under TCG. Phase 2 (Tegra234 UEFI boot) is in progress — ExitBootServices → `kernel_main` handoff verified on Orin NX hardware, GICv3 driver extracted and feature-gated, OVMF QEMU smoke job in CI. The AArch64 exception vectors and a 1000 Hz Generic Timer tick run under QEMU (`aarch64-qemu-smoke`, `aarch64-uefi-tick-smoke`) and on Orin NX hardware, where the UEFI build exits boot services and drops from EL2 to EL1 (2026-12-27); a run of ten minutes or more on the board remains. Granite and the GPU on the bare Orin are in progress, not merged (PRs #290–#301).
+**Current state:** Prototype phase — ~9,300 test executions passing across the CI matrix (`just test-all`, 2026-07-03; 6,917 in the default group, the rest in feature-gated groups that were dark before `ci-test-gates-v1`). Networking library (IPv4/IPv6/TCP/ARP/NDP), protobuf parser, ONNX runtime with <!--count:onnx-operators-->136<!--/count--> operators, crypto library (SHA-3, AES-256-GCM, Ed25519, X25519; ML-KEM-768 and ML-DSA-65 with the limits below), capability system. **Security limits:** the container serves plain HTTP without login (no TLS server); QUIC/HTTP3 in `net`, DDS security in `bus`, TLS in `ipc`, policy blobs, checkpoint and model signatures have no working cryptography and **return an error** (`security-honest-refusal-v1`); never make such code report success; the real TLS 1.3 is the outbound client in `tls-client`; ML-KEM-768 and ML-DSA-65 pass the official NIST and Wycheproof vectors (`docs/crypto-validation.md`) but are not FIPS validated and are below CNSA 2.0 (larger sets are planned in `pqc-cnsa2-migration-v1`); ML-DSA needs more stack than the 64 KiB kernel stack, so no kernel path may call it. Every use of cryptography is listed in `docs/crypto-inventory.md`; update it with the code. Per-control status: `docs/security/nist-800-53-ssp.md`. NVIDIA CUDA container path validated on Jetson Orin NX (compute 8.7) via `Dockerfile.jetson` — cuDNN-backed Conv, cuBLAS-backed GEMM, captured CUDA Graphs, multi-stream overlap. AMD and Intel GPU crates remain architectural stubs. Jetson Orin **unikernel** path: Phase 1 (`unikernel-orin-bringup-v1`) lands a KVM-on-L4T smoke-test workflow — `just run-jetson-kvm SSH_HOST=user@orin` cross-builds the AArch64 kernel from any host and boots it under `qemu-system-aarch64 -accel kvm -cpu host` on the Orin's Cortex-A78AE cores; CI gate `aarch64-qemu-smoke` validates the same path under TCG. Phase 2 (Tegra234 UEFI boot) is in progress — ExitBootServices → `kernel_main` handoff verified on Orin NX hardware, GICv3 driver extracted and feature-gated, OVMF QEMU smoke job in CI. The AArch64 exception vectors and a 1000 Hz Generic Timer tick run under QEMU (`aarch64-qemu-smoke`, `aarch64-uefi-tick-smoke`) and on Orin NX hardware, where the UEFI build exits boot services and drops from EL2 to EL1 (2026-12-27); the longest run on the board is 64 minutes, attended (2026-12-28). The Orin kernel runs the fan at full speed, watches the temperature and shows a boot screen (#295), and with feature `llm` Granite answers one prompt on one CPU core without Linux (#296, `docs/benchmarks/granite-orin-bare-metal.md`). The GPU on the bare Orin is in progress, not merged (PRs #297–#301).
 
 ## Build Commands
 
@@ -218,7 +218,7 @@ Implementation in flight (per each change's `tasks.md`):
 
 ~33 further changes sit at proposal stage (DO-178C DAL A / confidential-AI-edge roadmap, PRs #200–#204): boot-root-of-trust, op-tee-bridge, remote-attestation, confidential-compute, tegra-smmu-isolation, aarch64-mte-pac-hardening, ecc-scrubbing, deterministic-scheduling, watchdog-lockstep, dynamic-batching, llm-api-translation, the fpga-* series, and more — many gated on hardware access or prerequisite changes. 60 changes are archived (most recently the 2026-07-16 batch: `security-ecdsa-p256-v1`, `security-rsa-pss-v1`, `session-config-eager-validation-v1`, `crypto-validation-strategy-v1`, `ci-test-gates-v1` — main specs now carry `security-ecdsa-p256-verify`, `security-rsa-pss-verify`, `crypto-validation-policy`, `ci-test-matrix`).
 
-**LLM roadmap (planned 2026-12-20):** M0 Granite answers a prompt on CPU in the container (the two changes above) → M1 `llm-operator-contract-v1` (one back-end boundary, NEON + RVV kernels, quantized weights) → M2 `orin-baremetal-llm-cpu-v1` (bare-metal Orin, CPU only) → M3 `orin-ga10b-compute-v1` (clean-room Orin GPU driver, no Linux CUDA stack) → later back ends (Tenstorrent Blackhole, FPGA NPU, custom RISC-V) behind the M1 boundary. M1 has full planning artifacts; M2–M3 are proposal-only.
+**LLM roadmap (planned 2026-12-20):** M0 Granite answers a prompt on CPU in the container (the two changes above) → M1 `llm-operator-contract-v1` (one back-end boundary, NEON + RVV kernels, quantized weights) → M2 `orin-baremetal-llm-cpu-v1` (bare-metal Orin, CPU only) → M3 `orin-ga10b-compute-v1` (clean-room Orin GPU driver, no Linux CUDA stack) → later back ends (Tenstorrent Blackhole, FPGA NPU, custom RISC-V) behind the M1 boundary. M1 has full planning artifacts. M2 answered on the board on 2026-12-28 (`docs/benchmarks/granite-orin-bare-metal.md`). M3 is in flight: on 2026-12-31 Granite 350M answered on the bare Orin NX with all weight matrix products on the GPU at 306 MHz and the rest on the CPU, 8.49 tokens/s for the answer against 6.08 for the CPU alone, but slower for the prompt, 10.66 against 12.39 (`docs/benchmarks/granite-orin-ga10b.md`); power was not measured and the speed step is open.
 
 Use OpenSpec skills to manage changes. Start a change with the `openspec-propose` skill (scaffolds the change and generates every artifact in one step) or step through it with `openspec-new-change` + `openspec-continue-change`; then `openspec-apply-change`, `openspec-verify-change`, `openspec-archive-change`. `openspec-update-change` revises an in-flight change's artifacts and keeps them coherent; `openspec-sync-specs` syncs delta specs into main specs without archiving; `openspec-bulk-archive-change` archives several completed changes at once. The workflow is: proposal → design → specs → tasks → implementation → verification → archive. Planning skills stop after writing artifacts; implementation starts only on an explicit apply request.
 
@@ -235,8 +235,16 @@ list, not by anything in `ci.yml`. Verify with:
 gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_status_checks.contexts[]'
 ```
 
+Every job of `ci.yml` has one of four classes, and `scripts/check_ci_gates.py` (run in **Format
+Check**) fails when a job has none or two:
+
+1. **Mandatory** — in the `needs` of **Change Gates**. No ignored error is allowed in these jobs.
+2. **Advisory** — the word "advisory" is in the job's name. Its errors are ignored on purpose.
+3. **Not gated** — named in a `# not-gated: <job> -- <reason>` line above `change-gates`.
+4. **Change Gates** itself.
+
 **Enforced gates (required status checks on `develop`) — these block merge:**
-- **Format Check** — `cargo fmt --check`
+- **Format Check** — `cargo fmt --check`, the OpenSpec layout, the logo files and the gate rules
 - **Clippy Lint** — matrix-derived crate/feature set (`ci/test-matrix.toml`)
 - **Unit Tests** — the `default` group, executed-test counts enforced (zero-test runs fail)
 - **Unit Tests (formal-gate)**, **Unit Tests (verified-boot)** — feature-flag variants
@@ -244,53 +252,89 @@ gh api repos/SmallAIOS/SmallAIOS/branches/develop/protection --jq '.required_sta
 - **Docker Build (Local)** — container image build
 - **Code Coverage** — `cargo-llvm-cov` uploaded to [Codecov](https://codecov.io)
 - **SonarCloud Analysis** — static analysis via [SonarCloud](https://sonarcloud.io)
-- **Image Size Check (<15 MB)** — binaries stay under budget
-- **RISC-V QEMU Smoke Test** — meant to boot the kernel in QEMU. **Required but toothless:** in the run
-  of 2026-12-28 QEMU did not start (`No such file or directory`), and the job never checks the log
-- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->24<!--/count--> formal models. **Required but toothless:** the job sets
-  `continue-on-error: true`, so it reports success even when TLC fails. Drop that flag to make it real.
+- **Image Size Check (<15 MB)** — binaries stay under budget; a missing kernel fails it
+- **RISC-V QEMU Smoke Test** — boots the kernel in QEMU and reads the log for the banner and
+  "Boot complete." (`scripts/check-riscv-boot.sh`). Repaired on 2026-12-31 and seen passing on a PC;
+  before that the job was green although QEMU never started
+- **TLA+ Formal Verification** — TLC on <!--count:tla-models-->24<!--/count--> formal models (`scripts/tla_verify.py`, list in
+  `formal/models.toml`). A model that fails or reaches its 5-minute limit fails the job. The deadlock
+  check is switched off for all models
 
-Branch protection also sets `strict: true` (branch must be current before merge). It does **not**
-require approving reviews, and `enforce_admins` is off.
+`main` also requires **Semver PR Title Check**. Branch protection sets `strict: true` (branch must be
+current before merge). It does **not** require approving reviews, and `enforce_admins` is off.
 
-**Runs on every PR but does NOT block merge** — these fail the workflow run without stopping a merge,
-because they are absent from the required-check list:
-- **Change Gates** — meta-job depending on 22 jobs. It is *not itself a required check*, so despite
-  the name it gates nothing; each of its dependencies blocks only if independently required. Adding
-  `Change Gates` to the required list would make the whole set enforcing in one step.
+**Change Gates** — the one job that is meant to decide a merge. It runs with `always()` for pull
+requests and pushes, and `scripts/judge_change_gates.py` fails it unless each of the 31 jobs in its
+`needs` succeeded. A failed, cancelled or skipped job fails it; a job may be skipped only when its
+own `if:` says that it does not run for the event. **It is not a required check yet** (owner task
+1.10 of `release-v0-3-0-readiness-v1`), so today it reports and blocks nothing. Before it is made
+required, a trial pull request with one failing mandatory job must show it red, not skipped.
+
+**Mandatory through Change Gates, but not required checks themselves** — until Change Gates is
+required, these fail the workflow run without stopping a merge:
 - **Test Matrix Verify** — every workspace member classified in `ci/test-matrix.toml`
 - **Unit Tests (\<group\>)** — fs-features, posix-features, tls-client, audit-export, tools,
-  gpu-models, arch-apple (macOS runner), arch-x86_64
+  gpu-models, net-http2, safetensors, arch-x86_64
+- **Container Audit Export Feature Off / Runtime Off**, **ImmuDB Schema Pin**
 - **Coverage Threshold (93%)** — `cargo-llvm-cov --fail-under-lines 93` (ratcheted from 80% on
-  2026-07-16; observed 93.20%)
+  2026-07-16; 94.20% on 2026-12-31). The step is a pipe into `tee`; it can fail since `ci.yml` sets
+  `defaults.run.shell: bash` (`bash -eo pipefail`)
 - **Supply Chain Security (cargo-deny)** — license/advisory/ban checks
 - **Cyclic Dependency Check** — no crate-level cycles
-- **Semver PR Title Check** / **API Semver Check** — conventional-commit titles; `cargo-semver-checks`
-- **CUDA Feature Check**, **AArch64 QEMU Smoke Test**, **Docker Build (ARM64 / GPU)**
-- **Fuzz Testing**, **Mutation Testing**, **Benchmark Regression Check**, **Dependency Analysis**
-- **Docs Check**, **Build Documentation** (`docs.yml`) — numbers, crate table and picture link against
-  the source (`scripts/check_docs_counts.py`, repair with `--fix`), syntax of all `.puml` files, site
-  build. Numbers inside `count:` comment markers are checked; do not edit them by hand
+- **Semver PR Title Check** / **API Semver Check** — conventional-commit titles;
+  `cargo-semver-checks`, judged by `scripts/judge_semver_report.py`: a breaking change needs `!`
+  directly in front of the colon of the title, a crate that does not compile is red whatever the title
+- **CUDA Feature Check** (with `safetensors`), **AArch64 QEMU Smoke Test**, **Docker Build (ARM64)**
+- **NEON Kernel Tests**, **Contained Kernel Image Check**
+- **SPIN Model Verification** — <!--count:spin-models-->7<!--/count--> SPIN models (`scripts/spin_verify.py`). Two are verified; the
+  other five fail and are named in `formal/known-failures.toml`. The job fails when the run and
+  that list differ in either direction
+
+**Not gated, and not advisory** — a failure is red, but outside Change Gates on purpose:
+- **Unit Tests (arch-apple)** — own job `test-macos`; macOS machines are often not assigned. A
+  release needs a green run for the released commit
+- **Fuzz Testing** — a crash is real, but may be old
 - **Miri UB Detection (\<crate\>)** — not on PRs: weekly schedule and manual runs only, one job
   per crate with a 2-hour limit. Tests too slow for Miri carry `#[cfg_attr(miri, ignore = "…")]`
+- **Docker Build (GPU)** — weekly schedule and manual runs only
+- **Docs Check**, **Build Documentation** (`docs.yml`, another workflow) — numbers, crate table and
+  picture link against the source (`scripts/check_docs_counts.py`, repair with `--fix`), syntax of
+  all `.puml` files, site build. Numbers inside `count:` comment markers are checked; do not edit
+  them by hand
 
-**Advisory by design (`continue-on-error: true` — always report green):**
-- **Dependency Audit (cargo-vet)** — dependency audit trail (DO-178C traceability). Note the
-  exemptions in `supply-chain/config.toml` pin exact versions, so every dependency bump needs a new
-  entry or this job goes red.
-- **Careful UB Testing** (`cargo-careful`), **Unsafe Usage Report** (`cargo-geiger`)
-- **Kani Model Checking**, **SPIN Model Verification** — <!--count:spin-models-->7<!--/count--> SPIN models; the job prints "OK" even when SPIN
-  found an error, so read `errors:` in its log
+**Advisory (the job name says "advisory"; errors are ignored):**
+- **Dependency Audit (cargo-vet, advisory)** — dependency audit trail (DO-178C traceability). Note
+  the exemptions in `supply-chain/config.toml` pin exact versions, so every dependency bump needs a
+  new entry or this job goes red.
+- **Careful UB Testing (cargo-careful, advisory)**, **Unsafe Usage Report (cargo-geiger, advisory)**
+- **Kani Model Checking (advisory)**, **Mutation Testing (advisory, on-demand)** — weekly or by hand;
+  both end with `|| true`, so read their reports
+- **Benchmark Regression Check (advisory)**, **Dependency Analysis (advisory)** — the step that
+  gives each its name ignores its errors
 - **Jetson Image Build**, **Build Jetson Orin UEFI**, **Jetson Orin OVMF Smoke**, **AArch64 UEFI Tick Smoke**
 - **Spec-Exec Barrier Disasm Audit**, **Spec-Exec Default-On Smoke**
 
-> **Known gap:** the two gating mechanisms disagree. Nine jobs that `change-gates` treats as
-> mandatory — including `cargo-deny`, `Cyclic Dependency Check`, `API Semver Check`, and
-> `Coverage Threshold (93%)` — are not required checks, so none of them can currently stop a merge.
-> Conversely six required checks are absent from `change-gates`' `needs` — `Unit Tests
-> (verified-boot)`, `Code Coverage`, `SonarCloud Analysis`, `Image Size Check (<15 MB)`,
-> `RISC-V QEMU Smoke Test`, and `TLA+ Formal Verification`. Reconciling the two lists is tracked
-> work, not intended behaviour. Re-derive both with `tools/ci/check-gate-parity.sh`.
+> **Known gap:** GitHub's required list and the `needs` of Change Gates still differ. 16 mandatory
+> jobs — including `cargo-deny`, `Cyclic Dependency Check`, `API Semver Check`, `Coverage Threshold
+> (93%)` and `SPIN Model Verification` — are not required checks on `develop`, so none of them can
+> stop a merge yet. The repair is one setting by the owner: make **Change Gates** a required check
+> on `develop` and `main`. Every required check of today is already in its `needs`. Re-derive both
+> lists with `tools/ci/check-gate-parity.sh <branch>`.
+
+**Rules for changing `ci.yml`** (checked by `scripts/check_ci_gates.py`):
+- A tool's result is never thrown away in a mandatory job. These need a `# gate-ok: <reason>`
+  comment there: `|| true`, `|| :`, `|| echo`, `|| exit 0`, `set +e`, a step's
+  `continue-on-error` (any value but `false`), a step's `if:` that can leave the step out, a
+  step's `shell:` other than `bash`, and `defaults:` of the job.
+- A mandatory job runs for every pull request. An `if:` that leaves it out there is rejected,
+  and **Change Gates** fails if such a job is skipped on a pull request.
+- **Change Gates** has `if: always()`, alone or with a condition that holds for pull requests
+  and pushes.
+- Text from outside (`github.event.*`, `github.head_ref`, `github.ref_name`, such as a pull
+  request title) never stands inside a `run:` script or the `script:` of
+  `actions/github-script`. Hand it over through `env:`.
+- A script that judges a log or a report has tests with input it must reject, and its job runs
+  them before it uses the script.
 
 **Required secrets:** `CODECOV_TOKEN`, `SONAR_TOKEN`
 
@@ -307,14 +351,16 @@ from environment variables:
 | `SMALLAIOS_MAX_MODEL_MB` | megabytes | Memory budget for model weights at load, cumulative across models (default: 80% of available memory; `0` = default) |
 | `SMALLAIOS_BUS_BACKEND` | `none`, `zenoh`, `dds`, `can` | Optional bus-backed dataflow runner |
 | `SMALLAIOS_CAN_DEVICE` | `loopback`, `mcp2515:<path>`, `axi:<addr>` | CAN controller for `bus_backend=can` |
-| `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference |
+| `SMALLAIOS_CAN_ROUTING` | path | TOML routing table for CAN inference. **Not read yet:** the container prints "routing file is not read yet, no CAN message reaches a model" |
 
 See `docs/can-inference.md` for the CAN bus inference bridge and
-`examples/can-routes.toml` for a routing table example.
+`examples/can-routes.toml` for a routing table example. With
+`SMALLAIOS_BUS_BACKEND=can` the container uses a stand-in controller and an
+empty routing table, so no CAN message reaches a model.
 
 ## Crate Feature Flags
 
-- `kernel`: `verbose-boot`, `no-global-alloc`, `large-memory` (64 GiB page tracking; default 1 GiB), `verified-boot` (functions for boot integrity checks + measurement log; no kernel calls them)
+- `kernel`: `orin-gpu` (the GPU requests of the Orin power controller client; turned on by `arch/nvidia/tegra234`), `verbose-boot`, `no-global-alloc`, `large-memory` (64 GiB page tracking; default 1 GiB), `verified-boot` (functions for boot integrity checks + measurement log; no kernel calls them)
 - `security`: `pqc-hybrid` (default), `pqc-only`, `classical-only`, `formal-gate`, `verified-boot` (boot signature verification APIs)
 - `onnx-rt`: `cpu` (default), `cuda`, `formal-gate`, `verified-boot` (choice of a model signature policy; no build can check a signature, so a model that carries one is refused unless the policy is `Disabled`), `gpu-profile` (per-op timing + memcpy byte counters for the hybrid GPU executor; dumps a summary to stderr at `CudaRuntime::drop`; off by default — production builds pay zero overhead); `decoder` (safetensors models and the CPU Granite session from bytes in memory, `no_std`), `safetensors` (the same from HuggingFace model directories; with `cuda` the GPU-resident Gemma session, without it the CPU decoder session for IBM Granite — `model_loader::CpuDecoderSession`). The `llm` module (tokenizer, prompt templates, sampling, generation loop, ONNX decoder adapter) is always built and `no_std`
 - `net`: `ipv4`, `ipv6` (both default), `http2` (off; enables the HTTP/2 + gRPC subset used by `audit-export`)
@@ -322,6 +368,6 @@ See `docs/can-inference.md` for the CAN bus inference bridge and
 - `ipc`: `formal-gate`, `onnx` (opt-in ONNX runtime integration for the dataflow runner)
 - `audit-export`: `bearer` (default v1 auth), `mtls` (v2 stub — refused by config validator), `formal-gate`. Compile-time opt-in to immudb verifiable-audit-log export (`verifiable-audit-log-v1`); when off, zero code is linked.
 - `tls-client`: `std` (std-IO adapter `TcpTlsStream`; activated transitively by `container`'s `audit-export` feature), `mtls` (v2 stub), `formal-gate`, `test-harness` (mock TLS 1.3 server for downstream full-handshake tests — dev-dependencies only, never production). Core stays `#![no_std]` with no features.
-- `arch/aarch64`: `qemu-virt` (default), `tegra-x1`, `tegra234`, `uefi` (UEFI entry path, implied by `tegra234`), `uefi-virt-test` (the Tegra234 UEFI path on QEMU `virt`, test builds only), `contained` (with `tegra234`: for running under something more trusted; leaves out all fan, power controller and power-off code, accepts no work until a temperature is supplied, and refuses to leave UEFI at EL2), `boot-screen` (our logo, version and machine on an attached screen, drawn through UEFI before leaving it, then status, uptime, temperature and fan written into display memory; on in the normal Orin image, refused together with `contained`), `fs-block-virtio` (virtio-blk MMIO block device), `model-files` (UEFI builds: read a model from the directory `model` beside the kernel before leaving UEFI, and check it against its `SHA256SUMS`; made by `scripts/make-model-dir.py`), `llm` (then answer one prompt with it after boot, on the CPU, with the answer on serial; tested by `scripts/test-llm.sh`), `irq-selftest` (test builds only: the interrupt entry overwrites the registers it is about to restore and boot ends in a deliberate fault — used by the `aarch64-qemu-smoke` CI job)
-- `arch/nvidia`: `cc_53` through `cc_100` (CUDA compute capabilities)
+- `arch/aarch64`: `qemu-virt` (default), `tegra-x1`, `tegra234`, `uefi` (UEFI entry path, implied by `tegra234`), `uefi-virt-test` (the Tegra234 UEFI path on QEMU `virt`, test builds only), `contained` (with `tegra234`: for running under something more trusted; leaves out all fan, power controller and power-off code, accepts no work until a temperature is supplied, and refuses to leave UEFI at EL2), `boot-screen` (our logo, version and machine on an attached screen, drawn through UEFI before leaving it, then status, uptime, temperature and fan written into display memory; on in the normal Orin image, refused together with `contained`), `fs-block-virtio` (virtio-blk MMIO block device), `model-files` (UEFI builds: read a model from the directory `model` beside the kernel before leaving UEFI, and check it against its `SHA256SUMS`; made by `scripts/make-model-dir.py`), `llm` (then answer one prompt with it after boot, on the CPU, with the answer on serial; tested by `scripts/test-llm.sh`), `orin-gpu` (UEFI builds, off by default, refused together with `contained`: first look at the Orin GPU, only as far as `\gpu\step.txt` on the stick permits; built by `just build-kernel-uefi-gpu`, tested by `scripts/test-orin-gpu.sh`), `irq-selftest` (test builds only: the interrupt entry overwrites the registers it is about to restore and boot ends in a deliberate fault — used by the `aarch64-qemu-smoke` CI job)
+- `arch/nvidia`: `tegra234` (the Orin GPU without an operating system: first steps, permitted registers, simulator tests; no CUDA), `cc_53` through `cc_100` (CUDA compute capabilities)
 - `peripheral`: `i2c`, `spi`, `gpio`, `uart`, `camera-csi`, `audio-i2s`. Bundles: `sensor-io`, `vision`, `audio`, `full-peripheral`. All default OFF.
