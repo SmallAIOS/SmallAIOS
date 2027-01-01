@@ -1748,7 +1748,8 @@ above is the acceptance evidence.
 
 ## Rates and power: the stage file
 
-For OpenSpec `orin-llm-speed-v1`. **Not run on a board yet**: what follows is
+For OpenSpec `orin-llm-speed-v1`. **`t0` ran on the board on 2027-01-01 and
+passed:** see `docs/benchmarks/granite-orin-speed.md`. Everything else here is
 built and tested on the PC and in QEMU only (`scripts/test-orin-rates.sh`). The
 visit sheets come with the board tasks of that change.
 
@@ -1762,7 +1763,7 @@ stages in one file mean that neither runs.
 | Line | What the kernel does | Offered |
 |---|---|---|
 | `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
-| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | only once the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`) |
+| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
 
 No other line is taken by this kernel: it holds no stage that changes a rate,
 and no rate is on any of its lists. Every line that the kernel prints for a
@@ -1803,7 +1804,7 @@ Rules that hold for each of these lines:
 
 - It is offered only if the repository records the line before as passed on
   the board: the stage before, and within `t4` each line in turn (`t4`, then
-  `t4 408`, then `t4 612`, and only then `t5`). No line is recorded.
+  `t4 408`, then `t4 612`, and only then `t5`). Only `t0` is recorded.
 - The boot first asks everything that `t0` asks and reads the sensor as `t1`
   does. The line acts only on what this boot read: no 2133 MHz in the
   memory's table, a firmware that does not know the floor or the strap, no
@@ -1841,8 +1842,9 @@ Rules that hold for each of these lines:
 
 What is missing before a board kernel may hold these lines:
 
-- The memory request's client number, unit and figure. They are chosen only
-  after `t0` ran on the board. The test uses a made-up client (77).
+- The memory request's client number, unit and figure. `t0` showed that the
+  firmware knows the request and has 2133 MHz in its table, and not which
+  client number to use. The test uses a made-up client (77).
 - The load of a step. On the board it must be the GPU's steady launches, or
   the CPU's answer, between the looks; today it is a stand-in's.
 - The GPU's start with two units. The driver starts four and no other
@@ -1850,6 +1852,7 @@ What is missing before a board kernel may hold these lines:
 - A wrong token or compared result of the real answer does not reach the
   stage yet.
 - Lowering a CPU that the boot left above 1420.8 MHz (owner decision 12).
+  `t0` showed that our board does: 1984 MHz.
 - An answer to owner decision 22: without it no strap is sent on the board,
   and so no GPU clock above 306 MHz is asked for.
 

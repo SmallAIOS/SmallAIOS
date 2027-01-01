@@ -1,6 +1,6 @@
 # Proposal
 
-> Planning only; no code exists for this change. It follows step 10 of `orin-ga10b-compute-v1` (task 9.3, passed 2026-12-31) and the CPU answer of `orin-baremetal-llm-cpu-v1`.
+> Planned on 2026-12-31. Since then stages T0 and T1 are built and T0 has run on the board (V1, 2027-01-01, `docs/benchmarks/granite-orin-speed.md`); T2 to T5 are built for tests only. tasks.md says what is done. It follows step 10 of `orin-ga10b-compute-v1` (task 9.3, passed 2026-12-31) and the CPU answer of `orin-baremetal-llm-cpu-v1`.
 
 ## Why
 
@@ -70,7 +70,7 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 9 | *(Answered yes on 2026-12-31, above.)* | |
 | 10 | What if the module's sensor cannot be read on the bare board, or only after changing pin settings? | Then no clock is raised and no pin is changed; the question comes back |
 | 11 | Do you accept the limits of the target stages: fall back at 12 W, 2.4 A, 3 W more in a step, 4.75 V or 70 °C; stop at 25 W, 4.8 A or 85 °C? | Accept; you may set them lower |
-| 12 | What if the boot firmware leaves the CPU faster than 1420.8 MHz? | Lower it to 1420.8 MHz for the comparison's runs, and record both |
+| 12 | The boot firmware leaves the CPU faster than 1420.8 MHz: V1 read 1984 MHz on 2027-01-01. What then? | Lower it to 1420.8 MHz for the comparison's runs, and record both |
 | 13 | One working core beside the GPU, although Linux had four online (eight in its 25W mode)? | Keep the rule; more cores only for the CPU-alone answer |
 | 14 | Is the comparison's setting B (Linux held down to our rates) still wanted? | The new settings first; B stays optional |
 | 15 | May the comparison's `check` read more under Linux, with root rights, changing nothing? | Yes, at the next visit under Linux |

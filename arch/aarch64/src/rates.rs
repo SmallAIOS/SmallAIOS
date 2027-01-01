@@ -19,7 +19,7 @@
 //!   the working core's rate number and its two counters, and reads the two
 //!   pin registers of the sensor's bus. The GPU's two unit masks follow in
 //!   step 2 of the GPU, if `\gpu\step.txt` permits that step.
-//! - T1 is offered only once T0 is recorded as passed on the board
+//! - T1 is offered because T0 is recorded as passed on the board
 //!   ([`RECORDED`]). It reads the pins and ends if they are not set for the
 //!   bus; switches the bus controller's clock on if it is off, and resets the
 //!   controller as Linux's driver does; sets the controller up; and then
@@ -59,13 +59,28 @@ use board as hardware;
 /// The lines that the repository records as passed on the board. A line
 /// enters this list in the commit that records its board task (8.4 for T0),
 /// and only then is the stage after it offered.
-const RECORDED: &[stage::Line] = &[];
+///
+/// - `t0`: visit V1 of 2027-01-01, `docs/benchmarks/granite-orin-speed.md`.
+const RECORDED: &[stage::Line] = &[stage::Line {
+    stage: Stage::T0,
+    mhz: None,
+}];
 
 /// What this image holds.
 #[cfg(not(feature = "rates-test"))]
 const IMAGE: Image<'static> = Image::READS;
 #[cfg(feature = "rates-test")]
 const IMAGE: Image<'static> = crate::rates_test::IMAGE;
+
+/// The image that the stage file is judged by. QEMU's test image can be told
+/// to judge it as a kernel for the board does.
+fn offered_image() -> &'static Image<'static> {
+    #[cfg(feature = "rates-test")]
+    if crate::rates_test::judges_as_the_board() {
+        return &Image::READS;
+    }
+    &IMAGE
+}
 
 /// Whether this image holds a stage that changes a rate, a number of units or
 /// a number of cores. Without one the code of those stages is not called, and
@@ -209,7 +224,7 @@ pub unsafe fn read_stage(image: Handle, system_table: *const SystemTable) {
             return;
         }
     };
-    match stage::offer(line, &IMAGE, recorded) {
+    match stage::offer(line, offered_image(), recorded) {
         Ok(stage) => {
             say(format_args!(
                 "Stage {}, from \\gpu\\stage.txt",

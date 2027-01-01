@@ -238,7 +238,10 @@ t1_looks='stage t1: VDD_IN is looked at'
 ends='stage t[1-5] ends:|No further answer'
 verdict='stage t[2-5]: (passed|not passed|ended with|two units)|stage t[2-5] ends:'
 gpu_done='GPU step 2 of 2 done|FAILED|stays untouched|is not started'
-t1=rate-trace,rate-recorded-t0
+# T0 is recorded in the repository (RECORDED in rates.rs), so t1 needs no flag.
+t1=rate-trace
+# The stage file judged as a kernel for the board judges it.
+board=rate-trace,image-reads
 all=rate-trace,rate-recorded-all,gpu-power-off
 # As the board answers today: the GPU's power domain reads "on" from the start.
 on=rate-trace,rate-recorded-all
@@ -252,7 +255,14 @@ run gpu-alone       none       '2'    rate-trace 'GPU step 2 of 2 done|FAILED' 3
 run two-stages      't0\nt1\n' none   rate-trace "$beat"
 run comment-only    '# t0\n\n' none   rate-trace "$beat"
 run no-such-stage   'full\n'   none   rate-trace "$beat"
-run t1-not-recorded 't1\n'     none   rate-trace "$beat"
+run board-t0        't0\n'     none   $board "$t0_done"
+run board-t1        't1\n'     none   $board "$t1_looks"
+run board-t2        't2\n'     none   $board,rate-recorded-all "$beat"
+run board-t3        't3\n'     none   $board,rate-recorded-all "$beat"
+run board-t4        't4\n'     none   $board,rate-recorded-all "$beat"
+run board-t4-408    't4 408\n' none   $board,rate-recorded-all "$beat"
+run board-t4-612    't4 612\n' none   $board,rate-recorded-all "$beat"
+run board-t5        't5\n'     none   $board,rate-recorded-all "$beat"
 run t1              't1\n'     none   $t1 "$t1_looks" 4
 run t1-clock-off    't1\n'     none   $t1,i2c-clock-off "$t1_looks"
 run t1-pins         't1\n'     none   $t1,pins-unset "$ends"
@@ -285,12 +295,12 @@ run line-f2-918     'f2 918\n'   none $all "$beat"
 run line-f4         'f4 1173\n'  none $all "$beat"
 run line-f5         'f5\n'       none $all "$beat"
 run line-then-gpu   't4 918\n'   '2'  $all 'GPU step 2 of 2 done|FAILED' 3
-run t2-not-recorded 't2\n'       none rate-trace,rate-recorded-t0 "$beat"
-run t3-not-recorded 't3\n'       none rate-trace,rate-recorded-t0,rate-recorded-t1 "$beat"
-run t4-not-recorded 't4\n'       none rate-trace,rate-recorded-t0,rate-recorded-t1,rate-recorded-t2 "$beat"
+run t2-not-recorded 't2\n'       none rate-trace "$beat"
+run t3-not-recorded 't3\n'       none rate-trace,rate-recorded-t1 "$beat"
+run t4-not-recorded 't4\n'       none rate-trace,rate-recorded-t1,rate-recorded-t2 "$beat"
 # The record is kept for each line: `t4` before `t4 408`, that before
 # `t4 612`, and that before `t5`.
-to_t3=rate-trace,rate-recorded-t0,rate-recorded-t1,rate-recorded-t2,rate-recorded-t3
+to_t3=rate-trace,rate-recorded-t1,rate-recorded-t2,rate-recorded-t3
 run t4-408-not-recorded 't4 408\n' none $to_t3 "$beat"
 run t4-612-not-recorded 't4 612\n' none $to_t3,rate-recorded-t4 "$beat"
 run t5-not-recorded 't5\n'       none $to_t3,rate-recorded-t4,rate-recorded-t4-408 "$beat"
@@ -386,7 +396,7 @@ if [ -n "$with_model" ]; then
     quiet=llm-tiny,rate-recorded-all,gpu-power-off
     answers=yes run answer-alone none    none llm-tiny,rate-trace "$answer"
     answers=yes run answer-t0    't0\n'  none llm-tiny "$answer"
-    answers=yes run answer-t1    't1\n'  none llm-tiny,rate-recorded-t0 "$answer"
+    answers=yes run answer-t1    't1\n'  none llm-tiny "$answer"
     answers=yes run answer-t2    't2\n'  none $quiet "$verdict"
     answers=yes run answer-t3    't3\n'  none $quiet "$verdict"
     answers=yes run answer-t5    't5\n'  '2'  $quiet "$verdict"
@@ -550,6 +560,9 @@ expect t0-gpu "$t0_done" 'units in force, TPCs of GPC 0 off: mask 0x0, so 0 off'
 waits='the full-performance stages wait for a reading of Linux in its 25W mode on this board, which is not recorded'
 unlisted='the rate is not on the stage.s list'
 unrecorded='the stage before it is not recorded as passed on the board'
+# What a kernel for the board says of every stage that changes a rate, even if
+# the repository recorded all of them.
+not_held='this image does not hold that stage: no stage runs, and nothing is asked for'
 for case in two-stages:'two stages are named, so neither is run' \
             comment-only:'names no stage: no stage runs' \
             no-such-stage:'the line names no stage' \
@@ -566,7 +579,12 @@ for case in two-stages:'two stages are named, so neither is run' \
             line-f2-918:"stage f2: $waits" \
             line-f4:'1173 MHz is never asked for' \
             line-f5:"stage f5: $waits" \
-            t1-not-recorded:"stage t1: $unrecorded" \
+            board-t2:"stage t2: $not_held" \
+            board-t3:"stage t3: $not_held" \
+            board-t4:"stage t4: $not_held" \
+            board-t4-408:"stage t4: $not_held" \
+            board-t4-612:"stage t4: $not_held" \
+            board-t5:"stage t5: $not_held" \
             t2-not-recorded:"stage t2: $unrecorded" \
             t3-not-recorded:"stage t3: $unrecorded" \
             t4-not-recorded:"stage t4: $unrecorded" \
@@ -595,6 +613,12 @@ expect t1 'Stage t1, from' 'pin of the clock line: 0x440, set for the bus: yes' 
     '!clock 49 switched on' '!outside the limits' '!STOP' "$no_set"
 requests t1 "$t1_requests"
 expect t1-clock-off 'clock 49 state: not asked on by this side' 'clock 49 switched on' 'clock 49 rate' "$sensor" "$t1_looks"
+# As a kernel for the board judges the file: t0 as ever, and t1 offered by the
+# repository's own record of t0, with the requests of t1 and no others.
+expect board-t0 'Stage t0, from' "$t0_done" "$no_set" "$no_strap" "$no_floor_sent" "$no_write"
+requests board-t0 "$t0_requests"
+expect board-t1 'Stage t1, from' "$sensor" "$t1_looks" "$no_set" "$no_strap" "$no_floor_sent" "$no_write"
+requests board-t1 "$t1_requests"
 requests t1-clock-off "22: 0x6000031
 22: 0x7000031
 22: 0x1000031

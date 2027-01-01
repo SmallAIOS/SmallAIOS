@@ -11,7 +11,8 @@
 //! | `rate-trace` | every request that reaches the power controller is printed word for word, the temperature's apart |
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
-//! | `rate-recorded-t0` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board |
+//! | `image-reads` | the stage file is judged as a kernel for the board judges it: by the two stages that read (`Image::READS`) |
+//! | `rate-recorded-t1` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` needs none: the repository does record it (`RECORDED` in `rates.rs`) |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
 //! | `bus-error-before`, `bus-error-pins`, `bus-error-looks` | a bus error is pending at the CPU from the start; from the read of the clock line's pin on; once the sensor was read a few times |
@@ -133,6 +134,10 @@ pub fn recorded(line: Line) -> bool {
             Some(612) => has_parts("rate-recorded-", "t4-612"),
             Some(_) => false,
         }
+}
+
+pub fn judges_as_the_board() -> bool {
+    has("image-reads")
 }
 
 pub fn stage_named() {

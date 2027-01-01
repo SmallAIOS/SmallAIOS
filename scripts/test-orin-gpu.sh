@@ -403,7 +403,7 @@ run() {
 # at from before the first answer on.
 if [ -n "${STAGES:-}" ]; then
     [ -n "$with_model" ] || { echo "FAIL: STAGES needs the image with a language model"; exit 1; }
-    flags=llm-tiny,rate-recorded-t0
+    flags=llm-tiny
     cut_now="DONE. NVIDIA's programs still run on the GPU: CUT THE POWER NOW"
     off='PSCI SYSTEM_OFF'
     staged() { # <name> <flags> <pattern that ends the run>

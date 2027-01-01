@@ -897,6 +897,13 @@ mod tests {
             offer(line(b"t1"), &Image::READS, none),
             Err("the stage before it is not recorded as passed on the board")
         );
+        // With the one record there is, T0's: the two that read, and nothing
+        // that changes a rate.
+        let t0 = |line: Line| line.stage == Stage::T0 && line.mhz.is_none();
+        for stage in Stage::ALL {
+            let offered = offer(Line { stage, mhz: None }, &Image::READS, t0);
+            assert_eq!(offered.is_ok(), !stage.changes_a_rate(), "{stage:?}");
+        }
         // Every stage that changes a rate, with every record there is.
         for stage in Stage::ALL {
             let offered = offer(Line { stage, mhz: None }, &Image::READS, all);
