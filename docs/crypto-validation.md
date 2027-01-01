@@ -136,7 +136,9 @@ functions, because they test the signing loop best.
 | No division in the machine code of ML-KEM and ML-DSA for x86-64, AArch64 and RISC-V | `just crypto-division-check` | "Crypto Checks" |
 
 "Crypto Checks" and "Unit Tests (crypto-vectors)" are not required checks, so their
-failure does not stop a merge. A vector that **fails** does stop it, because "Unit
+failure does not stop a merge today. "Crypto Checks" stays that way: `ci.yml` names it
+as not gated. "Unit Tests (crypto-vectors)" belongs to the test matrix, which "Change
+Gates" needs, so it will stop a merge once "Change Gates" is a required check. A vector that **fails** does stop it, because "Unit
 Tests" runs all of them. A vector test that somebody **deletes** may not: the floor
 of "Unit Tests" is below the number of tests, and only the group `crypto-vectors`
 checks the exact number.

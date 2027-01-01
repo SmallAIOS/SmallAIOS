@@ -274,7 +274,7 @@ required, a trial pull request with one failing mandatory job must show it red, 
 required, these fail the workflow run without stopping a merge:
 - **Test Matrix Verify** — every workspace member classified in `ci/test-matrix.toml`
 - **Unit Tests (\<group\>)** — fs-features, posix-features, tls-client, audit-export, tools,
-  gpu-models, net-http2, safetensors, arch-x86_64
+  gpu-models, orin-gpu, net-http2, safetensors, crypto-vectors, arch-x86_64
 - **Container Audit Export Feature Off / Runtime Off**, **ImmuDB Schema Pin**
 - **Coverage Threshold (93%)** — `cargo-llvm-cov --fail-under-lines 93` (ratcheted from 80% on
   2026-07-16; 94.20% on 2026-12-31). The step is a pipe into `tee`; it can fail since `ci.yml` sets
@@ -294,6 +294,9 @@ required, these fail the workflow run without stopping a merge:
 - **Unit Tests (arch-apple)** — own job `test-macos`; macOS machines are often not assigned. A
   release needs a green run for the released commit
 - **Fuzz Testing** — a crash is real, but may be old
+- **Crypto Checks** — origin of the test vectors, large SHA-3 vectors, divisions in the machine code of
+  ML-KEM and ML-DSA, comparison with other libraries, TLS with the Go server. The owner decided on
+  2026-12-31 that failed crypto checks warn for now
 - **Miri UB Detection (\<crate\>)** — not on PRs: weekly schedule and manual runs only, one job
   per crate with a 2-hour limit. Tests too slow for Miri carry `#[cfg_attr(miri, ignore = "…")]`
 - **Docker Build (GPU)** — weekly schedule and manual runs only

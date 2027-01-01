@@ -2,7 +2,7 @@
 
 This list names every place in the source code that uses cryptography or
 needs random numbers for security. It was made on 2026-12-30 from a search of
-all Rust files; tests, `bench/` and `fuzz/` are left out. The spec is `crypto-algorithm-policy`. When you add, move or
+all Rust files, and repeated on 2026-12-31 for the GPU code of the Orin; tests, `bench/` and `fuzz/` are left out. The spec is `crypto-algorithm-policy`. When you add, move or
 remove a use, change this file in the same pull request. A CI check for this is
 planned in `pqc-cnsa2-migration-v1`.
 
@@ -92,7 +92,9 @@ No kernel image starts this code today.
 | F3 | `fs/src/overlay/integrity.rs` | SHA-3-256, ML-DSA-65 | Models in the overlay file system. No program calls the check; with `overlay.require_signed` the overlay writer therefore refuses every model | Library only | Years | Post-quantum (see P1) |
 | F4 | `fs/src/overlay/{conflict,conflict_scan,kernel_adapter,reserved,write}.rs` | SHA-3-256 | Compare and record file contents | Library only | Moment | – |
 | F5 | `fs/src/boot_config/mod.rs` | SHA-3-256 without key | Find a damaged boot record. No protection from an attacker | Library only | None | – |
-| F6 | `kernel/src/model_files.rs`, `arch/aarch64/src/model.rs` | SHA-256 without key | Compare each file of a model with the list `SHA256SUMS` that lies beside it. Finds damage. No protection from an attacker: whoever can change a file can change the list | Works in the Orin image with the feature `model-files` or `llm` | None | – |
+| F6 | `kernel/src/model_files.rs`, `arch/aarch64/src/{model,uefi_files}.rs` | SHA-256 without key | Compare each file of a model with the list `SHA256SUMS` that lies beside it. Finds damage. No protection from an attacker: whoever can change a file can change the list | Works in the Orin image with the feature `model-files` or `llm` | None | – |
+| F7 | `arch/nvidia/src/tegra234/firmware.rs` with the list `scripts/orin-gpu-firmware.list`, `arch/aarch64/src/{gpu_prepare,uefi_files}.rs` | SHA-256; the expected values are compiled into the kernel | Load only the known versions of NVIDIA's GPU firmware from the stick. Somebody who can change a file is stopped; somebody who can replace the kernel is not, because no kernel image is checked at boot (K1) | Works in the Orin image with the feature `orin-gpu` | Moment | – |
+| F8 | `arch/nvidia/src/tegra234/image.rs`, `arch/aarch64/src/gpu_kernels.rs` | SHA-256 without key | Compare our compiled GPU kernels with the manifest that lies beside them. Finds damage. No protection from an attacker: whoever can change the kernels can change the manifest | Works in the Orin image with the feature `orin-gpu` | None | – |
 | M1 | `onnx-rt/src/model_verify.rs` | SHA-3-256; no signature | Signature trailer of a model: such a model is refused, one without it is "not verified". The hash functions have no caller | Refused (the signature part) | Years | Planned: ML-DSA, `pqc-cnsa2-migration-v1` |
 | M2 | `security/src/crypto/verify.rs` | SHA-3-256 with ML-DSA-65, or with Ed25519 and ML-DSA-65 | Signature over a model | Library only; no loader calls it | Years | Post-quantum or hybrid (see P1) |
 
@@ -143,7 +145,12 @@ one. ML-DSA-65 is below CNSA 2.0 and needs more stack than the kernel has.
 - The random choice of the next word in `onnx-rt/src/llm/sampling.rs`. Its seed
   is known on purpose.
 - SHA-256 in scripts and tools that check downloaded files
-  (`tools/ci/fetch-plantuml.sh`, `tools/llm-fixtures/`).
+  (`tools/ci/fetch-plantuml.sh`, `tools/llm-fixtures/`) or the firmware on the
+  stick (`scripts/orin-gpu-firmware.sh`).
+- The checksum that `arch/nvidia/src/tegra234/acr.rs` computes over the firmware
+  image in memory. It is printed and compared with nothing.
+- The signatures of NVIDIA's GPU firmware. The boot ROM of the GPU checks them,
+  not our code; we only copy them into memory.
 
 ## How the list was checked
 
