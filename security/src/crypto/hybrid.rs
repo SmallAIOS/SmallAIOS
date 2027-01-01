@@ -20,8 +20,8 @@
 //!
 //! Hybrid mode ensures that if either the classical or post-quantum algorithm
 //! is broken, the combined scheme remains secure. The parameter sets used here
-//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0 and are not yet checked against
-//! official test vectors.
+//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0. The combinations are formats of
+//! this project; TLS uses its own (`X25519MLKEM768`).
 //!
 //! # Implementation
 //!
@@ -587,7 +587,7 @@ pub fn hybrid_sign(
     // ML-DSA-65 sign (hedged with random_seed)
     let dsa_sk =
         MlDsaSecretKey::from_slice(sk.ml_dsa_sk()).map_err(|_| HybridError::PostQuantumFailure)?;
-    let dsa_sig = ml_dsa_65_sign(&dsa_sk, message, random_seed)
+    let dsa_sig = ml_dsa_65_sign(&dsa_sk, message, b"", random_seed)
         .map_err(|_| HybridError::PostQuantumFailure)?;
 
     let mut ml_dsa_sig_bytes = [0u8; super::ml_dsa::ML_DSA_65_SIG_LEN];
@@ -618,7 +618,8 @@ pub fn hybrid_verify(
         MlDsaPublicKey::from_slice(pk.ml_dsa_pk()).map_err(|_| HybridError::VerificationFailed)?;
     let dsa_sig = MlDsaSignature::from_slice(signature.ml_dsa_sig())
         .map_err(|_| HybridError::VerificationFailed)?;
-    ml_dsa_65_verify(&dsa_pk, message, &dsa_sig).map_err(|_| HybridError::VerificationFailed)?;
+    ml_dsa_65_verify(&dsa_pk, message, b"", &dsa_sig)
+        .map_err(|_| HybridError::VerificationFailed)?;
 
     Ok(())
 }

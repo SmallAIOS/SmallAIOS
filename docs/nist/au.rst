@@ -25,8 +25,8 @@ Audit and Accountability (AU)
    :implements: mgmt/src/audit/chain.rs, audit-export/src/immudb/
 
    With the feature ``audit-export``, records form a SHA-3-256 hash chain and are
-   copied to an immudb server with verified writes over TLS 1.3. ML-DSA-65
-   signatures on audit records are library only.
+   copied to an immudb server with verified writes over TLS 1.3. No audit record is
+   signed: signed checkpoints are off by default and refused when switched on.
 
 .. nist_control:: AU-12
    :title: Audit Record Generation

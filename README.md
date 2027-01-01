@@ -33,7 +33,7 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
 | Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI, runs the fan at full speed, watches the temperature, shows a boot screen and runs a 1000 Hz timer tick on the board; the longest run was 64 minutes, with someone beside it. Nothing recovers a kernel that hangs, so do not leave it alone |
 | IBM Granite on the bare Jetson Orin NX, on the CPU | works, own build only | Kernel feature `llm`: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
-| The GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #297 to #301): a GPU driver of our own |
+| The GPU on the bare Jetson Orin NX | works, own build only | Kernel features `orin-gpu` and `llm`: a GPU driver of our own does Granite's matrix products; [measured](docs/benchmarks/granite-orin-ga10b.md) in one attended run. The answer was faster than on the CPU, the prompt slower. Needs NVIDIA's GPU firmware and our compiled GPU kernels on the USB stick; neither is in this repository |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
@@ -46,7 +46,7 @@ A script takes these numbers from the source and CI compares them
   operator accepts every data type. The [coverage roadmap](docs/onnx-coverage-roadmap.md) lists what is missing.
 - **<!--count:syscalls-->73<!--/count--> syscall numbers.** Some handlers still only return "not supported", among them all
   that load or run a model and all for messages between tasks.
-- **At least <!--count:test-floor-->5,000<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
+- **At least <!--count:test-floor-->7,350<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
   groups test optional features. A CI job also fails below <!--count:coverage-floor-->93<!--/count-->% line coverage; it does not block a merge.
 - **<!--count:workspace-members-->28<!--/count--> workspace members:** <!--count:product-crates-->26<!--/count--> SmallAIOS crates and <!--count:tool-crates-->2<!--/count--> developer tools.
 - **<!--count:tla-models-->24<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
@@ -62,21 +62,26 @@ SmallAIOS is a prototype. Before you deploy it, know what is **not** protected t
 
 - **The container serves plain HTTP** on all interfaces, without TLS and without login.
   Put a proxy that ends TLS and checks clients in front of it.
-- **QUIC and HTTP/3 are not secure.** Key derivation, packet encryption and the transcript hash in
-  `net/src/quic/` are XOR stand-ins. No program uses this code; do not use it to protect data.
-- **ML-KEM-768 and ML-DSA-65 have not been checked against official test vectors yet**, and they are
-  below the parameter sets of CNSA 2.0 (ML-KEM-1024, ML-DSA-87). A plan to close both gaps,
-  `pqc-cnsa2-migration-v1`, is being written.
-- **Model signatures are not checked** when the container loads a model.
+- **QUIC and HTTP/3 have no cryptography.** The code in `net/src/quic/` handles the framing only and
+  refuses every connection. The same holds for DDS security and for TLS in `ipc`: they return an error.
+- **The post-quantum algorithms are below CNSA 2.0 and not FIPS validated.** ML-KEM-768 and ML-DSA-65 pass
+  the official vectors of NIST (ACVP) and Wycheproof since 2026-12-30; keys and signatures made before that are
+  invalid. CNSA 2.0 asks for ML-KEM-1024 and ML-DSA-87, which `pqc-cnsa2-migration-v1` plans. ML-KEM-768 is used
+  only by the outbound TLS client, and only when you switch it on. No program uses ML-DSA-65.
+- **No model is verified.** The container cannot check a model signature. It refuses a model that carries
+  one, loads a model without one, and reports it as "not verified" in the log and under `/v1/models`.
+
+Code that is not finished returns an error instead of a false "yes" (change `security-honest-refusal-v1`).
 
 What works: with the build feature `audit-export`, the container sends its audit log to an immudb server
 over TLS 1.3 (see [docs/tls-client.md](docs/tls-client.md)). The control-by-control status is in the
 [System Security Plan](docs/security/nist-800-53-ssp.md), the state of each cryptographic primitive in
-[docs/crypto-validation.md](docs/crypto-validation.md).
+[docs/crypto-validation.md](docs/crypto-validation.md), and every use of cryptography in
+[docs/crypto-inventory.md](docs/crypto-inventory.md).
 
 ## Architecture
 
-![SmallAIOS Architecture](https://kroki.io/plantuml/svg/eNp9Vd9v4zYMfs9fQXQPa7Emvd16va0ognPsZBe0-bE4KQose1Bt1hEqS4YkNzW2_e8jXTvNJYe9GDT5kfpEUuQX54X1Za4gzoVSwXgWQ2CTjfSY-NJi50e4RSzAb6SDJ6kQHOOuYTEMosmwl6eQCGslOpAepHYyRRCgpH7ukW-gFCRWeDILnQIhzdZdQ2oSdyH2jrlQJpOJUN0XidteQXw67lnqQliRQ2LywmjUPvYVEbDkInSmcA-S4pMolR8Z7aciRziJMTMIq_HJHshtRGq2UmfwJJTD750Af3cABiJ5zqwpdRoaZezNzdbYZ9fvww_Rp9Gn4S8MMTZFe2j--DkYXn34XgQlH62wFYNGw9Fvw8-HMfYBP4eXH0adfzsbzqXzaNH4qsBOp6CwIqPbDbW31UlN9s-Q7iykRrvWp3dSl69QWJOgc2d_wTs34SCcTRk_EBa7OXqh4BmtRuXWOuCSX13CP7AYx2H3_hoejfHnVHXUIFNKurGwEcqv9euvV92rSwKUUhFCG64H3yStfQ7OHEzoHu-8Y7Qvkrg11GfT6QMsSu1ljmv9Eygqa8nA3KTE6yDWbLFkp6BMqdPwtTDWE-HlXQyJklS7tb6jJtKkmwhNUfJad2oK35X6MBnBKuJg43nIhvfsk4l0bJrP4vHDkXEeP7BxVL-EioqTuyPMKGbIFOn0ZTi_GM-J0tflcn7xca3_WI1DONXGg8OEGv_syHs6XH6Ts8jKF7Rtygalo2ireEDfOFqs9RytLDZohTqKFC3u2eX3-ap5g2s9vR9H44B8g0m01mPtUfFPUSg8cie_b4iMuJ-Fl0af1LecRm-UbusuWusJ5sZWXBIqJ3ejSzaYlgrtOaeKXreip98cAUar6rAot8MFB4w5M9JXax3aqvAms6LY0N9pIgrxKJX0NG7-P1I8rGsYtwyAH9BhQ8Xh17cHlBelP75_OJmTmThBt9tvIu7-yJVyQ0-q_uXWZLnX69ed1eq5lVqZO6eVucatzFVqfTnlrZ7y2xlMajWHb0TqrUZiLIktlDA7NcutnijsYrDc6olOG5DFVj2Ka5Ev0Yispd-dTNx3MnHfydxmrdxRmCHNeyuzjae03TxSE10347MPmUWaKzcXrO1DXRHwJhXVO_RtSvahQqXMdofdr3kzg-rFQs3tMT0n_8fS81CiGZjVi8HUm8nRlKKBx0fBVvoNL6sKmVrAK4k2EhZE2FFgOA2FzcxZDyLhqH2ugSYINb1QPYI3D4gu696i0cChKUkbpJnC9EeDP9sQlvXhKgrISIO82Y37M6_XoTPfUtX5Qh9ee_8ByjdiZA==)
+![SmallAIOS Architecture](https://kroki.io/plantuml/svg/eNp9Vd9v4kYQfuevGKUPTdRArtdcro0idMZADyUQiiGKVPdhY0_sVda71u46xGr7v3fGYMLBqS_WePab2W_n5xfnhfVVoSAqhFLB5D6CwCa59Jj4ymLnR7hFLMHn0sGzVAiOcdewGAXD6ahXpJAIayU6kB6kdjJFEKCkfumRbaAUJFZ4OhY6BUKatbuG1CTuQuxdc6FMJhOhuq8S172S-HTci9SlsKKAxBSl0ah95GsiYMlE6EzhHiTFZ1EpPzbaz0SBcBJhZhBWk5M9kMtFatZSZ_AslMPv3QB_dwAGInnJrKl0Ghpl7M3N2tgX1-_DD8NP40-jXxhibIr28Pjj52B09eF7HpR8ssLWDBqPxr-NPh_62Af8HF5-GHf-7eQcS-fRovF1iZ1OSW5FRq8baW_rk4bsnyG9WUiNNtand1JXb1Bak6BzZ3_BOzfhILyfMX4gLHYL9ELBC1qNysU64JRfXcI_sJhEYffhGp6M8eeUddQgUwq6sZAL5WP99utV9-qSAJVUhNCG88EvSRubgzsHU3rHO-8I7askblvq97PZIywq7WWBsf4JFKW1YmBhUuJ14Ot-sWSjoEqp0vCtNNYT4eVdBImSlLtY31ERadJNhSYvRaM7NaXvSn0YjGA1ZGeTecgH79GnI9Lx0fw-mjweHc6jRz4cN51QU3IKd4QZRwyZId2-DOcXkzlR-rpczi8-xvqP1SSEU4vPlaOe8IZKT2sq6LMjL7PR8pvYDa18RduGblA58rqKBvSNhotYz9HKMkcr1JGn4eKBTX6fr7a9GOvZw2Q4Ccg2mA5jPdEeFf-UpcIjc7L7hsiY61p4afRJ89rZcEPptqmmWE-xMLbm1FBauSpdkmNaKbTnHDLqckUjYHsFGK3qw-TcjhbsMMKkstLXsQ5tXXqTWVHm9HeaiFI8SSU9jZ3_9xSNmlxGLQPgRjosrCj8ummkoqz88fvD6ZyOiRN0u_2tx90fmVJsqLWaXy5Rlnu9flNhrZ5LqpW5glqZc9zKnKXWlkPe6im-ncG0UbP7rUg1tpUYS2ILJcxOzXKrJwo7Hyy3eqLTOmSxVY-jRuRHbEXW0u9OJu47mbjvZC6zVu4ozJDmvpVZ7ilsN09URNfbMdqHzCLNl5sL1vahyQi1RCrqd-hmWvahRqXMeofdz_l2FjULhorbY3pO9k-V5-FEszBrFoRpNpSjaUWDj6-CtfQ5L60amVrAq4k2E5ZE2JFjOA2FzcxZD4bCUflcA00SKnqhegTfNhA91m280eChacntvJnG9EcLIMsJy_pwNQzokAb6dkfuz75eh-7chKrzhT68_v4DuYFldg==)
 
 The picture is made from [`docs/architecture.puml`](docs/architecture.puml). After a change to that file run
 `python3 scripts/check_docs_counts.py --fix`, which writes the new link into this file. More views are in
@@ -92,7 +97,7 @@ The picture is made from [`docs/architecture.puml`](docs/architecture.puml). Aft
 | `smallaios-security` | SHA-3, AES-256-GCM, post-quantum and classical cryptography, capabilities, audit records, compliance data | works in part: used by the TLS client and audit export |
 | `smallaios-onnx-rt` | ONNX runtime: protobuf parser, <!--count:onnx-operators-->136<!--/count--> operators, language model code (tokenizer, sampling, Granite) | works |
 | `smallaios-ipc` | Publish/subscribe and dataflow runner in the style of Zenoh | library only: the container can start the runner, but it has no network transport |
-| `smallaios-net` | IPv4/IPv6, TCP/UDP, HTTP/2; QUIC and HTTP/3 framing with stand-in cryptography (**not secure**) | library only, except HTTP/2 for audit export |
+| `smallaios-net` | IPv4/IPv6, TCP/UDP, HTTP/2; QUIC and HTTP/3 framing without cryptography (refuses to connect) | library only, except HTTP/2 for audit export |
 | `smallaios-posix` | Small POSIX compatibility layer | library only |
 | `smallaios-fs` | GPT, squashfs, F2FS, overlay and raw-flash file systems | library only |
 | `smallaios-auth` | Password file, roles and login | works in part: used by audit export |
@@ -180,7 +185,7 @@ See:
 The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on every push to `develop` and `main`:
 
 - Format check (`cargo fmt`) and Clippy lint
-- Unit tests: the default group (at least <!--count:test-floor-->5,000<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
+- Unit tests: the default group (at least <!--count:test-floor-->7,350<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
 - QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed on a PC, not yet in a CI run
 - TLA+ and SPIN models

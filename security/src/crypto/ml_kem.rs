@@ -24,16 +24,30 @@
 //!
 //! # Validation status
 //!
-//! **Not yet checked against official test vectors** (NIST ACVP). The tests
-//! are round trips and internal checks, which do not prove that this code
-//! works with other implementations. This parameter set is also below
-//! CNSA 2.0, which asks for ML-KEM-1024.
+//! All NIST ACVP and Wycheproof vectors for ML-KEM-768 pass, including those
+//! with malformed keys and ciphertexts (`crypto/kat/ml_kem.rs`). This is not a
+//! CMVP or CAVP validation. The parameter set is below CNSA 2.0, which asks
+//! for ML-KEM-1024.
+//!
+//! Two deviations from FIPS 203: the caller provides `d || z` and `m` (§6 keeps
+//! such interfaces for tests), because this `no_std` crate has no random source
+//! of its own here; and secret intermediate values are never erased (§3.3 asks
+//! for it).
+//!
+//! Keys and ciphertexts made before 2026-12-30 do not work any more: the code
+//! before that followed neither FIPS 203 nor an earlier Kyber version.
+//!
+//! # Timing
+//!
+//! No value that depends on a secret is divided (see `compress_val`). The rest
+//! of the code has not been audited for constant time.
 
 #![allow(unused)]
 // Crypto code uses indexed loops for audit clarity and to match reference implementations.
 #![allow(clippy::needless_range_loop)]
 
-use super::sha3::{sha3_256, Sha3_256, Shake256};
+use super::constant_time::ct_eq;
+use super::sha3::{sha3_256, Sha3_512, Shake128, Shake256};
 use core::fmt;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -113,6 +127,10 @@ pub enum MlKemError {
     InvalidSecretKeyLength,
     /// Invalid ciphertext length.
     InvalidCiphertextLength,
+    /// The public key has a coefficient of 3329 or more (FIPS 203 §7.2).
+    InvalidPublicKey,
+    /// The secret key does not hold the hash of its public key (FIPS 203 §7.3).
+    InvalidSecretKey,
     /// Decapsulation failure (implicit rejection).
     DecapsulationFailure,
     /// RNG failure during key generation.
@@ -142,6 +160,10 @@ impl fmt::Display for MlKemError {
                     "invalid ciphertext length (expected {} bytes)",
                     ML_KEM_768_CT_LEN
                 )
+            }
+            Self::InvalidPublicKey => write!(f, "public key has a coefficient out of range"),
+            Self::InvalidSecretKey => {
+                write!(f, "secret key has a wrong hash of its public key")
             }
             Self::DecapsulationFailure => write!(f, "ML-KEM decapsulation failure"),
             Self::RngFailure => write!(f, "random number generation failure"),
@@ -412,12 +434,18 @@ impl Poly {
     }
 }
 
-/// Compress: round(2^d / q * x) mod 2^d
+/// Compress: round(2^d / q * x) mod 2^d, for x < q and d < 12.
+///
+/// `x` can be secret, and the time of a division instruction depends on its
+/// operands (KyberSlash). So the division by q is a multiplication with
+/// ceil(2^36 / q) and a shift. The result is exact for every input that can
+/// occur; the test `compress_matches_the_division` compares all of them.
 #[inline]
 fn compress_val(x: u16, d: usize) -> u16 {
-    let t = (x as u32) << d;
-    let t = t + (Q as u32 / 2); // round
-    let t = t / (Q as u32);
+    const SHIFT: u32 = 36;
+    const FACTOR: u64 = (1u64 << SHIFT).div_ceil(Q as u64);
+    let t = ((x as u64) << d) + (Q as u64 / 2); // round
+    let t = (t * FACTOR) >> SHIFT;
     (t & ((1 << d) - 1)) as u16
 }
 
@@ -431,13 +459,12 @@ fn decompress_val(x: u16, d: usize) -> i16 {
 
 // ─── Sampling ───────────────────────────────────────────────────────────────
 
-/// Sample polynomial from a uniform distribution using SHAKE128 (XOF).
-/// For ML-KEM we use SHAKE-128 for matrix sampling, but since we only have
-/// SHAKE-256, we use it (security is sufficient for Level 3).
-fn sample_ntt(seed: &[u8; 32], i: u8, j: u8) -> Poly {
-    let mut xof = Shake256::new();
+/// Sample the matrix entry `A[row][column]` in the NTT domain:
+/// SampleNTT(rho || column || row) with SHAKE128 (FIPS 203, algorithms 7 and 13).
+fn sample_ntt(seed: &[u8; 32], row: u8, column: u8) -> Poly {
+    let mut xof = Shake128::new();
     xof.absorb(seed).expect("absorb seed");
-    xof.absorb(&[i, j]).expect("absorb indices");
+    xof.absorb(&[column, row]).expect("absorb indices");
 
     let mut p = Poly::zero();
     let mut buf = [0u8; 3];
@@ -689,6 +716,15 @@ impl fmt::Debug for MlKemKeyPair {
 
 // ─── Internal K-PKE (lattice encryption) ─────────────────────────────────────
 
+/// Split the 64-byte output of G into its two halves.
+fn split_g(output: &[u8; 64]) -> ([u8; 32], [u8; 32]) {
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    first.copy_from_slice(&output[..32]);
+    second.copy_from_slice(&output[32..]);
+    (first, second)
+}
+
 /// K-PKE.KeyGen: Generate a lattice key pair.
 /// seed_d is 32 bytes used for key generation.
 fn k_pke_keygen(
@@ -697,24 +733,11 @@ fn k_pke_keygen(
     [u8; ML_KEM_768_K * POLY_BYTES + 32],
     [u8; ML_KEM_768_K * POLY_BYTES],
 ) {
-    // G(d) = (rho, sigma) where rho is 32 bytes for matrix, sigma for noise
-    let g_input = sha3_256(seed_d);
-    let rho: [u8; 32] = {
-        let mut r = [0u8; 32];
-        r.copy_from_slice(&g_input.as_bytes()[..32]);
-        r
-    };
-
-    // Use SHAKE256 to derive sigma (32 bytes) from the second hash
-    let mut hasher = Sha3_256::new();
-    hasher.update(&[1u8]); // domain separation
-    hasher.update(seed_d);
-    let sigma_digest = hasher.finalize().expect("finalize");
-    let sigma: [u8; 32] = {
-        let mut s = [0u8; 32];
-        s.copy_from_slice(sigma_digest.as_bytes());
-        s
-    };
+    // (rho, sigma) = G(d || k): rho for the matrix, sigma for the noise
+    let mut g = Sha3_512::new();
+    g.update(seed_d);
+    g.update(&[ML_KEM_768_K as u8]);
+    let (rho, sigma) = split_g(&g.finalize());
 
     // Generate matrix A (in NTT domain) from rho
     let mut a_hat = [[Poly::zero(); ML_KEM_768_K]; ML_KEM_768_K];
@@ -778,8 +801,11 @@ fn k_pke_keygen(
 }
 
 /// K-PKE.Encrypt: Encrypt a 32-byte message using the public key.
+///
+/// The key is an array, not a slice, so that no division by the size of a
+/// polynomial is left in the machine code (`scripts/check_secret_division.py`).
 fn k_pke_encrypt(
-    pk_bytes: &[u8],
+    pk_bytes: &[u8; ML_KEM_768_PK_LEN],
     msg: &[u8; 32],
     random_coins: &[u8; 32],
 ) -> [u8; ML_KEM_768_CT_LEN] {
@@ -788,13 +814,14 @@ fn k_pke_encrypt(
     for i in 0..ML_KEM_768_K {
         t_hat[i] = Poly::decode12(&pk_bytes[i * POLY_BYTES..(i + 1) * POLY_BYTES]);
     }
-    let rho: &[u8; 32] = pk_bytes[ML_KEM_768_K * POLY_BYTES..].try_into().unwrap();
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&pk_bytes[ML_KEM_768_K * POLY_BYTES..]);
 
     // Generate matrix A^T from rho (transposed)
     let mut a_hat_t = [[Poly::zero(); ML_KEM_768_K]; ML_KEM_768_K];
     for i in 0..ML_KEM_768_K {
         for j in 0..ML_KEM_768_K {
-            a_hat_t[i][j] = sample_ntt(rho, j as u8, i as u8); // transposed
+            a_hat_t[i][j] = sample_ntt(&rho, j as u8, i as u8); // transposed
         }
     }
 
@@ -807,7 +834,6 @@ fn k_pke_encrypt(
     for i in 0..ML_KEM_768_K {
         e1[i] = prf(random_coins, (ML_KEM_768_K + i) as u8, ETA2);
     }
-    // FIPS 203 §7.2 PRF(σ) deterministic noise sampling
     let e2 = prf(random_coins, (2 * ML_KEM_768_K) as u8, ETA2);
 
     // NTT(r)
@@ -907,10 +933,8 @@ fn decode_msg(msg: &[u8; 32]) -> Poly {
 fn encode_msg(p: &Poly) -> [u8; 32] {
     let mut msg = [0u8; 32];
     for i in 0..ML_KEM_N {
-        // Fully reduce to [0, q) before encoding
-        let c = barrett_reduce(p.coeffs[i] as i32) as u32;
-        // round(2 * c / q) mod 2
-        let bit = ((c * 2 + Q as u32 / 2) / Q as u32) & 1;
+        // Fully reduce to [0, q), then round(2 * c / q) mod 2
+        let bit = compress_val(barrett_reduce(p.coeffs[i] as i32) as u16, 1);
         msg[i / 8] |= (bit as u8) << (i % 8);
     }
     msg
@@ -952,115 +976,111 @@ pub fn ml_kem_768_keygen(seed: &[u8; 64]) -> Result<MlKemKeyPair, MlKemError> {
     })
 }
 
+/// Encapsulation key check (FIPS 203 §7.2): every coefficient is below q.
+///
+/// The key is public, so this may take a variable time.
+fn check_public_key(pk: &[u8]) -> Result<(), MlKemError> {
+    for encoded in pk[..ML_KEM_768_K * POLY_BYTES].chunks_exact(POLY_BYTES) {
+        let poly = Poly::decode12(encoded);
+        if poly.coeffs.iter().any(|c| *c >= ML_KEM_Q as i16) {
+            return Err(MlKemError::InvalidPublicKey);
+        }
+    }
+    Ok(())
+}
+
+/// The parts of a secret key: `dk_PKE || ek || H(ek) || z`.
+struct SecretKeyParts<'a> {
+    pke: &'a [u8],
+    public_key: &'a [u8; ML_KEM_768_PK_LEN],
+    public_key_hash: &'a [u8],
+    z: &'a [u8],
+}
+
+fn split_secret_key(sk: &[u8; ML_KEM_768_SK_LEN]) -> SecretKeyParts<'_> {
+    let (pke, rest) = sk.split_at(ML_KEM_768_K * POLY_BYTES);
+    let (public_key, rest) = rest.split_first_chunk().expect("fixed length");
+    let (public_key_hash, z) = rest.split_at(32);
+    SecretKeyParts {
+        pke,
+        public_key,
+        public_key_hash,
+        z,
+    }
+}
+
+/// (K, r) = G(m || H(ek))
+fn derive_key_and_coins(m: &[u8; 32], pk_hash: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let mut g = Sha3_512::new();
+    g.update(m);
+    g.update(pk_hash);
+    split_g(&g.finalize())
+}
+
 /// Encapsulate: generate a shared secret and ciphertext using a public key.
 ///
-/// Requires a 32-byte random seed from the CSPRNG.
+/// Requires a 32-byte random seed from the CSPRNG, the `m` of FIPS 203.
+///
+/// # Errors
+///
+/// [`MlKemError::InvalidPublicKey`] if a coefficient of the key is 3329 or more.
 pub fn ml_kem_768_encaps(
     pk: &MlKemPublicKey,
     random_seed: &[u8; 32],
 ) -> Result<(MlKemCiphertext, MlKemSharedSecret), MlKemError> {
-    let pk_bytes = pk.as_bytes();
+    let pk_bytes = &pk.bytes;
+    check_public_key(pk_bytes)?;
 
-    // m = random_seed (the message to encrypt)
-    let m = random_seed;
-
-    // (K_bar, r) = G(m || H(pk))
     let pk_hash = sha3_256(pk_bytes);
-    let mut g_input = [0u8; 64];
-    g_input[..32].copy_from_slice(m);
-    g_input[32..].copy_from_slice(pk_hash.as_bytes());
-    let g_output = sha3_512_from_shake(&g_input);
-    let k_bar: &[u8; 32] = g_output[..32].try_into().unwrap();
-    let r: &[u8; 32] = g_output[32..].try_into().unwrap();
-
-    // c = K-PKE.Encrypt(pk, m, r)
-    let ct_bytes = k_pke_encrypt(pk_bytes, m, r);
-
-    // K = KDF(K_bar || H(c))
-    let ct_hash = sha3_256(&ct_bytes);
-    let mut kdf_input = [0u8; 64];
-    kdf_input[..32].copy_from_slice(k_bar);
-    kdf_input[32..].copy_from_slice(ct_hash.as_bytes());
-    let shared_secret = sha3_256(&kdf_input);
-
-    let mut ss_bytes = [0u8; ML_KEM_768_SS_LEN];
-    ss_bytes.copy_from_slice(shared_secret.as_bytes());
+    let (shared_secret, coins) = derive_key_and_coins(random_seed, pk_hash.as_bytes());
+    let ct_bytes = k_pke_encrypt(pk_bytes, random_seed, &coins);
 
     Ok((
         MlKemCiphertext::from_bytes(ct_bytes),
-        MlKemSharedSecret::from_bytes(ss_bytes),
+        MlKemSharedSecret::from_bytes(shared_secret),
     ))
 }
 
 /// Decapsulate: recover the shared secret from ciphertext using the secret key.
 ///
-/// Uses implicit rejection: if decapsulation fails, a pseudorandom
-/// shared secret is returned (derived from sk and ct) to prevent
-/// chosen-ciphertext attacks.
+/// Uses implicit rejection: a ciphertext that nobody made with this key gives
+/// **no error**, but a pseudorandom shared secret derived from the secret key
+/// and the ciphertext. An error there would help an attacker.
+///
+/// # Errors
+///
+/// [`MlKemError::InvalidSecretKey`] if the key does not hold the hash of its
+/// public key.
 pub fn ml_kem_768_decaps(
     sk: &MlKemSecretKey,
     ct: &MlKemCiphertext,
 ) -> Result<MlKemSharedSecret, MlKemError> {
-    let sk_bytes = sk.as_bytes();
+    let key = split_secret_key(&sk.bytes);
     let ct_bytes = ct.as_bytes();
+    if !ct_eq(sha3_256(key.public_key).as_bytes(), key.public_key_hash).to_bool() {
+        return Err(MlKemError::InvalidSecretKey);
+    }
 
-    // Parse secret key components
-    let sk_core = &sk_bytes[..ML_KEM_768_K * POLY_BYTES];
-    let pk_bytes =
-        &sk_bytes[ML_KEM_768_K * POLY_BYTES..ML_KEM_768_K * POLY_BYTES + ML_KEM_768_PK_LEN];
-    let h_pk = &sk_bytes[ML_KEM_768_K * POLY_BYTES + ML_KEM_768_PK_LEN
-        ..ML_KEM_768_K * POLY_BYTES + ML_KEM_768_PK_LEN + 32];
-    let z = &sk_bytes[ML_KEM_768_K * POLY_BYTES + ML_KEM_768_PK_LEN + 32..];
-
-    // m' = K-PKE.Decrypt(sk_core, ct)
-    let m_prime = k_pke_decrypt(sk_core, ct_bytes);
-
-    // (K_bar', r') = G(m' || H(pk))
-    let mut g_input = [0u8; 64];
-    g_input[..32].copy_from_slice(&m_prime);
-    g_input[32..].copy_from_slice(h_pk);
-    let g_output = sha3_512_from_shake(&g_input);
-    let k_bar_prime: &[u8; 32] = g_output[..32].try_into().unwrap();
-    let r_prime: &[u8; 32] = g_output[32..].try_into().unwrap();
-
-    // c' = K-PKE.Encrypt(pk, m', r')
-    let ct_prime = k_pke_encrypt(pk_bytes, &m_prime, r_prime);
-
-    // Constant-time comparison: if c == c', use K_bar', else use rejection value
-    let ct_eq = super::constant_time::ct_eq(ct_bytes, &ct_prime);
+    // m' = K-PKE.Decrypt(dk_PKE, c), then encrypt it again
+    let m_prime = k_pke_decrypt(key.pke, ct_bytes);
+    let (k_accept, coins) = derive_key_and_coins(&m_prime, key.public_key_hash);
+    let ct_prime = k_pke_encrypt(key.public_key, &m_prime, &coins);
 
     // K_reject = J(z || c) where J is SHAKE256
     let mut reject_xof = Shake256::new();
-    reject_xof.absorb(z).expect("absorb z");
+    reject_xof.absorb(key.z).expect("absorb z");
     reject_xof.absorb(ct_bytes).expect("absorb ct");
     let mut k_reject = [0u8; 32];
     reject_xof.squeeze(&mut k_reject).expect("squeeze");
 
-    // K = KDF(K_bar || H(c))
-    let ct_hash = sha3_256(ct_bytes);
-    let mut kdf_input = [0u8; 64];
-    kdf_input[..32].copy_from_slice(k_bar_prime);
-    kdf_input[32..].copy_from_slice(ct_hash.as_bytes());
-    let k_accept_digest = sha3_256(&kdf_input);
-    let k_accept = k_accept_digest.as_bytes();
-
-    // Constant-time select: use k_accept if ct matches, k_reject otherwise
+    // Compare and select without a branch on the result.
+    let mask = ct_eq(ct_bytes, &ct_prime).mask();
     let mut ss = [0u8; ML_KEM_768_SS_LEN];
-    let mask = ct_eq.mask();
     for i in 0..ML_KEM_768_SS_LEN {
         ss[i] = (mask & k_accept[i]) | (!mask & k_reject[i]);
     }
 
     Ok(MlKemSharedSecret::from_bytes(ss))
-}
-
-/// SHA3-512-like function using SHAKE256 (we produce 64 bytes).
-fn sha3_512_from_shake(input: &[u8]) -> [u8; 64] {
-    let mut xof = Shake256::new();
-    xof.absorb(input).expect("absorb");
-    let mut out = [0u8; 64];
-    xof.squeeze(&mut out).expect("squeeze");
-    out
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1351,6 +1371,83 @@ mod tests {
 
         // With zero noise, the recovered message MUST match
         assert_eq!(msg, recovered, "Algebraic core failed: v - s*u != msg");
+    }
+
+    /// The formula that `compress_val` replaces, with its division.
+    fn compress_with_division(x: u16, d: usize) -> u16 {
+        let t = (((x as u32) << d) + Q as u32 / 2) / Q as u32;
+        (t & ((1 << d) - 1)) as u16
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "36,619 pure integer comparisons, slow under Miri")]
+    fn compress_matches_the_division() {
+        for d in 1..12 {
+            for x in 0..ML_KEM_Q {
+                assert_eq!(
+                    compress_val(x, d),
+                    compress_with_division(x, d),
+                    "x = {x}, d = {d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn public_key_with_a_coefficient_of_q_is_refused() {
+        let pair = ml_kem_768_keygen(&[7; 64]).unwrap();
+        // The last coefficient of the last polynomial, then the first one.
+        for (at, low) in [(1149, false), (0, true)] {
+            for (value, ok) in [(ML_KEM_Q - 1, true), (ML_KEM_Q, false), (4095, false)] {
+                let mut key = [0u8; ML_KEM_768_PK_LEN];
+                key.copy_from_slice(pair.public_key.as_bytes());
+                if low {
+                    key[at] = value as u8;
+                    key[at + 1] = (key[at + 1] & 0xF0) | (value >> 8) as u8;
+                } else {
+                    key[at + 1] = (key[at + 1] & 0x0F) | (value << 4) as u8;
+                    key[at + 2] = (value >> 4) as u8;
+                }
+                let result = ml_kem_768_encaps(&MlKemPublicKey::from_bytes(key), &[1; 32]);
+                let expected = if ok {
+                    None
+                } else {
+                    Some(MlKemError::InvalidPublicKey)
+                };
+                assert_eq!(result.err(), expected, "coefficient {value} at byte {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn secret_key_with_a_wrong_hash_is_refused() {
+        let pair = ml_kem_768_keygen(&[7; 64]).unwrap();
+        let (ct, _) = ml_kem_768_encaps(&pair.public_key, &[1; 32]).unwrap();
+        // One bit in the public key, then one in its hash.
+        for at in [ML_KEM_768_K * POLY_BYTES, ML_KEM_768_SK_LEN - 64] {
+            let mut key = pair.secret_key.bytes;
+            key[at] ^= 1;
+            assert_eq!(
+                ml_kem_768_decaps(&MlKemSecretKey::from_bytes(key), &ct),
+                Err(MlKemError::InvalidSecretKey)
+            );
+        }
+    }
+
+    #[test]
+    fn changed_ciphertext_is_rejected_implicitly() {
+        let pair = ml_kem_768_keygen(&[7; 64]).unwrap();
+        let (ct, ss) = ml_kem_768_encaps(&pair.public_key, &[1; 32]).unwrap();
+        let mut bytes = ct.bytes;
+        bytes[500] ^= 1;
+        let mut expected = [0u8; 32];
+        let mut j = Shake256::new();
+        j.absorb(&[7; 32]).unwrap(); // z
+        j.absorb(&bytes).unwrap();
+        j.squeeze(&mut expected).unwrap();
+        let got = ml_kem_768_decaps(&pair.secret_key, &MlKemCiphertext::from_bytes(bytes)).unwrap();
+        assert_eq!(got.as_bytes(), &expected);
+        assert_ne!(got, ss);
     }
 
     // ─── Full KEM roundtrip test ────────────────────────────────────────────

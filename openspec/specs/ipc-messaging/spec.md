@@ -5,8 +5,7 @@ Defines the message layer through which SmallAIOS is meant to serve inference,
 health, metrics and logs: key expressions, publish/subscribe, request/reply,
 shared-memory and TCP transports, and the binary inference format. The `ipc`
 crate implements the routing and frame formats as a library; it opens no
-network listener, and its TLS module is a placeholder that provides no
-encryption.
+network listener. It has no TLS: a request to enable TLS fails with an error.
 
 ## Requirements
 ### Requirement: Key Expression Matching

@@ -45,7 +45,7 @@ package "Layer 1 — Services" {
   [**auth**  K S\naccounts, roles, login] <<works>> as AUT
   [**audit-export**  S\nimmudb client] <<works>> as AUD
   [**tls-client**  K S\nTLS 1.3, outbound] <<works>> as TLS
-  [**net**  K\nIPv4/6, TCP, HTTP/2 framing\nQUIC/H3 (stand-in crypto,\nnot secure)] <<library>> as NET
+  [**net**  K\nIPv4/6, TCP, HTTP/2 framing\nQUIC/H3 (no crypto,\nrefuses to connect)] <<library>> as NET
 }
 
 ' === Layer 2, devices ===

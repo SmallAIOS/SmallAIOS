@@ -579,7 +579,7 @@ mod tests {
         );
     }
 
-    /// Verify CSPRNG stub behavior (seed sets seeded flag, generate returns NotImplemented).
+    /// An unseeded CSPRNG refuses; a seeded one produces bytes.
     #[test]
     fn test_csprng_produces_different_values() {
         use smallaios_security::crypto::csprng::{Csprng, CsprngError, CsprngSeed};

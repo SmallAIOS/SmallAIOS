@@ -4,8 +4,8 @@
 Defines the tamper-evident audit log: the record fields, the hash chain,
 flushing and rotation, and the records that the audit exporter and the
 container service write. The container writes this log when it is built with
-`audit-export`; signed checkpoints and the kernel's own denial records are not
-connected yet.
+`audit-export`. Signed checkpoints are off by default and refused while no
+signer exists. The kernel's own denial records are not connected yet.
 
 ## Requirements
 

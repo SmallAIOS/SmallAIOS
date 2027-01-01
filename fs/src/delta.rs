@@ -389,7 +389,7 @@ fn verify_patch(
     let mut sig_arr = [0u8; ML_DSA_65_SIG_LEN];
     sig_arr.copy_from_slice(delta_signature);
     let sig = MlDsaSignature::from_bytes(sig_arr);
-    match ml_dsa_65_verify(&pk, patch, &sig) {
+    match ml_dsa_65_verify(&pk, patch, b"", &sig) {
         Ok(()) => {}
         Err(MlDsaError::VerificationFailed) => return Err(DeltaError::SignatureInvalid),
         Err(_) => return Err(DeltaError::SignatureInvalid),
@@ -632,7 +632,7 @@ mod tests {
         let kp = ml_dsa_65_keygen(seed).unwrap();
         let pk = kp.public_key.as_bytes().to_vec();
         let nonce = [0xA5u8; 32];
-        let sig = ml_dsa_65_sign(&kp.secret_key, &patch, &nonce).unwrap();
+        let sig = ml_dsa_65_sign(&kp.secret_key, &patch, b"", &nonce).unwrap();
         (patch, sig.as_bytes().to_vec(), pk)
     }
 

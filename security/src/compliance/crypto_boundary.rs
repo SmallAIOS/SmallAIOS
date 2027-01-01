@@ -1,13 +1,16 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! FIPS 140-3 Level 1 crypto module boundary definition.
+//! Crypto module boundary, designed after FIPS 140-3 Level 1.
 //!
-//! Defines the approved algorithms, their FIPS references, and provides
-//! boundary enforcement that ensures only approved algorithms are used.
+//! The module is **not validated** and has no certificate. This file lists
+//! algorithms that NIST approves and that belong inside the boundary. It is a
+//! table: nothing here stops a caller from using another algorithm, and the
+//! crate uses others (for example X25519, ChaCha20-Poly1305 and Argon2id).
 //! Also implements key rotation scheduling (time-based and usage-based).
 
-/// FIPS-approved cryptographic algorithms in the SmallAIOS crypto module.
+/// NIST-approved algorithms that belong to the SmallAIOS crypto module.
+/// [`Self::is_implemented`] says whether the code follows the standard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ApprovedAlgorithm {
@@ -21,12 +24,14 @@ pub enum ApprovedAlgorithm {
     MlKem768 = 3,
     /// ML-DSA-65 digital signature (FIPS 204).
     MlDsa65 = 4,
-    /// HKDF-SHA3-256 key derivation (SP 800-56C).
+    /// HKDF-SHA3-256 key derivation (SP 800-56C). The crate has HKDF with
+    /// SHA-2 only.
     HkdfSha3 = 5,
 }
 
 impl ApprovedAlgorithm {
-    /// FIPS document reference for this algorithm.
+    /// The document that defines this algorithm. No claim that the code
+    /// follows it.
     pub fn fips_reference(&self) -> &'static str {
         match self {
             Self::Sha3_256 => "FIPS 202",
@@ -62,15 +67,16 @@ impl ApprovedAlgorithm {
         }
     }
 
-    /// Whether this algorithm is fully implemented (vs stub).
+    /// Whether this crate implements the algorithm as its standard defines it.
+    ///
+    /// `true` needs a replay of the official vectors (`crypto::kat`,
+    /// `docs/crypto-validation.md`). It says nothing about FIPS validation.
     pub fn is_implemented(&self) -> bool {
         match self {
-            Self::Sha3_256 => true,   // Production implementation
-            Self::Shake256 => true,   // Production implementation
-            Self::Aes256Gcm => false, // Stub
-            Self::MlKem768 => false,  // Stub
-            Self::MlDsa65 => false,   // Stub
-            Self::HkdfSha3 => false,  // Stub
+            Self::Sha3_256 | Self::Shake256 | Self::Aes256Gcm | Self::MlKem768 | Self::MlDsa65 => {
+                true
+            }
+            Self::HkdfSha3 => false,
         }
     }
 
@@ -102,11 +108,11 @@ pub fn is_approved(algorithm: ApprovedAlgorithm) -> bool {
     ALL_APPROVED.contains(&algorithm)
 }
 
-/// Count of implemented vs stub algorithms.
+/// Count of algorithms that follow their standard, and of the others.
 pub fn implementation_status() -> (usize, usize) {
     let implemented = ALL_APPROVED.iter().filter(|a| a.is_implemented()).count();
-    let stub = ALL_APPROVED.len() - implemented;
-    (implemented, stub)
+    let missing = ALL_APPROVED.len() - implemented;
+    (implemented, missing)
 }
 
 // ─── Key Rotation Scheduling ────────────────────────────────────────────────
@@ -211,10 +217,10 @@ mod tests {
 
     #[test]
     fn implementation_status_count() {
-        let (implemented, stub) = implementation_status();
-        assert_eq!(implemented, 2); // SHA-3 and SHAKE256
-        assert_eq!(stub, 4); // AES-GCM, ML-KEM, ML-DSA, HKDF
-        assert_eq!(implemented + stub, ALL_APPROVED.len());
+        let (implemented, missing) = implementation_status();
+        assert_eq!(implemented, 5);
+        assert_eq!(missing, 1); // HKDF-SHA3
+        assert_eq!(implemented + missing, ALL_APPROVED.len());
     }
 
     #[test]

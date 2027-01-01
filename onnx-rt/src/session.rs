@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::graph::{build_execution_graph, ExecutionGraph};
+use crate::model_verify::ModelVerifyResult;
 use crate::onnx_types::{ModelProto, TensorProto, CURRENT_IR_VERSION};
 use crate::operators::OperatorRegistry;
 use crate::optimizer::{optimize, OptimizationLevel, OptimizerConfig};
@@ -550,18 +551,58 @@ pub fn validate_model(model: &ModelProto) -> Result<(), SessionError> {
 // Top-level model loading
 // ---------------------------------------------------------------------------
 
+/// A parsed model, and what is known about its signature.
+#[derive(Debug)]
+pub struct LoadedModel {
+    /// The decoded protobuf.
+    pub model: ModelProto,
+    /// Outcome of the signature check. Show it to whoever runs the model:
+    /// loading succeeds for models that nobody verified.
+    pub verification: ModelVerifyResult,
+}
+
 /// Attempts to load and parse an ONNX model from raw bytes.
 ///
 /// Validates the magic byte and minimum size, then decodes the
 /// protobuf payload into a `ModelProto`.
-pub fn load_model(data: &[u8]) -> Result<ModelProto, SessionError> {
-    // Verified boot: check model signature before parsing
+///
+/// A model that carries signature data is refused, because this version
+/// cannot check it. Builds with `verified-boot` apply the default policy;
+/// see [`load_model_with_policy`] for the others.
+pub fn load_model(data: &[u8]) -> Result<LoadedModel, SessionError> {
     #[cfg(feature = "verified-boot")]
     {
-        let policy = smallaios_security::crypto::verify::VerificationPolicy::default();
-        crate::model_verify::verify_model_data(data, policy)?;
+        load_model_with_policy(
+            data,
+            smallaios_security::crypto::verify::VerificationPolicy::default(),
+        )
     }
+    #[cfg(not(feature = "verified-boot"))]
+    {
+        crate::model_verify::refuse_uncheckable_signature(data)?;
+        Ok(LoadedModel {
+            model: decode_model_bytes(data)?,
+            verification: ModelVerifyResult::NotChecked,
+        })
+    }
+}
 
+/// [`load_model`] with an explicit signature policy.
+#[cfg(feature = "verified-boot")]
+pub fn load_model_with_policy(
+    data: &[u8],
+    policy: smallaios_security::crypto::verify::VerificationPolicy,
+) -> Result<LoadedModel, SessionError> {
+    // Before parsing: a refused model never reaches the decoder.
+    let verification = crate::model_verify::verify_model_data(data, policy)?;
+    Ok(LoadedModel {
+        model: decode_model_bytes(data)?,
+        verification,
+    })
+}
+
+/// Validates the container format and decodes the protobuf payload.
+fn decode_model_bytes(data: &[u8]) -> Result<ModelProto, SessionError> {
     if data.len() < MIN_MODEL_SIZE {
         return Err(SessionError::ModelLoadFailed(String::from(
             "data too small to be a valid ONNX model",
@@ -1605,7 +1646,7 @@ mod tests {
         ];
         let result = load_model(&data);
         assert!(result.is_ok(), "expected Ok, got {:?}", result);
-        let model = result.unwrap();
+        let model = result.unwrap().model;
         assert_eq!(model.ir_version, 7);
         assert_eq!(model.opset_import.len(), 1);
         assert_eq!(model.opset_import[0].version, 17);

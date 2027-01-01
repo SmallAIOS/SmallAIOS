@@ -21,7 +21,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | TCP/IP and QUIC, IPC transport, POSIX calls, file systems, bus, USB, SDR and peripheral drivers | library only | the crates below |
 | Task scheduler, capabilities, verified boot, network, IPC and storage in a bare-metal kernel | planned | no `kernel_main` calls them |
 | Granite on the bare Jetson Orin NX, on the CPU (feature `llm`): one prompt, one core, answer on serial | works, own build only | `arch/aarch64/src/boot_uefi.rs`, [`benchmarks/granite-orin-bare-metal.md`](benchmarks/granite-orin-bare-metal.md) |
-| The GPU on the bare Jetson Orin (open pull requests #297 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
+| The GPU on the bare Jetson Orin NX (feature `orin-gpu`): Granite's matrix products, through a driver of our own | works, own build only | `arch/nvidia/src/tegra234/`, [`benchmarks/granite-orin-ga10b.md`](benchmarks/granite-orin-ga10b.md) |
 
 "Library only" means: the code is built and tested, but no program does its real work with it yet. The diagrams in [`docs/architecture/`](architecture/README.md) show the same states in color.
 
@@ -67,7 +67,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | 0 | `smallaios-compute` | Interface for compute back ends: device registry, kernel dispatch, tensor buffers | library only |
 | 0 | `smallaios-sched-types` | Shared types: `OperatorClass`, `OperatorBudget`, `BudgetResult` | works |
 | 1 | `smallaios-onnx-rt` | ONNX runtime written from scratch: protobuf parser, optimizer, <!--count:onnx-operators-->136<!--/count--> operators, CUDA code, language models | works |
-| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/2 framing; QUIC/HTTP3 framing with stand-in cryptography (**not secure**) | library only, except HTTP/2 framing for audit export |
+| 1 | `smallaios-net` | IPv4/IPv6, TCP/UDP, ARP/NDP; HTTP/2 framing; QUIC/HTTP3 framing without cryptography (refuses to connect) | library only, except HTTP/2 framing for audit export |
 | 1 | `smallaios-ipc` | Zenoh-inspired pub/sub messaging inside the process | library only |
 | 1 | `smallaios-posix` | Small POSIX compatibility layer | library only |
 | 1 | `smallaios-fs` | squashfs, F2FS and littlefs | library only |
@@ -159,15 +159,15 @@ The library crates are `#![no_std]`; `onnx-rt` uses `std` only with its feature 
 
 ### Post-Quantum Cryptography by Default
 
-This is a design goal. The `security` crate implements ML-KEM-768 (key encapsulation) and ML-DSA-65 (signatures) alongside X25519 and Ed25519, and its `pqc-hybrid` feature is on by default.
+This is a design goal. The `security` crate contains ML-KEM-768 (key encapsulation) and ML-DSA-65 (signatures) alongside X25519 and Ed25519, and its `pqc-hybrid` feature is on by default.
 
 State today:
 
-- **Works:** the outbound TLS 1.3 client (`tls-client`) can use X25519 with ML-KEM-768. This is off by default (`require_pqc = false`).
+- **Works, off by default:** the outbound TLS 1.3 client (`tls-client`) can use X25519 with ML-KEM-768 (`require_pqc = true`). CI tests it against the TLS server of the Go library.
 - **Library only:** ML-DSA-65 signature checks (`fs`, `security`). No program calls them.
-- **Not secure:** the hybrid key exchange in `net/src/quic/tls.rs`. Its key derivation and transcript hash are XOR stand-ins, and it runs no ML-KEM-768 operation.
+- **Refused:** QUIC in `net/src/quic/`. It has no key derivation, packet encryption or transcript hash, so it returns an error.
 - **No protection for inbound traffic:** the container serves plain HTTP.
-- **Not validated:** ML-KEM-768 and ML-DSA-65 have not been checked against official test vectors yet, and they are below the CNSA 2.0 parameter sets (ML-KEM-1024, ML-DSA-87). A plan, `pqc-cnsa2-migration-v1`, is being written.
+- **Limits:** ML-KEM-768 and ML-DSA-65 pass the official NIST and Wycheproof vectors, but are not FIPS validated. They are below the CNSA 2.0 parameter sets (ML-KEM-1024, ML-DSA-87); `pqc-cnsa2-migration-v1` plans the larger ones.
 
 ### DO-178C DAL A Compliance Target
 
@@ -249,7 +249,7 @@ One dev-dependency cycle exists and is intentional:
 security ──[dev-dep]──▶ net ──[normal]──▶ kernel ──[normal]──▶ security
 ```
 
-`security` has a dev-dependency on `net` for integration testing (running the handshake messages of `net::quic::tls`, whose key derivation is a stand-in, next to the real primitives). This creates a cycle in the full dependency graph but **not** in the production graph. Cargo handles this correctly — dev-dependencies are only compiled for `cargo test` of that specific crate and are never included in release builds.
+`security` has a dev-dependency on `net` for integration testing (a test that QUIC in `net` refuses to run, next to tests of the real primitives). This creates a cycle in the full dependency graph but **not** in the production graph. Cargo handles this correctly — dev-dependencies are only compiled for `cargo test` of that specific crate and are never included in release builds.
 
 ### Enforcement Mechanism
 

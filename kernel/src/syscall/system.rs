@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn boot_success_dispatches_through_table() {
+    fn boot_success_is_refused_by_dispatch_without_a_role() {
         use crate::syscall::dispatch;
         use crate::syscall::nr;
 
@@ -580,10 +580,10 @@ mod tests {
         let (_provider, provider_raw) = install_mock_provider();
 
         let args = SyscallArgs::zero(nr::SYS_BOOT_SUCCESS);
-        // dispatch returns 0 (Success) when auth_gate is off (boot
-        // default), regardless of role.
+        // Root calls are checked while auth_gate is off (boot default):
+        // a slot must not be committed by a caller without a role.
         let r = dispatch(&args);
-        assert_eq!(r, SyscallError::Success.as_i64());
+        assert_eq!(r, crate::auth::ERRNO_EACCES);
         reclaim_provider(provider_raw);
     }
 
@@ -610,10 +610,7 @@ mod tests {
     fn boot_success_handler_in_dispatch_table() {
         // Confirm the SYS_BOOT_SUCCESS slot is wired up at table-init
         // time; without this, the handler would never be invoked even
-        // if a provider is installed. The fact that dispatch reaches
-        // sys_boot_success is asserted indirectly by
-        // boot_success_dispatches_through_table — this assertion is
-        // the explicit slot-coverage check.
+        // if a provider is installed.
         use crate::syscall::nr;
         assert_eq!(nr::SYS_BOOT_SUCCESS, 0x57);
     }

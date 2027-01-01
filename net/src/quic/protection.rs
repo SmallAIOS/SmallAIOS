@@ -6,11 +6,11 @@
 //! Provides AEAD encrypt/decrypt interface for QUIC packet payloads
 //! and header protection for packet number confidentiality.
 //!
-//! # WARNING: stand-in cryptography, NOT SECURE
+//! # Interface only: every operation is refused
 //!
-//! **Do not use this module to protect data.** It only defines the interface.
-//! Encryption XORs the payload with one key byte and the nonce, the tag is
-//! XOR arithmetic, and header protection is XOR as well. Real AES-256-GCM and
+//! Protecting and unprotecting packets returns
+//! [`NetError::CryptoUnavailable`]. Behind the refusal are XOR stand-ins that
+//! only the unit tests of this crate can reach. Real AES-256-GCM and
 //! ChaCha20-Poly1305 exist in the security crate but are not connected here.
 
 use crate::NetError;
@@ -111,8 +111,9 @@ impl PacketProtectionKeys {
 /// Stand-in for AEAD encryption. **NOT SECURE:** it XORs the plaintext with
 /// one key byte and the nonce, and appends a tag that can be forged.
 ///
-/// Real implementation would use AES-256-GCM or ChaCha20-Poly1305 from
-/// the security crate.
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn aead_encrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -120,6 +121,7 @@ pub fn aead_encrypt(
     plaintext: &[u8],
     output: &mut [u8],
 ) -> Result<usize, NetError> {
+    super::require_crypto()?;
     let total = plaintext.len() + AEAD_TAG_LEN;
     if output.len() < total {
         return Err(NetError::BufferTooSmall);
@@ -152,6 +154,10 @@ pub fn aead_encrypt(
 }
 
 /// Stand-in for AEAD decryption, reverses [`aead_encrypt`]. **NOT SECURE.**
+///
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn aead_decrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -159,6 +165,7 @@ pub fn aead_decrypt(
     ciphertext: &[u8],
     output: &mut [u8],
 ) -> Result<usize, NetError> {
+    super::require_crypto()?;
     if ciphertext.len() < AEAD_TAG_LEN {
         return Err(NetError::PacketTooShort);
     }
@@ -199,12 +206,17 @@ pub fn aead_decrypt(
 }
 
 /// Stand-in for header protection. **NOT SECURE:** the mask is XOR arithmetic.
+///
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn apply_header_protection(
     hp_key: &[u8],
     sample: &[u8; HP_SAMPLE_LEN],
     first_byte: &mut u8,
     pn_bytes: &mut [u8],
-) {
+) -> Result<(), NetError> {
+    super::require_crypto()?;
     // Stub: derive mask from hp_key and sample via XOR
     let mut mask = [0u8; 5];
     for (i, m) in mask.iter_mut().enumerate() {
@@ -225,6 +237,7 @@ pub fn apply_header_protection(
             *byte ^= mask[i + 1];
         }
     }
+    Ok(())
 }
 
 /// Remove header protection (same operation as apply — XOR is its own inverse).
@@ -233,9 +246,9 @@ pub fn remove_header_protection(
     sample: &[u8; HP_SAMPLE_LEN],
     first_byte: &mut u8,
     pn_bytes: &mut [u8],
-) {
+) -> Result<(), NetError> {
     // XOR is self-inverse — same function
-    apply_header_protection(hp_key, sample, first_byte, pn_bytes);
+    apply_header_protection(hp_key, sample, first_byte, pn_bytes)
 }
 
 #[cfg(test)]
@@ -381,11 +394,11 @@ mod tests {
         let mut pn_bytes = [0x00, 0x01, 0x02, 0x03];
         let original_pn = pn_bytes;
 
-        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes);
+        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes).unwrap();
         // Should be different now
         assert_ne!(first_byte, original_first);
 
-        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes);
+        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes).unwrap();
         assert_eq!(first_byte, original_first);
         assert_eq!(pn_bytes, original_pn);
     }
@@ -398,10 +411,10 @@ mod tests {
         let original = first_byte;
         let mut pn = [0x00];
 
-        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn);
+        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn).unwrap();
         assert_ne!(first_byte, original);
 
-        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn);
+        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn).unwrap();
         assert_eq!(first_byte, original);
     }
 

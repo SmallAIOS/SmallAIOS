@@ -23,8 +23,8 @@
 //!   `audit.max_total_disk_bytes` failsafe.
 //! - [`denial`] — token-bucket rate limiter (10/s/user) coalescing
 //!   excess denials into a single `DENY_BURST` record.
-//! - [`checkpoint`] — opt-in ML-DSA-65 signed checkpoints behind
-//!   `audit.signed_checkpoints.enabled`.
+//! - [`checkpoint`] — interface for signed checkpoints. No signer exists,
+//!   and the configuration refuses `audit.signed_checkpoints = true`.
 //!
 //! ## Architectural shape
 //!

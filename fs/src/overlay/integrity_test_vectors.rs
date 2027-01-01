@@ -76,7 +76,7 @@ pub fn attacker_keypair() -> MlDsaKeyPair {
 /// signature bytes. Wraps the test-only helper in
 /// `smallaios_security::crypto::ml_dsa`.
 pub fn sign_message(kp: &MlDsaKeyPair, message: &[u8]) -> MlDsaSignature {
-    ml_dsa_65_sign(&kp.secret_key, message, &SIGN_RNG_SEED).expect("sign")
+    ml_dsa_65_sign(&kp.secret_key, message, b"", &SIGN_RNG_SEED).expect("sign")
 }
 
 /// Convenience: sign `message` and return the raw signature bytes

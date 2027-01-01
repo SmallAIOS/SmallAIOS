@@ -184,10 +184,7 @@ pub fn validate_field(path: &ConfigPath, value: &Value) -> Result<(), Error> {
                 "audit.max_total_disk_bytes too small",
             )
         }
-        "audit.signed_checkpoints" => {
-            let _ = value.as_bool()?;
-            Ok(())
-        }
+        "audit.signed_checkpoints" => check_no_signer_needed(value.as_bool()?),
         "audit.signed_checkpoint_interval" => {
             let n = value.as_u32()?;
             check_range_u32(
@@ -296,10 +293,8 @@ pub fn validate_field(path: &ConfigPath, value: &Value) -> Result<(), Error> {
         "overlay.public_key_path" => {
             let s = value.as_str()?;
             // Empty string is allowed at the field level — it means
-            // "no trust anchor configured". Strict-policy + empty pubkey
-            // is enforced at runtime by `verify_load`, not here, because
-            // the cross-field validator below (`overlay_pubkey_required_when_strict`)
-            // catches the false-flip case at config-write time.
+            // "no trust anchor configured". The cross-field validator below
+            // refuses it together with `require_signed`.
             if s.is_empty() {
                 return Ok(());
             }
@@ -412,6 +407,7 @@ pub fn validate_all(c: &Config) -> Result<(), Error> {
     }
 
     // Audit invariants.
+    check_no_signer_needed(c.audit.signed_checkpoints)?;
     let max_audit_use = c
         .audit
         .rotate_size_bytes
@@ -433,9 +429,9 @@ pub fn validate_all(c: &Config) -> Result<(), Error> {
     // policy demands a configured trust anchor. We catch the false-flip
     // case (`require_signed = true` while `public_key_path` is empty)
     // at config-write time so the operator gets a clear "you must
-    // configure a key first" message rather than the runtime
-    // `IntegrityError::SignatureMalformed` surfaced by `verify_load`
-    // on the next `model_load`.
+    // configure a key first" message. At run time nothing uses the key yet:
+    // the overlay writer refuses every model under `require_signed`, and no
+    // program calls `verify_load`.
     if c.overlay.require_signed && c.overlay.public_key_path.is_empty() {
         return Err(Error::Validation(
             "overlay.require_signed=true requires overlay.public_key_path to be set",
@@ -505,6 +501,16 @@ fn apply_value_in_memory(c: &mut Config, path: &ConfigPath, value: &Value) -> Re
     Ok(())
 }
 
+/// Signed checkpoints need a signer, and no build has one.
+fn check_no_signer_needed(signed_checkpoints: bool) -> Result<(), Error> {
+    if signed_checkpoints {
+        return Err(Error::Validation(
+            "audit.signed_checkpoints must be false: this build has no checkpoint signer",
+        ));
+    }
+    Ok(())
+}
+
 /// Verify `n` lies in `[min, max]` inclusive; otherwise yield
 /// `Error::Validation(reason)`.
 fn check_range_u32(n: u32, min: u32, max: u32, reason: &'static str) -> Result<(), Error> {
@@ -531,6 +537,29 @@ mod tests {
 
     fn p(s: &str) -> ConfigPath {
         ConfigPath::new(s).unwrap()
+    }
+
+    #[test]
+    fn signed_checkpoints_are_refused_without_a_signer() {
+        let path = p("audit.signed_checkpoints");
+        let mut config = Config::v1_defaults();
+        assert!(!config.audit.signed_checkpoints);
+        validate_all(&config).unwrap();
+        validate_field(&path, &Value::Bool(false)).unwrap();
+
+        config.audit.signed_checkpoints = true;
+        for result in [
+            validate_all(&config),
+            validate_field(&path, &Value::Bool(true)),
+            validate_cross_field(&Config::v1_defaults(), &path, &Value::Bool(true)),
+        ] {
+            match result {
+                Err(Error::Validation(reason)) => {
+                    assert!(reason.contains("no checkpoint signer"), "{reason}")
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
     }
 
     // ─── per-field tests ─────────────────────────────────────────────────────

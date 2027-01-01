@@ -4,10 +4,9 @@
 
 Defines the clean-room cryptography policy: no C or C++ crypto libraries,
 enforced by `cargo-deny`, a replay of an official test corpus for every
-primitive, and the conditions for reconsidering FIPS validation. The replay is
-not yet complete: SHAKE256, ML-KEM-768 and ML-DSA-65 have only self-consistency
-tests, and the RSA-PSS cases were generated with LibreSSL. See
-`docs/crypto-validation.md`.
+primitive, and the conditions for reconsidering FIPS validation. The
+replay has gaps: some primitives have only the few examples of their standard,
+and HKDF with SHA-384 has none. `docs/crypto-validation.md` lists the corpora and the gaps.
 
 ## Requirements
 

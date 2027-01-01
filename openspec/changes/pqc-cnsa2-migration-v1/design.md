@@ -2,7 +2,7 @@
 
 ## Context
 
-Motivation is in `proposal.md`. The facts below shape the plan. They were measured on `develop` b5405c4 on 2026-12-30.
+Motivation is in `proposal.md`. The facts below shape the plan. They were measured on `develop` b5405c4 on 2026-12-30, before the phases 0A and 0B, which now have their own changes.
 
 | Finding | Consequence for the plan |
 |---|---|
@@ -82,9 +82,11 @@ Our order differs: repairing the algorithms comes before everything that uses th
 
 ### D1. Keep our own Rust code; use others as oracles
 
+**Decided by the owner on 2026-12-30:** own code in Rust, no C and so no wolfCrypt. Rust libraries such as libcrux or RustCrypto are test oracles only and are never linked into the product.
+
 | Option | For | Against |
 |---|---|---|
-| **Own code, repaired (recommended)** | Errors are known and small; no new dependency; fits the DO-178C evidence plan | No independent assurance yet, and our last claim was wrong |
+| **Own code, repaired (chosen)** | Errors are known and small; no new dependency; fits the DO-178C evidence plan | No independent assurance yet, and our last claim was wrong |
 | libcrux as implementation | Rust, partly proven | Calls itself pre-release; four ML-DSA advisories in 2026, one in verification; the ARM vector code is not proven |
 | RustCrypto as implementation | Rust, wide use | Says it was never independently audited; two 2026 advisories |
 | wolfCrypt | Commercial support, DO-178C kits | C; GPL or paid licence; 2026 flaws in exactly these algorithms (signature checks, ciphertext comparison); its listed certificates show no ML-KEM or ML-DSA, so we would not get validated post-quantum code |
@@ -179,8 +181,8 @@ The Orin's processor probably has no RNDR. Whether its UEFI offers the random pr
 
 | Phase | Done when | Blocked by | Blocks |
 |---|---|---|---|
-| **0A** Stop false assurance | No code path reports success for a check it did not make; the inventory exists; the claims list in task 1.5 is corrected; the container seeds from its operating system | – | Every claim |
-| **0B** Repair | All ACVP and Wycheproof vectors for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE and SHA-3 that our interface can express pass in the required Unit Tests job, including bad-key cases; a handshake with an independent TLS server succeeds | – | 1, 2, 3, 5 |
+| **0A** Stop false assurance | No code path reports success for a check it did not make; the inventory exists; the listed claims are corrected; the container seeds from its operating system. *Change: `security-honest-refusal-v1`* | – | Every claim |
+| **0B** Repair | All ACVP and Wycheproof vectors for ML-KEM-768, ML-DSA-65, Ed25519, X25519, SHAKE and SHA-3 that our interface can express pass in the required Unit Tests job, including bad-key cases; a handshake with an independent TLS server succeeds. *Change: `pqc-fips-conformance-v1`* | – | 1, 2, 3, 5 |
 | **1** Agility and levels | The same for ML-KEM-1024, ML-DSA-87, SHA-384/512; CI finds uses missing from the inventory; ML-DSA-87 verification needs at most 24 KiB of stack | 0B | 2, 3 (`cnsa2`) |
 | **2** Signatures | Altered, wrongly signed, revoked, wrong-purpose, wrong-name, wrong-board and older artifacts are refused for each artifact type; one stolen root key and one stolen LMS key achieve nothing; an emergency change to LMS works; a ceremony was rehearsed from the runbook; a release candidate is signed and checked | 1; decisions 2, 3, 5, 9 | Any deployment; `remote-update-v1`; phase 4 of `boot-root-of-trust-v1` |
 | **3** TLS | Default and `cnsa2` handshakes succeed with an independent server, a classical-only server works through a retry, and each forbidden choice is refused | 0B; 1 for `cnsa2` | – |
@@ -195,27 +197,44 @@ The order differs from the first idea in one point: the secret division in ML-KE
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Own code, a Rust library, or wolfCrypt? | Own code; libcrux and RustCrypto as test oracles; wolfCrypt stays declined |
+| 1 | Own code, a Rust library, or wolfCrypt? | **Taken on 2026-12-30:** own code in Rust, no C; libcrux and RustCrypto as test oracles only |
 | 2 | Aim for NIST only, or be ready for defence customers? | Ready for both: ML-DSA-87 for all signatures, `cnsa2` as a TLS option |
 | 3 | What if ML-DSA itself breaks? | One ML-DSA-87 signature per artifact for everyday use, plus an LMS verifier and two LMS keys for emergencies only. This needs hardware modules that support LMS. Without it, such a break means re-installing every device by hand |
 | 4 | Where do production keys live, and who holds them? | Hardware modules that support ML-DSA-87 and LMS, at least two people, two sites. YubiHSM 2, named in `boot-root-of-trust-v1`, reportedly has neither ML-DSA nor LMS |
-| 5 | May all old keys, signatures and formats be dropped without conversion? | Yes, if you confirm that nothing signed is in use anywhere |
-| 6 | Should TLS refuse servers without post-quantum support by default? | Not yet: prefer hybrid, record the fallback. Review before the end of 2027, when NIST's permission for classical curves alone ends |
+| 5 | May all old keys, signatures and formats be dropped without conversion? | **Taken on 2026-12-31** for ML-KEM and ML-DSA keys and signatures: no conversion and no compatibility path; data made with the old code is invalid. Not answered for the other formats that Phase 2 replaces; there the recommendation stays: yes, if you confirm that nothing signed is in use anywhere |
+| 6 | Should TLS refuse servers without post-quantum support by default? | **Taken on 2026-12-31, for now:** no. `require_pqc` stays off, and peers without post-quantum key exchange are accepted. The plan stays: prefer hybrid, record the fallback. Review before the end of 2027, when NIST's permission for classical curves alone ends |
 | 7 | Pay for an outside cryptography review? | Yes, after Phase 4 and before the first customer claim |
 | 8 | Who reads the NSA advisory and the CNSA 2.0 FAQ in a browser? | You or someone you name, before Phase 1 fixes the `cnsa2` profile |
 | 9 | How many root keys must sign a key manifest? | Two of three, always. The cost is that every key change needs two key holders |
-| 10 | Split this change before work starts? | Yes, into four (see below), so that finished parts can be archived without waiting for the board, reviewers and purchases |
+| 10 | Split this change before work starts? | **First step done on 2026-12-30:** 0A and 0B are separate changes. The split of the later phases is still open |
+| 11 | Make "Crypto Checks" and "Unit Tests (crypto-vectors)" required status checks? | **Taken on 2026-12-31, for now:** no. Failed crypto checks warn. How a failed vector is shown as a warning is task 3.8 |
 
-Decision 1 must be settled before 0B, decisions 2, 3, 5 and 9 before Phase 2, decision 10 before the first task. Decision 4 blocks production signing only. The specs and tasks follow the recommendations; a different answer to 1, 2, 3, 6 or 9 means updating them first.
+Decisions 2, 3, 4, 7, 8 and 9 are open, and so is the part of decision 5 about the other formats of Phase 2. Decision 8 comes before Phase 1, decisions 2, 3, 9 and the rest of 5 before Phase 2. Decision 4 blocks production signing only. The specs and tasks here follow the recommendations; a different answer to 2, 3 or 9 means updating them first.
 
-**Proposed split** (decision 10). This change would stay as the short roadmap with decisions and dates.
+**Answers of 2026-12-31.** The owner answered three questions in one message: "we want to warn ont ehfailed cryptos. yues accept non-post quantum now. and again this is alpha software so we are fixing things on teh algorims." We read it as follows.
 
-| New change | Content |
+- **Decision 11, failed crypto checks warn.** "Crypto Checks" and "Unit Tests (crypto-vectors)" are not made required status checks for now. This does not yet make a failed vector a warning. The group `default` in `ci/test-matrix.toml` contains `smallaios-security` without a filter, so the required check "Unit Tests" runs the same vector tests, and a failed vector stops a merge there. The required checks "Unit Tests (formal-gate)" and "Unit Tests (verified-boot)" also run all tests of `smallaios-security`, and "Code Coverage" runs them under `cargo-llvm-cov`. "Change Gates" needs every group of the test matrix, so it also fails on "Unit Tests (crypto-vectors)"; that stops no merge today, and will once "Change Gates" is a required check (owner task 1.10 of `release-v0-3-0-readiness-v1`). Only the other steps of "Crypto Checks" warn today: origin of the vectors, the large SHA-3 vectors, the division check, the comparison with other libraries and the TLS test. Task 3.8 decides how a failed vector is shown as a warning without hiding it. Until then nothing changes in CI.
+- **Decision 6, TLS accepts classical peers for now.** `require_pqc` stays off by default. The specs here already say so; nothing changes in them.
+- **Decision 5, no conversion for ML-KEM and ML-DSA.** This is alpha software and the algorithms are being corrected. Keys and signatures made with the old ML-KEM and ML-DSA code are invalid, and there is no conversion and no compatibility path. The owner did not name any such data outside the repository. The answer does not say that none exists. The search in `pqc-fips-conformance-v1` found none inside the repository. The answer speaks of algorithms; it does not name the `SAIOBOOT`, squashfs-footer, delta, overlay and model formats that Phase 2 replaces, so that part of decision 5 stays open.
+
+**Split** (decision 10). 0A and 0B became two changes instead of one, because they do not depend on each other. The names below for the later phases are proposals.
+
+| Change | Content | State |
+|---|---|---|
+| `security-honest-refusal-v1` | Phase 0A | Exists |
+| `pqc-fips-conformance-v1` | Phase 0B | Exists |
+| `signed-artifacts-v1` | Phases 1 and 2 | Proposed |
+| `tls-pqc-profile-v1` | Phase 3 | Proposed |
+| `entropy-and-constant-time-v1` | Phases 4 and 5 | Proposed |
+
+**Where the first tasks went.** Each new task also names its old number.
+
+| Old task | New place |
 |---|---|
-| `pqc-conformance-repair-v1` | Phases 0A and 0B; can start now |
-| `signed-artifacts-v1` | Phases 1 and 2 |
-| `tls-pqc-profile-v1` | Phase 3 |
-| `entropy-and-constant-time-v1` | Phases 4 and 5 |
+| 1.1 to 1.5 and 1.7 | `security-honest-refusal-v1` |
+| 1.6, vectors and oracles | `pqc-fips-conformance-v1`, 4.4 |
+| 1.6, signature format and level | 4.14 here, because it depends on decisions 2 and 3 |
+| 2.1 to 2.13 | `pqc-fips-conformance-v1` |
 
 ## Validation routes
 
@@ -246,7 +265,7 @@ Until route 2, the allowed wording is "implements FIPS 203/204 and passes the NI
 - [Wrong LMS state at the signer] → Hardware module only, no backup, second key in another module.
 - [Root key stolen] → Two of three signatures; the thief of one key can do nothing.
 - [Refusing unfinished security code breaks a demo] → Development builds can still switch security off, but the state is visible and never reported as verified.
-- [Two changes edit the same boot files] → Phase 2 owns the format; `boot-root-of-trust-v1` consumes it (task 1.6).
+- [Two changes edit the same boot files] → Phase 2 owns the format; `boot-root-of-trust-v1` consumes it (task 4.14).
 - [CNSA details from secondary sources are wrong] → Decision 8 before the `cnsa2` profile is fixed.
 
 ## Migration Plan

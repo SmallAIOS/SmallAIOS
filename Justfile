@@ -381,6 +381,31 @@ test:
 test-all:
     python3 scripts/test_matrix.py --run-all
 
+# Hash 30 GiB for the eight largest NIST vectors, which are too slow for a
+# debug build. All other vectors run in `just test`.
+crypto-large-vectors:
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 ./scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
+
+# Check that the release code of ML-KEM and ML-DSA divides no secret value
+crypto-division-check:
+    python3 scripts/check_secret_division.py
+
+# Compare the public-key code with libcrux, RustCrypto and dalek
+crypto-oracles:
+    {{cargo}} test --locked --manifest-path fuzz/oracles/Cargo.toml
+
+# Print the stack that ML-KEM and ML-DSA need in release builds
+crypto-stack-use:
+    python3 scripts/crypto_stack_use.py
+
+# Hybrid TLS handshake with the server of the Go library (GO=/path/to/go, 1.24+)
+tls-interop:
+    ./scripts/tls_interop.sh
+
+# Check that the cryptographic test vectors are the converted ones
+crypto-vectors-check:
+    python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+
 # Run one named test group, e.g. `just test-group fs-features`
 test-group group:
     python3 scripts/test_matrix.py --run {{group}}

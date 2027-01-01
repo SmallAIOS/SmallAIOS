@@ -276,7 +276,7 @@ fn load_model_valid_header_decodes_model() {
     ];
     let result = load_model(&data);
     assert!(result.is_ok(), "expected Ok, got {:?}", result);
-    let model = result.unwrap();
+    let model = result.unwrap().model;
     assert_eq!(model.ir_version, 7);
     assert_eq!(model.opset_import.len(), 1);
     assert_eq!(model.opset_import[0].version, 17);

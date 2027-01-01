@@ -1,9 +1,5 @@
 # Spec Delta
 
-## Purpose
-
-Defines which cryptographic algorithms SmallAIOS accepts for which purpose, how they are identified and exchanged, and how security code behaves while it is unfinished.
-
 ## ADDED Requirements
 
 ### Requirement: Algorithm identifiers
@@ -40,25 +36,9 @@ The system SHALL offer two profiles. `default` SHALL use ML-DSA-87 for signed ar
 - **WHEN** the profile is `cnsa2` and another setting asks for an algorithm outside it
 - **THEN** the configuration SHALL be refused with an error that names the setting
 
-### Requirement: Unfinished security code refuses
-A security function that is not fully implemented SHALL return an error. It SHALL NOT report success, a verified state, or encrypted data that is not encrypted.
-
-#### Scenario: Placeholder reached
-- **WHEN** a build reaches a signature check, authentication or encryption step without a complete implementation
-- **THEN** the caller SHALL receive an "unsupported" error
-- **AND** no data SHALL be sent or accepted as protected
-
-#### Scenario: Protection switched off on purpose
-- **WHEN** an operator or developer switches a check off
-- **THEN** the state SHALL be reported as "not verified" in the log and system status
-
-### Requirement: Inventory of cryptographic uses
-The repository SHALL contain an inventory that lists every use of cryptography with its location, algorithm, purpose, running state and required protection period. CI SHALL detect uses that are missing from it.
+### Requirement: Inventory is kept complete
+CI SHALL detect uses of cryptography that are missing from the inventory.
 
 #### Scenario: New use without an entry
 - **WHEN** a pull request adds a use of a cryptographic primitive in a crate that the inventory does not list for it
 - **THEN** the inventory check SHALL fail and SHALL name the file
-
-#### Scenario: Finding quantum-vulnerable uses
-- **WHEN** a reader filters the inventory for uses that depend only on a classical public-key algorithm
-- **THEN** the result SHALL name each one and its planned replacement or the reason it stays

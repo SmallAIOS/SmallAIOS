@@ -22,7 +22,9 @@
 //!    SHA-3-256 on the fly. If we cross the cap mid-stream, unlink
 //!    `<name>.tmp` and return `NoSpace` (audit `model_add_capacity_exceeded`).
 //! 5. Write `<name>.sha3` with the hex-encoded digest.
-//! 6. Optionally write `<name>.sig` if the operator supplied one.
+//! 6. Optionally write `<name>.sig` if the operator supplied one. The
+//!    signature is not checked here, so with `require_signed` the writer
+//!    refuses every model.
 //! 7. `fsync`.
 //! 8. `rename` `<name>.tmp` → `<name>`.
 //! 9. Release the lock.
@@ -93,7 +95,8 @@ pub struct AddResult {
     /// Bytes actually copied from `contents_fd` (i.e. the file's size).
     pub size: u64,
     /// `true` iff the caller provided a signature and we wrote
-    /// `<name>.sig`.
+    /// `<name>.sig`. It does not say that the signature is valid; nothing
+    /// checked it.
     pub signature_written: bool,
 }
 
@@ -109,9 +112,9 @@ pub struct OverlayCap {
     /// floor (1 MiB at the validator; 64 MiB documented in the spec
     /// scenario "Cap below floor rejected") is enforced upstream.
     pub upper_max_bytes: u64,
-    /// When `true`, `add` rejects an unsigned add and `verify_load`
-    /// rejects an unsigned model. Sourced from
-    /// `mgmt.overlay.require_signed`.
+    /// When `true`, `add` refuses every model: an unsigned one, and also a
+    /// signed one, because the writer has no key to check the signature with.
+    /// Sourced from `mgmt.overlay.require_signed`.
     pub require_signed: bool,
 }
 
@@ -151,6 +154,9 @@ pub enum OverlayWriteError {
     /// Required-signed policy is on but no signature was supplied.
     /// Maps to `-EAUTH`. Audit record `model_load_unsigned`.
     SignatureRequired,
+    /// Required-signed policy is on and a signature was supplied, but the
+    /// writer cannot check it. Maps to `-EAUTH`.
+    SignatureUnsupported,
     /// Underlying upper-layer I/O failed.
     Io(UpperError),
     /// Integrity-layer error (sidecar emit/decode).
@@ -185,6 +191,10 @@ impl fmt::Display for OverlayWriteError {
             Self::SignatureRequired => write!(
                 f,
                 "overlay-write: require_signed=true but no signature supplied"
+            ),
+            Self::SignatureUnsupported => write!(
+                f,
+                "overlay-write: require_signed=true, and checking the signature is not supported"
             ),
             Self::Io(e) => write!(f, "overlay-write: upper I/O error: {:?}", e),
             Self::Integrity(e) => write!(f, "overlay-write: integrity error: {}", e),
@@ -226,7 +236,7 @@ impl OverlayWriteError {
             Self::NoSpace => -28,
             Self::ReadOnlyLower(_) => -30,
             Self::EmptyName => -22,
-            Self::SignatureRequired => -13,
+            Self::SignatureRequired | Self::SignatureUnsupported => -13,
             Self::Io(_) | Self::SourceIo => -5,
             Self::Integrity(IntegrityError::SignatureMissing)
             | Self::Integrity(IntegrityError::SignatureMalformed)
@@ -749,10 +759,13 @@ impl<U: WritableUpperLayer> OverlayWriter<U> {
             unreachable!("reject_if_reserved only emits ReservedSuffix");
         }
 
-        // 2. Required-signed policy: a missing signature is a hard
-        //    rejection BEFORE we acquire the lock or touch the upper.
-        if self.cap.require_signed && signature.is_none() {
-            return Err(OverlayWriteError::SignatureRequired);
+        // 2. Required-signed policy: refuse BEFORE we acquire the lock or
+        //    touch the upper. A signature that nobody checks does not count.
+        if self.cap.require_signed {
+            return Err(match signature {
+                None => OverlayWriteError::SignatureRequired,
+                Some(_) => OverlayWriteError::SignatureUnsupported,
+            });
         }
 
         // 3. Acquire the per-name lock.
@@ -1138,6 +1151,17 @@ mod tests {
             w.add("foo", &mut src, 1, None),
             Err(OverlayWriteError::SignatureRequired)
         );
+    }
+
+    #[test]
+    fn require_signed_refuses_a_signature_nobody_checks() {
+        let mut w = OverlayWriter::new(MockWritableUpperLayer::new(), cap(1024, true));
+        let mut src = SliceReader::new(b"x");
+        let refused = w.add("foo", &mut src, 1, Some(b"junk"));
+        assert_eq!(refused, Err(OverlayWriteError::SignatureUnsupported));
+        assert_eq!(refused.unwrap_err().errno(), -13);
+        assert!(!w.upper().exists("foo") && !w.upper().exists("foo.sig"));
+        assert!(!w.lock_held("foo"));
     }
 
     #[test]

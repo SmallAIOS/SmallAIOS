@@ -4,7 +4,8 @@
 //! QUIC Retry mechanism and version negotiation (RFC 9000 Sections 7.3, 17.2.5).
 //!
 //! Implements:
-//! - Retry token generation and validation
+//! - Retry token encoding. Validation is refused, because the tokens carry no
+//!   authentication and anyone could forge one
 //! - Version negotiation packet handling
 //! - 0-RTT session ticket storage and replay protection
 
@@ -248,12 +249,16 @@ impl RetryToken {
         })
     }
 
-    /// Check if the token is still valid.
-    pub fn is_valid(&self, now_us: u64, client_addr: &[u8]) -> bool {
-        if self.client_addr != client_addr {
-            return false;
-        }
-        now_us.saturating_sub(self.issued_at_us) < RETRY_TOKEN_LIFETIME_US
+    /// Check that the token was issued for this client and is recent.
+    ///
+    /// # Errors
+    ///
+    /// Always [`CryptoUnavailable`](crate::NetError::CryptoUnavailable)
+    /// outside this crate's unit tests: nothing shows who wrote the token.
+    pub fn is_valid(&self, now_us: u64, client_addr: &[u8]) -> Result<bool, crate::NetError> {
+        super::require_crypto()?;
+        Ok(self.client_addr == client_addr
+            && now_us.saturating_sub(self.issued_at_us) < RETRY_TOKEN_LIFETIME_US)
     }
 }
 
@@ -474,9 +479,9 @@ mod tests {
             client_addr: vec![10, 0, 0, 1],
             issued_at_us: 1_000_000,
         };
-        assert!(token.is_valid(10_000_000, &[10, 0, 0, 1]));
-        assert!(!token.is_valid(50_000_000, &[10, 0, 0, 1])); // Expired
-        assert!(!token.is_valid(10_000_000, &[10, 0, 0, 2])); // Wrong addr
+        assert!(token.is_valid(10_000_000, &[10, 0, 0, 1]).unwrap());
+        assert!(!token.is_valid(50_000_000, &[10, 0, 0, 1]).unwrap()); // Expired
+        assert!(!token.is_valid(10_000_000, &[10, 0, 0, 2]).unwrap()); // Wrong addr
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //!
 //! Provides a `quic://` locator scheme for Zenoh session transport,
 //! mapping Zenoh sessions to QUIC connections and Zenoh key expressions
-//! to QUIC streams.
+//! to QUIC streams. Opening a session is refused until QUIC has working
+//! cryptography (see [`super::endpoint`]).
 //!
 //! Architecture:
 //! - Each Zenoh session maps to one QUIC connection
