@@ -191,7 +191,7 @@ column names its rows). None of these changes has been written yet, and none has
 | `driver-truth-and-wiring-v1` | Per driver: connect it, or drop it and its spec. First: xHCI returns "unsupported"; then the CAN routing file | B8, B11, D4, D5 |
 | `spec-truth-cleanup-v1` | Compare the main specs with the code; keep or remove each claim | A16, D6 |
 | Branch `fix/ci-small-checks` | Measure the Jetson and Orin kernels; give the speculation smoke test, Kani and mutation jobs a real result; remove the last hints to `make` | A7, A8, A9, B4 |
-| Branch `fix/miri-kernel-time` | Let the weekly Miri run of `kernel` finish inside its limit | A14 |
+| Branch `fix/miri-kernel-time` | Let the Miri run of `kernel` finish inside its two-hour limit with the code of #295; a run by hand on that branch did not | A14 |
 
 ## Dependency Graph
 
