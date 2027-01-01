@@ -44,6 +44,12 @@ The rules of the check:
      file, and a kernel larger than 16 MiB: something would be built into it.
   6. The kernel is a UEFI program for AArch64, and README.txt names its
      SHA-256.
+  7. The three licence texts are, byte for byte, the files of the repository
+     they are copied from, and README.txt is a text of 16 KiB at most. So
+     nothing can be appended to them.
+  8. The archive file is its five entries, the list of them and nothing
+     else: no byte in front of the first entry, between the entries or
+     behind the list, no comment and no extra field.
 
 Not found by this check: a firmware file or a safetensors model that is
 built into the kernel and is smaller than the limit of rule 5. Only the
@@ -85,6 +91,7 @@ COPIED = {
 }
 CONTENTS = sorted([KERNEL, README, *COPIED])
 KERNEL_LIMIT = 16 * 1024 * 1024
+README_LIMIT = 16 * 1024
 BUILD_STD = ["-Z", "build-std=core,compiler_builtins,alloc",
              "-Z", "build-std-features=compiler-builtins-mem"]
 FIRMWARE_CHECK = "scripts/check-no-gpu-firmware.sh"
@@ -398,9 +405,81 @@ def firmware_problems(root, folder, firmware_check):
     return found, ""
 
 
-def content_problems(folder, names, weights):
-    """Rules 3 to 6."""
+def layout_problems(path, archive):
+    """Rule 8: every byte of the archive file belongs to an entry or to the
+    list of entries. Bytes elsewhere are unpacked by no tool and so are seen
+    by no other rule."""
+    raw = pathlib.Path(path).read_bytes()
     problems = []
+    if raw[:4] != b"PK\x03\x04":
+        problems.append("there are bytes in front of the first entry of the archive")
+    if archive.comment:
+        problems.append(f"the archive has a comment of {len(archive.comment)} bytes")
+    position = 0
+    for info in sorted(archive.infolist(), key=lambda entry: entry.header_offset):
+        name = info.filename
+        if info.comment or info.extra:
+            problems.append(f"{name!r} has a comment or an extra field")
+        if info.flag_bits & 0x8:
+            problems.append(f"{name!r} is written in a way this check does not read "
+                            "(its sizes follow its data)")
+            return problems
+        start = info.header_offset
+        if start > position:
+            problems.append(f"there are {start - position} bytes in front of the entry {name!r} "
+                            "that belong to no entry")
+        elif start < position:
+            problems.append(f"the entry {name!r} lies over the entry in front of it")
+        if raw[start:start + 4] != b"PK\x03\x04" or start + 30 > len(raw):
+            problems.append(f"the entry {name!r} does not start where the archive says")
+            return problems
+        name_length, extra_length = struct.unpack_from("<HH", raw, start + 26)
+        if extra_length:
+            problems.append(f"{name!r} has a comment or an extra field")
+        position = start + 30 + name_length + extra_length + info.compress_size
+    # The list of entries, then the 22 bytes that end a zip without a comment.
+    end = raw[-22:]
+    if len(raw) < 22 or end[:4] != b"PK\x05\x06":
+        problems.append("there are bytes behind the end of the archive")
+        return list(dict.fromkeys(problems))
+    list_size, list_start = struct.unpack_from("<II", end, 12)
+    if list_start > position:
+        problems.append(f"there are {list_start - position} bytes between the last entry and "
+                        "the list of entries that belong to no entry")
+    elif list_start < position:
+        problems.append("the list of entries does not start where the archive says")
+    if list_start + list_size + 22 != len(raw):
+        problems.append("there are bytes between the list of entries and the end of the archive")
+    if GPU_IMAGE.search(raw):
+        problems.append("the archive file holds a compiled GPU kernel outside its entries")
+    if GGUF_INSIDE.search(raw):
+        problems.append("the archive file holds a GGUF model outside its entries")
+    return list(dict.fromkeys(problems))
+
+
+def copied_problems(root, folder, names):
+    """Rule 7: nothing is appended to a text, and no text is replaced."""
+    problems = []
+    for inside, source in COPIED.items():
+        if inside in names and (folder / inside).read_bytes() != (root / source).read_bytes():
+            problems.append(f"{inside!r} is not the file {source} of the repository")
+    if README in names:
+        data = (folder / README).read_bytes()
+        if len(data) > README_LIMIT:
+            problems.append(f"{README!r} has {len(data)} bytes, more than {README_LIMIT}: "
+                            "something is appended to it")
+        if b"\0" in data:
+            problems.append(f"{README!r} is not a text: it holds a zero byte")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            problems.append(f"{README!r} is not a text: it is not UTF-8")
+    return problems
+
+
+def content_problems(root, folder, names, weights):
+    """Rules 3 to 7."""
+    problems = copied_problems(root, folder, names)
     for name in names:
         data = (folder / name).read_bytes()
         lower = pathlib.PurePosixPath(name).name.lower()
@@ -465,6 +544,7 @@ def check_archive(root, path, firmware_check=FIRMWARE_CHECK):
         if bad:
             return [f"{bad!r} is damaged in the archive"], []
         problems, names = problems_of_entries(archive)
+        problems += layout_problems(path, archive)
         folder = pathlib.Path(temporary)
         total = 0
         for name in names:
@@ -477,7 +557,7 @@ def check_archive(root, path, firmware_check=FIRMWARE_CHECK):
                 shutil.copyfileobj(source, sink)
         if not names:
             return problems + ["the archive holds no file"], []
-        problems += content_problems(folder, names, weights)
+        problems += content_problems(root, folder, names, weights)
         found, passed = firmware_problems(root, folder, firmware_check)
         problems += found
         # A file found by two rules is named by each, but no line twice.

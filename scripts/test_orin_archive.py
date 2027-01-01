@@ -221,7 +221,7 @@ class OrinArchiveTests(unittest.TestCase):
         folder.mkdir()
         (folder / "a.bin").write_bytes(b"weights")
         found = orin_archive.content_problems(
-            folder, ["a.bin"], {hashlib.sha256(b"weights").hexdigest(): "publisher/model"})
+            REPOSITORY, folder, ["a.bin"], {hashlib.sha256(b"weights").hexdigest(): "publisher/model"})
         self.assertEqual(found, ["'a.bin' is the model file publisher/model"])
 
     def test_an_archive_inside_the_archive(self):
@@ -232,6 +232,85 @@ class OrinArchiveTests(unittest.TestCase):
                             "'extra.dat' is a zip archive")
         self.assert_refused(self.changed(add={"extra.dat": b"\x1f\x8b\x08" + bytes(20)}),
                             "'extra.dat' is a gzip file")
+
+    def test_something_appended_to_a_text(self):
+        """A firmware file or a model behind a licence text has another
+        checksum and no telling first bytes; only the comparison finds it."""
+        licence = (REPOSITORY / "LICENSE").read_bytes()
+        hidden = bytes(range(256)) * 64
+        self.assert_refused(self.changed(replace={"LICENSE.txt": licence + hidden}),
+                            "'LICENSE.txt' is not the file LICENSE of the repository")
+        self.assert_refused(self.changed(replace={"LICENSES/MIT-nvgpu.txt": licence}),
+                            "'LICENSES/MIT-nvgpu.txt' is not the file LICENSES/MIT-nvgpu.txt")
+        self.assert_refused(
+            self.changed(replace={"LICENSES/Inter-OFL-1.1.txt": licence + safetensors()}),
+            "'LICENSES/Inter-OFL-1.1.txt' is not the file assets/brand/Inter-LICENSE.txt")
+
+    def test_something_appended_to_the_readme(self):
+        with zipfile.ZipFile(self.good_archive()) as packed:
+            readme = packed.read("README.txt")
+        self.assertLess(len(readme), orin_archive.README_LIMIT // 2)
+        self.assert_refused(self.changed(replace={"README.txt": readme + b"x" * 16384}),
+                            "something is appended to it")
+        self.assert_refused(self.changed(replace={"README.txt": readme + bytes(8)}),
+                            "'README.txt' is not a text: it holds a zero byte")
+        self.assert_refused(self.changed(replace={"README.txt": readme + b"\xff\xfe"}),
+                            "'README.txt' is not a text: it is not UTF-8")
+
+    def rewritten(self, change):
+        """A copy of the good archive file with its bytes changed by `change`."""
+        target = self.work / "rewritten" / NAME
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(change(self.good_archive().read_bytes()))
+        return target
+
+    def test_bytes_in_front_of_the_archive(self):
+        for hidden in (bytes(range(256)) * 64, gpu_image(), safetensors()):
+            archive = self.rewritten(lambda raw, hidden=hidden: hidden + raw)
+            self.assertTrue(zipfile.is_zipfile(archive))
+            self.assert_refused(archive, "bytes in front of the first entry")
+
+    def test_a_comment_of_the_archive(self):
+        def with_comment(raw):
+            hidden = bytes(range(256)) * 16
+            self.assertEqual(raw[-2:], b"\0\0")
+            return raw[:-2] + struct.pack("<H", len(hidden)) + hidden
+        archive = self.rewritten(with_comment)
+        with zipfile.ZipFile(archive) as packed:
+            self.assertEqual(len(packed.comment), 4096)
+            self.assertIsNone(packed.testzip())
+        self.assert_refused(archive, "the archive has a comment of 4096 bytes")
+
+    def test_bytes_between_the_entries(self):
+        """Put behind the last entry, with the list of entries moved on, so
+        every tool still unpacks the five files."""
+        hidden = bytes(range(256)) * 16
+
+        def with_gap(raw):
+            list_size, list_start = struct.unpack_from("<II", raw, len(raw) - 22 + 12)
+            end = bytearray(raw[list_start + list_size:])
+            struct.pack_into("<I", end, 16, list_start + len(hidden))
+            return raw[:list_start] + hidden + raw[list_start:list_start + list_size] + bytes(end)
+        archive = self.rewritten(with_gap)
+        with zipfile.ZipFile(archive) as packed:
+            self.assertEqual(len(packed.namelist()), 5)
+            self.assertIsNone(packed.testzip())
+        self.assert_refused(archive, "4096 bytes between the last entry and the list of entries")
+
+    def test_an_extra_field_or_a_comment_of_an_entry(self):
+        source = self.good_archive()
+        for field in ("extra", "comment"):
+            target = self.work / field / NAME
+            target.parent.mkdir()
+            with zipfile.ZipFile(source) as old, zipfile.ZipFile(target, "w") as new:
+                for info in old.infolist():
+                    data = old.read(info.filename)
+                    if info.filename == "LICENSE.txt" and field == "extra":
+                        info.extra = struct.pack("<HH", 0x7A7A, 1024) + bytes(range(256)) * 4
+                    if info.filename == "LICENSE.txt" and field == "comment":
+                        info.comment = bytes(range(32, 127)) * 8
+                    new.writestr(info, data)
+            self.assert_refused(target, "'LICENSE.txt' has a comment or an extra field")
 
     def test_any_other_file_and_a_missing_file(self):
         self.assert_refused(self.changed(add={"gpu/step.txt": b"8\n"}),
