@@ -4,7 +4,8 @@
 //! DHCP client for SmallAIOS.
 //!
 //! Implements RFC 2131 Dynamic Host Configuration Protocol client with a
-//! full state machine (INIT -> SELECTING -> REQUESTING -> BOUND -> RENEWING).
+//! full state machine (INIT -> SELECTING -> REQUESTING -> BOUND -> RENEWING ->
+//! REBINDING).
 //! All buffers are fixed-size for `#![no_std]` compatibility.
 //!
 //! Provides [`DhcpClient`] for driving the DHCP handshake, [`DhcpMessage`]
@@ -40,6 +41,8 @@ pub const OPT_SUBNET_MASK: u8 = 1;
 pub const OPT_ROUTER: u8 = 3;
 /// Domain Name Server option.
 pub const OPT_DNS: u8 = 6;
+/// Requested IP address option.
+pub const OPT_REQUESTED_IP: u8 = 50;
 /// IP address lease time in seconds.
 pub const OPT_LEASE_TIME: u8 = 51;
 /// DHCP message type option.
@@ -92,6 +95,8 @@ pub const INITIAL_RETRY_SECS: u32 = 2;
 pub const TIMEOUT_SECS: u32 = 10;
 /// Renewal threshold as a percentage of lease time (T1 = 50%).
 pub const RENEWAL_PERCENT: u32 = 50;
+/// Lease time value that means "for ever" (RFC 2131 section 3.3).
+pub const INFINITE_LEASE: u32 = u32::MAX;
 
 // ---------------------------------------------------------------------------
 // DhcpError
@@ -155,8 +160,10 @@ pub struct DhcpOption {
 }
 
 impl DhcpOption {
-    /// Create a new option with the given code and data slice.
+    /// Create a new option with the given code and data slice. An option holds
+    /// at most 255 bytes; anything beyond is cut off.
     pub fn new(code: u8, data: &[u8]) -> Self {
+        let data = &data[..core::cmp::min(data.len(), 255)];
         let mut opt = DhcpOption {
             code,
             len: data.len() as u8,
@@ -370,10 +377,11 @@ impl DhcpMessage {
 
     /// Append a TLV option to the options buffer.
     ///
-    /// Returns [`DhcpError::OptionsOverflow`] if there is not enough room.
+    /// Returns [`DhcpError::OptionsOverflow`] if there is not enough room, or
+    /// if `data` is longer than the one-byte length field can say.
     pub fn add_option(&mut self, code: u8, data: &[u8]) -> Result<(), DhcpError> {
         let needed = 2 + data.len(); // type + length + data
-        if self.options_len + needed > MAX_OPTIONS_LEN {
+        if data.len() > 255 || self.options_len + needed > MAX_OPTIONS_LEN {
             return Err(DhcpError::OptionsOverflow);
         }
         self.options[self.options_len] = code;
@@ -395,7 +403,9 @@ impl DhcpMessage {
 
     /// Extract the DHCP message type from the options.
     pub fn get_message_type(&self) -> Option<u8> {
-        get_option_value(&self.options[..self.options_len], OPT_MSG_TYPE).map(|opt| opt.data[0])
+        get_option_value(&self.options[..self.options_len], OPT_MSG_TYPE)
+            .filter(|opt| opt.len == 1)
+            .map(|opt| opt.data[0])
     }
 
     /// Extract a 4-byte IPv4 address from a given option code.
@@ -553,8 +563,10 @@ pub enum DhcpState {
     Requesting,
     /// Lease obtained and active.
     Bound,
-    /// Lease renewal in progress (T1 elapsed).
+    /// Lease renewal in progress (T1 elapsed), asking the server that gave it.
     Renewing,
+    /// That server did not answer (T2 elapsed); asking any server.
+    Rebinding,
     /// Lease has expired.
     Expired,
 }
@@ -620,6 +632,12 @@ impl RetryState {
         self.next_interval_secs *= 2; // exponential backoff
         Some(interval)
     }
+}
+
+/// Whether a host may have `addr`: not in 0/8 or 127/8, no multicast, no
+/// reserved address, no limited broadcast.
+fn is_host_address(addr: [u8; 4]) -> bool {
+    !matches!(addr[0], 0 | 127 | 224..=255)
 }
 
 // ---------------------------------------------------------------------------
@@ -694,8 +712,19 @@ impl DhcpClient {
     pub fn start_discover(&mut self) -> DhcpMessage {
         self.state = DhcpState::Selecting;
         self.retry = RetryState::new();
+        self.lease = None;
         self.lease_elapsed_secs = 0;
         self.build_discover()
+    }
+
+    /// Use `xid` as the transaction ID from the next message on.
+    ///
+    /// The ID derived from the MAC address is the same after every boot and
+    /// can be computed by anyone on the link; a caller with a source of
+    /// unpredictable numbers should set one before each
+    /// [`DhcpClient::start_discover`].
+    pub fn set_transaction_id(&mut self, xid: u32) {
+        self.xid = xid;
     }
 
     /// Build a base DHCP request message with common fields.
@@ -758,6 +787,9 @@ impl DhcpClient {
 
         // Extract server ID
         let server_id = msg.get_server_id()?;
+        if !is_host_address(msg.yiaddr) {
+            return None;
+        }
 
         self.offered_ip = msg.yiaddr;
         self.server_id = server_id;
@@ -775,6 +807,9 @@ impl DhcpClient {
         let _ = msg.add_option(OPT_MSG_TYPE, &[MSG_TYPE_REQUEST]);
         // Option 54: Server Identifier
         let _ = msg.add_option(OPT_SERVER_ID, &self.server_id);
+        // Option 50: Requested IP Address; required here (RFC 2131 table 5),
+        // servers ignore or refuse the request without it
+        let _ = msg.add_option(OPT_REQUESTED_IP, &self.offered_ip);
         // Option 55: Parameter Request List
         let _ = msg.add_option(
             OPT_PARAM_REQUEST,
@@ -785,7 +820,8 @@ impl DhcpClient {
         msg
     }
 
-    /// Build a DHCPREQUEST for renewal (unicast to the server).
+    /// Build a DHCPREQUEST for renewal (unicast to the server) or rebinding
+    /// (broadcast); the two have the same content.
     fn build_renewal_request(&self) -> DhcpMessage {
         let mut msg = self.base_request(0); // no broadcast flag for unicast renewal
 
@@ -803,11 +839,13 @@ impl DhcpClient {
 
     /// Handle a DHCPACK message.
     ///
-    /// If the client is in the `Requesting` or `Renewing` state and the
-    /// ACK is valid, transitions to `Bound` and returns the lease.
-    /// Returns `None` if the ACK should be ignored.
+    /// If the client is in the `Requesting`, `Renewing` or `Rebinding` state
+    /// and the ACK is valid, transitions to `Bound` and returns the lease.
+    /// Returns `None` if the ACK should be ignored: also when it grants an
+    /// address no host can have, a mask with holes, or no lease time, and when
+    /// it is not the answer to the offer that was accepted.
     pub fn handle_ack(&mut self, msg: &DhcpMessage) -> Option<DhcpLease> {
-        if self.state != DhcpState::Requesting && self.state != DhcpState::Renewing {
+        if !self.awaits_answer_to_request() {
             return None;
         }
 
@@ -818,10 +856,26 @@ impl DhcpClient {
             return None;
         }
 
-        let lease_time = msg.get_lease_time().unwrap_or(3600);
+        let lease_time = msg.get_lease_time().filter(|secs| *secs > 0)?;
         let subnet_mask = msg
             .get_option_ipv4(OPT_SUBNET_MASK)
             .unwrap_or([255, 255, 255, 0]);
+        let host_bits = !u32::from_be_bytes(subnet_mask);
+        let host = u32::from_be_bytes(msg.yiaddr) & host_bits;
+        if !is_host_address(msg.yiaddr)
+            || host_bits == u32::MAX
+            || host_bits & host_bits.wrapping_add(1) != 0
+            // The network itself or its broadcast address; a network of one
+            // or two addresses has neither
+            || (host_bits > 1 && (host == 0 || host == host_bits))
+        {
+            return None;
+        }
+        if self.state == DhcpState::Requesting
+            && (msg.yiaddr != self.offered_ip || !self.is_from_chosen_server(msg))
+        {
+            return None;
+        }
         let gateway = msg.get_option_ipv4(OPT_ROUTER).unwrap_or([0; 4]);
         let dns = msg.get_option_ipv4(OPT_DNS).unwrap_or([0; 4]);
         let server_id = msg.get_server_id().unwrap_or(self.server_id);
@@ -836,6 +890,7 @@ impl DhcpClient {
         };
 
         self.lease = Some(lease);
+        self.server_id = server_id;
         self.state = DhcpState::Bound;
         self.lease_elapsed_secs = 0;
 
@@ -844,8 +899,16 @@ impl DhcpClient {
 
     /// Handle a DHCPNAK message.
     ///
-    /// Resets the client back to `Init` state.
+    /// Resets the client back to `Init` state if a request is outstanding and
+    /// the refusal comes from the server it was sent to. At any other time a
+    /// NAK answers nothing and is ignored, so that it cannot end a lease.
     pub fn handle_nak(&mut self, msg: &DhcpMessage) {
+        if !self.awaits_answer_to_request() {
+            return;
+        }
+        if self.state != DhcpState::Rebinding && !self.is_from_chosen_server(msg) {
+            return;
+        }
         if msg.op != BOOT_REPLY || msg.xid != self.xid {
             return;
         }
@@ -855,48 +918,102 @@ impl DhcpClient {
         }
     }
 
-    /// Check whether a renewal request should be sent.
+    /// Whether a REQUEST has been sent and not yet answered.
+    fn awaits_answer_to_request(&self) -> bool {
+        matches!(
+            self.state,
+            DhcpState::Requesting | DhcpState::Renewing | DhcpState::Rebinding
+        )
+    }
+
+    /// Whether `msg` names the chosen server, or none at all.
+    fn is_from_chosen_server(&self, msg: &DhcpMessage) -> bool {
+        msg.get_server_id().is_none_or(|id| id == self.server_id)
+    }
+
+    /// Advance the lease clock and check whether a renewal request should be
+    /// sent.
     ///
-    /// Call this periodically, passing the number of seconds elapsed since
-    /// the last call. If T1 (50% of lease time) has been reached, transitions
-    /// to `Renewing` and returns a renewal REQUEST message.
+    /// Call this periodically for as long as there is a lease, passing the
+    /// number of seconds elapsed since the last call. Returns a REQUEST once
+    /// when T1 (50% of the lease time) is reached, to be sent to the server
+    /// that gave the lease (`Renewing`), and once when T2 (87.5%) is reached,
+    /// to be broadcast (`Rebinding`). At the end of the lease the state is
+    /// `Expired`, whether or not a renewal is under way, and the address must
+    /// no longer be used.
     pub fn check_renewal(&mut self, elapsed_secs: u32) -> Option<DhcpMessage> {
-        if self.state != DhcpState::Bound {
+        if !matches!(
+            self.state,
+            DhcpState::Bound | DhcpState::Renewing | DhcpState::Rebinding
+        ) {
             return None;
         }
 
-        let lease = self.lease.as_ref()?;
-        self.lease_elapsed_secs += elapsed_secs;
+        let lease_time = self.lease.as_ref()?.lease_time_secs;
+        if lease_time == INFINITE_LEASE {
+            return None;
+        }
+        self.lease_elapsed_secs = self.lease_elapsed_secs.saturating_add(elapsed_secs);
 
-        let t1 = lease.lease_time_secs * RENEWAL_PERCENT / 100;
-
-        if self.lease_elapsed_secs >= lease.lease_time_secs {
+        if self.lease_elapsed_secs >= lease_time {
             // Lease expired
             self.state = DhcpState::Expired;
             self.lease = None;
             return None;
         }
 
-        if self.lease_elapsed_secs >= t1 {
-            self.state = DhcpState::Renewing;
-            self.retry = RetryState::new();
-            return Some(self.build_renewal_request());
+        // 64 bits: the lease time is the server's choice, up to 2^32 - 2
+        let t1 = u64::from(lease_time) * u64::from(RENEWAL_PERCENT) / 100;
+        let t2 = u64::from(lease_time) * 875 / 1000;
+        let elapsed = u64::from(self.lease_elapsed_secs);
+        let due = if elapsed >= t2 {
+            DhcpState::Rebinding
+        } else if elapsed >= t1 {
+            DhcpState::Renewing
+        } else {
+            DhcpState::Bound
+        };
+        if due == self.state {
+            return None;
         }
+        self.state = due;
+        self.retry = RetryState::new();
+        Some(self.build_renewal_request())
+    }
 
-        None
+    /// Seconds until the next event of the lease clock: T1, T2 or the end.
+    /// `None` without a lease, or with one that never ends.
+    pub fn secs_to_next_deadline(&self) -> Option<u32> {
+        let lease_time = self.lease.as_ref()?.lease_time_secs;
+        if lease_time == INFINITE_LEASE {
+            return None;
+        }
+        let deadline = match self.state {
+            DhcpState::Bound => u64::from(lease_time) * u64::from(RENEWAL_PERCENT) / 100,
+            DhcpState::Renewing => u64::from(lease_time) * 875 / 1000,
+            _ => u64::from(lease_time),
+        };
+        Some((deadline as u32).saturating_sub(self.lease_elapsed_secs))
+    }
+
+    /// Build the message of the current state again, for a caller that keeps
+    /// its own pauses and has no limit on attempts. `None` when the state
+    /// waits for no answer. See [`DhcpClient::try_retry`] for the limited kind.
+    pub fn resend(&self) -> Option<DhcpMessage> {
+        match self.state {
+            DhcpState::Selecting => Some(self.build_discover()),
+            DhcpState::Requesting => Some(self.build_request()),
+            DhcpState::Renewing | DhcpState::Rebinding => Some(self.build_renewal_request()),
+            DhcpState::Init | DhcpState::Bound | DhcpState::Expired => None,
+        }
     }
 
     /// Attempt a retry. Returns the retry interval in seconds and a
     /// re-sent message if a retry is available, or `None` if retries
     /// are exhausted.
     pub fn try_retry(&mut self) -> Option<(u32, DhcpMessage)> {
+        let msg = self.resend()?;
         let interval = self.retry.try_retry()?;
-        let msg = match self.state {
-            DhcpState::Selecting => self.build_discover(),
-            DhcpState::Requesting => self.build_request(),
-            DhcpState::Renewing => self.build_renewal_request(),
-            _ => return None,
-        };
         Some((interval, msg))
     }
 
@@ -1617,5 +1734,178 @@ mod tests {
         let (code, val) = items[0].as_ref().unwrap();
         assert_eq!(*code, OPT_SUBNET_MASK);
         assert_eq!(val.len(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Hostile or unlucky servers, long leases
+    // -----------------------------------------------------------------------
+
+    const SERVER: [u8; 4] = [192, 0, 2, 1];
+    const OFFERED: [u8; 4] = [192, 0, 2, 50];
+
+    fn requesting_client() -> DhcpClient {
+        let mut client = DhcpClient::new([2, 0, 0, 0, 0, 1]);
+        client.start_discover();
+        let offer = make_offer(client.xid, OFFERED, SERVER);
+        client.handle_offer(&offer).unwrap();
+        client
+    }
+
+    /// An ACK with the given lease time and mask, `None` leaving the option out.
+    fn ack_with(xid: u32, lease: Option<u32>, mask: [u8; 4]) -> DhcpMessage {
+        let mut msg = make_reply(xid, OFFERED, SERVER);
+        msg.add_option(OPT_MSG_TYPE, &[MSG_TYPE_ACK]).unwrap();
+        msg.add_option(OPT_SERVER_ID, &SERVER).unwrap();
+        msg.add_option(OPT_SUBNET_MASK, &mask).unwrap();
+        if let Some(secs) = lease {
+            msg.add_option(OPT_LEASE_TIME, &secs.to_be_bytes()).unwrap();
+        }
+        msg.add_end_option().unwrap();
+        msg
+    }
+
+    fn bound_client(lease: u32) -> DhcpClient {
+        let mut client = requesting_client();
+        let ack = ack_with(client.xid, Some(lease), [255, 255, 255, 0]);
+        client.handle_ack(&ack).unwrap();
+        client
+    }
+
+    #[test]
+    fn test_request_names_the_offered_address() {
+        let request = requesting_client().resend().unwrap();
+        assert_eq!(request.get_option_ipv4(OPT_REQUESTED_IP), Some(OFFERED));
+        assert_eq!(request.get_server_id(), Some(SERVER));
+    }
+
+    #[test]
+    fn test_offer_of_an_impossible_address_ignored() {
+        for address in [[0; 4], [127, 0, 0, 1], [224, 0, 0, 1], [255; 4]] {
+            let mut client = DhcpClient::new([2, 0, 0, 0, 0, 1]);
+            client.start_discover();
+            let offer = make_offer(client.xid, address, SERVER);
+            assert!(client.handle_offer(&offer).is_none());
+            assert_eq!(client.current_state(), DhcpState::Selecting);
+        }
+    }
+
+    #[test]
+    fn test_ack_must_answer_the_accepted_offer() {
+        let mut client = requesting_client();
+        let other_server = make_ack(client.xid, OFFERED, [192, 0, 2, 2]);
+        assert!(client.handle_ack(&other_server).is_none());
+        let other_address = make_ack(client.xid, [192, 0, 2, 51], SERVER);
+        assert!(client.handle_ack(&other_address).is_none());
+        assert!(client
+            .handle_ack(&make_ack(client.xid, OFFERED, SERVER))
+            .is_some());
+    }
+
+    #[test]
+    fn test_ack_without_usable_lease_ignored() {
+        let mask = [255, 255, 255, 0];
+        for (lease, mask) in [
+            (None, mask),
+            (Some(0), mask),
+            (Some(60), [255, 0, 255, 0]),
+            (Some(60), [0; 4]),
+        ] {
+            let mut client = requesting_client();
+            let ack = ack_with(client.xid, lease, mask);
+            assert!(client.handle_ack(&ack).is_none());
+            assert_eq!(client.current_state(), DhcpState::Requesting);
+        }
+    }
+
+    #[test]
+    fn test_ack_for_the_network_or_broadcast_address_ignored() {
+        for address in [[192, 0, 2, 0], [192, 0, 2, 255]] {
+            let mut client = DhcpClient::new([2, 0, 0, 0, 0, 1]);
+            client.start_discover();
+            let offer = make_offer(client.xid, address, SERVER);
+            client.handle_offer(&offer).unwrap();
+            let ack = make_ack(client.xid, address, SERVER);
+            assert!(client.handle_ack(&ack).is_none());
+        }
+    }
+
+    #[test]
+    fn test_nak_cannot_end_a_lease_nobody_asked_about() {
+        let mut client = bound_client(3600);
+        client.handle_nak(&make_nak(client.xid));
+        assert_eq!(client.current_state(), DhcpState::Bound);
+        assert!(client.current_lease().is_some());
+    }
+
+    #[test]
+    fn test_nak_from_another_server_ignored() {
+        let nak_from = |client: &DhcpClient, id: [u8; 4]| {
+            let mut nak = make_reply(client.xid, [0; 4], [0; 4]);
+            nak.options_len = 0;
+            nak.add_option(OPT_MSG_TYPE, &[MSG_TYPE_NAK]).unwrap();
+            nak.add_option(OPT_SERVER_ID, &id).unwrap();
+            nak.add_end_option().unwrap();
+            nak
+        };
+        let mut renewing = bound_client(1000);
+        renewing.check_renewal(500);
+        for (mut client, state) in [
+            (requesting_client(), DhcpState::Requesting),
+            (renewing, DhcpState::Renewing),
+        ] {
+            let chosen = client.server_id;
+            client.handle_nak(&nak_from(&client, [203, 0, 113, 99]));
+            assert_eq!(client.current_state(), state);
+            client.handle_nak(&nak_from(&client, chosen));
+            assert_eq!(client.current_state(), DhcpState::Init);
+        }
+    }
+
+    #[test]
+    fn test_longest_finite_lease_does_not_overflow() {
+        let mut client = bound_client(u32::MAX - 1);
+        assert!(client.check_renewal(1).is_none());
+        assert_eq!(client.current_state(), DhcpState::Bound);
+        assert!(client.check_renewal(u32::MAX / 2).is_some());
+        assert_eq!(client.current_state(), DhcpState::Renewing);
+        assert!(client.check_renewal(u32::MAX).is_none());
+        assert_eq!(client.current_state(), DhcpState::Expired);
+    }
+
+    #[test]
+    fn test_infinite_lease_never_ends() {
+        let mut client = bound_client(INFINITE_LEASE);
+        assert!(client.check_renewal(u32::MAX).is_none());
+        assert_eq!(client.current_state(), DhcpState::Bound);
+        assert_eq!(client.secs_to_next_deadline(), None);
+    }
+
+    #[test]
+    fn test_unanswered_renewal_rebinds_then_expires() {
+        let mut client = bound_client(1000);
+        assert_eq!(client.secs_to_next_deadline(), Some(500));
+        assert!(client.check_renewal(500).is_some());
+        assert_eq!(client.current_state(), DhcpState::Renewing);
+        assert!(client.check_renewal(374).is_none());
+        assert!(client.check_renewal(1).is_some());
+        assert_eq!(client.current_state(), DhcpState::Rebinding);
+        assert_eq!(client.secs_to_next_deadline(), Some(125));
+        assert!(client.check_renewal(124).is_none());
+        assert!(client.current_lease().is_some());
+        assert!(client.check_renewal(1).is_none());
+        assert_eq!(client.current_state(), DhcpState::Expired);
+        assert!(client.current_lease().is_none());
+    }
+
+    #[test]
+    fn test_options_of_odd_length() {
+        let mut msg = make_reply(1, OFFERED, SERVER);
+        assert_eq!(
+            msg.add_option(OPT_DNS, &[0; 256]),
+            Err(DhcpError::OptionsOverflow)
+        );
+        msg.add_option(OPT_MSG_TYPE, &[]).unwrap();
+        assert_eq!(msg.get_message_type(), None);
+        assert_eq!(DhcpOption::new(1, &[7; 300]).len, 255);
     }
 }

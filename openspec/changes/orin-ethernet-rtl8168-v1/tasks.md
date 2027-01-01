@@ -46,12 +46,13 @@ Groups 3, 4, 6 and 7 need no board and can start at once. Groups 5 and later boa
 
 ## 4. Interface layer: addresses and ping (PC only)
 
-- [ ] 4.1 Write `net::netif`: one device, a clock passed in, a small pool of frame buffers, receive demultiplexing with "is this for us" checks, a bounded transmit queue; verify with host tests over a loop-back device, including link down
-- [ ] 4.2 Answer ARP and ICMP echo over IPv4, with reply rate limits; verify with host tests: request for us, request for another address, truncated packets, a flood
-- [ ] 4.3 Add IPv6 link-local: derive the address, duplicate check, answer neighbour solicitations, ICMPv6 echo to our address and to the all-nodes group; verify with host tests, including an address already in use
-- [ ] 4.4 Drive the existing DHCP client: send its messages as UDP frames, apply and renew the lease, growing pauses when nobody answers; verify with a simulated server that answers, stays silent, refuses, and lets the lease end
+- [x] 4.1 Write `net::netif`: one device, a clock passed in, a small pool of frame buffers, receive demultiplexing with "is this for us" checks, a bounded transmit queue; verify with host tests over a loop-back device, including link down
+- [x] 4.2 Answer ARP and ICMP echo over IPv4, with reply rate limits; verify with host tests: request for us, request for another address, truncated packets, a flood
+- [x] 4.3 Add IPv6 link-local: derive the address, duplicate check, answer neighbour solicitations, ICMPv6 echo to our address and to the all-nodes group; verify with host tests, including an address already in use
+- [x] 4.4 Drive the existing DHCP client: send its messages as UDP frames, apply and renew the lease, growing pauses when nobody answers; verify with a simulated server that answers, stays silent, refuses, and lets the lease end
 - [ ] 4.5 Read the network file from the USB stick before the handover (`key=value`; static address, DHCP, `show-addresses`); verify the parser with tests on good, empty, oversized and malformed files, and that no address appears in the repository
-- [ ] 4.6 Add the default-drop filter and its counters; verify with tests that every other kind of frame is dropped without a reply
+  - 2027-01-01: the parser is done and tested (`net/src/netif/file.rs`). Open: reading the file from the USB stick before the handover, which belongs to the board side in `arch/aarch64`, and with it the check that no address appears in the repository.
+- [x] 4.6 Add the default-drop filter and its counters; verify with tests that every other kind of frame is dropped without a reply
 - [ ] 4.7 Add a fuzz target for the layer's whole input function (frame in, frames out); verify it runs in CI, that it finds a check removed on purpose in a scratch build within the same budget, and that it finds nothing in a 10-minute local run of the real code
 - [ ] 4.8 Document addresses, the network file and how to find the board from another machine in `docs/jetson-orin-uefi-boot.md`; verify the text states before the run instructions that the board belongs on a bench network only
 

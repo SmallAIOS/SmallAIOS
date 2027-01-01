@@ -35,11 +35,11 @@ impl UdpHeader {
     ///
     /// Returns the parsed header and a slice over the payload (everything past
     /// the 8-byte header). The payload length is determined by the `length`
-    /// field minus [`HEADER_LEN`]; if the buffer is shorter than the declared
-    /// length, only the available bytes are returned.
+    /// field minus [`HEADER_LEN`].
     ///
     /// Returns [`NetError::PacketTooShort`] if `data` is shorter than 8 bytes
-    /// and [`NetError::InvalidHeader`] if the length field is less than 8.
+    /// or than the length field says, and [`NetError::InvalidHeader`] if the
+    /// length field is less than 8.
     pub fn parse(data: &[u8]) -> Result<(UdpHeader, &[u8]), NetError> {
         if data.len() < HEADER_LEN {
             return Err(NetError::PacketTooShort);
@@ -54,9 +54,9 @@ impl UdpHeader {
             return Err(NetError::InvalidHeader);
         }
 
-        let payload_len = (length as usize) - HEADER_LEN;
-        let available = data.len() - HEADER_LEN;
-        let actual_payload_len = core::cmp::min(payload_len, available);
+        if (length as usize) > data.len() {
+            return Err(NetError::PacketTooShort);
+        }
 
         let header = UdpHeader {
             src_port,
@@ -65,7 +65,7 @@ impl UdpHeader {
             checksum,
         };
 
-        Ok((header, &data[HEADER_LEN..HEADER_LEN + actual_payload_len]))
+        Ok((header, &data[HEADER_LEN..length as usize]))
     }
 
     /// Serialize the 8-byte UDP header to a byte array.
@@ -308,5 +308,12 @@ mod tests {
         sock.bind().unwrap();
         let mut buf = [0u8; 64];
         assert_eq!(sock.recv_from(&mut buf), Err(NetError::NotImplemented));
+    }
+
+    #[test]
+    fn test_parse_rejects_length_beyond_the_data() {
+        let mut data = [0u8; 12];
+        data[4..6].copy_from_slice(&13u16.to_be_bytes());
+        assert_eq!(UdpHeader::parse(&data), Err(NetError::PacketTooShort));
     }
 }
