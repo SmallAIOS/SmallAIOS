@@ -19,7 +19,7 @@ A version tag SHALL be created only after an explicit go of the owner for that v
 - **THEN** the container image of that version is published and `latest` names it
 
 ### Requirement: Nothing is silently missing
-Each release SHALL have a list of its files. The release workflow SHALL fail before it creates a draft if a listed file, the notes or a test result is missing.
+Each release SHALL have a list of its files. The release workflow SHALL fail before it creates a draft if a listed file, the notes, the changelog's dated section for the version or a test result is missing, if a listed kernel is not an ELF file for its target, or if a test group that belongs to the runner of a test result did not pass.
 
 #### Scenario: One kernel was not built
 - **WHEN** a kernel on the list is not among the build results
@@ -28,6 +28,18 @@ Each release SHALL have a list of its files. The release workflow SHALL fail bef
 #### Scenario: Notes are missing
 - **WHEN** there is no notes file for the version of the tag
 - **THEN** no draft is created
+
+#### Scenario: Changelog section is missing
+- **WHEN** `CHANGELOG.md` has no section for the version, has it twice, or has it without a date
+- **THEN** no draft is created
+
+#### Scenario: Test group was skipped
+- **WHEN** the log of a test run shows a group of its runner as skipped, or does not show it
+- **THEN** no test result is written and the error names the group
+
+#### Scenario: Wrong file under a kernel's name
+- **WHEN** a kernel on the list is no ELF file, or is one for another machine
+- **THEN** no draft is created and the error names the file
 
 ### Requirement: Checksums for every file
 Each release SHALL contain a file with the SHA-256 checksum of every other release file. Until releases are signed, the notes SHALL say that the checksums find damaged downloads but do not prove who made the files.
