@@ -1,0 +1,2 @@
+# Converted test vectors: long generated lines, not for reading in a diff.
+security/testdata/crypto/*.txt -diff linguist-generated

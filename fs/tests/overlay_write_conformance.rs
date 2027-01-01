@@ -53,6 +53,7 @@ fn sign_digest(kp: &MlDsaKeyPair, digest: &Sha3_256Digest) -> Vec<u8> {
     let sig = ml_dsa_65_sign(
         &kp.secret_key,
         digest.as_bytes(),
+        b"",
         &test_vectors::SIGNING_RANDOMNESS,
     )
     .expect("sign");
@@ -397,15 +398,26 @@ fn spec_required_signed_missing_rejected() {
 }
 
 #[test]
+fn required_signed_refuses_even_a_valid_signature() {
+    // The writer has no key, so it cannot tell a valid signature from junk.
+    let sig = sign_digest(&keypair(), &hash_bytes(b"x"));
+    let mut w = writer(1 << 20, true);
+    assert_eq!(
+        w.add("foo", &mut SliceReader::new(b"x"), 1, Some(&sig)),
+        Err(OverlayWriteError::SignatureUnsupported)
+    );
+}
+
+#[test]
 fn signature_required_errno_is_eauth() {
     assert_eq!(OverlayWriteError::SignatureRequired.errno(), -13);
 }
 
 #[test]
 fn spec_required_signed_invalid_rejected_at_verify() {
-    // require_signed=true with garbage sig bytes → SignatureMalformed
+    // Garbage sig bytes that a permissive policy let in → SignatureMalformed
     // (or SignatureInvalid) at verify time.
-    let mut w = writer(1 << 20, true);
+    let mut w = writer(1 << 20, false);
     let mut src = SliceReader::new(b"x");
     let bogus_sig = vec![0u8; ML_DSA_65_SIG_LEN];
     let _ = w.add("foo", &mut src, 1, Some(&bogus_sig)).expect("add");
@@ -444,7 +456,7 @@ fn spec_policy_flip_rejects_existing_unsigned_at_load() {
 #[test]
 fn signed_add_writes_sig_sidecar() {
     let kp = keypair();
-    let mut w = writer(1 << 20, true);
+    let mut w = writer(1 << 20, false);
     let bytes = b"model-bytes";
     let digest = hash_bytes(bytes);
     let sig = sign_digest(&kp, &digest);
@@ -460,7 +472,7 @@ fn signed_add_writes_sig_sidecar() {
 #[test]
 fn signed_add_signature_verifies() {
     let kp = keypair();
-    let mut w = writer(1 << 20, true);
+    let mut w = writer(1 << 20, false);
     let bytes = b"verifiable-model-bytes";
     let digest = hash_bytes(bytes);
     let sig = sign_digest(&kp, &digest);
@@ -494,7 +506,7 @@ fn signature_present_returns_false_when_no_sig() {
 #[test]
 fn signature_present_returns_true_after_signed_add() {
     let kp = keypair();
-    let mut w = writer(1 << 20, true);
+    let mut w = writer(1 << 20, false);
     let bytes = b"x";
     let digest = hash_bytes(bytes);
     let sig = sign_digest(&kp, &digest);

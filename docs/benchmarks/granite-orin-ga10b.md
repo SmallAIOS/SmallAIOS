@@ -91,6 +91,32 @@ The speed stages that follow this run, and what each visit measured, are in
 - **More than this.** One boot, one question, one model. Nothing about how good a 350M model's answers are.
 - **The code as merged.** The board ran the image of `c5e1849`. A later merge changed how the kernel takes a pointer from UEFI when it opens a file, with the same results; that has run in QEMU only.
 
+## A second boot, the same afternoon
+
+2026-12-31, afternoon, attended, reported as the same image
+(`d59ffb8f…e063e`; the log does not carry a checksum). Serial log:
+`2026-12-31-gpu-step10-run3.log`, not in the repository. All ten GPU steps
+passed again, and the CPU's answer and the GPU's answer are the same 7
+tokens as in the run above.
+
+| Measure | CPU alone | GPU for the matrix products |
+|---|---|---|
+| Prompt, 37 tokens | 2983 ms, 12.40 tokens/s | 3450 ms, 10.72 tokens/s |
+| Answer, 7 steps | 1136 ms, 6.16 tokens/s | 833 ms, 8.40 tokens/s |
+
+- Second pass: 7,400 of 7,400 products compared, all with the CPU's bits; of
+  the token compared before, 169 of 169. `Error words not seen: 0`.
+- The 120 s watch after the answer: FECS, GPCCS and the error word read the
+  same at its end as at its start.
+- The board was warm from the run before. Chip temperature: 48.0 °C at most,
+  in the first seconds and in the CPU's answer; 45.2 °C at most in the GPU
+  step; 40.7 °C at the end of the log. Fan at full speed, 6,195 rpm or more.
+  362 heartbeats, none missing.
+
+The two boots differ by about one percent in each rate. This is a second
+boot of the same build, not a new measurement of anything else: what the
+first run does not show, this one does not show either.
+
 ## The run before
 
 On 2026-12-30, with `c9d775a`, the first token and the timed answer were right

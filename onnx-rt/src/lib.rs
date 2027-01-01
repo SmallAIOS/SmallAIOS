@@ -36,7 +36,6 @@ pub mod metal_dispatch;
 pub mod model_loader;
 #[cfg(feature = "formal-gate")]
 pub mod model_policy;
-#[cfg(feature = "verified-boot")]
 pub mod model_verify;
 pub mod onnx_types;
 pub mod operators;

@@ -92,7 +92,7 @@ build-kernel-uefi-gpu:
 # Both in one: the GPU steps up to 10, in which the language model on the stick
 # answers with its matrix products on the GPU. Output: build/smallaios-gpu-llm.efi
 build-kernel-uefi-gpu-llm:
-    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
+    RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-gpu,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-gpu-llm.efi
 
 # The same with the stages of orin-llm-speed-v1 that only read: the board's
@@ -100,8 +100,21 @@ build-kernel-uefi-gpu-llm:
 # in `\gpu\stage.txt` on the stick; without that file this kernel does what
 # build/smallaios-gpu-llm.efi does. Output: build/smallaios-rates-llm.efi
 build-kernel-uefi-rates-llm:
-    RUSTFLAGS="-D warnings" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-rates,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
+    RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,orin-rates,llm --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-rates-llm.efi
+
+# The release archive for the Jetson Orin NX: the kernel of
+# `build-kernel-uefi-gpu-llm` as EFI/BOOT/BOOTAA64.EFI, a README and the
+# licences. The script builds the kernel, packs it and fails if the archive
+# holds anything else (GPU firmware, a compiled GPU kernel, a model). CI and
+# the release workflow call the same script (ci/release-files.toml).
+# Output: build/orin-archive/smallaios-orin-nx-v<VERSION>.zip
+orin-archive VERSION:
+    python3 scripts/orin_archive.py build --version {{VERSION}}
+
+# Check an Orin NX archive from anywhere, for example a downloaded one.
+orin-archive-check ARCHIVE:
+    python3 scripts/orin_archive.py check {{ARCHIVE}}
 
 # Build a bootable FAT32 USB image with `smallaios-uefi.efi` at the
 # UEFI fallback path (`EFI/BOOT/BOOTAA64.EFI`). Default size 256 MB,
@@ -376,6 +389,31 @@ test:
 test-all:
     python3 scripts/test_matrix.py --run-all
 
+# Hash 30 GiB for the eight largest NIST vectors, which are too slow for a
+# debug build. All other vectors run in `just test`.
+crypto-large-vectors:
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 ./scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
+
+# Check that the release code of ML-KEM and ML-DSA divides no secret value
+crypto-division-check:
+    python3 scripts/check_secret_division.py
+
+# Compare the public-key code with libcrux, RustCrypto and dalek
+crypto-oracles:
+    {{cargo}} test --locked --manifest-path fuzz/oracles/Cargo.toml
+
+# Print the stack that ML-KEM and ML-DSA need in release builds
+crypto-stack-use:
+    python3 scripts/crypto_stack_use.py
+
+# Hybrid TLS handshake with the server of the Go library (GO=/path/to/go, 1.24+)
+tls-interop:
+    ./scripts/tls_interop.sh
+
+# Check that the cryptographic test vectors are the converted ones
+crypto-vectors-check:
+    python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+
 # Run one named test group, e.g. `just test-group fs-features`
 test-group group:
     python3 scripts/test_matrix.py --run {{group}}
@@ -509,19 +547,47 @@ arch: depgraph modgraph dsm dsm-analyze
 
 # === Changelog ===
 
-# Regenerate CHANGELOG.md via git-cliff
-changelog:
-    git-cliff --config cliff.toml -o CHANGELOG.md
+# Write the section of one version at the top of CHANGELOG.md (git-cliff).
+# `since` is the newest commit that the release before already contained;
+# leave it out to start after the newest version tag.
+# v0.3.0 needs it, because v0.2.1 was squashed: `just changelog 0.3.0 bf16d47`
+changelog version since="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! [[ "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        echo "error: give the version without v, for example 0.3.0" >&2
+        exit 1
+    fi
+    if grep -qF "## [{{version}}]" CHANGELOG.md; then
+        echo "error: CHANGELOG.md already has a section for {{version}}" >&2
+        exit 1
+    fi
+    if [ -n "{{since}}" ]; then
+        git rev-parse --verify --quiet "{{since}}^{commit}" > /dev/null || {
+            echo "error: no commit {{since}}" >&2
+            exit 1
+        }
+        git-cliff --config cliff.toml --tag "v{{version}}" --prepend CHANGELOG.md -- "{{since}}..HEAD"
+    else
+        git-cliff --config cliff.toml --tag "v{{version}}" --unreleased --prepend CHANGELOG.md
+    fi
+    # git-cliff puts the new section directly under the header. Give every
+    # version heading exactly one empty line above it.
+    awk '/^## \[/ && last != "" { print "" } { print; last = $0 }' CHANGELOG.md | cat -s > CHANGELOG.md.new
+    mv CHANGELOG.md.new CHANGELOG.md
+    grep -n "^## \[" CHANGELOG.md
 
 # === Release ===
+# The whole order is in docs/release-runbook.md. These two only set the
+# version: no tag, no push (release.toml).
 
-# Preview version bump (dry run)
-release-dry-run bump:
-    cargo release {{bump}}
+# Show what `just release` would change
+release-dry-run version:
+    cargo release {{version}}
 
-# Execute version bump + commit + tag
-release bump:
-    cargo release {{bump}} --execute
+# Set the version in every crate and in Cargo.lock, and commit
+release version:
+    cargo release {{version}} --execute
 
 # === Bare Metal Deploy ===
 

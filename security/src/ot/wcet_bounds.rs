@@ -5,12 +5,8 @@
 //!
 //! # No-Recursion Policy
 //!
-//! SmallAIOS enforces a strict no-recursion policy across all kernel code.
-//! No function in any critical path may call itself directly or indirectly.
-//! This is verified by:
-//! - Code review checklist item: "No recursive calls"
-//! - Static analysis: `cargo clippy` with `cognitive-complexity` checks
-//! - Call graph analysis: all call chains are finite and acyclic
+//! No function in a critical path may call itself, directly or indirectly.
+//! This is a rule for code reviews. No tool checks it today.
 //!
 //! # Bounded Loop Inventory
 //!
@@ -147,19 +143,10 @@ pub fn bound_ns_arm64(path: CriticalPath) -> u64 {
     bound_for(path).map_or(0, |b| b.bound_ns_arm64)
 }
 
-/// Verify that no critical path uses recursion.
-///
-/// This is a structural assertion: all paths are enumerated in WCET_BOUNDS
-/// and none permit recursive calls. The no-recursion property is enforced
-/// by construction (no function pointer indirection in critical paths)
-/// and verified by static analysis.
-pub fn verify_no_recursion() -> bool {
-    // All critical paths are enumerated and their loop bounds are finite.
-    // Recursion would require unbounded loop iterations.
-    WCET_BOUNDS.iter().all(|b| {
-        // Paths with loops have explicit bounds; paths without loops have 0 iterations
-        b.max_loop_iterations < u32::MAX
-    })
+/// Whether every entry of [`WCET_BOUNDS`] has a loop bound. This checks the
+/// table only; it says nothing about recursion or about the code.
+pub fn all_loops_have_bounds() -> bool {
+    WCET_BOUNDS.iter().all(|b| b.max_loop_iterations < u32::MAX)
 }
 
 /// Total maximum loop iterations across all paths (used for timing analysis).
@@ -206,8 +193,8 @@ mod tests {
     }
 
     #[test]
-    fn no_recursion_verified() {
-        assert!(verify_no_recursion());
+    fn table_has_a_bound_for_every_loop() {
+        assert!(all_loops_have_bounds());
     }
 
     #[test]

@@ -9,60 +9,13 @@
 
 use crate::chat_api::{run_chat, stream_chat, ChatError, ChatRegistry, WireFormat};
 use crate::json::JsonValue;
-use crate::model_manager::ModelManager;
+use crate::model_manager::{ModelInfo, ModelManager};
 use crate::server::{HttpRequest, HttpResponse};
 use smallaios_onnx_rt::session::{InferenceInput, Session, SessionError};
 use smallaios_onnx_rt::tensor::{DataType, Tensor, TensorShape};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-/// POST /v1/inference — run inference on a named model.
-///
-/// Parses the JSON body to extract the `"model"` field, looks it up in the
-/// manager, and returns model metadata. Full inference execution is pending
-/// the protobuf parser implementation (`Session::load_model()` currently
-/// returns `NotImplemented`).
-pub fn handle_inference(req: &HttpRequest, manager: &ModelManager) -> HttpResponse {
-    if req.method != "POST" {
-        return HttpResponse::json(405, r#"{"error":"method not allowed, use POST"}"#);
-    }
-
-    let body_str = core::str::from_utf8(&req.body).unwrap_or("");
-    let json = match JsonValue::parse(body_str) {
-        Ok(j) => j,
-        Err(e) => {
-            return HttpResponse::json(400, &format!(r#"{{"error":"invalid JSON: {}"}}"#, e));
-        }
-    };
-
-    let model_name = match json.get("model").and_then(|v| v.as_str()) {
-        Some(n) => n,
-        None => {
-            return HttpResponse::json(400, r#"{"error":"missing 'model' field"}"#);
-        }
-    };
-
-    let start = std::time::Instant::now();
-
-    match manager.get_model(model_name) {
-        Some(info) => {
-            crate::audit_hook::note_model(&info.name);
-            let elapsed_us = start.elapsed().as_micros();
-            HttpResponse::json(
-                200,
-                &format!(
-                    r#"{{"model":"{}","file_size":{},"status":"inference endpoint ready, model execution pending protobuf parser","latency_us":{}}}"#,
-                    info.name, info.file_size, elapsed_us
-                ),
-            )
-        }
-        None => HttpResponse::json(
-            404,
-            &format!(r#"{{"error":"model '{}' not found"}}"#, model_name),
-        ),
-    }
-}
 
 /// POST /v1/chat/completions — OpenAI Chat Completions.
 ///
@@ -351,17 +304,40 @@ fn serialize_outputs(
     buf
 }
 
-/// GET /v1/models — list all loaded models.
+/// One model as JSON. `loaded` says whether an endpoint can use it; if not,
+/// `error` says why.
+fn model_json(info: &ModelInfo, with_path: bool) -> String {
+    let string = |text: &str| JsonValue::String(text.to_string());
+    let mut fields = vec![
+        ("name", string(&info.name)),
+        ("file_size", JsonValue::Number(info.file_size as f64)),
+        ("loaded", JsonValue::Bool(info.outcome().is_ok())),
+    ];
+    if let Err(reason) = info.outcome() {
+        fields.push(("error", string(reason)));
+    }
+    if with_path {
+        fields.push(("file_path", string(&info.file_path)));
+    }
+    let verification = info.verification();
+    fields.push(("verified", JsonValue::Bool(verification.is_verified())));
+    fields.push(("verification", string(&verification.to_string())));
+    JsonValue::Object(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+    .serialize()
+}
+
+/// GET /v1/models — list the models that the scan accepted, also those that
+/// were refused or failed to load after it.
 pub fn handle_list_models(manager: &ModelManager) -> HttpResponse {
-    let models = manager.list_models();
-    let entries: Vec<String> = models
+    let entries: Vec<String> = manager
+        .list_models()
         .iter()
-        .map(|m| {
-            format!(
-                r#"{{"name":"{}","file_size":{},"loaded":{}}}"#,
-                m.name, m.file_size, m.loaded
-            )
-        })
+        .map(|m| model_json(m, false))
         .collect();
     HttpResponse::json(200, &format!("[{}]", entries.join(",")))
 }
@@ -373,13 +349,7 @@ pub fn handle_get_model(req: &HttpRequest, manager: &ModelManager) -> HttpRespon
         return HttpResponse::json(400, r#"{"error":"missing model name in path"}"#);
     }
     match manager.get_model(name) {
-        Some(info) => HttpResponse::json(
-            200,
-            &format!(
-                r#"{{"name":"{}","file_size":{},"loaded":{},"file_path":"{}"}}"#,
-                info.name, info.file_size, info.loaded, info.file_path
-            ),
-        ),
+        Some(info) => HttpResponse::json(200, &model_json(info, true)),
         None => HttpResponse::json(404, &format!(r#"{{"error":"model '{}' not found"}}"#, name)),
     }
 }
@@ -389,9 +359,10 @@ pub fn handle_health() -> HttpResponse {
     HttpResponse::json(200, r#"{"status":"healthy"}"#)
 }
 
-/// GET /readyz — readiness probe (ready when at least one model is loaded).
+/// GET /readyz — readiness probe: ready when an endpoint can use at least one
+/// model.
 pub fn handle_ready(manager: &ModelManager) -> HttpResponse {
-    if manager.model_count() > 0 {
+    if manager.any_usable() {
         HttpResponse::json(200, r#"{"status":"ready"}"#)
     } else {
         HttpResponse::json(503, r#"{"status":"not_ready","reason":"no models loaded"}"#)
@@ -469,7 +440,7 @@ mod tests {
         (mgr, dir)
     }
 
-    /// Create a [`ModelManager`] with one valid model.
+    /// Create a [`ModelManager`] with one model that an endpoint can use.
     fn manager_with_model() -> (ModelManager, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("create temp dir");
         // Valid ONNX header: starts with 0x08 and >= 8 bytes.
@@ -477,6 +448,7 @@ mod tests {
         std::fs::write(dir.path().join("resnet.onnx"), &data).unwrap();
         let mut mgr = ModelManager::new(dir.path().to_str().unwrap());
         mgr.load_directory();
+        mgr.get_model("resnet").unwrap().record_outcome(Ok(()));
         (mgr, dir)
     }
 
@@ -484,9 +456,8 @@ mod tests {
 
     #[test]
     fn test_handle_inference_missing_model_field() {
-        let (mgr, _dir) = empty_manager();
         let req = make_request("POST", "/v1/inference", br#"{"data":"test"}"#);
-        let resp = handle_inference(&req, &mgr);
+        let resp = handle_inference_exec(&req, &BTreeMap::new());
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("missing 'model' field"));
@@ -494,9 +465,8 @@ mod tests {
 
     #[test]
     fn test_handle_inference_invalid_json() {
-        let (mgr, _dir) = empty_manager();
         let req = make_request("POST", "/v1/inference", b"not json");
-        let resp = handle_inference(&req, &mgr);
+        let resp = handle_inference_exec(&req, &BTreeMap::new());
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("invalid JSON"));
@@ -504,30 +474,17 @@ mod tests {
 
     #[test]
     fn test_handle_inference_model_not_found() {
-        let (mgr, _dir) = empty_manager();
         let req = make_request("POST", "/v1/inference", br#"{"model":"nonexistent"}"#);
-        let resp = handle_inference(&req, &mgr);
+        let resp = handle_inference_exec(&req, &BTreeMap::new());
         assert_eq!(resp.status, 404);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("not found"));
     }
 
     #[test]
-    fn test_handle_inference_valid_request() {
-        let (mgr, _dir) = manager_with_model();
-        let req = make_request("POST", "/v1/inference", br#"{"model":"resnet"}"#);
-        let resp = handle_inference(&req, &mgr);
-        assert_eq!(resp.status, 200);
-        let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("resnet"));
-        assert!(body.contains("inference endpoint ready"));
-    }
-
-    #[test]
     fn test_handle_inference_wrong_method() {
-        let (mgr, _dir) = empty_manager();
         let req = make_request("GET", "/v1/inference", b"");
-        let resp = handle_inference(&req, &mgr);
+        let resp = handle_inference_exec(&req, &BTreeMap::new());
         assert_eq!(resp.status, 405);
     }
 
@@ -550,6 +507,9 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("resnet"));
         assert!(body.contains("file_size"));
+        assert!(body.contains(r#""loaded":true"#) && !body.contains("error"));
+        assert!(body.contains(r#""verified":false,"verification":"not verified: "#));
+        assert!(crate::json::JsonValue::parse(&body).is_ok());
     }
 
     // --- Get model ---
@@ -563,6 +523,8 @@ mod tests {
         let body = String::from_utf8_lossy(&resp.body);
         assert!(body.contains("resnet"));
         assert!(body.contains("file_path"));
+        assert!(body.contains(r#""verified":false,"verification":"not verified: "#));
+        assert!(crate::json::JsonValue::parse(&body).is_ok());
     }
 
     #[test]
@@ -951,9 +913,8 @@ mod tests {
         let registry = test_support::registry();
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut server = HttpServer::bind("127.0.0.1:0", Arc::clone(&shutdown)).unwrap();
-        let (mgr, _dir) = empty_manager();
         server.route_fn("POST", "/v1/inference", move |req| {
-            handle_inference(req, &mgr)
+            handle_inference_exec(req, &BTreeMap::new())
         });
         let chat = Arc::clone(&registry);
         server.route_fn("POST", "/v1/chat/completions", move |req| {

@@ -72,7 +72,7 @@ legend right
   |<#FDEBD0> orange | machine |
   **Library only, connected to no program:** TCP/IP and QUIC, DHCP,
   I2C, SPI, GPIO, UART, CSI camera, USB, SDR and all bus controllers.
-  **In progress, not merged:** the GPU on the bare Orin, see orin-path.puml.
+  The GPU on the bare Orin is in orin-path.puml.
 endlegend
 
 @enduml

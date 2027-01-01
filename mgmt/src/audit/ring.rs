@@ -483,10 +483,10 @@ where
         }
         let interval = self.checkpoint_interval as u64;
         if self.record_count > 0 && self.record_count.is_multiple_of(interval) {
-            // Sign the current chain head. NoopSigner returns
-            // `Ok(empty)`; production signers return `Ok(<bytes>)` or
-            // an `Err`. Either way, an empty signature means the
-            // signer is not configured — skip emitting a checkpoint.
+            // Without a signature there is no checkpoint. The record that
+            // triggered this one is already committed, so a missing signer
+            // is no error here: `config::validate` refuses that setup
+            // before a ring is built.
             let signature = match self.signer.sign(&self.chain_head) {
                 Ok(s) => s,
                 Err(_) => return Ok(()),
@@ -628,6 +628,38 @@ mod tests {
         ) -> Result<Vec<u8>, super::super::checkpoint::CheckpointError> {
             Ok(vec![0xa5; 8])
         }
+    }
+
+    struct EmptySigner;
+
+    impl CheckpointSigner for EmptySigner {
+        fn sign(
+            &self,
+            _chain_head: &ChainHead,
+        ) -> Result<Vec<u8>, super::super::checkpoint::CheckpointError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn records_with<S: CheckpointSigner>(signer: S) -> Vec<AuditAction> {
+        let mut r = Ring::new(MemoryFlusher::new(), signer, 1);
+        for _ in 0..3 {
+            r.append(fixtures::sample_login_record()).unwrap();
+        }
+        assert_eq!(r.flusher().written_lines().len(), r.record_count() as usize);
+        r.snapshot()
+            .iter()
+            .map(|record| record.action.clone())
+            .collect()
+    }
+
+    #[test]
+    fn no_checkpoint_without_a_signature() {
+        let login = fixtures::sample_login_record().action;
+        let only_logins = vec![login.clone(); 3];
+        assert_eq!(records_with(NoopSigner), only_logins);
+        assert_eq!(records_with(EmptySigner), only_logins);
+        assert!(records_with(TestSigner).contains(&AuditAction::Checkpoint));
     }
 
     #[test]

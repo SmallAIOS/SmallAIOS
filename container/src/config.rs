@@ -62,7 +62,8 @@ pub struct NetworkConfig {
     pub listen_addr: String,
     /// TCP port number.
     pub listen_port: u16,
-    /// Whether TLS is enabled.
+    /// Whether TLS is requested. [`ContainerConfig::validate`] refuses
+    /// `true`, because the listener has no TLS implementation.
     pub enable_tls: bool,
 }
 
@@ -275,7 +276,8 @@ pub struct ContainerConfig {
     pub memory_budget: MemoryBudget,
     /// Number of worker tasks.
     pub num_workers: u32,
-    /// Address of an external policy blob (0 = no external blob).
+    /// Address of an external policy blob (0 = no external blob). Loading one
+    /// is not supported, so [`Self::validate`] refuses any other value.
     #[cfg(feature = "formal-gate")]
     pub policy_blob_address: u64,
     /// ML-DSA-65 public key for policy signature verification (32 bytes).
@@ -328,7 +330,8 @@ impl ContainerConfig {
         self
     }
 
-    /// Enable TLS on the network listener.
+    /// Request TLS on the network listener. [`ContainerConfig::validate`]
+    /// refuses the result until TLS exists.
     pub fn with_tls(&mut self) -> &mut Self {
         self.network.enable_tls = true;
         self
@@ -340,6 +343,17 @@ impl ContainerConfig {
         if self.network.listen_port == 0 {
             return Err(ContainerError::InvalidConfig(String::from(
                 "listen_port must be > 0",
+            )));
+        }
+        if self.network.enable_tls {
+            return Err(ContainerError::InvalidConfig(String::from(
+                "enable_tls: TLS is not available in this build",
+            )));
+        }
+        #[cfg(feature = "formal-gate")]
+        if self.policy_blob_address != 0 {
+            return Err(ContainerError::InvalidConfig(String::from(
+                "policy_blob_address: loading a policy file is not supported in this build",
             )));
         }
         if self.inference.max_models == 0 {
@@ -760,6 +774,19 @@ mod tests {
         assert!(!cfg.network.enable_tls);
         cfg.with_tls();
         assert!(cfg.network.enable_tls);
+    }
+
+    #[test]
+    fn test_validate_refuses_tls() {
+        let mut cfg = ContainerConfig::default();
+        assert!(cfg.validate().is_ok());
+        cfg.with_tls();
+        match cfg.validate() {
+            Err(ContainerError::InvalidConfig(msg)) => {
+                assert!(msg.contains("TLS is not available"), "{msg}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     // -- Environment overrides ---------------------------------------------

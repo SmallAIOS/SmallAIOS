@@ -113,7 +113,7 @@ pub mod config_defaults;
 
 /// OverlayFS-style merged `/models/` view (upper = F2FS, lower =
 /// squashfs A/B slot), file-based whiteouts, capacity-cap, optional
-/// ML-DSA-65 signed-policy enforcement.
+/// ML-DSA-65 signed-policy enforcement (library only).
 ///
 /// Filled by `embedded-overlay-v1` Phases 1 → 6.
 #[cfg(feature = "fs-overlay-mounts")]

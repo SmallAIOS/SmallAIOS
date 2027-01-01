@@ -466,12 +466,12 @@ fn current_session_must_change_password() -> bool {
 
 /// Dispatch-time auth-gate enable flag.
 ///
-/// While `false` (the boot default), [`dispatch`] skips the
-/// minimum-role and must-change-password gates so the existing
-/// non-auth syscall surface keeps working before the management
-/// subsystem comes online. The boot path flips this to `true` at the
-/// end of `kernel_main` once the session table and `ShadowProvider`
-/// are installed (Phase 6 — `mgmt/`'s policy loader).
+/// While `false`, [`dispatch`] checks only the Root calls, and those are
+/// refused, because no session can prove a role yet. `Authenticated` and
+/// `Operator` calls run without a role check. No boot path sets this flag
+/// today, so that is the state of every image: the kernel has no working
+/// role check for them. The flag is meant to become `true` once the
+/// session table and `ShadowProvider` are installed.
 ///
 /// Tests can flip this directly via [`set_auth_gate_enabled`] to
 /// exercise the gate logic.
@@ -496,8 +496,12 @@ pub fn set_auth_gate_enabled(on: bool) -> bool {
 /// This is the main entry point called by architecture-specific handlers.
 /// Returns the syscall result in the register convention (rax / x0).
 ///
-/// When [`auth_gate_enabled`] is `true`, two gates are applied
-/// **before** invoking the per-syscall handler:
+/// Calls with the minimum role `Root` are always checked. As
+/// [`current_role`] cannot name a role yet, they return
+/// [`crate::auth::ERRNO_EACCES`] in every build.
+///
+/// When [`auth_gate_enabled`] is `true`, two gates are applied to all
+/// calls **before** invoking the per-syscall handler:
 ///
 /// 1. The must-change-password gate. When the current session has
 ///    `must_change_password = true` and `nr` is not on the
@@ -523,12 +527,14 @@ pub fn dispatch(args: &SyscallArgs) -> SyscallResult {
         if current_session_must_change_password() && !must_change_password_admits(args.number) {
             return crate::auth::ERRNO_EAUTHEXPIRED;
         }
+    }
 
-        // Gate 2: per-syscall minimum role.
-        let gate = min_role_for(args.number);
-        if !gate.admits(current_role()) {
-            return crate::auth::ERRNO_EACCES;
-        }
+    // Gate 2: per-syscall minimum role. Root calls are checked even while
+    // the gate is off.
+    let gate = min_role_for(args.number);
+    let check = auth_gate_enabled() || gate == crate::auth::MinRole::Root;
+    if check && !gate.admits(current_role()) {
+        return crate::auth::ERRNO_EACCES;
     }
 
     let handler = SYSCALL_TABLE[args.number];
@@ -1190,7 +1196,7 @@ mod tests {
         assert!(dispatch(&SyscallArgs::zero(nr::SYS_TIME)) >= 0);
         assert_eq!(
             dispatch(&SyscallArgs::zero(nr::SYS_SHUTDOWN)),
-            SyscallError::PermissionDenied.as_i64()
+            crate::auth::ERRNO_EACCES
         );
         assert_eq!(
             dispatch(&SyscallArgs::zero(nr::SYS_LOG)),
@@ -2176,9 +2182,24 @@ mod tests {
 
     #[test]
     fn test_mcdc_sys_shutdown_capability() {
-        // Without capability → PermissionDenied
+        // Handler without capability → PermissionDenied
         let args = SyscallArgs::new(nr::SYS_SHUTDOWN, [0, 0, 0, 0, 0, 0]);
-        assert_eq!(dispatch(&args), SyscallError::PermissionDenied.as_i64());
+        assert_eq!(
+            system::sys_shutdown(&args),
+            SyscallError::PermissionDenied.as_i64()
+        );
+    }
+
+    /// The gate stays at its boot default here. The arguments include a
+    /// capability value, which must not replace the role.
+    #[test]
+    fn root_calls_are_refused_while_no_role_can_be_proved() {
+        for number in [nr::AUTH_CREATE_USER, nr::SYS_SHUTDOWN, nr::SYS_BOOT_SUCCESS] {
+            for value in [0, 1, usize::MAX] {
+                let args = SyscallArgs::new(number, [value; 6]);
+                assert_eq!(dispatch(&args), crate::auth::ERRNO_EACCES, "{number:#x}");
+            }
+        }
     }
 
     // --- Capability MC/DC ---

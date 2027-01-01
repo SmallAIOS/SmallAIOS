@@ -5,7 +5,8 @@
 //!
 //! This module provides the infrastructure for verifying the authenticity
 //! and integrity of ONNX models before they are loaded for inference.
-//! Every model loaded by SmallAIOS MUST have a valid signature.
+//! **No model loader calls it yet**: the runtime refuses a model that carries
+//! a signature and reports every other one as "not verified".
 //!
 //! # Signature Format
 //!
@@ -25,8 +26,7 @@
 //!
 //! # Trust Model
 //!
-//! Public keys are provisioned at build time or via secure boot.
-//! The set of trusted signing keys is immutable at runtime.
+//! The caller provides the trusted keys. No build contains any today.
 //!
 //! # Implementation
 //!
@@ -457,7 +457,7 @@ pub fn verify_model_ml_dsa(
     let ml_dsa_sig =
         MlDsaSignature::from_slice(sig_bytes).map_err(|_| VerifyError::InvalidSignatureFormat)?;
 
-    super::ml_dsa::ml_dsa_65_verify(public_key, &msg_buf[..msg_len], &ml_dsa_sig)
+    super::ml_dsa::ml_dsa_65_verify(public_key, &msg_buf[..msg_len], b"", &ml_dsa_sig)
         .map_err(|_| VerifyError::SignatureInvalid)?;
 
     Ok(())
@@ -695,9 +695,13 @@ mod tests {
 
         // Sign the serialized metadata
         let rng_seed = [0x37u8; 32];
-        let sig =
-            super::super::ml_dsa::ml_dsa_65_sign(&kp.secret_key, &msg_buf[..msg_len], &rng_seed)
-                .unwrap();
+        let sig = super::super::ml_dsa::ml_dsa_65_sign(
+            &kp.secret_key,
+            &msg_buf[..msg_len],
+            b"",
+            &rng_seed,
+        )
+        .unwrap();
 
         let model_sig = ModelSignature::new_ml_dsa(meta, &sig);
 

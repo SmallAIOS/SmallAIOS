@@ -1,14 +1,13 @@
 @startuml SmallAIOS Orin Path
-' Blue: NOT on the develop branch, open pull requests #297 to #301.
-' Green: on develop since pull requests #289, #295 and #296.
-' Source: branch change/orin-ga10b-granite, efi_main and kernel_main in
-' arch/aarch64/src, and openspec/changes/orin-ga10b-compute-v1/tasks.md there.
+' Green: on develop since pull requests #289, #295, #296 and #301.
+' Source: efi_main and kernel_main in arch/aarch64/src, and
+' openspec/changes/orin-ga10b-compute-v1/tasks.md.
 !theme plain
-title Granite on the bare Jetson Orin NX\nCPU path on develop; <color:#C0392B>GPU in progress, not merged</color> (open pull requests #297 to #301)
+title Granite on the bare Jetson Orin NX\nOn the CPU, and with the matrix products on the GPU
 
 skinparam defaultFontName "Segoe UI"
 skinparam shadowing false
-skinparam ActivityBackgroundColor #D6EAF8
+skinparam ActivityBackgroundColor #D5F5E3
 skinparam ActivityBorderColor #2980B9
 
 |UEFI|
@@ -32,10 +31,14 @@ end note
 
 |GPU|
 if (step number on the stick?) then (yes)
-  :Start the GPU without Linux,\nrun matrix products\n(steps 1 to 9);
+  #D5F5E3:Start the GPU without Linux,\nrun matrix products\n(steps 1 to 9);
   note right: Done on the board\nby 2026-12-30.
-  :Granite answers again, with its\nmatrix products on the GPU\n(step 10);
-  note right: Tested in QEMU. The branch\nhas no board result yet.
+  #D5F5E3:Granite answers again, with its\nmatrix products on the GPU\n(step 10);
+  note right
+    Done on the board on 2026-12-31,
+    see docs/benchmarks/
+    granite-orin-ga10b.md
+  end note
 else (no)
 endif
 
@@ -46,7 +49,6 @@ stop
 legend bottom
   |= Color |= Meaning |
   |<#D5F5E3> green | on the develop branch, works |
-  |<#D6EAF8> blue | in progress, not merged |
   No network, no container and no Linux on this path.
   What else develop does on this board is in **process-view-bare-metal.puml**.
 endlegend

@@ -15,15 +15,15 @@ skinparam backgroundColor white
 title Crypto Module Boundary (SC-13)\ndesigned after FIPS 140-3 Level 1, not validated and not certified
 
 frame "Crypto Module Boundary (crate smallaios-security)" as cmb #LightCyan {
-    component "SHA-3-256\n(FIPS 202)" as sha3 #LightGreen
+    component "SHA-3-256, SHA-3-512\n(FIPS 202)" as sha3 #LightGreen
     component "AES-256-GCM\n(FIPS 197, SP 800-38D)" as aes #LightGreen
     component "SHA-256/384, HMAC, HKDF\n(FIPS 180-4, FIPS 198-1, SP 800-56C)" as sha2 #LightGreen
-    component "ECDSA-P256\nRSA-PSS (*)\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
-    component "X25519\nEd25519 (*)\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
+    component "ECDSA-P256\nRSA-PSS\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
+    component "X25519\nEd25519\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
 
-    component "ML-KEM-768 (*)\n(FIPS 203)\nbelow CNSA 2.0" as kem #LightGreen
-    component "ML-DSA-65 (*)\n(FIPS 204)\nbelow CNSA 2.0" as dsa #LightYellow
-    component "SHAKE256 (*) and CSPRNG\n(FIPS 202)" as rng #LightGreen
+    component "ML-KEM-768\n(FIPS 203)\nbelow CNSA 2.0" as kem #LightGreen
+    component "ML-DSA-65\n(FIPS 204)\nbelow CNSA 2.0" as dsa #LightYellow
+    component "SHAKE128, SHAKE256\nand CSPRNG\n(FIPS 202)" as rng #LightGreen
 
     component "Key Manager\n(SC-12)" as km #LightYellow
     component "Self-Test\nSHA-3 only,\nnot called at boot" as kat #LightYellow
@@ -35,7 +35,7 @@ rectangle "TLS 1.3 client\n(crate tls-client,\ncontainer feature audit-export)" 
 rectangle "Audit hash chain\n(crate mgmt,\ncontainer feature audit-export)" as chain
 rectangle "Management console login\n(crate auth,\ncontainer feature audit-export)" as login
 rectangle "Signed images and updates\n(crate fs, no program\nuses it yet)" as fs
-rectangle "QUIC in crate net\n(XOR stand-ins, does NOT\nuse this module)" as quic #MistyRose
+rectangle "QUIC in crate net\n(no cryptography,\nrefuses to connect)" as quic #MistyRose
 
 tls --> aes : "records"
 tls --> sha2 : "key schedule"
@@ -64,7 +64,7 @@ legend right
   | <#LightYellow> yellow | library only: code and unit tests, no program calls it |
   | <#MistyRose> red | stand-in, gives no protection |
   | dashed arrow | library only or planned |
-  | (*) | not yet checked against official test vectors |
+  | test vectors | see docs/crypto-validation.md |
 endlegend
 
 @enduml

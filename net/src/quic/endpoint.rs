@@ -6,6 +6,11 @@
 //! Provides a standalone endpoint that manages multiple connections,
 //! dispatches incoming packets to the correct connection, and handles
 //! connection setup including version negotiation and retry.
+//!
+//! **No connection can be opened or accepted.** [`QuicEndpoint::connect`] and
+//! an incoming Initial packet both return [`NetError::CryptoUnavailable`],
+//! because there is no TLS handshake to run. Unit tests of this crate drive the
+//! state machine without one.
 
 use super::congestion::CongestionController;
 use super::connection::{Connection, ConnectionRole, ConnectionState, TransportParameters};

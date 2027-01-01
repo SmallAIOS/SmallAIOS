@@ -5,7 +5,10 @@
 //!
 //! This CSPRNG uses SHAKE256 as its core extendable-output function. It is:
 //!
-//! - Seeded from hardware entropy (RDRAND on x86-64, RNDR on AArch64)
+//! - Seeded from the operating system in hosted builds (`getentropy`), and
+//!   from the CPU on bare metal (RDRAND on x86-64, RNDR on AArch64)
+//! - Unusable without a complete seed: a missing or failing source is an
+//!   error, never a constant or partly filled seed
 //! - Backtracking-resistant (reseeding supported)
 //! - Deterministic from a given seed (for testing)
 //!
@@ -46,6 +49,10 @@ pub enum CsprngError {
     ZeroLength,
     /// CSPRNG not yet seeded.
     NotSeeded,
+    /// This build or this CPU has no random source to seed from.
+    EntropySourceMissing,
+    /// The random source exists but did not deliver a complete seed.
+    EntropySourceFailed,
 }
 
 impl fmt::Display for CsprngError {
@@ -59,6 +66,12 @@ impl fmt::Display for CsprngError {
             Self::ReseedRequired => write!(f, "reseed required: generation limit reached"),
             Self::ZeroLength => write!(f, "requested output length is zero"),
             Self::NotSeeded => write!(f, "CSPRNG not seeded"),
+            Self::EntropySourceMissing => {
+                write!(f, "no random source available to seed the CSPRNG")
+            }
+            Self::EntropySourceFailed => {
+                write!(f, "random source failed; the CSPRNG was not seeded")
+            }
         }
     }
 }
@@ -141,106 +154,48 @@ impl Csprng {
         Ok(())
     }
 
-    /// Seed from hardware entropy source (RDRAND/RNDR).
+    /// Seed from the platform's random source.
     ///
     /// This is the preferred way to initialize the CSPRNG in production.
-    /// Reads 32 bytes from the hardware RNG and uses them as the seed.
+    /// It reads 32 bytes and uses them as the seed:
+    ///
+    /// - hosted (container mode): `getentropy` of the operating system, on
+    ///   every architecture;
+    /// - bare metal and UEFI: RDRAND on x86-64 (after a CPUID check), RNDR
+    ///   on AArch64 (after an ID-register check, with its status flag);
+    /// - everything else, RISC-V included: no source yet.
+    ///
+    /// # Errors
+    ///
+    /// - `EntropySourceMissing` if there is no source
+    /// - `EntropySourceFailed` if the source did not deliver a full seed
+    ///
+    /// After an error an unseeded generator stays unseeded, and one that
+    /// already had a seed keeps its state.
     pub fn seed_from_hardware(&mut self) -> Result<(), CsprngError> {
-        #[allow(unused_mut)]
-        let mut hw_seed = [0u8; CSPRNG_SEED_LEN];
+        self.seed_with(entropy::fill)
+    }
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            // Use RDRAND to fill the seed buffer
-            for chunk in hw_seed.chunks_mut(8) {
-                let mut val: u64;
-                let mut ok: u8;
-                // Retry up to 10 times per RDRAND call (Intel recommendation)
-                let mut attempts = 0;
-                loop {
-                    unsafe {
-                        core::arch::asm!(
-                            "rdrand {val}",
-                            "setc {ok}",
-                            val = out(reg) val,
-                            ok = out(reg_byte) ok,
-                        );
-                    }
-                    if ok != 0 {
-                        break;
-                    }
-                    attempts += 1;
-                    if attempts >= 10 {
-                        // RDRAND failed persistently; fall back to zero-seed
-                        // which is still mixed with the domain separator.
-                        val = 0;
-                        break;
-                    }
-                }
-                let bytes = val.to_le_bytes();
-                let len = chunk.len();
-                chunk.copy_from_slice(&bytes[..len]);
+    /// Seed from whatever `fill` writes, or not at all if it fails.
+    fn seed_with(
+        &mut self,
+        fill: impl FnOnce(&mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError>,
+    ) -> Result<(), CsprngError> {
+        let mut seed = CsprngSeed::from_bytes([0u8; CSPRNG_SEED_LEN]);
+        let result = fill(&mut seed.bytes).and_then(|()| {
+            // A complete but constant seed is a broken source as well.
+            if seed.bytes.iter().all(|&b| b == seed.bytes[0]) {
+                Err(CsprngError::EntropySourceFailed)
+            } else {
+                self.seed(&seed)
             }
+        });
+        // Also wipes what a source wrote before it failed.
+        for byte in seed.bytes.iter_mut() {
+            // SAFETY: `byte` is a valid, exclusively borrowed `u8`.
+            unsafe { core::ptr::write_volatile(byte, 0) };
         }
-
-        // On AArch64 bare-metal, use RNDR (ARMv8.5-RNG) directly.
-        // On hosted operating systems (macOS, Linux), RNDR is not accessible
-        // from userspace — reading s3_3_c2_c4_0 traps as SIGILL. Fall back
-        // to OS entropy via getentropy(3) / /dev/urandom.
-        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-        {
-            // Bare-metal: RNDR is privileged-accessible on ARMv8.5-RNG.
-            // Check ID_AA64ISAR0_EL1.RNDR before executing to avoid SIGILL
-            // on chips that don't implement the feature.
-            let id_isar0: u64;
-            unsafe {
-                core::arch::asm!(
-                    "mrs {id}, id_aa64isar0_el1",
-                    id = out(reg) id_isar0,
-                );
-            }
-            // RNDR field is bits [63:60]; non-zero means implemented.
-            if (id_isar0 >> 60) & 0xF != 0 {
-                for chunk in hw_seed.chunks_mut(8) {
-                    let val: u64;
-                    unsafe {
-                        core::arch::asm!(
-                            "mrs {val}, s3_3_c2_c4_0", // RNDR register
-                            val = out(reg) val,
-                        );
-                    }
-                    let bytes = val.to_le_bytes();
-                    let len = chunk.len();
-                    chunk.copy_from_slice(&bytes[..len]);
-                }
-            }
-            // If RNDR not implemented, seed stays zeros — caller should use
-            // software entropy mixing or TRNG peripheral.
-        }
-
-        // On hosted AArch64 (macOS, Linux), use libc::getentropy which wraps
-        // the OS's CSPRNG (Apple's SecRandomCopyBytes, Linux getrandom(2)).
-        #[cfg(all(target_arch = "aarch64", not(target_os = "none")))]
-        {
-            // getentropy() fills buffer up to 256 bytes; 32 is well under.
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd"))]
-            unsafe {
-                extern "C" {
-                    fn getentropy(buf: *mut u8, buflen: usize) -> i32;
-                }
-                let rc = getentropy(hw_seed.as_mut_ptr(), hw_seed.len());
-                if rc != 0 {
-                    // On failure, seed stays zeros.
-                }
-            }
-            // Other hosted OSes (Windows, etc.): zero seed, acceptable for
-            // tests but not production.
-        }
-
-        // On architectures without hardware RNG, the seed is all-zeros.
-        // This is acceptable for testing but not for production.
-        let seed = CsprngSeed::from_bytes(hw_seed);
-        self.seed(&seed)
+        result
     }
 
     /// Generate random bytes into the output buffer.
@@ -324,6 +279,146 @@ impl fmt::Debug for Csprng {
             .field("bytes_generated", &self.bytes_generated)
             .field("state", &"[REDACTED]")
             .finish()
+    }
+}
+
+// ─── Random sources ──────────────────────────────────────────────────────────
+
+/// Platform random sources. Exactly one `fill` exists per target.
+mod entropy {
+    use super::{CsprngError, CSPRNG_SEED_LEN};
+
+    /// Tries per 64-bit word before a CPU source counts as failed (Intel
+    /// recommends 10 for RDRAND; RNDR gets the same).
+    #[cfg(any(
+        test,
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+    ))]
+    const ATTEMPTS: usize = 10;
+
+    /// Ask the operating system.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    pub(super) fn fill(buf: &mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError> {
+        extern "C" {
+            fn getentropy(buf: *mut u8, buflen: usize) -> i32;
+        }
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes, which is
+        // below the 256-byte limit of getentropy(3).
+        let status = unsafe { getentropy(buf.as_mut_ptr(), buf.len()) };
+        check_status(status)
+    }
+
+    /// Turn the C status of `getentropy` into a result.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    pub(super) fn check_status(status: i32) -> Result<(), CsprngError> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(CsprngError::EntropySourceFailed)
+        }
+    }
+
+    /// Fill `buf` from a source of 64-bit words. `next` returns `None` when
+    /// the source had no value ready.
+    #[cfg(any(
+        test,
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+    ))]
+    #[cfg_attr(
+        not(any(test, target_arch = "x86_64", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    pub(super) fn fill_from_words(
+        buf: &mut [u8; CSPRNG_SEED_LEN],
+        present: bool,
+        mut next: impl FnMut() -> Option<u64>,
+    ) -> Result<(), CsprngError> {
+        if !present {
+            return Err(CsprngError::EntropySourceMissing);
+        }
+        for chunk in buf.chunks_exact_mut(8) {
+            let word = (0..ATTEMPTS)
+                .find_map(|_| next())
+                .ok_or(CsprngError::EntropySourceFailed)?;
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// RDRAND, if CPUID reports it.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+    ))]
+    pub(super) fn fill(buf: &mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError> {
+        // CPUID.01H:ECX.RDRAND[bit 30]. Leaf 1 exists on every x86-64 CPU.
+        #[allow(unused_unsafe)] // safe to call on newer toolchains
+        // SAFETY: CPUID is available on every x86-64 CPU.
+        let present = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 30) != 0;
+        fill_from_words(buf, present, || {
+            let value: u64;
+            let ok: u8;
+            // SAFETY: only reached when CPUID reports RDRAND; the
+            // instruction touches nothing but the two outputs and flags.
+            unsafe {
+                core::arch::asm!(
+                    "rdrand {value}",
+                    "setc {ok}",
+                    value = out(reg) value,
+                    ok = out(reg_byte) ok,
+                    options(nomem, nostack),
+                );
+            }
+            (ok != 0).then_some(value)
+        })
+    }
+
+    /// RNDR (FEAT_RNG), if the ID register reports it. Runs at EL1 or
+    /// above, where the ID register can be read.
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+    ))]
+    pub(super) fn fill(buf: &mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError> {
+        let isar0: u64;
+        // SAFETY: reading an ID register has no side effect.
+        unsafe {
+            core::arch::asm!(
+                "mrs {id}, id_aa64isar0_el1",
+                id = out(reg) isar0,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        // ID_AA64ISAR0_EL1.RNDR is bits [63:60]; non-zero = implemented.
+        fill_from_words(buf, (isar0 >> 60) & 0xF != 0, || {
+            let value: u64;
+            let ok: u64;
+            // SAFETY: only reached when the CPU implements RNDR. The read
+            // sets NZCV to 0b0000 on success and to 0b0100 (Z set) when no
+            // value could be returned in time.
+            unsafe {
+                core::arch::asm!(
+                    "mrs {value}, s3_3_c2_c4_0",
+                    "cset {ok}, ne",
+                    value = out(reg) value,
+                    ok = out(reg) ok,
+                    options(nomem, nostack),
+                );
+            }
+            (ok != 0).then_some(value)
+        })
+    }
+
+    /// No source is wired up for this target (RISC-V has none yet).
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_arch = "x86_64",
+        target_arch = "aarch64"
+    )))]
+    pub(super) fn fill(_buf: &mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError> {
+        Err(CsprngError::EntropySourceMissing)
     }
 }
 
@@ -529,20 +624,116 @@ mod tests {
             "requested output length is zero"
         );
         assert_eq!(format!("{}", CsprngError::NotSeeded), "CSPRNG not seeded");
+        assert_eq!(
+            format!("{}", CsprngError::EntropySourceMissing),
+            "no random source available to seed the CSPRNG"
+        );
+        assert_eq!(
+            format!("{}", CsprngError::EntropySourceFailed),
+            "random source failed; the CSPRNG was not seeded"
+        );
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn csprng_seed_from_hardware() {
-        let mut rng = Csprng::new();
-        // On x86_64 test hosts, seed_from_hardware should succeed
-        // (uses RDRAND or falls back to zero-seed)
-        rng.seed_from_hardware().unwrap();
-        assert!(rng.is_seeded());
+    fn csprng_seed_from_operating_system() {
+        let mut out = [[0u8; 32]; 2];
+        for buf in out.iter_mut() {
+            let mut rng = Csprng::new();
+            rng.seed_from_hardware().unwrap();
+            assert!(rng.is_seeded());
+            rng.generate(buf).unwrap();
+            assert_eq!(rng.bytes_generated(), 32);
+        }
+        assert_ne!(out[0], out[1], "two seeds must differ");
+    }
 
+    /// Seeding through `fill` must fail with `expected` and leave the
+    /// generator unable to produce a single byte.
+    fn assert_stays_unseeded(
+        expected: CsprngError,
+        fill: impl FnOnce(&mut [u8; CSPRNG_SEED_LEN]) -> Result<(), CsprngError>,
+    ) {
+        let mut rng = Csprng::new();
+        assert_eq!(rng.seed_with(fill), Err(expected));
+        assert!(!rng.is_seeded());
         let mut buf = [0u8; 32];
-        rng.generate(&mut buf).unwrap();
-        assert_eq!(rng.bytes_generated(), 32);
+        assert_eq!(rng.generate(&mut buf), Err(CsprngError::NotSeeded));
+        assert_eq!(buf, [0u8; 32]);
+    }
+
+    #[test]
+    fn csprng_missing_cpu_source_refused() {
+        assert_stays_unseeded(CsprngError::EntropySourceMissing, |buf| {
+            entropy::fill_from_words(buf, false, || panic!("source must not be read"))
+        });
+    }
+
+    #[test]
+    fn csprng_failing_cpu_source_refused() {
+        let mut calls = 0;
+        assert_stays_unseeded(CsprngError::EntropySourceFailed, |buf| {
+            entropy::fill_from_words(buf, true, || {
+                calls += 1;
+                None
+            })
+        });
+        assert_eq!(calls, 10, "one word is retried ten times, then given up");
+    }
+
+    #[test]
+    fn csprng_partly_filled_seed_refused() {
+        let mut words = [Some(1u64), Some(2), Some(3)].into_iter();
+        assert_stays_unseeded(CsprngError::EntropySourceFailed, |buf| {
+            entropy::fill_from_words(buf, true, || words.next().flatten())
+        });
+    }
+
+    #[test]
+    fn csprng_constant_seed_refused() {
+        // Zeros, and the all-ones that some CPUs return after a resume.
+        for word in [0, u64::MAX] {
+            assert_stays_unseeded(CsprngError::EntropySourceFailed, |buf| {
+                entropy::fill_from_words(buf, true, || Some(word))
+            });
+        }
+    }
+
+    #[test]
+    fn csprng_failing_operating_system_refused() {
+        assert_stays_unseeded(CsprngError::EntropySourceFailed, |_| {
+            entropy::check_status(-1)
+        });
+    }
+
+    #[test]
+    fn csprng_cpu_source_is_retried() {
+        let mut n = 0u64;
+        let mut rng = Csprng::new();
+        rng.seed_with(|buf| {
+            entropy::fill_from_words(buf, true, || {
+                n += 1;
+                n.is_multiple_of(3).then_some(n)
+            })
+        })
+        .unwrap();
+        assert!(rng.is_seeded());
+        assert_eq!(n, 12, "every third read delivers one of the four words");
+    }
+
+    #[test]
+    fn csprng_failed_reseed_keeps_the_old_state() {
+        let seed = CsprngSeed::from_bytes([7; CSPRNG_SEED_LEN]);
+        let (mut a, mut b) = (Csprng::new(), Csprng::new());
+        a.seed(&seed).unwrap();
+        b.seed(&seed).unwrap();
+        assert!(a
+            .seed_with(|_| Err(CsprngError::EntropySourceFailed))
+            .is_err());
+        let (mut x, mut y) = ([0u8; 32], [0u8; 32]);
+        a.generate(&mut x).unwrap();
+        b.generate(&mut y).unwrap();
+        assert_eq!(x, y);
     }
 
     #[test]

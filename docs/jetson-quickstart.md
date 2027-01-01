@@ -95,7 +95,7 @@ docker run --runtime=nvidia --rm -p 8080:8080 \
   smallaios:jetson
 
 # 4. Verify GPU init from the logs (look for `compute 8.7`):
-#    SmallAIOS 0.2.1
+#    SmallAIOS 0.3.0
 #    Container mode: ...
 #    Config: model_dir=/models, port=8080, gpu=cuda, ...
 #    GPU precision mode: TF32
@@ -108,7 +108,7 @@ docker run --runtime=nvidia --rm -p 8080:8080 \
 # 5. Health checks.
 curl http://localhost:8080/healthz   # {"status":"healthy"}
 curl http://localhost:8080/readyz    # {"status":"ready"}
-curl http://localhost:8080/v1/models # [{"name":"squeezenet","file_size":4956208,"loaded":true}]
+curl http://localhost:8080/v1/models # [{"name":"squeezenet","file_size":4956208,"loaded":true,"verified":false,"verification":"not verified: no signature check was made"}]
 ```
 
 ## Troubleshooting

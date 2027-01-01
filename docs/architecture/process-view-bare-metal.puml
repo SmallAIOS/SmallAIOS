@@ -65,7 +65,7 @@ legend bottom
   |<#E5E8E8> gray | remark |
   **Planned for bare metal, called by no kernel today:** scheduler, capabilities, verified boot, network,
   IPC, file systems, device drivers, and inference beyond the Jetson Nano demo.
-  Fan control, the boot screen and Granite on the CPU are in **orin-path.puml**, with the GPU steps that are not merged.
+  Fan control, the boot screen and Granite, on the CPU and with the GPU, are in **orin-path.puml**.
 endlegend
 
 @enduml

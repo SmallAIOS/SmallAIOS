@@ -276,7 +276,7 @@ pub fn verify_signature<U: UpperLayer>(
         return Err(IntegrityError::SignatureMalformed);
     }
     let sig = MlDsaSignature::from_slice(&raw).map_err(|_| IntegrityError::SignatureMalformed)?;
-    ml_dsa_65_verify(public_key, fingerprint.as_bytes(), &sig)
+    ml_dsa_65_verify(public_key, fingerprint.as_bytes(), b"", &sig)
         .map_err(|_| IntegrityError::SignatureInvalid)
 }
 
@@ -367,7 +367,7 @@ pub fn verify_signed(
         MlDsaSignature::from_slice(sig_sidecar).map_err(|_| IntegrityError::SignatureMalformed)?;
 
     // 4. ML-DSA-65 verify over the raw 32-byte fingerprint.
-    ml_dsa_65_verify(&pk, expected_digest.as_bytes(), &sig)
+    ml_dsa_65_verify(&pk, expected_digest.as_bytes(), b"", &sig)
         .map_err(|_| IntegrityError::SignatureInvalid)
 }
 

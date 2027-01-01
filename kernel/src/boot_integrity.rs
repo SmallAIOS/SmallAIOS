@@ -6,7 +6,11 @@
 //! When the `verified-boot` feature is enabled, this module provides:
 //! - A boot measurement log recording SHA-3-256 hashes of loaded components
 //! - Kernel self-integrity verification via embedded Ed25519-signed hash
-//! - Integration with the ONNX model verification pipeline
+//! - A log entry for the check of an ONNX model
+//!
+//! **No kernel calls this module today**, no build embeds a signature, and no
+//! key is provisioned. A kernel that checks itself also proves nothing against
+//! someone who replaced the kernel.
 
 use smallaios_security::crypto::sha3::{Sha3_256Digest, SHA3_256_DIGEST_LEN};
 use smallaios_security::crypto::verify::VerificationPolicy;

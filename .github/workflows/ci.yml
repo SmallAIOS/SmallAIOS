@@ -168,6 +168,12 @@ jobs:
         run: |
           scripts/test-check-no-gpu-firmware.sh
           scripts/check-no-gpu-firmware.sh
+      - name: Check the release file list
+        run: |
+          python3 scripts/test_release_files.py
+          python3 scripts/test_license_list.py
+          python3 scripts/test_release_workflow.py
+          python3 scripts/release_files.py matrix
       - name: Logo files are what the brand source gives
         run: tools/brand/generate.py --check
       # Here, because this job blocks a merge: no ignored error in a mandatory
@@ -603,6 +609,63 @@ jobs:
               -serial mon:stdio 2>&1 | tee selftest.log || true
             scripts/check-aarch64-irq-boot.sh selftest --entry-el "$el" selftest.log
           done
+
+  # ──────────────────────────────────────────────────────────────────────
+  # The release archive for the Jetson Orin NX (release-v0-3-0-readiness-v1,
+  # design decision 11, task 5.1). `scripts/orin_archive.py` builds the
+  # kernel of `just build-kernel-uefi-gpu-llm`, packs it with a README and
+  # the licences, unpacks the result and fails if it holds anything else:
+  # NVIDIA's GPU firmware (name, checksum), a compiled GPU kernel (name,
+  # first bytes) or a model (name, checksum, first bytes). The release
+  # workflow calls the same script, so what is checked here is what a
+  # release would carry.
+  orin-archive:
+    name: Orin Archive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/orin_archive.py build --version "$version" --out orin-archive
+          echo "ARCHIVE=orin-archive/$(python3 scripts/orin_archive.py name --version "$version")" >> "$GITHUB_ENV"
+      - name: The built archive passes the check a second time
+        run: python3 scripts/orin_archive.py check "$ARCHIVE"
+      # The same check on the same archive with one file too many. Status 1
+      # is "refused"; 0 would be a check that accepts everything, 2 a check
+      # that did not run.
+      - name: The built archive with a planted GPU kernel is refused
+        run: |
+          mkdir planted
+          cp "$ARCHIVE" planted/
+          printf 'a stand-in, not a GPU kernel' > kernels-sm_87.cubin
+          python3 - "planted/$(basename "$ARCHIVE")" <<'PLANT'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as archive:
+              archive.write("kernels-sm_87.cubin", "gpu/kernels-sm_87.cubin")
+          PLANT
+          status=0
+          python3 scripts/orin_archive.py check "planted/$(basename "$ARCHIVE")" > planted.log 2>&1 || status=$?
+          cat planted.log
+          if [ "$status" != 1 ] || ! grep -qF "is a compiled GPU kernel" planted.log; then
+            echo "::error::the check did not refuse an archive with a planted GPU kernel (status $status)"
+            exit 1
+          fi
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: orin-archive
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────────────────
   # Jetson Orin UEFI build — advisory.
@@ -1590,6 +1653,53 @@ jobs:
           path: geiger-report.txt
           retention-days: 30
 
+  crypto-checks:
+    name: Crypto Checks
+    # What the Unit Tests job cannot show: the origin of the test vectors, the
+    # largest vectors, the machine code of ML-KEM and ML-DSA, and agreement with
+    # implementations of other origin.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none,aarch64-unknown-none,riscv64gc-unknown-none-elf
+      - name: Test vectors match their manifest
+        run: python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+      - name: No division of secret values in ML-KEM and ML-DSA
+        run: |
+          python3 scripts/test_check_secret_division.py
+          python3 scripts/check_secret_division.py
+      - name: NIST vectors for SHA-3 with messages of 1 to 8 GiB
+        run: |
+          python3 scripts/test_run_one_test.py
+          scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+      - name: Compare with libcrux, RustCrypto and dalek
+        run: cargo test --locked --manifest-path fuzz/oracles/Cargo.toml -- --nocapture
+        env:
+          ORACLE_SEED: ${{ github.run_id }}
+          ORACLE_ROUNDS: "10"
+      - name: No product crate depends on one of them
+        run: |
+          if grep -nE '^name = "(libcrux|ml-kem|ml-dsa|ed25519-dalek|x25519-dalek|curve25519-dalek|p256|ecdsa|rsa|pqcrypto)' Cargo.lock; then
+            echo "A comparison library is in the product workspace"; exit 1
+          fi
+      # Downloaded from go.dev by actions/setup-go. The server is a separate
+      # program and is never linked.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24.11"
+          cache: false
+      - name: TLS handshake X25519MLKEM768 with the server of the Go library
+        run: ./scripts/tls_interop.sh
+
   spec-exec-disasm-audit:
     name: Spec-Exec Barrier Disasm Audit (advisory)
     runs-on: ubuntu-latest
@@ -2015,6 +2125,7 @@ jobs:
   # not-gated: fuzz -- finds crashes by chance; a crash is real but may be old and must not block an unrelated change
   # not-gated: miri -- runs weekly and by hand only, up to two hours for each crate
   # not-gated: docker-build-gpu -- runs weekly and by hand only
+  # not-gated: crypto-checks -- the owner decided on 2026-12-31 that failed crypto checks warn for now
   change-gates:
     name: Change Gates
     runs-on: ubuntu-latest
@@ -2037,6 +2148,7 @@ jobs:
       - build-aarch64
       - build-riscv64
       - build-jetson
+      - orin-archive
       - riscv-qemu-smoke
       - aarch64-qemu-smoke
       - neon-kernels

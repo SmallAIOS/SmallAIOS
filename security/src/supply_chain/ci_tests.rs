@@ -1,13 +1,12 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! CI integration test stubs for supply chain tooling.
+//! Result types for supply chain checks in CI.
 //!
-//! Provides test infrastructure for verifying:
-//! - SBOM generation produces valid CycloneDX
-//! - cargo-audit runs clean (no CVSS >= 7.0)
-//! - Build attestation signature is verifiable
-//! - Reproducible builds produce identical hashes
+//! The categories name the checks that a CI job should make: a valid CycloneDX
+//! SBOM, a clean cargo-audit run, a valid signature of the build record, and
+//! equal hashes of two builds. None of them is connected here; the stand-ins
+//! below exist only in the tests.
 
 /// CI test categories for supply chain verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,11 +110,12 @@ impl CiTestSummary {
     }
 }
 
-/// Stub: validate an SBOM against CycloneDX schema.
-///
-/// In production, this calls the CycloneDX validator. Here it
-/// performs basic structural checks.
-pub fn validate_sbom_stub(has_tool_name: bool, has_components: bool) -> CiTestResult {
+// The four stand-ins below judge only the values they are given. They read no
+// SBOM, run no scan and check no signature, so a product build has none of them.
+
+/// Stand-in for the check of an SBOM against the CycloneDX schema.
+#[cfg(test)]
+fn validate_sbom_stub(has_tool_name: bool, has_components: bool) -> CiTestResult {
     if !has_tool_name {
         return CiTestResult::Fail(CiTestFailure::SbomMissingFields);
     }
@@ -125,8 +125,9 @@ pub fn validate_sbom_stub(has_tool_name: bool, has_components: bool) -> CiTestRe
     CiTestResult::Pass
 }
 
-/// Stub: run cargo-audit and check results.
-pub fn audit_scan_stub(max_cvss_10x: u32) -> CiTestResult {
+/// Stand-in for a cargo-audit run.
+#[cfg(test)]
+fn audit_scan_stub(max_cvss_10x: u32) -> CiTestResult {
     if max_cvss_10x >= 70 {
         CiTestResult::Fail(CiTestFailure::HighCvssVulnerability)
     } else {
@@ -134,8 +135,9 @@ pub fn audit_scan_stub(max_cvss_10x: u32) -> CiTestResult {
     }
 }
 
-/// Stub: verify attestation signature.
-pub fn verify_attestation_stub(is_signed: bool, signature_valid: bool) -> CiTestResult {
+/// Stand-in for the check of an attestation signature.
+#[cfg(test)]
+fn verify_attestation_stub(is_signed: bool, signature_valid: bool) -> CiTestResult {
     if !is_signed || !signature_valid {
         CiTestResult::Fail(CiTestFailure::SignatureInvalid)
     } else {
@@ -143,8 +145,9 @@ pub fn verify_attestation_stub(is_signed: bool, signature_valid: bool) -> CiTest
     }
 }
 
-/// Stub: verify reproducible build.
-pub fn verify_reproducible_build_stub(hashes_match: bool) -> CiTestResult {
+/// Stand-in for the comparison of two builds.
+#[cfg(test)]
+fn verify_reproducible_build_stub(hashes_match: bool) -> CiTestResult {
     if hashes_match {
         CiTestResult::Pass
     } else {

@@ -50,13 +50,15 @@ end note
 
 
 @startuml SmallAIOS Scenarios — QUIC Handshake
-' State of the develop branch: library only, and NOT secure.
+' State of the develop branch: the product build refuses all of this
+' (NetError::CryptoUnavailable). The messages below run only in the unit tests
+' of the crate net, with stand-ins in place of cryptography.
 ' Sources: net/src/quic/tls.rs (handshake, key derivation),
 '          net/src/quic/protection.rs (packet protection).
-' QuicEndpoint (net/src/quic/endpoint.rs) does not call either of them, and
-' no program calls QuicEndpoint. The crate net does not depend on security.
+' QuicEndpoint (net/src/quic/endpoint.rs) refuses to connect and to accept, and
+' no program calls it. The crate net does not depend on security.
 !theme plain
-title Scenario 2: QUIC Handshake Messages (library only)\nWARNING: key derivation and packet encryption are XOR stand-ins and give no security
+title Scenario 2: QUIC Handshake Messages (unit tests only)\nThe product build refuses: QUIC has no cryptography
 
 skinparam defaultFontName "Segoe UI"
 

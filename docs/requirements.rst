@@ -372,7 +372,7 @@ Cybersecurity Compliance
 
    Static WCET bounds for 6 critical paths: syscall dispatch (5us x86),
    capability check (1us), buddy alloc (3us), slab alloc (500ns),
-   task schedule (2us), interrupt handle (500ns). No-recursion policy enforced.
+   task schedule (2us), interrupt handle (500ns). No recursion is a rule for reviews; no tool checks it.
 
 .. spec:: Access Matrix
    :id: SPEC_045
@@ -390,7 +390,7 @@ Cybersecurity Compliance
    :links: SPEC_040
 
    Audit subsystem: entry.rs (struct), taxonomy.rs (events), accumulator.rs
-   (batching), integrity.rs (hash chain), batch_signing.rs (ML-DSA-65),
+   (batching), integrity.rs (hash chain), batch_signing.rs (queue; signing is refused),
    ipc_export.rs (Zenoh), retention.rs (policy), ring_buffer.rs, syslog.rs.
 
 .. impl:: security/src/monitoring/
@@ -419,7 +419,7 @@ Cybersecurity Compliance
    :tags: security, ot
    :links: SPEC_044
 
-   Static WCET bounds for all 6 critical paths with no-recursion policy,
+   Static WCET bounds for all 6 critical paths,
    bounded loop inventory, and per-architecture bound values (x86/ARM64).
 
 .. impl:: security/src/boundary/data_flow_auth.rs
@@ -428,8 +428,8 @@ Cybersecurity Compliance
    :tags: security, boundary
    :links: SPEC_045
 
-   Cross-boundary data flow verification with 8 defined flows, authentication
-   mechanism requirements, and integrity/confidentiality checks.
+   Table of 8 data flows across trust boundaries with the protection that each
+   one requires. It compares table entries; it does not look at a connection.
 
 .. test:: Audit MC/DC Coverage Tests
    :id: TEST_040
@@ -438,7 +438,7 @@ Cybersecurity Compliance
    :links: IMPL_040
 
    MC/DC tests for audit critical paths: batch accumulator push/tick/flush,
-   hash chain verification, retention policy, signing queue, IPC serialization.
+   hash chain verification, retention policy, signing queue with a test stand-in, IPC serialization.
    Each condition independently shown to affect decision outcome.
 
 .. test:: Monitoring Unit Tests
@@ -466,7 +466,7 @@ Cybersecurity Compliance
    :links: IMPL_044
 
    Tests covering: all paths have bounds, bounds are non-zero, ARM64 >= x86,
-   no-recursion verified, loop bounds are finite.
+   loop bounds are finite.
 
 .. verify:: TLA+ Audit Hash Chain Model
    :id: VERIFY_040
@@ -625,9 +625,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: security, pqc
    :links: REQ_030
 
-   ML-KEM-768 (FIPS 203) implementation with keygen, encapsulate,
-   decapsulate, and X25519 hybrid mode. Not yet checked against official
-   test vectors.
+   Key generation, encapsulation, decapsulation and a hybrid mode with X25519.
+   Replays the NIST and Wycheproof vectors for FIPS 203 (``crypto/kat/ml_kem.rs``).
 
 .. impl:: security/src/capability/
    :id: IMPL_031
@@ -644,8 +643,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: security, supply-chain
    :links: REQ_043
 
-   Supply chain security: CycloneDX SBOM generation, vendor
-   attestation, build reproducibility checks.
+   Data types for CycloneDX SBOMs, vendor assessment and build records.
+   No build job uses them, and a build record cannot be signed yet.
 
 .. impl:: security/src/crypto/key_manager.rs
    :id: IMPL_046
@@ -653,8 +652,8 @@ Implementation Traceability — Scheduler, ONNX, Security
    :tags: security, crypto
    :links: REQ_046
 
-   Key lifecycle management: boot-time generation, memory-only
-   storage, reboot rotation, volatile-write zeroization.
+   Records about keys (age, use, rotation) and volatile-write zeroization.
+   It generates no keys, and no program uses it.
 
 .. impl:: security/src/compliance/nist_controls.rs
    :id: IMPL_047

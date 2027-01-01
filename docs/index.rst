@@ -19,8 +19,8 @@ Key Features
   |count-syscalls| numbers (library; no kernel runs tasks yet)
 - **Clean-room ONNX runtime** — written in Rust, |count-onnx-operators| operators, runs on the
   CPU, and on NVIDIA GPUs through CUDA
-- **Post-quantum cryptography** (library) — ML-KEM-768, ML-DSA-65, hybrid
-  signatures; not yet checked against official test vectors
+- **Post-quantum cryptography** (library) — ML-KEM-768 and ML-DSA-65; they
+  pass the official NIST vectors, are not FIPS validated and are below CNSA 2.0
 - **Multi-architecture** — container for x86-64 and AArch64; kernels boot on
   AArch64 (QEMU, Jetson Orin NX) and RISC-V (QEMU); the x86-64 kernel only builds
 - **Safety-critical** — DO-178C DAL A is the target, not reached; TLA+, SPIN and
@@ -32,7 +32,7 @@ Key Features
 
    SmallAIOS is a prototype. The container serves plain HTTP without TLS or
    login; put a proxy that ends TLS and checks clients in front of it. QUIC and
-   HTTP/3 use stand-in cryptography and give no security.
+   HTTP/3 have no cryptography and refuse to connect.
 
 .. |count-syscalls| replace:: 73
 .. |count-onnx-operators| replace:: 136
@@ -85,3 +85,4 @@ Quick Links
    :hidden:
 
    changelog
+   releases/v0.3.0

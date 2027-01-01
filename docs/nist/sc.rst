@@ -8,8 +8,7 @@ System and Communications Protection (SC)
 
    The optional audit export (container feature ``audit-export``) uses TLS 1.3
    over TCP. All inbound traffic to the container is plain HTTP. The QUIC code in
-   ``net/src/quic/`` uses XOR stand-ins for key derivation and encryption: it is
-   **not secure** and no program uses it.
+   ``net/src/quic/`` has no cryptography and refuses every connection.
 
 .. nist_control:: SC-12
    :title: Cryptographic Key Establishment and Management
@@ -33,11 +32,13 @@ System and Communications Protection (SC)
    - **Signatures**: ML-DSA-65 (FIPS 204), Ed25519, and a hybrid of both;
      ECDSA-P256 and RSA-PSS (verify only)
    - **Key exchange**: X25519
-   - **CSPRNG**: SHAKE256-based, seeded from the hardware RNG
+   - **CSPRNG**: SHAKE256-based, not a NIST design. Containers seed it from the
+     operating system; no kernel seeds it
 
-   ML-KEM-768, ML-DSA-65, Ed25519, SHAKE256 and RSA-PSS have not been checked against
-   official test vectors yet. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; a plan
-   (``pqc-cnsa2-migration-v1``) is being written. Nothing is FIPS validated.
+   The primitives replay official vectors in CI; ``docs/crypto-validation.md``
+   lists them and the gaps. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; the
+   change ``pqc-cnsa2-migration-v1`` plans larger parameter sets. Nothing is FIPS
+   validated.
 
 .. nist_control:: SC-23
    :title: Session Authenticity
@@ -46,7 +47,7 @@ System and Communications Protection (SC)
 
    Only the outbound audit export has authenticated sessions (server certificate
    and pinned trust anchor). Inbound sessions are plain HTTP without login. The
-   QUIC code gives no session authenticity.
+   QUIC code refuses to connect.
 
 .. nist_control:: SC-28
    :title: Protection of Information at Rest

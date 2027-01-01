@@ -57,4 +57,6 @@ pub enum IpcError {
     InvalidHeader,
     /// Protocol magic or version mismatch.
     InvalidProtocol,
+    /// TLS was requested, but this build has no TLS implementation.
+    TlsUnavailable,
 }

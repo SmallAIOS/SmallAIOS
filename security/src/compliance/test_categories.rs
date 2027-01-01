@@ -142,19 +142,19 @@ pub const SECURITY_TEST_REQUIREMENTS: &[SecurityTestRequirement] = &[
     SecurityTestRequirement {
         category: SecurityTestCategory::CryptoValidation,
         target: "crypto-aes-gcm",
-        description: "AES-256-GCM NIST test vectors (when implemented)",
+        description: "AES-256-GCM NIST test vectors",
         mcdc_required: true,
     },
     SecurityTestRequirement {
         category: SecurityTestCategory::CryptoValidation,
         target: "crypto-ml-kem",
-        description: "ML-KEM-768 known answer tests (when implemented)",
+        description: "ML-KEM-768 NIST test vectors",
         mcdc_required: true,
     },
     SecurityTestRequirement {
         category: SecurityTestCategory::CryptoValidation,
         target: "crypto-ml-dsa",
-        description: "ML-DSA-65 known answer tests (when implemented)",
+        description: "ML-DSA-65 NIST test vectors",
         mcdc_required: true,
     },
     // Timing side-channel tests

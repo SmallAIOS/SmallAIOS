@@ -3,7 +3,10 @@
 
 //! NIST SP 800-53 control cross-references to SmallAIOS security mechanisms.
 //!
-//! Maps each security subsystem to the NIST controls it satisfies:
+//! Maps each security subsystem to the NIST controls it is meant to serve. The
+//! status is the one of `docs/security/nist-800-53-ssp.md`, which gives the
+//! reasons; change both together.
+//!
 //! - Capability system -> AC-3 (Access Enforcement), AC-6 (Least Privilege)
 //! - Audit logging -> AU-2 (Event Logging), AU-12 (Audit Record Generation)
 //! - Cryptography -> SC-12 (Key Management), SC-13 (Cryptographic Protection)
@@ -81,7 +84,7 @@ impl ControlId {
     }
 }
 
-/// SmallAIOS security mechanism that satisfies NIST controls.
+/// SmallAIOS security mechanism that is meant to serve NIST controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SecurityMechanism {
@@ -133,14 +136,16 @@ pub struct ControlMapping {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ImplementationStatus {
-    /// Fully implemented in code.
+    /// Runs today.
     Implemented = 0,
-    /// Partially implemented (stub or incomplete).
+    /// A part runs today.
     Partial = 1,
     /// Planned but not yet implemented.
     Planned = 2,
     /// Not applicable to this deployment mode.
     NotApplicable = 3,
+    /// Code and tests exist, but no program calls the code.
+    LibraryOnly = 4,
 }
 
 impl ImplementationStatus {
@@ -150,6 +155,7 @@ impl ImplementationStatus {
             Self::Partial => "partial",
             Self::Planned => "planned",
             Self::NotApplicable => "n/a",
+            Self::LibraryOnly => "library only",
         }
     }
 }
@@ -180,61 +186,61 @@ pub const CONTROL_MAPPINGS: &[ControlMapping] = &[
     ControlMapping {
         mechanism: SecurityMechanism::CapabilitySystem,
         control: AC_3,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     ControlMapping {
         mechanism: SecurityMechanism::CapabilitySystem,
         control: AC_6,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     // Information flow -> AC-4
     ControlMapping {
         mechanism: SecurityMechanism::InformationFlow,
         control: AC_4,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     // Audit logging -> AU family
     ControlMapping {
         mechanism: SecurityMechanism::AuditLogging,
         control: AU_2,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     ControlMapping {
         mechanism: SecurityMechanism::AuditLogging,
         control: AU_3,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     ControlMapping {
         mechanism: SecurityMechanism::AuditLogging,
         control: AU_9,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     ControlMapping {
         mechanism: SecurityMechanism::AuditLogging,
         control: AU_12,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     // Monitoring -> CA, SI
     ControlMapping {
         mechanism: SecurityMechanism::Monitoring,
         control: CA_7,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     ControlMapping {
         mechanism: SecurityMechanism::Monitoring,
         control: SI_4,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     // Incident response -> IR
     ControlMapping {
         mechanism: SecurityMechanism::IncidentResponse,
         control: IR_4,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     ControlMapping {
         mechanism: SecurityMechanism::IncidentResponse,
         control: IR_5,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     // Cryptography -> SC
     ControlMapping {
@@ -246,28 +252,28 @@ pub const CONTROL_MAPPINGS: &[ControlMapping] = &[
     ControlMapping {
         mechanism: SecurityMechanism::KeyManagement,
         control: SC_12,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     // Supply chain -> SR
     ControlMapping {
         mechanism: SecurityMechanism::SupplyChain,
         control: SR_3,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::Partial,
     },
     ControlMapping {
         mechanism: SecurityMechanism::SupplyChain,
         control: SR_4,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
     // OT security -> SI-7 (software integrity)
     ControlMapping {
         mechanism: SecurityMechanism::OtSecurity,
         control: SI_7,
-        implementation_status: ImplementationStatus::Implemented,
+        implementation_status: ImplementationStatus::LibraryOnly,
     },
 ];
 
-/// Look up all controls satisfied by a given mechanism.
+/// Look up all controls that a mechanism is meant to serve.
 pub fn controls_for_mechanism(
     mechanism: SecurityMechanism,
 ) -> impl Iterator<Item = &'static ControlMapping> {
@@ -276,7 +282,7 @@ pub fn controls_for_mechanism(
         .filter(move |m| m.mechanism == mechanism)
 }
 
-/// Look up all mechanisms that satisfy a given control.
+/// Look up all mechanisms that are meant to serve a control.
 pub fn mechanisms_for_control(control: ControlId) -> impl Iterator<Item = &'static ControlMapping> {
     CONTROL_MAPPINGS
         .iter()
@@ -291,14 +297,16 @@ pub fn implemented_count() -> usize {
         .count()
 }
 
-/// Count of partial/planned controls.
+/// Count of controls that do not run completely today.
 pub fn pending_count() -> usize {
     CONTROL_MAPPINGS
         .iter()
         .filter(|m| {
             matches!(
                 m.implementation_status,
-                ImplementationStatus::Partial | ImplementationStatus::Planned
+                ImplementationStatus::Partial
+                    | ImplementationStatus::Planned
+                    | ImplementationStatus::LibraryOnly
             )
         })
         .count()
@@ -368,8 +376,10 @@ mod tests {
     }
 
     #[test]
-    fn implemented_count_positive() {
-        assert!(implemented_count() > 0);
+    fn no_control_is_claimed_that_the_security_plan_does_not_claim() {
+        // The plan marks none of these controls as "Implemented".
+        assert_eq!(implemented_count(), 0);
+        assert_eq!(pending_count(), CONTROL_MAPPINGS.len());
     }
 
     #[test]
@@ -378,6 +388,7 @@ mod tests {
         assert_eq!(ImplementationStatus::Partial.as_str(), "partial");
         assert_eq!(ImplementationStatus::Planned.as_str(), "planned");
         assert_eq!(ImplementationStatus::NotApplicable.as_str(), "n/a");
+        assert_eq!(ImplementationStatus::LibraryOnly.as_str(), "library only");
     }
 
     #[test]

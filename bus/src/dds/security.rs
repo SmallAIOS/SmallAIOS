@@ -3,9 +3,13 @@
 
 //! DDS-Security authentication and access control plugin interfaces.
 //!
-//! Defines the plugin traits and types per OMG DDS-Security 1.1.
-//! SmallAIOS uses ML-DSA-65 identity certificates instead of
-//! classical RSA/ECDSA.
+//! Defines the plugin traits and types per OMG DDS-Security 1.1, with
+//! ML-DSA-65 identity certificates planned instead of RSA/ECDSA.
+//!
+//! **DDS security is not available.** The built-in plugins have no
+//! signature check and no signed permissions, so they return
+//! [`BusError::NotSupported`] wherever a "yes" would need one. They can
+//! still say "no", for example to an expired certificate.
 
 use crate::dds::types::{DomainId, GuidPrefix};
 use crate::BusError;
@@ -161,24 +165,17 @@ pub trait AccessControlPlugin {
     ) -> Result<bool, BusError>;
 }
 
-/// Built-in authentication plugin (stub implementation).
+/// Built-in authentication plugin. Authenticates nobody.
 ///
-/// Validates certificates by time window only. Full ML-DSA-65
-/// signature verification requires the security crate's crypto
-/// primitives to be wired in.
+/// Certificates outside their time window fail; everything else is
+/// [`BusError::NotSupported`], because no signature is checked.
 #[derive(Debug, Default)]
-pub struct BuiltinAuthPlugin {
-    next_handle: u64,
-    authenticated: Vec<(GuidPrefix, AuthStatus)>,
-}
+pub struct BuiltinAuthPlugin;
 
 impl BuiltinAuthPlugin {
     /// Create a new built-in authentication plugin.
     pub fn new() -> Self {
-        Self {
-            next_handle: 1,
-            authenticated: Vec::new(),
-        }
+        Self
     }
 }
 
@@ -191,19 +188,15 @@ impl AuthenticationPlugin for BuiltinAuthPlugin {
         if cert.is_expired(now_unix_sec) {
             return Err(BusError::SecurityError);
         }
-        Ok(self.next_handle)
+        Err(BusError::NotSupported)
     }
 
     fn begin_handshake(
         &mut self,
         _local_handle: IdentityHandle,
-        remote_cert: &IdentityCertificate,
+        _remote_cert: &IdentityCertificate,
     ) -> Result<HandshakeToken, BusError> {
-        // Stub: generate a minimal handshake token
-        Ok(HandshakeToken {
-            class_id: String::from("dds.sec.auth"),
-            data: remote_cert.public_key.clone(),
-        })
+        Err(BusError::NotSupported)
     }
 
     fn process_handshake(
@@ -214,30 +207,27 @@ impl AuthenticationPlugin for BuiltinAuthPlugin {
         if token.data.is_empty() {
             return Ok(AuthStatus::Failed);
         }
-        // Stub: always succeeds if token has data
-        // Real implementation would verify ML-DSA-65 signature
-        Ok(AuthStatus::Authenticated)
+        Err(BusError::NotSupported)
     }
 
-    fn get_status(&self, remote_prefix: &GuidPrefix) -> AuthStatus {
-        self.authenticated
-            .iter()
-            .find(|(p, _)| p == remote_prefix)
-            .map(|(_, s)| *s)
-            .unwrap_or(AuthStatus::Pending)
+    fn get_status(&self, _remote_prefix: &GuidPrefix) -> AuthStatus {
+        AuthStatus::Pending
     }
 }
 
-/// Built-in access control plugin.
+/// Built-in access control plugin. Grants nothing.
+///
+/// A domain that the document does not list is denied. Everything else is
+/// [`BusError::NotSupported`], because nothing checks who wrote the
+/// document. [`check_topic_permission`] evaluates the rules of a document
+/// that the caller trusts for other reasons.
 #[derive(Debug, Default)]
-pub struct BuiltinAccessPlugin {
-    next_handle: u64,
-}
+pub struct BuiltinAccessPlugin;
 
 impl BuiltinAccessPlugin {
     /// Create a new built-in access control plugin.
     pub fn new() -> Self {
-        Self { next_handle: 1 }
+        Self
     }
 }
 
@@ -248,7 +238,7 @@ impl AccessControlPlugin for BuiltinAccessPlugin {
         domain_id: DomainId,
     ) -> Result<PermissionsHandle, BusError> {
         if permissions.allowed_domains.contains(&domain_id) {
-            Ok(self.next_handle)
+            Err(BusError::NotSupported)
         } else {
             Err(BusError::SecurityError)
         }
@@ -259,9 +249,7 @@ impl AccessControlPlugin for BuiltinAccessPlugin {
         _permissions_handle: PermissionsHandle,
         _topic_name: &str,
     ) -> Result<bool, BusError> {
-        // In a real implementation, we'd look up the permissions handle
-        // and match topic_name against the rules. Stub: allow all.
-        Ok(true)
+        Err(BusError::NotSupported)
     }
 
     fn check_subscribe(
@@ -269,7 +257,7 @@ impl AccessControlPlugin for BuiltinAccessPlugin {
         _permissions_handle: PermissionsHandle,
         _topic_name: &str,
     ) -> Result<bool, BusError> {
-        Ok(true)
+        Err(BusError::NotSupported)
     }
 }
 
@@ -337,14 +325,6 @@ mod tests {
     }
 
     #[test]
-    fn test_builtin_auth_validate_local() {
-        let plugin = BuiltinAuthPlugin::new();
-        let cert = make_cert("local", 1000, 2000);
-        let handle = plugin.validate_local_identity(&cert, 1500).unwrap();
-        assert!(handle > 0);
-    }
-
-    #[test]
     fn test_builtin_auth_validate_expired() {
         let plugin = BuiltinAuthPlugin::new();
         let cert = make_cert("local", 1000, 2000);
@@ -352,26 +332,6 @@ mod tests {
             plugin.validate_local_identity(&cert, 3000).err(),
             Some(BusError::SecurityError)
         );
-    }
-
-    #[test]
-    fn test_builtin_auth_handshake() {
-        let mut plugin = BuiltinAuthPlugin::new();
-        let cert = make_cert("remote", 1000, 2000);
-        let token = plugin.begin_handshake(1, &cert).unwrap();
-        assert_eq!(token.class_id, "dds.sec.auth");
-        assert!(!token.data.is_empty());
-    }
-
-    #[test]
-    fn test_builtin_auth_process_handshake() {
-        let mut plugin = BuiltinAuthPlugin::new();
-        let token = HandshakeToken {
-            class_id: String::from("dds.sec.auth"),
-            data: vec![0xAA; 32],
-        };
-        let status = plugin.process_handshake(1, &token).unwrap();
-        assert_eq!(status, AuthStatus::Authenticated);
     }
 
     #[test]
@@ -392,18 +352,6 @@ mod tests {
             plugin.get_status(&GuidPrefix::new([0x01; 12])),
             AuthStatus::Pending
         );
-    }
-
-    #[test]
-    fn test_builtin_access_domain_allowed() {
-        let plugin = BuiltinAccessPlugin::new();
-        let doc = PermissionsDocument {
-            subject: String::from("test"),
-            allowed_domains: vec![0, 1, 2],
-            rules: vec![],
-        };
-        let handle = plugin.check_domain_access(&doc, 0).unwrap();
-        assert!(handle > 0);
     }
 
     #[test]

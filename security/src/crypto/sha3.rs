@@ -1,17 +1,21 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! SHA-3-256 and SHAKE256 implementation (FIPS 202).
+//! SHA-3-256, SHA-3-512, SHAKE128 and SHAKE256 (FIPS 202), for whole bytes.
 //!
 //! This module provides the foundational hash primitives for SmallAIOS:
 //!
 //! - **SHA-3-256**: A 256-bit cryptographic hash function producing a 32-byte digest.
+//! - **SHA-3-512**: The same with a 64-byte digest; ML-KEM uses it as `G`.
 //! - **SHAKE256**: An extendable-output function (XOF) that can produce arbitrary-length output.
+//! - **SHAKE128**: The faster XOF that ML-KEM and ML-DSA use to expand their matrix.
 //!
-//! Both are built on the Keccak-f\[1600\] permutation with 24 rounds. The Keccak
-//! state is a 5x5 array of 64-bit lanes (1600 bits total). SHA-3-256 uses a rate
-//! of 1088 bits (136 bytes) and capacity of 512 bits. SHAKE256 also uses rate=1088
-//! and capacity=512 but with a different domain separator byte.
+//! All are built on the Keccak-f\[1600\] permutation with 24 rounds. The Keccak
+//! state is a 5x5 array of 64-bit lanes (1600 bits total). The rate (block size)
+//! is 136 bytes for SHA-3-256 and SHAKE256, 72 for SHA-3-512 and 168 for SHAKE128.
+//! SHA-3 and SHAKE differ in the domain separation byte.
+//!
+//! The NIST ACVP vectors for all four run in `crypto/kat/hashes.rs`.
 //!
 //! # Security Properties
 //!
@@ -34,6 +38,15 @@ pub const SHA3_256_DIGEST_LEN: usize = 32;
 
 /// SHA-3-256 rate in bytes: (1600 - 2*256) / 8 = 136.
 pub const SHA3_256_RATE: usize = 136;
+
+/// SHA-3-512 output length in bytes.
+pub const SHA3_512_DIGEST_LEN: usize = 64;
+
+/// SHA-3-512 rate in bytes: (1600 - 2*512) / 8 = 72.
+pub const SHA3_512_RATE: usize = 72;
+
+/// SHAKE128 rate in bytes: (1600 - 2*128) / 8 = 168.
+pub const SHAKE128_RATE: usize = 168;
 
 /// SHAKE256 rate in bytes: (1600 - 2*256) / 8 = 136.
 pub const SHAKE256_RATE: usize = 136;
@@ -250,6 +263,88 @@ impl fmt::Debug for Sha3_256Digest {
     }
 }
 
+/// The Keccak sponge (FIPS 202 §4) for whole bytes, shared by SHA-3 and SHAKE.
+///
+/// `RATE` is the block size in bytes. The caller names the domain separation
+/// byte when the input ends.
+struct Sponge<const RATE: usize> {
+    state: KeccakState,
+    /// Partial input block, then the current output block.
+    buffer: [u8; RATE],
+    /// Input bytes in `buffer`.
+    buf_len: usize,
+    /// Output bytes of `buffer` that were already handed out.
+    squeeze_offset: usize,
+}
+
+impl<const RATE: usize> Sponge<RATE> {
+    const fn new() -> Self {
+        Self {
+            state: KeccakState::new(),
+            buffer: [0u8; RATE],
+            buf_len: 0,
+            squeeze_offset: 0,
+        }
+    }
+
+    /// Absorb input. Only valid before [`Self::finish_absorbing`].
+    fn absorb(&mut self, mut data: &[u8]) {
+        // Fill a partial block first.
+        if self.buf_len > 0 {
+            let take = (RATE - self.buf_len).min(data.len());
+            self.buffer[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len < RATE {
+                return;
+            }
+            self.state.xor_block(&self.buffer, RATE);
+            self.state.permute();
+            self.buf_len = 0;
+        }
+
+        // Full blocks directly from the input.
+        while data.len() >= RATE {
+            let (block, rest) = data.split_at(RATE);
+            self.state.xor_block(block, RATE);
+            self.state.permute();
+            data = rest;
+        }
+
+        self.buffer[..data.len()].copy_from_slice(data);
+        self.buf_len = data.len();
+    }
+
+    /// Pad the input (`domain || 10*1`) and produce the first output block.
+    fn finish_absorbing(&mut self, domain: u8) {
+        self.buffer[self.buf_len] = domain;
+        self.buffer[self.buf_len + 1..].fill(0);
+        self.buffer[RATE - 1] |= 0x80;
+        self.state.xor_block(&self.buffer, RATE);
+        self.next_output_block();
+    }
+
+    fn next_output_block(&mut self) {
+        self.state.permute();
+        self.state.extract(&mut self.buffer, RATE);
+        self.squeeze_offset = 0;
+    }
+
+    /// Hand out output. Only valid after [`Self::finish_absorbing`].
+    fn squeeze(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.squeeze_offset == RATE {
+                self.next_output_block();
+            }
+            let take = (RATE - self.squeeze_offset).min(out.len());
+            let (now, rest) = out.split_at_mut(take);
+            now.copy_from_slice(&self.buffer[self.squeeze_offset..self.squeeze_offset + take]);
+            self.squeeze_offset += take;
+            out = rest;
+        }
+    }
+}
+
 /// Incremental SHA-3-256 hasher.
 ///
 /// # Example (conceptual)
@@ -261,13 +356,7 @@ impl fmt::Debug for Sha3_256Digest {
 /// let digest = hasher.finalize().unwrap();
 /// ```
 pub struct Sha3_256 {
-    state: KeccakState,
-    /// Buffer for partial blocks.
-    buffer: [u8; SHA3_256_RATE],
-    /// Number of bytes in the buffer.
-    buf_len: usize,
-    /// Total bytes absorbed (for debugging/validation).
-    absorbed: u64,
+    sponge: Sponge<SHA3_256_RATE>,
     /// Whether finalize() has been called.
     finalized: bool,
 }
@@ -276,10 +365,7 @@ impl Sha3_256 {
     /// Create a new SHA-3-256 hasher.
     pub fn new() -> Self {
         Self {
-            state: KeccakState::new(),
-            buffer: [0u8; SHA3_256_RATE],
-            buf_len: 0,
-            absorbed: 0,
+            sponge: Sponge::new(),
             finalized: false,
         }
     }
@@ -289,45 +375,7 @@ impl Sha3_256 {
         if self.finalized {
             return Err(Sha3Error::AlreadyFinalized);
         }
-
-        let mut offset = 0;
-        let mut remaining = data.len();
-
-        // If buffer has partial data, fill it first
-        if self.buf_len > 0 {
-            let space = SHA3_256_RATE - self.buf_len;
-            if remaining < space {
-                self.buffer[self.buf_len..self.buf_len + remaining]
-                    .copy_from_slice(&data[offset..offset + remaining]);
-                self.buf_len += remaining;
-                self.absorbed += remaining as u64;
-                return Ok(());
-            }
-            // Fill the buffer and process it
-            self.buffer[self.buf_len..SHA3_256_RATE].copy_from_slice(&data[offset..offset + space]);
-            self.state.xor_block(&self.buffer, SHA3_256_RATE);
-            self.state.permute();
-            offset += space;
-            remaining -= space;
-            self.buf_len = 0;
-        }
-
-        // Process full blocks directly from input
-        while remaining >= SHA3_256_RATE {
-            self.state
-                .xor_block(&data[offset..offset + SHA3_256_RATE], SHA3_256_RATE);
-            self.state.permute();
-            offset += SHA3_256_RATE;
-            remaining -= SHA3_256_RATE;
-        }
-
-        // Buffer remaining bytes
-        if remaining > 0 {
-            self.buffer[..remaining].copy_from_slice(&data[offset..offset + remaining]);
-            self.buf_len = remaining;
-        }
-
-        self.absorbed += data.len() as u64;
+        self.sponge.absorb(data);
         Ok(())
     }
 
@@ -339,26 +387,9 @@ impl Sha3_256 {
             return Err(Sha3Error::AlreadyFinalized);
         }
         self.finalized = true;
-
-        // Apply SHA-3 padding: domain byte || 10*1 padding
-        // Pad the buffer: set domain separator, then pad10*1
-        self.buffer[self.buf_len] = SHA3_DOMAIN;
-        // Zero the rest of the buffer between domain byte and last byte
-        for i in (self.buf_len + 1)..SHA3_256_RATE {
-            self.buffer[i] = 0;
-        }
-        // Set the high bit of the last byte (pad10*1 terminator)
-        self.buffer[SHA3_256_RATE - 1] |= 0x80;
-
-        // Absorb the final padded block
-        self.state
-            .xor_block(&self.buffer[..SHA3_256_RATE], SHA3_256_RATE);
-        self.state.permute();
-
-        // Squeeze out 32 bytes
+        self.sponge.finish_absorbing(SHA3_DOMAIN);
         let mut digest = [0u8; SHA3_256_DIGEST_LEN];
-        self.state.extract(&mut digest, SHA3_256_RATE);
-
+        self.sponge.squeeze(&mut digest);
         Ok(Sha3_256Digest::from_bytes(digest))
     }
 }
@@ -381,146 +412,98 @@ pub fn sha3_256(data: &[u8]) -> Sha3_256Digest {
         .expect("fresh hasher finalize cannot fail")
 }
 
-// ─── SHAKE256 ────────────────────────────────────────────────────────────────
-
-/// SHAKE256 state machine phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShakePhase {
-    /// Absorbing input data.
-    Absorbing,
-    /// Squeezing output data.
-    Squeezing,
+/// Incremental SHA-3-512 hasher.
+pub struct Sha3_512 {
+    sponge: Sponge<SHA3_512_RATE>,
 }
 
-/// SHAKE256 extendable-output function (XOF).
+impl Sha3_512 {
+    /// Create a new SHA-3-512 hasher.
+    pub fn new() -> Self {
+        Self {
+            sponge: Sponge::new(),
+        }
+    }
+
+    /// Absorb input data into the hash state.
+    pub fn update(&mut self, data: &[u8]) {
+        self.sponge.absorb(data);
+    }
+
+    /// Finish the hash. Consumes the hasher, so it cannot be used again.
+    pub fn finalize(mut self) -> [u8; SHA3_512_DIGEST_LEN] {
+        self.sponge.finish_absorbing(SHA3_DOMAIN);
+        let mut digest = [0u8; SHA3_512_DIGEST_LEN];
+        self.sponge.squeeze(&mut digest);
+        digest
+    }
+}
+
+impl Default for Sha3_512 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One-shot SHA-3-512 hash of the input data.
+pub fn sha3_512(data: &[u8]) -> [u8; SHA3_512_DIGEST_LEN] {
+    let mut hasher = Sha3_512::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+// ─── SHAKE128 and SHAKE256 ───────────────────────────────────────────────────
+
+/// SHAKE extendable-output function (XOF) with a block of `RATE` bytes.
 ///
 /// Can absorb arbitrary input and then squeeze out an arbitrary number
 /// of output bytes. Once squeezing begins, no more data can be absorbed.
-pub struct Shake256 {
-    state: KeccakState,
-    /// Buffer for partial blocks.
-    buffer: [u8; SHAKE256_RATE],
-    /// Number of bytes in the buffer.
-    buf_len: usize,
-    /// Current phase.
-    phase: ShakePhase,
-    /// Squeeze offset within the current rate block.
-    squeeze_offset: usize,
+/// Use it as [`Shake128`] or [`Shake256`].
+pub struct Shake<const RATE: usize> {
+    sponge: Sponge<RATE>,
+    squeezing: bool,
 }
 
-impl Shake256 {
-    /// Create a new SHAKE256 XOF instance.
+/// SHAKE128 (FIPS 202 §6.2).
+pub type Shake128 = Shake<SHAKE128_RATE>;
+
+/// SHAKE256 (FIPS 202 §6.2).
+pub type Shake256 = Shake<SHAKE256_RATE>;
+
+impl<const RATE: usize> Shake<RATE> {
+    /// Create a new XOF instance.
     pub const fn new() -> Self {
+        // Any other block size would be a function that FIPS 202 does not have.
+        const { assert!(RATE == SHAKE128_RATE || RATE == SHAKE256_RATE) };
         Self {
-            state: KeccakState::new(),
-            buffer: [0u8; SHAKE256_RATE],
-            buf_len: 0,
-            phase: ShakePhase::Absorbing,
-            squeeze_offset: 0,
+            sponge: Sponge::new(),
+            squeezing: false,
         }
     }
 
     /// Absorb input data.
     pub fn absorb(&mut self, data: &[u8]) -> Result<(), Sha3Error> {
-        if self.phase != ShakePhase::Absorbing {
+        if self.squeezing {
             return Err(Sha3Error::InvalidState);
         }
-
-        let mut offset = 0;
-        let mut remaining = data.len();
-
-        // Fill partial buffer
-        if self.buf_len > 0 {
-            let space = SHAKE256_RATE - self.buf_len;
-            if remaining < space {
-                self.buffer[self.buf_len..self.buf_len + remaining]
-                    .copy_from_slice(&data[offset..offset + remaining]);
-                self.buf_len += remaining;
-                return Ok(());
-            }
-            self.buffer[self.buf_len..SHAKE256_RATE].copy_from_slice(&data[offset..offset + space]);
-            self.state.xor_block(&self.buffer, SHAKE256_RATE);
-            self.state.permute();
-            offset += space;
-            remaining -= space;
-            self.buf_len = 0;
-        }
-
-        // Full blocks
-        while remaining >= SHAKE256_RATE {
-            self.state
-                .xor_block(&data[offset..offset + SHAKE256_RATE], SHAKE256_RATE);
-            self.state.permute();
-            offset += SHAKE256_RATE;
-            remaining -= SHAKE256_RATE;
-        }
-
-        // Buffer leftover
-        if remaining > 0 {
-            self.buffer[..remaining].copy_from_slice(&data[offset..offset + remaining]);
-            self.buf_len = remaining;
-        }
-
+        self.sponge.absorb(data);
         Ok(())
-    }
-
-    /// Transition from absorbing to squeezing by applying SHAKE padding.
-    fn finalize_absorb(&mut self) {
-        // SHAKE256 padding: 0x1F || 10*1
-        self.buffer[self.buf_len] = SHAKE_DOMAIN;
-        for i in (self.buf_len + 1)..SHAKE256_RATE {
-            self.buffer[i] = 0;
-        }
-        self.buffer[SHAKE256_RATE - 1] |= 0x80;
-
-        self.state
-            .xor_block(&self.buffer[..SHAKE256_RATE], SHAKE256_RATE);
-        self.state.permute();
-
-        self.phase = ShakePhase::Squeezing;
-        self.squeeze_offset = 0;
-
-        // Extract first block into buffer for squeezing
-        self.state.extract(&mut self.buffer, SHAKE256_RATE);
     }
 
     /// Squeeze output bytes from the XOF.
     ///
     /// Can be called multiple times to produce an arbitrary amount of output.
     pub fn squeeze(&mut self, out: &mut [u8]) -> Result<(), Sha3Error> {
-        if self.phase == ShakePhase::Absorbing {
-            self.finalize_absorb();
+        if !self.squeezing {
+            self.sponge.finish_absorbing(SHAKE_DOMAIN);
+            self.squeezing = true;
         }
-
-        let mut offset = 0;
-        let mut remaining = out.len();
-
-        while remaining > 0 {
-            let available = SHAKE256_RATE - self.squeeze_offset;
-            if remaining <= available {
-                out[offset..offset + remaining].copy_from_slice(
-                    &self.buffer[self.squeeze_offset..self.squeeze_offset + remaining],
-                );
-                self.squeeze_offset += remaining;
-                return Ok(());
-            }
-            // Copy what's available from current block
-            out[offset..offset + available]
-                .copy_from_slice(&self.buffer[self.squeeze_offset..SHAKE256_RATE]);
-            offset += available;
-            remaining -= available;
-
-            // Permute and extract next block
-            self.state.permute();
-            self.state.extract(&mut self.buffer, SHAKE256_RATE);
-            self.squeeze_offset = 0;
-        }
-
+        self.sponge.squeeze(out);
         Ok(())
     }
 }
 
-impl Default for Shake256 {
+impl<const RATE: usize> Default for Shake<RATE> {
     fn default() -> Self {
         Self::new()
     }

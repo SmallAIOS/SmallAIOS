@@ -30,7 +30,18 @@ schema = 1
 name = "default"
 crates = ["smallaios-kernel", "smallaios-security", "smallaios-compute", "smallaios-sched-types", "smallaios-onnx-rt", "smallaios-ipc", "smallaios-net", "smallaios-posix", "smallaios-container", "smallaios-bus", "smallaios-peripheral", "smallaios-usb", "smallaios-sdr", "smallaios-bench", "smallaios-auth", "smallaios-mgmt", "smallaios-fs", "xtask"]
 features = ["smallaios-net/tegra-net", "smallaios-peripheral/full-peripheral"]
-min_tests = 5000
+# 7392 observed 2026-12-31
+min_tests = 7350
+
+[[group]]
+# The replay of the official cryptographic vectors, which "default" also runs.
+# Here the floor is the exact number of tests, so that losing one fails the
+# job; each test in turn asserts how many vectors it has run.
+name = "crypto-vectors"
+crates = ["smallaios-security"]
+cargo_args = ["--lib", "crypto::kat::"]
+min_tests = 11
+clippy = false
 
 [[group]]
 name = "fs-features"

@@ -11,8 +11,8 @@
 //! - UDP for DNS/NTP
 //! - ICMPv4/ICMPv6 (echo, neighbor discovery)
 //! - Built-in packet filter / firewall
-//! - QUIC and HTTP/3 framing (library only, stand-in cryptography, **not
-//!   secure**; see the `quic` module)
+//! - QUIC and HTTP/3 framing (library only; without cryptography, so it
+//!   refuses to connect; see the `quic` module)
 //! - Network device drivers: virtio-net, Broadcom GENET (RPi), Intel I210
 
 #![no_std]
@@ -102,6 +102,8 @@ pub enum NetError {
     RingFull,
     /// No data available for the requested operation.
     NoData,
+    /// The operation needs cryptography that this crate does not have.
+    CryptoUnavailable,
 }
 
 impl fmt::Display for NetError {
@@ -120,6 +122,9 @@ impl fmt::Display for NetError {
             NetError::DeviceNotReady => write!(f, "device not ready"),
             NetError::RingFull => write!(f, "ring full"),
             NetError::NoData => write!(f, "no data"),
+            NetError::CryptoUnavailable => {
+                write!(f, "unsupported: QUIC has no cryptographic protection")
+            }
         }
     }
 }
