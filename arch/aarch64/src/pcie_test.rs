@@ -20,7 +20,7 @@
 //! | `pcie-control-down` | the control block says that the link is down |
 //! | `pcie-link-down` | the port says that its link is not active, before and after leaving UEFI |
 //! | `pcie-memory` | the device's memory access is on, as if it had a driver |
-//! | `pcie-abort`, `pcie-abort-late` | an abort is pending when the kernel enters EL1; with `late` the probe does not look for it before its first read |
+//! | `pcie-abort`, `pcie-abort-late` | an abort is pending when the kernel enters EL1; with `late` nobody looks for it before the first read of the probe, or of the memory watch |
 //! | `pcie-unmarked` | an ordinary read of an address that faults |
 //! | `pcie-spoil` | a word of the memory pattern changes |
 //! | `pcie-running` | with `pcie-memory`: the chip's receiver and transmitter are on, as if UEFI had left them so |
@@ -195,6 +195,12 @@ fn try_marked_reads() {
 
 pub(crate) fn hides_old_abort() -> bool {
     LEFT_UEFI.load(Relaxed) && has("pcie-abort-late")
+}
+
+/// The memory watch looks before [`after_exit`] runs.
+#[cfg(feature = "memory-watch")]
+pub(crate) fn hides_abort_from_watch() -> bool {
+    has("pcie-abort-late")
 }
 
 /// Bits for `HCR_EL2`: route aborts to EL2, and make a virtual one pending at

@@ -253,6 +253,8 @@ boot keep-there "$el2" "$rtl8139" pcie-memory,keep-there "$ends"
 boot keep-refused "$el2" "$rtl8139" pcie-memory,keep-refused "$ends"
 boot keep-twice "$el2" "$rtl8139" pcie-memory,exit-twice "$ends"
 boot keep-off "$el2" "$rtl8139" pcie-power-off "$ends"
+boot keep-abort "$el2" "$rtl8139" pcie-memory,pcie-abort "$ends"
+boot keep-abort-late "$el2" "$rtl8139" pcie-memory,pcie-abort-late "$ends"
 boot keep-not-an-orin "$el2" "$e1000e" - 'heartbeat 3 '
 use "$watch"
 boot watch "$el2" "$rtl8139" pcie-memory,watch-soon "$last"
@@ -263,16 +265,17 @@ without='THIS BOOT RAN WITHOUT OUR ACPI ENTRY'
 entries="ACPI entries in UEFI's table after leaving it"
 for name in keep keep-el1; do
     expect $name 'ACPI table installed: no' 'registers read so far' '>> .keep. installing' "$installed" \
-        'Calling ExitBootServices' "sums over UEFI's old memory, pages: [1-9][0-9]+, .* no room for: 0$" \
+        'Calling ExitBootServices' '>> .watch. UEFI is gone' '>> .watch. taking sums' \
+        "sums over UEFI's old memory, pages: [1-9][0-9]+, .* no room for: 0$" \
         'After leaving UEFI' "$entries: 1$" "$with" 'page tables [1-9].* the stack [1-9]' \
-        'since leaving UEFI: intact' "$configured" "$intact" 'receiver off, transmitter off' \
+        '>> .watch. comparing' 'since leaving UEFI: intact' "$configured" "$intact" 'receiver off, transmitter off' \
         'while the probe ran: intact' 'written: 0' 'done. The kernel' 'heartbeat' 'until now: intact' \
-        "$last" "$mac" '!STOP' '!FATAL' '!CHANGED' "!$without" '!COMPARISON BUILD'
+        "$last" "$mac" '!STOP' '!FATAL' '!CHANGED' '!watch. NOTE' "!$without" '!COMPARISON BUILD'
     grep -aE '.tick. heartbeat' "$logs/$name.log" | grep -avqE "$alive" && fail $name "a heartbeat that is not as usual"
 done
 # The comparison says the same, except for the entry.
-expect watch 'COMPARISON BUILD' 'Calling ExitBootServices' "sums over" "$entries: 0$" 'since leaving UEFI: intact' \
-    "$configured" "$intact" 'while the probe ran: intact' 'until now: intact' "$last" '!.keep. ' '!STOP' '!FATAL'
+expect watch 'COMPARISON BUILD' 'Calling ExitBootServices' '>> .watch. UEFI is gone' '>> .watch. taking sums' "sums over" "$entries: 0$" 'since leaving UEFI: intact' \
+    "$configured" "$intact" 'while the probe ran: intact' 'until now: intact' "$last" '!.keep. ' '!STOP' '!FATAL' '!watch. NOTE'
 expect keep-running "$with" "$configured" 'receiver STILL ON, transmitter STILL ON' "$last" '!FATAL'
 expect keep-spoil 'network services: 1, on this device: 1' "network layer stops when UEFI ends: 0" 'since leaving UEFI: intact' \
     "TEST: writing to UEFI's old memory @ 0x" 'CHANGED @ 0x[0-9A-F]+ pages 1 type 4$' \
@@ -286,6 +289,15 @@ expect keep-twice "$installed" 'Calling' 'TEST: a wrong key' 'boot services exit
 [ "$(grep -ac 'keep. INSTALLED' "$logs/keep-twice.log")" = 1 ] || fail keep-twice "the entry was not installed exactly once"
 expect keep-off "$with" "$off" "$intact" 'chip after leaving UEFI: not read' 'while the probe ran: intact' \
     "!reading the port's control"
+# An abort is printed, and no page is called changed for it.
+expect keep-abort 'After leaving UEFI' 'watch. NOTE: an abort was pending, syndrome 0x' 'since leaving UEFI: intact' \
+    "$configured" 'while the probe ran: intact' '!during the pass' '!CHANGED' '!FATAL'
+expect keep-abort-late 'After leaving UEFI' '>> .watch. comparing' \
+    'watch. NOTE: an abort came during the pass, syndrome 0x[0-9A-F]+, page @ 0x' 'since leaving UEFI: intact' \
+    "$configured" 'while the probe ran: intact' '!CHANGED' '!FATAL'
+for name in keep-abort keep-abort-late; do
+    [ "$(grep -ac 'watch. NOTE' "$logs/$name.log")" = 1 ] || fail $name "not exactly one abort was printed"
+done
 expect keep-not-an-orin 'not a Tegra234, nothing read' 'heartbeat 3 ' "!$port_read" '!FATAL'
 # The page that was changed is the page that is named.
 at=$(grep -aoP "TEST: writing to UEFI's old memory @ 0x\K[0-9A-F]+" "$logs/keep-spoil.log")

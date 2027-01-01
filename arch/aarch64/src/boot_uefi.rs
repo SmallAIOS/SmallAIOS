@@ -469,6 +469,9 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::halt_loop();
         }
         BOOT_SERVICES_EXITED.store(true, Ordering::Relaxed);
+        // First of all, so that a stop after this is not blamed on UEFI.
+        #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+        crate::memory_watch::next("UEFI is gone, next: the probe's pattern");
         // SAFETY: `dtb` is what UEFI published.
         #[cfg(target_os = "uefi")]
         unsafe {

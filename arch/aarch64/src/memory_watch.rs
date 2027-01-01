@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use smallaios_kernel::tegra234::page_watch::{sum, Count, Watch, PAGE_BYTES, PAGE_WORDS};
 
 use crate::boot_uefi::final_memory_map;
-use crate::marked_read::{self, Width};
+use crate::marked_read::{self, NoAnswer, Width};
 use crate::pcie_probe::{pump, show, to_memory};
 use crate::uefi::SystemTable;
 use crate::uefi_el1::{leaf_of, Tree, DESC_ADDRESS, DESC_TABLE_OR_PAGE, DESC_VALID};
@@ -52,6 +52,12 @@ const STACK_ABOVE: u64 = 16 * 1024;
 const LAST_LOOK_MS: u64 = 300_000;
 /// How many changed places are printed.
 const MOST_LINES: u32 = 24;
+/// Aborts, and pages that did not answer, since leaving UEFI.
+static NOTES: AtomicU32 = AtomicU32::new(0);
+/// How many of them are printed.
+const MOST_NOTES: u32 = 24;
+/// How often a page is read again because of an abort.
+const TRIES: u32 = 4;
 
 /// Say which image this is, and remember what is needed later.
 ///
@@ -71,10 +77,12 @@ pub fn start() {
     // SAFETY: reads the stack pointer.
     unsafe { asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
     STACK.store(sp, Relaxed);
+    next("taking sums over UEFI's old memory");
     note_old_abort();
     let began = cooling::counter();
     let count = watch().start(final_memory_map(), read_page);
     let took = cooling::counter().wrapping_sub(began);
+    note_old_abort();
     let Count {
         watched,
         unreadable,
@@ -91,21 +99,52 @@ pub fn start() {
     uart::puts("\n");
 }
 
+/// Say what comes next, and wait until it is out: should it never end, this
+/// is the last line on serial.
+pub fn next(what: &str) {
+    uart::puts(">> [watch] ");
+    uart::puts(what);
+    uart::puts("\n");
+    uart::flush();
+}
+
 /// The first look, with the kernel up and the probe not begun.
 pub fn kernel_is_up() {
+    next("reading UEFI's table and the page tables");
     show_entry();
-    note_old_abort();
     leave_out_ours();
     look("since leaving UEFI");
 }
 
-/// Take an abort that is there already, and say so: the first page read would
-/// take it without a word.
+/// Take an abort that is there already, so that no page is blamed for it.
+/// Before and after each pass: the last page's may come after its sum.
 fn note_old_abort() {
-    if let Some(syndrome) = marked_read::take_pending() {
-        show("[watch] NOTE: an abort was pending, syndrome", syndrome);
-        uart::puts("\n");
+    #[cfg(feature = "pcie-probe-test")]
+    if crate::pcie_test::hides_abort_from_watch() {
+        return;
     }
+    if let Some(syndrome) = marked_read::take_pending() {
+        note("an abort was pending", syndrome, None);
+    }
+}
+
+/// Print an error. With the ports left on, a late one from the bus is what
+/// this boot is there to show.
+fn note(what: &str, syndrome: u64, page: Option<u64>) {
+    let before = NOTES.fetch_add(1, Relaxed);
+    if before > MOST_NOTES {
+        return;
+    }
+    if before == MOST_NOTES {
+        return line("NOTE: more errors like these, not printed");
+    }
+    uart::puts("[watch] NOTE: ");
+    uart::puts(what);
+    show(", syndrome", syndrome);
+    if let Some(page) = page {
+        show(", page @", page);
+    }
+    uart::puts("\n");
 }
 
 /// Called with what the chip's command register holds after leaving UEFI.
@@ -183,9 +222,26 @@ fn read_page(address: u64) -> Option<u64> {
         return None;
     }
     // Should a page still fault, this one read survives it. The rest of the
-    // page is mapped by the same entry.
-    // SAFETY: ordinary memory, where reading has no effect.
-    unsafe { marked_read::read(address, Width::Word) }.ok()?;
+    // page is mapped by the same entry. An abort may come from anywhere, so it
+    // is no reason to give up the page: read again.
+    let mut tries = 0;
+    loop {
+        // SAFETY: ordinary memory, where reading has no effect.
+        match unsafe { marked_read::read(address, Width::Word) } {
+            Ok(_) => break,
+            Err(NoAnswer::Fault { syndrome, .. }) => {
+                note("a page does not answer", syndrome, Some(address));
+                return None;
+            }
+            Err(NoAnswer::Abort { syndrome }) => {
+                note("an abort came during the pass", syndrome, Some(address));
+            }
+        }
+        tries += 1;
+        if tries == TRIES {
+            return None;
+        }
+    }
     // SAFETY: mapped and readable, as just checked. Cleaning changes no
     // content, and reading has no effect on ordinary memory.
     unsafe {
@@ -281,6 +337,8 @@ unsafe fn each_table(table: u64, level: u32, entries: usize, visit: &mut impl Fn
 fn look(when: &str) {
     #[cfg(feature = "pcie-probe-test")]
     crate::pcie_test::spoil_old_memory(when);
+    next("comparing UEFI's old memory");
+    note_old_abort();
     let (mut pages, mut lines, mut looked) = (0u64, 0u32, 0u32);
     // Changed pages side by side, not printed yet: type, first, end.
     let mut run = (0, 0, 0);
@@ -319,6 +377,7 @@ fn look(when: &str) {
         },
     );
     flush(run);
+    note_old_abort();
     uart::puts("[watch] UEFI's old memory ");
     uart::puts(when);
     if pages == 0 {
