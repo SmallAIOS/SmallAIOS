@@ -84,5 +84,6 @@ Quick Links
    :caption: Project
    :hidden:
 
+   project-roadmap
    changelog
    releases/v0.3.0

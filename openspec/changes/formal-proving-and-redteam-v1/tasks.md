@@ -16,7 +16,7 @@ Three phases. Each phase has explicit exit criteria. Sub-changes may split phase
 - [ ] 1.1.6 Add GitHub Actions cache for `formal/lean4/.lake/build/` and `~/.elan/toolchains/` keyed on hash of `lean-toolchain` + `lakefile.lean`
 - [ ] 1.1.7 Wire `lean-verify` into the `change-gates` meta-job as a **required** check (hard gate)
 - [ ] 1.1.8 Update `CLAUDE.md` and `docs/architecture.md` to list `lean-verify` in the gate-jobs table
-- [ ] 1.1.9 **Verification:** open a draft PR that introduces a deliberately broken `lean-toolchain` version and confirm `lean-verify` fails the PR; revert before merge
+- [ ] 1.1.9 **Verification:** add `scripts/test-lean-gate.sh`, which shows locally that `lean-verify` can fail. It copies `formal/lean4/` to a temporary directory, runs there the command that the `lean-verify` job runs (read from `ci.yml` or kept in one shared script, so that both stay the same) and asserts in this order: it passes unchanged; it fails after `lean-toolchain` names a version that does not exist, with an error about the toolchain; it passes again after the undo. The repository files stay unchanged, no PR is opened, and the script ends with an error if any of the three results differs. This replaces the manual "open a draft PR and revert" and issue #128. That the job blocks a merge is covered by 1.1.7, not by this script
 
 ### 1.2 TLA+ gap-fill
 
