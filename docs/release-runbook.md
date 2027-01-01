@@ -58,6 +58,16 @@ just release "$V"             # asks once; with "y" it sets the version in every
 
 `just release` makes no tag and pushes nothing (`release.toml`).
 
+It sets the version in this workspace only. `fuzz/oracles` is a workspace of its own whose
+checked-in `Cargo.lock` names the version of `smallaios-security`, and the CI job "Crypto Checks"
+builds it with `--locked`. Set it too and put it into the same commit:
+
+```bash
+cargo update --manifest-path fuzz/oracles/Cargo.toml -p smallaios-security
+git add fuzz/oracles/Cargo.lock
+git commit --amend --no-edit
+```
+
 Changelog. Normally:
 
 ```bash

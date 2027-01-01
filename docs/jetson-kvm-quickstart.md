@@ -87,7 +87,7 @@ Cold-cache build on M-series Mac ≈ 2 min; incremental ≈ 5–30 s. The Orin-s
 ```
 
 ========================================
-  SmallAIOS 0.1.0
+  SmallAIOS 0.3.0
   Platform: AArch64 (QEMU virt)
 ========================================
 
@@ -133,7 +133,7 @@ interrupt, then idles and prints one line a second:
 [irq]  5/5 first tick ... taken
 
 ========================================
-  SmallAIOS 0.2.1 ready
+  SmallAIOS 0.3.0 ready
 ========================================
 
 [tick] heartbeat 1 ticks=1000 irqs=984 uptime_ms=1001 early=0 spurious=0 unexpected=0

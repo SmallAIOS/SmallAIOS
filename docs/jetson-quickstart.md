@@ -95,7 +95,7 @@ docker run --runtime=nvidia --rm -p 8080:8080 \
   smallaios:jetson
 
 # 4. Verify GPU init from the logs (look for `compute 8.7`):
-#    SmallAIOS 0.2.1
+#    SmallAIOS 0.3.0
 #    Container mode: ...
 #    Config: model_dir=/models, port=8080, gpu=cuda, ...
 #    GPU precision mode: TF32
