@@ -43,18 +43,29 @@ pub const WINDOW: Window = Window {
 /// `PG_STATE_ON`.
 const PG_STATE_ON: u32 = 1;
 
-/// Whether the power controller's two answers allow reading the port's
-/// registers. Anything but a clear "on" is "off".
+/// What the power controller's answers say about the port. Its registers may
+/// be read only if it is `On`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortPower {
+    On,
+    /// With the reason.
+    Off(&'static str),
+    /// An answer is missing or not one we know. Says nothing about the port.
+    Unknown,
+}
+
+/// From the state of the power domain and of the clock, `None` where there
+/// was no answer.
 ///
 /// Both answers say what was last asked for, not what is measured, and
 /// neither says anything about the port's two resets.
-pub const fn may_read_port(power: u32, clock: u32) -> Result<(), &'static str> {
+pub const fn port_power(power: Option<u32>, clock: Option<u32>) -> PortPower {
     match (power, clock) {
+        (Some(0), _) => PortPower::Off("its power domain is off"),
         // "Value 0 is disabled, all other values indicate enabled."
-        (PG_STATE_ON, 1..) => Ok(()),
-        (PG_STATE_ON, 0) => Err("its clock is off"),
-        (0, _) => Err("its power domain is off"),
-        _ => Err("its power domain is in an unexpected state"),
+        (_, Some(0)) => PortPower::Off("its clock is off"),
+        (Some(PG_STATE_ON), Some(_)) => PortPower::On,
+        _ => PortPower::Unknown,
     }
 }
 
@@ -599,6 +610,9 @@ pub fn identify(chip: &Header, model: &Model, window: &Window) -> Result<u64, Pr
 
 /// Whether the chip's own registers would answer. Otherwise the port answers
 /// such a read with an error. Only after [`identify`].
+///
+/// `MemoryOff` comes last: it then is all that is missing, and the one thing
+/// that a driver may switch on by itself (design D4).
 pub fn may_read_registers(
     port: &Header,
     chip: &Header,
@@ -607,9 +621,6 @@ pub fn may_read_registers(
 ) -> Result<(), Problem> {
     if !port.is_memory_on() {
         return Err(Problem::PortMemoryOff);
-    }
-    if !chip.is_memory_on() {
-        return Err(Problem::MemoryOff);
     }
     if !matches!(power_state, None | Some(0)) {
         return Err(Problem::Asleep);
@@ -623,6 +634,9 @@ pub fn may_read_registers(
             Region::Memory { address, .. } if port.passes(address, size) => {}
             _ => return Err(Problem::NotForwarded(index)),
         }
+    }
+    if !chip.is_memory_on() {
+        return Err(Problem::MemoryOff);
     }
     Ok(())
 }

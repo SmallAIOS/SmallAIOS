@@ -391,24 +391,113 @@ fn every_way_the_registers_would_not_answer() {
     assert_eq!(check(port, off(chip), None), Err(Problem::MemoryOff));
     for state in 1..4 {
         assert_eq!(check(port, chip, Some(state)), Err(Problem::Asleep));
+        // "Memory access is off" is said only if nothing else is wrong.
+        assert_eq!(check(port, off(chip), Some(state)), Err(Problem::Asleep));
     }
     // Another megabyte, and the usual way to say "nothing": first above last.
     for forwards in [0x4010_4010, 0x3FF0_3FF0, 0x0000_FFF0, 0] {
         let port = Header { forwards, ..port };
         assert_eq!(check(port, chip, None), Err(Problem::NotForwarded(2)));
+        assert_eq!(check(port, off(chip), None), Err(Problem::NotForwarded(2)));
     }
 }
 
 #[test]
 fn only_a_clear_yes_opens_the_port() {
-    assert_eq!(may_read_port(1, 1), Ok(()));
-    assert_eq!(may_read_port(1, u32::MAX), Ok(()));
-    for power in [0, 2, 3, u32::MAX] {
-        for clock in [0, 1] {
-            assert!(may_read_port(power, clock).is_err());
-        }
+    assert_eq!(port_power(Some(1), Some(1)), PortPower::On);
+    assert_eq!(port_power(Some(1), Some(u32::MAX)), PortPower::On);
+    for clock in [None, Some(0), Some(1)] {
+        let domain = PortPower::Off("its power domain is off");
+        assert_eq!(port_power(Some(0), clock), domain);
     }
-    assert!(may_read_port(1, 0).is_err());
+    for power in [None, Some(1), Some(2)] {
+        let clock = PortPower::Off("its clock is off");
+        assert_eq!(port_power(power, Some(0)), clock);
+    }
+    // No answer is not "off".
+    for power in [None, Some(2), Some(3), Some(u32::MAX)] {
+        assert_eq!(port_power(power, Some(1)), PortPower::Unknown);
+        assert_eq!(port_power(power, None), PortPower::Unknown);
+    }
+    assert_eq!(port_power(Some(1), None), PortPower::Unknown);
+}
+
+// What a broken or hostile device could answer.
+
+#[test]
+fn the_last_address_register_has_no_upper_half() {
+    for (last, address) in [(0x4, 0), (0xFFFF_FFFC, 0xFFFF_FFF0)] {
+        let found = regions(&[0, 0, 0, 0, 0, last]);
+        let wanted = if address == 0 {
+            Region::Unused
+        } else {
+            Region::Memory {
+                address,
+                wide: false,
+                prefetchable: true,
+            }
+        };
+        assert_eq!(found[5], wanted);
+    }
+}
+
+#[test]
+fn nobody_is_known_by_the_vendor_alone() {
+    let mut space = board();
+    space.0.chip[0] = 0x1234_FFFF;
+    assert_eq!(space.header(CHIP), Ok(None));
+}
+
+#[test]
+fn a_header_of_an_unknown_kind_has_no_list_and_no_addresses() {
+    let mut space = board();
+    space.0.port[3] = 0x0002_0000;
+    let (port, _) = headers(&mut space);
+    assert_eq!((port.kind, port.addresses), (2, [0; 6]));
+    space.0.log.clear();
+    assert_eq!(space.capabilities(PORT, &port).unwrap().entries(), []);
+    assert!(space.0.log.is_empty());
+}
+
+#[test]
+fn reserved_bits_in_a_list_do_not_count() {
+    let mut space = board();
+    space.0.port[13] = 0x43;
+    space.0.port[0x40 / 4] |= 0x0300;
+    space.0.port[0x100 / 4] |= 0x0030_0000;
+    let (port, _) = headers(&mut space);
+    let list = space.capabilities(PORT, &port).unwrap();
+    assert_eq!(ids(&list), [(1, 0x40), (5, 0x50), (0x10, 0x70)]);
+    let list = space.extended(PORT).unwrap();
+    assert_eq!(ids(&list), [(1, 0x100), (0x19, 0x148)]);
+}
+
+#[test]
+fn a_power_capability_without_room_is_not_read() {
+    let mut space = board();
+    space.0.port[13] = 0xFC;
+    space.0.port[0xFC / 4] = 1;
+    let (port, _) = headers(&mut space);
+    let list = space.capabilities(PORT, &port).unwrap();
+    assert_eq!(ids(&list), [(1, 0xFC)]);
+    space.0.log.clear();
+    assert_eq!(space.power_state(PORT, &list), Ok(None));
+    assert!(space.0.log.is_empty());
+}
+
+#[test]
+fn a_region_larger_than_the_window_is_outside() {
+    let mut space = board();
+    let (_, chip) = headers(&mut space);
+    let window = Window {
+        size: 0x800,
+        bus: 0x4000_4000,
+        ..WINDOW
+    };
+    assert_eq!(
+        identify(&chip, &RTL8168, &window),
+        Err(Problem::RegionOutside(2))
+    );
 }
 
 #[test]
