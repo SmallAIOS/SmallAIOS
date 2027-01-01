@@ -34,8 +34,8 @@ Spec: release-process. The list is `ci/release-files.toml`.
         older than the releases published so far.
 
     release_files.py assemble --version V --commit SHA --artifacts DIR --out DIR
-        Check the version, the changelog, the notes, every listed file and every test
-        result. Only if all are there: copy the files to DIR and write
+        Check the version, the changelog, the notes, every listed file and every
+        test result. A kernel must be an ELF file for its target. Only if all are there: copy the files to DIR and write
         SHA256SUMS. Any problem is printed with the name of what is missing,
         and the exit code is 1.
 
@@ -52,6 +52,7 @@ import json
 import pathlib
 import re
 import shutil
+import struct
 import sys
 import tomllib
 
@@ -79,6 +80,9 @@ SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 FENCE = re.compile(r"^\s*(```|~~~)")
 TEST_LINE = "[test-matrix]"
 KERNEL_KEYS = ("name", "target", "package", "rustflags")
+# The machine number in the ELF header (e_machine) for the first part of a
+# kernel's target.
+ELF_MACHINES = {"aarch64": 183, "riscv64gc": 243, "x86_64": 62}
 # An archive is made by a script of its own from one kernel build. Its name
 # has the version in it.
 ARCHIVE_KEYS = ("name", "script", "target", "package", "bin", "features", "rustflags")
@@ -104,6 +108,10 @@ def load_list(path):
         for key in KERNEL_KEYS:
             if not kernel.get(key):
                 problems.append(f"a [[kernel]] entry has no `{key}`: {kernel}")
+        target = kernel.get("target")
+        if target and target.split("-")[0] not in ELF_MACHINES:
+            problems.append(f"no ELF machine number is known for the target {target}; "
+                            "add it to ELF_MACHINES in scripts/release_files.py")
     for archive in archives:
         for key in ARCHIVE_KEYS:
             if not archive.get(key):
@@ -410,6 +418,21 @@ def print_image_tags(args):
     return 0
 
 
+def check_kernel(path, name, target):
+    """Return the problems of a kernel file: it must be ELF for its target."""
+    with open(path, "rb") as handle:
+        header = handle.read(64)
+    # 64-bit, little-endian; all targets of the list are.
+    if len(header) < 64 or header[:6] != b"\x7fELF\x02\x01":
+        return [f"the release file is no 64-bit ELF file: {name}"]
+    machine = struct.unpack_from("<H", header, 18)[0]
+    expected = ELF_MACHINES[target.split("-")[0]]
+    if machine != expected:
+        return [f"the release file {name} is for ELF machine {machine}, "
+                f"but {target} is {expected}"]
+    return []
+
+
 def assemble(args):
     root = pathlib.Path(args.root).resolve()
     artifacts = pathlib.Path(args.artifacts)
@@ -420,12 +443,15 @@ def assemble(args):
         problems.append(f"not a full commit id: {args.commit!r}")
 
     names = release_file_names(release_list, args.version)
+    targets = {kernel["name"]: kernel["target"] for kernel in release_list["kernels"]}
     for name in names:
         source = artifacts / name / name
         if not source.is_file():
             problems.append(f"the release file is missing: {name}")
         elif source.stat().st_size == 0:
             problems.append(f"the release file is empty: {name}")
+        elif name in targets:
+            problems.extend(check_kernel(source, name, targets[name]))
     for entry in release_list["test_results"]:
         name = entry["name"]
         problems.extend(check_test_result(artifacts / name / name, name, args.commit))

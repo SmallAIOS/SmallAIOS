@@ -7,6 +7,7 @@
 import hashlib
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,13 +22,13 @@ notes = "docs/releases/v{version}.md"
 
 [[kernel]]
 name = "kernel-a"
-target = "a-unknown-none"
+target = "aarch64-unknown-none"
 package = "pkg-a"
 rustflags = "-D warnings"
 
 [[kernel]]
 name = "kernel-b"
-target = "b-unknown-none"
+target = "riscv64gc-unknown-none-elf"
 package = "pkg-b"
 rustflags = "-D warnings -C link-arg=-Tb.ld"
 
@@ -89,7 +90,14 @@ bin = "kernel-uefi"
 features = "board,gpu"
 rustflags = "-D warnings"
 """
-FILES = {"kernel-a": b"\x7fELF a", "kernel-b": b"\x7fELF b", "LICENSES.md": b"# Licences\n"}
+
+
+def elf(machine):
+    """The header of a 64-bit ELF file; the rest is zero."""
+    return b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HH", 2, machine) + bytes(44)
+
+
+FILES = {"kernel-a": elf(183), "kernel-b": elf(243), "LICENSES.md": b"# Licences\n"}
 RESULTS = ("test-result-linux.txt", "test-result-macos.txt")
 
 
@@ -187,6 +195,17 @@ class ReleaseFilesTests(unittest.TestCase):
     def test_empty_file_stops(self):
         self.put("kernel-a", b"")
         self.assert_stops("the release file is empty: kernel-a")
+
+    def test_kernel_that_is_no_elf_file_stops(self):
+        for content in (b"not a kernel\n" * 20, elf(183)[:20], b"\x7fELF\x01\x01" + elf(183)[6:]):
+            self.put("kernel-a", content)
+            self.assert_stops("the release file is no 64-bit ELF file: kernel-a")
+
+    def test_swapped_kernels_stop(self):
+        self.put("kernel-a", FILES["kernel-b"])
+        self.put("kernel-b", FILES["kernel-a"])
+        self.assert_stops("kernel-a is for ELF machine 243, but aarch64-unknown-none is 183")
+        self.assert_stops("kernel-b is for ELF machine 183, but riscv64gc-unknown-none-elf is 243")
 
     def test_missing_notes_stop(self):
         self.notes.unlink()
@@ -306,9 +325,9 @@ class ReleaseFilesTests(unittest.TestCase):
         result = self.run_script("matrix")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"include": [
-            {"name": "kernel-a", "target": "a-unknown-none", "package": "pkg-a",
+            {"name": "kernel-a", "target": "aarch64-unknown-none", "package": "pkg-a",
              "rustflags": "-D warnings"},
-            {"name": "kernel-b", "target": "b-unknown-none", "package": "pkg-b",
+            {"name": "kernel-b", "target": "riscv64gc-unknown-none-elf", "package": "pkg-b",
              "rustflags": "-D warnings -C link-arg=-Tb.ld"},
         ]})
 
@@ -342,8 +361,12 @@ class ReleaseFilesTests(unittest.TestCase):
                              "do not list it")
 
     def test_kernel_without_target_is_rejected(self):
-        self.assert_bad_list(LIST.replace('target = "a-unknown-none"\n', ""),
+        self.assert_bad_list(LIST.replace('target = "aarch64-unknown-none"\n', ""),
                              "has no `target`")
+
+    def test_kernel_for_an_unknown_machine_is_rejected(self):
+        self.assert_bad_list(LIST.replace('"aarch64-unknown-none"', '"mips-unknown-none"'),
+                             "no ELF machine number is known for the target mips-unknown-none")
 
     def with_archive(self):
         self.list.write_text(LIST + ARCHIVE, encoding="utf-8")
