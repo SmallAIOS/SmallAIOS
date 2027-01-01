@@ -270,7 +270,14 @@ fn link_down_sends_nothing_keeps_state_and_resumes() {
     assert_eq!(bench.event(), Some(NetEvent::LinkDown));
 
     bench.interface.device_mut().set_link(true);
-    assert_eq!(bench.poll().len(), 1, "the waiting request is answered");
+    let sent = bench.poll();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        ether_type(&sent[0]),
+        ETHERTYPE_ARP,
+        "the waiting request is answered"
+    );
+    assert_eq!(&sent[1][0..6], SOLICITED_MAC.as_bytes(), "duplicate check");
     assert_eq!(bench.event(), Some(NetEvent::LinkUp));
     assert_eq!(bench.exchange(&ping_v4(PEER_IP, OUR_IP, b"x")).len(), 1);
 }
@@ -338,6 +345,57 @@ fn full_device_keeps_frames_in_order_and_queue_is_bounded() {
         assert_eq!(usize::from(reply[14 + 20 + 8]), i);
     }
     assert_eq!(ether_type(&sent[TX_QUEUE_LEN / 2]), ETHERTYPE_ARP);
+}
+
+/// A device that loses the first `fail` frames it is given, and says so.
+struct LossyDevice {
+    inner: LoopbackDevice,
+    fail: usize,
+}
+
+impl NetworkDevice for LossyDevice {
+    fn send(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        if self.fail > 0 {
+            self.fail -= 1;
+            return Err(NetError::Timeout);
+        }
+        self.inner.send(frame)
+    }
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
+        self.inner.receive(buf)
+    }
+    fn mac_address(&self) -> [u8; 6] {
+        self.inner.mac_address()
+    }
+    fn link_status(&self) -> Option<crate::LinkSpeed> {
+        self.inner.link_status()
+    }
+}
+
+#[test]
+fn duplicate_check_counts_only_questions_the_device_took() {
+    for (fail, expected) in [(usize::MAX, Ipv6State::Checking), (3, Ipv6State::Ready)] {
+        let inner = LoopbackDevice::new(*OUR_MAC.as_bytes());
+        let device = LossyDevice { inner, fail };
+        let mut interface = Interface::new(device, Ipv4Source::Static(STATIC), 0).unwrap();
+        let mut ready_ms = None;
+        for now_ms in (0..20_000).step_by(100) {
+            interface.poll(now_ms, &mut NoTcp);
+            if interface.status().ipv6_state == Ipv6State::Ready {
+                ready_ms.get_or_insert(now_ms);
+            }
+        }
+        assert_eq!(interface.status().ipv6_state, expected);
+        let counters = interface.counters();
+        if expected == Ipv6State::Ready {
+            assert_eq!((counters.sent, counters.send_errors), (2, 3));
+            // Three lost questions, two asked, a second after each
+            assert_eq!(ready_ms, Some(5_000));
+        } else {
+            assert_eq!(counters.sent, 0);
+            assert_eq!(counters.send_errors, 20, "asked once a second");
+        }
+    }
 }
 
 /// A device that lies about lengths and fails without end.
@@ -666,8 +724,12 @@ fn address_already_in_use() {
         while bench.event().is_some() {}
         bench.expect_drop(&conflict, DropReason::AddressConflict, "conflict");
         assert_eq!(bench.event(), Some(NetEvent::Ipv6InUse));
-        assert!(bench.run_for(10_000).is_empty());
-        assert_eq!(bench.interface.status().ipv6_state, Ipv6State::InUse);
+        // Also not after the link was lost
+        for up in [true, false, true] {
+            bench.interface.device_mut().set_link(up);
+            assert!(bench.run_for(10_000).is_empty());
+            assert_eq!(bench.interface.status().ipv6_state, Ipv6State::InUse);
+        }
         for frame in [
             ping_v6(OUR_MAC, peer_v6(), our_v6(), b"x"),
             ping_v6(ALL_NODES_MAC, peer_v6(), all_nodes, b"x"),
@@ -709,6 +771,136 @@ fn duplicate_check_starts_again_after_the_link_was_lost() {
     assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Waiting);
     bench.interface.device_mut().set_link(true);
     assert_eq!(bench.run_for(3_000).len(), 2);
+    assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+}
+
+#[test]
+fn duplicate_check_waits_a_full_second_after_the_last_question() {
+    let mut bench = Bench::new(Ipv4Source::Static(STATIC));
+    bench.poll();
+    bench.interface.device_mut().set_room(0);
+    bench.run_for(5_000);
+    bench.interface.device_mut().set_room(10);
+    assert_eq!(bench.poll().len(), 1, "the last question leaves late");
+    bench.run_for(900);
+    assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Checking);
+    bench.run_for(100);
+    assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+}
+
+#[test]
+fn objection_behind_many_other_frames_is_heard() {
+    // The answer is beyond one receive budget, or the last frame within it.
+    for others in [RX_BUDGET, 2 * RX_BUDGET + 5, RX_BUDGET - 1] {
+        let mut bench = Bench::new(Ipv4Source::Static(STATIC));
+        bench.run_for(1_500);
+        for _ in 0..others {
+            bench.interface.device_mut().inject(&arp_request(PEER_IP));
+        }
+        let objection = advertisement(ALL_NODES_MAC, our_v6(), Ipv6Addr::ALL_NODES, false);
+        bench.interface.device_mut().inject(&objection);
+        bench.now_ms += 10_000;
+        for _ in 0..4 {
+            bench.poll();
+            assert_ne!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+        }
+        assert_eq!(bench.interface.status().ipv6_state, Ipv6State::InUse);
+    }
+}
+
+#[test]
+fn address_is_checked_again_when_the_link_comes_back() {
+    let relinked = || {
+        let mut bench = Bench::ready();
+        bench.interface.device_mut().set_link(false);
+        bench.run_for(1_000);
+        assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+        bench.interface.device_mut().set_link(true);
+        assert_eq!(bench.poll().len(), 1, "a question");
+        while bench.event().is_some() {}
+        bench
+    };
+    let ping = ping_v6(OUR_MAC, peer_v6(), our_v6(), b"x");
+
+    // Nobody objects: in use all the time, and no second event.
+    let mut bench = relinked();
+    assert_eq!(bench.exchange(&ping).len(), 1);
+    // Another station's check is objected to, and is not one to ours.
+    let other = solicitation(Ipv6Addr::UNSPECIFIED, our_v6());
+    let answer = bench.exchange(&other).remove(0);
+    assert_eq!(&answer[0..6], ALL_NODES_MAC.as_bytes());
+    bench.expect_drop(&answer, DropReason::BadSource, "our own answer sent back");
+    assert_eq!(bench.run_for(5_000).len(), 1, "the second question");
+    assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
+    assert_eq!(bench.event(), None);
+
+    // Somebody has it there: given up, also by what waits to be sent.
+    let mut bench = relinked();
+    bench.interface.device_mut().set_room(0);
+    assert!(bench.exchange(&ping).is_empty());
+    let objection = advertisement(ALL_NODES_MAC, our_v6(), Ipv6Addr::ALL_NODES, false);
+    bench.expect_drop(&objection, DropReason::AddressConflict, "objection");
+    assert_eq!(bench.interface.status().ipv6_state, Ipv6State::InUse);
+    assert_eq!(bench.event(), Some(NetEvent::Ipv6InUse));
+    bench.interface.device_mut().set_room(10);
+    assert!(bench.run_for(5_000).is_empty());
+    bench.expect_drop(&ping, DropReason::AddressNotReady, "ping");
+}
+
+#[test]
+fn invalid_objections_do_not_stop_the_duplicate_check() {
+    let all_nodes = Ipv6Addr::ALL_NODES;
+    let claim =
+        ndp::create_neighbor_advertisement(&our_v6(), &all_nodes, &PEER_MAC, false).unwrap();
+    let mut solicited = claim.clone();
+    solicited[4] |= 0x40;
+    let question =
+        ndp::create_neighbor_solicitation(&Ipv6Addr::UNSPECIFIED, &our_v6(), &PEER_MAC).unwrap();
+    let group = Ipv6Addr::solicited_node_multicast(&our_v6());
+    let nobody = Ipv6Addr::UNSPECIFIED;
+    let mut bench = Bench::new(Ipv4Source::Static(STATIC));
+    bench.poll();
+    for (mac, src, dst, hop_limit, message, what) in [
+        (ALL_NODES_MAC, peer_v6(), all_nodes, 254, &claim, "routed"),
+        (ALL_NODES_MAC, nobody, all_nodes, 255, &claim, "no source"),
+        (
+            ALL_NODES_MAC,
+            peer_v6(),
+            all_nodes,
+            255,
+            &solicited,
+            "solicited to a group",
+        ),
+        (
+            SOLICITED_MAC,
+            nobody,
+            group,
+            254,
+            &question,
+            "routed question",
+        ),
+        (
+            ALL_NODES_MAC,
+            nobody,
+            all_nodes,
+            255,
+            &question,
+            "question to all nodes",
+        ),
+        (
+            OUR_MAC,
+            nobody,
+            our_v6(),
+            255,
+            &question,
+            "question to one station",
+        ),
+    ] {
+        let frame = ipv6_frame(mac, (src, dst), 58, hop_limit, message);
+        bench.expect_drop(&frame, DropReason::BadHeader, what);
+        assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Checking);
+    }
+    bench.run_for(3_000);
     assert_eq!(bench.interface.status().ipv6_state, Ipv6State::Ready);
 }
 
@@ -765,6 +957,28 @@ fn bad_neighbour_messages() {
     let neighbour = Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 0x5301);
     let other = solicitation(peer_v6(), neighbour);
     bench.expect_drop(&other, DropReason::NotForUs, "another address");
+
+    let from_us = solicitation(our_v6(), our_v6());
+    bench.expect_drop(&from_us, DropReason::BadSource, "from our address");
+    let mut group_option = good.clone();
+    group_option[26..32].copy_from_slice(ALL_NODES_MAC.as_bytes());
+    let group_option = ipv6_frame(SOLICITED_MAC, (peer_v6(), group), 58, 255, &group_option);
+    bench.expect_drop(&group_option, DropReason::BadSource, "answer to a group");
+
+    // Answers to a question of ours that cannot be true
+    bench.poll_tcp(&mut Sender {
+        src: IpAddr::V6(our_v6()),
+        dst: IpAddr::V6(peer_v6()),
+        len: 20,
+        result: None,
+    });
+    let answer = ndp::create_neighbor_advertisement(&peer_v6(), &our_v6(), &ALL_NODES_MAC, true);
+    let answer = ipv6_frame(OUR_MAC, (peer_v6(), our_v6()), 58, 255, &answer.unwrap());
+    bench.expect_drop(&answer, DropReason::BadSource, "a group's address");
+    let mut answer = advertisement(OUR_MAC, peer_v6(), our_v6(), true);
+    answer[6..12].copy_from_slice(OUR_MAC.as_bytes());
+    bench.expect_drop(&answer, DropReason::BadSource, "from our MAC address");
+    bench.run_for(4_000);
 
     let unasked = advertisement(OUR_MAC, peer_v6(), our_v6(), true);
     bench.expect_drop(&unasked, DropReason::Unexpected, "answer nobody asked for");
@@ -1042,6 +1256,11 @@ fn bad_tcp_segments_do_not_reach_the_service() {
         &segment,
     );
     bench.expect_drop(&to_group, DropReason::NotForUs, "TCP to a group");
+    let mut wrong_sum = ipv6_frame(OUR_MAC, (peer_v6(), our_v6()), 6, 64, &segment);
+    *wrong_sum.last_mut().unwrap() ^= 1;
+    bench.expect_drop(&wrong_sum, DropReason::BadChecksum, "IPv6 checksum");
+    let from_us = ipv6_frame(OUR_MAC, (our_v6(), our_v6()), 6, 64, &segment);
+    bench.expect_drop(&from_us, DropReason::BadSource, "our own address");
     let global = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
     let from_far = ipv6_frame(OUR_MAC, (global, our_v6()), 6, 64, &segment);
     bench.expect_drop(&from_far, DropReason::BadSource, "cannot be answered");
@@ -1079,6 +1298,55 @@ fn unknown_neighbour_is_asked_for_first() {
     assert_eq!(sender.result, Some(Err(SendError::Resolving)));
 }
 
+fn arp_answer() -> Vec<u8> {
+    let reply = arp::create_reply(PEER_MAC, *PEER_IP.as_bytes(), OUR_MAC, *OUR_IP.as_bytes());
+    frame(OUR_MAC, PEER_MAC, ETHERTYPE_ARP, &reply.serialize())
+}
+
+#[test]
+fn answers_are_found_when_polls_are_far_apart() {
+    let v6 = Sender {
+        src: IpAddr::V6(our_v6()),
+        dst: IpAddr::V6(peer_v6()),
+        len: 20,
+        result: None,
+    };
+    for (mut sender, answer) in [
+        (Sender::v4(OUR_IP, PEER_IP), arp_answer()),
+        (v6, advertisement(OUR_MAC, peer_v6(), our_v6(), true)),
+    ] {
+        for others in [0, RX_BUDGET + 5] {
+            let mut bench = Bench::ready();
+            assert_eq!(bench.poll_tcp(&mut sender).len(), 1, "asks");
+            // Other traffic first, so much that it takes more than one poll
+            for _ in 0..others {
+                bench.interface.device_mut().inject(&arp_request(ROUTER_IP));
+            }
+            bench.interface.device_mut().inject(&answer);
+            for _ in 0..=others / RX_BUDGET {
+                bench.now_ms += 60_000;
+                bench.poll_tcp(&mut sender);
+            }
+            assert_eq!(sender.result, Some(Ok(())));
+        }
+    }
+}
+
+#[test]
+fn question_stays_open_while_received_frames_wait() {
+    let mut bench = Bench::ready();
+    let mut sender = Sender::v4(OUR_IP, PEER_IP);
+    bench.poll_tcp(&mut sender);
+    for _ in 0..RX_BUDGET {
+        bench.interface.device_mut().inject(&arp_request(ROUTER_IP));
+    }
+    bench.interface.device_mut().inject(&arp_answer());
+    bench.now_ms += 60_000;
+    bench.poll(); // does not reach the answer, and nobody asks again
+    bench.poll_tcp(&mut sender);
+    assert_eq!(sender.result, Some(Ok(())));
+}
+
 #[test]
 fn unknown_ipv6_neighbour_is_asked_for_first() {
     let mut bench = Bench::ready();
@@ -1113,6 +1381,21 @@ fn packets_do_not_replace_a_known_neighbour() {
     bench.interface.device_mut().inject(&forged);
     let sent = bench.poll_tcp(&mut Sender::v4(OUR_IP, PEER_IP));
     assert_eq!(&sent[0][0..6], PEER_MAC.as_bytes());
+
+    bench.exchange(&solicitation(peer_v6(), our_v6()));
+    let segment = tcp_segment(1, PORT, b"");
+    let mut forged = ipv6_frame(OUR_MAC, (peer_v6(), our_v6()), 6, 64, &segment);
+    forged[11] = 0x66;
+    bench.interface.device_mut().inject(&forged);
+    let accepted = bench.interface.counters().accepted;
+    let sent = bench.poll_tcp(&mut Sender {
+        src: IpAddr::V6(our_v6()),
+        dst: IpAddr::V6(peer_v6()),
+        len: 20,
+        result: None,
+    });
+    assert_eq!(bench.interface.counters().accepted, accepted + 1);
+    assert_eq!(&sent[0][0..6], PEER_MAC.as_bytes());
 }
 
 #[test]
@@ -1141,6 +1424,7 @@ fn reasons_for_not_sending() {
     bench.interface.device_mut().set_link(false);
     assert_eq!(try_send(&mut bench, to_peer()), SendError::LinkDown);
     bench.interface.device_mut().set_link(true);
+    bench.run_for(3_000);
 
     // Far addresses go to the router: it is the one asked for.
     let sent = bench.poll_tcp(&mut Sender::v4(OUR_IP, FAR_IP));
@@ -1451,7 +1735,7 @@ fn dhcp_lease_ends_without_renewal() {
         requests
     };
     let requests = until_loss(&mut bench, Server::Silent);
-    // The lease counts from the request, which was before `bound_at`.
+    // Roughly; dhcp_lease_counts_from_the_request has the exact end.
     assert!(bench.now_ms <= bound_at + 1_000_000);
     assert!(bench.now_ms >= bound_at + 990_000, "{}", bench.now_ms);
     let broadcasts = requests.iter().filter(|r| r.mac.is_broadcast());
@@ -1464,6 +1748,80 @@ fn dhcp_lease_ends_without_renewal() {
     let requests = bench.run_with_server(Server::Answers { lease_secs: 1000 }, 5_000);
     assert_eq!(requests[0].kind(), MSG_TYPE_DISCOVER);
     assert_eq!(bench.interface.status().ipv4, Some(STATIC));
+}
+
+/// The DHCP message among the frames sent.
+fn dhcp_sent(at_ms: u64, sent: &[Vec<u8>]) -> Request {
+    sent.iter().find_map(|f| Request::read(at_ms, f)).unwrap()
+}
+
+#[test]
+fn dhcp_lease_counts_from_the_request() {
+    let mut bench = Bench::new(Ipv4Source::Dhcp);
+    let xid = dhcp_sent(0, &bench.poll()).message.xid;
+    bench.now_ms = 1_000;
+    let offer = server_message(xid, MSG_TYPE_OFFER, OUR_IP, 100);
+    let request = dhcp_sent(1_000, &bench.exchange(&dhcp_frame(&offer)));
+    assert_eq!(request.kind(), MSG_TYPE_REQUEST);
+    // The server's answer takes three seconds.
+    bench.now_ms = 4_000;
+    let ack = server_message(xid, MSG_TYPE_ACK, OUR_IP, 100);
+    bench.exchange(&dhcp_frame(&ack));
+    bench.now_ms = 100_999;
+    bench.poll();
+    assert_eq!(bench.interface.status().ipv4, Some(STATIC));
+    bench.now_ms = 101_000;
+    bench.poll();
+    assert_eq!(bench.interface.status().ipv4, None);
+}
+
+#[test]
+fn nothing_is_answered_from_an_address_whose_lease_has_ended() {
+    let mut bench = Bench::bound(1000);
+    // Queued while the lease ran, but the device had no room
+    bench.interface.device_mut().set_room(0);
+    assert!(bench.exchange(&ping_v4(PEER_IP, OUR_IP, b"x")).is_empty());
+    assert!(bench.exchange(&arp_request(OUR_IP)).is_empty());
+    // Received long ago, looked at after the end
+    let device = bench.interface.device_mut();
+    device.inject(&ping_v4(PEER_IP, OUR_IP, b"x"));
+    device.inject(&arp_request(OUR_IP));
+    device.set_room(100);
+    bench.now_ms += 2_000_000;
+    let sent = bench.poll();
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(bench.interface.status().ipv4, None);
+    assert_eq!(bench.event(), Some(NetEvent::Ipv4Lost));
+    assert_eq!(bench.event(), None, "said once");
+    // The queue is in order afterwards.
+    let ping = ping_v6(OUR_MAC, peer_v6(), our_v6(), b"x");
+    assert_eq!(bench.exchange(&ping).len(), 1);
+}
+
+#[test]
+fn waiting_renewal_is_used_after_a_long_gap() {
+    for (lease_secs, usable) in [(1000, true), (100, false)] {
+        let mut bench = Bench::bound(1000);
+        // The first message finds the server's link-layer address.
+        let requests = loop {
+            let requests = bench.run_with_server(Server::OffersOnly, 100);
+            if !requests.is_empty() {
+                break requests;
+            }
+        };
+        let xid = requests[0].message.xid;
+        let ack = server_message(xid, MSG_TYPE_ACK, OUR_IP, lease_secs);
+        let device = bench.interface.device_mut();
+        device.inject(&dhcp_frame(&ack));
+        device.inject(&ping_v4(PEER_IP, OUR_IP, b"x"));
+        // The old lease is over by then; the short new one is as well.
+        bench.now_ms += 700_000;
+        let sent = bench.poll();
+        let is_ping = |f: &&Vec<u8>| ether_type(f) == ETHERTYPE_IPV4 && f[23] == PROTOCOL_ICMP;
+        assert_eq!(sent.iter().filter(is_ping).count(), usize::from(usable));
+        let expected = usable.then_some(STATIC);
+        assert_eq!(bench.interface.status().ipv4, expected);
+    }
 }
 
 #[test]

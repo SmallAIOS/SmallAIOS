@@ -81,7 +81,7 @@ const NEIGHBOUR_BURST: u32 = 32;
 /// How long a learned link-layer address is used without being confirmed.
 const NEIGHBOUR_TTL_MS: u64 = 300_000;
 /// Pause between two questions for the same neighbour, and how long an answer
-/// to one is still expected.
+/// to one is expected at least (see [`Stack::forget_old_questions`]).
 const RESOLVE_PAUSE_MS: u64 = 1_000;
 const RESOLVE_VALID_MS: u64 = 3_000;
 /// Neighbours being asked for at the same time.
@@ -206,9 +206,15 @@ impl<D: NetworkDevice> Interface<D> {
         stack.set_link(self.device.link_status().is_some());
 
         let mut received = 0;
+        // Whether every frame that had arrived has been looked at.
+        let mut emptied = false;
         while stack.link_up && received < RX_BUDGET {
             match self.device.receive(&mut self.rx) {
-                Ok(0) | Err(NetError::NoData | NetError::DeviceNotReady) => break,
+                Ok(0) | Err(NetError::NoData) => {
+                    emptied = true;
+                    break;
+                }
+                Err(NetError::DeviceNotReady) => break,
                 Ok(len) => match self.rx.get(..len) {
                     Some(frame) => stack.input(frame, tcp),
                     None => stack.counters.drop_frame(DropReason::DeviceError),
@@ -218,20 +224,31 @@ impl<D: NetworkDevice> Interface<D> {
             received += 1;
         }
 
-        stack.run_timers();
+        if emptied {
+            stack.forget_old_questions();
+        }
+        stack.run_duplicate_check(emptied);
+        // After the received frames, so that a renewal among them counts. If
+        // the lease has ended, replies just queued are withdrawn.
+        stack.run_lease();
         tcp.poll(stack.now_ms, &mut StackSink { stack });
 
         while stack.link_up {
             let Some(frame) = stack.tx.front() else {
                 break;
             };
-            match self.device.send(frame) {
+            let sent = match self.device.send(frame) {
                 // No room in the device: the frame keeps its place.
                 Err(NetError::RingFull) => break,
-                Ok(()) => stack.counters.sent += 1,
-                Err(_) => stack.counters.send_errors += 1,
+                result => result.is_ok(),
+            };
+            if sent {
+                stack.counters.sent += 1;
+            } else {
+                stack.counters.send_errors += 1;
             }
             stack.tx.pop();
+            stack.probe_may_have_left(sent);
         }
         received
     }
@@ -367,11 +384,6 @@ impl Stack {
         }
     }
 
-    fn run_timers(&mut self) {
-        self.run_duplicate_check();
-        self.run_lease();
-    }
-
     /// Handle one received frame and count what became of it.
     fn input(&mut self, frame: &[u8], tcp: &mut dyn TcpService) {
         match self.accept(frame, tcp) {
@@ -453,13 +465,20 @@ impl Stack {
 
     /// Whether we asked for `target` a moment ago. Forgets the question.
     fn was_resolving(&mut self, target: IpAddr) -> bool {
-        let now = self.now_ms;
-        let question = self
-            .resolving
+        self.resolving
             .iter_mut()
             .find(|slot| slot.is_some_and(|r| r.target == target))
-            .and_then(Option::take);
-        question.is_some_and(|r| now.saturating_sub(r.asked_ms) <= RESOLVE_VALID_MS)
+            .and_then(Option::take)
+            .is_some()
+    }
+
+    /// Stop expecting answers to questions asked long ago. Called only when
+    /// all frames that had arrived have been read: between two polls that are
+    /// far apart an answer can wait longer than it is valid for.
+    fn forget_old_questions(&mut self) {
+        for slot in &mut self.resolving {
+            slot.take_if(|r| self.now_ms.saturating_sub(r.asked_ms) > RESOLVE_VALID_MS);
+        }
     }
 
     /// The next pseudo-random number (xorshift64). Not for keys.

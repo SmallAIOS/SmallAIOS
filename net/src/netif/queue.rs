@@ -34,6 +34,7 @@ impl Kind {
 }
 
 struct Buffer {
+    /// Zero for a frame that was withdrawn.
     len: usize,
     bytes: [u8; EthernetFrame::MAX_FRAME_LEN],
 }
@@ -95,13 +96,37 @@ impl TxQueue {
         Some(&mut buffer.bytes[EthernetFrame::HEADER_LEN..end])
     }
 
-    /// The frame to send next.
-    pub(super) fn front(&self) -> Option<&[u8]> {
+    /// The frame to send next. Steps over withdrawn ones.
+    pub(super) fn front(&mut self) -> Option<&[u8]> {
+        while self.waiting() > 0 && self.first().is_some_and(|b| b.len == 0) {
+            self.popped += 1;
+        }
         if self.waiting() == 0 {
             return None;
         }
+        self.first().map(|b| &b.bytes[..b.len])
+    }
+
+    fn first(&self) -> Option<&Buffer> {
         let index = (self.popped % TX_QUEUE_LEN as u64) as usize;
-        self.buffers.get(index).map(|b| &b.bytes[..b.len])
+        self.buffers.get(index)
+    }
+
+    /// Withdraw the waiting frames of this EtherType whose payload has `bytes`
+    /// at `offset`.
+    pub(super) fn withdraw(&mut self, ether_type: u16, offset: usize, bytes: &[u8]) {
+        let start = EthernetFrame::HEADER_LEN + offset;
+        for waiting in self.popped..self.pushed {
+            let index = (waiting % TX_QUEUE_LEN as u64) as usize;
+            let Some(buffer) = self.buffers.get_mut(index) else {
+                continue;
+            };
+            let same_type = buffer.bytes[12..14] == ether_type.to_be_bytes();
+            let field = buffer.bytes.get(start..start + bytes.len());
+            if same_type && field == Some(bytes) {
+                buffer.len = 0;
+            }
+        }
     }
 
     pub(super) fn pop(&mut self) {

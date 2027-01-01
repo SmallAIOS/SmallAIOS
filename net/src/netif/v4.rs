@@ -16,10 +16,14 @@ use crate::udp::UdpHeader;
 
 use super::queue::Kind;
 use super::tcp_port::{self, StackSink, TcpSegment, TcpService};
-use super::{is_station, DropReason, IpAddr, LinkDst, LinkInfo, Stack, NEIGHBOUR_TTL_MS};
+use super::{is_station, DropReason, IpAddr, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS};
 
 /// Length of an echo header: type, code, checksum, identifier, sequence.
 pub(super) const ECHO_HEADER_LEN: usize = 8;
+
+/// Where our address stands in an IPv4 header and in an ARP packet we send.
+const IPV4_SOURCE: usize = 12;
+const ARP_SENDER: usize = 14;
 
 /// An IPv4 address with its network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,14 +103,6 @@ impl V4 {
         }
     }
 
-    /// Change the address. What was learned belongs to the old network.
-    pub(super) fn set_config(&mut self, config: Option<Ipv4Config>) {
-        if config != self.config {
-            self.config = config;
-            self.arp = ArpTable::new();
-        }
-    }
-
     pub(super) fn neighbour(&self, ip: Ipv4Addr) -> Option<(MacAddress, u64)> {
         self.arp.entry(ip.as_bytes()).map(|e| (e.mac, e.timestamp))
     }
@@ -133,6 +129,25 @@ impl V4 {
 }
 
 impl Stack {
+    /// Change the address, and say so. What was learned belongs to the old
+    /// network, and what waits to be sent from the old address is withdrawn.
+    pub(super) fn set_ipv4(&mut self, config: Option<Ipv4Config>) {
+        if config == self.v4.config {
+            return;
+        }
+        if let Some(old) = self.v4.config {
+            let old = old.addr;
+            self.tx
+                .withdraw(ETHERTYPE_IPV4, IPV4_SOURCE, old.as_bytes());
+            self.tx.withdraw(ETHERTYPE_ARP, ARP_SENDER, old.as_bytes());
+        }
+        self.events.push(match config {
+            Some(_) => NetEvent::Ipv4Ready,
+            None => NetEvent::Ipv4Lost,
+        });
+        self.v4 = V4::new(config);
+    }
+
     pub(super) fn input_arp(&mut self, link: LinkInfo, payload: &[u8]) -> Result<(), DropReason> {
         if link.dst == LinkDst::Multicast {
             return Err(DropReason::NotForUs);

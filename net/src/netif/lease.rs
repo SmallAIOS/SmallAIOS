@@ -140,8 +140,7 @@ impl Stack {
             driver.tries = 0;
         }
         if driver.client.current_state() == DhcpState::Expired {
-            self.v4.set_config(None);
-            self.events.push(NetEvent::Ipv4Lost);
+            self.set_ipv4(None);
             driver.next_ms = self.now_ms + EXPIRED_PAUSE_MS;
         }
     }
@@ -275,11 +274,7 @@ impl Stack {
                 driver.clock_ms = driver.asked_ms;
                 driver.next_ms = u64::MAX;
                 driver.restart_pause_ms = FIRST_PAUSE_MS;
-                let config = Some(config_of(&lease));
-                if config != self.v4.config {
-                    self.v4.set_config(config);
-                    self.events.push(NetEvent::Ipv4Ready);
-                }
+                self.set_ipv4(Some(config_of(&lease)));
                 Ok(())
             }
             Some(MSG_TYPE_NAK) => {
@@ -289,10 +284,7 @@ impl Stack {
                 }
                 driver.plan_restart(self.now_ms);
                 self.events.push(NetEvent::DhcpRefused);
-                if self.v4.config.is_some() {
-                    self.v4.set_config(None);
-                    self.events.push(NetEvent::Ipv4Lost);
-                }
+                self.set_ipv4(None);
                 Ok(())
             }
             _ => Err(DropReason::BadHeader),

@@ -250,6 +250,7 @@ Order of service, each a milestone the owner can see from another machine:
 **Addresses:**
 
 - IPv6 link-local, derived from the MAC, always on. It needs no set-up and no server, so it is how M1 is first reached. The board also answers echo requests sent to the all-nodes group, so the other machine finds it with `ping -6 ff02::1%<its interface>` without anyone reading an address off the screen.
+- The duplicate check of that address asks twice and waits a second after each question has gone to the device. It ends only in a poll that has read every waiting frame, so an objection cannot be overlooked; the price is that a link which fills the receive budget in every poll delays the address. The check is repeated each time the link comes up, since the cable may then end in another network. An address already in use stays in use during the repetition (RFC 4862 would pause it), so that connections survive a short loss of the link; it is given up if a neighbour objects.
 - IPv4: DHCP when a file on the USB stick says so or when there is no file; a static address when the file gives one. The file (`smallaios-net.txt`, a few `key=value` lines) is read through UEFI before the handover, like the model files. Addresses never live in the repository or in a build. Logs show addresses shortened; the line `show-addresses=yes` in the file prints them in full for that boot.
 - The DHCP client state machine exists; its messages are sent as hand-built UDP frames by the interface layer. General UDP sockets are not part of this change.
 

@@ -20,8 +20,8 @@ use super::tcp_port::{self, StackSink, TcpSegment, TcpService};
 use super::v4::ECHO_HEADER_LEN;
 use super::{is_station, DropReason, IpAddr, LinkDst, LinkInfo, NetEvent, Stack, NEIGHBOUR_TTL_MS};
 
-/// Questions sent in the duplicate check, and the wait after each (RFC 4862
-/// asks for at least one, with one second).
+/// Questions sent in the duplicate check, and the wait after each has gone to
+/// the device (RFC 4862 asks for at least one, with one second).
 const PROBES: u8 = 2;
 const PROBE_WAIT_MS: u64 = 1_000;
 
@@ -29,30 +29,46 @@ const PROBE_WAIT_MS: u64 = 1_000;
 /// still has it was sent on this link (RFC 4861 section 3.1).
 const ON_LINK_HOP_LIMIT: u8 = 255;
 
+/// Where our address stands in an IPv6 header we send.
+const IPV6_SOURCE: usize = 8;
+
 /// State of our link-local address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6State {
-    /// The link has not been up yet, or went down during the check.
+    /// The link has not been up yet, or went down during the first check.
     Waiting,
-    /// Asking whether a neighbour uses the address. Not used yet.
+    /// Asking for the first time whether a neighbour uses the address. Not
+    /// used yet.
     Checking,
-    /// In use.
+    /// In use. Checked again each time the link comes up.
     Ready,
     /// A neighbour uses it. Not used until the next start.
     InUse,
 }
 
+/// The duplicate check. It is made each time the link comes up, since the
+/// cable may then end in another network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
+    /// For the link.
     Waiting,
     Checking {
+        /// Questions still to be asked.
         left: u8,
-        /// End of the wait after the last probe, and that probe's queue mark.
-        next_ms: u64,
-        mark: u64,
+        probe: Probe,
     },
-    Ready,
+    Done,
+    /// A neighbour has the address.
     InUse,
+}
+
+/// Where the current question of the duplicate check is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Not in our queue; the next one is due at this time.
+    Due(u64),
+    /// In our queue, with this mark.
+    Queued(u64),
 }
 
 pub(super) struct V6 {
@@ -60,6 +76,8 @@ pub(super) struct V6 {
     /// Group that solicitations for our address are sent to.
     solicited: Ipv6Addr,
     check: Check,
+    /// The address has passed a check, and no neighbour has claimed it since.
+    usable: bool,
     neighbours: NeighborTable,
 }
 
@@ -70,22 +88,23 @@ impl V6 {
             addr,
             solicited: Ipv6Addr::solicited_node_multicast(&addr),
             check: Check::Waiting,
+            usable: false,
             neighbours: NeighborTable::new(),
         }
     }
 
     pub(super) fn state(&self) -> Ipv6State {
         match self.check {
-            Check::Waiting => Ipv6State::Waiting,
-            Check::Checking { .. } => Ipv6State::Checking,
-            Check::Ready => Ipv6State::Ready,
+            _ if self.usable => Ipv6State::Ready,
             Check::InUse => Ipv6State::InUse,
+            Check::Checking { .. } => Ipv6State::Checking,
+            Check::Waiting | Check::Done => Ipv6State::Waiting,
         }
     }
 
     /// Our address, once it may be used.
     pub(super) fn ready_addr(&self) -> Option<Ipv6Addr> {
-        (self.check == Check::Ready).then_some(self.addr)
+        self.usable.then_some(self.addr)
     }
 
     /// Whether `mac` belongs to a multicast group we are in.
@@ -122,38 +141,44 @@ fn group_mac(group: &Ipv6Addr) -> MacAddress {
 }
 
 impl Stack {
-    /// The link went up or down. An address in use stays in use; a check that
-    /// was cut short starts again, since its questions may have been lost.
+    /// The link went up or down. With the link the check starts from the
+    /// beginning. An address in use stays in use meanwhile: after a short loss
+    /// of the link connections go on.
     pub(super) fn link_changed_v6(&mut self) {
-        if let Check::Waiting | Check::Checking { .. } = self.v6.check {
-            self.v6.check = if self.link_up {
-                Check::Checking {
-                    left: PROBES,
-                    next_ms: self.now_ms,
-                    mark: 0,
-                }
-            } else {
-                Check::Waiting
-            };
+        if self.v6.check == Check::InUse {
+            return;
         }
+        self.v6.check = if self.link_up {
+            Check::Checking {
+                left: PROBES,
+                probe: Probe::Due(self.now_ms),
+            }
+        } else {
+            Check::Waiting
+        };
     }
 
-    pub(super) fn run_duplicate_check(&mut self) {
+    /// Ask the next question of the duplicate check, or end it. `emptied` says
+    /// that no received frame is waiting; one that is could be the objection.
+    pub(super) fn run_duplicate_check(&mut self, emptied: bool) {
         let Check::Checking {
             left,
-            next_ms,
-            mark,
+            probe: Probe::Due(due_ms),
         } = self.v6.check
         else {
             return;
         };
-        // A question still in our own queue has not been asked.
-        if self.now_ms < next_ms || !self.tx.has_left(mark) {
+        if self.now_ms < due_ms {
             return;
         }
         if left == 0 {
-            self.v6.check = Check::Ready;
-            self.events.push(NetEvent::Ipv6Ready);
+            if emptied {
+                self.v6.check = Check::Done;
+                if !self.v6.usable {
+                    self.v6.usable = true;
+                    self.events.push(NetEvent::Ipv6Ready);
+                }
+            }
             return;
         }
         let (target, group) = (self.v6.addr, self.v6.solicited);
@@ -162,10 +187,27 @@ impl Stack {
             .and_then(|m| self.send_discovery(group_mac(&group), Ipv6Addr::UNSPECIFIED, group, &m));
         if sent.is_some() {
             self.v6.check = Check::Checking {
-                left: left - 1,
-                next_ms: self.now_ms + PROBE_WAIT_MS,
-                mark: self.tx.mark(),
+                left,
+                probe: Probe::Queued(self.tx.mark()),
             };
+        }
+    }
+
+    /// A frame has left our queue. If it was the question of the duplicate
+    /// check, the wait for objections starts now. A question the device did
+    /// not take has not been asked and is repeated after the same wait.
+    pub(super) fn probe_may_have_left(&mut self, sent: bool) {
+        if let Check::Checking {
+            left,
+            probe: Probe::Queued(mark),
+        } = self.v6.check
+        {
+            if self.tx.has_left(mark) {
+                self.v6.check = Check::Checking {
+                    left: left - u8::from(sent),
+                    probe: Probe::Due(self.now_ms + PROBE_WAIT_MS),
+                };
+            }
         }
     }
 
@@ -291,7 +333,10 @@ impl Stack {
         }
         let question = ndp::parse_neighbor_solicitation(message)?;
         let asks_for_itself = header.src_addr.is_unspecified();
-        if asks_for_itself && (!header.dst_addr.is_multicast() || question.link_layer.is_some()) {
+        // RFC 4861 section 7.1.1
+        if asks_for_itself
+            && (header.dst_addr != self.v6.solicited || question.link_layer.is_some())
+        {
             return Err(DropReason::BadHeader);
         }
         if question.target != self.v6.addr {
@@ -301,14 +346,13 @@ impl Stack {
         if link.src == self.mac || header.src_addr == self.v6.addr {
             return Err(DropReason::BadSource);
         }
-        match self.v6.check {
-            Check::Checking { .. } if asks_for_itself => {
+        if !self.v6.usable {
+            if let (Check::Checking { .. }, true) = (self.v6.check, asks_for_itself) {
                 // Both are checking the same address; neither may have it.
                 self.address_in_use();
                 return Err(DropReason::AddressConflict);
             }
-            Check::Ready => {}
-            _ => return Err(DropReason::AddressNotReady),
+            return Err(DropReason::AddressNotReady);
         }
         if !self.neighbour_limit.allow(self.now_ms) {
             return Err(DropReason::RateLimited);
@@ -345,8 +389,11 @@ impl Stack {
             return Err(DropReason::BadHeader);
         }
         if answer.target == self.v6.addr {
-            // Also when it comes from our own MAC address: we advertise
-            // nothing during the check, so then two stations share it.
+            // Our own advertisement, sent back to us. Before the address is
+            // usable we send none, so then another station has our MAC address.
+            if self.v6.usable && link.src == self.mac {
+                return Err(DropReason::BadSource);
+            }
             if let Check::Checking { .. } = self.v6.check {
                 self.address_in_use();
             }
@@ -368,6 +415,10 @@ impl Stack {
 
     fn address_in_use(&mut self) {
         self.v6.check = Check::InUse;
+        self.v6.usable = false;
+        let ours = self.v6.addr;
+        self.tx
+            .withdraw(ETHERTYPE_IPV6, IPV6_SOURCE, ours.as_bytes());
         self.events.push(NetEvent::Ipv6InUse);
     }
 
