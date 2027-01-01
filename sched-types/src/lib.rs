@@ -197,3 +197,7 @@ mod tests {
         assert_ne!(BudgetResult::Ok, BudgetResult::Warning);
     }
 }
+
+// Trial: this line is formatted wrongly on purpose, so that Format Check fails.
+#[allow(dead_code)]
+const   TRIAL:u8=0;
