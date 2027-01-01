@@ -113,6 +113,25 @@ What the BPMP's answer does not cover: the two resets, which it cannot be asked 
 
 A read that simply never returns cannot be caught. That is why each first access prints a `>>` line beforehand, as elsewhere in the board code, so a hang names its cause, and why the visit is attended.
 
+**As built (tasks 2.1 to 2.7).**
+
+- The reader, the decisions and the numbers are in `kernel/src/tegra234/pcie.rs` behind the kernel feature `orin-pcie`, so that they are tested on a PC. `pcie-probe` switches it on; `orin-net` is to do the same. Register access is in `arch/aarch64/src/pcie_probe.rs`, the questions to UEFI in `pcie_firmware.rs`, the marked read in `marked_read.rs`.
+- The marked read does not change the kernel's fault handler. For one load, with all interrupts masked, the CPU uses a small vector table of its own, before the handover at UEFI's exception level as well. So any other fault ends as it always did. Right after the load it looks at the abort flag and, if one is pending, takes it there.
+- `ISR_EL1` bit A is confirmed in QEMU with a virtual abort at EL1 (`HCR_EL2.VSE`): the flag shows, the abort is taken, and the boot goes on. A physical abort of the Orin's bus has not been tried.
+- Tighter than step 4 above: if UEFI did not list the chip, or if the device tree does not give this kernel's addresses, clock, power domain and window, no register is read after the handover either, whatever the power controller says. The questions to it are still asked.
+- Between the control block and configuration space the probe also checks that the control block still points to ECAM. Without that, nobody knows what would answer there.
+- The first read without an answer is the last one of the whole boot.
+- The memory pattern is 16 MiB that UEFI gave to the probe, written right after the handover and compared ten or more seconds later from memory, not from the cache.
+
+**What the gate cannot catch:**
+
+- A load that never ends. The `>>` line names it, and someone has to cut the power.
+- An error that the firmware at EL3 takes for itself. Trusted Firmware-A v2.10 does so on the chip before this one (`HANDLE_EA_EL3_FIRST_NS` in `plat/nvidia/tegra/soc/t194/platform_t194.mk`); for the Orin's this is not known.
+- A port held in reset with power and clock on. The resets cannot be asked about, and the power controller's answers say what was last asked for, not what is measured.
+- Before the handover the only gate is that UEFI lists the chip. The power controller is not asked then, because UEFI's service for it has no time limit.
+- The SMMU's register has no clock or power question of its own, only the mapping check. It is read last before the handover.
+- A device that writes to memory outside the pattern. UEFI's old network buffers are elsewhere, so "intact" is no proof; "DAMAGED" is one.
+
 *Alternative:* skip the probe and write the bring-up code straight away. Rejected: it is the large branch, and the probe may show a cheaper one.
 
 ### D2. Three ways to a live port; the probe picks
