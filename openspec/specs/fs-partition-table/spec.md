@@ -1,7 +1,11 @@
 # fs-partition-table Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines the GPT partition table reader and the fixed five-partition disk
+layout of SmallAIOS: EFI system, two model slots, data and boot
+configuration. The reader is in the `fs` crate.
+
 ## Requirements
 ### Requirement: GPT partition table parser
 The `fs` crate SHALL parse the GUID Partition Table (GPT) per UEFI Specification 2.10 §5.3. Reads SHALL validate: protective-MBR signature, primary GPT header CRC32, partition entry array CRC32, header revision, and entry count bounds. The parser SHALL also read the secondary GPT (at the end of the device) and SHALL prefer it if the primary header is corrupt. v1 SHALL NOT support legacy MBR-only disks.

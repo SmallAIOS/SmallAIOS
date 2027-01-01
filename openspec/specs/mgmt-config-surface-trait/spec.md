@@ -1,7 +1,10 @@
 # mgmt-config-surface-trait Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines the `ConfigSurface` interface that every management surface
+implements, and the rule that each configuration option can be reached from
+every surface unless it is declared as an exception.
+
 ## Requirements
 ### Requirement: ConfigSurface trait shape
 The `mgmt` crate SHALL define a `ConfigSurface` trait with the operations:

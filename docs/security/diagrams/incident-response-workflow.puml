@@ -1,14 +1,17 @@
 @startuml SmallAIOS Incident Response Workflow
 ' Incident Response Workflow per NIST SP 800-61
 ' SPDX-License-Identifier: Apache-2.0
+'
+' The steps in the Automated lane exist as code in security/src/incident/ and
+' security/src/monitoring/. No program calls that code yet.
 
 skinparam backgroundColor white
 
-title Incident Response Workflow (NIST SP 800-61)
+title Incident Response Workflow (NIST SP 800-61)\nyellow steps: library only, not connected to a running program
 
-|Automated|
+|Automated (planned)|
 start
-:Event detected;
+#LightYellow:Event detected;
 note right
   Sources:
   - Monitoring thresholds
@@ -17,17 +20,17 @@ note right
   - External report
 end note
 
-:Classify severity;
+#LightYellow:Classify severity;
 if (Severity?) then (Critical/High)
-  :Publish incident event\n(smallaios/v1/incidents);
-  :Execute automated containment;
+  #LightYellow:Publish incident event\n(smallaios/v1/incidents);
+  #LightYellow:Execute automated containment;
   note right
     - Capability revocation
     - Task termination
     - Connection reset
     - Inference rejection
   end note
-  :Preserve evidence;
+  #LightYellow:Preserve evidence;
   note right
     - Export audit log batches
     - Capture task snapshots
@@ -35,8 +38,8 @@ if (Severity?) then (Critical/High)
     - Export capability registry
   end note
 else (Medium/Low)
-  :Log incident event;
-  :Adjust monitoring thresholds;
+  #LightYellow:Log incident event;
+  #LightYellow:Adjust monitoring thresholds;
 endif
 
 |Human|
@@ -45,10 +48,10 @@ if (Severity?) then (Critical)
   :Activate full response team;
   :Isolate affected system;
   :Invoke emergency CCB;
-else (High)
+elseif (Severity?) then (High)
   :Security Lead + CCB member;
   :Increase monitoring;
-else (Medium)
+elseif (Severity?) then (Medium)
   :Security Lead review;
   :Schedule CCB discussion;
 else (Low)

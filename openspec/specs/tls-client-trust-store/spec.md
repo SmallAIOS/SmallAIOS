@@ -1,7 +1,9 @@
 # tls-client-trust-store Specification
 
 ## Purpose
-TBD - created by archiving change tls-tcp-client-v1. Update Purpose after archive.
+Defines how the operator supplies the root certificates that the TLS client of
+the audit exporter trusts, and how a single root can be pinned.
+
 ## Requirements
 ### Requirement: Operator-controlled trust store path
 
@@ -17,13 +19,19 @@ The trust store path SHALL be configured via the `tls.trust_store_path` key in `
 
 ### Requirement: PEM bundle loader
 
-The trust-store loader SHALL parse a PEM-encoded file containing zero or more `-----BEGIN CERTIFICATE-----` / `-----END CERTIFICATE-----` blocks. Each block SHALL be base64-decoded into a DER cert which SHALL then pass the X.509v3 parser used by chain verification. The loader SHALL refuse a bundle file that contains:
+The trust-store loader SHALL parse a PEM-encoded file containing zero or more `-----BEGIN CERTIFICATE-----` / `-----END CERTIFICATE-----` blocks. Each block SHALL be base64-decoded into a DER cert which SHALL then pass the X.509v3 parser used by chain verification. The loader SHALL accept a bundle file containing one or more valid CA certs.
+
+#### Scenario: Bundle with two valid CAs accepted
+- **WHEN** the PEM file contains two distinct CA certs with different Subjects
+- **THEN** the loader SHALL accept both
+
+### Requirement: PEM bundles the loader refuses
+
+The trust-store loader SHALL refuse a bundle file that contains:
 
 - Zero certificate blocks (an empty bundle never anchors any chain).
 - A certificate whose `BasicConstraints.CA` is `false` (only CA certs may anchor).
 - Two distinct certificates with the same `Subject` (ambiguous trust anchor).
-
-The loader SHALL accept a bundle file containing one or more valid CA certs.
 
 #### Scenario: Empty bundle rejected
 - **WHEN** the PEM file contains no CERTIFICATE blocks
@@ -33,10 +41,6 @@ The loader SHALL accept a bundle file containing one or more valid CA certs.
 #### Scenario: Non-CA cert in bundle rejected
 - **WHEN** a PEM block decodes to a cert with `BasicConstraints.CA = false`
 - **THEN** the loader SHALL return an error
-
-#### Scenario: Bundle with two valid CAs accepted
-- **WHEN** the PEM file contains two distinct CA certs with different Subjects
-- **THEN** the loader SHALL accept both
 
 ### Requirement: Optional per-CA fingerprint pinning
 

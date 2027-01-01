@@ -1,7 +1,12 @@
 # documentation Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+
+Defines the project documentation as engineering evidence: requirements with
+links to design, code and tests, architecture diagrams, API documentation,
+DO-178C documents and a guide for triaging code quality findings. Several of
+these artifacts do not exist yet.
+
 ## Requirements
 ### Requirement: Sphinx-needs Requirements Engineering
 The project SHALL use Sphinx-needs for requirements engineering with defined need types: REQ, SPEC, IMPL, TEST, and VERIFY.

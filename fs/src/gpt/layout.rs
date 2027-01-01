@@ -22,7 +22,7 @@ use super::{GptError, Guid, PartitionEntry};
 
 /// EFI System Partition type GUID (UEFI 2.10 §5.3.3 / canonical).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — UEFI ESP type GUID per UEFI 2.10, public constant
+// UEFI ESP type GUID per UEFI 2.10, public constant
 pub const ESP_TYPE_GUID: Guid = Guid([
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ]);
@@ -31,7 +31,7 @@ pub const ESP_TYPE_GUID: Guid = Guid([
 ///
 /// Canonical text: `A3F7C2E0-FACE-4FFF-AAAA-000000000001`.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — SmallAIOS-registered type GUID, public constant per docs/architecture.md
+// SmallAIOS-registered type GUID, public constant per docs/architecture.md
 pub const SQUASHFS_SLOT_A_TYPE_GUID: Guid = Guid([
     0xE0, 0xC2, 0xF7, 0xA3, 0xCE, 0xFA, 0xFF, 0x4F, 0xAA, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ]);
@@ -40,7 +40,7 @@ pub const SQUASHFS_SLOT_A_TYPE_GUID: Guid = Guid([
 ///
 /// Canonical text: `A3F7C2E0-FACE-4FFF-AAAA-000000000002`.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — SmallAIOS-registered type GUID, public constant per docs/architecture.md
+// SmallAIOS-registered type GUID, public constant per docs/architecture.md
 pub const SQUASHFS_SLOT_B_TYPE_GUID: Guid = Guid([
     0xE0, 0xC2, 0xF7, 0xA3, 0xCE, 0xFA, 0xFF, 0x4F, 0xAA, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
 ]);
@@ -48,7 +48,7 @@ pub const SQUASHFS_SLOT_B_TYPE_GUID: Guid = Guid([
 /// Linux F2FS partition type GUID (canonical text:
 /// `8DA63339-0007-60C0-C436-083AC8230908`).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — Linux F2FS type GUID per util-linux registry, public constant
+// Linux F2FS type GUID per util-linux registry, public constant
 pub const F2FS_TYPE_GUID: Guid = Guid([
     0x39, 0x33, 0xA6, 0x8D, 0x07, 0x00, 0xC0, 0x60, 0xC4, 0x36, 0x08, 0x3A, 0xC8, 0x23, 0x09, 0x08,
 ]);
@@ -57,7 +57,7 @@ pub const F2FS_TYPE_GUID: Guid = Guid([
 ///
 /// Canonical text: `A3F7C2E0-FACE-4FFF-BBBB-000000000000`.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — SmallAIOS-registered type GUID, public constant per docs/architecture.md
+// SmallAIOS-registered type GUID, public constant per docs/architecture.md
 pub const BOOT_CONFIG_TYPE_GUID: Guid = Guid([
     0xE0, 0xC2, 0xF7, 0xA3, 0xCE, 0xFA, 0xFF, 0x4F, 0xBB, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ]);

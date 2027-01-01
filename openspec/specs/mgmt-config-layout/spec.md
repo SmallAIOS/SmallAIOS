@@ -1,7 +1,10 @@
 # mgmt-config-layout Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines where persistent configuration and state live under `/data/`, which
+mode and owner each file has, and how missing or corrupt files are handled.
+The `mgmt` crate implements the layout and mode checks against a test backend;
+no boot code creates the directory tree yet.
 
 ## Requirements
 
@@ -33,7 +36,7 @@ The hybrid layout SHALL be preferred over a monolithic file because it: (a) give
 - **THEN** `/data/system.toml`, `/data/auth/shadow`, `/data/mgmt/zenoh.toml`, and `/data/mgmt/policy.toml` SHALL exist with conservative defaults
 
 ### Requirement: Per-file permission declaration
-Each declared file SHALL have a per-file permission declared in the schema. The loader SHALL refuse to read a file whose mode is laxer than declared.
+Each declared file SHALL have a per-file permission declared in the schema.
 
 | File | Mode | Owner |
 |------|:----:|:-----:|
@@ -44,6 +47,13 @@ Each declared file SHALL have a per-file permission declared in the schema. The 
 | `/data/network/*.toml` | 0644 | kernel |
 | `/data/update/policy.toml` | 0640 | kernel |
 | `/data/automotive/uds.toml` | 0640 | kernel |
+
+#### Scenario: Declared mode and owner of the shadow file
+- **WHEN** the schema is asked for `/data/auth/shadow`
+- **THEN** the declared mode SHALL be 0600 and the declared owner SHALL be kernel
+
+### Requirement: Loader refuses laxer modes
+The loader SHALL refuse to read a file whose mode is laxer than declared.
 
 #### Scenario: Stricter-than-declared mode accepted
 - **WHEN** `/data/mgmt/zenoh.toml` exists with mode 0600 (declared 0640)
@@ -187,7 +197,13 @@ The per-file permission declaration table SHALL include entries for the audit-ex
 | `/data/audit_export/last_state.bin` | 0600 | kernel |
 | `/data/audit_export/last_state.bin.tmp` | 0600 | kernel |
 
-The loader SHALL refuse to read any of these files whose mode is laxer than declared, identically to the existing per-file permission enforcement rule.
+#### Scenario: Declared mode and owner of the token file
+- **WHEN** the permission table is asked for `/data/audit_export/immudb.token`
+- **THEN** the declared mode SHALL be 0600 and the declared owner SHALL be kernel
+
+### Requirement: Loader refuses laxer modes on audit-export files
+
+The loader SHALL refuse to read any audit-export file in the per-file permission table whose mode is laxer than declared, identically to the existing per-file permission enforcement rule.
 
 #### Scenario: Token mode 0644 rejected
 - **WHEN** `/data/audit_export/immudb.token` exists with mode 0644 (declared 0600)

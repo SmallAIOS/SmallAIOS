@@ -8,7 +8,7 @@ Verify-only RSASSA-PSS (rsa_pss_rsae_sha256/384/512) signature verification prim
 
 ### Requirement: RSA-PSS Verify Module Is a Verify-Only Layer-0 Primitive
 
-The `security` crate SHALL provide a `security::crypto::rsa_pss` module implementing RSASSA-PSS signature **verification** matching the TLS 1.3 `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, and `rsa_pss_rsae_sha512` signature schemes. The module SHALL be `#![no_std]`, SHALL live at Layer 0 (`security/src/crypto/big_int.rs` for big-integer arithmetic, `security/src/crypto/mgf1.rs` for mask generation, `security/src/crypto/rsa_pss.rs` for EMSA-PSS-VERIFY plus the verify entry point), and SHALL be verify-only in v1: no key generation, no signing, no RSA-OAEP encryption, and no RSA-PKCS#1 v1.5 support in either direction. Hashing SHALL come from the existing `security/crypto/sha2` FIPS 180-4 family; the change SHALL add no new external production dependencies.
+The `security` crate SHALL provide a `security::crypto::rsa_pss` module implementing RSASSA-PSS signature **verification** matching the TLS 1.3 `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, and `rsa_pss_rsae_sha512` signature schemes. The module SHALL be verify-only in v1: no key generation and no signing.
 
 #### Scenario: Public API is verify-only
 
@@ -18,11 +18,19 @@ The `security` crate SHALL provide a `security::crypto::rsa_pss` module implemen
 - **AND** no key-generation function SHALL be exposed
 - **AND** no RSA-OAEP encryption or decryption function SHALL be exposed
 
+### Requirement: RSA-OAEP and RSA-PKCS#1 v1.5 Are Not Supported
+
+The `security::crypto::rsa_pss` module SHALL have no RSA-OAEP encryption, and no RSA-PKCS#1 v1.5 support in either direction, in v1.
+
 #### Scenario: RSA-PKCS#1 v1.5 is refused entirely
 
 - **WHEN** a reviewer searches the `security` crate for PKCS#1 v1.5 signature support
 - **THEN** no EMSA-PKCS1-v1_5 encoding, signing, or verification path SHALL exist
 - **AND** RSASSA-PSS verification SHALL be the only RSA signature scheme implemented
+
+### Requirement: RSA-PSS Module Placement and Dependencies
+
+The `security::crypto::rsa_pss` module SHALL be `#![no_std]` and SHALL live at Layer 0 (`security/src/crypto/big_int.rs` for big-integer arithmetic, `security/src/crypto/mgf1.rs` for mask generation, `security/src/crypto/rsa_pss.rs` for EMSA-PSS-VERIFY plus the verify entry point). Hashing SHALL come from the existing `security/crypto/sha2` FIPS 180-4 family; the RSA-PSS verify implementation SHALL add no new external production dependencies.
 
 #### Scenario: Pure-software implementation with no new external dependencies
 

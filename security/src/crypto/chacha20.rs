@@ -29,7 +29,7 @@ pub const NONCE_LEN: usize = 12;
 pub const BLOCK_LEN: usize = 64;
 
 /// RFC 8439 § 2.3 "expand 32-byte k" constants.
-// lgtm[rust/hard-coded-cryptographic-value] — RFC 8439 sigma, public constant.
+// RFC 8439 sigma, public constant.
 const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
 #[inline(always)]

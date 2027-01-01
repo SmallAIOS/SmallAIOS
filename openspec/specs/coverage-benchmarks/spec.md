@@ -1,7 +1,11 @@
 # coverage-benchmarks Specification
 
 ## Purpose
-TBD - created by archiving change test-coverage-v1. Update Purpose after archive.
+
+Defines the Criterion benchmarks in the `bench` crate for ONNX operators,
+cryptography, networking and memory allocation, and how results are compared
+against a baseline to find performance regressions.
+
 ## Requirements
 ### Requirement: ONNX Operator Benchmarks
 The bench crate SHALL include benchmarks for all implemented ONNX operators measuring throughput.

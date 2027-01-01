@@ -2,7 +2,12 @@
 
 ## Purpose
 
-Clean-room cryptography policy: no C/C++ crypto libraries (cargo-deny enforced), every shipped primitive validated by official-corpus replay, with documented FIPS revisit triggers. See docs/crypto-validation.md.
+Defines the clean-room cryptography policy: no C or C++ crypto libraries,
+enforced by `cargo-deny`, a replay of an official test corpus for every
+primitive, and the conditions for reconsidering FIPS validation. The replay is
+not yet complete: SHAKE256, ML-KEM-768 and ML-DSA-65 have only self-consistency
+tests, and the RSA-PSS cases were generated with LibreSSL. See
+`docs/crypto-validation.md`.
 
 ## Requirements
 

@@ -1232,7 +1232,7 @@ mod tests {
             Value::String(s) => {
                 assert_eq!(s, "/data/mgmt/keys/overlay-pubkey.pub");
             }
-            other => panic!("unexpected value: {:?}", other),
+            other => panic!("expected string, got {}", other.type_tag()),
         }
     }
 

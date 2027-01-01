@@ -3,48 +3,43 @@ Audit and Accountability (AU)
 
 .. nist_control:: AU-2
    :title: Event Logging
-   :status: implemented
-   :implements: security/src/audit.rs, kernel/src/boot_integrity.rs
+   :status: partial
+   :implements: mgmt/src/audit/, container/src/audit_export_runtime/
 
-   Security-relevant events are logged through the audit subsystem:
-
-   - Capability grant/revoke operations
-   - Authentication attempts (TLS handshake success/failure)
-   - Boot integrity measurements (when verified-boot is enabled)
-   - IPC security label violations (when formal-gate is enabled)
+   With the container feature ``audit-export``, container start and stop, HTTP
+   requests and management console sessions are logged. The default build writes no
+   audit log. The wider event taxonomy in ``security/src/audit/`` is library only.
 
 .. nist_control:: AU-3
    :title: Content of Audit Records
-   :status: implemented
-   :implements: security/src/audit.rs
+   :status: partial
+   :implements: mgmt/src/audit/record.rs
 
-   Audit records include: event type, timestamp (monotonic clock), source
-   component, outcome (success/failure), and relevant identifiers (capability
-   ID, connection ID, etc.).
+   The records of the feature ``audit-export`` contain the action, the time, the
+   outcome and the hash of the record before. The format with task and capability
+   IDs is library only.
 
 .. nist_control:: AU-9
    :title: Protection of Audit Information
    :status: partial
-   :implements: security/src/audit.rs
+   :implements: mgmt/src/audit/chain.rs, audit-export/src/immudb/
 
-   Audit log is stored in kernel memory and protected by capability-based
-   access control. External log forwarding (syslog, remote collection) is
-   planned but not yet implemented.
+   With the feature ``audit-export``, records form a SHA-3-256 hash chain and are
+   copied to an immudb server with verified writes over TLS 1.3. ML-DSA-65
+   signatures on audit records are library only.
 
 .. nist_control:: AU-12
    :title: Audit Record Generation
-   :status: implemented
-   :implements: security/src/audit.rs, security/src/monitoring/
+   :status: partial
+   :implements: mgmt/src/audit/ring.rs, container/src/audit_export_runtime/
 
-   Audit records are generated at the point of security decision (syscall
-   boundary, capability check, TLS validation). The monitoring subsystem
-   tracks latency statistics for anomaly detection.
+   With the feature ``audit-export``, the HTTP server and the management console
+   create records. Syscalls and capability checks do not.
 
 .. nist_control:: AU-14
    :title: Session Audit
-   :status: implemented
-   :implements: net/src/quic/, security/src/audit.rs
+   :status: partial
+   :implements: container/src/audit_export_runtime/
 
-   QUIC connection lifecycle events (handshake, migration, close) are
-   auditable. Each connection is assigned a unique identifier for
-   correlation.
+   Only sessions of the local management console are audited, with the feature
+   ``audit-export``. The QUIC code is not used by any program.

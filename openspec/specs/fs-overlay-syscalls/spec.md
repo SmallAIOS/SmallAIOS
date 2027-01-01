@@ -1,7 +1,12 @@
 # fs-overlay-syscalls Specification
 
 ## Purpose
-TBD - created by archiving change embedded-overlay-v1. Update Purpose after archive.
+
+Defines the system calls that add and remove models at run time and the
+check for conflicts between the two model layers at boot. The logic exists
+in the `fs` and `kernel` crates, but both system calls still return
+`-ENOSYS` from the dispatcher.
+
 ## Requirements
 ### Requirement: model_add syscall
 The kernel SHALL expose a new `model_add` syscall (`ONNX_MODEL_ADD = 0x36`, in the existing ONNX category) callable by `Role::Operator` and `Role::Root`. Signature:

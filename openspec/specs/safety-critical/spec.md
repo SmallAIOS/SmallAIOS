@@ -1,7 +1,11 @@
 # safety-critical Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+Defines the coding, coverage, traceability and hazard-analysis rules for
+safety-critical code, with DO-178C Design Assurance Level A as the target.
+These are goals for certification: the evidence they ask for, such as MC/DC
+coverage and a hazard analysis, does not exist yet.
+
 ## Requirements
 ### Requirement: MISRA-Rust Coding Standards
 All safety-critical code SHALL comply with MISRA-Rust coding standards adapted from MISRA-C:2023 for the Rust language.

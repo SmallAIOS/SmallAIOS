@@ -1,7 +1,11 @@
 # kernel-security Specification
 
 ## Purpose
-TBD - created by archiving change spec-exec-mitigations-v1. Update Purpose after archive.
+Defines the protections against speculative-execution attacks at the kernel's
+trust boundaries for x86-64, AArch64 and RISC-V, and the audit matrix in
+`docs/spec-exec-audit.md` that records them. Some of them, such as AArch64
+branch target identification, are not switched on in the build yet.
+
 ## Requirements
 ### Requirement: Speculative-execution mitigations at syscall entry
 

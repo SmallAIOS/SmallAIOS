@@ -70,7 +70,7 @@ pub use superblock::{Compression, Superblock};
 
 /// Squashfs 4.0 magic at offset 0 of the superblock (`hsqs`, little-endian).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — squashfs 4.0 superblock magic, public on-disk constant
+// squashfs 4.0 superblock magic, public on-disk constant
 pub const SQUASHFS_MAGIC: u32 = 0x73717368;
 
 /// Maximum length, in bytes, of an uncompressed metadata block (squashfs 4.0).

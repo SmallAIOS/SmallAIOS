@@ -36,12 +36,12 @@ use super::DecompressError;
 
 /// xz Stream Header magic (6 bytes).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xz Stream Header magic per xz file format spec
+// xz Stream Header magic per xz file format spec
 pub const XZ_MAGIC: [u8; 6] = [0xFD, b'7', b'z', b'X', b'Z', 0x00];
 
 /// xz Stream Footer trailing magic (2 bytes).
 //
-// lgtm[rust/hard-coded-cryptographic-value] — xz Stream Footer magic per xz file format spec
+// xz Stream Footer magic per xz file format spec
 pub const XZ_FOOTER_MAGIC: [u8; 2] = [b'Y', b'Z'];
 
 /// Decompress a squashfs xz block (one or more xz streams concatenated).
@@ -274,7 +274,7 @@ fn read_multibyte(input: &[u8]) -> Result<(u64, usize), DecompressError> {
 
 /// CRC-32 / IEEE 802.3 polynomial `0xEDB88320` reflected.
 //
-// lgtm[rust/hard-coded-cryptographic-value] — IEEE 802.3 CRC-32 reflected polynomial constant
+// IEEE 802.3 CRC-32 reflected polynomial constant
 const CRC32_POLY_REFLECTED: u32 = 0xEDB8_8320;
 
 fn crc32(data: &[u8]) -> u32 {

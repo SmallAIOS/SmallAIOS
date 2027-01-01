@@ -1,7 +1,11 @@
 # networking Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+Defines the network stack: IPv4, IPv6, TCP, UDP, a packet filter and network
+drivers. The `net` crate implements packet formats, address tables, filter
+rules and a basic TCP state machine; congestion control and the drivers' data
+paths are not implemented.
+
 ## Requirements
 ### Requirement: IPv4 Networking
 The network stack SHALL implement IPv4 with static addressing, ARP, single-gateway routing, and ICMP echo.

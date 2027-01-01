@@ -9,6 +9,9 @@ qemu_x86 := "qemu-system-x86_64"
 qemu_arm := "qemu-system-aarch64"
 qemu_rv := "qemu-system-riscv64"
 
+# Printed by every recipe that starts the x86-64 kernel.
+x86_no_boot_note := "NOTE: no boot of the x86-64 kernel is recorded. Expect this to fail: QEMU's -kernel accepts a 64-bit file only with a PVH header, which this file does not have, and its entry code expects 64-bit mode. See docs/local-testing.md, 'QEMU Bare-Metal Boot'. The AArch64 kernel boots: just run-arm."
+
 # build-std flags for bare-metal targets (no_std needs core/alloc rebuilt)
 build_std := "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
@@ -172,9 +175,10 @@ build-kernel-riscv-debug:
 
 # === Run in QEMU ===
 
-# Boot x86-64 kernel in QEMU
+# Start the x86-64 kernel in QEMU. No boot of this kernel is recorded.
 run-x86: build-kernel-x86
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     {{qemu_x86}} -machine q35 -cpu max -m 512M -nographic \
         -kernel target/x86_64-unknown-none/release/smallaios-x86_64 \
         -serial stdio -serial file:build/serial.log \
@@ -191,14 +195,12 @@ run-arm: build-kernel-arm
 
 # Boot RISC-V kernel in QEMU
 run-riscv: build-kernel-riscv
-    {{qemu_rv}} -machine virt -cpu rv64 -m 512M -nographic \
-        -bios default \
-        -kernel target/riscv64gc-unknown-none-elf/release/smallaios-riscv64 \
-        -serial stdio
+    QEMU_RISCV={{qemu_rv}} scripts/run-qemu-riscv.sh
 
 # Start x86-64 QEMU with GDB stub (paused, port 1234)
 debug-x86: build-kernel-x86-debug
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     @echo "Starting QEMU with GDB stub on port 1234 (paused)..."
     @echo "Connect GDB: gdb -x .gdbinit-x86 target/x86_64-unknown-none/debug/smallaios-x86_64"
     @echo "QEMU monitor: telnet localhost 4444"
@@ -211,6 +213,7 @@ debug-x86: build-kernel-x86-debug
 # Boot x86-64 with virtio-net (port 8080 forwarded)
 run-x86-net: build-kernel-x86
     @mkdir -p build
+    @echo "{{x86_no_boot_note}}"
     @echo "Starting QEMU with virtio-net (port 8080 forwarded)..."
     @echo "QEMU monitor: telnet localhost 4444"
     {{qemu_x86}} -machine q35 -cpu max -m 512M -nographic \
@@ -416,37 +419,16 @@ fmt-check:
 
 # === TLA+ Formal Verification ===
 
-tla_dir := "formal/tla"
-tla_models := "CanArbitration Arinc429Scheduler AfdxVirtualLink Mil1553Protocol SpaceWireLink DdsReliableDelivery DdsDiscovery QuicFlowControl QuicMigration BuddyAllocator Scheduler USBEnumeration XhciTransferRing IQRingBuffer AuditExport BpmpChannel"
+# Verify all TLA+ models with TLC, as the CI job does. The list of models
+# is formal/models.toml. `just tla-verify --time-limit 0` runs without a
+# time limit.
+tla-verify *args:
+    python3 scripts/tla_verify.py --jar "${TLA2TOOLS:-/usr/local/lib/tla2tools.jar}" {{args}}
 
-# Verify all TLA+ models with TLC
-tla-verify:
-    @echo "Verifying TLA+ models with TLC..."
-    @for model in {{tla_models}}; do \
-        echo "--- Checking $model ---"; \
-        java -cp ${TLA2TOOLS:-/usr/local/lib/tla2tools.jar} \
-            tlc2.TLC {{tla_dir}}/$model.tla \
-            -config {{tla_dir}}/$model.cfg \
-            -workers auto \
-            -deadlock || exit 1; \
-    done
-    @echo "All TLA+ models verified."
-
-# Verify SPIN/Promela models
-spin-verify:
-    @echo "Verifying SPIN/Promela models..."
-    @for model in formal/spin/*.pml formal/promela/*.pml; do \
-        [ -f "$model" ] || continue; \
-        name=$(basename "$model" .pml); \
-        echo "--- Checking $name ---"; \
-        spin -a "$model" && \
-        cc -DMEMLIM=1024 -o pan pan.c && \
-        timeout 300 ./pan -a && \
-        echo "OK: $name verified" || \
-        echo "WARNING: $name had issues"; \
-        rm -f pan.* *.trail; \
-    done
-    @echo "SPIN verification complete."
+# Verify SPIN/Promela models, as the CI job does. Models that are known to
+# fail are listed in formal/known-failures.toml.
+spin-verify *args:
+    python3 scripts/spin_verify.py {{args}}
 
 # === Supply Chain Security ===
 

@@ -1,0 +1,54 @@
+@startuml SmallAIOS Orin Path
+' Blue: NOT on the develop branch, open pull requests #297 to #301.
+' Green: on develop since pull requests #289, #295 and #296.
+' Source: branch change/orin-ga10b-granite, efi_main and kernel_main in
+' arch/aarch64/src, and openspec/changes/orin-ga10b-compute-v1/tasks.md there.
+!theme plain
+title Granite on the bare Jetson Orin NX\nCPU path on develop; <color:#C0392B>GPU in progress, not merged</color> (open pull requests #297 to #301)
+
+skinparam defaultFontName "Segoe UI"
+skinparam shadowing false
+skinparam ActivityBackgroundColor #D6EAF8
+skinparam ActivityBorderColor #2980B9
+
+|UEFI|
+start
+#D5F5E3:Start from the USB stick;
+#D5F5E3:Take over the serial console;
+#D5F5E3:Draw the boot screen;
+#D5F5E3:Read the model from the stick,\ncheck its SHA-256;
+#D5F5E3:ExitBootServices;
+
+|SmallAIOS|
+#D5F5E3:Fan to full speed,\nwatch the temperature;
+#D5F5E3:Drop from EL2 to EL1;
+#D5F5E3:Exception vectors, heap,\n1000 Hz timer tick;
+#D5F5E3:Granite 350M answers a prompt\non the CPU, one core;
+note right
+  Done on the board on 2026-12-28,
+  see docs/benchmarks/
+  granite-orin-bare-metal.md
+end note
+
+|GPU|
+if (step number on the stick?) then (yes)
+  :Start the GPU without Linux,\nrun matrix products\n(steps 1 to 9);
+  note right: Done on the board\nby 2026-12-30.
+  :Granite answers again, with its\nmatrix products on the GPU\n(step 10);
+  note right: Tested in QEMU. The branch\nhas no board result yet.
+else (no)
+endif
+
+|SmallAIOS|
+:Idle loop, or power off\nif something is wrong;
+stop
+
+legend bottom
+  |= Color |= Meaning |
+  |<#D5F5E3> green | on the develop branch, works |
+  |<#D6EAF8> blue | in progress, not merged |
+  No network, no container and no Linux on this path.
+  What else develop does on this board is in **process-view-bare-metal.puml**.
+endlegend
+
+@enduml

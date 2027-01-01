@@ -1,7 +1,11 @@
 # onnx-runtime Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+Defines the ONNX inference runtime: loading and checking models, optimizing
+the graph, choosing CPU or CUDA execution, operator time budgets and the
+session interface. Model loading, sessions and CUDA execution are implemented;
+graph fusion, constant folding and CPU SIMD selection are not.
+
 ## Requirements
 ### Requirement: Model Loading via Protobuf Parsing
 The ONNX runtime SHALL parse ONNX model files using a minimal protobuf parser code-generated from the onnx.proto3 schema.
@@ -97,24 +101,13 @@ The runtime SHALL support GPU inference via a CUDA execution provider that launc
 - AND the GPU output MUST match the CPU reference within `max_abs_diff < 1e-2`
 
 ### Requirement: Device-Resident Hybrid Execution Mode
-The runtime SHALL support a GPU-resident hybrid execution mode, selectable via `SessionConfig::gpu_residency = GpuResidency::Hybrid`, in which intermediate tensors produced by GPU-supported operators remain in device memory across consecutive GPU-supported operators. The runtime SHALL track the residency of every named graph value (host or device) and SHALL insert host↔device memcpys only at boundaries where residency must change — i.e. when a GPU op consumes a host-resident input, when a CPU op consumes a device-resident input, and when a graph output is produced on device.
+The runtime SHALL support a GPU-resident hybrid execution mode, selectable via `SessionConfig::gpu_residency = GpuResidency::Hybrid`, in which intermediate tensors produced by GPU-supported operators remain in device memory across consecutive GPU-supported operators.
 
 #### Scenario: Adjacent GPU ops reuse device buffers
 - **WHEN** a session is configured with `GpuResidency::Hybrid` and the graph contains two adjacent GPU-supported operators (e.g. `Conv → BatchNormalization`) whose input and output dtypes are both GPU-eligible
 - **THEN** the runtime MUST dispatch both operators to GPU
 - **AND** the intermediate tensor produced by the first operator MUST remain on device for the duration of the second operator's execution
 - **AND** the runtime MUST NOT perform a device→host memcpy on the intermediate tensor
-
-#### Scenario: CPU op between two GPU ops copies back correctly
-- **WHEN** a GPU-supported operator produces a device-resident tensor that feeds a CPU-only operator whose output is consumed by another GPU-supported operator
-- **THEN** the runtime MUST copy the device-resident intermediate to host before invoking the CPU operator
-- **AND** the CPU operator's output MUST be eligible for host→device copy when the next GPU operator needs it
-- **AND** the hybrid executor MUST NOT degrade to all-CPU execution after the first CPU op — subsequent GPU-eligible ops MUST still dispatch to GPU
-
-#### Scenario: Graph output copied device→host
-- **WHEN** a graph output value is produced by a GPU-supported operator in hybrid mode
-- **THEN** the runtime MUST copy the output tensor device→host before returning it to the caller
-- **AND** the returned `Tensor` MUST have its canonical data on host
 
 #### Scenario: Default residency is unchanged
 - **WHEN** a session is constructed without explicitly setting `SessionConfig::gpu_residency`
@@ -126,6 +119,20 @@ The runtime SHALL support a GPU-resident hybrid execution mode, selectable via `
 - **THEN** the runtime MUST copy all device-resident inputs of that operator back to host
 - **AND** MUST execute the operator on the CPU path
 - **AND** MUST NOT return an error for the unsupported-on-GPU condition itself (the op executed correctly, just on CPU)
+
+### Requirement: Tensor Residency Tracking in Hybrid Mode
+In the GPU-resident hybrid execution mode, the runtime SHALL track the residency of every named graph value (host or device) and SHALL insert host↔device memcpys only at boundaries where residency must change — i.e. when a GPU op consumes a host-resident input, when a CPU op consumes a device-resident input, and when a graph output is produced on device.
+
+#### Scenario: CPU op between two GPU ops copies back correctly
+- **WHEN** a GPU-supported operator produces a device-resident tensor that feeds a CPU-only operator whose output is consumed by another GPU-supported operator
+- **THEN** the runtime MUST copy the device-resident intermediate to host before invoking the CPU operator
+- **AND** the CPU operator's output MUST be eligible for host→device copy when the next GPU operator needs it
+- **AND** the hybrid executor MUST NOT degrade to all-CPU execution after the first CPU op — subsequent GPU-eligible ops MUST still dispatch to GPU
+
+#### Scenario: Graph output copied device→host
+- **WHEN** a graph output value is produced by a GPU-supported operator in hybrid mode
+- **THEN** the runtime MUST copy the output tensor device→host before returning it to the caller
+- **AND** the returned `Tensor` MUST have its canonical data on host
 
 ### Requirement: CUDA BatchNormalization Support
 The CUDA execution provider SHALL support the ONNX `BatchNormalization` operator in inference mode via `cudnnBatchNormalizationForwardInference`. The implementation SHALL operate on `DeviceTensor` inputs (input X plus four per-channel parameter tensors — scale γ, bias β, running mean μ, running variance σ²) and SHALL produce a `DeviceTensor` output of the same shape and dtype as X.
@@ -202,7 +209,7 @@ The CUDA execution provider SHALL support the ONNX `Add` operator for the residu
 - **THEN** the element-wise `max_abs_diff` MUST be less than `1e-3` under default precision
 
 ### Requirement: CUDA Grouped Convolution Support
-The CUDA execution provider SHALL support grouped convolutions (including depthwise, where `group == input_channels`) by forwarding the `group` attribute from the dispatched ONNX Conv node to cuDNN. The forwarding SHALL call `cudnnSetConvolutionGroupCount` on the convolution descriptor after creation and before algorithm selection; when `group == 1` the runtime MAY skip the call. The `group` value SHALL come from the shared `ConvAttrs::from_attributes` parser so the CPU and CUDA dispatch paths agree on attribute semantics.
+The CUDA execution provider SHALL support grouped convolutions (including depthwise, where `group == input_channels`) by forwarding the `group` attribute from the dispatched ONNX Conv node to cuDNN. The `group` value SHALL come from the shared `ConvAttrs::from_attributes` parser so the CPU and CUDA dispatch paths agree on attribute semantics.
 
 #### Scenario: Depthwise Conv dispatches correctly to cuDNN
 - **WHEN** a Conv node has input shape `[1, C, H, W]`, weight shape `[C, 1, KH, KW]`, and `group = C`
@@ -211,12 +218,6 @@ The CUDA execution provider SHALL support grouped convolutions (including depthw
 - **AND** MUST forward `group` to `cuda::conv::gpu_conv2d`
 - **AND** `gpu_conv2d` MUST call `cudnnSetConvolutionGroupCount(conv_desc, group)` after `cudnnCreateConvolutionDescriptor` and before the algorithm / workspace query
 - **AND** the resulting output shape MUST be `[1, C, OH, OW]`
-
-#### Scenario: Plain group=1 convolution takes the unchanged fast path
-- **WHEN** a Conv node has `group = 1` (the ONNX default)
-- **AND** the session is configured with the CUDA execution provider
-- **THEN** the runtime MAY skip the `cudnnSetConvolutionGroupCount` call
-- **AND** the resulting byte-for-byte output MUST match the pre-change behavior of `gpu_conv2d`
 
 #### Scenario: Grouped conv uses a correctly-sized cuDNN workspace
 - **WHEN** cuDNN selects a convolution algorithm for a grouped Conv and reports a workspace size via `cudnnGetConvolutionForwardWorkspaceSize`
@@ -228,6 +229,15 @@ The CUDA execution provider SHALL support grouped convolutions (including depthw
 - **WHEN** the same Conv node is dispatched first through `op_conv` (CPU) and then through `gpu_conv2d` (CUDA) with identical inputs, weights, biases, and `ConvAttrs`
 - **THEN** the two output tensors MUST have identical shapes
 - **AND** the element-wise `max_abs_diff` MUST be less than `1e-3` when the CUDA runtime is configured in its default TF32 precision mode
+
+### Requirement: cuDNN Group Count Is Set Before Algorithm Selection
+The forwarding of the `group` attribute to cuDNN SHALL call `cudnnSetConvolutionGroupCount` on the convolution descriptor after creation and before algorithm selection; when `group == 1` the runtime MAY skip the call.
+
+#### Scenario: Plain group=1 convolution takes the unchanged fast path
+- **WHEN** a Conv node has `group = 1` (the ONNX default)
+- **AND** the session is configured with the CUDA execution provider
+- **THEN** the runtime MAY skip the `cudnnSetConvolutionGroupCount` call
+- **AND** the resulting byte-for-byte output MUST match the pre-change behavior of `gpu_conv2d`
 
 ### Requirement: Operator-Level Scheduler Integration
 The runtime SHALL insert mandatory scheduler yield points between every operator in the execution graph and support per-operator time budgets.
@@ -354,12 +364,7 @@ The per-Session graph cache (`CudaGraphCache`) SHALL own all `cudaGraph_t` and `
 - **AND** all pinned input/output `DeviceBuffer`s MUST be freed via `cudaFree`
 
 ### Requirement: Multi-Stream Overlap Mode
-The runtime SHALL support a multi-stream execution mode, selectable via `SessionConfig::stream_config = StreamConfig::Overlap { transfer_streams }`, in which host↔device memcpys run on dedicated transfer streams while compute runs on a separate dedicated stream. Cross-stream dependencies SHALL be expressed via CUDA events (`cudaEventRecord` + `cudaStreamWaitEvent`) — never via stream / device synchronization mid-pipeline. Default behavior (`StreamConfig::SingleStream`) MUST be byte-for-byte identical to the pre-`async-multistream-v1` execution.
-
-#### Scenario: Default mode preserves existing behavior
-- **WHEN** `SessionConfig::stream_config` is not set (defaults to `StreamConfig::SingleStream`)
-- **THEN** all CUDA work MUST run on a single stream as before
-- **AND** no multi-stream resources MUST be allocated
+The runtime SHALL support a multi-stream execution mode, selectable via `SessionConfig::stream_config = StreamConfig::Overlap { transfer_streams }`, in which host↔device memcpys run on dedicated transfer streams while compute runs on a separate dedicated stream. Cross-stream dependencies SHALL be expressed via CUDA events (`cudaEventRecord` + `cudaStreamWaitEvent`) — never via stream / device synchronization mid-pipeline.
 
 #### Scenario: Overlap mode allocates a stream pool
 - **WHEN** `StreamConfig::Overlap { transfer_streams: 1 }` is configured
@@ -389,6 +394,14 @@ The runtime SHALL support a multi-stream execution mode, selectable via `Session
 - **THEN** cuDNN and cuBLAS handles MUST be bound to the compute stream via `cudnnSetStream` / `cublasSetStream_v2` for the duration of the inference
 - **AND** MUST be reset to the default stream after the inference completes
 - **AND** a subsequent single-stream inference on the same Session (after the user changes `stream_config`) MUST work correctly without leaked stream binding
+
+### Requirement: Single-Stream Execution Is the Default
+Default stream behavior (`StreamConfig::SingleStream`) MUST be byte-for-byte identical to the pre-`async-multistream-v1` execution.
+
+#### Scenario: Default mode preserves existing behavior
+- **WHEN** `SessionConfig::stream_config` is not set (defaults to `StreamConfig::SingleStream`)
+- **THEN** all CUDA work MUST run on a single stream as before
+- **AND** no multi-stream resources MUST be allocated
 
 ### Requirement: Multi-Stream Throughput Target
 On DGX Spark with `GpuResidency::Hybrid` and `BatchPolicy::Static(64)` (composing with `dynamic-batching-v1`), enabling `StreamConfig::Overlap { transfer_streams: 1 }` SHALL deliver a measurable throughput improvement over the single-stream baseline.
@@ -444,15 +457,9 @@ The runtime SHALL cap `StreamConfig::Overlap::transfer_streams` at 2 (one H2D + 
 
 `Session` construction SHALL validate its `SessionConfig` before
 returning, rejecting invalid configurations with an error rather than
-deferring the failure to first inference. `SessionConfig` SHALL provide
-a `validate(&self) -> Result<(), SessionError>` method that is the
-single validation authority and is **independent of any Cargo feature**
-(in particular, it SHALL NOT be gated behind the `cuda` feature).
+deferring the failure to first inference.
 `Session::new` SHALL call `validate` and return
-`Result<Self, SessionError>`, propagating the error. In v1 the validated
-invariant is `StreamConfig::Overlap { transfer_streams }` with
-`transfer_streams <= 2`; `validate` SHALL return
-`SessionError::InvalidConfig` when it exceeds 2.
+`Result<Self, SessionError>`, propagating the error.
 
 #### Scenario: Invalid transfer_streams is rejected at construction
 
@@ -460,13 +467,6 @@ invariant is `StreamConfig::Overlap { transfer_streams }` with
   transfer_streams: 5 }`
 - **THEN** it SHALL return `Err(SessionError::InvalidConfig(..))`
 - **AND** no `Session` value SHALL be produced
-
-#### Scenario: Validation is independent of the cuda feature
-
-- **WHEN** `SessionConfig::validate` is called on a config with
-  `transfer_streams > 2`
-- **THEN** it SHALL return `Err(SessionError::InvalidConfig(..))`
-  whether or not the `cuda` feature is enabled
 
 #### Scenario: Valid configuration constructs successfully
 
@@ -480,3 +480,20 @@ invariant is `StreamConfig::Overlap { transfer_streams }` with
   construction validation
 - **THEN** its `transfer_streams <= 2` check SHALL still be present
 - **AND** SHALL not reject any config that construction accepted
+
+### Requirement: SessionConfig::validate Is the Single Validation Authority
+
+`SessionConfig` SHALL provide
+a `validate(&self) -> Result<(), SessionError>` method that is the
+single validation authority and is **independent of any Cargo feature**
+(in particular, it SHALL NOT be gated behind the `cuda` feature). In v1 the validated
+invariant is `StreamConfig::Overlap { transfer_streams }` with
+`transfer_streams <= 2`; `validate` SHALL return
+`SessionError::InvalidConfig` when it exceeds 2.
+
+#### Scenario: Validation is independent of the cuda feature
+
+- **WHEN** `SessionConfig::validate` is called on a config with
+  `transfer_streams > 2`
+- **THEN** it SHALL return `Err(SessionError::InvalidConfig(..))`
+  whether or not the `cuda` feature is enabled

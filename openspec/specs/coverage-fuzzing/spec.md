@@ -1,7 +1,11 @@
 # coverage-fuzzing Specification
 
 ## Purpose
-TBD - created by archiving change test-coverage-v1. Update Purpose after archive.
+
+Defines the cargo-fuzz targets for code that reads untrusted input, such as
+model files, network packets and device descriptors, together with their
+seed inputs and their run in continuous integration.
+
 ## Requirements
 ### Requirement: ONNX Protobuf Fuzz Target
 A fuzz target SHALL exercise the ONNX protobuf parser with arbitrary byte sequences to ensure it never panics or causes undefined behavior.

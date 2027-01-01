@@ -3,62 +3,60 @@ System and Information Integrity (SI)
 
 .. nist_control:: SI-2
    :title: Flaw Remediation
-   :status: implemented
+   :status: partial
    :implements: deny.toml, .github/workflows/ci.yml
 
-   Supply chain security is enforced through cargo-deny (advisory database
-   checks, license compliance, banned crate detection). Dependabot monitors
-   for known vulnerabilities in dependencies.
+   ``cargo-deny`` checks advisories, licenses and banned crates in CI; the job is
+   not a required check. Dependabot monitors dependencies.
 
 .. nist_control:: SI-3
    :title: Malicious Code Protection
-   :status: implemented
-   :implements: security/src/crypto/, kernel/src/boot_integrity.rs
+   :status: library only
+   :implements: security/src/crypto/verify.rs, kernel/src/boot_integrity.rs
 
-   The verified-boot feature validates kernel integrity at boot time using
-   ML-DSA-65 signatures. ONNX model loading verifies model signatures before
-   execution. No dynamic code loading or JIT is supported.
+   The kernel library can check an Ed25519 boot signature, but no kernel calls
+   it. The container loads models without a signature check. With the
+   ``verified-boot`` feature of ``onnx-rt``, a model that ends with the signature
+   marker is accepted without checking the signature. No dynamic code loading or
+   JIT is supported on the CPU path.
 
 .. nist_control:: SI-6
    :title: Security and Privacy Function Verification
-   :status: implemented
+   :status: partial
    :implements: formal/tla/, formal/spin/, formal/promela/
 
-   Security functions are formally verified:
-
-   - **TLA+**: 22 models verify safety invariants (memory allocator correctness,
-     protocol state machines, arbitration fairness)
-   - **SPIN**: 6 Promela models verify liveness properties (handshake completion,
-     message delivery, scheduler fairness)
-   - **Unit tests**: >4,100 tests with >93% line coverage
+   Protocol models are checked with TLC (TLA+) and SPIN in CI. Both jobs are
+   advisory in effect: they use ``continue-on-error``. The models describe
+   designs, they do not check the Rust code. The crypto self-test is not called at
+   start-up.
 
 .. nist_control:: SI-7
    :title: Software, Firmware, and Information Integrity
-   :status: implemented
-   :implements: kernel/src/boot_integrity.rs, security/src/crypto/ml_dsa.rs
+   :status: library only
+   :implements: kernel/src/boot_integrity.rs
 
-   Boot integrity verification measures and validates kernel components using
-   cryptographic hashes (SHA-3) and post-quantum signatures (ML-DSA-65).
-   Measurement log is maintained for attestation.
+   Functions to measure and check kernel components (SHA-3, Ed25519) exist and are
+   tested. No kernel calls them at boot.
 
 .. nist_control:: SI-10
    :title: Information Input Validation
-   :status: implemented
-   :implements: onnx-rt/src/parser/, net/src/quic/
+   :status: partial
+   :implements: container/src/server.rs, onnx-rt/src/protobuf.rs, tls-client/src/
 
-   All external input is validated:
+   These parsers check lengths and bounds:
 
-   - ONNX protobuf: parsed with bounds checking, no unsafe deserialization
-   - Network packets: validated headers, checked lengths, no buffer overflows
-   - QUIC frames: type/length validation before processing
-   - IPC messages: capability-checked before delivery
+   - HTTP requests, with a limit of 4 MiB for the body
+   - ONNX protobuf
+   - TLS records and certificates (outbound audit export)
+   - Network packets and QUIC frames (library only)
+
+   HTTP requests are not checked against capabilities.
 
 .. nist_control:: SI-16
    :title: Memory Protection
-   :status: implemented
-   :implements: kernel/src/mem/, arch/*/src/paging.rs
+   :status: partial
+   :implements: kernel/src/mem/
 
-   Hardware-enforced memory protection via page tables (NX, read-only kernel
-   text, guard pages). Stack canaries and buddy allocator prevent heap
-   corruption. No ``alloc`` in safety-critical paths when ``no-global-alloc``
-   feature is enabled.
+   Rust memory safety, and in the container the memory protection of the host. The
+   kernels do not load their own page tables at boot; guard pages, read-only
+   kernel text and stack canaries are not set up.

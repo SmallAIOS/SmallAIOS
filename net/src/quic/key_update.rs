@@ -6,6 +6,9 @@
 //! Implements key phase toggling for 1-RTT traffic key rotation.
 //! Both peers can initiate a key update; the transition period
 //! allows packets encrypted with either old or new keys.
+//!
+//! **WARNING, NOT SECURE:** the state machine is real, but
+//! [`KeyUpdateManager::derive_next_keys`] is a stand-in, not HKDF.
 
 use super::protection::{CipherSuite, PacketProtectionKeys};
 
@@ -251,7 +254,8 @@ impl KeyUpdateManager {
         self.state != KeyUpdateState::Stable
     }
 
-    /// Derive next-generation keys using HKDF-Expand-Label (stub).
+    /// Stand-in for deriving next-generation keys. **NOT SECURE:** it adds
+    /// small constants to the current key, so old keys reveal new ones.
     ///
     /// In a real implementation this would use HKDF-Expand-Label with
     /// the "quic ku" label as specified in RFC 9001 Section 6.

@@ -35,8 +35,6 @@ pub use uefi_mirror::{KernelUefiMirror, TestUefiMirror, UefiMirror, UEFI_VARIABL
 pub use watchdog::{boot_success, KernelWatchdog, MockWatchdog, Watchdog};
 
 /// Magic bytes at offset 0 of every [`BootConfigRecord`].
-//
-// lgtm[rust/hard-coded-cryptographic-value]
 pub const BOOT_CONFIG_MAGIC: [u8; 8] = *b"SmAIOSBC";
 
 /// Current boot-config record version.

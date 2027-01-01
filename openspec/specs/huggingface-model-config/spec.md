@@ -1,7 +1,11 @@
 # huggingface-model-config Specification
 
 ## Purpose
-TBD - created by archiving change safetensors-model-loader-v1. Update Purpose after archive.
+Defines how the safetensors model loader reads a HuggingFace `config.json`,
+works out which model architecture a directory holds, and checks the
+configuration before it builds a graph. Reading `generation_config.json` is
+specified but not implemented.
+
 ## Requirements
 ### Requirement: Parse HuggingFace config.json
 The runtime SHALL parse the HuggingFace `config.json` file format and extract transformer architecture metadata into a typed Rust struct.

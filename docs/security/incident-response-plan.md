@@ -8,6 +8,13 @@
 
 ---
 
+> **State today:** the procedures for people below apply. The automated parts
+> (monitoring, containment, evidence export, Zenoh events) are **library only**:
+> the code exists in `security/src/monitoring/` and `security/src/incident/`, but
+> no program calls it. Until it is connected, detection and containment are manual.
+
+---
+
 ## 1. Preparation
 
 ### 1.1 Team Structure
@@ -17,13 +24,13 @@
 - **Communications Lead:** Internal/external notifications per severity matrix
 
 ### 1.2 Tools and Resources
-- Audit log export tools: `smallaios/v1/audit` Zenoh subscription
-- Evidence preservation: `security::incident::evidence` module (audit logs, task snapshots, memory stats, capability registry)
-- Containment APIs: `security::incident::containment` (capability revocation, task termination, connection reset)
-- Monitoring dashboards: Prometheus `/metrics` endpoint, Grafana integration
+- Audit log export: to immudb, with the container feature `audit-export` (works); `smallaios/v1/audit` Zenoh subscription (planned)
+- Evidence preservation: `security::incident::evidence` module (library only; audit logs, task snapshots, memory stats, capability registry)
+- Containment APIs: `security::incident::containment` (library only; capability revocation, task termination, connection reset)
+- Monitoring dashboards: the `/metrics` endpoint reports only the number of loaded models and of inference requests; no security metric, and Grafana integration is planned
 
 ### 1.3 Communication Channels
-- Primary: Secure internal messaging (Zenoh IPC for automated, out-of-band for human)
+- Primary: out-of-band messaging between people (automated Zenoh messages are planned; they would not be encrypted today)
 - Secondary: Email with PGP encryption for external parties
 - Emergency: Phone tree for Critical severity incidents
 
@@ -41,7 +48,7 @@
 ## 2. Detection and Analysis
 
 ### 2.1 Detection Sources
-- **Automated monitoring:** Capability denial rate tracker, memory allocation failure tracker, inference latency anomaly detector (3-sigma), SYN flood detector, watchdog timer
+- **Automated monitoring (library only, not running):** Capability denial rate tracker, memory allocation failure tracker, inference latency anomaly detector (3-sigma), SYN flood detector, watchdog timer
 - **Audit log analysis:** Hash chain integrity verification, unexpected event patterns
 - **CI/CD pipeline:** cargo-audit vulnerability alerts, test failures, coverage drops
 - **External reports:** Vulnerability disclosure inbox per published policy
@@ -64,7 +71,7 @@
 
 ## 3. Containment, Eradication, and Recovery
 
-### 3.1 Containment Actions (Automated)
+### 3.1 Containment Actions (Automated, library only)
 
 | Action | Trigger | Implementation |
 |--------|---------|---------------|
@@ -90,7 +97,7 @@
 
 ### 3.4 Recovery
 1. Restore from known-good baseline (git tag + OCI image)
-2. Verify system integrity: audit log chain, capability registry, model signature
+2. Verify system integrity: audit log chain (feature `audit-export`), and the hash of each model file by hand (the container does not check model signatures)
 3. Resume normal operations with increased monitoring (24-48 hours)
 4. Confirm RTO met per deployment class
 

@@ -1,12 +1,29 @@
 # security Specification
 
 ## Purpose
-TBD - created by archiving change management-login-v1. Update Purpose after archive.
+Defines the password hashing (Argon2id) and one-time code (TOTP) functions for
+login, and points to `kernel-security` as the one place that describes
+speculative-execution protections. The container console uses only the password
+hashing and refuses accounts that require a one-time code; the SIMD versions of
+Argon2id do not exist yet.
+
 ## Requirements
 ### Requirement: Argon2id KDF
-The `security` crate SHALL provide an Argon2id KDF as a `#![no_std]` clean-room Rust implementation in `security/src/argon2id.rs`. The implementation SHALL conform to RFC 9106 and SHALL be tested against the RFC 9106 KAT vectors. Per-arch SIMD shims (NEON for AArch64, AVX2 for x86-64) SHALL be available behind cargo features and SHALL fall back to the portable path when not enabled. The external `argon2` crate MAY appear in `dev-dependencies` only as a validation oracle; it SHALL NOT enter the production dependency graph.
+The `security` crate SHALL provide an Argon2id KDF as a `#![no_std]` clean-room Rust implementation in `security/src/argon2id.rs`. The implementation SHALL conform to RFC 9106 and SHALL be tested against the RFC 9106 KAT vectors. The external `argon2` crate MAY appear in `dev-dependencies` only as a validation oracle; it SHALL NOT enter the production dependency graph.
 
-The crate SHALL expose:
+#### Scenario: RFC 9106 vector matches
+- **WHEN** `argon2id_hash` is called with the RFC 9106 test vector inputs
+- **THEN** the returned tag SHALL equal the RFC 9106 expected output
+
+### Requirement: Argon2id SIMD shims
+Per-arch SIMD shims for the Argon2id KDF (NEON for AArch64, AVX2 for x86-64) SHALL be available behind cargo features and SHALL fall back to the portable path when not enabled.
+
+#### Scenario: SIMD shim matches portable path
+- **WHEN** the same input is hashed with and without the SIMD feature
+- **THEN** the resulting tags SHALL be byte-identical
+
+### Requirement: Argon2id API
+The `security` crate SHALL expose:
 
 ```rust
 pub fn argon2id_hash(
@@ -29,18 +46,10 @@ pub fn argon2id_format_phc(
 pub struct Argon2idParams { pub m_cost_kib: u32, pub t_cost: u32, pub p_cost: u32 }
 ```
 
-#### Scenario: RFC 9106 vector matches
-- **WHEN** `argon2id_hash` is called with the RFC 9106 test vector inputs
-- **THEN** the returned tag SHALL equal the RFC 9106 expected output
-
 #### Scenario: PHC round-trip
 - **WHEN** a hash is formatted to PHC and re-parsed via `argon2id_verify`
 - **THEN** verification with the original password SHALL succeed
 - **AND** verification with a different password SHALL fail
-
-#### Scenario: SIMD shim matches portable path
-- **WHEN** the same input is hashed with and without the SIMD feature
-- **THEN** the resulting tags SHALL be byte-identical
 
 ### Requirement: TOTP (RFC 6238) module
 The `security` crate SHALL provide an RFC 6238 TOTP module supporting the standard SHA-1 HMAC variant for interoperability with common authenticator apps. The implementation SHALL be `#![no_std]` and SHALL be tested against the RFC 6238 test vectors. The module SHALL expose:

@@ -1,7 +1,11 @@
 # fs-overlay-write Specification
 
 ## Purpose
-TBD - created by archiving change embedded-overlay-v1. Update Purpose after archive.
+
+Defines how a model file is written into the writable model layer: per-name
+locking, writing to a temporary file followed by an atomic rename, a size
+limit, and markers that hide shipped models.
+
 ## Requirements
 ### Requirement: Upper-layer write path
 Write operations under `/models/` SHALL be directed exclusively to the upper layer at `/data/models-upper/`. Lower-layer (squashfs) entries SHALL never be modified. Writes that would require modification of an existing lower-layer file (e.g., `truncate("/models/llama-3.onnx")` where `llama-3.onnx` is in the lower) SHALL return `-EROFS` with a user-readable message instructing the operator to `model_add` under a new name.

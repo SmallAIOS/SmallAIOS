@@ -589,7 +589,7 @@ Change `buffer_bytes` only while disabled, then re-enable with the new capacity.
 
 At normal disabled startup, one bounded TOML read is allowed to discover this
 setting. No exporter queue, tap, worker, timer, host identity, token/state/trust
-load, socket, or HTTP service record follows. Health-check mode bypasses even that read.
+load, socket, or HTTP service record follows. Health-check mode bypasses even that read: it only asks the running server at `/healthz`.
 
 ## Removing the feature entirely
 

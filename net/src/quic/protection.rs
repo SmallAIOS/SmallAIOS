@@ -6,11 +6,16 @@
 //! Provides AEAD encrypt/decrypt interface for QUIC packet payloads
 //! and header protection for packet number confidentiality.
 //!
-//! This is a stub that defines the interface. Full AES-256-GCM and
-//! ChaCha20-Poly1305 implementations will come from the security crate.
+//! # WARNING: stand-in cryptography, NOT SECURE
+//!
+//! **Do not use this module to protect data.** It only defines the interface.
+//! Encryption XORs the payload with one key byte and the nonce, the tag is
+//! XOR arithmetic, and header protection is XOR as well. Real AES-256-GCM and
+//! ChaCha20-Poly1305 exist in the security crate but are not connected here.
 
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// AEAD tag length (16 bytes for both AES-GCM and ChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
@@ -46,7 +51,7 @@ pub enum EncryptionLevel {
 }
 
 /// QUIC packet protection keys for one direction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PacketProtectionKeys {
     /// Traffic key (for AEAD).
     pub key: Vec<u8>,
@@ -60,13 +65,29 @@ pub struct PacketProtectionKeys {
     pub key_phase: bool,
 }
 
+/// Leaves out the key material and keeps its lengths.
+impl fmt::Debug for PacketProtectionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PacketProtectionKeys")
+            .field("key", &format_args!("<redacted, {} bytes>", self.key.len()))
+            .field("iv", &format_args!("<redacted, {} bytes>", self.iv.len()))
+            .field(
+                "hp_key",
+                &format_args!("<redacted, {} bytes>", self.hp_key.len()),
+            )
+            .field("cipher", &self.cipher)
+            .field("key_phase", &self.key_phase)
+            .finish()
+    }
+}
+
 impl PacketProtectionKeys {
     /// Create new packet protection keys.
     pub fn new(key: &[u8], iv: &[u8], hp_key: &[u8], cipher: CipherSuite) -> Self {
         Self {
-            key: Vec::from(key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            iv: Vec::from(iv), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            hp_key: Vec::from(hp_key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
+            key: Vec::from(key),
+            iv: Vec::from(iv),
+            hp_key: Vec::from(hp_key),
             cipher,
             key_phase: false,
         }
@@ -87,7 +108,8 @@ impl PacketProtectionKeys {
     }
 }
 
-/// AEAD encryption (stub — returns plaintext with a dummy tag appended).
+/// Stand-in for AEAD encryption. **NOT SECURE:** it XORs the plaintext with
+/// one key byte and the nonce, and appends a tag that can be forged.
 ///
 /// Real implementation would use AES-256-GCM or ChaCha20-Poly1305 from
 /// the security crate.
@@ -129,7 +151,7 @@ pub fn aead_encrypt(
     Ok(total)
 }
 
-/// AEAD decryption (stub — reverses the stub encryption).
+/// Stand-in for AEAD decryption, reverses [`aead_encrypt`]. **NOT SECURE.**
 pub fn aead_decrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -176,7 +198,7 @@ pub fn aead_decrypt(
     Ok(plaintext_len)
 }
 
-/// Apply header protection (stub — XORs first byte and PN bytes with HP mask).
+/// Stand-in for header protection. **NOT SECURE:** the mask is XOR arithmetic.
 pub fn apply_header_protection(
     hp_key: &[u8],
     sample: &[u8; HP_SAMPLE_LEN],
@@ -405,5 +427,20 @@ mod tests {
         let mut decrypted = [0u8; 32];
         let pt_len = aead_decrypt(&keys, 0, b"", &ciphertext[..ct_len], &mut decrypted).unwrap();
         assert_eq!(pt_len, 0);
+    }
+
+    #[test]
+    fn debug_output_hides_packet_keys() {
+        let keys = PacketProtectionKeys::new(
+            &TEST_DEBUG_KEY_199,
+            &TEST_DEBUG_IV_198,
+            &TEST_DEBUG_HP_KEY_197,
+            CipherSuite::Aes256Gcm,
+        );
+        let text = alloc::format!("{keys:?}");
+        assert!(text.contains("<redacted, 32 bytes>"), "{text}");
+        for byte in ["199", "198", "197"] {
+            assert!(!text.contains(byte), "{byte} in {text}");
+        }
     }
 }

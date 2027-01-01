@@ -1,7 +1,10 @@
 # gpu-rms-normalization Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+Defines the GPU kernel for `RMSNormalization` over the last axis, including
+the supported data types, the handling of Gemma's `1 + weight` convention when
+weights are loaded, and the inputs it refuses.
+
 ## Requirements
 ### Requirement: GPU RMS normalization
 The runtime SHALL provide a GPU implementation of `RMSNormalization` that normalizes along the last axis using warp-level reductions, supporting BF16 and F32 inputs with F32 accumulation.

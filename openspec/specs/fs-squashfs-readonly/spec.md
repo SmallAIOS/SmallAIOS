@@ -1,7 +1,11 @@
 # fs-squashfs-readonly Specification
 
 ## Purpose
-TBD - created by archiving change embedded-filesystem-v1. Update Purpose after archive.
+
+Defines the clean-room, read-only squashfs reader for the signed model
+partitions, including which compression formats it supports. The `fs` crate
+implements it; its zstd decoder handles only part of the format so far.
+
 ## Requirements
 ### Requirement: Squashfs 4.0 read-only reader
 The `fs` crate SHALL provide a clean-room `#![no_std]` Rust reader for the squashfs 4.0 on-disk format. The reader SHALL parse the superblock, the inode table, the directory table, the fragment table, the export table, and the ID/lookup tables per the squashfs 4.0 specification. The reader SHALL be read-only; any write attempt against a squashfs mount SHALL return `-EROFS`. The reader SHALL refuse to mount images of any other major version (1.x, 2.x, 3.x, or unknown future major versions ≥5).

@@ -1,11 +1,16 @@
 # codeql-suppression-policy Specification
 
 ## Purpose
-TBD - created by archiving change codeql-quality-cleanup-v1. Update Purpose after archive.
+
+Sets the rules for handling CodeQL findings that are false positives, mainly
+cryptographic test vectors reported as hard-coded secrets. It says where
+test vectors live, how a single finding is suppressed, and how the policy is
+documented and checked.
+
 ## Requirements
 ### Requirement: Test-Vector Module Convention for Cryptographic KAT Data
 
-Files containing cryptographic known-answer-test (KAT) vectors that trigger `rust/hard-coded-cryptographic-value` SHALL extract those vectors into a sibling submodule named `<base>_test_vectors.rs` (or `test_vectors/<topic>.rs` if multiple topics exist). Production code SHALL access the vectors via normal `use` paths. The CodeQL configuration (`.github/codeql/codeql-config.yml` or equivalent) SHALL exclude paths matching `**/*_test_vectors.rs` and `**/test_vectors/**` from the `rust/hard-coded-cryptographic-value` query.
+Files containing cryptographic known-answer-test (KAT) vectors that trigger `rust/hard-coded-cryptographic-value` SHALL extract those vectors into a sibling submodule named `<base>_test_vectors.rs` (or `test_vectors/<topic>.rs` if multiple topics exist). Production code SHALL access the vectors via normal `use` paths.
 
 #### Scenario: KAT vectors live in a dedicated module
 
@@ -14,17 +19,21 @@ Files containing cryptographic known-answer-test (KAT) vectors that trigger `rus
 - **AND** any KAT data SHALL be in a sibling `<base>_test_vectors.rs` module (or `test_vectors/<topic>.rs`)
 - **AND** the production code SHALL reference the vectors via `use super::test_vectors::*;` (or equivalent path)
 
-#### Scenario: CodeQL config excludes test-vector modules
-
-- **WHEN** CodeQL is run on the repository (default-setup or workflow-driven)
-- **THEN** files matching `**/*_test_vectors.rs` and `**/test_vectors/**` SHALL NOT produce `rust/hard-coded-cryptographic-value` findings
-- **AND** the exclusion SHALL be expressed in version-controlled configuration (not via UI dismissals)
-
 #### Scenario: Test-vector files contain only data
 
 - **WHEN** a reviewer opens any `*_test_vectors.rs` file
 - **THEN** it SHALL contain only `pub(crate) const`/`pub(crate) static` byte-array declarations and brief documentation comments
 - **AND** it SHALL NOT contain executable functions, trait implementations, or business logic
+
+### Requirement: CodeQL Exclusion of Test-Vector Modules
+
+The CodeQL configuration (`.github/codeql/codeql-config.yml` or equivalent) SHALL exclude paths matching `**/*_test_vectors.rs` and `**/test_vectors/**` from the `rust/hard-coded-cryptographic-value` query.
+
+#### Scenario: CodeQL config excludes test-vector modules
+
+- **WHEN** CodeQL is run on the repository (default-setup or workflow-driven)
+- **THEN** files matching `**/*_test_vectors.rs` and `**/test_vectors/**` SHALL NOT produce `rust/hard-coded-cryptographic-value` findings
+- **AND** the exclusion SHALL be expressed in version-controlled configuration (not via UI dismissals)
 
 ### Requirement: Inline Suppression Convention for One-Off False Positives
 

@@ -1,134 +1,142 @@
-@startuml SmallAIOS Scenarios — Boot to Inference
+@startuml SmallAIOS Scenarios — Start to Inference
+' State of the develop branch. Sources: container/src/main.rs,
+' container/src/handlers.rs, onnx-rt/src/session.rs.
 !theme plain
-title Scenario 1: Boot to First Inference
+title Scenario 1: Container Start to First Inference\nworks today
 
 skinparam defaultFontName "Segoe UI"
 
-actor "Hardware" as HW
-participant "arch (HAL)" as ARCH
-participant "kernel" as KER
-participant "security" as SEC
-participant "container" as CON
-participant "onnx-rt" as ORT
-participant "net" as NET
+actor "HTTP client" as C
+participant "main()\n(container)" as M
+participant "HttpServer\n(container)" as H
+participant "ModelManager\n(container)" as MM
+participant "Session\n(onnx-rt)" as S
 
-HW -> ARCH : Reset vector
-activate ARCH
-ARCH -> ARCH : CPU init, enable MMU
-ARCH -> KER : kernel_main()
-deactivate ARCH
-activate KER
-KER -> KER : buddy_init(), slab_init()
-KER -> SEC : init_capabilities()
-activate SEC
-SEC -> SEC : seed CSPRNG
-SEC --> KER : ready
-deactivate SEC
-KER -> CON : container_init()
-deactivate KER
-activate CON
-CON -> NET : init_network()
-activate NET
-NET -> NET : ARP/NDP, bind QUIC
-NET --> CON : listening
-deactivate NET
-CON -> ORT : load_model("model.onnx")
-activate ORT
-ORT -> ORT : parse protobuf
-ORT -> KER : tensor_alloc()
-ORT --> CON : model ready
-deactivate ORT
-CON -> CON : enter inference loop
-deactivate CON
+activate M
+M -> MM : load_directory()
+activate MM
+MM --> M : models within the memory budget
+deactivate MM
+loop each .onnx file
+  M -> S : load_model(bytes)
+  M -> S : Session::new(), initialize(model)
+  activate S
+  S -> S : validate, build and\noptimize the graph
+  S --> M : session ready
+  deactivate S
+end
+M -> H : bind("0.0.0.0:8080")
+M -> H : route_fn("POST", "/v1/inference", ...)
+M -> H : run()
+activate H
+
+C -> H : POST /v1/inference\n(plain HTTP, JSON tensors)
+H -> H : handle_inference_exec()
+H -> S : run(inputs)
+activate S
+S -> S : dispatch each node\nin graph order
+S --> H : outputs
+deactivate S
+H --> C : 200, JSON tensors
+deactivate H
+deactivate M
+
+note over C, S
+  Bare-metal kernels do not use this path.
+  How far they get is in process-view-bare-metal.puml.
+end note
 
 @enduml
 
 
 @startuml SmallAIOS Scenarios — QUIC Handshake
+' State of the develop branch: library only, and NOT secure.
+' Sources: net/src/quic/tls.rs (handshake, key derivation),
+'          net/src/quic/protection.rs (packet protection).
+' QuicEndpoint (net/src/quic/endpoint.rs) does not call either of them, and
+' no program calls QuicEndpoint. The crate net does not depend on security.
 !theme plain
-title Scenario 2: QUIC 1-RTT Handshake with PQ Hybrid
+title Scenario 2: QUIC Handshake Messages (library only)\nWARNING: key derivation and packet encryption are XOR stand-ins and give no security
 
 skinparam defaultFontName "Segoe UI"
 
-participant "Client" as C
-participant "net::quic" as Q
-participant "security::tls" as TLS
-participant "security::crypto" as CRYPTO
+participant "Caller\n(tests only)" as T
+participant "TlsHandshake\n(client role)" as C
+participant "TlsHandshake\n(server role)" as S
 
-C -> Q : ClientHello (QUIC Initial)
-activate Q
-Q -> TLS : process_client_hello()
-activate TLS
-TLS -> CRYPTO : ML-KEM-768 encapsulate()
-activate CRYPTO
-CRYPTO --> TLS : (ciphertext, shared_secret)
-deactivate CRYPTO
-TLS -> CRYPTO : X25519 key_exchange()
-activate CRYPTO
-CRYPTO --> TLS : ecdh_shared_secret
-deactivate CRYPTO
-TLS -> TLS : combine_secrets(ml_kem, x25519)
-TLS -> TLS : derive_handshake_keys(HKDF-SHA3)
-TLS --> Q : ServerHello + EncryptedExtensions
-deactivate TLS
-Q --> C : ServerHello (QUIC Handshake)
-C -> Q : Finished
-Q -> TLS : derive_application_keys()
-activate TLS
-TLS --> Q : 1-RTT keys ready
-deactivate TLS
-Q --> C : Handshake Done (1-RTT established)
-deactivate Q
+note over T
+  The shared secret is an input.
+  No X25519 or ML-KEM-768
+  runs inside net.
+end note
+
+T -> C : set_our_key_share(share)
+T -> C : generate_client_hello()
+activate C
+C --> T : ClientHello\n(fixed "random" bytes)
+deactivate C
+
+T -> S : generate_server_hello(server_share, shared_secret)
+activate S
+S -> S : compute_transcript_hash()\n<color:red>stand-in: XOR sum</color>
+S -> S : derive_handshake_secrets()\n<color:red>stand-in: XOR, not HKDF</color>
+S --> T : ServerHello\n(fixed "random" bytes)
+deactivate S
+
+T -> C : process_server_hello(msg, shared_secret)
+activate C
+C -> C : derive_handshake_secrets()\n<color:red>stand-in: XOR, not HKDF</color>
+deactivate C
+
+T -> C : complete_handshake()
+T -> S : complete_handshake()
+note right of S
+  derive_application_secrets(): same XOR stand-in.
+  Missing: Certificate, CertificateVerify and
+  Finished. Neither side is authenticated.
+end note
+
+legend bottom
+  Planned: real key schedule and AEAD from the security crate.
+  A TLS 1.3 client with a real key schedule exists in the crate tls-client (over TCP).
+endlegend
 
 @enduml
 
 
-@startuml SmallAIOS Scenarios — Tensor Lifecycle
+@startuml SmallAIOS Scenarios — Tensor Pool
+' State of the develop branch. Source: kernel/src/mem/tensor.rs.
+' Only the syscall handlers in kernel/src/syscall/memory.rs, tests and a
+' benchmark use the pool.
 !theme plain
-title Scenario 3: Tensor Allocation and Lifecycle
+title Scenario 3: Tensor Pool of the Kernel\nlibrary only: ONNX Runtime does not use it, its tensors are on the normal heap
 
 skinparam defaultFontName "Segoe UI"
 
-participant "onnx-rt" as ORT
-participant "kernel::mem::tensor" as TP
-participant "kernel::mem::buddy" as BUD
-participant "kernel::sched" as SCHED
+participant "Caller\n(syscall handler, tests)" as C
+participant "TensorPool\n(kernel::mem::tensor)" as P
 
-ORT -> TP : tensor_alloc(shape=[1,3,224,224], f32)
-activate TP
-TP -> TP : check pool for cached tensor
-alt cache hit
-  TP --> ORT : TensorHandle (from pool)
-else cache miss
-  TP -> BUD : alloc_pages(ceil(602112 / 4096))
-  activate BUD
-  BUD -> BUD : find free block (order 8)
-  BUD -> BUD : split if needed
-  BUD --> TP : PhysAddr
-  deactivate BUD
-  TP -> TP : create TensorHandle
-  TP --> ORT : TensorHandle (fresh)
+C -> P : init(base, capacity)
+C -> P : allocate(602112)\n1 x 3 x 224 x 224, f32
+activate P
+P -> P : round the offset up to 64 bytes
+alt enough space and a free entry
+  P -> P : move the offset forward,\nreference count = 1
+  P --> C : TensorHandle, address
+else pool full
+  P --> C : TensorPoolExhausted
 end
-deactivate TP
+deactivate P
 
-ORT -> ORT : fill input data
-ORT -> SCHED : yield (cooperative)
-activate SCHED
-SCHED --> ORT : resume
-deactivate SCHED
-ORT -> ORT : execute Conv2D operator
-ORT -> SCHED : yield
-activate SCHED
-SCHED --> ORT : resume
-deactivate SCHED
-ORT -> ORT : execute MatMul operator
-ORT -> ORT : read output
+C -> P : retain(handle)
+note right: count + 1
+C -> P : release(handle)
+note right
+  count - 1. At 0 the entry is free again,
+  but its memory is not.
+end note
 
-ORT -> TP : tensor_free(handle)
-activate TP
-TP -> TP : return to pool (cached)
-note right: Pool keeps tensor for\nreuse on next inference
-deactivate TP
+C -> P : reset()
+note right: Between sessions: all memory\nis free again.
 
 @enduml
-

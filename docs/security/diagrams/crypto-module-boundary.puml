@@ -1,67 +1,70 @@
 @startuml SmallAIOS Crypto Module Boundary
-' FIPS 140-3 Level 1 Crypto Module Boundary
+' Crypto module boundary, designed after FIPS 140-3 Level 1. NOT certified.
 ' SPDX-License-Identifier: Apache-2.0
+'
+' State of the develop branch. Sources:
+'   security/src/crypto/, security/src/{sha2,hkdf,hmac_sha2,argon2id}.rs
+'   security/src/crypto/key_manager.rs (run_self_test)
+'   docs/crypto-validation.md (which primitives replay official vectors)
+' Green needs a caller in a program that is built from this repository:
+'   tls-client and mgmt, both linked by the container feature `audit-export`.
 
 skinparam componentStyle rectangle
 skinparam backgroundColor white
 
-title FIPS 140-3 Level 1 Crypto Module Boundary (SC-13)
+title Crypto Module Boundary (SC-13)\ndesigned after FIPS 140-3 Level 1, not validated and not certified
 
-frame "Crypto Module Boundary" as cmb #LightCyan {
-    component "SHA-3-256 / SHAKE256\n(FIPS 202)" as sha3 #LightGreen
-    component "AES-256-GCM\n(FIPS 197)" as aes #LightYellow
-    component "ML-KEM-768\n(FIPS 203)" as kem #LightYellow
-    component "ML-DSA-65\n(FIPS 204)" as dsa #LightYellow
-    component "CSPRNG\n(RDRAND/RNDR seeded)" as rng #LightYellow
+frame "Crypto Module Boundary (crate smallaios-security)" as cmb #LightCyan {
+    component "SHA-3-256\n(FIPS 202)" as sha3 #LightGreen
+    component "AES-256-GCM\n(FIPS 197, SP 800-38D)" as aes #LightGreen
+    component "SHA-256/384, HMAC, HKDF\n(FIPS 180-4, FIPS 198-1, SP 800-56C)" as sha2 #LightGreen
+    component "ECDSA-P256\nRSA-PSS (*)\n(FIPS 186-5, verify only)" as ecdsa #LightGreen
+    component "X25519\nEd25519 (*)\nChaCha20-Poly1305, Argon2id\n(RFC algorithms, X25519, ChaCha20\nand Argon2id are not FIPS approved)" as rfc #LightGreen
 
-    component "Key Manager\n(SC-12)" as km #LightGreen
-    component "Self-Test (KATs)\n(Boot-time)" as kat #LightGreen
+    component "ML-KEM-768 (*)\n(FIPS 203)\nbelow CNSA 2.0" as kem #LightGreen
+    component "ML-DSA-65 (*)\n(FIPS 204)\nbelow CNSA 2.0" as dsa #LightYellow
+    component "SHAKE256 (*) and CSPRNG\n(FIPS 202)" as rng #LightGreen
+
+    component "Key Manager\n(SC-12)" as km #LightYellow
+    component "Self-Test\nSHA-3 only,\nnot called at boot" as kat #LightYellow
     component "Constant-Time\nOperations" as ct #LightGreen
-
-    note as legend
-        Green = Production-quality
-        Yellow = Stub (awaiting impl)
-    end note
 }
 
-' Inputs
-rectangle "Plaintext\nData" as pt_in
-rectangle "Ciphertext\nData" as ct_in
-rectangle "Key Material\nRequests" as key_req
+' Users of the module today
+rectangle "TLS 1.3 client\n(crate tls-client,\ncontainer feature audit-export)" as tls
+rectangle "Audit hash chain\n(crate mgmt,\ncontainer feature audit-export)" as chain
+rectangle "Management console login\n(crate auth,\ncontainer feature audit-export)" as login
+rectangle "Signed images and updates\n(crate fs, no program\nuses it yet)" as fs
+rectangle "QUIC in crate net\n(XOR stand-ins, does NOT\nuse this module)" as quic #MistyRose
 
-' Outputs
-rectangle "Ciphertext\nOutput" as ct_out
-rectangle "Plaintext\nOutput" as pt_out
-rectangle "Signatures" as sig_out
-rectangle "Key Pairs" as kp_out
-rectangle "Hash Digests" as hash_out
+tls --> aes : "records"
+tls --> sha2 : "key schedule"
+tls --> ecdsa : "certificates"
+tls --> rfc : "key exchange,\ncertificates"
+tls --> kem : "only with\nrequire_pqc = true"
+tls --> ct
+tls --> rng : "random\nnumbers"
+chain --> sha3 : "record hash"
+login --> rfc : "password hash"
+fs ..> dsa : "verify"
+fs ..> sha3 : "hash"
 
-' I/O flows
-pt_in --> aes : "encrypt"
-ct_in --> aes : "decrypt"
-aes --> ct_out
-aes --> pt_out
+' Planned
+km ..> rng : "entropy (planned)"
+km ..> kem : "keys (planned)"
+km ..> dsa : "keys (planned)"
+kat --> sha3 : "2 known answers"
+kat ..> aes : "planned"
+kat ..> kem : "planned"
+kat ..> dsa : "planned"
 
-pt_in --> sha3 : "hash"
-sha3 --> hash_out
-
-key_req --> km : "generate/rotate"
-km --> rng : "entropy"
-km --> kp_out
-
-pt_in --> dsa : "sign"
-dsa --> sig_out
-
-pt_in --> kem : "encapsulate"
-ct_in --> kem : "decapsulate"
-
-' Internal flows
-km --> aes : "session keys"
-km --> dsa : "signing keys"
-km --> kem : "KEM keys"
-kat --> sha3 : "KAT vectors"
-kat --> aes : "KAT vectors"
-kat --> kem : "KAT vectors"
-kat --> dsa : "KAT vectors"
+legend right
+  |= Mark |= Meaning |
+  | <#LightGreen> green | works: used by a program, at least in an optional build |
+  | <#LightYellow> yellow | library only: code and unit tests, no program calls it |
+  | <#MistyRose> red | stand-in, gives no protection |
+  | dashed arrow | library only or planned |
+  | (*) | not yet checked against official test vectors |
+endlegend
 
 @enduml

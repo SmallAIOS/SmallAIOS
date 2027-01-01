@@ -1,7 +1,12 @@
 # gpu-embedding-lookup Specification
 
 ## Purpose
-TBD - created by archiving change transformer-gpu-kernels-v1. Update Purpose after archive.
+
+Defines the CUDA kernel for `Gather` along axis 0, which looks up token
+embeddings as the first step of a transformer forward pass and leaves the
+result in GPU memory. Other axes and data types are rejected before a kernel
+is launched.
+
 ## Requirements
 ### Requirement: GPU Gather for embedding lookup
 The runtime SHALL provide a GPU implementation of `Gather` with `axis=0` for indexed embedding lookup, producing device-resident output tensors without host transfer.

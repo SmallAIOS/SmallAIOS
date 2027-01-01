@@ -5,21 +5,19 @@
 //! write paths.
 //!
 //! All values here are **public format-spec constants** pinned to the
-//! v2.10.0 SPEC.md commit, not secrets. CodeQL's
-//! `rust/hard-coded-cryptographic-value` rule is suppressed via
-//! standalone-line `lgtm[...]` directives.
+//! v2.10.0 SPEC.md commit, not secrets.
 
 // ─── Format constants (pinned to v2.10.0 SPEC.md) ───────────────────────────
 
 /// littlefs v2 superblock magic (`b"littlefs"`).
-// lgtm[rust/hard-coded-cryptographic-value] — littlefs format-spec magic byte sequence, not a secret
+// littlefs format-spec magic byte sequence, not a secret
 pub(super) const LFS2_SUPERBLOCK_MAGIC: [u8; 8] = *b"littlefs";
 
 /// littlefs v2 major version.
 pub(super) const LFS2_MAJOR_VERSION: u16 = 2;
 
 /// CRC32C (Castagnoli) polynomial, reflected form.
-// lgtm[rust/hard-coded-cryptographic-value] — public CRC polynomial, not a secret
+// Public CRC polynomial, not a secret
 pub(super) const CRC32C_POLY_REFLECTED: u32 = 0x82F63B78;
 
 /// Maximum reasonable name length we accept from a tag (sanity bound).
