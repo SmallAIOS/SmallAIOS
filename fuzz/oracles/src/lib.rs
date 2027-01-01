@@ -67,8 +67,10 @@ pub fn check(name: &str, rounds: u64, compare: impl Fn(&mut Input) -> Result<(),
     println!("{name}: {rounds} rounds agree, ORACLE_SEED={seed}");
 }
 
-/// An error that shows the input unless both sides are equal.
-pub fn same<T: PartialEq + AsHex>(
+/// An error that names the place of the first difference and shows the input,
+/// unless both sides are equal. The two results stay out of the message: some
+/// are secrets, and the seed and the round are enough to compute them again.
+pub fn same<T: PartialEq + Difference>(
     what: &str,
     ours: &T,
     theirs: &T,
@@ -82,9 +84,8 @@ pub fn same<T: PartialEq + AsHex>(
         .map(|(name, value)| format!("\n  {name} = {}", hex(value)))
         .collect();
     Err(format!(
-        "{what} differs\n  ours   = {}\n  theirs = {}\ninput:{input}",
-        ours.as_hex(),
-        theirs.as_hex()
+        "{what} differs: {}\ninput:{input}",
+        ours.difference(theirs)
     ))
 }
 
@@ -92,19 +93,32 @@ pub fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub trait AsHex {
-    fn as_hex(&self) -> String;
+pub trait Difference {
+    /// How `self` (ours) differs from `theirs`, without the values.
+    fn difference(&self, theirs: &Self) -> String;
 }
 
-impl AsHex for Vec<u8> {
-    fn as_hex(&self) -> String {
-        hex(self)
+impl Difference for Vec<u8> {
+    fn difference(&self, theirs: &Self) -> String {
+        let at = (0..self.len().min(theirs.len()))
+            .find(|&i| self[i] != theirs[i])
+            .unwrap_or(self.len().min(theirs.len()));
+        format!(
+            "first at byte {at}, ours has {} bytes, theirs {}",
+            self.len(),
+            theirs.len()
+        )
     }
 }
 
-impl AsHex for bool {
-    fn as_hex(&self) -> String {
-        self.to_string()
+impl Difference for bool {
+    fn difference(&self, _theirs: &Self) -> String {
+        let text = if *self {
+            "ours is true, theirs false"
+        } else {
+            "ours is false, theirs true"
+        };
+        text.into()
     }
 }
 
@@ -114,12 +128,21 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "round 0: sum differs\n  ours   = 01\n  theirs = 02\ninput:\n  x = ab"
+        expected = "round 0: sum differs: first at byte 1, ours has 2 bytes, theirs 2\ninput:\n  x = ab"
     )]
     fn a_difference_prints_the_input() {
         check("demo", 1, |_| {
-            same("sum", &vec![1], &vec![2], &[("x", &[0xab])])
+            same("sum", &vec![7, 1], &vec![7, 2], &[("x", &[0xab])])
         });
+    }
+
+    #[test]
+    fn a_difference_names_the_place_and_no_value() {
+        let (long, short) = (vec![0xd1, 0xd2, 0xd3], vec![0xd1, 0xd2]);
+        let text = long.difference(&short);
+        assert_eq!(text, "first at byte 2, ours has 3 bytes, theirs 2");
+        assert_eq!(true.difference(&false), "ours is true, theirs false");
+        assert_eq!(false.difference(&true), "ours is false, theirs true");
     }
 
     #[test]

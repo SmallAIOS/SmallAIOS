@@ -18,8 +18,16 @@ use smallaios_net::quic::{
 };
 use smallaios_net::NetError::CryptoUnavailable;
 
+#[path = "test_vectors/quic_refusal.rs"]
+mod made_up;
+
 fn keys() -> PacketProtectionKeys {
-    PacketProtectionKeys::new(&[1; 32], &[2; 12], &[3; 16], CipherSuite::Aes256Gcm)
+    PacketProtectionKeys::new(
+        &made_up::KEY,
+        &made_up::IV,
+        &made_up::HEADER_KEY,
+        CipherSuite::Aes256Gcm,
+    )
 }
 
 #[test]
