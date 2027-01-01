@@ -39,6 +39,10 @@ The vector form SHALL use only instructions from a written list that an integer-
 - **WHEN** a floating-point, 64-bit element or unlisted vector instruction is in the kernel
 - **THEN** the check of the disassembly fails and names it
 
+#### Scenario: Instructions that ran
+- **WHEN** a model answers in QEMU with only the small vector extension
+- **THEN** every vector instruction that was executed is on the list
+
 ### Requirement: Use only where the answer stays right
 A model SHALL be run in this form only if its recorded reference answer stays the same. How often the next token agrees over the test prompts SHALL be recorded.
 

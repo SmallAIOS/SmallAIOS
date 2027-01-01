@@ -14,8 +14,19 @@ No script, program or person in this change SHALL write eFuses, key memory, boot
 - **THEN** a check in CI fails and names the line
 
 #### Scenario: Board unchanged
-- **WHEN** the board is switched off after a session and on again
+- **WHEN** the board is switched off after a session, its SD card put back, and switched on again
 - **THEN** it starts its own system as before the session
+
+### Requirement: No running system is reset
+The SD card with the board's own system SHALL be out of the board whenever a design is loaded or the ARM side is reset through JTAG. The board's own system SHALL be shut down cleanly before the power is cut or the card is taken out.
+
+#### Scenario: Start of a load
+- **WHEN** the load script is about to reset the ARM side
+- **THEN** it asks whether the card is out and the boot firmware is stopped at its prompt, and ends without a yes to both
+
+#### Scenario: Board's own system was running
+- **WHEN** the board's own system has been started for a check
+- **THEN** it is shut down and the power is off before the card is taken out
 
 ### Requirement: Attended only
 Every run on the board SHALL have a person beside it who can cut the power. No remote access, scheduled run or automatic restart SHALL exist.

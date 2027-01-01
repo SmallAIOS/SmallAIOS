@@ -14,7 +14,7 @@ SmallAIOS is meant to run on many processors. Granite 350M answers on AArch64, o
 - **The model as one block in memory.** An ordinary `tar` file with the model's files and their checksums, at an address given in the device tree. QEMU puts it there; on a board a loader does.
 - **Shared answer code.** What `arch/aarch64/src/llm.rs` does for every processor moves to a shared crate and is used by both, not copied.
 - **Scalar first.** The tiny test model in CI, then Granite 350M by hand, with the recorded question and the recorded tokens.
-- **Then vectors (RVV).** The kernel uses the vector kernels of `llm-operator-contract-v1` and gives the same tokens at several vector lengths.
+- **Then vectors (RVV).** The kernel uses the vector kernels of `llm-operator-contract-v1` and gives the same tokens at several vector lengths. It chooses at start, from the device tree, between all vector kernels, only the integer product, and none.
 - **8-bit last.** Granite with 8-bit weights, if `llm-operator-contract-v1` delivers them. This change adds one thing that change does not plan: a product of 8-bit weights with 8-bit activations, which a vector unit without floating point (Zve32x) can do.
 
 **Speed is not a result of this change.** An emulator's speed says nothing about a chip. No tokens per second from QEMU are claimed or compared.
@@ -31,6 +31,7 @@ That change has 0 of 43 tasks done. Each kernel is written once, there.
 | Everything about the RISC-V kernel: faults, heap, tick, unit switch-on, model block, answer path | this change |
 | Granite answering on the RISC-V kernel, in each of the three forms | this change |
 | 8-bit weights times 8-bit activations: trial, contract addition, scalar and RVV form | this change |
+| Choice at start of the vector kernels that run (the contract chooses only at build time) | this change |
 
 The first question of contract task 5.1 is answered by the research for this plan: the pinned nightly has no RVV intrinsics, and inline assembly compiles and ran correctly in QEMU (see `design.md`, D6).
 

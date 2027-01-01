@@ -39,6 +39,10 @@ With vector kernels the answer tokens SHALL equal the same reference at every te
 - **WHEN** one image runs the tiny model at vector lengths of 128, 256 and 1024 bits
 - **THEN** all three runs give the reference tokens
 
+#### Scenario: Integer vectors and scalar rest
+- **WHEN** the same image runs the tiny model and Granite 350M with 8-bit weights on a processor with only the small vector extension
+- **THEN** the tokens equal the reference recorded for 8-bit weights
+
 #### Scenario: Lengths that do not divide evenly
 - **WHEN** a product has a length that is no multiple of the vector length
 - **THEN** the result is right and nothing outside the operands is read or written

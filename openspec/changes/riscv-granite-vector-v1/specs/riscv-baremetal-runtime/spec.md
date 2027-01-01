@@ -25,7 +25,7 @@ The first hart the firmware starts SHALL boot the kernel, whatever its number. A
 - **THEN** the kernel boots once and prints that hart's number
 
 ### Requirement: Units are enabled by the kernel
-The kernel SHALL enable the floating-point unit itself. It SHALL enable the vector unit when the build has vector kernels and the device tree names a vector extension, and print the vector length. A build with vector kernels on a processor without them SHALL say so and not start the model.
+The kernel SHALL enable the floating-point unit itself. It SHALL enable the vector unit when the build has vector kernels and the device tree names a vector extension, and print the vector length. It SHALL choose at start, from the device tree and without a rebuild, whether all vector kernels run, only the integer product, or none, and SHALL print the choice. Without a full vector extension no floating-point vector instruction SHALL be executed.
 
 #### Scenario: Firmware leaves the vector unit off
 - **WHEN** a vector build starts on a processor with a small vector extension that the firmware did not enable
@@ -33,7 +33,15 @@ The kernel SHALL enable the floating-point unit itself. It SHALL enable the vect
 
 #### Scenario: No vector unit
 - **WHEN** a vector build starts on a processor without one
-- **THEN** a message says so, and no illegal instruction occurs
+- **THEN** a message says so, the model runs with scalar code, and no illegal instruction occurs
+
+#### Scenario: Integer vectors only
+- **WHEN** the device tree names a small vector extension or the own string of the KR260 design
+- **THEN** only the integer product uses vectors, and every other kernel runs scalar code
+
+#### Scenario: Unit without status registers
+- **WHEN** the vector unit has no `vlenb` and the field `VS` reads zero
+- **THEN** the kernel still finds the vector length and uses the integer product
 
 ### Requirement: Interrupts preserve the interrupted work
 An interrupt SHALL leave all integer and floating-point state of the interrupted code unchanged. No vector instruction SHALL exist in the kernel image outside the named vector kernels.

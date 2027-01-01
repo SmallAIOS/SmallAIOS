@@ -40,7 +40,17 @@ Every exception that is not handled prints `scause`, `sepc`, `stval` and stops, 
 
 ### D2: The kernel switches the units on, and saves what the handler may touch
 
-`sstatus.FS` is set at start. `VS` is set only when the build has vector kernels and the device tree names a vector extension; the kernel then reads `vlenb` and prints it. A build with vector kernels on a processor without them stops with a clear message instead of an illegal instruction.
+`sstatus.FS` is set at start. `VS` is set only when the build has vector kernels and the device tree names a vector extension. The kernel then asks for the greatest length with `vsetvli` (8-bit elements, one register), which is the register length in bytes, and prints it. It does not read `vlenb` and does not demand that `VS` reads back as set: the small unit planned for the chip has neither (`kr260-riscv-vector-v1` D5).
+
+Which vector kernels run is chosen once at start, from the device tree:
+
+| Device tree names | Level | Matrix product with 8-bit weights | Everything else |
+|---|---|---|---|
+| `v` | full | RVV | the contract's RVV kernels, floating point included |
+| `zve32x`, `zve32f`, or the chip's own string | integer | RVV, listed instructions only | scalar |
+| none of them | none | scalar | scalar |
+
+The contract selects kernels when the image is built (its D5, feature `simd-rvv`). That stays: the feature decides which kernels are **in** the image. This change adds which of them **run**, because one image must serve QEMU and a chip on which a floating-point vector instruction traps. `zve32f` counts as integer on purpose: so QEMU takes the chip's path. The addition is offered to the contract with task 5.1. The level is printed, so a slow scalar run is not taken for a vector run.
 
 The target `riscv64gc` lets the compiler use floating-point registers anywhere, the trap handler included. So the trap frame also saves `f0` to `f31` and `fcsr`. It does not save vector registers. Instead vector instructions exist only inside the named assembly kernels (D6), and a check of the disassembly proves that no other function has one.
 
@@ -77,7 +87,7 @@ Every kernel asks for its length with `vsetvli` and never assumes one. Two profi
 | V | `v=true`, `vlen` 128, 256 and 1024 | `f32`, BF16 and integer kernels |
 | small | `v=false,zve32f=true`, `vlen` 64 and 128 | integer kernels only |
 
-QEMU 8.2.2 has no `zve32x` switch (tried). `zve32f` is the nearest, and it would let a floating-point vector instruction pass. Therefore a check of the disassembly fails if an integer kernel contains a vector instruction outside a written list. That list is the instruction set the chip's unit must have, and `kr260-riscv-vector-v1` takes it from here.
+QEMU 8.2.2 has no `zve32x` switch (tried). `zve32f` is the nearest, and it would let a floating-point vector instruction pass. Two checks close that gap. The disassembly check fails if an integer kernel contains a vector instruction outside a written list. It cannot tell which kernels are reached, and the image does hold floating-point ones. So in the small profile QEMU also writes down the code it runs (`-d in_asm`; tried with a small program, it lists the vector instructions), and the check fails if any vector instruction there is outside the list. That list is the instruction set the chip's unit must have, and `kr260-riscv-vector-v1` takes it from here.
 
 An integer dot product written this way gave the scalar result in S-mode at 128 to 1024 bits with `v=true` and 32 to 128 with `zve32f` (tried, 100 elements). That shows correct results in an emulator and no more.
 
@@ -111,7 +121,7 @@ UART: base, `reg-shift`, `reg-io-width`, `clock-frequency`, `current-speed`. The
 - **[The contract is late]** → groups 1 to 4 stand alone and are the release goal. Vector code is not written here as a stopgap, because it would be written twice.
 - **[The real model takes too long in QEMU]** → only the tiny model is in CI; the real one is run by hand without a time claim.
 - **[Moving the answer code breaks the Orin]** → own commit, same lines, AArch64 tests unchanged; the next Orin session confirms it on the board.
-- **[QEMU forgives what a chip does not]** (misaligned access, missing fences, vector instructions outside the small profile) → the disassembly check, and simulation of the real design in the next change.
+- **[QEMU forgives what a chip does not]** (misaligned access, missing fences, vector instructions outside the small profile) → the checks of D6 on the image and on the code that ran, and simulation of the real design in the next change.
 - **[OpenSBI picks another hart]** → tried with `-smp 4`: it chose hart 2, 3, 0, 3, 0, 0 in six starts. The first hart that arrives boots.
 
 ## Open Questions

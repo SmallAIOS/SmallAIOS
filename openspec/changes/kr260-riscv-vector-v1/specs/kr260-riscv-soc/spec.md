@@ -7,11 +7,19 @@ Defines the RISC-V system in the KR260's programmable fabric on which SmallAIOS 
 ## ADDED Requirements
 
 ### Requirement: One kernel image
-The kernel image that runs in QEMU SHALL run on the simulated design and on the board without a rebuild. Differences SHALL be in the device tree only.
+The kernel image that runs in QEMU SHALL run on the simulated design and on the board without a rebuild. Differences SHALL be in the device tree only, including which vector instructions the kernel may use.
 
 #### Scenario: Same file
 - **WHEN** a gate is recorded
 - **THEN** the checksum of the kernel image equals the one that passed in QEMU
+
+#### Scenario: Own instruction in the image
+- **WHEN** the image holds a form of the product with an own instruction that QEMU does not know
+- **THEN** QEMU and every device tree without the string for it take the form with ratified instructions, and the own form has passed in simulation with this image before it runs on the board
+
+#### Scenario: Two clocks
+- **WHEN** one bitstream runs at 33.333 and then at 66.667 MHz
+- **THEN** only the device tree and the clock setting differ, and serial text and time are right at both
 
 ### Requirement: Address map of QEMU virt
 Timer, interrupt controller, serial port and memory SHALL have the base addresses of QEMU's `virt` machine.
@@ -21,11 +29,19 @@ Timer, interrupt controller, serial port and memory SHALL have the base addresse
 - **THEN** the four base addresses are equal, and every other difference is on a written list
 
 ### Requirement: Memory window with borders
-The RISC-V side SHALL reach only the upper 2 GiB of the board's memory. An access outside SHALL be answered with an error inside the fabric and not reach the memory controller.
+The RISC-V side SHALL reach only the upper 2 GiB of the board's memory. An access outside SHALL NOT reach the memory controller. An access by the kernel outside the window and the devices SHALL fault in the core with its address. The border in the fabric SHALL stop whatever passes the core, and SHALL keep the first refused address until reset.
 
-#### Scenario: Access past the end
-- **WHEN** the core or the vector unit accesses an address outside the window, in simulation and on the board
-- **THEN** the kernel prints a fault with that address, and the ARM program goes on
+#### Scenario: Load or store past the end
+- **WHEN** the kernel loads from or stores to an address outside the window, in simulation and on the board
+- **THEN** it prints a load or store fault with that address, and the ARM program goes on
+
+#### Scenario: Vector load past the end
+- **WHEN** a vector load touches an address outside the window
+- **THEN** the kernel prints a load fault with the first address outside
+
+#### Scenario: Store that the core lets through
+- **WHEN** a test in machine mode stores outside the window, where the core reports nothing
+- **THEN** ARM memory is unchanged, the ARM program prints the address from the border's register and puts the RISC-V side into reset
 
 ### Requirement: One owner at a time
 While the RISC-V side is out of reset, no ARM code and no debugger SHALL access its window. Images SHALL be written and checked only while it is in reset.

@@ -34,7 +34,7 @@ All on a PC. Numbers such as "contract 5.2" are tasks of `llm-operator-contract-
 ## 5. Vectors (after contract groups 1 and 2 and task 5.2)
 
 - [ ] 5.1 Hand the finding on intrinsics and the assembly pattern to contract 5.1; verify it is written in `docs/llm-operator-contract.md`
-- [ ] 5.2 Enable the vector unit from the kernel, print the vector length, refuse politely without one; verify in QEMU with `v=true`, with `zve32f` only, and with neither
+- [ ] 5.2 Enable the vector unit from the kernel, print the vector length, and choose the level full, integer or none from the device tree (`design.md` D2); verify with host tests for every string, the chip's own included, and in QEMU from one image with `v=true`, with `zve32f` only, and with neither, that the level is printed and no illegal instruction occurs
 - [ ] 5.3 Check the image for vector instructions outside the named kernels; verify the check fails on a planted one, and run it in CI
 - [ ] 5.4 Answer with the tiny model through the contract's RVV kernels at 128, 256 and 1024 bits from one image, in CI; verify the reference tokens at all three
 - [ ] 5.5 Run Granite 350M with vectors at two lengths by hand; verify the reference tokens
@@ -44,9 +44,10 @@ All on a PC. Numbers such as "contract 5.2" are tasks of `llm-operator-contract-
 - [ ] 6.1 Try 8-bit weights with 8-bit activations in the Python reference on the PC, before any Rust; verify the recorded answer, record agreement over the fixture prompts, and give the owner the choices of `design.md` D7 if it changes
 - [ ] 6.2 Add the integer form to the contract document and its scalar form beside contract 6.3, with exact test vectors; verify against the Python results bit for bit
 - [ ] 6.3 Write its RVV form in RVV 1.0 and the list of instructions it uses; verify equal sums for all lengths up to 130 and at 1,024 and 2,048, in the V profile at 128, 256 and 1024 bits and the small profile at 64 and 128, and that the check refuses a planted floating-point vector instruction
-- [ ] 6.4 Load an 8-bit model block made with the converter of contract 6.5; verify the tiny model in CI against a reference recorded for this form
-- [ ] 6.5 Run Granite 350M in this form in QEMU by hand; verify the recorded tokens
-- [ ] 6.6 Independent review of groups 5 and 6; verify every confirmed finding is fixed
+- [ ] 6.4 Load an 8-bit model block made with the converter of contract 6.5; verify the tiny model in CI against a reference recorded for this form, from one image at the levels full, integer and none
+- [ ] 6.5 Add the check of the code that ran: in the small profile (`v=false,zve32f=true`) every vector instruction QEMU runs during the tiny model's answer is on the list of 6.3; verify it in CI at `vlen` 64 and 128, and that it fails when the level full is forced
+- [ ] 6.6 Run Granite 350M in this form in QEMU by hand, in the V profile and in the small profile; verify the recorded tokens in both, and the check of 6.5 on the small one
+- [ ] 6.7 Independent review of groups 5 and 6; verify every confirmed finding is fixed
 
 ## 7. Integration checks
 
@@ -56,4 +57,4 @@ All on a PC. Numbers such as "contract 5.2" are tasks of `llm-operator-contract-
 ## Workflow follow-up
 
 - If the contract is late, move groups 5 and 6 to a follow-up change or a later release; v0.5.0 does not wait for them.
-- `kr260-riscv-vector-v1` starts its board work from group 3, and its vector unit from the instruction list of 6.3.
+- `kr260-riscv-vector-v1` starts its board work from group 3, and its vector unit from the instruction list of 6.3 and the integer level of 5.2 and 6.5.
