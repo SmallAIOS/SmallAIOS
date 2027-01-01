@@ -566,7 +566,7 @@ So uncached 4 KiB pages give four fifths of what the memory can deliver at 204 M
 - **The CPU clears the old mark, writes the place in full and cleans it.** A used place is first compared with what its last launch had. Only then it is written over.
 - **The second reader** has both formulas in decimal. For a place that is used again it reads this place and the whole ring: each entry must be 0 or that of the last launch it had, and between the old and the new put pointer there is one entry, ours. Everything else is read after each part, and in the minute every 5 s.
 - **Vectors move, too.** Before each launch the CPU writes a vector to one of four places, always another one than was there. A GPU that sees old memory gives the results of another vector, and the report names it. An old bank or descriptor gives another shape's results, and an old list of commands an old mark. The model of the GPU does each of the four, and each ends the step.
-- **The minute ends** at the end of a launch after 60 s, or after 120,000 launches, which is only told. The gate is asked before each doorbell.
+- **The minute ends** at the end of a launch after 60 s, or after 120,000 launches, which is only told (240,000 since 2027-01-01, see `orin-llm-speed-v1`, design decision 15). The gate is asked before each doorbell.
 - **Told:** the time of a round for the kernels alone and with everything between them, what a launch takes beside its kernel, GB/s, bits, the memory's rate every 5 s.
 
 **Case 3, the window.** 45 matrices of 7680 x 1024 fill 707,788,800 bytes. One product comes from the region as in case 1, then each of the 45 once.
