@@ -46,6 +46,39 @@ name = "test-result-linux.txt"
 [[test_result]]
 name = "test-result-macos.txt"
 """
+MATRIX = """\
+[[group]]
+name = "default"
+crates = ["a"]
+
+[[group]]
+name = "arch-pc"
+crates = ["b"]
+host_arch = "x86_64"
+
+[[group]]
+name = "by-hand"
+crates = ["c"]
+ci = false
+
+[[group]]
+name = "conformance"
+crates = ["c"]
+ci = false
+test_targets = ["t"]
+
+[[group]]
+name = "arch-apple"
+crates = ["d"]
+runner = "macos-latest"
+"""
+DEFAULT_OK = "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
+REST_OK = (
+    "[test-matrix] group 'arch-pc': OK — 5 tests executed (floor 4)\n"
+    "[test-matrix] group 'conformance': OK — 170 tests executed (floor 170)\n"
+)
+APPLE_SKIPPED = "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macos-latest)\n"
+APPLE_OK = "[test-matrix] group 'arch-apple': OK — 8 tests executed (floor 8)\n"
 ARCHIVE = """
 [[archive]]
 name = "board-v{version}.zip"
@@ -71,6 +104,8 @@ class ReleaseFilesTests(unittest.TestCase):
         (self.root / "docs/releases").mkdir(parents=True)
         self.list = self.root / "ci/release-files.toml"
         self.list.write_text(LIST, encoding="utf-8")
+        self.matrix = self.root / "ci/test-matrix.toml"
+        self.matrix.write_text(MATRIX, encoding="utf-8")
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text('[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8")
         self.changelog = self.root / "CHANGELOG.md"
@@ -344,16 +379,15 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assert_bad_list(LIST.split("[[test_result]]")[0], "names no test result")
 
     def test_write_test_result_is_accepted_by_the_check(self):
-        log = self.root / "run.log"
-        log.write_text(
-            "running 3 tests\n"
-            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n",
-            encoding="utf-8",
-        )
-        for name in RESULTS:
+        logs = {"linux": "running 3 tests\n" + DEFAULT_OK + REST_OK + APPLE_SKIPPED,
+                "macos": APPLE_OK}
+        for name, (runner, text) in zip(RESULTS, logs.items()):
             (self.artifacts / name / name).unlink()
+            log = self.root / "run.log"
+            log.write_text(text, encoding="utf-8")
             result = self.run_script("test-result", "--name", name, "--commit", COMMIT,
-                                     "--log", str(log), "--out", str(self.artifacts / name))
+                                     "--log", str(log), "--runner", runner,
+                                     "--out", str(self.artifacts / name))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         text = (self.artifacts / RESULTS[0] / RESULTS[0]).read_text(encoding="utf-8")
         self.assertIn("7320 tests executed", text)
@@ -363,15 +397,17 @@ class ReleaseFilesTests(unittest.TestCase):
         log = self.root / "run.log"
         log.write_text("nothing ran\n", encoding="utf-8")
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--log", str(log), "--out", str(self.root))
+                                 "--log", str(log), "--runner", "linux",
+                                 "--out", str(self.root))
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.root / "r.txt").exists())
 
-    def write_result(self, log_text):
+    def write_result(self, log_text, runner="linux"):
         log = self.root / "run.log"
         log.write_text(log_text, encoding="utf-8")
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--log", str(log), "--out", str(self.root))
+                                 "--log", str(log), "--runner", runner,
+                                 "--out", str(self.root))
         return result, (self.root / "r.txt")
 
     def test_write_test_result_refuses_a_log_with_a_failed_group(self):
@@ -404,18 +440,44 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse(target.exists())
 
-    def test_write_test_result_accepts_skipped_groups_beside_passed_ones(self):
-        result, target = self.write_result(
-            "[test-matrix] group 'default': OK — 7320 tests executed (floor 5000)\n"
-            "[test-matrix] group 'arch-apple': SKIPPED on this host (needs macOS)\n"
-        )
+    def test_write_test_result_accepts_a_skipped_macos_group_on_linux(self):
+        result, target = self.write_result(DEFAULT_OK + REST_OK + APPLE_SKIPPED)
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("groups passed: 1", target.read_text(encoding="utf-8"))
+        self.assertIn("groups passed: 3", target.read_text(encoding="utf-8"))
+
+    def test_write_test_result_refuses_a_skipped_group_of_its_runner(self):
+        result, target = self.write_result(
+            "[test-matrix] group 'default': SKIPPED on this host (needs host_arch aarch64)\n"
+            + REST_OK
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: default;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_group_that_is_not_in_the_log(self):
+        result, target = self.write_result(DEFAULT_OK)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: arch-pc, conformance;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_on_macos_needs_the_macos_group(self):
+        result, target = self.write_result(DEFAULT_OK + REST_OK + APPLE_SKIPPED, "macos")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("shows no pass of: arch-apple;", result.stdout)
+        self.assertFalse(target.exists())
+
+    def test_write_test_result_refuses_a_matrix_without_a_group_for_the_runner(self):
+        self.matrix.write_text(MATRIX.split('[[group]]\nname = "arch-apple"')[0], encoding="utf-8")
+        result, target = self.write_result(DEFAULT_OK, "macos")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("has 0 group(s) for macos", result.stdout)
+        self.assertFalse(target.exists())
 
     def test_write_test_result_needs_a_log(self):
         result = self.run_script("test-result", "--name", "r.txt", "--commit", COMMIT,
-                                 "--out", str(self.root))
+                                 "--runner", "linux", "--out", str(self.root))
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("required: --log", result.stderr)
         self.assertFalse((self.root / "r.txt").exists())
 
     def test_draft_mark_split_over_two_lines_stops(self):

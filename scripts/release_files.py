@@ -12,9 +12,10 @@ Spec: release-process. The list is `ci/release-files.toml`.
         Print the container image and its platforms as JSON.
 
     release_files.py test-result --name NAME --commit SHA --log FILE
+            --runner linux|macos
         Read the log of `scripts/test_matrix.py` and write a test result
-        file, but only if the log shows at least one group that passed and
-        no group that failed.
+        file, but only if no group failed and every group passed that
+        `ci/test-matrix.toml` has for this runner. A skipped group stops it.
 
     release_files.py notes --version V
         Check on your own machine, before a rehearsal, that Cargo.toml has
@@ -54,8 +55,12 @@ import shutil
 import sys
 import tomllib
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import test_matrix  # noqa: E402  (same folder)
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_LIST = "ci/release-files.toml"
+TEST_MATRIX = "ci/test-matrix.toml"
 CHECKSUM_FILE = "SHA256SUMS"
 CHANGELOG = "CHANGELOG.md"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
@@ -460,6 +465,21 @@ def assemble(args):
     return 0
 
 
+def expected_groups(root, runner):
+    """The test groups that a release needs from this runner.
+
+    The same choice as `test_matrix.py --run-all`, but without a look at the
+    machine: a group with a wrong `host_arch` is then missed and not skipped.
+    Each group that is not for macOS belongs to the Linux job.
+    """
+    groups, _ = test_matrix.load_matrix(root / TEST_MATRIX)
+    return sorted(
+        name for name, group in groups.items()
+        if (group.get("ci", True) or group.get("test_targets"))
+        and test_matrix.on_runner(group, ["macos"]) == (runner == "macos")
+    )
+
+
 def write_test_result(args):
     if not FILE_NAME.match(args.name):
         print(f"release-files: not a plain file name: {args.name!r}")
@@ -471,7 +491,12 @@ def write_test_result(args):
     # ends with one line: "OK — n tests executed", "FAIL ..." or "SKIPPED ...".
     log = pathlib.Path(args.log).read_text(encoding="utf-8", errors="replace")
     summary = [line for line in log.splitlines() if line.startswith(TEST_LINE)]
-    passed = [line for line in summary if re.search(r": OK — [1-9][0-9]* tests executed", line)]
+    passed = {
+        match.group(1) for match in
+        (re.match(r"\[test-matrix\] group '([^']+)': OK — [1-9][0-9]* tests executed", line)
+         for line in summary)
+        if match
+    }
     failed = [line for line in summary if "FAIL" in line]
     if failed:
         print(f"release-files: {args.log} shows {len(failed)} failed line(s); no result written:")
@@ -482,6 +507,14 @@ def write_test_result(args):
         print(
             f"release-files: {args.log} shows no test group that passed "
             f"({len(summary)} line(s) of the test matrix); no result written"
+        )
+        return 1
+    expected = expected_groups(pathlib.Path(args.root).resolve(), args.runner)
+    missed = [name for name in expected if name not in passed]
+    if missed or not expected:
+        print(
+            f"release-files: {TEST_MATRIX} has {len(expected)} group(s) for {args.runner}, and "
+            f"{args.log} shows no pass of: {', '.join(missed) or '(no group)'}; no result written"
         )
         return 1
     lines = [f"commit: {args.commit}\n", "result: passed\n", f"groups passed: {len(passed)}\n", "\n"]
@@ -505,6 +538,7 @@ def main(argv=None):
     result.add_argument("--name", required=True)
     result.add_argument("--commit", required=True)
     result.add_argument("--log", required=True)
+    result.add_argument("--runner", required=True, choices=("linux", "macos"))
     result.add_argument("--out", default=".")
     only_notes = commands.add_parser("notes")
     only_notes.add_argument("--version", required=True)
