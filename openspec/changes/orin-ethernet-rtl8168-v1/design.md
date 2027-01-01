@@ -55,7 +55,7 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | No ACPI table is installed on a boot from the USB stick | visit 2 |
 | The board's firmware is L4T 36.4.7; the nearest published source is tag `r36.4.5` | board; source. Visit 2: the firmware names itself 36.4.7 and did at the handover what that source says (port 8 off) |
 | On a boot from the USB stick UEFI starts the ports of segments 1, 4, 7 and 8 and the Realtek chip, gives the chip its memory addresses, and binds three network services to it | visit 2. So the quick boot of the Jetson build (`CONFIG_BOOT_QUICK_BOOT_ENABLED=y`) does not skip them, at least on that boot |
-| UEFI has no SMMU driver in that source tree, and its Realtek driver still works. So at that moment the SMMU lets the chip's memory traffic through | source (inference). Visit 2 could **not** confirm it: UEFI does not map the SMMU's page, so the register was not read (D12) |
+| UEFI has no SMMU driver in that source tree, and its Realtek driver still works. So at that moment the SMMU lets the chip's memory traffic through | source (inference). Visit 2 could **not** confirm it: the page is not mapped for writing (most likely not mapped at all), so the register was not read (D12) |
 | A different hobby kernel reports this chip working after a UEFI boot on an Orin Nano, with region 2 at `0x35_2800_4000`, at 941 Mbit/s | source: an issue in another project. Shows it can be done; nothing else is taken from it |
 
 ### What SmallAIOS has
@@ -171,7 +171,7 @@ A read that simply never returns cannot be caught. That is why each first access
 | Port and chip after the handover, control block | not read, because the port is off |
 | 16 MiB pattern after 10 s | intact |
 
-The rest was as in a normal boot: fan at full speed 249 ms after the handover and turning at 6,219 to 6,311 rpm, 90 heartbeats with `unexpected=0`, work accepted, 38.0 to 38.3 °C, live panel on, no `FATAL`.
+The rest was as in a normal boot: fan at full speed 249 ms after the handover and turning at 6,219 to 6,311 rpm, 90 heartbeats with `unexpected=0`, work accepted, 37.8 to 38.3 °C, live panel on, no `FATAL`.
 
 The PHY patch word and Realtek's name for the variant are not among the probe's questions. They stay open until visit 1 or visit 4.
 
@@ -236,7 +236,7 @@ What limits the damage without touching a register:
 - A receiver left on stops by itself when its ring is used up, because nobody hands the entries back.
 - Neither is certain. To be certain, bus mastering would have to be switched off: one register write, which is **not approved and not built in**.
 
-So the image looks. Right after the handover it takes a sum of every page UEFI did not leave free (types 2 to 6, 9 and 10), and compares when the kernel is up, after the probe's ten seconds, and after five minutes. It prints how many pages changed and where, never what is in them. It **cannot see**: writes before the first sum; the pages it leaves out because the kernel writes there (page tables, the stack and its surroundings); free memory, with the heap in it, outside the 16 MiB pattern; the kernel's own image; memory UEFI calls reserved.
+So the image looks. Right after the handover it takes a sum of every page UEFI did not leave free (types 2 to 6, 9 and 10), and compares when the kernel is up, after the probe's ten seconds, and after five minutes. It prints how many pages changed and where, never what is in them. An abort that arrives during such a pass is printed with its syndrome, and the page is read again, so it is neither lost nor taken for a change. A `>>` line comes right after the handover and before each pass, so that a stop there is not blamed on UEFI's exit. It **cannot see**: writes before the first sum; the pages it leaves out because the kernel writes there (page tables, the stack and its surroundings); free memory, with the heap in it, outside the 16 MiB pattern; the kernel's own image; memory UEFI calls reserved.
 
 **What else stays on** (source; the board has to show it):
 
