@@ -709,6 +709,16 @@ check-size-jetson: build-kernel-jetson
 sdcard-jetson: build-kernel-jetson
     ./scripts/make-sdcard-jetson.sh
 
+# === Roadmap ===
+
+# Check openspec/roadmap.toml and print what a sync to GitHub would do
+roadmap-check:
+    python3 -I scripts/roadmap_sync.py
+
+# Write the OpenSpec changes to the GitHub project (needs the gh scope "project")
+roadmap-sync:
+    python3 -I scripts/roadmap_sync.py --apply
+
 # === Clean ===
 
 # Remove all build artifacts
