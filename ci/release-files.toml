@@ -8,21 +8,17 @@
 #
 # To add or remove a release file, change this list and nothing else.
 #
-# Open entries (change release-v0-3-0-readiness-v1):
-# - task 5.1 adds the Orin NX archive;
-# - task 5.2 removes `smallaios-x86_64`, which has no recorded boot.
+# Open entry (change release-v0-3-0-readiness-v1):
+# - task 5.1 adds the Orin NX archive.
+#
+# `smallaios-x86_64` is not on this list: no boot of it is recorded
+# (docs/local-testing.md, "QEMU Bare-Metal Boot"). CI still builds it.
 
 # The release notes, written by hand. `{version}` is the version without "v".
 notes = "docs/releases/v{version}.md"
 
 # Bare-metal kernels. `name` is the name of the built binary, of the CI
 # artifact and of the release file.
-[[kernel]]
-name = "smallaios-x86_64"
-target = "x86_64-unknown-none"
-package = "smallaios-arch-x86_64"
-rustflags = "-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel"
-
 [[kernel]]
 name = "smallaios-aarch64"
 target = "aarch64-unknown-none"

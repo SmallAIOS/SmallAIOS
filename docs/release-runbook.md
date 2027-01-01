@@ -240,11 +240,17 @@ Check:
 gh run list --workflow release.yml --limit 1
 docker run --rm -d --name smallaios-check -p 8080:8080 "ghcr.io/smallaios/smallaios:$V"
 curl -sf http://localhost:8080/healthz
+docker exec smallaios-check /smallaios --health-check      # prints "ok", exit code 0
 docker stop smallaios-check
 docker buildx imagetools inspect "ghcr.io/smallaios/smallaios:$V"      # lists linux/amd64 and linux/arm64
 ```
 
-Run the three `docker run`, `curl`, `docker stop` lines on an x86-64 and on an ARM64 machine.
+`--health-check` asks the running server at `/healthz` and starts nothing itself, so it is run
+inside the container that `docker run -d` started. Without a running server it ends with exit
+code 1: `docker run --rm "ghcr.io/smallaios/smallaios:$V" --health-check` must fail.
+
+Run the four `docker run`, `curl`, `docker exec`, `docker stop` lines on an x86-64 and on an
+ARM64 machine.
 Then download one file from the release page as a stranger would, and check it with the
 command in the notes.
 
