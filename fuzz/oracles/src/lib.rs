@@ -100,14 +100,10 @@ pub trait Difference {
 
 impl Difference for Vec<u8> {
     fn difference(&self, theirs: &Self) -> String {
-        let at = (0..self.len().min(theirs.len()))
-            .find(|&i| self[i] != theirs[i])
-            .unwrap_or(self.len().min(theirs.len()));
-        format!(
-            "first at byte {at}, ours has {} bytes, theirs {}",
-            self.len(),
-            theirs.len()
-        )
+        match self.iter().zip(theirs).position(|(a, b)| a != b) {
+            Some(at) => format!("first at byte {at}"),
+            None => "one is the beginning of the other".into(),
+        }
     }
 }
 
@@ -127,9 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic(
-        expected = "round 0: sum differs: first at byte 1, ours has 2 bytes, theirs 2\ninput:\n  x = ab"
-    )]
+    #[should_panic(expected = "round 0: sum differs: first at byte 1\ninput:\n  x = ab")]
     fn a_difference_prints_the_input() {
         check("demo", 1, |_| {
             same("sum", &vec![7, 1], &vec![7, 2], &[("x", &[0xab])])
@@ -139,8 +133,8 @@ mod tests {
     #[test]
     fn a_difference_names_the_place_and_no_value() {
         let (long, short) = (vec![0xd1, 0xd2, 0xd3], vec![0xd1, 0xd2]);
-        let text = long.difference(&short);
-        assert_eq!(text, "first at byte 2, ours has 3 bytes, theirs 2");
+        assert_eq!(long.difference(&short), "one is the beginning of the other");
+        assert_eq!(long.difference(&vec![0xd1, 0xd4]), "first at byte 1");
         assert_eq!(true.difference(&false), "ours is true, theirs false");
         assert_eq!(false.difference(&true), "ours is false, theirs true");
     }
