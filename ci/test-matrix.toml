@@ -30,8 +30,8 @@ schema = 1
 name = "default"
 crates = ["smallaios-kernel", "smallaios-security", "smallaios-compute", "smallaios-sched-types", "smallaios-onnx-rt", "smallaios-ipc", "smallaios-net", "smallaios-posix", "smallaios-container", "smallaios-bus", "smallaios-peripheral", "smallaios-usb", "smallaios-sdr", "smallaios-bench", "smallaios-auth", "smallaios-mgmt", "smallaios-fs", "xtask"]
 features = ["smallaios-net/tegra-net", "smallaios-peripheral/full-peripheral"]
-# 7242 observed 2026-12-31
-min_tests = 7200
+# 7392 observed 2026-12-31
+min_tests = 7350
 
 [[group]]
 # The replay of the official cryptographic vectors, which "default" also runs.

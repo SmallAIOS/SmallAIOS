@@ -46,7 +46,7 @@ A script takes these numbers from the source and CI compares them
   operator accepts every data type. The [coverage roadmap](docs/onnx-coverage-roadmap.md) lists what is missing.
 - **<!--count:syscalls-->73<!--/count--> syscall numbers.** Some handlers still only return "not supported", among them all
   that load or run a model and all for messages between tasks.
-- **At least <!--count:test-floor-->7,200<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
+- **At least <!--count:test-floor-->7,350<!--/count--> tests** in the default test group (<!--count:test-crates-->18<!--/count--> crates): CI fails if fewer run. Further
   groups test optional features. A CI job also fails below <!--count:coverage-floor-->93<!--/count-->% line coverage; it does not block a merge.
 - **<!--count:workspace-members-->28<!--/count--> workspace members:** <!--count:product-crates-->26<!--/count--> SmallAIOS crates and <!--count:tool-crates-->2<!--/count--> developer tools.
 - **<!--count:tla-models-->24<!--/count--> TLA+ models** and **<!--count:spin-models-->7<!--/count--> SPIN models** run in CI; see [Formal Verification](#formal-verification)
@@ -185,7 +185,7 @@ See:
 The [CI pipeline](.github/workflows/ci.yml) runs on every pull request and on every push to `develop` and `main`:
 
 - Format check (`cargo fmt`) and Clippy lint
-- Unit tests: the default group (at least <!--count:test-floor-->7,200<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
+- Unit tests: the default group (at least <!--count:test-floor-->7,350<!--/count--> tests in <!--count:test-crates-->18<!--/count--> crates) and groups for optional features
 - Bare-metal builds (x86-64, AArch64, RISC-V) and their size (< 15 MB)
 - QEMU boot tests for AArch64 and RISC-V. Each reads the boot log. The RISC-V test was repaired on 2026-12-31 and has passed on a PC, not yet in a CI run
 - TLA+ and SPIN models
