@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pathlib
+import re
 import unittest
 
 REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
@@ -96,7 +97,14 @@ class WorkflowTests(unittest.TestCase):
                 indent = depth
 
     def test_steps_stop_when_a_tool_in_a_pipe_fails(self):
-        self.assertIn("defaults:\n  run:\n    shell: bash\n", self.text)
+        self.assertEqual(self.text.count("\ndefaults:\n  run:\n    shell: bash\n"), 1)
+
+    def test_no_workflow_has_a_top_level_key_twice(self):
+        # GitHub does not start such a file, and PyYAML reads it without a word.
+        for path in sorted((REPOSITORY / ".github/workflows").glob("*.y*ml")):
+            keys = re.findall(r"^([A-Za-z_-]+):", path.read_text(encoding="utf-8"), re.M)
+            twice = sorted({key for key in keys if keys.count(key) > 1})
+            self.assertEqual(twice, [], f"{path.name} has these keys twice")
 
 
 if __name__ == "__main__":
