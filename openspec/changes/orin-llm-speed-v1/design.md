@@ -417,11 +417,22 @@ The limits at the module's input and the heat were compared with NVIDIA's guide 
 | Finding | What was done |
 |---|---|
 | A sensor that stays silent is asked for the whole boot, and each failed look costs a reset of the bus controller | After 10 failed looks in a row serial says that the sensor is not read again in this boot, with the number of resets, and no look follows. This is for a boot in which no rate is raised; with one raised, two failed looks fall back as before. Beside an answer serial now gives the number of resets too. Host test `ten_failed_looks_in_a_row_and_no_fewer_give_the_sensor_up`, boots `t1-silent`, `stage-dies` |
-| Clock 49 was switched on only if the firmware's answer was not "on", and that answer is only what was asked for earlier | The request is always sent. It is the same one request as before, so nothing new can be asked for. V1's answer was "not asked on by this side", so V2 would have sent it anyway. Boots `t1`, `t1-clock-off`, word for word |
+| Clock 49 was switched on only if the firmware's answer was not "on", and that answer is only what was asked for earlier | The request is always sent. It is the same one request as before, so nothing new can be asked for. V1's answer was "not asked on by this side", so V2 would have sent it anyway. Boots `t1` and `board-t1`, word for word, fail without the repair; `t1-clock-off` is our board's own case and passes with and without it |
 | After a bus error in T0 or T1 the boot went on to the answer and the GPU | No answer and no GPU step runs in that boot any more; the gate for work closes as at a stop. Boots `t0-bus-gpu`, `t1-bus-pins-gpu`, `t1-bus-gpu`, `t1-bus-looks`, `answer-bus` |
 | Linux also clears the bus after it was lost, and our kernel does not | Written down in `sources.md`, "The pins and the I2C controller". Not built: the result is "unknown", and nothing is raised |
 
-The first three each have a boot that fails without the repair; that was tried by taking each one out. No other reader has read these repairs yet.)
+The first three each have a boot that fails without the repair; that was tried by taking each one out. No other reader had read these repairs at that time.)
+
+(Fourth read, of these repairs and of the record of V1, at `ad645aa`, 2027-01-01. Two readers, one for safety and one for the record: **both GO for V2**, if V2 gets a sheet of its own that names its own image, and if the boots are attended. The kernel for the board was not changed after it: only QEMU's stand-ins, the tests and the documents were. Their findings:
+
+| Finding | What was done |
+|---|---|
+| V2's boot B (`t1` with step 9 and case 2) is in no test | Boots `stage-minute`, `stage-minute-dies`, `stage-minute-stop` |
+| No boot shows clock 49 refused, or its request not answered | Boots `t1-clock-refused`, `t1-clock-silent`: the stage ends, without the reset and without a touch of the controller |
+| No boot shows that work already under way ends at a bus error that comes later | Boots `t1-bus-work-gpu` (the GPU's power is then not asked for), `answer-bus-work` (in the middle of the answer), `stage-bus` (in step 9: the board switches itself off) |
+| At every poll of `t1` a pending bus error is looked for, also during a GPU step. If the step caused it, serial names the sensor's stage all the same; and once the sensor is given up, nobody looks any more | True. The result is safe. Left as it is before V2, so that the image on the board is the one that was read; it is an open point of task 9.4. Until then the last line that begins with `>>` says what was being done |
+| Three ends of `t1` are safe and easy to misread | Explained in `docs/jetson-orin-uefi-boot.md` and on V2's sheet |
+| Five wrong words in the record of V1, and a wrong boot named in the table above | Corrected |)
 
 The limits are a pure function of the looks and the time, as the temperature monitor's are, so every edge is tested on the PC. The figures are a proposal: owner decision 11. Readings may lower them, not raise them.
 
@@ -700,7 +711,7 @@ Each is an unknown with the measurement that resolves it. None changes the order
 | Whether a flush is busy at the first look | S0's count |
 | The fixed cost of a launch on the GPU's side | S0's time for each shape, fitted |
 | The split of the 17.5 ms among operators | S0's sums for each kind |
-| The CPU core's rate under UEFI | Answered at V1: 1984 MHz, from the core's own counters. S0's addition loop can confirm it |
+| The CPU core's rate under UEFI | Answered at V1: 1984 MHz by the core's rate register (N = 155); its two counters show 1996.7 MHz, 0.6 % more. S0's addition loop can confirm it |
 | The memory's rate during the CPU-alone answer | S0's line |
 | Whether loads of the vector, the TLB, latency or the GPC clock limit the kernel at 2133 MHz | A kernel variant without the vector, in case 2's harness; then T4 |
 | Whether small matrices gain from more warps | The time for each shape from S0 |

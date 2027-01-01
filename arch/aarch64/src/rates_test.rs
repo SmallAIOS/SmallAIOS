@@ -15,7 +15,9 @@
 //! | `rate-recorded-t1` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` needs none: the repository does record it (`RECORDED` in `rates.rs`) |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
+//! | `i2c-clock-refuse`, `i2c-clock-silent` | the request to switch that clock on is refused; it is never answered |
 //! | `bus-error-before`, `bus-error-pins`, `bus-error-look-1`, `bus-error-looks` | a bus error is pending at the CPU from the start; from the read of the clock line's pin on; from the first look at the sensor on; once the sensor was read a few times |
+//! | `bus-error-work` | the same once the stage has begun and the boot's work was under way for a while: from check number 300 for a bus error on |
 //! | `ina-absent-looks` | nobody answers at the sensor's address any more once the sensor was read a few times |
 //! | `ina-config` | the sensor's configuration is not the one after power on |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
@@ -28,6 +30,7 @@
 //! |---|---|
 //! | `ina-busy-late` | no message to the sensor ends any more |
 //! | `power-late=MV/MA` | what the module's input shows |
+//! | `bus-error-late` | a bus error is pending at the CPU |
 //!
 //! While a stage has something raised (the memory's floor held, the CPU's
 //! rate number changed, or the GPU's core clock above 306 MHz):
@@ -84,7 +87,7 @@
 #![cfg(all(feature = "rates-test", target_os = "uefi"))]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::tegra234::i2c::stand_in::{Mood, StandIn};
@@ -120,8 +123,23 @@ static I2C_ASKED_ON: AtomicBool = AtomicBool::new(false);
 /// Whether a bus error is pending at the CPU, as the flags say.
 static BUS_ERROR: AtomicBool = AtomicBool::new(false);
 
+/// Whether the stage has begun, and how often a bus error was looked for
+/// since.
+static BEGUN: AtomicBool = AtomicBool::new(false);
+static CHECKS: AtomicUsize = AtomicUsize::new(0);
+/// In the middle of the tiny model's answer, and before the GPU's first step
+/// has ended.
+const A_WHILE: usize = 300;
+
 pub fn bus_error() -> bool {
+    let checks = if BEGUN.load(Relaxed) {
+        CHECKS.fetch_add(1, Relaxed)
+    } else {
+        0
+    };
     BUS_ERROR.load(Relaxed)
+        || (has("bus-error-work") && checks >= A_WHILE)
+        || (has("bus-error-late") && late())
         || has("bus-error-before")
         || (has("bus-error-look-1") && names() > NAMES_BEFORE_LOOKS)
         || (has("bus-error-looks") && names() > A_FEW_LOOKS)
@@ -412,8 +430,9 @@ fn late() -> bool {
     crate::gpu_test_launch::matrix_begun()
 }
 
-/// What the stand-in saw of the sensor so far.
+/// What the stand-in saw of the sensor so far. The stage has begun.
 pub fn report() {
+    BEGUN.store(true, Relaxed);
     let stand_in = controller();
     uart::puts("[test] sensor registers named:");
     let mut seen = 0u16;
@@ -518,6 +537,8 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
             data[0] = u32::from(!has("i2c-clock-off") || I2C_ASKED_ON.load(Relaxed));
             0
         }
+        (22, 7, 49) if has("i2c-clock-refuse") => -22,
+        (22, 7, 49) if has("i2c-clock-silent") => return Some(None),
         (22, 7, 49) => {
             I2C_ASKED_ON.store(true, Relaxed);
             uart::puts("[test] clock 49 switched on\n");

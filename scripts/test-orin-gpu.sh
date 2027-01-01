@@ -19,7 +19,7 @@
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
 # JOBS boots at a time (default: half the processors). Each takes up to a minute.
 #
-# With STAGES=1 in the environment only four boots are made, of steps 1 to 10
+# With STAGES=1 in the environment only eight boots are made, of steps 1 to 10
 # beside the stages of `\gpu\stage.txt` (OpenSpec orin-llm-speed-v1). Both
 # images must then be built with `rates-test` instead of `cooling-test,orin-gpu`.
 
@@ -399,8 +399,8 @@ run() {
     boot "$@" &
 }
 
-# Step 10 in a boot of stage t1, in which the module's power sensor is looked
-# at from before the first answer on.
+# Step 10, and step 9 with the minute of case 2, in a boot of stage t1, in
+# which the module's power sensor is looked at from before the first answer on.
 if [ -n "${STAGES:-}" ]; then
     [ -n "$with_model" ] || { echo "FAIL: STAGES needs the image with a language model"; exit 1; }
     flags=llm-tiny
@@ -409,14 +409,24 @@ if [ -n "${STAGES:-}" ]; then
     staged() { # <name> <flags> <pattern that ends the run>
         stage='t1\n' fw=acr kernels=good answers=yes memory=10G run "stage-$1" '10\r\n' good "$2" "$3"
     }
+    minute() { # as `staged`
+        stage='t1\n' fw=acr kernels=good answers=yes memory=10G matrix='2\r\n' \
+            run "stage-$1" '9\r\n' good "$2" "$3"
+    }
     staged answer    $flags "$cut_now|$off"
     staged dies      $flags,ina-busy-late "$cut_now|$off"
     staged stop      $flags,power-late=5400/4640 "$off"
     staged above     $flags,power-late=5064/2400 "$cut_now|$off"
+    staged bus       $flags,bus-error-late "$off"
+    minute minute      $flags "$cut_now|$off"
+    minute minute-dies $flags,ina-busy-late "$cut_now|$off"
+    minute minute-stop $flags,power-late=5400/4640 "$off"
     wait
     tokens='\[5, 58, 28, 27, 27, 27, 27, 27\]'
     looks='stage t1: VDD_IN is looked at'
     answered=("^.llm.  GPU answer tokens: $tokens" 'power: VDD_IN at most ' 'GPU step 10 of 10 done' "$cut_now")
+    goes_off=('Switching off: ' "$off" '\[host\] switched-off'
+        '!PANIC|FATAL|\[test\] ERROR|does not switch the board off|CUT THE POWER NOW')
     well='!FAILED|STOP,|SYSTEM_OFF|Switching off|PANIC|FATAL|\[test\] ERROR'
     # The GPU's answer with the module's input beside it.
     expect stage-answer "$looks" 'power: VDD_IN at most 5.064 V' "^.llm.  GPU answer tokens: $tokens" \
@@ -439,14 +449,35 @@ if [ -n "${STAGES:-}" ]; then
     expect stage-stop "$looks" 'GPU step 8 of 10 done' \
         'If a GPU step is running that has changed the GPU, the board now switches itself off' \
         'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W.*unless the board has switched itself off' \
-        'GPU step 9 of 10 FAILED: .*told to stop' 'Switching off: ' "$off" '\[host\] switched-off' \
-        '!GPU step 10|PANIC|FATAL|\[test\] ERROR|does not switch the board off'
+        'GPU step 9 of 10 FAILED: .*told to stop' "${goes_off[@]}" '!GPU step 10'
+    # A bus error while the GPU works, whoever caused it: the same end, and no
+    # STOP, as the sensor's readings were good.
+    expect stage-bus "$looks" 'GPU step 8 of 10 done' \
+        'stage t1 ends: a bus error \(SError\) is pending at the CPU.*The sensor is not read again in this boot' \
+        'GPU step 9 of 10 FAILED: .*told to stop' "${goes_off[@]}" '!GPU step 10|STOP,'
+    # The minute of case 2, with the sensor good, lost, and at the limit.
+    minute_looks=("$looks" 'power: VDD_IN at most 5.064 V' 'GPU step 9: case 2')
+    minute_done=('the minute: [0-9]+ launches in 1[2-9][0-9]+ ms' 'THE MATRIX PRODUCT IS RIGHT: '
+        'GPU step 9 of 9 done' "$cut_now")
+    expect stage-minute "${minute_looks[@]}" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' "${minute_done[@]}" \
+        '!two looks in a row failed' "$well"
+    expect stage-minute-dies "${minute_looks[@]}" 'outside the limits table, two looks in a row failed: unknown' \
+        'the sensor is not read again in this boot: 10 looks in a row failed' "${minute_done[@]}" "$well"
+    for name in stage-minute stage-minute-dies; do
+        result=$(grep -aoE 'IS RIGHT: [0-9]+ of [0-9]+, bits equal in [0-9]+ of [0-9]+' "$logs/$name.log")
+        if [ "$(grep -oE '[0-9]+' <<< "$result" | sort -u | wc -l)" -ne 1 ]; then
+            fail $name "not every product has the CPU's bits: $result"
+        fi
+    done
+    expect stage-minute-stop "${minute_looks[@]}" \
+        'STOP, power at the module.s input: 5.400 V, 4.640 A, 25.056 W' \
+        'GPU step 9 of 9 FAILED: .*told to stop' "${goes_off[@]}" '!GPU step 9 of 9 done'
     aavmf_summary || echo firmware >> "$failures"
     if [ -s "$failures" ]; then
         echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
         exit 1
     fi
-    echo "PASS: GPU steps 1 to 10 beside stage t1, 4 boots"
+    echo "PASS: GPU steps 1 to 10 beside stage t1, 8 boots"
     exit 0
 fi
 

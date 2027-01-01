@@ -267,6 +267,9 @@ run t1              't1\n'     none   $t1 "$t1_looks" 4
 run t1-clock-off    't1\n'     none   $t1,i2c-clock-off "$t1_looks"
 run t1-pins         't1\n'     none   $t1,pins-unset "$ends"
 run t1-fast         't1\n'     none   $t1,i2c-clock-fast "$ends"
+# The clock is refused, or the request is never answered: nothing follows it.
+run t1-clock-refused 't1\n'    none   $t1,i2c-clock-refuse "$ends" 4
+run t1-clock-silent 't1\n'     none   $t1,i2c-clock-silent "$ends" 4
 run t1-absent       't1\n'     none   $t1,ina-absent "$ends"
 run t1-busy         't1\n'     none   $t1,ina-busy "$ends"
 run t1-lost         't1\n'     none   $t1,ina-lost "$ends"
@@ -280,6 +283,8 @@ run t1-bus-looks    't1\n'     none   $t1,bus-error-looks "$ends" 4
 run t0-bus-gpu      't0\n'     '2'    rate-trace,bus-error-pins 'the GPU stays untouched|GPU step'
 run t1-bus-gpu      't1\n'     '2'    $t1,bus-error-look-1 'the GPU stays untouched|GPU step'
 run t1-bus-pins-gpu 't1\n'     '2'    $t1,bus-error-pins 'the GPU stays untouched|GPU step'
+# The bus error comes later, when the GPU's steps have begun: they end.
+run t1-bus-work-gpu 't1\n'     '2'    $t1,bus-error-work 'GPU step 2 of 2|FAILED|runs on' 3
 # The sensor stops answering for good: given up after ten looks in a row.
 run t1-silent       't1\n'     none   $t1,ina-absent-looks 'the sensor is not read again' 4
 run t1-config       't1\n'     none   $t1,ina-config "$t1_looks"
@@ -403,6 +408,7 @@ if [ -n "$with_model" ]; then
     answers=yes run answer-alone none    none llm-tiny,rate-trace "$answer"
     answers=yes run answer-t0    't0\n'  none llm-tiny "$answer"
     answers=yes run answer-bus   't1\n'  none llm-tiny,bus-error-look-1 'No answer|Highest temperature'
+    answers=yes run answer-bus-work 't1\n' none llm-tiny,bus-error-work 'Highest temperature'
     answers=yes run answer-t1    't1\n'  none llm-tiny "$answer"
     answers=yes run answer-t2    't2\n'  none $quiet "$verdict"
     answers=yes run answer-t3    't3\n'  none $quiet "$verdict"
@@ -637,6 +643,16 @@ expect t1-fast 'clock 49 rate: 800000000 Hz' 'the bus would run at 588235 Hz' \
     'the sensor is read at 360000 Hz at most' \
     'stage t1 ends: the bus controller.s clock gives no bus, or one faster than that' \
     '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:'
+# Without its clock the controller is not touched: no reset, no register, and
+# nothing else is asked for after it. The boot goes on, without a sensor.
+no_clock='stage t1 ends: the power controller did not do what the sensor.s bus needs'
+expect t1-clock-refused 'clock 49, of the sensor.s bus controller, on: refused, error -22' "$no_clock" \
+    'heartbeat' '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:' '!no work is accepted'
+expect t1-clock-silent 'clock 49, of the sensor.s bus controller, on: no answer' "$no_clock" \
+    'heartbeat' '!A stand-in answers for the bus' '!reset 29' '!VDD_IN:' '!no work is accepted'
+for name in t1-clock-refused t1-clock-silent; do
+    requests $name "$(head -n 2 <<< "$t1_requests")"
+done
 expect t1-absent 'sensor: nobody answered at the sensor.s address' \
     'stage t1 ends: the sensor does not answer' 'one written: no; register 15 read: no' '!VDD_IN:'
 expect t1-busy 'sensor: the bus stays busy' 'stage t1 ends: the sensor does not answer' '!VDD_IN:'
@@ -675,6 +691,10 @@ expect t1-bus-gpu "$t1_looks" "stage t1 ends: $pending" "$no_work" "$untouched" 
 requests t1-bus-gpu "$t1_requests"
 expect t1-bus-pins-gpu 'stage t1 ends: the pins' "$no_work" "$untouched" '!GPU step [0-9]'
 requests t1-bus-pins-gpu ''
+expect t1-bus-work-gpu "$t1_looks" 'GPU step 1' "stage t1 ends: $pending" "$no_work" '!GPU step 2 of 2 done'
+if grep -aqi '^\[test\] bpmp <- 66: 0x1 ' "$logs/t1-bus-work-gpu.log"; then
+    fail t1-bus-work-gpu "the GPU's power was asked for"
+fi
 # Ten failed looks in a row, each with one reset of the controller, and then
 # none for the rest of the boot. Without a bus error the boot goes on.
 expect t1-silent "$t1_looks" 'outside the limits table, two looks in a row failed' \
@@ -1169,6 +1189,9 @@ if [ -n "$with_model" ]; then
     expect answer-t1 "$t1_looks" 'Highest temperature' "$measured, the longest gap [0-9]+ ms, 0 resets of the bus controller so far"
     expect answer-bus "$t1_looks" "$no_work" 'No answer: a stage fell back or stopped in this boot' \
         '!Answer tokens' '!Prompt tokens'
+    # The bus error comes in the middle of the answer: it ends there.
+    expect answer-bus-work "$t1_looks" 'Prompt tokens' "stage t1 ends: $pending" "$no_work" 'Answer ended early: stopped' \
+        '!Answer tokens'
     # The answer runs at the raised rate, and the rate goes back after it.
     expect answer-t2 "$m_at" "stage t2: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
         'Highest temperature' "$measured" "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}"

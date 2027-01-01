@@ -1779,10 +1779,18 @@ What to know when reading serial in these two stages:
   row serial says that the sensor is not read again in this boot, and how
   often the controller was reset. "no look came in time" means
   that the kernel was busy for half a second or more, and says nothing about
-  the sensor.
+  the sensor. It is told only the first time; the longest gap stands beside each
+  answer.
+- "stage t1 ends" without a bus error is safe: the clock was refused or gives a
+  bus that is too fast, a pin is not set, or the sensor does not answer. The
+  boot goes on to the answer and the GPU, without a power figure. For a visit
+  that is there to measure power it is a reason to cut the power.
 - After a bus error in `t0` or `t1` no answer and no GPU step runs in that
   boot: serial says "no work is accepted for the rest of this boot" and "the
-  GPU stays untouched". Cut the power.
+  GPU stays untouched". Cut the power. If it comes later in `t1`, the work that
+  is running ends, and the board switches itself off if a GPU step has changed
+  the GPU. Serial then names `t1`, but the GPU's step may have caused the error:
+  the last line that begins with `>>` says what was being done.
 - "NOTE: the sensor is not set up as after power on" means that a look may
   show an old value: note it, and do not use the readings for a later stage.
 - At "STOP" the board switches itself off if a GPU step is running that has
@@ -1791,7 +1799,7 @@ What to know when reading serial in these two stages:
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 145 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 149 boots). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing; the code that changes a rate is
 not in its image at all. What is missing before they may

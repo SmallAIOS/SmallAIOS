@@ -28,7 +28,8 @@ the visit before. What it found:
 - The power controller offers 408, 510 and 612 MHz for the GPU's core clock
   exactly, and its memory table holds 2133 MHz.
 - It knows the memory request, its command 2, and the strap message.
-- No unit of the GPU is switched off: neither a TPC nor an FBP.
+- No TPC of GPC 0 and no FBP is switched off. GPC 1 is off (`gpcs off: mask 0x2`),
+  as on the visit before.
 - Both pins of the power sensor's bus are set for it.
 - The GPU's power domain again read "on" before the kernel asked for it.
 
@@ -121,8 +122,8 @@ before this stage existed.
 | From leaving UEFI to `CUT THE POWER NOW` | 178 s | 178 s |
 | Chip temperature, at most | 48.0 °C, started warm | 38.8 °C, started at 33.6 °C |
 
-The speeds differ by about one percent or less, as between the two boots of
-2026-12-31. V1 changed no rate, so no gain was expected.
+The speeds differ by at most 1.3 percent. T0 changed no rate, and step 10 set
+the same 306 MHz as before, so no gain was expected.
 
 **The rates that the power controller reports are the same at every place
 where both logs show them:**

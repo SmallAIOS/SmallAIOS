@@ -88,7 +88,7 @@ The kernel SHALL read voltage and current at the module's input from the module'
 
 #### Scenario: Bus error while reading
 - **WHEN** a bus error is pending at the CPU during the reading stage or the sensor's own stage
-- **THEN** the stage ends and says so, no register is read after it, and no answer and no step of the GPU starts in that boot
+- **THEN** the stage ends and says so, no register is read after it by the stage, no answer and no step of the GPU starts in that boot, and one that is running ends; if it had changed the GPU, the board is switched off
 
 #### Scenario: Pins not set
 - **WHEN** the pins of the sensor's bus are not set as the bus needs them
