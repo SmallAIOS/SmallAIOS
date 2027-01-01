@@ -118,7 +118,7 @@ The README on this branch calls all of these "library only", so nothing more is 
 
 ### State of each row, 2026-12-31
 
-Read on the branch `release/0.3.0`, which holds `develop` up to #308 and the head of #309. "CI" is run `53063140643` on `develop` (`10f6a0d`). **Open** rows keep task 7.1 open. "Roadmap" is the section "Gaps known at v0.3.0 without a plan of their own" of `docs/advanced-features-roadmap.md`. "Notes" is `docs/releases/v0.3.0.md`.
+Read on the branch `release/0.3.0`, which holds `develop` up to #309. "CI" is run `53063140643` on `develop` (`10f6a0d`). **Open** rows keep task 7.1 open. "Roadmap" is the section "Gaps known at v0.3.0 without a plan of their own" of `docs/advanced-features-roadmap.md`. "Notes" is `docs/releases/v0.3.0.md`.
 
 | Row | Treatment | State |
 |---|---|---|
@@ -138,13 +138,13 @@ Read on the branch `release/0.3.0`, which holds `develop` up to #308 and the hea
 | B4 | FIX, LATER | Done: #306 (2.3). Hints: roadmap |
 | B6 | SAY, DROP, LATER | Notes and README; not in `ci/release-files.toml`; roadmap. **Open**: a rehearsal that no longer lists the file (5.2) |
 | B7, B8, B12 | SAY, LATER | Notes and README. B7, B8: roadmap |
-| B9 | SAY | Notes and README; the tables are corrected in #309. **Open** until #309 is merged (2.5) |
+| B9 | SAY | Notes and README; the tables are corrected in #309. #309 is merged as `86ffb11` |
 | B11 | SAY, LATER | Log line in #306 (2.7), notes; roadmap |
 | B13 | LATER | Roadmap |
-| C1, C2, C3, C4, C12, C13, C14 | FIX | Each refuses and has a refusal test on this branch. **Open** until #309 is merged (2.5, 6.6) |
+| C1, C2, C3, C4, C12, C13, C14 | FIX | Each refuses and has a refusal test on this branch. #309 is merged as `86ffb11` |
 | C5 | LATER | Roadmap; QUIC refuses |
-| C6 | SAY, LATER | Notes; "SmallAIOS-verified" is gone from `docs/boot-security-matrix.md`; P 4.8 and `boot-root-of-trust-v1`. **Open** until #309 is merged (2.5) |
-| C7, C8 | SAY | Repaired in #309, so the notes name what remains. **Open** until #309 is merged (2.5) |
+| C6 | SAY, LATER | Notes; "SmallAIOS-verified" is gone from `docs/boot-security-matrix.md`; P 4.8 and `boot-root-of-trust-v1`. #309 is merged as `86ffb11` |
+| C7, C8 | SAY | Repaired in #309, so the notes name what remains. #309 is merged as `86ffb11` |
 | C9, C10, C15 | SAY | Notes and README; P 6.8, 5.3, 6.2 |
 | C11 | P | The spec is changed; nothing to do here |
 | D1, D2, D3, D4 | SAY, LATER | Notes and the README's words "library only"; roadmap |
