@@ -90,7 +90,8 @@ Notes. `docs/releases/v$V.md` is written by hand and becomes the text of the rel
 what works and where it was seen, what is only a library, what is not protected, what was
 removed, what breaks, and which problems are known. A statement about speed or hardware names
 its record. No line may still say "to be confirmed", the block "**Draft.**" must be gone, and
-every relative link must lead to a file of the repository. Links to files stay relative in
+every relative link must lead to a file of the repository. The check also asks for one dated
+section for `$V` in `CHANGELOG.md`. Links to files stay relative in
 this file; the workflow turns them into full links at the tag for the release page. Check:
 
 ```bash
@@ -183,7 +184,17 @@ to `develop` in step 9, after the tag.
 
 ## 6. Release pull request and tag **[OWNER]**
 
-The owner reads `docs/releases/v$V.md` and gives the go for this version. Then:
+The owner reads `docs/releases/v$V.md` and gives the go for this version.
+
+The date in the changelog must be the day of the tag; no script checks this. Compare:
+
+```bash
+grep -F "## [$V]" CHANGELOG.md
+date +%F
+```
+
+If the tag will be set on another day, correct the date on `develop` through a pull request and
+repeat step 4 first. Then:
 
 ```bash
 gh pr create --base main --head develop \

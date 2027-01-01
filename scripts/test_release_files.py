@@ -73,6 +73,9 @@ class ReleaseFilesTests(unittest.TestCase):
         self.list.write_text(LIST, encoding="utf-8")
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text('[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8")
+        self.changelog = self.root / "CHANGELOG.md"
+        self.changelog.write_text("# Changelog\n\n## [0.3.0] - 2027-01-02\n\n- A line\n\n"
+                                  "## [0.2.1] - 2026-04-11\n", encoding="utf-8")
         self.notes = self.root / "docs/releases/v0.3.0.md"
         self.notes.write_text("# Demo v0.3.0\n\nIt works.\n", encoding="utf-8")
         for name, content in FILES.items():
@@ -173,6 +176,28 @@ class ReleaseFilesTests(unittest.TestCase):
         )
         self.assert_stops('is still a draft: "to be confirmed" in 1 line(s): 5')
 
+    def test_missing_changelog_stops(self):
+        self.changelog.unlink()
+        self.assert_stops("CHANGELOG.md is missing")
+
+    def test_changelog_without_the_section_stops(self):
+        self.changelog.write_text("## [0.3.0-rc1] - 2027-01-01\n## [0.2.1] - 2026-04-11\n",
+                                  encoding="utf-8")
+        self.assert_stops('must have one section "## [0.3.0]"; it has 0')
+        result = self.run_script("notes", "--version", "0.3.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('must have one section "## [0.3.0]"', result.stdout)
+
+    def test_changelog_with_the_section_twice_stops(self):
+        self.changelog.write_text("## [0.3.0] - 2027-01-01\n## [0.3.0] - 2027-01-02\n",
+                                  encoding="utf-8")
+        self.assert_stops("it has 2")
+
+    def test_changelog_section_without_a_date_stops(self):
+        for heading in ("## [0.3.0]", "## [0.3.0] - soon", "## [0.3.0] - 2027-01-02 or later"):
+            self.changelog.write_text(heading + "\n", encoding="utf-8")
+            self.assert_stops("the heading must be")
+
     def test_missing_test_result_stops(self):
         (self.artifacts / "test-result-macos.txt" / "test-result-macos.txt").unlink()
         self.assert_stops("the test result is missing: test-result-macos.txt")
@@ -222,6 +247,7 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertNotIn("kernel-c", (self.out / "SHA256SUMS").read_text(encoding="utf-8"))
 
     def test_prerelease_version(self):
+        self.changelog.write_text("## [0.3.0-rc1] - 2027-01-01\n", encoding="utf-8")
         self.manifest.write_text('[workspace.package]\nversion = "0.3.0-rc1"\n', encoding="utf-8")
         (self.root / "docs/releases/v0.3.0-rc1.md").write_text("# Demo v0.3.0-rc1\n", "utf-8")
         result = self.assemble(version="0.3.0-rc1")
@@ -432,7 +458,6 @@ class ReleaseFilesTests(unittest.TestCase):
 
     def test_release_text_has_full_links_at_the_tag(self):
         (self.root / "docs/guide.md").write_text("# Guide\n", encoding="utf-8")
-        (self.root / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8")
         self.notes.write_text(
             "# Demo v0.3.0\n\n"
             "Read the [guide](../guide.md#safety), the [list](../../CHANGELOG.md \"all\"),\n"

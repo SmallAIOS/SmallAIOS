@@ -18,8 +18,8 @@ Spec: release-process. The list is `ci/release-files.toml`.
 
     release_files.py notes --version V
         Check on your own machine, before a rehearsal, that Cargo.toml has
-        version V and that the notes for V exist, are no draft and have no
-        link that leads nowhere.
+        version V, that CHANGELOG.md has one dated section for V, and that the
+        notes for V exist, are no draft and have no link that leads nowhere.
 
     release_files.py release-text --version V --repository OWNER/NAME --out FILE
         Write the notes as the text of the release page: a link to a file of
@@ -33,7 +33,7 @@ Spec: release-process. The list is `ci/release-files.toml`.
         older than the releases published so far.
 
     release_files.py assemble --version V --commit SHA --artifacts DIR --out DIR
-        Check the version, the notes, every listed file and every test
+        Check the version, the changelog, the notes, every listed file and every test
         result. Only if all are there: copy the files to DIR and write
         SHA256SUMS. Any problem is printed with the name of what is missing,
         and the exit code is 1.
@@ -57,6 +57,7 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_LIST = "ci/release-files.toml"
 CHECKSUM_FILE = "SHA256SUMS"
+CHANGELOG = "CHANGELOG.md"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -276,8 +277,28 @@ def check_test_result(path, name, commit):
     return problems
 
 
+def check_changelog(root, version):
+    """Return the problems of the changelog's section for this version.
+
+    Only the form of the date is checked. That it is the day of the tag is a
+    step of docs/release-runbook.md, because a rehearsal comes before that day.
+    """
+    path = root / CHANGELOG
+    if not path.is_file():
+        return [f"{CHANGELOG} is missing"]
+    start = f"## [{version}]"
+    headings = [line.rstrip() for line in path.read_text(encoding="utf-8").splitlines()
+                if line.startswith(start)]
+    if len(headings) != 1:
+        return [f"{CHANGELOG} must have one section \"{start}\"; it has {len(headings)}"]
+    if not re.fullmatch(r" - [0-9]{4}-[0-9]{2}-[0-9]{2}", headings[0][len(start):]):
+        return [f"{CHANGELOG}: the heading must be \"{start} - YYYY-MM-DD\"; "
+                f"it is: {headings[0]!r}"]
+    return []
+
+
 def check_version_and_notes(root, release_list, version):
-    """Return the problems of the version, the manifest and the notes."""
+    """Return the problems of the version, the manifest, the changelog and the notes."""
     if not VERSION.match(version):
         return [f"not a version like 0.3.0 or 0.3.0-rc1: {version!r}"]
     problems = []
@@ -286,6 +307,7 @@ def check_version_and_notes(root, release_list, version):
         problems.append(
             f"the version to release is {version}, but Cargo.toml says {in_manifest}"
         )
+    problems.extend(check_changelog(root, version))
     problems.extend(check_notes(root, release_list, version))
     return problems
 
@@ -300,7 +322,7 @@ def notes(args):
             print(f"  - {problem}")
         return 1
     print(
-        f"release-files: Cargo.toml has {args.version}, and "
+        f"release-files: Cargo.toml and {CHANGELOG} have {args.version}, and "
         f"{release_list['notes'].format(version=args.version)} is there and no draft"
     )
     return 0
