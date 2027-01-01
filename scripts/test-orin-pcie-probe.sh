@@ -6,9 +6,15 @@
 # host bridge, and compare what it prints with what QEMU's monitor says
 # (OpenSpec orin-ethernet-rtl8168-v1, tasks 2.4 to 2.7).
 #
-# Usage: test-orin-pcie-probe.sh <smallaios-uefi-virt-test.efi> [log directory]
+# Usage: test-orin-pcie-probe.sh <probe.efi> [log directory [<keep.efi> <watch.efi>]]
 #
-# The image must be built with `--features pcie-probe-test`. What goes wrong is
+# The images are smallaios-uefi-virt-test.efi, built with `--features
+# pcie-probe-test`. The other two have `pcie-keep` and `memory-watch` as well:
+# the ACPI entry that keeps the port on, and the comparison without it (tasks
+# 2.10 and 2.11). QEMU's UEFI has no code that looks for that entry, so this
+# shows that it is there and what the kernel says, not that a port stays on.
+# With `-` in place of the first image only those two are tested. What goes
+# wrong is
 # chosen by flags in the device tree; arch/aarch64/src/pcie_test.rs lists
 # them. Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and
 # python3. One boot at a time.
@@ -18,6 +24,9 @@ set -uo pipefail
 [ $# -ge 1 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
 efi=$1
 logs=${2:-pcie-probe-logs}
+keep=${3:-}
+watch=${4:-}
+[ -z "$keep" ] || [ -n "$watch" ] || { echo "the comparison image is missing" >&2; exit 2; }
 mkdir -p "$logs"
 here=$(dirname "$0")
 work=$(mktemp -d)
@@ -25,11 +34,14 @@ trap 'rm -rf "$work"' EXIT
 . "$here/aavmf-boot.sh"
 aavmf_retries=$work/firmware-retries
 
-img=$work/boot.img
-dd if=/dev/zero of="$img" bs=1M count=64 status=none
-mformat -F -v SMALLAIOS -i "$img" ::
-mmd -i "$img" ::/EFI ::/EFI/BOOT
-mcopy -i "$img" "$efi" ::/EFI/BOOT/BOOTAA64.EFI
+# use <image>   The boots after this start it.
+use() {
+    img=$work/$(basename "$1").img
+    dd if=/dev/zero of="$img" bs=1M count=64 status=none
+    mformat -F -v SMALLAIOS -i "$img" ::
+    mmd -i "$img" ::/EFI ::/EFI/BOOT
+    mcopy -i "$img" "$1" ::/EFI/BOOT/BOOTAA64.EFI
+}
 
 el2="virt,gic-version=3,acpi=off,virtualization=on"
 el1="virt,gic-version=3,acpi=off"
@@ -131,6 +143,19 @@ ends='done. The kernel goes on.*'
 e1000e=e1000e,mac=52:54:00:12:34:56
 rtl8139=rtl8139,mac=52:54:00:12:34:56
 virtio=virtio-net-pci,mac=52:54:00:12:34:56
+alive='heartbeat [0-9]+ .*unexpected=0 .*fan=full.* work=accepted$'
+marked='good address: its value, bad address: no answer, and goes on'
+port_read='>> .pcie. reading'
+intact='memory pattern: intact'
+off='RESULT: the port is OFF'
+unknown='RESULT: UNKNOWN'
+answers='RESULT: the port answers after leaving UEFI, but NOT configured: not the chip this kernel knows'
+configured='RESULT: the port answers after leaving UEFI, and the chip is configured'
+mac='!(52:?54:?00|56:?34:?12|12:?34:?56|123456|12005452|5634)'
+
+
+if [ "$efi" != - ]; then
+use "$efi"
 boot not-an-orin "$el2" "$e1000e" - 'heartbeat 3 '
 boot no-device "$el2" - none "$ends"
 boot network "$el2" "$virtio" none "$ends"
@@ -146,16 +171,6 @@ for flag in clock-off power-off refuses silent dead dead-early abort abort-late 
     boot "$flag" "$el2" "$e1000e" "pcie-$flag" "$ends"
 done
 boot unmarked "$el2" "$e1000e" pcie-unmarked 'halted|off in 1 s|Switch off by hand'
-
-alive='heartbeat [0-9]+ .*unexpected=0 .*fan=full.* work=accepted$'
-marked='good address: its value, bad address: no answer, and goes on'
-port_read='>> .pcie. reading'
-intact='memory pattern: intact'
-off='RESULT: the port is OFF'
-unknown='RESULT: UNKNOWN'
-answers='RESULT: the port answers after leaving UEFI, but NOT configured: not the chip this kernel knows'
-configured='RESULT: the port answers after leaving UEFI, and the chip is configured'
-mac='!(52:?54:?00|56:?34:?12|12:?34:?56|123456|12005452|5634)'
 
 expect not-an-orin 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
     'After leaving UEFI' 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
@@ -221,6 +236,62 @@ for name in clock-off power-off refuses silent unmapped not-device; do
         || fail "$name" "a register was read after leaving UEFI"
 done
 for name in network listed chip chip-el1; do same $name; done
+# Neither the entry nor the watch is in this image.
+for log in "$logs"/{network,listed,chip}.log; do
+    ! grep -aqE '.(keep|watch). ' "$log" || fail "$(basename "$log" .log)" "the plain probe says [keep] or [watch]"
+done
+fi
+
+if [ -n "$keep" ]; then
+last='.watch. done.*'
+use "$keep"
+boot keep "$el2" "$rtl8139" pcie-memory,watch-soon "$last"
+boot keep-el1 "$el1" "$rtl8139" pcie-memory,watch-soon "$last"
+boot keep-running "$el2" "$rtl8139" pcie-memory,pcie-running,watch-soon "$last"
+boot keep-spoil "$el2" "$virtio" watch-spoil,watch-soon "$last"
+boot keep-there "$el2" "$rtl8139" pcie-memory,keep-there "$ends"
+boot keep-refused "$el2" "$rtl8139" pcie-memory,keep-refused "$ends"
+boot keep-twice "$el2" "$rtl8139" pcie-memory,exit-twice "$ends"
+boot keep-off "$el2" "$rtl8139" pcie-power-off "$ends"
+boot keep-not-an-orin "$el2" "$e1000e" - 'heartbeat 3 '
+use "$watch"
+boot watch "$el2" "$rtl8139" pcie-memory,watch-soon "$last"
+
+installed='.keep. INSTALLED, ACPI entry @ 0x[0-9A-F]+'
+with='RAN WITH THE ACPI ENTRY: it was there at the handover, and it is valid'
+without='THIS BOOT RAN WITHOUT OUR ACPI ENTRY'
+entries="ACPI entries in UEFI's table after leaving it"
+for name in keep keep-el1; do
+    expect $name 'ACPI table installed: no' 'registers read so far' '>> .keep. installing' "$installed" \
+        'Calling ExitBootServices' "sums over UEFI's old memory, pages: [1-9][0-9]+, .* no room for: 0$" \
+        'After leaving UEFI' "$entries: 1$" "$with" 'page tables [1-9].* the stack [1-9]' \
+        'since leaving UEFI: intact' "$configured" "$intact" 'receiver off, transmitter off' \
+        'while the probe ran: intact' 'written: 0' 'done. The kernel' 'heartbeat' 'until now: intact' \
+        "$last" "$mac" '!STOP' '!FATAL' '!CHANGED' "!$without" '!COMPARISON BUILD'
+    grep -aE '.tick. heartbeat' "$logs/$name.log" | grep -avqE "$alive" && fail $name "a heartbeat that is not as usual"
+done
+# The comparison says the same, except for the entry.
+expect watch 'COMPARISON BUILD' 'Calling ExitBootServices' "sums over" "$entries: 0$" 'since leaving UEFI: intact' \
+    "$configured" "$intact" 'while the probe ran: intact' 'until now: intact' "$last" '!.keep. ' '!STOP' '!FATAL'
+expect keep-running "$with" "$configured" 'receiver STILL ON, transmitter STILL ON' "$last" '!FATAL'
+expect keep-spoil 'network services: 1, on this device: 1' "network layer stops when UEFI ends: 0" 'since leaving UEFI: intact' \
+    "TEST: writing to UEFI's old memory @ 0x" 'CHANGED @ 0x[0-9A-F]+ pages 1 type 4$' \
+    'while the probe ran: CHANGED, pages: 1, places: 1$' 'until now: intact' "$last" '!FATAL'
+expect keep-there 'somebody else' 'NOT INSTALLED: there is an ACPI entry already' 'Calling' "$entries: 1$" "$without" \
+    "$configured" "$intact" '!.keep. INSTALLED' '!FATAL'
+expect keep-refused 'NOT INSTALLED: installing the entry failed, status 0x8000000000000002' 'Calling' "$entries: 0$" \
+    "$without" "$configured" "$intact" '!.keep. INSTALLED' '!FATAL'
+expect keep-twice "$installed" 'Calling' 'TEST: a wrong key' 'boot services exited' "$entries: 1$" "$with" \
+    "$configured" "$intact" '!FATAL'
+[ "$(grep -ac 'keep. INSTALLED' "$logs/keep-twice.log")" = 1 ] || fail keep-twice "the entry was not installed exactly once"
+expect keep-off "$with" "$off" "$intact" 'chip after leaving UEFI: not read' 'while the probe ran: intact' \
+    "!reading the port's control"
+expect keep-not-an-orin 'not a Tegra234, nothing read' 'heartbeat 3 ' "!$port_read" '!FATAL'
+# The page that was changed is the page that is named.
+at=$(grep -aoP "TEST: writing to UEFI's old memory @ 0x\K[0-9A-F]+" "$logs/keep-spoil.log")
+said=$(grep -aoP 'CHANGED @ 0x\K[0-9A-F]+' "$logs/keep-spoil.log")
+[ -n "$at" ] && [ "$((0x$at & ~0xFFF))" = "$((0x$said))" ] || fail keep-spoil "changed $at, and said $said"
+fi
 
 aavmf_summary || echo firmware >> "$failures"
 if [ -s "$failures" ]; then

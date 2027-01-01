@@ -96,6 +96,18 @@ build-kernel-uefi-pcie-probe:
     RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,pcie-probe {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-pcie-probe.efi
 
+# Two images for the visit that tries to keep that port on (the same change,
+# design D2, way B), for a board with someone beside it. Both are the probe
+# above and also look for five minutes whether anything still writes to UEFI's
+# old memory. The first one makes UEFI leave the port, USB and more switched
+# on, by an entry in memory only. The second one does not: the comparison.
+# Output: build/smallaios-pcie-keep.efi and build/smallaios-pcie-watch.efi
+build-kernel-uefi-pcie-keep: (_uefi-pcie "keep" "pcie-keep") (_uefi-pcie "watch" "memory-watch")
+
+_uefi-pcie NAME FEATURE:
+    RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,model-files,{{FEATURE}} {{build_std}}
+    mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-pcie-{{NAME}}.efi
+
 # Both in one: the GPU steps up to 10, in which the language model on the stick
 # answers with its matrix products on the GPU. Output: build/smallaios-gpu-llm.efi
 build-kernel-uefi-gpu-llm:

@@ -3,41 +3,79 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # check-pcie-probe-image.sh — check that the normal Orin image holds nothing
-# of the PCIe probe, and that the probe image holds it all (OpenSpec
-# orin-ethernet-rtl8168-v1, task 2.6).
+# of the PCIe probe, and that the probe image holds it all; and that neither
+# holds anything of what keeps the port on (OpenSpec orin-ethernet-rtl8168-v1,
+# tasks 2.6 and 2.10).
 #
 # Usage: check-pcie-probe-image.sh <normal.efi> <normal.map> <probe.efi> <probe.map>
+#                                  [<watch.efi> <watch.map> <keep.efi> <keep.map>]
 #
 # The maps come from the linker: build with `-C link-arg=/MAP:<file>`. Each
-# search must find something in the probe image, or it shows nothing.
+# search must find something in the image that should have it, or it shows
+# nothing.
 
 set -uo pipefail
 
-[ $# -eq 4 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
+[ $# -eq 4 ] || [ $# -eq 8 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
+for file; do
+    [ -s "$file" ] || { echo "FAIL: $file is missing or empty"; exit 1; }
+done
+here=$(dirname "$0")
 
 failed=0
-check() { # <what> <normal file> <probe file> <pattern>
-    local normal probe
-    # Texts lie end to end in an image, so split at anything unprintable.
-    normal=$(tr -c '[:print:]' '\n' < "$2" | grep -cE -- "$4")
-    probe=$(tr -c '[:print:]' '\n' < "$3" | grep -cE -- "$4")
-    if [ "$probe" -eq 0 ]; then
-        echo "FAIL: $1: not in the probe image either, so this shows nothing"
-    elif [ "$normal" -ne 0 ]; then
-        echo "FAIL: $1: found in the normal image"
-        tr -c '[:print:]' '\n' < "$2" | grep -E -m3 -- "$4" | cut -c1-160
-    else
-        echo "ok    $1 (probe image: $probe)"
+# Texts lie end to end in an image, so split at anything unprintable.
+lines() { tr -c '[:print:]' '\n' < "$1"; }
+check() { # <what> <pattern> <file with it> <file without it>...
+    local what=$1 pattern=$2 with=$3 file count
+    shift 3
+    count=$(lines "$with" | grep -cE -- "$pattern")
+    if [ "$count" -eq 0 ]; then
+        echo "FAIL: $what: not in $(basename "$with") either, so this shows nothing"
+        failed=1
         return
     fi
-    failed=1
+    for file; do
+        # Counted, not `grep -q`: that one stops early, which ends `lines`
+        # with an error, and so the whole pipe would say "not found".
+        if [ "$(lines "$file" | grep -cE -- "$pattern")" -ne 0 ]; then
+            echo "FAIL: $what: found in $(basename "$file")"
+            lines "$file" | grep -E -m3 -- "$pattern" | cut -c1-160
+            failed=1
+            return
+        fi
+    done
+    echo "ok    $what ($(basename "$with"): $count; none in $(for f; do basename "$f"; done | paste -sd' '))"
 }
 
-check "probe functions"       "$2" "$4" '10pcie_probe|pcie_probe::'
-check "marked read"           "$2" "$4" 'marked_read'
-check "questions to UEFI"     "$2" "$4" '13pcie_firmware|pcie_firmware::'
-check "configuration reader"  "$2" "$4" '8tegra234.*4pcie|tegra234::pcie'
-check "probe messages"        "$1" "$3" '\[pcie\]|PROBE BUILD'
+check "probe functions"       '10pcie_probe|pcie_probe::'           "$4" "$2"
+check "marked read"           'marked_read'                         "$4" "$2"
+check "questions to UEFI"     '13pcie_firmware|pcie_firmware::'     "$4" "$2"
+check "configuration reader"  '8tegra234.*4pcie|tegra234::pcie'     "$4" "$2"
+check "probe messages"        '\[pcie\]|PROBE BUILD'                "$3" "$1"
+
+if [ $# -eq 8 ]; then
+    watch=$5 watch_map=$6 keep=$7 keep_map=$8
+    check "watch functions"   '12memory_watch|memory_watch::|10page_watch|page_watch::' "$watch_map" "$2" "$4"
+    check "watch messages"    '\[watch\]'                           "$watch" "$1" "$3"
+    # Also not in the image that the one with the entry is compared with.
+    check "keep functions"    '9pcie_keep|pcie_keep::'              "$keep_map" "$2" "$4" "$watch_map"
+    check "keep messages"     '\[keep\]'                            "$keep" "$1" "$3" "$watch"
+    check "empty ACPI tables" 'RSD PTR|XSDT'                        "$keep" "$1" "$3" "$watch"
+fi
+
+# The calls that store a firmware setting or restart the machine are behind
+# one pointer of UEFI's table. It is private and nothing names it.
+source=$here/../arch/aarch64/src
+if [ -f "$source/uefi.rs" ]; then
+    uses=$(grep -rnE 'runtime_services' "$source" "$here/../kernel/src" | grep -vE ':\s*//')
+    if [ "$(grep -c . <<< "$uses")" = 1 ] && grep -qE 'uefi\.rs:[0-9]+:    _runtime_services: \*const c_void,$' <<< "$uses"; then
+        echo "ok    UEFI's runtime services are declared once, private, and never used"
+    else
+        echo "FAIL: UEFI's runtime services are used or can be:"
+        echo "$uses"
+        failed=1
+    fi
+fi
 
 [ $failed = 0 ] || exit 1
-echo "PASS: nothing of the PCIe probe in the normal image"
+echo "PASS: every image holds only what it should"

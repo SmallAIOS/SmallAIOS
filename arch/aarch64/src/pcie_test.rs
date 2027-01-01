@@ -23,6 +23,12 @@
 //! | `pcie-abort`, `pcie-abort-late` | an abort is pending when the kernel enters EL1; with `late` the probe does not look for it before its first read |
 //! | `pcie-unmarked` | an ordinary read of an address that faults |
 //! | `pcie-spoil` | a word of the memory pattern changes |
+//! | `pcie-running` | with `pcie-memory`: the chip's receiver and transmitter are on, as if UEFI had left them so |
+//! | `watch-spoil` | with `memory-watch`: a word of UEFI's old memory changes while the probe runs |
+//! | `watch-soon` | the last look comes after 15 seconds |
+//! | `keep-there` | with `pcie-keep`: somebody else has installed an ACPI entry |
+//! | `keep-refused` | UEFI refuses to install ours |
+//! | `exit-twice` | UEFI refuses the first try to leave it |
 
 #![cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]
 
@@ -126,6 +132,15 @@ pub(crate) fn before_exit() {
         let command = (MACHINE.ecam + (1 << 20) + 4) as *mut u32;
         // SAFETY: the command register of QEMU's device.
         unsafe { command.write_volatile(command.read_volatile() & 0xFFFF | 0b10) };
+        if has("pcie-running") {
+            // SAFETY: as above. Its second address register, whose bus
+            // addresses are the CPU's, and the command register there.
+            unsafe {
+                let registers = command.add(4).read_volatile() & !0xF;
+                let running = registers as u64 + pcie::COMMAND_8;
+                (running as *mut u8).write_volatile(0xC)
+            };
+        }
     }
 }
 
@@ -196,6 +211,71 @@ pub(crate) fn spoil(pattern: u64) {
     if has("pcie-spoil") {
         // SAFETY: the probe's own memory.
         unsafe { ((pattern + 0x12_3450) as *mut u64).write_volatile(0) };
+    }
+}
+
+/// A wrong key for the first try, as if the memory map had changed.
+pub(crate) fn map_key(key: usize) -> usize {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if TRIED.swap(true, Relaxed) || !has("exit-twice") {
+        return key;
+    }
+    // Our own console, so this allocates nothing.
+    line("TEST: a wrong key for the first try to leave UEFI");
+    !key
+}
+
+/// Change one word in the last page of UEFI's largest old data block.
+#[cfg(feature = "memory-watch")]
+pub(crate) fn spoil_old_memory(when: &str) {
+    const BOOT_DATA: u32 = 4;
+    if when != "while the probe ran" || !has("watch-spoil") {
+        return;
+    }
+    let largest = crate::boot_uefi::final_memory_map()
+        .filter(|(kind, ..)| *kind == BOOT_DATA)
+        .max_by_key(|(.., pages)| *pages);
+    if let Some((_, start, pages)) = largest {
+        let address = start + pages * 4096 - 8;
+        crate::pcie_probe::show("[pcie] TEST: writing to UEFI's old memory @", address);
+        uart::puts("\n");
+        // SAFETY: nobody uses UEFI's old data any more, except the stack and
+        // the page tables, which are not in the last page of that block.
+        unsafe {
+            let word = address as *mut u64;
+            word.write_volatile(!word.read_volatile())
+        };
+    }
+}
+
+/// Somebody else's entry. Points to nothing that anyone may follow.
+#[cfg(feature = "pcie-keep")]
+pub(crate) unsafe fn before_install(system_table: *const crate::uefi::SystemTable) {
+    static OTHER: [u8; 64] = [0; 64];
+    if has("keep-there") {
+        let services = unsafe { &*(*system_table).boot_services };
+        // SAFETY: boot services are running.
+        let status = unsafe {
+            (services.install_configuration_table)(
+                &crate::pcie_firmware::ACPI_20,
+                OTHER.as_ptr().cast(),
+            )
+        };
+        line(if status.is_success() {
+            "TEST: an ACPI entry of somebody else"
+        } else {
+            "TEST FAILED: no ACPI entry of somebody else"
+        });
+    }
+}
+
+/// Without a kind UEFI refuses to install a table.
+#[cfg(feature = "pcie-keep")]
+pub(crate) fn kind_of_table(kind: *const crate::uefi::Guid) -> *const crate::uefi::Guid {
+    if has("keep-refused") {
+        core::ptr::null()
+    } else {
+        kind
     }
 }
 

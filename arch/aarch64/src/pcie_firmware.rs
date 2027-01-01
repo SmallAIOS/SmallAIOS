@@ -26,7 +26,7 @@ use crate::uefi::{BootServices, Guid, Handle, Status, SystemTable, SEARCH_BY_PRO
 
 /// `EFI_ACPI_20_TABLE_GUID`, the one NVIDIA's exit code looks for
 /// (`gEfiAcpiTableGuid` in `PcieControllerDxe.c`), and the older one.
-const ACPI_20: Guid = Guid {
+pub(crate) const ACPI_20: Guid = Guid {
     a: 0x8868_e871,
     b: 0xe4f1,
     c: 0x11d3,
@@ -170,6 +170,29 @@ unsafe fn show_acpi(system_table: *const SystemTable) {
     }
 }
 
+/// How many ACPI 2.0 entries UEFI's table has, and where the first points.
+///
+/// # Safety
+/// `system_table` must be UEFI's. Works after leaving UEFI as well.
+#[cfg(feature = "memory-watch")]
+pub(crate) unsafe fn acpi_entries(system_table: *const SystemTable) -> (u64, *const c_void) {
+    let (mut count, mut first) = (0, core::ptr::null());
+    // SAFETY: as the caller promises. Nobody changes the table meanwhile, but
+    // it may have changed since an earlier call.
+    let table = unsafe { system_table.read_volatile() };
+    for i in 0..table.number_of_table_entries {
+        // SAFETY: UEFI says there are this many entries.
+        let entry = unsafe { &*table.configuration_table.add(i) };
+        if entry.vendor_guid == ACPI_20 {
+            if count == 0 {
+                first = entry.vendor_table;
+            }
+            count += 1;
+        }
+    }
+    (count, first)
+}
+
 /// A port that was started has a root bridge, even with nothing behind it.
 unsafe fn show_root_bridges(services: &BootServices) {
     uart::puts("[pcie] UEFI started the ports of segments:");
@@ -250,6 +273,37 @@ unsafe fn show_network_services(services: &BootServices, chip: Handle) {
     } else {
         " (it has no device path, so this is not known)\n"
     });
+    #[cfg(feature = "memory-watch")]
+    unsafe {
+        show_layer(services, chip)
+    };
+}
+
+/// Say whether the chip's driver sits under EDK2's own network layer
+/// (`SnpDxe`). That one tells the driver to shut the device down when UEFI
+/// ends; a driver without it has to see to that by itself.
+#[cfg(feature = "memory-watch")]
+unsafe fn show_layer(services: &BootServices, chip: Option<&[u8]>) {
+    /// `gEfiNetworkInterfaceIdentifierProtocolGuid_31`.
+    const DRIVER: Guid = Guid {
+        a: 0x1ace_d566,
+        b: 0x76ed,
+        c: 0x4218,
+        d: [0xbc, 0x81, 0x76, 0x7f, 0x1f, 0x97, 0x7a, 0x89],
+    };
+    let mut ours = 0;
+    for handle in unsafe { handles(services, &DRIVER) } {
+        let path = unsafe {
+            protocol::<u8>(services, handle, &DEVICE_PATH)
+                .and_then(|path| path_bytes(path.as_ptr()))
+        };
+        if let (Some(chip), Some(driver)) = (chip, path) {
+            ours += driver.starts_with(chip) as u64;
+        }
+    }
+    uart::puts("[watch] drivers on this device that EDK2's network layer stops when UEFI ends: ");
+    uart::put_dec(ours);
+    uart::puts("\n");
 }
 
 /// A device path without its end mark. `None` if it does not end.

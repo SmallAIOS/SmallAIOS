@@ -102,6 +102,9 @@ pub mod llm;
 /// A register read that may fail. Probe builds only.
 #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
 pub mod marked_read;
+/// Whether anything still writes to UEFI's old memory. Probe builds only.
+#[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+pub mod memory_watch;
 #[cfg(all(not(feature = "contained"), target_os = "uefi"))]
 pub(crate) mod mmio;
 /// A model from the stick the kernel was started from.
@@ -110,6 +113,9 @@ pub mod model;
 pub mod paging;
 #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
 mod pcie_firmware;
+/// Make UEFI leave that port on. For a board test only.
+#[cfg(all(feature = "pcie-keep", target_os = "uefi"))]
+pub mod pcie_keep;
 /// What is left of the network chip's PCIe port after leaving UEFI.
 #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
 pub mod pcie_probe;

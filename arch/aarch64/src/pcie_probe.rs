@@ -133,6 +133,8 @@ pub unsafe fn after_exit(dtb: *const c_void) {
         show_reads();
         return;
     }
+    #[cfg(feature = "memory-watch")]
+    crate::memory_watch::kernel_is_up();
     let power = ask_power_controller();
     pump();
     match power {
@@ -156,6 +158,8 @@ pub unsafe fn after_exit(dtb: *const c_void) {
     }
     pump();
     check_pattern();
+    #[cfg(feature = "memory-watch")]
+    crate::memory_watch::probe_is_done();
     show_reads();
     line("done. The kernel goes on as usual");
 }
@@ -193,7 +197,7 @@ fn show_result(result: Result<Option<&'static str>, Stop>) {
 }
 
 /// Let the temperature be looked at and the heartbeat be printed.
-fn pump() {
+pub(crate) fn pump() {
     heat::poll();
     tick::heartbeat_if_due();
 }
@@ -537,6 +541,10 @@ fn read_chip(registers: u64, all: bool) -> Result<(), Stop> {
         next("chip", "command register");
     }
     let command = load(registers + pcie::COMMAND_8, Width::Byte)? as u8;
+    #[cfg(feature = "memory-watch")]
+    if !all {
+        crate::memory_watch::note_command(command);
+    }
     let (receives, transmits) = pcie::running(command);
     show("[pcie] chip: command", command as u64);
     uart::puts(if receives {
@@ -628,7 +636,7 @@ pub fn lay_pattern() {
 ///
 /// # Safety
 /// The memory must be mapped.
-unsafe fn to_memory(start: u64, length: u64) {
+pub(crate) unsafe fn to_memory(start: u64, length: u64) {
     let ctr: u64;
     // SAFETY: reading this register has no side effects.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
