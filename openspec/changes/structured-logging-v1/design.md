@@ -266,7 +266,7 @@ Going back: each step is a revert of its pull request. With no collector configu
 
 Questions for the owner, of which only the last touches groups 1 to 4, and only in one default:
 
-1. Which release? Recommended: v0.5.0.
+1. Which release? **Decided on 2027-01-01: v0.5.0.**
 2. May the project register an enterprise number at IANA? It is free, but the organisation and a contact are public. Recommended: yes, in the project's name. Until then D7's form without it is used.
-3. Is plain UDP from the board acceptable on the bench network, and which machine is the collector there? Recommended: yes, the PC on the same cable or switch.
+3. Is plain UDP from the board acceptable on the bench network, and which machine is the collector there? **Decided on 2027-01-01: yes, unencrypted for bench use, and the PC on the same cable or switch collects.**
 4. Shall the container check operator budgets by default? The main specs contradict each other. Recommended: off for now, decide with the numbers of task 2.5. If it stays off, the two unconditional requirements should get the words "when budgets are switched on" in a change of their own.

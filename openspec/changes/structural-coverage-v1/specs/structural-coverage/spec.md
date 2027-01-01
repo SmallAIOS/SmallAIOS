@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines how decision, condition and MC/DC coverage are measured for SmallAIOS, where the safety-critical scope is declared, and what evidence the scope gate accepts.
+Defines how decision, condition and MC/DC coverage are measured for SmallAIOS, where the safety-critical scope is declared, what evidence the scope gate accepts, and how data and control couplings between components are listed and shown to be exercised.
 
 ## ADDED Requirements
 
@@ -114,3 +114,91 @@ The project documentation SHALL state what the structural-coverage evidence does
 - **WHEN** a reader opens the structural-coverage documentation
 - **THEN** it MUST state that the tooling is not qualified under DO-330
 - **AND** it MUST state that measurement is taken on host test builds at source level, not on target object code
+- **AND** it MUST state that the coupling list and its evidence depend on a person's review, and which couplings exist only on the target
+- **AND** it MUST state that the evidence is not a certification claim
+
+### Requirement: Coupling list
+The repository SHALL contain one checked-in list of the data and control couplings between components in which at least one side is in the scope manifest. It SHALL cover the areas it names as under analysis, starting with capability checks, syscall dispatch and boot integrity.
+
+#### Scenario: Entry is well formed
+- **WHEN** the list is validated
+- **THEN** every entry MUST have a unique identifier, its kind (data or control), both sides, what crosses the boundary, the cases to be tested, a requirement identifier that exists, and the reviewer with a date
+- **AND** an entry for data MUST state its meaning, unit, valid range and who writes it
+
+#### Scenario: Kinds of coupling covered
+- **WHEN** an area is under analysis
+- **THEN** its entries MUST cover calls between components, parameters and return values, shared statics, and memory shared with hardware or firmware
+
+#### Scenario: Area not analysed
+- **WHEN** an area of the scope manifest is not yet under analysis
+- **THEN** the report MUST name it as not analysed
+- **AND** it MUST NOT appear as covered
+
+### Requirement: Coupling list matches the code
+The coupling gate SHALL derive coupling candidates from the source code of the areas under analysis and SHALL compare them with the list.
+
+#### Scenario: Unlisted coupling
+- **WHEN** the code contains a cross-component call or use of a shared static that the list lacks
+- **THEN** the gate result MUST be failure and MUST name the file, line and both sides
+
+#### Scenario: Unresolved place
+- **WHEN** the tool cannot tell where a call leads, or what shares a piece of raw memory
+- **THEN** it MUST report the place as unresolved
+- **AND** the gate result MUST be failure until a person has matched it to an entry or recorded why it is no coupling
+
+#### Scenario: Entry no longer matches
+- **WHEN** a listed side no longer exists, or its signature or type changed after the recorded review
+- **THEN** the gate result MUST be failure and MUST name the entry
+
+### Requirement: Evidence that a coupling is exercised
+The coupling gate SHALL count a case of a coupling as exercised only when a requirements-based test names it, both real components ran together in that test, and a person has confirmed that the test produces the case and checks the outcome.
+
+#### Scenario: Both real components ran
+- **WHEN** a passing test names a coupling case and a matching requirement
+- **AND** the coverage data of that test run alone shows that both sides ran in production code
+- **AND** the case has been confirmed in review
+- **THEN** the gate MUST record the case as exercised
+
+#### Scenario: One side is a stand-in
+- **WHEN** a test replaces one side of the coupling with a mock, a model or test code
+- **THEN** the gate MUST NOT record the coupling as exercised by that test
+
+#### Scenario: Claimed but not reached
+- **WHEN** a test names a coupling and its coverage data shows that one side did not run
+- **THEN** the gate result MUST be failure and MUST name the test, the coupling and the side
+
+#### Scenario: Test changed after confirmation
+- **WHEN** the source of a confirmed test changes
+- **THEN** the gate MUST NOT count its cases as exercised until they are confirmed again
+
+#### Scenario: Unknown name
+- **WHEN** a test names a coupling, case or requirement that does not exist
+- **THEN** the gate result MUST be failure and MUST name the test
+
+#### Scenario: Case not exercised
+- **WHEN** a case has no such test, no justification, and no recorded state that says host tests cannot reach it
+- **THEN** the gate result MUST be failure and MUST name the coupling and the case
+
+### Requirement: Couplings outside the reach of host tests
+A coupling that exists only on the target, or that no production code uses yet, SHALL stay in the list with that state and a reason, and SHALL NOT be counted as exercised.
+
+#### Scenario: Published figure
+- **WHEN** the coupling report is published
+- **THEN** it MUST show the number of exercised cases out of all cases that are not justified
+- **AND** it MUST show the cases that exist only on the target and those without a production caller separately
+
+### Requirement: Coupling gate enforcement stages
+The coupling gate SHALL run on every pull request in a job separate from the scope condition gate. It SHALL report without failing the workflow until enforcement is switched on, and SHALL fail the workflow from then on.
+
+#### Scenario: Reporting stage
+- **WHEN** enforcement is not switched on
+- **THEN** the job MUST publish the gaps without failing the workflow
+- **AND** its name or summary MUST say that it only reports
+
+#### Scenario: Condition gate does not wait
+- **WHEN** the scope condition gate is ready for enforcement and the coupling gate is not
+- **THEN** it MUST be possible to enforce the condition gate alone
+
+#### Scenario: Enforcing stage
+- **WHEN** enforcement is switched on
+- **THEN** any gate result of failure for an area under analysis MUST fail the job

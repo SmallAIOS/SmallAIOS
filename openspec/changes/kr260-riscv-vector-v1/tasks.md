@@ -4,7 +4,7 @@
 
 ## 1. Decisions and licences (PC)
 
-- [ ] 1.1 Put O1 to O6 to the owner; verify each answer is recorded in `proposal.md` with its date. Nothing below starts without the answers it needs
+- [x] 1.1 Put O1 to O6 to the owner; verify each answer is recorded in `proposal.md` with its date. Nothing below starts without the answers it needs
 - [ ] 1.2 List the licence of every file of CVA6, the KR260 port and their vendored parts that the build uses; verify the list covers the build's own file list, and the owner sees every one that is not Solderpad, Apache, BSD or MIT
 - [ ] 1.3 Create `hw/riscv-vector/` with `VERSION`, pins with checksums and a fetch script; verify a wrong checksum stops it, and that a check refuses committed bitstreams, vendor files and forbidden script commands
 

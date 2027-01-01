@@ -2,7 +2,7 @@
 
 ## Context
 
-Motivation, gates and owner decisions: `proposal.md`. Sources S1 to S30: `sources.md`. Everything below that depends on O1 to O6 is written for the recommended answer.
+Motivation, gates and owner decisions: `proposal.md`. Sources S1 to S30: `sources.md`. The owner agreed to the recommended answers to O1 to O6 on 2027-01-01.
 
 What makes this feasible: a public port of CVA6 to this very board already uses QEMU's addresses for memory, serial port, timer and interrupt controller (S7, S9). What makes it uncertain: that port is a draft by others, we have not run it, it has no vector unit, and no size is published.
 

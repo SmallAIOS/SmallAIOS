@@ -276,8 +276,8 @@ Three pull requests: clock (group 1 and 2), client (group 3), board (groups 4 an
 
 For the owner; none blocks groups 1 to 3.
 
-1. **Release?** Recommended: v0.5.0, early, after the port works. 0.4.0 is full.
-2. **Which time server on the bench?** Recommended: the PC on the same cable or switch, as the only server. The reading says "one source", and it needs no internet access.
+1. **Release?** Decided on 2027-01-01: v0.5.0, early, after the port works. 0.4.0 is full.
+2. **Which time server on the bench?** Decided on 2027-01-01: the PC on the same cable or switch, as the only server. The reading says "one source", and it needs no internet access.
 3. **May `ntp=dhcp` exist, as an explicit choice?** Recommended: yes.
 4. **Coin cell for the J4012?** Recommended: not now (D11).
 5. **Which field comes first after this: industrial, automotive or aviation?** It decides the next time source and the hardware. Recommended: none until a project needs it; if the KR260 is brought up anyway, start with PTP on its processor-side ports.

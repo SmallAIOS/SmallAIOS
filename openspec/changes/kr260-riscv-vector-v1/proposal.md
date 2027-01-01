@@ -28,20 +28,20 @@ It will not be fast. With instructions of the RISC-V standard only, the estimate
 
 - **Nothing permanent on the board.** No eFuses, no keys, no boot flash, no SD card. The card with the board's own system is out of the board whenever a design is loaded. Power off, and the board is as before. Every run is attended.
 
-## Decisions the owner has to make
+## Owner decisions
 
-Nothing in the group that needs a decision starts before it is made. Reasons are in `design.md`.
+**Answered on 2027-01-01: the owner agreed to all six as recommended.** This allows no building, download or board session yet; those start with the tasks. Reasons are in `design.md`.
 
-| # | Question | Recommended | Needed before |
+| # | Question | Decided, as recommended | Needed before |
 |---|---|---|---|
-| O1 | May the scalar core be an existing open-source design? **Not decided yet.** | Yes for the scalar core; the vector unit is our own. CVA6, licence Solderpad 0.51, which may be treated as Apache-2.0; parts of it carry their own licences, to be listed and checked first. It stays a pinned download outside this repository | G0 |
+| O1 | May the scalar core be an existing open-source design? | Yes for the scalar core; the vector unit is our own. CVA6, licence Solderpad 0.51, which may be treated as Apache-2.0; parts of it carry their own licences, to be listed and checked first. It stays a pinned download outside this repository | G0 |
 | O2 | May AMD's Vivado be used, as a build tool only? It is proprietary; no open tool for this chip was found | Yes, the free edition at a pinned version; nothing of it in the repository or the kernel | G0 |
 | O3 | May AMD's ready-made PMU firmware (`pmufw.elf`) be loaded into the chip's memory at each start? The public CVA6 port does this | Yes, downloaded, compared with a pinned checksum, never committed | G2 |
 | O4 | Which machine-mode firmware? The kernel needs SBI calls, which QEMU gets from OpenSBI, a C program | OpenSBI (BSD-2-Clause) at a pinned version first; an own one in Rust later | G1 |
 | O5 | In which language is the vector unit written? | SystemVerilog, because simulator, Vivado and CVA6 all read it. Kernel, loader program and test models stay Rust | G6 |
 | O6 | May the unit have an 8-bit dot-product instruction? Worth about four times in products per cycle, and about 0.7 to 1.0 tokens/s instead of 0.3 (calculated). The RISC-V one is a draft | Yes, off by default, in the opcode space reserved for own instructions until the official one is ratified. The path with ratified instructions always works and is in the same kernel image | G6 |
 
-If O1 is "no", this change is a different and much larger one (an own 64-bit core that boots a kernel), and the plan must be written again.
+Had O1 been "no", this change would be a different and much larger one (an own 64-bit core that boots a kernel), and the plan must be written again.
 
 ## Relation to the other FPGA changes
 
