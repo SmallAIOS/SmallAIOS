@@ -25,7 +25,9 @@
 //!   Linux's driver does; sets the controller up; and then reads the sensor
 //!   at least four times a second for the rest of the boot, or until ten
 //!   looks in a row have failed. It writes no register of the sensor and no
-//!   pin register.
+//!   pin register. Each leaving of the limits table and each return is told,
+//!   with a limit to the number of lines (`power::Border`), and the minute of
+//!   the GPU's step 9 gets a line with its looks.
 //! - After a bus error in either, no answer and no step of the GPU runs in
 //!   that boot.
 
@@ -42,7 +44,8 @@ use smallaios_kernel::tegra234::bpmp::{Error, Request};
 use smallaios_kernel::tegra234::i2c::{self, Bus};
 use smallaios_kernel::tegra234::ina3221::{self, Register};
 use smallaios_kernel::tegra234::power::{
-    Limits, Look, Power, Silence, Verdict, Watch, GIVE_UP_AFTER,
+    Border, Look, News, Power, Silence, Tally, Verdict, Watch, GIVE_UP_AFTER, MOST_LEAVINGS_TOLD,
+    STOP_MILLIAMPS, STOP_MILLIDEGREES, STOP_MILLIWATTS,
 };
 #[cfg(not(feature = "rates-test"))]
 use smallaios_kernel::tegra234::raise::Floor;
@@ -306,7 +309,7 @@ pub fn run() {
             say(format_args!(
                 "stage t1: the module's power sensor is read; no register of it is written"
             ));
-            match begin_sensor() {
+            match begin_sensor(Stage::T1) {
                 Ok(sensor) => {
                     if !sensor.as_started {
                         say(format_args!(
@@ -314,6 +317,7 @@ pub fn run() {
                              an old value, and its readings are no basis for a later stage"
                         ));
                     }
+                    tell_limits(&sensor.watch);
                     SENSOR.put(sensor);
                     say(format_args!(
                         "stage t1: VDD_IN is looked at from now on, and told once a second"
@@ -340,6 +344,28 @@ pub fn run() {
     }
     #[cfg(feature = "rates-test")]
     crate::rates_test::report();
+}
+
+/// The limits table of this boot, and how much is told of it.
+fn tell_limits(watch: &Watch) {
+    let limits = watch.limits();
+    say(format_args!(
+        "the limits table: above {} W or {} A, below {} V, {} or more, two failed looks in a row, \
+         or none for half a second. STOP at {} W, {} A or {}",
+        Milli(limits.milliwatts),
+        Milli(limits.milliamps),
+        Milli(limits.millivolts),
+        Degrees(Some(limits.millidegrees)),
+        Milli(STOP_MILLIWATTS),
+        Milli(STOP_MILLIAMPS),
+        Degrees(Some(STOP_MILLIDEGREES))
+    ));
+    say(format_args!(
+        "told are the first {MOST_LEAVINGS_TOLD} times that the looks leave the table, each with \
+         the return, and after that only a limit that was not passed before in this boot: {} lines \
+         at most. Every time is counted",
+        Border::MOST_LINES
+    ));
 }
 
 fn refusal(error: Error) -> impl fmt::Display {
@@ -731,8 +757,13 @@ struct Sensor {
     looks: u32,
     failed: u32,
     silence: Silence,
-    /// The signs that were told already, by bit.
-    told: u8,
+    /// What to tell when the looks leave the limits table and return.
+    border: Border,
+    /// A stop was told already.
+    stop_told: bool,
+    /// While the GPU's minute of steady launches runs: its looks, and how
+    /// often the table had been left before it.
+    minute: Option<(Tally, u32)>,
     /// Its configuration is the one after power on: it measures without
     /// pause, so each look is a new measurement.
     as_started: bool,
@@ -754,10 +785,14 @@ impl Sensor {
             }
             None => self.failed += 1,
         }
-        Look {
+        let look = Look {
             power,
             millidegrees: heat::millidegrees(),
+        };
+        if let Some((tally, _)) = &mut self.minute {
+            tally.look(&look, counter());
         }
+        look
     }
 }
 
@@ -826,8 +861,10 @@ fn ask_sensor_bus(what: &str, request: Request) -> Result<(), &'static str> {
     }
 }
 
-/// Reach the sensor: pins, clock, reset, set-up, and its settings once.
-fn begin_sensor() -> Result<Sensor, &'static str> {
+/// Reach the sensor: pins, clock, reset, set-up, and its settings once. Its
+/// looks are judged by the limits of this stage.
+fn begin_sensor(stage: Stage) -> Result<Sensor, &'static str> {
+    let limits = stage.limits().ok_or("there are no limits for this stage")?;
     read_pins()?;
     breathe();
     let state = Read::IsEnabled(rates::CLK_I2C2);
@@ -908,7 +945,7 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         ));
     }
     let now = counter();
-    let mut watch = Watch::new(Limits::TARGET);
+    let mut watch = Watch::new(limits);
     watch.next_step(now);
     Ok(Sensor {
         bus,
@@ -919,7 +956,9 @@ fn begin_sensor() -> Result<Sensor, &'static str> {
         looks: 0,
         failed: 0,
         silence: Silence::new(),
-        told: 0,
+        border: Border::new(),
+        stop_told: false,
+        minute: None,
         as_started: settings.is_as_started(),
     })
 }
@@ -953,8 +992,9 @@ pub(crate) fn poll() {
     });
 }
 
-/// One look if a fifth of a second has passed, told once a second, and a
-/// sign of the limits table told once. For a boot in which no rate is raised.
+/// One look if a fifth of a second has passed, told once a second, and each
+/// leaving of the limits table and return to it as [`Border`] says. For a boot
+/// in which no rate is raised.
 fn look_and_tell(sensor: &mut Sensor) {
     let now = counter();
     if now.wrapping_sub(sensor.last_look) < frequency() / stage::LOOKS_PER_SECOND {
@@ -964,41 +1004,113 @@ fn look_and_tell(sensor: &mut Sensor) {
     let look = sensor.look();
     if now.wrapping_sub(sensor.last_told) >= frequency() {
         sensor.last_told = now;
+        say(format_args!("VDD_IN: {}", Seen(look)));
+    }
+    let judged = sensor.watch.judge(look, now, frequency());
+    let (news, ends) = sensor.border.look(&judged);
+    // The work ends before anything else is said.
+    if matches!(judged.verdict(), Verdict::Stop(_)) && (no_more_work() || !sensor.stop_told) {
+        sensor.stop_told = true;
         say(format_args!(
-            "VDD_IN: {}; {}",
-            Shown(look.power),
-            Degrees(look.millidegrees)
+            "STOP, {}: {}. No further answer or launch in this boot; the fan is at full speed. \
+             Cut the power, unless the board has switched itself off",
+            judged.stops,
+            Seen(look)
         ));
     }
-    // No rate is raised, so there is none to go back to: a sign of the
-    // table is told, once, and the stage is not within its limits.
-    let (sign, stops) = match sensor.watch.look(look, now, frequency()) {
-        Verdict::Within => return,
-        Verdict::FallBack(sign) => (sign, false),
-        Verdict::Stop(sign) => (sign, true),
-    };
-    let bit = if stops { 0x80 } else { sign.bit() };
-    let news = sensor.told & bit == 0;
-    sensor.told |= bit;
-    if stops {
-        if no_more_work() || news {
-            say(format_args!(
-                "STOP, {}: {}; {}. No further answer or launch in this boot; the fan is at \
-                     full speed. Cut the power, unless the board has switched itself off",
-                sign,
-                Shown(look.power),
-                Degrees(look.millidegrees)
-            ));
+    // No rate is raised, so there is none to go back to: it is told, and the
+    // stage is not within its limits.
+    match news {
+        Some(News::Left(passed)) => say(format_args!(
+            "outside the limits table, {passed}: {}{}",
+            Seen(look),
+            // Once: a line takes its time, also during a GPU step.
+            if sensor.border.leavings() == 1 {
+                ". No rate is raised, so none is taken back; the stage is not within its limits"
+            } else {
+                ""
+            }
+        )),
+        Some(News::Also(passed)) => say(format_args!(
+            "still outside the limits table, now also {passed}: {}",
+            Seen(look)
+        )),
+        Some(News::Back { passed, looks }) => say(format_args!(
+            "within the limits table again after {looks} looks: {}. Passed in that time: {passed}",
+            Seen(look)
+        )),
+        None => {}
+    }
+    if ends {
+        say(format_args!(
+            "the looks have left the limits table {} times: from here on that is counted, and told \
+             only for a limit that was not passed before in this boot",
+            sensor.border.leavings()
+        ));
+    }
+}
+
+/// A look, as serial shows it.
+struct Seen(Look);
+
+impl fmt::Display for Seen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}; {}",
+            Shown(self.0.power),
+            Degrees(self.0.millidegrees)
+        )
+    }
+}
+
+/// The GPU's minute of steady launches begins or has ended: its looks are
+/// counted, and told at its end. Says nothing in a boot without a stage.
+pub(crate) fn minute(begins: bool) {
+    if STAGE.load(Relaxed) == NONE {
+        return;
+    }
+    let change = |sensor: &mut Sensor| {
+        if begins {
+            let tally = Tally::new(sensor.watch.limits(), counter());
+            sensor.minute = Some((tally, sensor.border.leavings()));
+        } else if let Some((tally, before)) = sensor.minute.take() {
+            tell_minute(tally, sensor.border.leavings() - before);
         }
-    } else if news {
+    };
+    let reached = raise::with_sensor(change)
+        .or_else(|| SENSOR.with(|slot| slot.as_mut().map(change)).flatten());
+    if reached.is_none() && !begins {
         say(format_args!(
-            "outside the limits table, {}: {}; {}. No rate is raised, so none is taken \
-                 back; the stage is not within its limits",
-            sign,
-            Shown(look.power),
-            Degrees(look.millidegrees)
+            "power in the minute: not measured, or not to its end"
         ));
     }
+}
+
+fn tell_minute(mut tally: Tally, leavings: u32) {
+    let second = frequency().max(1);
+    let ms = (tally.end(counter()) * 1000 / second).max(1);
+    let tenths = u64::from(tally.looks()) * 10_000 / ms;
+    let limits = tally.limits();
+    // In the order of `Tally::ROWS`.
+    let [power, current, voltage, heat] = tally.above();
+    say(format_args!(
+        "power in the minute: {} looks in {ms} ms, {}.{} a second, {} of them failed, the longest \
+         gap {} ms. VDD_IN {} W in the mean, at most {}. Looks above {} W: {power}, above {} A: \
+         {current}, below {} V: {voltage}, at {} or more: {heat}. The limits table was left \
+         {leavings} times",
+        tally.looks(),
+        tenths / 10,
+        tenths % 10,
+        tally.failed(),
+        tally.longest_gap() * 1000 / second,
+        Milli(tally.mean_milliwatts().unwrap_or(0)),
+        Shown(tally.highest()),
+        Milli(limits.milliwatts),
+        Milli(limits.milliamps),
+        Milli(limits.millivolts),
+        Degrees(Some(limits.millidegrees))
+    ));
 }
 
 /// Beside an answer: the module's input since the answer before. Says
@@ -1023,20 +1135,25 @@ pub(crate) fn say_power() {
 
 #[cfg(feature = "llm")]
 fn tell_power(sensor: &mut Sensor, with_gap: bool) {
-    struct Gap(Option<u64>);
+    /// The gap in milliseconds, and how often the limits table was left.
+    struct Gap(Option<(u64, u32)>);
     impl fmt::Display for Gap {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self.0 {
-                Some(ms) => write!(
+                Some((ms, leavings)) => write!(
                     f,
-                    ", the longest gap {ms} ms, {} resets of the bus controller so far",
+                    ", the longest gap {ms} ms, {} resets of the bus controller so far, the limits \
+                     table left {leavings} times",
                     BUS_RESETS.load(Relaxed)
                 ),
                 None => Ok(()),
             }
         }
     }
-    let gap = with_gap.then(|| sensor.watch.longest_gap() * 1000 / frequency().max(1));
+    let gap = with_gap.then(|| {
+        let ms = sensor.watch.longest_gap() * 1000 / frequency().max(1);
+        (ms, sensor.border.leavings())
+    });
     say(format_args!(
         "power: VDD_IN at most {}, in {} looks of which {} failed{}",
         Shown(sensor.highest),

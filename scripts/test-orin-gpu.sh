@@ -19,7 +19,7 @@
 # Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and python3. Runs
 # JOBS boots at a time (default: half the processors). Each takes up to a minute.
 #
-# With STAGES=1 in the environment only eight boots are made, of steps 1 to 10
+# With STAGES=1 in the environment only eleven boots are made, of steps 1 to 10
 # beside the stages of `\gpu\stage.txt` (OpenSpec orin-llm-speed-v1). Both
 # images must then be built with `rates-test` instead of `cooling-test,orin-gpu`.
 
@@ -416,10 +416,13 @@ if [ -n "${STAGES:-}" ]; then
     staged answer    $flags "$cut_now|$off"
     staged dies      $flags,ina-busy-late "$cut_now|$off"
     staged stop      $flags,power-late=5400/4640 "$off"
-    staged above     $flags,power-late=5064/2400 "$cut_now|$off"
+    staged above     $flags,power-late=5000/3208 "$cut_now|$off"
     staged bus       $flags,bus-error-late "$off"
     minute minute      $flags "$cut_now|$off"
     minute minute-dies $flags,ina-busy-late "$cut_now|$off"
+    minute minute-edge $flags,power-late=5000/3200 "$cut_now|$off"
+    minute minute-waves $flags,power-waves=5000/3208 "$cut_now|$off"
+    minute minute-flips $flags,power-flips=5000/3208 "$cut_now|$off"
     minute minute-stop $flags,power-late=5400/4640 "$off"
     wait
     tokens='\[5, 58, 28, 27, 27, 27, 27, 27\]'
@@ -442,7 +445,8 @@ if [ -n "${STAGES:-}" ]; then
         fail stage-dies 'the lost sensor is not told exactly once'
     fi
     # Above the plan's limits: said, and nothing ends, as no rate is raised.
-    expect stage-above "$looks" 'outside the limits table, power at the module.s input: 5.064 V, 2.400 A' \
+    both="power at the module's input and current at the module's input"
+    expect stage-above "$looks" "outside the limits table, $both: 5.000 V, 3.208 A, 16.040 W" \
         "${answered[@]}" "$well"
     # At the module's own limit, once the GPU was changed: the work ends and the
     # board switches itself off, and what serial says before that is true.
@@ -457,13 +461,55 @@ if [ -n "${STAGES:-}" ]; then
         'GPU step 9 of 10 FAILED: .*told to stop' "${goes_off[@]}" '!GPU step 10|STOP,'
     # The minute of case 2, with the sensor good, lost, and at the limit.
     minute_looks=("$looks" 'power: VDD_IN at most 5.064 V' 'GPU step 9: case 2')
+    counted='power in the minute: [0-9]+ looks in 12[0-9]{3} ms, [0-9]+[.][0-9] a second, 0 of them failed, the longest gap [0-9]+ ms[.]'
     minute_done=('the minute: [0-9]+ launches in 1[2-9][0-9]+ ms' 'THE MATRIX PRODUCT IS RIGHT: '
         'GPU step 9 of 9 done' "$cut_now")
-    expect stage-minute "${minute_looks[@]}" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' "${minute_done[@]}" \
+    expect stage-minute "${minute_looks[@]}" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
+        "$counted VDD_IN 5.145 W in the mean, at most 5.064 V, 1.016 A, 5.145 W[.] Looks above 16.000 W: 0, above 3.200 A: 0, below 4.750 V: 0, at 70.0 C or more: 0[.] The limits table was left" \
+        "${minute_done[@]}" \
         '!two looks in a row failed' "$well"
     expect stage-minute-dies "${minute_looks[@]}" 'outside the limits table, two looks in a row failed: unknown' \
-        'the sensor is not read again in this boot: 10 looks in a row failed' "${minute_done[@]}" "$well"
-    for name in stage-minute stage-minute-dies; do
+        'the sensor is not read again in this boot: 10 looks in a row failed' \
+        'power in the minute: not measured, or not to its end' "${minute_done[@]}" "$well"
+    # Just within 16 W and 3.2 A all the time: nothing is above.
+    expect stage-minute-edge "${minute_looks[@]}" \
+        "$counted VDD_IN 16.000 W in the mean, at most 5.000 V, 3.200 A, 16.000 W[.] Looks above 16.000 W: 0, above 3.200 A: 0, " \
+        "${minute_done[@]}" '!outside the limits table, (power|current)' "$well"
+    # Above both, and within again, more than once: each leaving and each
+    # return is told, and the sums agree.
+    left="outside the limits table, $both: 5.000 V, 3.208 A, 16.040 W; 40.2 C"
+    back="within the limits table again after [0-9]+ looks: 5.064 V, 1.016 A, 5.145 W; 40.2 C[.] Passed in that time: $both"
+    expect stage-minute-waves "${minute_looks[@]}" 'ring the doorbell for 12 s' "$left" "$back" "$left" "$back" \
+        "$left" "$counted" "${minute_done[@]}" '!from here on that is counted' "$well"
+    # So often that serial would be full of it: twenty are told, and that there
+    # are more.
+    expect stage-minute-flips "${minute_looks[@]}" "$left" "$back" "$left" "$back" \
+        'the looks have left the limits table 21 times: from here on that is counted' \
+        "$counted" "${minute_done[@]}" "$well"
+    python3 -I - "$logs" <<'PY' || fail stage-minute-waves "what is told and what is counted do not agree"
+import re, sys
+def log(name):
+    return open(f"{sys.argv[1]}/stage-minute-{name}.log", "rb").read().decode("utf-8", "replace")
+SUM = (r"power in the minute: (\d+) looks in (\d+) ms, .* VDD_IN ([\d.]+) W in the mean, at most .* Looks above "
+       r"16\.000 W: (\d+), above 3\.200 A: (\d+), .* The limits table was left (\d+) times")
+waves = log("waves")
+found = re.search(SUM, waves)
+looks, ms, mean, power, current, left = (float(text) for text in found.groups())
+minute = waves[waves.index("ring the doorbell for 12 s"):found.start()]
+told = minute.count("] outside the limits table")
+again = minute.count("within the limits table again")
+# A wave may be under way when the minute begins, and when it ends.
+assert told == left >= 3 and abs(told - again) <= 1, (told, again, left)
+assert 3 <= power == current < looks, (power, current, looks)
+# 16.04 W in so many of the looks, and 5.145 W in the others.
+assert abs(mean - (16.04 * power + 5.145 * (looks - power)) / looks) < 0.01, mean
+flips = log("flips")
+assert int(re.search(SUM, flips)[6]) > 20
+lines = [line for line in flips.splitlines() if re.search(r"outside the limits table|within the limits table again|have left the", line)]
+assert 41 <= len(lines) <= 55, len(lines)
+print(f"PASS stage-minute-waves: {told} leavings told and counted; stage-minute-flips: {len(lines)} lines")
+PY
+    for name in stage-minute stage-minute-dies stage-minute-edge stage-minute-waves stage-minute-flips; do
         result=$(grep -aoE 'IS RIGHT: [0-9]+ of [0-9]+, bits equal in [0-9]+ of [0-9]+' "$logs/$name.log")
         if [ "$(grep -oE '[0-9]+' <<< "$result" | sort -u | wc -l)" -ne 1 ]; then
             fail $name "not every product has the CPU's bits: $result"
@@ -477,7 +523,7 @@ if [ -n "${STAGES:-}" ]; then
         echo "FAIL: $(wc -l < "$failures") checks, logs in $logs"
         exit 1
     fi
-    echo "PASS: GPU steps 1 to 10 beside stage t1, 8 boots"
+    echo "PASS: GPU steps 1 to 10 beside stage t1, 11 boots"
     exit 0
 fi
 

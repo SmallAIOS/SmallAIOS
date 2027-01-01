@@ -308,6 +308,11 @@ impl Board for Orin {
         crate::rates::units_shown(tpcs_off, fbps_off);
     }
 
+    #[cfg(feature = "orin-rates")]
+    fn minute(&mut self, begins: bool) {
+        crate::rates::minute(begins);
+    }
+
     fn changes_now(&mut self) {
         CHANGED.store(true, Relaxed);
     }

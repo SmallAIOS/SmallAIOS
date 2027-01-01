@@ -396,11 +396,13 @@ impl Active {
                 return None;
             }
         };
+        // Those of this stage: `begin_sensor` took them from it.
+        let limits = self.table.sensor.watch.limits();
         let first = self.memory.is_none() && self.cpu.is_none() && self.gpc.is_none();
         let run = if first {
-            Run::begin(plan, Limits::TARGET, &mut self.boot)
+            Run::begin(plan, limits, &mut self.boot)
         } else {
-            Run::also(plan, Limits::TARGET, &self.boot)
+            Run::also(plan, limits, &self.boot)
         };
         if run.is_none() {
             self.failed = true;
@@ -589,7 +591,7 @@ impl Active {
         }
         // The looks of the rest of the boot begin anew: nothing is raised.
         let now = counter();
-        table.sensor.watch = Watch::new(Limits::TARGET);
+        table.sensor.watch = Watch::new(table.sensor.watch.limits());
         table.sensor.watch.next_step(now);
         table.sensor.last_look = now;
     }
@@ -788,7 +790,7 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
          both are done"
     ));
     let block = read_first();
-    let sensor = begin_sensor();
+    let sensor = begin_sensor(stage);
     let cpu = cpu_of(&block);
     let mut readings = Readings {
         asked: true,
@@ -971,7 +973,6 @@ pub(super) fn poll() -> bool {
 }
 
 /// The sensor of a stage that has begun.
-#[cfg(feature = "llm")]
 pub(super) fn with_sensor<R>(use_it: impl FnOnce(&mut Sensor) -> R) -> Option<R> {
     with_active(|slot| slot.as_mut().map(|active| use_it(&mut active.table.sensor))).flatten()
 }
@@ -1030,7 +1031,7 @@ pub fn work_ended() {
     // The looks go on, as after stage T1, and begin anew.
     let now = counter();
     let mut sensor = active.table.sensor;
-    sensor.watch = Watch::new(Limits::TARGET);
+    sensor.watch = Watch::new(sensor.watch.limits());
     sensor.watch.next_step(now);
     sensor.last_look = now;
     SENSOR.put(sensor);

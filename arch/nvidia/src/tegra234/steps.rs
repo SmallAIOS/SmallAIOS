@@ -105,6 +105,10 @@ pub trait Board {
     /// None for a register that did not answer.
     #[cfg(feature = "orin-rates")]
     fn units_in_force(&mut self, _tpcs_off: Option<u32>, _fbps_off: Option<u32>) {}
+    /// The minute of step 9's case 2 begins, or has ended well: the looks at
+    /// the module's input in it are counted.
+    #[cfg(feature = "orin-rates")]
+    fn minute(&mut self, _begins: bool) {}
     /// Called right before the first write that a power cycle alone can undo.
     /// From now on a crash of the kernel must switch the board off, too.
     fn changes_now(&mut self);

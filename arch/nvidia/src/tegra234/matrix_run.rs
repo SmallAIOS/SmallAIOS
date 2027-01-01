@@ -38,7 +38,8 @@ use super::steps::{check_guards, Board, Failure};
 use super::vector::{Wrong, LAUNCHES};
 use super::vector_run::{first_and_second, OnTheWindow, Times};
 
-/// The limits of the three cases. The minute itself is in the second one.
+/// The limits of the three cases. The minute itself is in the second one: on
+/// the board it began within a second of the case (2027-01-01).
 const PRODUCTS_MS: u64 = 20_000;
 const MINUTE_MS: u64 = 90_000;
 const WINDOW_MS: u64 = 30_000;
@@ -55,10 +56,19 @@ const HEAD: usize = 4;
 const HEAD_PARTS: usize = 16;
 pub(super) const ROUND: usize = LAYERS * OF_LAYER.len() + HEAD_PARTS;
 /// The minute ends here, however fast the launches are: 32 bits of a launch's
-/// number are far from used up, and 120,000 say all that there is to say.
-const MOST_OF_MINUTE: usize = 120_000;
+/// number are far from used up. It is meant to end by the clock. On the board a
+/// launch took 385 us in the mean with the memory at 2133 MHz (2027-01-01),
+/// which is 156,000 in 60 s; this is as many as with 250 us each, and 228 of
+/// the 385 are the CPU's. The 120,000 of before ended it after 46 s.
+pub(super) const MOST_OF_MINUTE: usize = 240_000;
 /// Between two looks at all memory in the minute.
 pub(super) const LOOK_EVERY_US: u64 = 5_000_000;
+
+/// Whether the minute ends after `number` launches, `passed` microseconds after
+/// it began: not before its time, unless there are too many.
+pub(super) const fn minute_is_over(passed: u64, seconds: u64, number: usize) -> bool {
+    passed >= seconds * 1_000_000 || number >= MOST_OF_MINUTE
+}
 
 /// Which shape launch `number` of a round has.
 pub(super) const fn shape_in_round(number: usize) -> usize {
@@ -283,6 +293,8 @@ impl<B: Board> Step<'_, '_, B> {
             beside: Times::NONE,
             bytes: 0,
         };
+        #[cfg(feature = "orin-rates")]
+        self.going.board.minute(true);
         let start = self.going.board.now();
         let mut looked = start;
         let mut times = Times::NONE;
@@ -304,8 +316,7 @@ impl<B: Board> Step<'_, '_, B> {
                 minute.rounds.add(round[1]);
                 round = [0; 2];
             }
-            let is_last =
-                self.going.since(start) >= seconds * 1_000_000 || number == MOST_OF_MINUTE;
+            let is_last = minute_is_over(self.going.since(start), seconds, number);
             if is_last || self.going.since(looked) >= LOOK_EVERY_US {
                 self.look_in_minute(&times, number)?;
                 times = Times::NONE;
@@ -315,13 +326,19 @@ impl<B: Board> Step<'_, '_, B> {
                 break;
             }
         }
-        if number == MOST_OF_MINUTE {
-            self.going
-                .tell(format_args!("NOTE: {number} launches are enough"));
-        }
         let all = self.going.since(start);
-        self.tell_minute(&minute, number, all, equal);
-        Ok(())
+        #[cfg(feature = "orin-rates")]
+        self.going.board.minute(false);
+        // Serial takes 87 us for each character. That line has some 400, and
+        // the next ones 250 each: the PMU may wait for one of them, and not
+        // for all.
+        self.serve()?;
+        if all < seconds * 1_000_000 {
+            self.going.tell(format_args!(
+                "NOTE: {number} launches are the most, and they came before {seconds} s were over"
+            ));
+        }
+        self.tell_minute(&minute, number, all, equal)
     }
 
     /// Everything that is looked at after a part, and all marks.
@@ -342,7 +359,13 @@ impl<B: Board> Step<'_, '_, B> {
     }
 
     #[inline(never)]
-    fn tell_minute(&mut self, minute: &Minute, number: usize, all: u64, equal: usize) {
+    fn tell_minute(
+        &mut self,
+        minute: &Minute,
+        number: usize,
+        all: u64,
+        equal: usize,
+    ) -> Result<(), Failure> {
         let equal = self.own.products.equal - equal;
         let Minute {
             kernels,
@@ -362,10 +385,11 @@ impl<B: Board> Step<'_, '_, B> {
             rate / 100,
             rate % 100
         ));
+        self.serve()?;
         if rounds.count == 0 {
             self.going
                 .tell(format_args!("NOTE: not one whole token in this time"));
-            return;
+            return Ok(());
         }
         self.going.tell(format_args!(
             "the {ROUND} matrix products of a token, {} times: the kernels {} us in the mean, {} \
@@ -377,6 +401,7 @@ impl<B: Board> Step<'_, '_, B> {
             rounds.mean(),
             rounds.most
         ));
+        self.serve()
     }
 
     /// Every byte of the window once, each tile with one vector.
@@ -505,6 +530,8 @@ impl<B: Board> Step<'_, '_, B> {
         self.after_part(name, &times, begun - count)?;
         for (number, times) in of_shapes.iter().enumerate() {
             if times.count > 0 {
+                // Up to five lines: together they would take 50 ms.
+                self.serve()?;
                 self.tell_speed(self.shape(number)?, times);
             }
         }

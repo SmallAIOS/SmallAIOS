@@ -22,6 +22,7 @@
 //! | `ina-config` | the sensor's configuration is not the one after power on |
 //! | `ina-absent`, `ina-busy`, `ina-lost`, `ina-deaf`, `ina-empty` | nobody answers at the sensor's address; a message never ends; the bus is somebody else's; the controller never takes its set-up; a read ends without data |
 //! | `power=MV/MA` | what the module's input shows, in mV and mA; without it 5064 and 1016 |
+//! | `heat=T` | the chip's temperature in thousandths of a degree |
 //!
 //! In a boot that goes on to the GPU's step 9 (`scripts/test-orin-gpu.sh`
 //! with `STAGES=1`), from the first of that step's matrix products on:
@@ -30,6 +31,7 @@
 //! |---|---|
 //! | `ina-busy-late` | no message to the sensor ends any more |
 //! | `power-late=MV/MA` | what the module's input shows |
+//! | `power-waves=MV/MA`, `power-flips=MV/MA` | the same, but only for one second of every three; for every other look |
 //! | `bus-error-late` | a bus error is pending at the CPU |
 //!
 //! While a stage has something raised (the memory's floor held, the CPU's
@@ -344,6 +346,18 @@ fn input(text: &str) -> Option<(u32, u32)> {
     Some((millivolts.parse().ok()?, milliamps.parse().ok()?))
 }
 
+/// Another answer with each look. Looks are a fifth of a second apart, and the
+/// accesses of one look are not.
+fn in_every_other_look() -> bool {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicBool = AtomicBool::new(false);
+    let now = interrupts::vcounter();
+    if now.wrapping_sub(LAST.swap(now, Relaxed)) > read_cntfrq() / 10 {
+        OTHER.fetch_xor(true, Relaxed);
+    }
+    OTHER.load(Relaxed)
+}
+
 fn controller() -> &'static mut StandIn {
     let silent = has("ina-absent-looks") && names() > A_FEW_LOOKS;
     // SAFETY: as for `Sync` above; no reference outlives a call of `I2c`.
@@ -382,7 +396,10 @@ fn controller() -> &'static mut StandIn {
         None
     };
     let late = if late() {
+        let in_wave = (interrupts::vcounter() / read_cntfrq()).is_multiple_of(3);
         value_of("power-late=")
+            .or(value_of("power-waves=").filter(|_| in_wave))
+            .or(value_of("power-flips=").filter(|_| in_every_other_look()))
     } else {
         None
     };
@@ -691,8 +708,9 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
             data[0] = 105_000;
             0
         }
-        (27, ..) if temperature && second == 8 && raised() => {
-            data[0] = value_of("heat-raised=")?.parse::<i32>().ok()? as u32;
+        (27, ..) if temperature && second == 8 => {
+            let flag = if raised() { "heat-raised=" } else { "heat=" };
+            data[0] = value_of(flag)?.parse::<i32>().ok()? as u32;
             0
         }
         _ => return None,

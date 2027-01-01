@@ -119,6 +119,18 @@ impl Stage {
         !matches!(self, Self::T0 | Self::T1)
     }
 
+    /// The limits table of this stage. The figures of the target stages are for
+    /// T1 to T5 and for nobody else (owner decision 23): a full-performance
+    /// stage gets its own from [`Limits::full`], once there is a reading of
+    /// Linux to work them out from, and has none until then. T0 looks at no
+    /// sensor.
+    pub const fn limits(&self) -> Option<Limits> {
+        match self {
+            Self::T1 | Self::T2 | Self::T3 | Self::T4 | Self::T5 => Some(Limits::TARGET),
+            Self::T0 | Self::F1 | Self::F2 | Self::F3 | Self::F4 | Self::F5 => None,
+        }
+    }
+
     /// A full-performance stage: above the target.
     pub const fn is_full_performance(&self) -> bool {
         matches!(self, Self::F1 | Self::F2 | Self::F3 | Self::F4 | Self::F5)
@@ -1382,14 +1394,31 @@ mod tests {
         assert!(Run::begin(plan(), Limits::TARGET, &mut boot).is_none());
     }
 
+    /// The figures of owner decision 23, and who gets them.
+    #[test]
+    fn only_t1_to_t5_have_the_target_stages_limits() {
+        use Stage::*;
+        for stage in Stage::ALL {
+            let limits = stage.limits();
+            if matches!(stage, T1 | T2 | T3 | T4 | T5) {
+                let limits = limits.unwrap();
+                assert_eq!((limits.milliwatts, limits.milliamps), (16_000, 3_200));
+                assert_eq!(limits.rise_milliwatts, 3_000);
+                assert_eq!((limits.millivolts, limits.millidegrees), (4_750, 70_000));
+            } else {
+                assert_eq!(limits, None, "{}", stage.name());
+            }
+        }
+    }
+
     /// Each row of the fall-back table: the old rate is asked for again and
     /// read back, the fan is told, and nothing more runs in the boot.
     #[test]
     fn every_row_of_the_table_asks_for_the_rate_before() {
         use Sign::*;
         let rows = [
-            (look(5_005, 2_398, 40_000), Power),
-            (look(4_800, 2_401, 40_000), Current),
+            (look(5_001, 3_200, 40_000), Power),
+            (look(4_800, 3_201, 40_000), Current),
             (look(5_000, 1_601, 40_000), Rise),
             (look(4_749, 1_000, 40_000), Voltage),
             (look(5_000, 1_000, 70_000), Heat),
@@ -1558,7 +1587,7 @@ mod tests {
     #[test]
     fn a_load_above_the_limits_before_any_step_raises_nothing() {
         let (mut clock, mut table) = (Clock::new(), Table::new());
-        table.always = Some(look(5_000, 2_500, 40_000));
+        table.always = Some(look(5_000, 3_300, 40_000));
         let (end, boot) = go(&mut clock, &mut table);
         assert_eq!(end, End::FellBack);
         assert!(!clock
@@ -1729,7 +1758,7 @@ mod tests {
         let looked = table.looked;
         assert_eq!(run.look_if_due(&mut clock, &mut table, &mut boot), None);
         assert_eq!(table.looked, looked, "not due: no look");
-        table.always = Some(look(5_000, 2_500, 40_000));
+        table.always = Some(look(5_000, 3_300, 40_000));
         assert_eq!(
             run.look_now(&mut clock, &mut table, &mut boot),
             Some(End::FellBack)
@@ -1773,7 +1802,7 @@ mod tests {
         assert!(!two.is_raised());
         // The second falls back at its first step: too much power.
         table.phase = 0;
-        table.script = vec![(2, 5, look(5_000, 2_500, 40_000))];
+        table.script = vec![(2, 5, look(5_000, 3_300, 40_000))];
         assert_eq!(two.raise(&mut second, &mut table, &mut boot), End::FellBack);
         assert_eq!(second.hz, 306 * MHZ);
         assert!(one.is_raised() && !boot.may_work());

@@ -11,7 +11,7 @@ use super::copy_simulator::{Copy, EVER};
 use super::copy_tests::each_of;
 use super::first_context_tests::our_files;
 use super::matrix::{Case, MOST_ROWS, SHAPES};
-use super::matrix_run::{shape_in_round, task_of_minute, ROUND};
+use super::matrix_run::{minute_is_over, shape_in_round, task_of_minute, MOST_OF_MINUTE, ROUND};
 use super::matrix_tests::{
     bells, failed, go, has, no_long_gap, prepare, step_9, text, Result9, BEFORE, DOORBELL, FIRST,
     UNKNOWN,
@@ -100,6 +100,26 @@ fn a_round_is_one_token_of_granite() {
     }
 }
 
+/// The minute lasts its 60 s by the clock. Launches as fast as the board's on
+/// 2027-01-01 (120,000 in 46,165 ms) do not end it before, nor do ones that take
+/// no time in the kernel and 250 us beside it; a clock that stands still does
+/// not keep it going.
+#[test]
+fn the_minute_lasts_sixty_seconds_unless_there_are_too_many_launches() {
+    let ends_after = |each: fn(usize) -> u64| {
+        let number = (1..).find(|number| minute_is_over(each(*number), 60, *number));
+        number.map(|number| (number, each(number)))
+    };
+    let (number, took) = ends_after(|number| number as u64 * 46_165_000 / 120_000).unwrap();
+    assert!((60_000_000..60_001_000).contains(&took), "{took}");
+    assert_eq!(number, 155_963);
+    assert_eq!(ends_after(|n| n as u64 * 250), Some((240_000, 60_000_000)));
+    assert_eq!(ends_after(|_| 0), Some((MOST_OF_MINUTE, 0)));
+    // The mark of its last launch still counts on from the first one's.
+    let number = super::vector::number;
+    assert_eq!(number(EARLIER + MOST_OF_MINUTE), number(0) + 240_242);
+}
+
 /// More than 1022 launches: the ring goes round twice, and each place of a
 /// launch is used at least four times.
 #[test]
@@ -141,6 +161,21 @@ fn a_good_minute_uses_every_place_again() {
     let all = text(board);
     assert_eq!(all.matches(" launches of the minute, ").count(), 2);
     assert!(!all.contains("NOTE"), "{all}");
+    // Whoever counts the looks at the power is told of its beginning and end.
+    #[cfg(feature = "orin-rates")]
+    assert_eq!(board.minutes, [(true, FIRST_PART), (false, count)]);
+    // The PMU is looked after every 100 ms. Serial takes 87 us for each
+    // character, and a heartbeat and a look at the sensor of 40 ms may come
+    // between, so no more than 60 ms of lines may stand between two looks.
+    let mut waited = 0;
+    for event in step_9(board) {
+        match event {
+            Said(ref line) => waited += line.len() * 87,
+            Read(offset) | Wrote(offset, _) if super::copy_tests::of_pmu(offset) => waited = 0,
+            _ => {}
+        }
+        assert!(waited < 60_000, "{waited} us of lines: {event:?}");
+    }
     // Nothing else of the GPU is touched than in case 1.
     let writes = step_9(board);
     let writes = writes
