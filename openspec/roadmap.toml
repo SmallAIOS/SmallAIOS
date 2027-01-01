@@ -18,58 +18,73 @@ title = "SmallAIOS Roadmap"
 repository = "SmallAIOS/SmallAIOS"
 # number = 1   # set after the first sync, so that no second project is created
 
-# [[release]]
-# name = "v0.4.0"
-# start = 2027-01-15   # optional; without it a change starts on its creation date
-# date = 2027-03-31
-# goal = "One sentence on what this release is for."
+# The dates after v0.4.0 are estimates.
+[[release]]
+name = "v0.4.0"
+start = 2027-01-02
+date = 2027-01-09
+goal = "The bare Orin NX is on the network, in our own Rust."
+
+[[release]]
+name = "v0.5.0"
+start = 2027-01-10
+date = 2027-02-06
+goal = "The answer on the Orin as fast as llama.cpp on Linux in the 15 W mode, and a larger Granite. The date is an estimate."
+
+[[release]]
+name = "v0.6.0"
+start = 2027-02-07
+date = 2027-03-20
+goal = "Devices reach only the memory they need, post-quantum functions follow CNSA 2.0, and a watchdog looks after the kernel. The date is rough."
 
 [changes]
-aarch64-mte-pac-hardening-v1 = { release = "unassigned" }
-automotive-bus-management-v1 = { release = "unassigned" }
-boot-root-of-trust-v1 = { release = "unassigned" }
+aarch64-mte-pac-hardening-v1 = { release = "later", needs_board = true }
+automotive-bus-management-v1 = { release = "later" }
+boot-root-of-trust-v1 = { release = "later", needs_board = true }
 boot-splash-branding-v1 = { release = "unassigned" }
 cheri-capability-v1 = { release = "unassigned" }
 codeql-open-alerts-v1 = { release = "unassigned" }
-confidential-compute-v1 = { release = "unassigned" }
-console-monitor-v1 = { release = "unassigned" }
-deterministic-scheduling-v1 = { release = "unassigned" }
-dynamic-batching-v1 = { release = "unassigned" }
-ecc-scrubbing-v1 = { release = "unassigned" }
-embedded-flash-fs-v1 = { release = "unassigned" }
-formal-proving-and-redteam-v1 = { release = "unassigned" }
-fp8-vision-inference-v1 = { release = "unassigned" }
-fpga-accelerator-hal-v1 = { release = "unassigned" }
-fpga-custom-npu-v1 = { release = "unassigned" }
-fpga-dpu-backend-v1 = { release = "unassigned" }
+confidential-compute-v1 = { release = "later", blocked_by = ["remote-attestation-v1"] }
+console-monitor-v1 = { release = "later" }
+deterministic-scheduling-v1 = { release = "later" }
+dynamic-batching-v1 = { release = "later" }
+ecc-scrubbing-v1 = { release = "later", needs_board = true }
+embedded-flash-fs-v1 = { release = "later" }
+formal-proving-and-redteam-v1 = { release = "later" }
+fp8-vision-inference-v1 = { release = "later" }
+fpga-accelerator-hal-v1 = { release = "later", blocked_by = ["llm-operator-contract-v1"] }
+fpga-custom-npu-v1 = { release = "later", blocked_by = ["fpga-dpu-backend-v1", "llm-operator-contract-v1"] }
+fpga-dpu-backend-v1 = { release = "later", blocked_by = ["fpga-accelerator-hal-v1"] }
 fpga-manager-v1 = { release = "unassigned" }
 gpu-mig-partitioning-v1 = { release = "unassigned" }
 granite-cpu-inference-v1 = { release = "unassigned" }
-llm-api-translation-v1 = { release = "unassigned" }
-llm-host-comparison-v1 = { release = "unassigned" }
-llm-operator-contract-v1 = { release = "unassigned" }
-network-management-v1 = { release = "unassigned" }
+llm-api-translation-v1 = { release = "v0.4.0" }
+llm-host-comparison-v1 = { release = "v0.5.0", needs_board = true }
+llm-operator-contract-v1 = { release = "v0.5.0" }
+network-management-v1 = { release = "later" }
 numa-aware-tensor-alloc-v1 = { release = "unassigned" }
 onnx-full-coverage-roadmap-v1 = { release = "unassigned" }
+op-tee-bridge-v1 = { release = "later", needs_board = true }
 openspec-layout-cleanup-v1 = { release = "unassigned" }
-op-tee-bridge-v1 = { release = "unassigned" }
-orin-baremetal-llm-cpu-v1 = { release = "unassigned" }
-orin-ga10b-compute-v1 = { release = "unassigned" }
-orin-thermal-fan-v1 = { release = "unassigned" }
+orin-baremetal-llm-cpu-v1 = { release = "v0.5.0", needs_board = true }
+orin-ethernet-rtl8168-v1 = { release = "v0.4.0", needs_board = true }
+orin-ga10b-compute-v1 = { release = "v0.5.0", needs_board = true }
+orin-llm-speed-v1 = { release = "v0.5.0", needs_board = true }
+orin-thermal-fan-v1 = { release = "v0.4.0", needs_board = true }
 persistent-memory-v1 = { release = "unassigned" }
-pqc-cnsa2-migration-v1 = { release = "unassigned" }
+pqc-cnsa2-migration-v1 = { release = "v0.6.0", needs_board = true }
 pqc-fips-conformance-v1 = { release = "unassigned" }
 project-roadmap-sync-v1 = { release = "unassigned" }
 project-usage-telemetry-v1 = { release = "unassigned" }
 release-v0-3-0-readiness-v1 = { release = "unassigned" }
-remote-attestation-v1 = { release = "unassigned" }
-remote-update-v1 = { release = "unassigned" }
+remote-attestation-v1 = { release = "later", needs_board = true, blocked_by = ["boot-root-of-trust-v1", "op-tee-bridge-v1"] }
+remote-update-v1 = { release = "later", needs_board = true, blocked_by = ["pqc-cnsa2-migration-v1"] }
 security-honest-refusal-v1 = { release = "unassigned" }
-structural-coverage-v1 = { release = "unassigned" }
-system-power-control-v1 = { release = "unassigned" }
-tegra-smmu-isolation-v1 = { release = "unassigned" }
-telemetry-otel-export-v1 = { release = "unassigned" }
-tsn-integration-v1 = { release = "unassigned" }
-unikernel-orin-bringup-v1 = { release = "unassigned" }
-watchdog-lockstep-v1 = { release = "unassigned" }
-zenoh-telemetry-transport-v1 = { release = "unassigned" }
+structural-coverage-v1 = { release = "v0.6.0" }
+system-power-control-v1 = { release = "later", needs_board = true }
+tegra-smmu-isolation-v1 = { release = "v0.6.0", needs_board = true }
+telemetry-otel-export-v1 = { release = "later", blocked_by = ["console-monitor-v1"] }
+tsn-integration-v1 = { release = "later" }
+unikernel-orin-bringup-v1 = { release = "v0.4.0" }
+watchdog-lockstep-v1 = { release = "v0.6.0", needs_board = true }
+zenoh-telemetry-transport-v1 = { release = "later" }
