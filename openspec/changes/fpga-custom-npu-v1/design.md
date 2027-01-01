@@ -8,7 +8,7 @@ The custom NPU is intended to **coexist** with the DPU (or replace it for transf
 
 **Scope is explicitly contingent on DPU perf data.** The numbered Decisions below describe the **likely shape** of the design and bound the design space; the actual op set, tile sizes, dtype mix, and scratchpad sizing will be finalized after the DPU perf report lands. Tasks in `tasks.md` Phase 0 are gating: until the DPU perf report exists and a board is in hand, downstream tasks remain DEFERRED.
 
-**Target hardware:** Kria K26 SOM (KV260 / KR260), Zynq UltraScale+ MPSoC, Cortex-A53 PS + ~256K LUT / ~144 BRAM / ~1248 DSP UltraScale+ PL. May extend to Versal AI Edge in a future change if K26 fabric proves too small.
+**Target hardware:** Kria K26 SOM (KV260 / KR260), Zynq UltraScale+ MPSoC, Cortex-A53 PS + 117,120 LUT / 144 BRAM (36 Kb) / 64 UltraRAM / 1,248 DSP UltraScale+ PL (AMD DS987). May extend to Versal AI Edge in a future change if K26 fabric proves too small.
 
 **Constraints inherited from the project:**
 - `#![no_std]`, edition 2021, 4-layer acyclic dependency model
@@ -90,7 +90,7 @@ The first cut SHALL be Vitis HLS. The matmul tile, layernorm/softmax pipelines, 
 
 ### Decision 5: Resource budget — leave 30% PL headroom for AXI/DMA, debug, future overlay coexistence
 
-Of the K26's PL resources (~256K LUT / ~144 BRAM / ~1248 DSP), the custom NPU SHALL target a **70%** ceiling per resource type. The remaining 30% is reserved for: AXI-DMA controllers and AXI plumbing the framework needs, ILA / VIO / chipscope debug instrumentation during bring-up, and headroom for `fpga-manager-v1` to load partial-reconfig overlays alongside the NPU later.
+Of the K26's PL resources (117,120 LUT / 144 BRAM / 64 UltraRAM / 1,248 DSP), the custom NPU SHALL target a **70%** ceiling per resource type: 81,984 LUT, 100 BRAM, 44 UltraRAM, 873 DSP (calculated). Earlier versions of this plan said ~256K LUT, which is the number of "system logic cells"; a 70% ceiling on that would have been about 179,000, more than the chip has. The remaining 30% is reserved for: AXI-DMA controllers and AXI plumbing the framework needs, ILA / VIO / chipscope debug instrumentation during bring-up, and headroom for `fpga-manager-v1` to load partial-reconfig overlays alongside the NPU later.
 
 **Why:** Filling the K26 fabric to 100% leaves no room for debug. We will *want* an ILA on the matmul tile during silicon bring-up. 70% is a defensible budget; if the design needs more, that is an explicit conversation, not a creep.
 
