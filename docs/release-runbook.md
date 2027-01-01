@@ -160,8 +160,10 @@ after every change to `release.yml`.
 Only if `ci/release-files.toml` lists a board image. For v$V that is the archive
 `smallaios-orin-nx-v$V.zip`: the kernel as `EFI/BOOT/BOOTAA64.EFI`, a `README.txt` and licences,
 and nothing of NVIDIA and no model. `README.txt` names the SHA-256 of the kernel. To build and
-check the same archive on a PC, without GitHub: `just orin-archive "$V"`, which writes
-`build/orin-archive/smallaios-orin-nx-v$V.zip`. Take the archive from the folder of the
+check an archive with the same five files on a PC, without GitHub: `just orin-archive "$V"`,
+which writes `build/orin-archive/smallaios-orin-nx-v$V.zip`. Its kernel has another SHA-256
+than the one of the rehearsal and holds paths of the PC: do not publish it and do not use it
+for this board check. Take the archive from the folder of the
 rehearsal, unpack it and follow [docs/jetson-orin-uefi-boot.md](jetson-orin-uefi-boot.md): one boot
 without GPU settings, one with the reference question. Stay with the board.
 
