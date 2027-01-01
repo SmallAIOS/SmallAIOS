@@ -153,6 +153,109 @@ fn strays_are_refused_without_state() {
 }
 
 #[test]
+fn a_stray_from_a_group_address_is_not_answered() {
+    let mut listener = listener(1, TcpConfig::default());
+    for address in [
+        crate::ipv4::Ipv4Addr::ANY,
+        crate::ipv4::Ipv4Addr::BROADCAST,
+        crate::ipv4::Ipv4Addr::new(224, 0, 0, 1),
+    ] {
+        let mut stray = Crafted {
+            ack: 1234,
+            flags: ACK,
+            ..syn_from(4000, 50)
+        };
+        stray.from.address = IpAddress::V4(address);
+        assert!(stray.give_to(0, &mut listener).is_err());
+    }
+    assert!(sent_by(&mut listener, 0).is_empty());
+}
+
+// -- Limits on answers ------------------------------------------------------
+
+#[test]
+fn resets_to_strays_are_limited_per_second() {
+    let mut listener = listener(1, TcpConfig::default());
+    let stray = Crafted {
+        ack: 1234,
+        flags: ACK,
+        ..syn_from(4000, 50)
+    };
+    let mut flood = |now: u64| {
+        let mut answers = 0;
+        for _ in 0..1_000 {
+            let _ = stray.give_to(now, &mut listener);
+            answers += sent_by(&mut listener, now).len();
+        }
+        answers
+    };
+    assert_eq!(flood(5_000), 20);
+    assert_eq!(flood(5_999), 0);
+    assert_eq!(flood(6_000), 20);
+}
+
+/// Old, forged or impossible segments, each followed by a poll.
+#[test]
+fn answers_to_segments_that_do_not_fit_are_limited() {
+    for (offset, flags, ack) in [
+        (-1, ACK, 0),
+        (0, SYN, 0),
+        (5, RST, 0),
+        (0, ACK, 1_000_000),
+        (1 << 20, ACK, 0),
+    ] {
+        let mut listener = listener(1, TcpConfig::default());
+        let (mut peer, id) = Peer::open(&mut listener, 5_000, 4000, 9);
+        let right = peer.ack;
+        peer.ack = right.wrapping_add(ack);
+        let mut answers = 0;
+        for _ in 0..10_000 {
+            let segment = peer.at(offset, flags, b"");
+            assert!(segment.give_to(5_000, &mut listener).is_err());
+            answers += sent_by(&mut listener, 5_000).len();
+        }
+        assert_eq!(answers, 20, "{offset} {flags}");
+        // The last one is answered late, not never.
+        assert!(sent_by(&mut listener, 5_999).is_empty());
+        let late = sent_by(&mut listener, 6_000);
+        assert_eq!(late.len(), 1);
+        assert_eq!((late[0].flags, late[0].ack), (ACK, peer.seq));
+        // Data is acknowledged at once all the same.
+        peer.ack = right;
+        for _ in 0..100 {
+            let _ = peer.at(-1, ACK, b"").give_to(6_000, &mut listener);
+            sent_by(&mut listener, 6_000);
+        }
+        peer.segment(ACK, b"real")
+            .give_to(6_000, &mut listener)
+            .unwrap();
+        let sent = sent_by(&mut listener, 6_000);
+        assert_eq!(sent[0].ack, peer.seq.wrapping_add(4));
+        assert_eq!(listener.connection(id).unwrap().receive_len(), 4);
+    }
+}
+
+#[test]
+fn answers_while_opening_are_limited() {
+    let wrong = Crafted {
+        seq: 10,
+        ack: 1,
+        flags: ACK,
+        ..syn_from(4000, 0)
+    };
+    for segment in [syn_from(4000, 9), wrong] {
+        let mut listener = listener(1, TcpConfig::default());
+        Peer::half_open(&mut listener, 5_000, 4000, 9);
+        let mut answers = 0;
+        for _ in 0..1_000 {
+            let _ = segment.give_to(5_000, &mut listener);
+            answers += sent_by(&mut listener, 5_000).len();
+        }
+        assert_eq!(answers, 20);
+    }
+}
+
+#[test]
 fn another_port_is_not_ours() {
     let mut listener = TcpListener::new(81, 1, TcpConfig::default(), sequence_source(1)).unwrap();
     assert_eq!(
@@ -478,6 +581,157 @@ fn finished_connections_make_room() {
     assert_eq!(listener.counters().accepted, 1000);
 }
 
+/// A connection whose peer sends 11 bytes and closes, and which we close
+/// without reading: first (`true`) or after the peer.
+fn closed_with_unread_data(
+    we_first: bool,
+    slots: usize,
+) -> (TcpListener, Peer, ConnectionId, TcpState) {
+    let mut listener = listener(slots, TcpConfig::default());
+    let (mut peer, id) = Peer::open(&mut listener, 0, 4000, 1);
+    if we_first {
+        listener.connection(id).unwrap().close(0).unwrap();
+        sent_by(&mut listener, 0);
+        peer.ack = peer.ack.wrapping_add(1);
+    }
+    peer.segment(FIN_ACK, b"hello world")
+        .give_to(0, &mut listener)
+        .unwrap();
+    peer.seq = peer.seq.wrapping_add(12);
+    if !we_first {
+        listener.connection(id).unwrap().close(0).unwrap();
+        sent_by(&mut listener, 0);
+        peer.ack = peer.ack.wrapping_add(1);
+        peer.segment(ACK, b"").give_to(0, &mut listener).unwrap();
+    }
+    assert_eq!(sent_by(&mut listener, 0).len(), usize::from(we_first));
+    let state = if we_first {
+        TcpState::TimeWait
+    } else {
+        TcpState::Closed
+    };
+    (listener, peer, id, state)
+}
+
+#[test]
+fn unread_data_outlives_the_closing_handshake() {
+    for we_first in [true, false] {
+        let (mut listener, _, id, state) = closed_with_unread_data(we_first, 1);
+        assert_eq!(listener.connection(id).unwrap().state(), state);
+        // Another peer does not push it out, nor does the end of TIME-WAIT.
+        assert!(syn_from(4001, 1).give_to(1, &mut listener).is_err());
+        assert!(sent_by(&mut listener, 59_999).is_empty());
+        let connection = listener.connection(id).expect("gone with its data");
+        let mut out = [0u8; 6];
+        assert_eq!(connection.receive(&mut out), Ok(6));
+        assert_eq!(&out, b"hello ");
+        assert_eq!(connection.receive(&mut out), Ok(5));
+        assert_eq!(&out[..5], b"world");
+        assert_eq!(connection.receive(&mut out), Ok(0));
+        // Once it is read, the slot is free.
+        Peer::open(&mut listener, 59_999, 4001, 1);
+        assert!(listener.connection(id).is_none());
+        assert_eq!(listener.counters().timed_out, 0);
+    }
+}
+
+#[test]
+fn unread_data_is_dropped_after_the_time_limit() {
+    for we_first in [true, false] {
+        let (mut listener, _, id, _) = closed_with_unread_data(we_first, 1);
+        for now in (0..60_000).step_by(100) {
+            assert!(sent_by(&mut listener, now).is_empty());
+            assert!(listener.connection(id).is_some());
+        }
+        assert!(sent_by(&mut listener, 60_000).is_empty());
+        assert!(listener.connection(id).is_none());
+        assert_eq!(listener.counters().timed_out, 1);
+        Peer::open(&mut listener, 60_000, 4001, 1);
+    }
+}
+
+#[test]
+fn unread_data_can_be_given_up() {
+    for we_first in [true, false] {
+        let (mut listener, _, id, _) = closed_with_unread_data(we_first, 1);
+        listener.connection(id).unwrap().abort();
+        assert!(listener.connection(id).is_none());
+        // Only a connection still remembered gets a reset.
+        assert_eq!(sent_by(&mut listener, 0).len(), usize::from(we_first));
+        assert!(slot_is_free(&mut listener));
+    }
+}
+
+#[test]
+fn the_same_ends_opening_again_leave_unread_data_alone() {
+    let (mut listener, peer, id, _) = closed_with_unread_data(true, 2);
+    let syn = syn_from(4000, peer.seq.wrapping_add(10));
+    // Answered like any SYN that does not fit; a real peer then resets ...
+    assert!(syn.give_to(1, &mut listener).is_err());
+    assert_eq!(sent_by(&mut listener, 1)[0].ack, peer.seq);
+    peer.segment(RST, b"").give_to(1, &mut listener).unwrap();
+    // ... and gets another slot.
+    syn.give_to(2, &mut listener).unwrap();
+    assert_eq!(listener.connection(id).unwrap().receive_len(), 11);
+}
+
+#[test]
+fn a_reset_drops_unread_data() {
+    let mut listener = listener(1, TcpConfig::default());
+    let (mut peer, id) = Peer::open(&mut listener, 0, 4000, 1);
+    peer.segment(ACK, b"half")
+        .give_to(0, &mut listener)
+        .unwrap();
+    peer.seq = peer.seq.wrapping_add(4);
+    peer.segment(RST, b"").give_to(0, &mut listener).unwrap();
+    assert!(listener.connection(id).is_none());
+    assert!(slot_is_free(&mut listener));
+}
+
+#[test]
+fn the_slot_finished_for_longest_is_used_first() {
+    let mut listener = listener(2, TcpConfig::default());
+    let mut open = [4000, 4001].map(|port| Peer::open(&mut listener, 0, port, 1));
+    // The second finishes first.
+    for (i, now) in [(1, 10), (0, 20)] {
+        let (peer, id) = &mut open[i];
+        listener.connection(*id).unwrap().close(now).unwrap();
+        sent_by(&mut listener, now);
+        peer.ack = peer.ack.wrapping_add(1);
+        peer.segment(FIN_ACK, b"")
+            .give_to(now, &mut listener)
+            .unwrap();
+        sent_by(&mut listener, now);
+    }
+    Peer::open(&mut listener, 30, 4002, 1);
+    assert!(listener.connection(open[0].1).is_some());
+    assert!(listener.connection(open[1].1).is_none());
+}
+
+/// The same peer and port, two addresses of ours: two connections.
+#[test]
+fn our_addresses_are_told_apart() {
+    let mut listener = listener(2, TcpConfig::default());
+    let other = IpAddress::V4(crate::ipv4::Ipv4Addr::new(192, 0, 2, 9));
+    let (_, first) = Peer::open(&mut listener, 0, 4000, 1);
+    let syn = syn_from(4000, 500);
+    syn.give_at(0, &mut listener, other).unwrap();
+    let answer = sent_by(&mut listener, 0).remove(0);
+    assert_eq!((answer.from, answer.ack), (other, 501));
+    let data = Crafted {
+        seq: 501,
+        ack: answer.seq.wrapping_add(1),
+        flags: ACK,
+        mss: None,
+        data: b"second",
+        ..syn
+    };
+    data.give_at(0, &mut listener, other).unwrap();
+    let second = listener.accept().unwrap();
+    assert_eq!(listener.connection(first).unwrap().receive_len(), 0);
+    assert_eq!(listener.connection(second).unwrap().receive_len(), 6);
+}
+
 #[test]
 fn a_peer_that_never_closes_makes_room_once_it_has_everything() {
     let mut listener = listener(1, TcpConfig::default());
@@ -512,6 +766,26 @@ fn the_same_ends_can_open_again() {
     let (again, _) = Peer::open(&mut listener, 1, 4000, peer.seq.wrapping_add(10));
     let gap = again.ack.wrapping_sub(old_end) as i32;
     assert!(gap > 0);
+}
+
+/// A connection that used up numbers faster than the clock moves: the next one
+/// between the same ends starts beyond them nevertheless.
+#[test]
+fn reopening_goes_beyond_all_numbers_used() {
+    let mut listener = listener(1, TcpConfig::default());
+    let (mut peer, id) = Peer::open(&mut listener, 0, 4000, 1);
+    let connection = listener.connection(id).unwrap();
+    connection.send(&[7; 10_000]).unwrap();
+    connection.close(0).unwrap();
+    sent_by(&mut listener, 0);
+    peer.ack = peer.ack.wrapping_add(10_001);
+    peer.segment(FIN_ACK, b"")
+        .give_to(0, &mut listener)
+        .unwrap();
+    sent_by(&mut listener, 0);
+    let again = Peer::half_open(&mut listener, 0, 4000, 1_000);
+    // `ack` is one beyond the number of our SYN.
+    assert_eq!(again.ack, peer.ack.wrapping_add((1 << 16) + 1));
 }
 
 // -- Nonsense ---------------------------------------------------------------

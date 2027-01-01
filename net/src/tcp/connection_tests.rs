@@ -232,6 +232,81 @@ fn a_peer_without_the_option_gets_536_bytes_at_most() {
     assert_eq!(sent_by(&mut listener, 0)[0].data.len(), 536);
 }
 
+/// Open a connection from `from` to `to` with this option in the SYN. Returns
+/// what our SYN-ACK announced and the connection.
+fn open_with_mss(
+    listener: &mut TcpListener,
+    from: TcpEndpoint,
+    to: IpAddress,
+    mss: Option<u16>,
+) -> (Option<u16>, ConnectionId) {
+    let syn = Crafted {
+        from,
+        seq: 1,
+        ack: 0,
+        flags: TcpFlags::SYN,
+        window: 60_000,
+        mss,
+        data: b"",
+    };
+    syn.give_at(0, listener, to).unwrap();
+    let answer = sent_by(listener, 0).remove(0);
+    let ack = Crafted {
+        seq: 2,
+        ack: answer.seq.wrapping_add(1),
+        flags: ACK,
+        mss: None,
+        ..syn
+    };
+    ack.give_at(0, listener, to).unwrap();
+    (answer.mss, listener.accept().unwrap())
+}
+
+fn ipv6_end(last: u16, port: u16) -> TcpEndpoint {
+    let address = crate::ipv6::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last);
+    TcpEndpoint {
+        address: IpAddress::V6(address),
+        port,
+    }
+}
+
+#[test]
+fn a_larger_segment_size_than_our_link_carries_is_not_used() {
+    let mut listener = listener(1, TcpConfig::default());
+    let to = server_end().address;
+    let (announced, id) = open_with_mss(&mut listener, client_end(4000), to, Some(9000));
+    assert_eq!(announced, Some(1460));
+    let connection = listener.connection(id).unwrap();
+    connection.send(&bytes(3000)).unwrap();
+    assert_eq!(sent_by(&mut listener, 0)[0].data.len(), 1460);
+}
+
+#[test]
+fn segment_sizes_over_ipv6() {
+    for (theirs, used) in [(Some(9000), 1440), (None, 1220)] {
+        let mut listener = listener(1, TcpConfig::default());
+        let to = ipv6_end(1, PORT).address;
+        let (announced, id) = open_with_mss(&mut listener, ipv6_end(2, 4000), to, theirs);
+        assert_eq!(announced, Some(1440));
+        let connection = listener.connection(id).unwrap();
+        connection.send(&bytes(3000)).unwrap();
+        assert_eq!(sent_by(&mut listener, 0)[0].data.len(), used);
+    }
+}
+
+#[test]
+fn a_small_output_buffer_cuts_the_payload() {
+    let (mut listener, _, id) = open(TcpConfig::default());
+    let data = bytes(250);
+    listener.connection(id).unwrap().send(&data).unwrap();
+    let mut out = [0u8; 120];
+    for part in [&data[..100], &data[100..200], &data[200..]] {
+        let sent = listener.poll_transmit(0, &mut out).unwrap().unwrap();
+        assert_eq!(&out[20..sent.len], part);
+    }
+    assert_eq!(listener.poll_transmit(0, &mut out), Ok(None));
+}
+
 #[test]
 fn a_tiny_segment_size_is_refused() {
     let mut listener = listener(1, TcpConfig::default());
@@ -349,6 +424,39 @@ fn a_closed_window_is_probed_and_then_given_up() {
     let last = sent_by(&mut listener, 60_000);
     assert_ne!(last[0].flags & TcpFlags::RST, 0);
     assert!(listener.connection(id).is_none());
+}
+
+#[test]
+fn a_window_that_opens_and_closes_does_not_gain_time() {
+    let (mut listener, mut peer, id) = open(TcpConfig::default());
+    listener.connection(id).unwrap().send(&bytes(500)).unwrap();
+    for now in 0..60_000 {
+        sent_by(&mut listener, now);
+        assert!(listener.connection(id).is_some(), "gone at {now}");
+        // Open and closed in turn, and never an acknowledgement.
+        if now % 100 == 0 {
+            peer.window = if peer.window == 0 { 100 } else { 0 };
+            peer.segment(ACK, b"").give_to(now, &mut listener).unwrap();
+        }
+    }
+    sent_by(&mut listener, 60_000);
+    assert!(listener.connection(id).is_none());
+}
+
+#[test]
+fn a_fin_needs_room_in_the_window() {
+    let (mut listener, mut peer, id) = open(TcpConfig::default());
+    peer.window = 5;
+    peer.segment(ACK, b"").give_to(0, &mut listener).unwrap();
+    let connection = listener.connection(id).unwrap();
+    connection.send(b"hello").unwrap();
+    connection.close(0).unwrap();
+    let sent = sent_by(&mut listener, 0);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].data.len(), sent[0].flags & TcpFlags::FIN), (5, 0));
+    peer.ack = peer.ack.wrapping_add(5);
+    peer.segment(ACK, b"").give_to(1, &mut listener).unwrap();
+    assert_eq!(sent_by(&mut listener, 1)[0].flags, FIN_ACK);
 }
 
 #[test]
@@ -523,11 +631,7 @@ fn data_survives_everything_at_once() {
 
 #[test]
 fn ipv6_works_as_well() {
-    use crate::ipv6::Ipv6Addr;
-    let end = |last, port| TcpEndpoint {
-        address: IpAddress::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, last)),
-        port,
-    };
+    let end = ipv6_end;
     let mut server = listener(1, TcpConfig::default());
     let mut client = TcpConnection::new(TcpConfig::default()).unwrap();
     client

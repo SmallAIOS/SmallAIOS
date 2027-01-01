@@ -21,7 +21,20 @@
 //! limit on data in flight), selective acknowledgement, window scaling, round
 //! trip measurement (the first resend comes after a fixed time), fast
 //! retransmit, timestamps, urgent data and simultaneous open.
+//!
+//! Different from the RFCs on purpose: most time limits are shorter, because a
+//! few slots have to serve everyone. An unfinished opening, a closed window
+//! and missing acknowledgements are given up sooner, the first resend comes
+//! sooner, and a finished connection is remembered for a shorter time and
+//! gives way at once when its slot is needed. [`TcpConfig`] names the RFC's
+//! value and the reason beside each limit.
+//!
+//! Answers to segments that do not fit a connection, and resets to segments
+//! that belong to none, are limited per second, so that forged segments cannot
+//! make the board flood a third party. Ordinary acknowledgements and the
+//! answer to a new connection request are not limited here.
 
+mod budget;
 mod buffer;
 mod connection;
 #[cfg(test)]

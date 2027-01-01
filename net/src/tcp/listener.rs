@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use super::budget::AnswerBudget;
 use super::connection::{TcpConfig, TcpConnection};
 use super::segment::{
     write_segment, Fields, IpAddress, Outgoing, Segment, TcpEndpoint, MAX_HEADER_LEN,
@@ -69,6 +70,8 @@ pub struct TcpListener {
     numbers: SequenceSource,
     slots: Vec<Slot>,
     refusals: [Option<Refusal>; MAX_REFUSALS],
+    /// Limits the refusals per second.
+    answers: AnswerBudget,
     /// Slot that may send next, so that no connection keeps others waiting.
     turn: usize,
     counters: ListenerCounters,
@@ -104,6 +107,7 @@ impl TcpListener {
             numbers,
             slots,
             refusals: [None; MAX_REFUSALS],
+            answers: AnswerBudget::default(),
             turn: 0,
             counters: ListenerCounters::default(),
         })
@@ -186,7 +190,7 @@ impl TcpListener {
                 self.open(now_ms, index, local, remote, &segment)
             }
             None => {
-                self.refuse(local, remote, &segment);
+                self.refuse(now_ms, local, remote, &segment);
                 Err(NetError::NotFound)
             }
         }
@@ -238,14 +242,23 @@ impl TcpListener {
     /// Tell the sender of a stray segment that there is no such connection.
     /// A reset is never answered, and without an acknowledgement number there
     /// is nothing worth answering.
-    fn refuse(&mut self, local: TcpEndpoint, remote: TcpEndpoint, segment: &Segment<'_>) {
+    fn refuse(
+        &mut self,
+        now_ms: u64,
+        local: TcpEndpoint,
+        remote: TcpEndpoint,
+        segment: &Segment<'_>,
+    ) {
         if segment.has(TcpFlags::RST)
             || !segment.has(TcpFlags::ACK)
             || !remote.address.is_single_host()
         {
             return;
         }
-        if let Some(free) = self.refusals.iter_mut().find(|r| r.is_none()) {
+        let Some(free) = self.refusals.iter_mut().find(|r| r.is_none()) else {
+            return;
+        };
+        if self.answers.take(now_ms) {
             *free = Some(Refusal {
                 local,
                 remote,
@@ -267,10 +280,11 @@ impl TcpListener {
         })
     }
 
-    /// The connection `id` names, or `None` once it has ended.
+    /// The connection `id` names, or `None` once it has ended: it is closed
+    /// and no received data is left to read.
     pub fn connection(&mut self, id: ConnectionId) -> Option<&mut TcpConnection> {
         let slot = self.slots.get_mut(id.slot)?;
-        (slot.generation == id.generation && slot.connection.state() != TcpState::Closed)
+        (slot.generation == id.generation && !slot.connection.has_ended())
             .then_some(&mut slot.connection)
     }
 

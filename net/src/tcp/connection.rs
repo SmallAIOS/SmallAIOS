@@ -4,6 +4,7 @@
 //! One TCP connection, after RFC 9293, with the checks of RFC 5961 against
 //! segments forged by someone who cannot see the traffic.
 
+use super::budget::AnswerBudget;
 use super::buffer::{ReceiveBuffer, SendBuffer};
 use super::segment::{write_segment, Fields, Outgoing, Segment, TcpEndpoint, MAX_HEADER_LEN};
 use super::seq::{distance, SequenceSource};
@@ -25,6 +26,9 @@ const MAX_BUFFER: usize = 1 << 20;
 const REOPEN_GAP: u32 = 1 << 16;
 
 /// Sizes and time limits of a connection. Times are in milliseconds.
+///
+/// The defaults suit a server with few slots on a local network. Where they
+/// depart from an RFC, the field says so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpConfig {
     /// Bytes received and not yet read by the application.
@@ -34,19 +38,51 @@ pub struct TcpConfig {
     /// Largest IP packet the link carries, headers included.
     pub mtu: u16,
     /// Time before unacknowledged data is sent again; doubles each time.
+    ///
+    /// Default 500 ms. RFC 6298 section 2 says 1 s while no round trip has
+    /// been measured, and we never measure one. On a local network round trips
+    /// take a few milliseconds, so 500 ms is already generous; a path slower
+    /// than that only costs needless repeats.
     pub resend_ms: u64,
     /// Upper limit of that doubling.
+    ///
+    /// Default 4 s. RFC 6298 section 2 wants such a limit to be at least 60 s,
+    /// which is as long as we wait in all (`stall_ms`): a cable that is put
+    /// back should be noticed soon after.
     pub resend_max_ms: u64,
     /// Give up when data has waited this long with no acknowledgement of
     /// anything new, whether the peer is gone or keeps its window closed.
+    ///
+    /// Default 60 s. RFC 9293 wants at least 100 s for a silent peer (section
+    /// 3.8.3) and no limit at all for one that answers window probes (section
+    /// 3.8.6.1). Without one, a few clients that never read could hold every
+    /// slot for ever.
     pub stall_ms: u64,
     /// Give up when the opening handshake takes this long.
+    ///
+    /// Default 5 s, enough for three resends. RFC 9293 section 3.8.3 wants at
+    /// least 3 minutes. Anyone can send a SYN with a forged address, and each
+    /// takes a slot for this long; a real client tries again by itself.
     pub opening_ms: u64,
     /// Give up when nothing has moved in either direction for this long.
+    ///
+    /// Default 60 s. The RFCs know no such limit; it frees the slots of
+    /// clients that vanished without a word. An application that needs longer
+    /// calls [`TcpConnection::mark_active`].
     pub idle_ms: u64,
-    /// Give up when closing takes this long in all.
+    /// Give up when closing takes this long in all. Received data that nobody
+    /// has read by then is dropped.
+    ///
+    /// Default 60 s. RFC 9293 sets no limit for a peer that never closes its
+    /// side; here it would hold a slot for ever.
     pub closing_ms: u64,
     /// Time a closed connection is remembered, to answer a repeated FIN.
+    ///
+    /// Default 30 s, and less when a new connection needs the slot. RFC 9293
+    /// section 3.6.1 says twice the longest life of a segment, which is 4
+    /// minutes. With few slots that would allow only a few connections per
+    /// minute. What the wait protects against, old segments taken for new
+    /// ones, is made unlikely by sequence numbers that go on with the clock.
     pub time_wait_ms: u64,
 }
 
@@ -135,6 +171,11 @@ pub struct TcpConnection {
 
     // Due for sending.
     ack_due: bool,
+    /// Like `ack_due`, for a segment that did not fit and may be forged: waits
+    /// until `answers` allows it.
+    answer_due: bool,
+    /// Kept when the slot is used again, or opening anew would refill it.
+    answers: AnswerBudget,
     /// Tell the peer that the connection is gone.
     reset_due: bool,
     /// Answer an impossible acknowledgement with a reset of this number. The
@@ -191,6 +232,8 @@ impl TcpConnection {
             discard: false,
             receive: ReceiveBuffer::new(config.receive_buffer),
             ack_due: false,
+            answer_due: false,
+            answers: AnswerBudget::default(),
             reset_due: false,
             reset_reply: None,
             resend_at: None,
@@ -220,17 +263,24 @@ impl TcpConnection {
         self.remote
     }
 
-    /// Nothing left to do: closed, and no reset waiting to be sent.
+    /// Nothing left to do: closed, all data read or dropped, and no reset
+    /// waiting to be sent.
     pub(super) fn is_unused(&self) -> bool {
-        self.state == TcpState::Closed && !self.reset_due
+        self.has_ended() && !self.reset_due
+    }
+
+    /// Closed, and no received data is waiting for the application.
+    pub(super) fn has_ended(&self) -> bool {
+        self.state == TcpState::Closed && self.receive.len() == 0
     }
 
     /// Since when nobody needs this connection any more, if so: it is only
     /// remembered for stragglers, or the peer has everything we sent and only
-    /// its FIN is missing, which nobody here waits for.
+    /// its FIN is missing, which nobody here waits for. Data the application
+    /// may still read keeps the connection.
     pub(super) fn finished_at(&self) -> Option<u64> {
         match self.state {
-            TcpState::TimeWait => Some(self.time_wait_since),
+            TcpState::TimeWait if self.receive.len() == 0 => Some(self.time_wait_since),
             TcpState::FinWait2 if self.discard => self.closing_since,
             _ => None,
         }
@@ -287,7 +337,9 @@ impl TcpConnection {
     /// Whether `syn` may replace this connection, which is only remembered
     /// for stragglers: its number has to be beyond all we have received.
     pub(super) fn can_reopen(&self, syn: &Segment<'_>) -> bool {
-        self.state == TcpState::TimeWait && distance(self.expected, syn.header.seq_num) > 0
+        self.state == TcpState::TimeWait
+            && self.receive.len() == 0
+            && distance(self.expected, syn.header.seq_num) > 0
     }
 
     fn restart(&mut self, now_ms: u64, start: u32, local: TcpEndpoint, remote: TcpEndpoint) {
@@ -304,6 +356,7 @@ impl TcpConnection {
         self.discard = false;
         self.receive.clear();
         self.ack_due = false;
+        self.answer_due = false;
         self.reset_due = false;
         self.reset_reply = None;
         self.rest_resend_timer();
@@ -371,6 +424,8 @@ impl TcpConnection {
     /// reset.
     pub fn receive(&mut self, out: &mut [u8]) -> Result<usize, NetError> {
         match self.state {
+            // After an orderly end the rest can still be read.
+            TcpState::Closed if self.peer_done => {}
             TcpState::Closed | TcpState::Listen | TcpState::SynSent | TcpState::SynReceived => {
                 return Err(NetError::InvalidProtocol)
             }
@@ -391,7 +446,13 @@ impl TcpConnection {
     }
 
     /// Close our side: what was handed to [`send`](Self::send) still goes out,
-    /// then the FIN. Received data can still be read.
+    /// then the FIN.
+    ///
+    /// Received data can still be read, also after the peer has closed its
+    /// side and the state is [`TcpState::Closed`], until `closing_ms` after
+    /// this call. Until it is read, it keeps the connection's slot in a
+    /// [`TcpListener`](super::TcpListener) taken; use [`finish`](Self::finish)
+    /// if nobody will read it. A reset by the peer drops it.
     ///
     /// # Errors
     ///
@@ -421,14 +482,22 @@ impl TcpConnection {
         Ok(())
     }
 
-    /// End the connection at once. The peer gets a reset; data not yet
-    /// acknowledged is lost.
+    /// End the connection at once. The peer gets a reset, unless the
+    /// connection was closed already. Data not yet acknowledged or not yet
+    /// read is lost.
     pub fn abort(&mut self) {
         if !matches!(self.state, TcpState::Closed | TcpState::Listen) {
             // A SYN nobody has answered needs no reset.
             self.reset_due = self.state != TcpState::SynSent;
-            self.state = TcpState::Closed;
         }
+        self.cut_off();
+    }
+
+    /// Closed without an orderly end: what was received is not complete.
+    fn cut_off(&mut self) {
+        self.state = TcpState::Closed;
+        self.peer_done = false;
+        self.receive.clear();
     }
 
     /// The application is still working on an answer: start the idle time
@@ -485,7 +554,7 @@ impl TcpConnection {
             return Err(NetError::InvalidHeader);
         }
         if segment.has(TcpFlags::RST) {
-            self.state = TcpState::Closed;
+            self.cut_off();
             return Ok(());
         }
         if !segment.has(TcpFlags::SYN) {
@@ -520,13 +589,18 @@ impl TcpConnection {
             return Err(NetError::InvalidHeader);
         }
         if reset && offset == 0 {
-            self.state = TcpState::Closed;
+            if self.state == TcpState::TimeWait {
+                // Both sides had finished: the data is complete.
+                self.state = TcpState::Closed;
+            } else {
+                self.cut_off();
+            }
             return Ok(());
         }
         if reset || segment.has(TcpFlags::SYN) {
             // RFC 5961: a real peer answers our acknowledgement with a reset
             // that has the exact number. A forger never sees it.
-            self.ack_due = true;
+            self.answer_due = true;
             return Err(NetError::InvalidHeader);
         }
         Ok(())
@@ -546,15 +620,18 @@ impl TcpConnection {
     fn answer_out_of_window(&mut self, now_ms: u64, segment: &Segment<'_>) {
         let repeated_syn = segment.has(TcpFlags::SYN) && segment.header.seq_num == self.peer_start;
         if self.state == TcpState::SynReceived && repeated_syn {
-            // Our SYN-ACK was lost.
-            self.next = self.unacked;
+            // Our SYN-ACK was lost. Beyond the limit the resend timer has to
+            // do: the sender's address may be forged.
+            if self.answers.take(now_ms) {
+                self.next = self.unacked;
+            }
             return;
         }
         if self.state == TcpState::TimeWait && segment.has(TcpFlags::FIN) {
             // Our last acknowledgement was lost.
             self.time_wait_since = now_ms;
         }
-        self.ack_due = true;
+        self.answer_due = true;
     }
 
     /// Our SYN-ACK is out: an acknowledgement of exactly it opens the
@@ -584,7 +661,7 @@ impl TcpConnection {
         let ahead = distance(self.unacked, ack);
         if ahead > distance(self.unacked, self.highest) || ahead < -(MAX_WINDOW as i64) {
             // For something never sent, or older than any real straggler.
-            self.ack_due = true;
+            self.answer_due = true;
             return Err(NetError::InvalidHeader);
         }
         if ahead > 0 {
@@ -712,7 +789,11 @@ impl TcpConnection {
     /// limit ended the connection.
     pub fn on_tick(&mut self, now_ms: u64) -> bool {
         if self.state == TcpState::Closed {
-            return false;
+            let too_long = self.receive.len() > 0 && self.is_hopeless(now_ms);
+            if too_long {
+                self.cut_off();
+            }
+            return too_long;
         }
         if self.state == TcpState::TimeWait {
             if passed(now_ms, self.time_wait_since, self.config.time_wait_ms) {
@@ -723,7 +804,7 @@ impl TcpConnection {
         if matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
             if passed(now_ms, self.opened_at, self.config.opening_ms) {
                 // Silently: the sender's address may be forged.
-                self.state = TcpState::Closed;
+                self.cut_off();
                 return true;
             }
         } else if self.is_hopeless(now_ms) {
@@ -798,8 +879,12 @@ impl TcpConnection {
             return Err(NetError::BufferTooSmall);
         }
         self.on_tick(now_ms);
-        if let Some(fields) = self.take_reset() {
+        if let Some(fields) = self.take_reset(now_ms) {
             return write_segment(out, self.local, self.remote, fields, 0, |_| {}).map(Some);
+        }
+        if self.answer_due && !self.ack_due {
+            // If none is allowed now, it stays due and goes out later.
+            self.ack_due = self.answers.take(now_ms);
         }
         match self.state {
             TcpState::Closed | TcpState::Listen => Ok(None),
@@ -818,7 +903,7 @@ impl TcpConnection {
         }
     }
 
-    fn take_reset(&mut self) -> Option<Fields> {
+    fn take_reset(&mut self, now_ms: u64) -> Option<Fields> {
         if core::mem::take(&mut self.reset_due) {
             return Some(Fields {
                 seq: self.acknowledgement_number(),
@@ -827,7 +912,8 @@ impl TcpConnection {
                 ..Fields::default()
             });
         }
-        self.reset_reply.take().map(|seq| Fields {
+        let seq = self.reset_reply.take()?;
+        self.answers.take(now_ms).then(|| Fields {
             seq,
             flags: TcpFlags::RST,
             ..Fields::default()
@@ -858,6 +944,7 @@ impl TcpConnection {
         self.next = self.next.wrapping_add(1);
         self.highest = self.next;
         self.ack_due = false;
+        self.answer_due = false;
         Ok(sent)
     }
 
@@ -925,6 +1012,7 @@ impl TcpConnection {
             send.copy_out(offset, room);
         })?;
         self.ack_due = false;
+        self.answer_due = false;
         Ok(sent)
     }
 

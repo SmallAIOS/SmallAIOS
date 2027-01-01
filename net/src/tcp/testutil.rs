@@ -170,6 +170,10 @@ pub(crate) struct Crafted<'a> {
 
 impl Crafted<'_> {
     pub(crate) fn bytes(&self) -> Vec<u8> {
+        self.bytes_to(server_end())
+    }
+
+    fn bytes_to(&self, to: TcpEndpoint) -> Vec<u8> {
         let mut out = vec![0u8; 24 + self.data.len()];
         let fields = Fields {
             seq: self.seq,
@@ -178,28 +182,37 @@ impl Crafted<'_> {
             window: self.window,
             mss: self.mss,
         };
-        let sent = write_segment(
-            &mut out,
-            self.from,
-            server_end(),
-            fields,
-            self.data.len(),
-            |room| room.copy_from_slice(self.data),
-        )
+        let sent = write_segment(&mut out, self.from, to, fields, self.data.len(), |room| {
+            room.copy_from_slice(self.data)
+        })
         .unwrap();
         out.truncate(sent.len);
         out
     }
 
     pub(crate) fn give_to(&self, now: u64, listener: &mut TcpListener) -> Result<(), NetError> {
-        let (source, destination) = (self.from.address, server_end().address);
-        listener.on_segment(now, source, destination, &self.bytes())
+        self.give_at(now, listener, server_end().address)
+    }
+
+    /// As [`give_to`](Self::give_to), sent to another address of ours.
+    pub(crate) fn give_at(
+        &self,
+        now: u64,
+        listener: &mut TcpListener,
+        address: IpAddress,
+    ) -> Result<(), NetError> {
+        let to = TcpEndpoint {
+            address,
+            port: PORT,
+        };
+        listener.on_segment(now, self.from.address, address, &self.bytes_to(to))
     }
 }
 
 /// A segment as the test looks at it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Seen {
+    pub(crate) from: IpAddress,
     pub(crate) to_port: u16,
     pub(crate) seq: u32,
     pub(crate) ack: u32,
@@ -216,6 +229,7 @@ pub(crate) fn sent_by(listener: &mut TcpListener, now: u64) -> Vec<Seen> {
     while let Some(sent) = listener.poll_transmit(now, &mut out).unwrap() {
         let segment = Segment::parse(sent.source, sent.destination, &out[..sent.len]).unwrap();
         seen.push(Seen {
+            from: sent.source,
             to_port: segment.header.dst_port,
             seq: segment.header.seq_num,
             ack: segment.header.ack_num,
