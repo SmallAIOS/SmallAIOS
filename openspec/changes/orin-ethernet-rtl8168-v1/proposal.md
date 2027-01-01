@@ -43,6 +43,7 @@ Not included: writing the chip's EEPROM, eFuse or MAC address; any firmware flas
 ### Modified Capabilities
 
 - `network-complexity`: it names the old place of the TCP code and the old TCP tests, and forbids every change to a public signature in `net`. TCP that carries data moves the code to `net/src/tcp/connection.rs`, replaces the tests, gives `TcpConnection` a new interface and removes `TcpAction` (nothing else in the repository used either). The complexity limit itself stays; the rule about signatures is limited to refactoring, for which it was written.
+- `rtl8169-ethernet`: removed as a whole together with the driver it describes. `rtl8168-ethernet` takes its place; the "Migration" line of each removed requirement names where it went.
 
 `networking` in `openspec/specs/` describes the protocol code; its requirements stay as they are. Where the code falls short of them (TCP data transfer, UDP sockets), this change adds the missing parts under the new interface capability and says so in `design.md`.
 

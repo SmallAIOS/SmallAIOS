@@ -257,6 +257,13 @@ Order of service, each a milestone the owner can see from another machine:
 - IPv4: DHCP when a file on the USB stick says so or when there is no file; a static address when the file gives one. The file (`smallaios-net.txt`, a few `key=value` lines) is read through UEFI before the handover, like the model files. Addresses never live in the repository or in a build. Logs show addresses shortened; the line `show-addresses=yes` in the file prints them in full for that boot.
 - The DHCP client state machine exists; its messages are sent as hand-built UDP frames by the interface layer. General UDP sockets are not part of this change.
 
+**How the parts are joined (2027-01-01):**
+
+- The device interface (`NetworkDevice`) has one more call, `upkeep`, made at the start of every poll. The driver does its own poll in it, so nobody has to remember a second call. Start-up stays outside: the interface needs the MAC address, and only the board can switch bus mastering on. So the board polls the driver until it runs and builds the interface then.
+- "No data" from a device means that no frame is waiting. The RTL8168 driver hands out a fixed number of frames per poll and counts bad ones too, so it says "not ready" when it stops for that reason. Without the difference, a neighbour could hide an objection to our IPv6 address behind 64 bad frames.
+- `netif::PortService` puts a `TcpListener` or the `HttpServer` behind the interface layer's hand-off. It drops segments whose destination is not an address of ours, and counts them. A segment that cannot go out now is lost, as on the wire, and TCP sends it again. If our address is gone or the peer has no route, the connections between the two addresses are ended without a word, so they do not hold slots until a time limit.
+- The first answer to a client behind a router is lost when the router's link-layer address is not known yet, and follows half a second later. The bench link has no router in between, so nothing is held back for this.
+
 **Firewall:** default drop. Allowed in: ARP, neighbour discovery, echo requests (rate-limited), DHCP replies while a request is open, TCP to the server's port. The board starts no connection of its own.
 
 **What the comparison gains:** the same client script that times llama.cpp over HTTP can time SmallAIOS. The table's "none: no network driver" cells get numbers, and "at least" hosts and SmallAIOS are measured the same way. The engine times printed by the kernel stay, so the HTTP overhead on the board becomes visible too.
@@ -267,6 +274,7 @@ Order of service, each a milestone the owner can see from another machine:
 
 - **From the chip:** a receive descriptor's length is checked against the buffer size and the minimum frame size; first-and-last-segment bits must both be set (a frame spread over several buffers is dropped, since buffers are larger than any frame we accept); error bits drop the frame and count it; ring indices are kept by the driver and never taken from the chip; the PHY's answers are range-checked; a register that reads all-ones (device gone) stops the driver with a message instead of being parsed.
 - **From the cable:** every frame goes through the parsers with its length. Parsers must not panic, read out of bounds, or allocate in proportion to a length field. Tables have fixed sizes and replace old entries. Replies are rate-limited, so the board cannot be made to flood the network. In TCP this covers answers to segments that do not fit a connection (20 per second and connection) and resets to segments that belong to none (20 per second and port). Ordinary acknowledgements and the first answer to each connection request are not limited there; a limit on those would have to sit in the interface layer.
+- **Between the layers:** what TCP gets as its own address is checked twice, by the interface layer when the packet comes in and by the adapter that hands the segment to TCP (D10).
 - **Fuzzing:** new targets for (a) the receive path of the driver against the model, with descriptor contents and frame bytes from the fuzzer; (b) the interface layer's whole input function, frame in, frames out; (c) the TCP data path with segment sequences; (d) the HTTP request parser. The existing `fuzz_tcp_packet` and `fuzz_udp_packet` cover header parsing only.
 - **Time:** every loop over device or network data has a count limit; every wait has a time limit.
 
@@ -399,7 +407,7 @@ What we want out of it: the chip name and variant as Realtek's driver gives it; 
 
 ## Migration Plan
 
-- `net/src/rtl8169.rs` and the `rtl8169` feature are removed when the new driver lands; no build references the driver. The `tegra-net` feature stays, because `ci/test-matrix.toml` uses it to switch on the DHCP and static-address tests: it then names the new driver instead. `net/tests/integration_tegra_net.rs` is rewritten against the new driver and the model in the same pull request, so the test count of that group does not fall.
+- `net/src/rtl8169.rs` and the `rtl8169` feature are removed when the new driver lands; no build references the driver. The `tegra-net` feature stays, because `ci/test-matrix.toml` uses it to switch on the DHCP and static-address tests: it then names the new driver instead. `net/tests/integration_tegra_net.rs` is rewritten against the new driver and the model in the same pull request, so the test count of that group does not fall. Done on 2027-01-01. The spec `rtl8169-ethernet` described the old driver; this change removes it when it is archived.
 - Board images get the driver only with the feature `orin-net`. Without it nothing in this change is built in and the image behaves as today. Rollback is building without the feature.
 - The probe is its own feature and its own image, never the normal one.
 
