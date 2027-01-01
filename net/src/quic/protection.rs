@@ -6,11 +6,16 @@
 //! Provides AEAD encrypt/decrypt interface for QUIC packet payloads
 //! and header protection for packet number confidentiality.
 //!
-//! This is a stub that defines the interface. Full AES-256-GCM and
-//! ChaCha20-Poly1305 implementations will come from the security crate.
+//! # Interface only: every operation is refused
+//!
+//! Protecting and unprotecting packets returns
+//! [`NetError::CryptoUnavailable`]. Behind the refusal are XOR stand-ins that
+//! only the unit tests of this crate can reach. Real AES-256-GCM and
+//! ChaCha20-Poly1305 exist in the security crate but are not connected here.
 
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// AEAD tag length (16 bytes for both AES-GCM and ChaCha20-Poly1305).
 pub const AEAD_TAG_LEN: usize = 16;
@@ -46,7 +51,7 @@ pub enum EncryptionLevel {
 }
 
 /// QUIC packet protection keys for one direction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PacketProtectionKeys {
     /// Traffic key (for AEAD).
     pub key: Vec<u8>,
@@ -60,13 +65,29 @@ pub struct PacketProtectionKeys {
     pub key_phase: bool,
 }
 
+/// Leaves out the key material and keeps its lengths.
+impl fmt::Debug for PacketProtectionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PacketProtectionKeys")
+            .field("key", &format_args!("<redacted, {} bytes>", self.key.len()))
+            .field("iv", &format_args!("<redacted, {} bytes>", self.iv.len()))
+            .field(
+                "hp_key",
+                &format_args!("<redacted, {} bytes>", self.hp_key.len()),
+            )
+            .field("cipher", &self.cipher)
+            .field("key_phase", &self.key_phase)
+            .finish()
+    }
+}
+
 impl PacketProtectionKeys {
     /// Create new packet protection keys.
     pub fn new(key: &[u8], iv: &[u8], hp_key: &[u8], cipher: CipherSuite) -> Self {
         Self {
-            key: Vec::from(key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            iv: Vec::from(iv), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
-            hp_key: Vec::from(hp_key), // lgtm[rust/cleartext-logging] — struct field assignment, not logging
+            key: Vec::from(key),
+            iv: Vec::from(iv),
+            hp_key: Vec::from(hp_key),
             cipher,
             key_phase: false,
         }
@@ -87,10 +108,12 @@ impl PacketProtectionKeys {
     }
 }
 
-/// AEAD encryption (stub — returns plaintext with a dummy tag appended).
+/// Stand-in for AEAD encryption. **NOT SECURE:** it XORs the plaintext with
+/// one key byte and the nonce, and appends a tag that can be forged.
 ///
-/// Real implementation would use AES-256-GCM or ChaCha20-Poly1305 from
-/// the security crate.
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn aead_encrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -98,6 +121,7 @@ pub fn aead_encrypt(
     plaintext: &[u8],
     output: &mut [u8],
 ) -> Result<usize, NetError> {
+    super::require_crypto()?;
     let total = plaintext.len() + AEAD_TAG_LEN;
     if output.len() < total {
         return Err(NetError::BufferTooSmall);
@@ -129,7 +153,11 @@ pub fn aead_encrypt(
     Ok(total)
 }
 
-/// AEAD decryption (stub — reverses the stub encryption).
+/// Stand-in for AEAD decryption, reverses [`aead_encrypt`]. **NOT SECURE.**
+///
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn aead_decrypt(
     keys: &PacketProtectionKeys,
     packet_number: u64,
@@ -137,6 +165,7 @@ pub fn aead_decrypt(
     ciphertext: &[u8],
     output: &mut [u8],
 ) -> Result<usize, NetError> {
+    super::require_crypto()?;
     if ciphertext.len() < AEAD_TAG_LEN {
         return Err(NetError::PacketTooShort);
     }
@@ -176,13 +205,18 @@ pub fn aead_decrypt(
     Ok(plaintext_len)
 }
 
-/// Apply header protection (stub — XORs first byte and PN bytes with HP mask).
+/// Stand-in for header protection. **NOT SECURE:** the mask is XOR arithmetic.
+///
+/// # Errors
+///
+/// Always [`NetError::CryptoUnavailable`] outside this crate's unit tests.
 pub fn apply_header_protection(
     hp_key: &[u8],
     sample: &[u8; HP_SAMPLE_LEN],
     first_byte: &mut u8,
     pn_bytes: &mut [u8],
-) {
+) -> Result<(), NetError> {
+    super::require_crypto()?;
     // Stub: derive mask from hp_key and sample via XOR
     let mut mask = [0u8; 5];
     for (i, m) in mask.iter_mut().enumerate() {
@@ -203,6 +237,7 @@ pub fn apply_header_protection(
             *byte ^= mask[i + 1];
         }
     }
+    Ok(())
 }
 
 /// Remove header protection (same operation as apply — XOR is its own inverse).
@@ -211,21 +246,26 @@ pub fn remove_header_protection(
     sample: &[u8; HP_SAMPLE_LEN],
     first_byte: &mut u8,
     pn_bytes: &mut [u8],
-) {
+) -> Result<(), NetError> {
     // XOR is self-inverse — same function
-    apply_header_protection(hp_key, sample, first_byte, pn_bytes);
+    apply_header_protection(hp_key, sample, first_byte, pn_bytes)
 }
 
 #[cfg(test)]
+#[path = "protection_test_vectors.rs"]
+mod test_vectors;
+
+#[cfg(test)]
 mod tests {
+    use super::test_vectors::*;
     use super::*;
 
     fn test_keys() -> PacketProtectionKeys {
-        // lgtm[rust/hard-coded-cryptographic-value] — deterministic test fixtures, not production keys
+        // Deterministic byte-pattern fixtures — see `protection_test_vectors.rs`.
         PacketProtectionKeys::new(
-            &[0xAA; 32],
-            &[0xBB; 12],
-            &[0xCC; 16],
+            &TEST_KEY_AA,
+            &TEST_IV_BB,
+            &TEST_HP_KEY_CC,
             CipherSuite::Aes256Gcm,
         )
     }
@@ -274,12 +314,11 @@ mod tests {
         let mut ciphertext = [0u8; 128];
         let ct_len = aead_encrypt(&keys, 1, aad, plaintext, &mut ciphertext).unwrap();
 
-        // Decrypt with different keys
-        // lgtm[rust/hard-coded-cryptographic-value] — deterministic test fixtures, not production keys
+        // Decrypt with different keys (see `protection_test_vectors.rs`).
         let wrong_keys = PacketProtectionKeys::new(
-            &[0x01; 32],
-            &[0xBB; 12],
-            &[0xCC; 16],
+            &TEST_WRONG_KEY_01,
+            &TEST_IV_BB,
+            &TEST_HP_KEY_CC,
             CipherSuite::Aes256Gcm,
         );
         let mut decrypted = [0u8; 128];
@@ -348,34 +387,34 @@ mod tests {
 
     #[test]
     fn test_header_protection_roundtrip() {
-        let hp_key = [0xDD; 16];
-        let sample = [0xEE; HP_SAMPLE_LEN];
+        let hp_key = TEST_HP_KEY_DD;
+        let sample = TEST_HP_SAMPLE_EE;
         let mut first_byte = 0xC3u8; // Long header
         let original_first = first_byte;
         let mut pn_bytes = [0x00, 0x01, 0x02, 0x03];
         let original_pn = pn_bytes;
 
-        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes);
+        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes).unwrap();
         // Should be different now
         assert_ne!(first_byte, original_first);
 
-        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes);
+        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn_bytes).unwrap();
         assert_eq!(first_byte, original_first);
         assert_eq!(pn_bytes, original_pn);
     }
 
     #[test]
     fn test_header_protection_short_header() {
-        let hp_key = [0xDD; 16];
-        let sample = [0xEE; HP_SAMPLE_LEN];
+        let hp_key = TEST_HP_KEY_DD;
+        let sample = TEST_HP_SAMPLE_EE;
         let mut first_byte = 0x43u8; // Short header (bit 7 = 0)
         let original = first_byte;
         let mut pn = [0x00];
 
-        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn);
+        apply_header_protection(&hp_key, &sample, &mut first_byte, &mut pn).unwrap();
         assert_ne!(first_byte, original);
 
-        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn);
+        remove_header_protection(&hp_key, &sample, &mut first_byte, &mut pn).unwrap();
         assert_eq!(first_byte, original);
     }
 
@@ -401,5 +440,20 @@ mod tests {
         let mut decrypted = [0u8; 32];
         let pt_len = aead_decrypt(&keys, 0, b"", &ciphertext[..ct_len], &mut decrypted).unwrap();
         assert_eq!(pt_len, 0);
+    }
+
+    #[test]
+    fn debug_output_hides_packet_keys() {
+        let keys = PacketProtectionKeys::new(
+            &TEST_DEBUG_KEY_199,
+            &TEST_DEBUG_IV_198,
+            &TEST_DEBUG_HP_KEY_197,
+            CipherSuite::Aes256Gcm,
+        );
+        let text = alloc::format!("{keys:?}");
+        assert!(text.contains("<redacted, 32 bytes>"), "{text}");
+        for byte in ["199", "198", "197"] {
+            assert!(!text.contains(byte), "{byte} in {text}");
+        }
     }
 }

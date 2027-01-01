@@ -4,6 +4,9 @@
 [cargo-vet]
 version = "0.10"
 
+[policy.smallaios-coverage-probe]
+criteria = "safe-to-run"
+
 [[exemptions.aho-corasick]]
 version = "1.1.4"
 criteria = "safe-to-run"
@@ -17,24 +20,52 @@ version = "0.1.6"
 criteria = "safe-to-run"
 
 [[exemptions.anstyle]]
-version = "1.0.13"
+version = "1.0.14"
 criteria = "safe-to-run"
 
 [[exemptions.anyhow]]
 version = "1.0.102"
 criteria = "safe-to-run"
 
+[[exemptions.argon2]]
+version = "0.5.3"
+criteria = "safe-to-run"
+
+[[exemptions.argon2]]
+version = "0.6.0"
+criteria = "safe-to-run"
+
 [[exemptions.autocfg]]
 version = "1.5.0"
+criteria = "safe-to-run"
+
+[[exemptions.base64ct]]
+version = "1.8.3"
 criteria = "safe-to-run"
 
 [[exemptions.bitflags]]
 version = "2.11.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.blake2]]
+version = "0.10.6"
+criteria = "safe-to-run"
+
+[[exemptions.blake2]]
+version = "0.11.0"
+criteria = "safe-to-run"
+
 [[exemptions.block]]
 version = "0.1.6"
 criteria = "safe-to-deploy"
+
+[[exemptions.block-buffer]]
+version = "0.10.4"
+criteria = "safe-to-run"
+
+[[exemptions.block-buffer]]
+version = "0.12.1"
+criteria = "safe-to-run"
 
 [[exemptions.bumpalo]]
 version = "3.20.2"
@@ -45,7 +76,7 @@ version = "0.3.0"
 criteria = "safe-to-run"
 
 [[exemptions.cc]]
-version = "1.2.57"
+version = "1.2.60"
 criteria = "safe-to-run"
 
 [[exemptions.cfg-if]]
@@ -65,15 +96,19 @@ version = "0.2.2"
 criteria = "safe-to-run"
 
 [[exemptions.clap]]
-version = "4.5.60"
+version = "4.6.0"
 criteria = "safe-to-run"
 
 [[exemptions.clap_builder]]
-version = "4.5.60"
+version = "4.6.0"
 criteria = "safe-to-run"
 
 [[exemptions.clap_lex]]
-version = "1.0.0"
+version = "1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.cmov]]
+version = "0.5.4"
 criteria = "safe-to-run"
 
 [[exemptions.core-foundation]]
@@ -87,6 +122,14 @@ criteria = "safe-to-deploy"
 [[exemptions.core-graphics-types]]
 version = "0.2.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.cpufeatures]]
+version = "0.2.17"
+criteria = "safe-to-run"
+
+[[exemptions.cpufeatures]]
+version = "0.3.1"
+criteria = "safe-to-run"
 
 [[exemptions.criterion]]
 version = "0.8.2"
@@ -110,6 +153,26 @@ criteria = "safe-to-run"
 
 [[exemptions.crunchy]]
 version = "0.2.4"
+criteria = "safe-to-run"
+
+[[exemptions.crypto-common]]
+version = "0.1.7"
+criteria = "safe-to-run"
+
+[[exemptions.crypto-common]]
+version = "0.2.2"
+criteria = "safe-to-run"
+
+[[exemptions.ctutils]]
+version = "0.4.9"
+criteria = "safe-to-run"
+
+[[exemptions.digest]]
+version = "0.10.7"
+criteria = "safe-to-run"
+
+[[exemptions.digest]]
+version = "0.11.3"
 criteria = "safe-to-run"
 
 [[exemptions.either]]
@@ -148,6 +211,10 @@ criteria = "safe-to-deploy"
 version = "0.3.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.generic-array]]
+version = "0.14.7"
+criteria = "safe-to-run"
+
 [[exemptions.getrandom]]
 version = "0.4.2"
 criteria = "safe-to-run"
@@ -168,6 +235,10 @@ criteria = "safe-to-run"
 version = "0.5.0"
 criteria = "safe-to-run"
 
+[[exemptions.hybrid-array]]
+version = "0.4.15"
+criteria = "safe-to-run"
+
 [[exemptions.id-arena]]
 version = "2.3.0"
 criteria = "safe-to-run"
@@ -181,11 +252,11 @@ version = "0.13.0"
 criteria = "safe-to-run"
 
 [[exemptions.itoa]]
-version = "1.0.17"
+version = "1.0.18"
 criteria = "safe-to-run"
 
 [[exemptions.js-sys]]
-version = "0.3.91"
+version = "0.3.95"
 criteria = "safe-to-run"
 
 [[exemptions.leb128fmt]]
@@ -193,7 +264,7 @@ version = "0.1.0"
 criteria = "safe-to-run"
 
 [[exemptions.libc]]
-version = "0.2.182"
+version = "0.2.186"
 criteria = "safe-to-deploy"
 
 [[exemptions.linux-raw-sys]]
@@ -225,7 +296,7 @@ version = "0.2.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.once_cell]]
-version = "1.21.3"
+version = "1.21.4"
 criteria = "safe-to-run"
 
 [[exemptions.oorandom]]
@@ -236,9 +307,21 @@ criteria = "safe-to-run"
 version = "0.6.0"
 criteria = "safe-to-run"
 
+[[exemptions.password-hash]]
+version = "0.5.0"
+criteria = "safe-to-run"
+
+[[exemptions.password-hash]]
+version = "0.6.1"
+criteria = "safe-to-run"
+
 [[exemptions.paste]]
 version = "1.0.15"
 criteria = "safe-to-deploy"
+
+[[exemptions.phc]]
+version = "0.6.1"
+criteria = "safe-to-run"
 
 [[exemptions.plotters]]
 version = "0.3.7"
@@ -266,6 +349,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.r-efi]]
 version = "6.0.0"
+criteria = "safe-to-run"
+
+[[exemptions.rand_core]]
+version = "0.6.4"
 criteria = "safe-to-run"
 
 [[exemptions.rayon]]
@@ -308,24 +395,48 @@ criteria = "safe-to-run"
 version = "1.0.228"
 criteria = "safe-to-run"
 
+[[exemptions.serde]]
+version = "1.0.229"
+criteria = "safe-to-run"
+
 [[exemptions.serde_core]]
 version = "1.0.228"
+criteria = "safe-to-run"
+
+[[exemptions.serde_core]]
+version = "1.0.229"
 criteria = "safe-to-run"
 
 [[exemptions.serde_derive]]
 version = "1.0.228"
 criteria = "safe-to-run"
 
+[[exemptions.serde_derive]]
+version = "1.0.229"
+criteria = "safe-to-run"
+
 [[exemptions.serde_json]]
-version = "1.0.149"
+version = "1.0.157"
+criteria = "safe-to-run"
+
+[[exemptions.serde_spanned]]
+version = "1.1.1"
 criteria = "safe-to-run"
 
 [[exemptions.shlex]]
 version = "1.3.0"
 criteria = "safe-to-run"
 
+[[exemptions.subtle]]
+version = "2.6.1"
+criteria = "safe-to-run"
+
 [[exemptions.syn]]
 version = "2.0.117"
+criteria = "safe-to-deploy"
+
+[[exemptions.syn]]
+version = "3.0.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.tempfile]]
@@ -336,12 +447,44 @@ criteria = "safe-to-run"
 version = "1.2.1"
 criteria = "safe-to-run"
 
+[[exemptions.toml]]
+version = "1.1.2+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.toml]]
+version = "1.1.3+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.toml]]
+version = "1.1.5+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.toml_datetime]]
+version = "1.1.1+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.toml_parser]]
+version = "1.1.2+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.toml_parser]]
+version = "1.1.3+spec-1.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.typenum]]
+version = "1.20.0"
+criteria = "safe-to-run"
+
 [[exemptions.unicode-ident]]
 version = "1.0.24"
 criteria = "safe-to-deploy"
 
 [[exemptions.unicode-xid]]
 version = "0.2.6"
+criteria = "safe-to-run"
+
+[[exemptions.version_check]]
+version = "0.9.5"
 criteria = "safe-to-run"
 
 [[exemptions.walkdir]]
@@ -357,19 +500,19 @@ version = "0.4.0+wasi-0.3.0-rc-2026-01-06"
 criteria = "safe-to-run"
 
 [[exemptions.wasm-bindgen]]
-version = "0.2.114"
+version = "0.2.118"
 criteria = "safe-to-run"
 
 [[exemptions.wasm-bindgen-macro]]
-version = "0.2.114"
+version = "0.2.118"
 criteria = "safe-to-run"
 
 [[exemptions.wasm-bindgen-macro-support]]
-version = "0.2.114"
+version = "0.2.118"
 criteria = "safe-to-run"
 
 [[exemptions.wasm-bindgen-shared]]
-version = "0.2.114"
+version = "0.2.118"
 criteria = "safe-to-run"
 
 [[exemptions.wasm-encoder]]
@@ -385,7 +528,7 @@ version = "0.244.0"
 criteria = "safe-to-run"
 
 [[exemptions.web-sys]]
-version = "0.3.91"
+version = "0.3.95"
 criteria = "safe-to-run"
 
 [[exemptions.winapi]]
@@ -410,6 +553,10 @@ criteria = "safe-to-run"
 
 [[exemptions.windows-sys]]
 version = "0.61.2"
+criteria = "safe-to-run"
+
+[[exemptions.winnow]]
+version = "1.0.2"
 criteria = "safe-to-run"
 
 [[exemptions.wit-bindgen]]
@@ -437,11 +584,11 @@ version = "0.244.0"
 criteria = "safe-to-run"
 
 [[exemptions.zerocopy]]
-version = "0.8.40"
+version = "0.8.48"
 criteria = "safe-to-run"
 
 [[exemptions.zerocopy-derive]]
-version = "0.8.40"
+version = "0.8.48"
 criteria = "safe-to-run"
 
 [[exemptions.zmij]]

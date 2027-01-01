@@ -6,6 +6,7 @@
 //! Provides the same public API surface as the real gate but as a zero-sized
 //! type that unconditionally allows all crossings. This lets integration
 //! points compile without feature-flag conditionals around every call site.
+//! A verdict from this type is not the result of a check.
 
 /// No-op verdict: always allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

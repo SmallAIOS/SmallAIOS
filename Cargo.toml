@@ -22,10 +22,17 @@ members = [
     "sdr",
     "bench",
     "sched-types",
+    "auth",
+    "mgmt",
+    "fs",
+    "audit-export",
+    "tls-client",
+    "tools/coverage-probe",
+    "xtask",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/SmallAIOS/SmallAIOS"

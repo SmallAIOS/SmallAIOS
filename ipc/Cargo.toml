@@ -16,3 +16,6 @@ onnx = ["dep:smallaios-onnx-rt"]
 smallaios-kernel = { path = "../kernel" }
 smallaios-security = { path = "../security" }
 smallaios-onnx-rt = { path = "../onnx-rt", optional = true }
+
+[dev-dependencies]
+smallaios-sched-types = { path = "../sched-types" }

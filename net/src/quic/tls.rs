@@ -3,16 +3,34 @@
 
 //! TLS 1.3 handshake with ML-KEM-768 hybrid key exchange for QUIC.
 //!
+//! # The handshake is refused
+//!
+//! The encoding of the key shares works. Everything that would need
+//! cryptography returns [`NetError::CryptoUnavailable`], because these parts
+//! are missing:
+//!
+//! - HKDF key derivation and the transcript hash ([`TlsKeySchedule`]);
+//! - random values for ClientHello and ServerHello;
+//! - the X25519 and ML-KEM-768 operations;
+//! - Certificate, CertificateVerify and Finished, so neither side would be
+//!   authenticated.
+//!
+//! XOR stand-ins fill the gaps for the unit tests of this crate, which are the
+//! only code that can reach them. For a TLS 1.3 client with a real key
+//! schedule see the `smallaios-tls-client` crate. The sections below describe
+//! the target design.
+//!
 //! Integrates TLS 1.3 (RFC 8446) with post-quantum hybrid key exchange
 //! using X25519 + ML-KEM-768, as specified for QUIC (RFC 9001).
 //!
 //! # Hybrid Key Exchange
 //!
 //! The hybrid key exchange combines classical X25519 ECDH with ML-KEM-768
-//! (FIPS 203) post-quantum KEM. The combined shared secret is derived as:
+//! (FIPS 203) post-quantum KEM. The named group X25519MLKEM768 puts ML-KEM
+//! first, both in the key shares and in the shared secret:
 //!
 //! ```text
-//! shared_secret = SHA-3-256(x25519_shared_secret || ml_kem_shared_secret)
+//! shared_secret = ml_kem_shared_secret || x25519_shared_secret
 //! ```
 //!
 //! This ensures security even if either algorithm is broken.
@@ -29,14 +47,14 @@
 //!
 //! # Status
 //!
-//! This module implements the TLS 1.3 handshake state machine with
-//! ML-KEM-768 hybrid key exchange types and HKDF-based key derivation.
-//! The actual cryptographic operations delegate to the security crate's
-//! ML-KEM and SHA-3 implementations.
+//! Library only, used by tests. This module implements the message encoding,
+//! the hybrid key share types and a handshake state machine. It does not call
+//! the security crate (`net` does not depend on it); see the warning above.
 
 use super::protection::{CipherSuite, EncryptionLevel, PacketProtectionKeys};
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -52,10 +70,10 @@ const ML_KEM_768_PK_LEN: usize = 1184;
 /// ML-KEM-768 ciphertext length.
 const ML_KEM_768_CT_LEN: usize = 1088;
 
-/// Combined hybrid key share length (X25519 + ML-KEM-768 public keys).
+/// Combined hybrid key share length (ML-KEM-768 + X25519 public keys).
 pub const HYBRID_KEY_SHARE_LEN: usize = X25519_PK_LEN + ML_KEM_768_PK_LEN;
 
-/// Combined hybrid ciphertext length (X25519 ephemeral + ML-KEM-768 ciphertext).
+/// Combined hybrid ciphertext length (ML-KEM-768 ciphertext + X25519 ephemeral).
 pub const HYBRID_CIPHERTEXT_LEN: usize = X25519_PK_LEN + ML_KEM_768_CT_LEN;
 
 /// Derived secret length (SHA-3-256 output).
@@ -70,9 +88,9 @@ const IV_LEN: usize = 12;
 /// Header protection key length.
 const HP_KEY_LEN: usize = 16;
 
-/// Named group identifier for X25519+ML-KEM-768 hybrid.
-/// Uses the proposed IANA codepoint from draft-ietf-tls-hybrid-design.
-pub const NAMED_GROUP_X25519_MLKEM768: u16 = 0x6399;
+/// Named group X25519MLKEM768 from the IANA "TLS Supported Groups" registry.
+/// Its shares carry the ML-KEM-768 part first, then X25519.
+pub const NAMED_GROUP_X25519_MLKEM768: u16 = 0x11EC;
 
 // ─── TLS Handshake State ────────────────────────────────────────────────────
 
@@ -108,7 +126,12 @@ pub enum TlsRole {
 ///
 /// Tracks the evolving secret state through the TLS 1.3 key schedule:
 /// Early Secret -> Handshake Secret -> Master Secret
-#[derive(Debug, Clone)]
+///
+/// # Warning: not secure, and refused outside unit tests
+///
+/// Every derivation step is an XOR stand-in, not HKDF. Anyone who knows one
+/// secret and the public transcript can compute the others.
+#[derive(Clone)]
 pub struct TlsKeySchedule {
     /// Early secret (derived from PSK or zero).
     early_secret: [u8; SECRET_LEN],
@@ -128,6 +151,17 @@ pub struct TlsKeySchedule {
     handshake_derived: bool,
     /// Whether application secrets have been derived.
     app_derived: bool,
+}
+
+/// Leaves out every secret and shows only how far the schedule has come.
+impl fmt::Debug for TlsKeySchedule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsKeySchedule")
+            .field("secrets", &"<redacted>")
+            .field("handshake_derived", &self.handshake_derived)
+            .field("app_derived", &self.app_derived)
+            .finish()
+    }
 }
 
 impl TlsKeySchedule {
@@ -152,15 +186,17 @@ impl TlsKeySchedule {
 
     /// Derive handshake secrets from the hybrid shared secret.
     ///
-    /// The `shared_secret` is the combined X25519 + ML-KEM-768 output,
-    /// already combined via SHA-3-256(x25519_ss || ml_kem_ss).
+    /// The `transcript_hash` should be SHA-3-256 of (ClientHello || ServerHello).
     ///
-    /// The `transcript_hash` is SHA-3-256 of (ClientHello || ServerHello).
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// XOR stand-in, not HKDF-Extract and HKDF-Expand-Label.
     pub fn derive_handshake_secrets(
         &mut self,
         shared_secret: &[u8; SECRET_LEN],
         transcript_hash: &[u8; SECRET_LEN],
-    ) {
+    ) -> Result<(), NetError> {
+        super::require_crypto()?;
         // TLS 1.3 key schedule: Handshake Secret = HKDF-Extract(
         //   Derive-Secret(Early Secret, "derived", ""),
         //   shared_secret
@@ -181,12 +217,22 @@ impl TlsKeySchedule {
             hkdf_expand_label(&self.handshake_secret, b"s hs traffic", transcript_hash);
 
         self.handshake_derived = true;
+        Ok(())
     }
 
     /// Derive application (1-RTT) secrets from the master secret.
     ///
-    /// The `transcript_hash` is SHA-3-256 of the complete handshake transcript.
-    pub fn derive_application_secrets(&mut self, transcript_hash: &[u8; SECRET_LEN]) {
+    /// The `transcript_hash` should be SHA-3-256 of the complete handshake
+    /// transcript.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// XOR stand-in, not HKDF-Extract and HKDF-Expand-Label.
+    pub fn derive_application_secrets(
+        &mut self,
+        transcript_hash: &[u8; SECRET_LEN],
+    ) -> Result<(), NetError> {
+        super::require_crypto()?;
         // Master Secret = HKDF-Extract(
         //   Derive-Secret(Handshake Secret, "derived", ""),
         //   0
@@ -206,9 +252,14 @@ impl TlsKeySchedule {
             hkdf_expand_label(&self.master_secret, b"s ap traffic", transcript_hash);
 
         self.app_derived = true;
+        Ok(())
     }
 
     /// Get packet protection keys for a given encryption level and role.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// The keys come from the XOR stand-in derivation of this module.
     pub fn protection_keys(
         &self,
         level: EncryptionLevel,
@@ -286,13 +337,13 @@ impl HybridKeyShare {
 
     /// Encode the key share into wire format (for ClientHello key_share extension).
     ///
-    /// Format: named_group(2) || key_share_length(2) || x25519_pk(32) || ml_kem_pk(1184)
+    /// Format: named_group(2) || key_share_length(2) || ml_kem_pk(1184) || x25519_pk(32)
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(4 + HYBRID_KEY_SHARE_LEN);
         buf.extend_from_slice(&NAMED_GROUP_X25519_MLKEM768.to_be_bytes());
         buf.extend_from_slice(&(HYBRID_KEY_SHARE_LEN as u16).to_be_bytes());
-        buf.extend_from_slice(&self.x25519_pk);
         buf.extend_from_slice(&self.ml_kem_pk);
+        buf.extend_from_slice(&self.x25519_pk);
         buf
     }
 
@@ -309,13 +360,11 @@ impl HybridKeyShare {
         if len != HYBRID_KEY_SHARE_LEN {
             return Err(NetError::InvalidHeader);
         }
-        let offset = 4;
-        let mut x25519_pk = [0u8; X25519_PK_LEN];
-        x25519_pk.copy_from_slice(&data[offset..offset + X25519_PK_LEN]);
+        let (ml_kem, x25519) = data[4..4 + HYBRID_KEY_SHARE_LEN].split_at(ML_KEM_768_PK_LEN);
         let mut ml_kem_pk = [0u8; ML_KEM_768_PK_LEN];
-        ml_kem_pk.copy_from_slice(
-            &data[offset + X25519_PK_LEN..offset + X25519_PK_LEN + ML_KEM_768_PK_LEN],
-        );
+        ml_kem_pk.copy_from_slice(ml_kem);
+        let mut x25519_pk = [0u8; X25519_PK_LEN];
+        x25519_pk.copy_from_slice(x25519);
         Ok(Self {
             x25519_pk,
             ml_kem_pk,
@@ -357,8 +406,8 @@ impl HybridServerShare {
         let mut buf = Vec::with_capacity(4 + HYBRID_CIPHERTEXT_LEN);
         buf.extend_from_slice(&NAMED_GROUP_X25519_MLKEM768.to_be_bytes());
         buf.extend_from_slice(&(HYBRID_CIPHERTEXT_LEN as u16).to_be_bytes());
-        buf.extend_from_slice(&self.x25519_pk);
         buf.extend_from_slice(&self.ml_kem_ct);
+        buf.extend_from_slice(&self.x25519_pk);
         buf
     }
 
@@ -375,13 +424,11 @@ impl HybridServerShare {
         if len != HYBRID_CIPHERTEXT_LEN {
             return Err(NetError::InvalidHeader);
         }
-        let offset = 4;
-        let mut x25519_pk = [0u8; X25519_PK_LEN];
-        x25519_pk.copy_from_slice(&data[offset..offset + X25519_PK_LEN]);
+        let (ml_kem, x25519) = data[4..4 + HYBRID_CIPHERTEXT_LEN].split_at(ML_KEM_768_CT_LEN);
         let mut ml_kem_ct = [0u8; ML_KEM_768_CT_LEN];
-        ml_kem_ct.copy_from_slice(
-            &data[offset + X25519_PK_LEN..offset + X25519_PK_LEN + ML_KEM_768_CT_LEN],
-        );
+        ml_kem_ct.copy_from_slice(ml_kem);
+        let mut x25519_pk = [0u8; X25519_PK_LEN];
+        x25519_pk.copy_from_slice(x25519);
         Ok(Self {
             x25519_pk,
             ml_kem_ct,
@@ -405,7 +452,11 @@ impl HybridServerShare {
 ///
 /// Manages the handshake state machine, key share exchange, and key
 /// schedule derivation for QUIC's TLS 1.3 integration.
-#[derive(Debug)]
+///
+/// # Warning: not secure, and refused outside unit tests
+///
+/// Uses the XOR stand-ins of this module and authenticates nobody. A state of
+/// `Complete` does not mean that the connection is protected.
 pub struct TlsHandshake {
     /// Current handshake state.
     state: TlsHandshakeState,
@@ -421,10 +472,33 @@ pub struct TlsHandshake {
     peer_key_share: Option<HybridKeyShare>,
     /// Server's share (ciphertext, for server->client).
     server_share: Option<HybridServerShare>,
-    /// Transcript hash (running SHA-3-256 of handshake messages).
+    /// Handshake messages so far, input of the stand-in transcript hash.
     transcript: Vec<u8>,
     /// Combined hybrid shared secret.
     shared_secret: Option<[u8; SECRET_LEN]>,
+}
+
+/// Leaves out the shared secret, and the transcript except for its length.
+impl fmt::Debug for TlsHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsHandshake")
+            .field("state", &self.state)
+            .field("role", &self.role)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("key_schedule", &self.key_schedule)
+            .field("our_key_share", &self.our_key_share.is_some())
+            .field("peer_key_share", &self.peer_key_share.is_some())
+            .field("server_share", &self.server_share.is_some())
+            .field(
+                "transcript",
+                &format_args!("{} bytes", self.transcript.len()),
+            )
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl TlsHandshake {
@@ -476,7 +550,12 @@ impl TlsHandshake {
     /// Generate a ClientHello message with hybrid key share.
     ///
     /// Returns the serialized ClientHello for inclusion in a CRYPTO frame.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// The client random is a fixed byte pattern.
     pub fn generate_client_hello(&mut self) -> Result<Vec<u8>, NetError> {
+        super::require_crypto()?;
         if self.role != TlsRole::Client || self.state != TlsHandshakeState::Idle {
             return Err(NetError::InvalidProtocol);
         }
@@ -548,11 +627,17 @@ impl TlsHandshake {
     ///
     /// For the client: extracts the server's hybrid share, computes the
     /// combined shared secret, and derives handshake traffic keys.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// The server's share is not read from `msg`: the caller supplies
+    /// `shared_secret`. The keys come from the XOR stand-ins.
     pub fn process_server_hello(
         &mut self,
         msg: &[u8],
         shared_secret: [u8; SECRET_LEN],
     ) -> Result<(), NetError> {
+        super::require_crypto()?;
         if self.role != TlsRole::Client || self.state != TlsHandshakeState::WaitingServerHello {
             return Err(NetError::InvalidProtocol);
         }
@@ -564,7 +649,7 @@ impl TlsHandshake {
         self.shared_secret = Some(shared_secret);
         let transcript_hash = compute_transcript_hash(&self.transcript);
         self.key_schedule
-            .derive_handshake_secrets(&shared_secret, &transcript_hash);
+            .derive_handshake_secrets(&shared_secret, &transcript_hash)?;
 
         self.state = TlsHandshakeState::WaitingEncryptedExtensions;
         Ok(())
@@ -574,11 +659,17 @@ impl TlsHandshake {
     ///
     /// For the server: includes the X25519 ephemeral and ML-KEM-768
     /// ciphertext in the key_share extension.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// The server random is a fixed byte pattern, the caller supplies
+    /// `shared_secret`, and the keys come from the XOR stand-ins.
     pub fn generate_server_hello(
         &mut self,
         server_share: HybridServerShare,
         shared_secret: [u8; SECRET_LEN],
     ) -> Result<Vec<u8>, NetError> {
+        super::require_crypto()?;
         if self.role != TlsRole::Server {
             return Err(NetError::InvalidProtocol);
         }
@@ -633,20 +724,26 @@ impl TlsHandshake {
 
         let transcript_hash = compute_transcript_hash(&self.transcript);
         self.key_schedule
-            .derive_handshake_secrets(&shared_secret, &transcript_hash);
+            .derive_handshake_secrets(&shared_secret, &transcript_hash)?;
 
         self.state = TlsHandshakeState::WaitingFinished;
         Ok(msg)
     }
 
     /// Complete the handshake and derive application keys.
+    ///
+    /// # Warning: not secure, and refused outside unit tests
+    ///
+    /// Checks no certificate and no Finished message. The keys come from
+    /// the XOR stand-ins.
     pub fn complete_handshake(&mut self) -> Result<(), NetError> {
+        super::require_crypto()?;
         if !self.key_schedule.handshake_derived() {
             return Err(NetError::InvalidProtocol);
         }
         let transcript_hash = compute_transcript_hash(&self.transcript);
         self.key_schedule
-            .derive_application_secrets(&transcript_hash);
+            .derive_application_secrets(&transcript_hash)?;
         self.state = TlsHandshakeState::Complete;
         Ok(())
     }
@@ -682,10 +779,10 @@ impl TlsHandshake {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// Simplified HKDF-Expand-Label for TLS 1.3.
+/// Stand-in for HKDF-Expand-Label of TLS 1.3. **NOT SECURE.**
 ///
-/// Real implementation would use HKDF with SHA-3-256.
-/// This stub uses XOR-based derivation for deterministic testing.
+/// This is XOR arithmetic for deterministic testing. It can be reversed: the
+/// output gives the secret away. A real implementation uses HKDF.
 fn hkdf_expand_label(
     secret: &[u8; SECRET_LEN],
     label: &[u8],
@@ -698,7 +795,10 @@ fn hkdf_expand_label(
     out
 }
 
-/// Derive a key of the given length from a traffic secret and label.
+/// Stand-in that derives a key of the given length from a traffic secret and
+/// label. **NOT SECURE.**
+///
+/// This is XOR arithmetic, not HKDF. A 32-byte key gives the secret away.
 fn expand_secret(secret: &[u8; SECRET_LEN], label: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
@@ -708,7 +808,10 @@ fn expand_secret(secret: &[u8; SECRET_LEN], label: &[u8], len: usize) -> Vec<u8>
     out
 }
 
-/// Compute a transcript hash (SHA-3-256 stub).
+/// Stand-in for the transcript hash. **NOT SECURE.**
+///
+/// This is an XOR sum, not SHA-3-256. Collisions are trivial to construct, so
+/// it does not bind the keys to the handshake messages.
 fn compute_transcript_hash(transcript: &[u8]) -> [u8; SECRET_LEN] {
     let mut hash = [0u8; SECRET_LEN];
     // Stub: rotating XOR accumulator
@@ -765,6 +868,9 @@ mod tests {
 
         let encoded = share.encode();
         assert_eq!(encoded.len(), 4 + HYBRID_KEY_SHARE_LEN);
+        // X25519MLKEM768 puts the ML-KEM part first.
+        assert_eq!(encoded[4], 0xBB);
+        assert_eq!(encoded[4 + ML_KEM_768_PK_LEN], 0xAA);
 
         let decoded = HybridKeyShare::decode(&encoded).unwrap();
         assert_eq!(decoded.x25519_pk(), &x25519);
@@ -876,7 +982,7 @@ mod tests {
         let transcript = [0xBB; SECRET_LEN];
 
         assert!(!ks.handshake_derived());
-        ks.derive_handshake_secrets(&shared, &transcript);
+        ks.derive_handshake_secrets(&shared, &transcript).unwrap();
         assert!(ks.handshake_derived());
         assert!(!ks.app_derived());
     }
@@ -886,10 +992,10 @@ mod tests {
         let mut ks = TlsKeySchedule::new(None);
         let shared = [0xAA; SECRET_LEN];
         let transcript = [0xBB; SECRET_LEN];
-        ks.derive_handshake_secrets(&shared, &transcript);
+        ks.derive_handshake_secrets(&shared, &transcript).unwrap();
 
         let app_transcript = [0xCC; SECRET_LEN];
-        ks.derive_application_secrets(&app_transcript);
+        ks.derive_application_secrets(&app_transcript).unwrap();
         assert!(ks.app_derived());
     }
 
@@ -898,7 +1004,7 @@ mod tests {
         let mut ks = TlsKeySchedule::new(None);
         let shared = [0xAA; SECRET_LEN];
         let transcript = [0xBB; SECRET_LEN];
-        ks.derive_handshake_secrets(&shared, &transcript);
+        ks.derive_handshake_secrets(&shared, &transcript).unwrap();
 
         let client_keys = ks
             .protection_keys(
@@ -942,7 +1048,8 @@ mod tests {
     #[test]
     fn key_schedule_app_keys_not_derived() {
         let mut ks = TlsKeySchedule::new(None);
-        ks.derive_handshake_secrets(&[0; SECRET_LEN], &[0; SECRET_LEN]);
+        ks.derive_handshake_secrets(&[0; SECRET_LEN], &[0; SECRET_LEN])
+            .unwrap();
         assert_eq!(
             ks.protection_keys(
                 EncryptionLevel::OneRtt,
@@ -957,8 +1064,9 @@ mod tests {
     #[test]
     fn key_schedule_application_keys() {
         let mut ks = TlsKeySchedule::new(None);
-        ks.derive_handshake_secrets(&[0xAA; SECRET_LEN], &[0xBB; SECRET_LEN]);
-        ks.derive_application_secrets(&[0xCC; SECRET_LEN]);
+        ks.derive_handshake_secrets(&[0xAA; SECRET_LEN], &[0xBB; SECRET_LEN])
+            .unwrap();
+        ks.derive_application_secrets(&[0xCC; SECRET_LEN]).unwrap();
 
         let client_keys = ks
             .protection_keys(
@@ -1041,7 +1149,7 @@ mod tests {
 
     #[test]
     fn named_group_value() {
-        assert_eq!(NAMED_GROUP_X25519_MLKEM768, 0x6399);
+        assert_eq!(NAMED_GROUP_X25519_MLKEM768, 0x11EC);
     }
 
     // --- TLS version ---
@@ -1087,8 +1195,9 @@ mod tests {
     #[test]
     fn handshake_vs_app_keys_differ() {
         let mut ks = TlsKeySchedule::new(None);
-        ks.derive_handshake_secrets(&[0xAA; SECRET_LEN], &[0xBB; SECRET_LEN]);
-        ks.derive_application_secrets(&[0xCC; SECRET_LEN]);
+        ks.derive_handshake_secrets(&[0xAA; SECRET_LEN], &[0xBB; SECRET_LEN])
+            .unwrap();
+        ks.derive_application_secrets(&[0xCC; SECRET_LEN]).unwrap();
 
         let hs_keys = ks
             .protection_keys(
@@ -1105,5 +1214,18 @@ mod tests {
             )
             .unwrap();
         assert_ne!(hs_keys.key, app_keys.key);
+    }
+
+    #[test]
+    fn debug_output_hides_handshake_secrets() {
+        let mut handshake = TlsHandshake::new(TlsRole::Client, CipherSuite::Aes256Gcm);
+        handshake.key_schedule = TlsKeySchedule::new(Some(&[199u8; SECRET_LEN]));
+        handshake.key_schedule.server_app_secret = [198u8; SECRET_LEN];
+        handshake.shared_secret = Some([197u8; SECRET_LEN]);
+        let text = alloc::format!("{handshake:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        for byte in ["199", "198", "197"] {
+            assert!(!text.contains(byte), "{byte} in {text}");
+        }
     }
 }

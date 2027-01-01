@@ -1,0 +1,17 @@
+source	target	source_bl	target_bl	advance_terms	advance_inclusions	response
+12	30	10	29	2	1	advance_0012_0030.pb
+15	21	10	20	5	4	advance_0015_0021.pb
+20	21	10	20	10	9	advance_0020_0021.pb
+12	20	10	10	0	0	advance_0012_0020.pb
+10	20	9	10	0	0	advance_0010_0020.pb
+15	20	10	10	0	0	advance_0015_0020.pb
+1	12	0	10	0	0	advance_0001_0012.pb
+10	12	9	10	0	0	advance_0010_0012.pb
+12	15	10	10	0	0	advance_0012_0015.pb
+20	30	10	29	10	9	advance_0020_0030.pb
+21	30	20	29	0	0	advance_0021_0030.pb
+30	30	29	29	0	0	advance_0030_0030.pb
+11	21	10	20	0	0	advance_0011_0021.pb
+19	21	10	20	9	8	advance_0019_0021.pb
+11	20	10	10	0	0	advance_0011_0020.pb
+1	30	0	29	0	0	advance_0001_0030.pb

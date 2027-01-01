@@ -1,0 +1,39 @@
+[package]
+name = "smallaios-audit-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Verifiable audit-log exporter for SmallAIOS — clean-room immudb client over HTTP/2 + TLS 1.3"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# Layer 1 — Core Service. May depend on Layer 0 (kernel, security)
+# and on Layer 1 siblings (net, mgmt). MUST NOT depend on any
+# Layer 2 (HAL/drivers) or Layer 3 (integration) crate.
+#
+# Concrete dependencies are added by subsequent implementation
+# phases (see openspec/changes/archive/2026-12-24-verifiable-audit-log-v1/tasks.md):
+#   Phase 2: net (HTTP/2 + gRPC framing)
+#   Phase 3: bytes-handling utilities (none new — security has SHA-256)
+#   Phase 5: security (ECDSA-P256 verifier, SHA-256 hasher)
+#   Phase 7: mgmt (ConfigSurface trait, audit-ring tap)
+#
+# Transport and filesystem I/O remain in the container integration.
+
+[dependencies]
+# Phase 5 wires SHA-256 + ECDSA-P256 from security/ for the immudb
+# proof verifier.
+smallaios-security = { path = "../security" }
+
+[features]
+default = []
+# Authentication mode. Exactly one SHALL be enabled at compile time.
+# `bearer` is the v1 path (static token in /data/audit_export/immudb.token);
+# `mtls` is the v2 path (deferred — design.md D3).
+bearer = []
+mtls = []
+# Formal-gate flag (matches the workspace-wide convention).
+formal-gate = []

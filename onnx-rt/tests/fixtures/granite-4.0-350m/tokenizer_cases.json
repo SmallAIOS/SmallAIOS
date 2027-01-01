@@ -1,0 +1,895 @@
+{
+ "source": {
+  "repository": "ibm-granite/granite-4.0-350m",
+  "revision": "bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2",
+  "licence": "Apache-2.0",
+  "torch_version": "2.16.0",
+  "transformers_version": "5.27.1",
+  "tokenizers_version": "0.23.3"
+ },
+ "vocab_size": 100352,
+ "eos_token": "<|end_of_text|>",
+ "eos_token_id": 100257,
+ "cases": [
+  {
+   "text": "Hello, world!",
+   "ids": [
+    9906,
+    11,
+    1917,
+    0
+   ],
+   "decoded": "Hello, world!",
+   "decoded_skip_special": "Hello, world!"
+  },
+  {
+   "text": "The quick brown fox jumps over the lazy dog.",
+   "ids": [
+    791,
+    4062,
+    14198,
+    39935,
+    35308,
+    927,
+    279,
+    16053,
+    5679,
+    13
+   ],
+   "decoded": "The quick brown fox jumps over the lazy dog.",
+   "decoded_skip_special": "The quick brown fox jumps over the lazy dog."
+  },
+  {
+   "text": "I'm sure they'll say it's fine; we've tried, haven't we? 'Tis so.",
+   "ids": [
+    40,
+    2846,
+    2771,
+    814,
+    3358,
+    2019,
+    433,
+    596,
+    7060,
+    26,
+    584,
+    3077,
+    6818,
+    11,
+    9167,
+    956,
+    584,
+    30,
+    364,
+    51,
+    285,
+    779,
+    13
+   ],
+   "decoded": "I'm sure they'll say it's fine; we've tried, haven't we? 'Tis so.",
+   "decoded_skip_special": "I'm sure they'll say it's fine; we've tried, haven't we? 'Tis so."
+  },
+  {
+   "text": "IT'S THE DOG'S, I'D SAY. THEY'RE HERE.",
+   "ids": [
+    964,
+    13575,
+    3247,
+    9503,
+    38,
+    13575,
+    11,
+    358,
+    28805,
+    85729,
+    13,
+    63593,
+    95253,
+    19804,
+    13
+   ],
+   "decoded": "IT'S THE DOG'S, I'D SAY. THEY'RE HERE.",
+   "decoded_skip_special": "IT'S THE DOG'S, I'D SAY. THEY'RE HERE."
+  },
+  {
+   "text": "Prices rose 12345.678% in 2024, from $1,000 to €9999999.",
+   "ids": [
+    63818,
+    16392,
+    220,
+    4513,
+    1774,
+    13,
+    17458,
+    4,
+    304,
+    220,
+    2366,
+    19,
+    11,
+    505,
+    400,
+    16,
+    11,
+    931,
+    311,
+    13281,
+    5500,
+    5500,
+    24,
+    13
+   ],
+   "decoded": "Prices rose 12345.678% in 2024, from $1,000 to €9999999.",
+   "decoded_skip_special": "Prices rose 12345.678% in 2024, from $1,000 to €9999999."
+  },
+  {
+   "text": "naïve café déjà vu — Zürich, São Paulo, Kraków",
+   "ids": [
+    3458,
+    38672,
+    588,
+    53050,
+    46939,
+    33614,
+    2001,
+    1901,
+    5297,
+    718,
+    11,
+    48790,
+    38026,
+    11,
+    89543,
+    12543
+   ],
+   "decoded": "naïve café déjà vu — Zürich, São Paulo, Kraków",
+   "decoded_skip_special": "naïve café déjà vu — Zürich, São Paulo, Kraków"
+  },
+  {
+   "text": "中文分词测试：今天天气很好。",
+   "ids": [
+    16325,
+    17161,
+    17620,
+    6744,
+    235,
+    82805,
+    5232,
+    37271,
+    36827,
+    36827,
+    30320,
+    242,
+    17599,
+    230,
+    53901,
+    1811
+   ],
+   "decoded": "中文分词测试：今天天气很好。",
+   "decoded_skip_special": "中文分词测试：今天天气很好。"
+  },
+  {
+   "text": "こんにちは世界。カタカナとひらがな。",
+   "ids": [
+    90115,
+    3574,
+    244,
+    98220,
+    1811,
+    71493,
+    47307,
+    71493,
+    96452,
+    19732,
+    2243,
+    110,
+    33503,
+    29295,
+    26854,
+    1811
+   ],
+   "decoded": "こんにちは世界。カタカナとひらがな。",
+   "decoded_skip_special": "こんにちは世界。カタカナとひらがな。"
+  },
+  {
+   "text": "한국어 토크나이저 테스트입니다.",
+   "ids": [
+    24486,
+    89059,
+    255,
+    32179,
+    10997,
+    228,
+    58260,
+    223,
+    105,
+    61415,
+    13094,
+    14806,
+    222,
+    10997,
+    73609,
+    54289,
+    80052,
+    13
+   ],
+   "decoded": "한국어 토크나이저 테스트입니다.",
+   "decoded_skip_special": "한국어 토크나이저 테스트입니다."
+  },
+  {
+   "text": "Привет, мир! Как дела?",
+   "ids": [
+    54745,
+    28089,
+    8341,
+    11,
+    11562,
+    78746,
+    0,
+    36479,
+    16248,
+    95369,
+    1506,
+    30
+   ],
+   "decoded": "Привет, мир! Как дела?",
+   "decoded_skip_special": "Привет, мир! Как дела?"
+  },
+  {
+   "text": "مرحبا بالعالم ١٢٣٤٥",
+   "ids": [
+    10386,
+    11318,
+    30925,
+    22071,
+    5821,
+    28946,
+    32482,
+    24102,
+    32482,
+    10386,
+    220,
+    149,
+    94,
+    149,
+    95,
+    149,
+    96,
+    149,
+    97,
+    149,
+    98
+   ],
+   "decoded": "مرحبا بالعالم ١٢٣٤٥",
+   "decoded_skip_special": "مرحبا بالعالم ١٢٣٤٥"
+  },
+  {
+   "text": "हिन्दी में परीक्षण",
+   "ids": [
+    95048,
+    43411,
+    101,
+    31584,
+    99,
+    44747,
+    92317,
+    55884,
+    224,
+    84736,
+    45279,
+    44747,
+    65804,
+    31584,
+    115,
+    5619,
+    96
+   ],
+   "decoded": "हिन्दी में परीक्षण",
+   "decoded_skip_special": "हिन्दी में परीक्षण"
+  },
+  {
+   "text": "emoji 😀🎉 and flags 🇫🇷 plus ZWJ 👨‍👩‍👧",
+   "ids": [
+    38623,
+    91416,
+    9468,
+    236,
+    231,
+    323,
+    8202,
+    11410,
+    229,
+    104,
+    9468,
+    229,
+    115,
+    5636,
+    1901,
+    54,
+    41,
+    62904,
+    101,
+    378,
+    235,
+    9468,
+    239,
+    102,
+    378,
+    235,
+    9468,
+    239,
+    100
+   ],
+   "decoded": "emoji 😀🎉 and flags 🇫🇷 plus ZWJ 👨‍👩‍👧",
+   "decoded_skip_special": "emoji 😀🎉 and flags 🇫🇷 plus ZWJ 👨‍👩‍👧"
+  },
+  {
+   "text": "tabs\tand\ttabs\t\tdouble",
+   "ids": [
+    32093,
+    53577,
+    3324,
+    3518,
+    197,
+    8816
+   ],
+   "decoded": "tabs\tand\ttabs\t\tdouble",
+   "decoded_skip_special": "tabs\tand\ttabs\t\tdouble"
+  },
+  {
+   "text": "line one\nline two\n\nline four\r\nwindows line\n",
+   "ids": [
+    1074,
+    832,
+    198,
+    1074,
+    1403,
+    271,
+    1074,
+    3116,
+    319,
+    28176,
+    1584,
+    198
+   ],
+   "decoded": "line one\nline two\n\nline four\r\nwindows line\n",
+   "decoded_skip_special": "line one\nline two\n\nline four\r\nwindows line\n"
+  },
+  {
+   "text": "   leading spaces and trailing spaces   ",
+   "ids": [
+    256,
+    6522,
+    12908,
+    323,
+    28848,
+    12908,
+    262
+   ],
+   "decoded": "   leading spaces and trailing spaces   ",
+   "decoded_skip_special": "   leading spaces and trailing spaces   "
+  },
+  {
+   "text": "multiple    spaces  between   words",
+   "ids": [
+    36773,
+    262,
+    12908,
+    220,
+    1990,
+    256,
+    4339
+   ],
+   "decoded": "multiple    spaces  between   words",
+   "decoded_skip_special": "multiple    spaces  between   words"
+  },
+  {
+   "text": " \n \n  indented after blank lines",
+   "ids": [
+    33006,
+    220,
+    1280,
+    16243,
+    1306,
+    10321,
+    5238
+   ],
+   "decoded": " \n \n  indented after blank lines",
+   "decoded_skip_special": " \n \n  indented after blank lines"
+  },
+  {
+   "text": "punctuation!!! ... ??? (parens) [brackets] {braces} <angles>",
+   "ids": [
+    79,
+    73399,
+    12340,
+    2564,
+    52417,
+    320,
+    3462,
+    4511,
+    8,
+    510,
+    1347,
+    18889,
+    60,
+    314,
+    1347,
+    2492,
+    92,
+    366,
+    17694,
+    29
+   ],
+   "decoded": "punctuation!!! ... ??? (parens) [brackets] {braces} <angles>",
+   "decoded_skip_special": "punctuation!!! ... ??? (parens) [brackets] {braces} <angles>"
+  },
+  {
+   "text": "wait ...\n\nnext paragraph",
+   "ids": [
+    11748,
+    5585,
+    3684,
+    14646
+   ],
+   "decoded": "wait ...\n\nnext paragraph",
+   "decoded_skip_special": "wait ...\n\nnext paragraph"
+  },
+  {
+   "text": "def f(x):\n    return x ** 2 + 3*x - 1  # comment\n",
+   "ids": [
+    755,
+    282,
+    2120,
+    997,
+    262,
+    471,
+    865,
+    3146,
+    220,
+    17,
+    489,
+    220,
+    18,
+    18988,
+    482,
+    220,
+    16,
+    220,
+    674,
+    4068,
+    198
+   ],
+   "decoded": "def f(x):\n    return x ** 2 + 3*x - 1  # comment\n",
+   "decoded_skip_special": "def f(x):\n    return x ** 2 + 3*x - 1  # comment\n"
+  },
+  {
+   "text": "fn main() { println!(\"{}\", 0x1F + 0b1010); }",
+   "ids": [
+    8998,
+    1925,
+    368,
+    314,
+    14069,
+    80978,
+    220,
+    15,
+    87,
+    16,
+    37,
+    489,
+    220,
+    15,
+    65,
+    4645,
+    15,
+    1237,
+    335
+   ],
+   "decoded": "fn main() { println!(\"{}\", 0x1F + 0b1010); }",
+   "decoded_skip_special": "fn main() { println!(\"{}\", 0x1F + 0b1010); }"
+  },
+  {
+   "text": "https://example.com/path?query=1&other=two#frag",
+   "ids": [
+    2485,
+    1129,
+    8858,
+    916,
+    52076,
+    30,
+    1663,
+    28,
+    16,
+    5,
+    1605,
+    28,
+    20375,
+    2,
+    34298
+   ],
+   "decoded": "https://example.com/path?query=1&other=two#frag",
+   "decoded_skip_special": "https://example.com/path?query=1&other=two#frag"
+  },
+  {
+   "text": "user@example.com, +1 (555) 010-9999",
+   "ids": [
+    882,
+    36587,
+    916,
+    11,
+    489,
+    16,
+    320,
+    14148,
+    8,
+    220,
+    7755,
+    12,
+    5500,
+    24
+   ],
+   "decoded": "user@example.com, +1 (555) 010-9999",
+   "decoded_skip_special": "user@example.com, +1 (555) 010-9999"
+  },
+  {
+   "text": "Ⅷ ² ½ ٣ digits of other kinds",
+   "ids": [
+    71567,
+    100,
+    220,
+    30556,
+    220,
+    27154,
+    220,
+    149,
+    96,
+    19016,
+    315,
+    1023,
+    13124
+   ],
+   "decoded": "Ⅷ ² ½ ٣ digits of other kinds",
+   "decoded_skip_special": "Ⅷ ² ½ ٣ digits of other kinds"
+  },
+  {
+   "text": "combining é and precomposed é",
+   "ids": [
+    22631,
+    5859,
+    384,
+    54939,
+    323,
+    864,
+    93834,
+    4046
+   ],
+   "decoded": "combining é and precomposed é",
+   "decoded_skip_special": "combining é and precomposed é"
+  },
+  {
+   "text": "<|start_of_role|>user<|end_of_role|>Hi<|end_of_text|>\n",
+   "ids": [
+    100264,
+    882,
+    100265,
+    13347,
+    100257,
+    198
+   ],
+   "decoded": "<|start_of_role|>user<|end_of_role|>Hi<|end_of_text|>\n",
+   "decoded_skip_special": "userHi\n"
+  },
+  {
+   "text": "text <|end_of_text|> text<tool_call>{}</tool_call><think>hm</think>",
+   "ids": [
+    1342,
+    220,
+    100257,
+    1495,
+    100270,
+    6390,
+    100271,
+    100274,
+    35401,
+    100275
+   ],
+   "decoded": "text <|end_of_text|> text<tool_call>{}</tool_call><think>hm</think>",
+   "decoded_skip_special": "text  text<tool_call>{}</tool_call><think>hm</think>"
+  },
+  {
+   "text": "<|start_of_role|>assistant<|end_of_role|>",
+   "ids": [
+    100264,
+    78191,
+    100265
+   ],
+   "decoded": "<|start_of_role|>assistant<|end_of_role|>",
+   "decoded_skip_special": "assistant"
+  },
+  {
+   "text": "a",
+   "ids": [
+    64
+   ],
+   "decoded": "a",
+   "decoded_skip_special": "a"
+  },
+  {
+   "text": " ",
+   "ids": [
+    220
+   ],
+   "decoded": " ",
+   "decoded_skip_special": " "
+  },
+  {
+   "text": "\n",
+   "ids": [
+    198
+   ],
+   "decoded": "\n",
+   "decoded_skip_special": "\n"
+  },
+  {
+   "text": "'",
+   "ids": [
+    6
+   ],
+   "decoded": "'",
+   "decoded_skip_special": "'"
+  },
+  {
+   "text": "x'",
+   "ids": [
+    87,
+    6
+   ],
+   "decoded": "x'",
+   "decoded_skip_special": "x'"
+  },
+  {
+   "text": "don't DON'T don’t",
+   "ids": [
+    15357,
+    956,
+    45373,
+    17773,
+    1541,
+    1431
+   ],
+   "decoded": "don't DON'T don’t",
+   "decoded_skip_special": "don't DON'T don’t"
+  },
+  {
+   "text": "snake_case camelCase PascalCase kebab-case SCREAMING_CASE",
+   "ids": [
+    73239,
+    19640,
+    50252,
+    4301,
+    58459,
+    4301,
+    2004,
+    48822,
+    39585,
+    7683,
+    16294,
+    1753,
+    29640
+   ],
+   "decoded": "snake_case camelCase PascalCase kebab-case SCREAMING_CASE",
+   "decoded_skip_special": "snake_case camelCase PascalCase kebab-case SCREAMING_CASE"
+  },
+  {
+   "text": "3.14159 2.71828 1e-10 0.001 1,000,000",
+   "ids": [
+    18,
+    13,
+    9335,
+    2946,
+    220,
+    17,
+    13,
+    21982,
+    1591,
+    220,
+    16,
+    68,
+    12,
+    605,
+    220,
+    15,
+    13,
+    4119,
+    220,
+    16,
+    11,
+    931,
+    11,
+    931
+   ],
+   "decoded": "3.14159 2.71828 1e-10 0.001 1,000,000",
+   "decoded_skip_special": "3.14159 2.71828 1e-10 0.001 1,000,000"
+  },
+  {
+   "text": " non-breaking em space line separator",
+   "ids": [
+    4194,
+    6414,
+    55407,
+    378,
+    225,
+    336,
+    3634,
+    378,
+    101,
+    1074,
+    25829
+   ],
+   "decoded": " non-breaking em space line separator",
+   "decoded_skip_special": " non-breaking em space line separator"
+  }
+ ],
+ "prompts": {
+  "system_and_user": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a concise assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    }
+   ],
+   "prompt": "<|start_of_role|>system<|end_of_role|>You are a concise assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>What is the capital of France?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+   "prompt_ids": [
+    100264,
+    9125,
+    100265,
+    2675,
+    527,
+    264,
+    64694,
+    18328,
+    13,
+    100257,
+    198,
+    100264,
+    882,
+    100265,
+    3923,
+    374,
+    279,
+    6864,
+    315,
+    9822,
+    30,
+    100257,
+    198,
+    100264,
+    78191,
+    100265
+   ]
+  },
+  "user_only": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    }
+   ],
+   "prompt": "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please ensure responses are professional, accurate, and safe.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>What is the capital of France?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+   "prompt_ids": [
+    100264,
+    9125,
+    100265,
+    2675,
+    527,
+    264,
+    11190,
+    18328,
+    13,
+    5321,
+    6106,
+    14847,
+    527,
+    6721,
+    11,
+    13687,
+    11,
+    323,
+    6220,
+    13,
+    100257,
+    198,
+    100264,
+    882,
+    100265,
+    3923,
+    374,
+    279,
+    6864,
+    315,
+    9822,
+    30,
+    100257,
+    198,
+    100264,
+    78191,
+    100265
+   ]
+  },
+  "multi_turn": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name a prime number."
+    },
+    {
+     "role": "assistant",
+     "content": "7"
+    },
+    {
+     "role": "user",
+     "content": "And the next one?"
+    }
+   ],
+   "prompt": "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please ensure responses are professional, accurate, and safe.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>Name a prime number.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>7<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>And the next one?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+   "prompt_ids": [
+    100264,
+    9125,
+    100265,
+    2675,
+    527,
+    264,
+    11190,
+    18328,
+    13,
+    5321,
+    6106,
+    14847,
+    527,
+    6721,
+    11,
+    13687,
+    11,
+    323,
+    6220,
+    13,
+    100257,
+    198,
+    100264,
+    882,
+    100265,
+    678,
+    264,
+    10461,
+    1396,
+    13,
+    100257,
+    198,
+    100264,
+    78191,
+    100265,
+    22,
+    100257,
+    198,
+    100264,
+    882,
+    100265,
+    3112,
+    279,
+    1828,
+    832,
+    30,
+    100257,
+    198,
+    100264,
+    78191,
+    100265
+   ]
+  }
+ }
+}

@@ -19,8 +19,9 @@
 //! # Rationale
 //!
 //! Hybrid mode ensures that if either the classical or post-quantum algorithm
-//! is broken, the combined scheme remains secure. This follows NIST guidance
-//! and CNSA 2.0 transition recommendations.
+//! is broken, the combined scheme remains secure. The parameter sets used here
+//! (ML-KEM-768, ML-DSA-65) are below CNSA 2.0. The combinations are formats of
+//! this project; TLS uses its own (`X25519MLKEM768`).
 //!
 //! # Implementation
 //!
@@ -586,7 +587,7 @@ pub fn hybrid_sign(
     // ML-DSA-65 sign (hedged with random_seed)
     let dsa_sk =
         MlDsaSecretKey::from_slice(sk.ml_dsa_sk()).map_err(|_| HybridError::PostQuantumFailure)?;
-    let dsa_sig = ml_dsa_65_sign(&dsa_sk, message, random_seed)
+    let dsa_sig = ml_dsa_65_sign(&dsa_sk, message, b"", random_seed)
         .map_err(|_| HybridError::PostQuantumFailure)?;
 
     let mut ml_dsa_sig_bytes = [0u8; super::ml_dsa::ML_DSA_65_SIG_LEN];
@@ -617,7 +618,8 @@ pub fn hybrid_verify(
         MlDsaPublicKey::from_slice(pk.ml_dsa_pk()).map_err(|_| HybridError::VerificationFailed)?;
     let dsa_sig = MlDsaSignature::from_slice(signature.ml_dsa_sig())
         .map_err(|_| HybridError::VerificationFailed)?;
-    ml_dsa_65_verify(&dsa_pk, message, &dsa_sig).map_err(|_| HybridError::VerificationFailed)?;
+    ml_dsa_65_verify(&dsa_pk, message, b"", &dsa_sig)
+        .map_err(|_| HybridError::VerificationFailed)?;
 
     Ok(())
 }
@@ -761,6 +763,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "hybrid (Ed25519+ML-DSA-65) keygen+sign+verify takes many minutes under Miri's interpreter; UB coverage comes from the hybrid KEM tests / native runs"
+    )]
     fn hybrid_sig_keygen_sign_verify_roundtrip() {
         let seed = [0x42u8; 64];
         let kp = hybrid_sig_keygen(&seed).expect("keygen should succeed");
@@ -777,6 +783,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "hybrid (Ed25519+ML-DSA-65) keygen+sign+verify takes many minutes under Miri's interpreter; UB coverage comes from the hybrid KEM tests / native runs"
+    )]
     fn hybrid_sig_wrong_message_fails() {
         let seed = [0x42u8; 64];
         let kp = hybrid_sig_keygen(&seed).unwrap();
@@ -787,6 +797,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "two hybrid (Ed25519+ML-DSA-65) keygens take ~3.5 min under Miri's interpreter; UB coverage comes from the hybrid KEM tests / native runs"
+    )]
     fn hybrid_sig_deterministic_keygen() {
         let seed = [0xAAu8; 64];
         let kp1 = hybrid_sig_keygen(&seed).unwrap();

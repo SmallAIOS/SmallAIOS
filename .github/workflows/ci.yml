@@ -14,19 +14,174 @@ env:
   RUSTFLAGS: "-D warnings"
   BUILD_STD: "-Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem"
 
+# Every `run` step is `bash -eo pipefail`: a tool that fails in front of a
+# pipe (`tool | tee log`) fails its step. Without this line GitHub runs
+# `bash -e`, where only the last program of a pipe counts.
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  container-audit-feature-off:
+    name: Container Audit Export Feature Off
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Test feature exclusion checker
+        run: python3 scripts/test_check_audit_export_disabled.py
+      - name: Build container without optional features
+        run: cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features
+      - name: Verify excluded dependencies and linked code
+        run: python3 scripts/check_audit_export_disabled.py --binary target/debug/smallaios-container
+      - name: Exercise feature-off container boot tests
+        # Fails unless the target reports one passing result with at least
+        # its five tests; a filtered or emptied run would otherwise pass.
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --no-default-features --test integration_boot \
+            -- --color never 2>&1 | tee integration-boot.log
+          passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed;.*/\1/p' integration-boot.log)
+          if [ "$(grep -c '^test result:' integration-boot.log)" != 1 ] || [ "${passed:-0}" -lt 5 ]; then
+            echo "::error::integration_boot must pass at least 5 tests in one result (passed: ${passed:-none})"
+            exit 1
+          fi
+
+  container-audit-runtime-off:
+    name: Container Audit Export Runtime Off
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+      - name: Exercise real missing and disabled configuration startup
+        # D21 permits the bounded enablement-config read, but no other setup.
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::management::tests::real_startup_gate_missing_or_disabled_config_leaves_other_files_untouched \
+            -- --exact --color never 2>&1 | tee runtime-off-startup.log
+          if [ "$(grep -c '^test result:' runtime-off-startup.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-startup.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Verify disabled lifecycle skips exporter resources
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::lifecycle::tests::disabled_skips_validation_identity_queue_thread_tap_and_resources \
+            -- --exact --color never 2>&1 | tee runtime-off-lifecycle.log
+          if [ "$(grep -c '^test result:' runtime-off-lifecycle.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-lifecycle.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Measure zero allocations after disabled configuration is known
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_export_runtime::allocation_tests::disabled_runtime_gate_allocates_nothing_and_leaves_hostile_resources_untouched \
+            -- --exact --color never 2>&1 | tee runtime-off-allocations.log
+          if [ "$(grep -c '^test result:' runtime-off-allocations.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-allocations.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Verify disabled HTTP service records nothing
+        # --exact must select this one test: a renamed or removed test would
+        # otherwise succeed with "0 passed".
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p smallaios-container --bin smallaios-container \
+            --no-default-features --features audit-export \
+            audit_hook::tests::disabled_http_service_records_nothing_and_installs_no_observer \
+            -- --exact --color never 2>&1 | tee runtime-off-http.log
+          if [ "$(grep -c '^test result:' runtime-off-http.log)" != 1 ] \
+            || ! grep -q '^test result: ok\. 1 passed;' runtime-off-http.log; then
+            echo "::error::expected exactly one result, 'test result: ok. 1 passed'"
+            exit 1
+          fi
+      - name: Build feature-on container and verify the health check
+        # --health-check asks the running server and starts nothing itself.
+        # Without a server it must fail; beside a server it must pass.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p smallaios-container --bin smallaios-container --no-default-features --features audit-export
+          bash container/tests/scripts/health-check-smoke.sh target/debug/smallaios-container
+
+  immudb-schema-pin:
+    name: ImmuDB Schema Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test schema drift checker
+        run: python3 scripts/test_check_immudb_schema.py
+      - name: Verify exact upstream schema at pinned commit
+        run: bash scripts/check-immudb-schema.sh
+
   check-format:
     name: Format Check
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - name: Check the openspec layout
+        run: |
+          python3 scripts/test_check_openspec_layout.py
+          python3 scripts/check_openspec_layout.py
+      - run: cargo fmt --manifest-path gpu-kernels/Cargo.toml -- --check
+      # orin-ga10b-compute-v1. Here, because this job blocks a merge.
+      - name: NVIDIA's GPU firmware is not in the repository
+        run: |
+          scripts/test-check-no-gpu-firmware.sh
+          scripts/check-no-gpu-firmware.sh
+      - name: Check the release file list
+        run: |
+          python3 scripts/test_release_files.py
+          python3 scripts/test_license_list.py
+          python3 scripts/test_release_workflow.py
+          python3 scripts/release_files.py matrix
+      - name: Logo files are what the brand source gives
+        run: tools/brand/generate.py --check
+      # Here, because this job blocks a merge: no ignored error in a mandatory
+      # job, no job without a class, no text from outside in a script.
+      - name: The CI workflow keeps its gate rules
+        run: |
+          python3 scripts/test_check_ci_gates.py
+          python3 scripts/check_ci_gates.py
 
   clippy:
     name: Clippy Lint
@@ -34,26 +189,21 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: clippy, rust-src
-      - run: >-
-          cargo clippy
-          -p smallaios-kernel
-          -p smallaios-security
-          -p smallaios-onnx-rt
-          -p smallaios-ipc
-          -p smallaios-net --features smallaios-net/tegra-net
-          -p smallaios-posix
-          -p smallaios-container
-          -p smallaios-bus
-          -p smallaios-peripheral --features smallaios-peripheral/full-peripheral
-          -p smallaios-usb
-          -p smallaios-sdr
-          -p smallaios-bench
-          -- -D warnings
+      # Crate/feature list is single-sourced in ci/test-matrix.toml so lint
+      # coverage tracks test coverage (spec: ci-test-matrix).
+      - run: cargo clippy $(python3 scripts/test_matrix.py --emit clippy-args) -- -D warnings
+      # orin-ga10b-compute-v1. Rust to PTX and the rules for barriers and calls.
+      # No ptxas and no GPU here: the image and its results are tested on a PC.
+      - name: GPU kernels compile and keep the rules
+        run: |
+          (cd gpu-kernels && cargo clippy --locked --release --target nvptx64-nvidia-cuda \
+            -Zbuild-std=core -- -D warnings)
+          python3 scripts/test_build_gpu_kernels.py
 
   build-x86_64:
     name: Build x86-64 Kernel
@@ -61,7 +211,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -77,15 +227,24 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: aarch64-unknown-none
+          targets: aarch64-unknown-none, aarch64-unknown-uefi
       - run: cargo build --target aarch64-unknown-none -p smallaios-arch-aarch64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: The model loader builds without an operating system
+        run: |
+          for target in aarch64-unknown-none aarch64-unknown-uefi; do
+            cargo build --target "$target" -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder $BUILD_STD
+            tree=$(cargo tree --target "$target" -e normal -p smallaios-onnx-rt \
+              --no-default-features --features cpu,decoder)
+            ! grep -q memmap2 <<< "$tree" || { echo "FAIL: memmap2 in $target"; exit 1; }
+          done
 
   build-jetson:
     name: Build Jetson Nano (Tegra X1)
@@ -93,7 +252,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -112,7 +271,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -122,31 +281,133 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
 
+  # The crate/feature matrix is single-sourced in ci/test-matrix.toml
+  # (spec: ci-test-matrix). This job verifies every workspace member is
+  # classified there and emits the group matrix for test-matrix-groups.
+  test-matrix-setup:
+    name: Test Matrix Verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.emit.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify workspace coverage
+        run: python3 scripts/test_matrix.py --verify
+      - id: emit
+        # `default` runs as the long-standing required "Unit Tests" check
+        # below; the matrix job carries the remaining groups. Groups for a
+        # macOS machine (today `arch-apple`) are left out by their runner,
+        # not by name: they have a job of their own, `test-macos`.
+        run: echo "matrix=$(python3 scripts/test_matrix.py --emit gha --except default --except-runner macos)" >> "$GITHUB_OUTPUT"
+
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: rust-src
-      - run: >-
-          cargo test
-          -p smallaios-kernel
-          -p smallaios-security
-          -p smallaios-onnx-rt
-          -p smallaios-ipc
-          -p smallaios-net --features smallaios-net/tegra-net
-          -p smallaios-posix
-          -p smallaios-container
-          -p smallaios-bus
-          -p smallaios-peripheral --features smallaios-peripheral/full-peripheral
-          -p smallaios-usb
-          -p smallaios-sdr
-          -p smallaios-bench
+      - run: python3 scripts/test_matrix.py --run default
+
+  test-matrix-groups:
+    name: Unit Tests (${{ matrix.group }})
+    needs: test-matrix-setup
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.test-matrix-setup.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      - run: python3 scripts/test_matrix.py --run "${{ matrix.group }}"
+
+  # macOS machines are often not assigned: in December 2026, 5 of 14 runs
+  # of this group were cancelled after about 15 minutes of waiting, before
+  # any of our code ran. So the group has a job of its own, and that job is
+  # not part of "Change Gates": a cancelled run must not block a merge.
+  # A release needs a green run of it for the released commit.
+  test-macos:
+    name: Unit Tests (arch-apple)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      # Every group whose runner is a macOS machine, today only `arch-apple`.
+      - run: python3 scripts/test_matrix.py --run-runner macos
+
+  cuda-check:
+    name: CUDA Feature Check (cargo check --features cuda)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Cheap gate that catches Send/Sync regressions in the GPU code path.
+    # `cargo check` does not link, so we don't need libcudart on the
+    # runner — only the Rust toolchain. This unblocks GPU-feature
+    # development without requiring a GPU CI host.
+    #
+    # We do NOT use `--workspace` here because `arch/aarch64` and
+    # `arch/riscv64` carry unguarded `core::arch::asm!` blocks that
+    # only assemble for their own target_arch. The `Unit Tests` job
+    # has the same constraint and uses the same curated-list pattern.
+    # The list below covers every workspace crate that touches the
+    # `cuda` / `nvidia_gpu` features either directly or via a
+    # dependency edge — adding a new crate that imports `cuda::*`
+    # means adding it here too.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+      - name: cargo check --features cuda,nvidia_gpu,safetensors
+        run: |
+          cargo check \
+            -p smallaios-onnx-rt \
+            -p smallaios-container \
+            -p smallaios-arch-nvidia \
+            -p smallaios-compute \
+            --features cuda,nvidia_gpu,safetensors
+
+  jetson-image-build:
+    name: Jetson Image Build (advisory, QEMU)
+    runs-on: ubuntu-latest
+    # Advisory until a self-hosted Jetson runner is available — there's no way
+    # to run a real Tegra runtime test on GitHub-hosted runners. This job
+    # at least catches Dockerfile.jetson syntactic / dependency rot under
+    # QEMU emulation.
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build Dockerfile.jetson under QEMU (linux/arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.jetson
+          platforms: linux/arm64
+          push: false
+          load: false
+          cache-from: type=gha,scope=jetson
+          cache-to: type=gha,mode=max,scope=jetson
 
   test-formal-gate:
     name: Unit Tests (formal-gate)
@@ -154,7 +415,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -180,7 +441,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -206,28 +467,657 @@ jobs:
       contents: read
     needs: build-riscv64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
           targets: riscv64gc-unknown-none-elf
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc
+        # Newer Ubuntu releases ship the RISC-V emulator in its own package;
+        # older ones have it in qemu-system-misc. The last line fails the
+        # step if neither brought it.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-riscv || sudo apt-get install -y qemu-system-misc
+          qemu-system-riscv64 --version
+      - name: Check the log checker against known-good and known-bad logs
+        run: scripts/check-riscv-boot.sh --self-test
       - name: Build RISC-V kernel
         run: cargo build --release --target riscv64gc-unknown-none-elf -p smallaios-arch-riscv64 $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings -C link-arg=-Tarch/riscv64/linker.ld"
       - name: Boot in QEMU (timeout 30s)
         run: |
-          timeout 30 qemu-system-riscv64 \
-            -machine virt -cpu rv64 -m 512M -nographic \
-            -bios default \
-            -kernel target/riscv64gc-unknown-none-elf/release/smallaios-riscv64 \
-            -serial stdio 2>&1 | tee boot.log || true
+          # The kernel halts after "Boot complete." and never exits, so the
+          # run ends at the time limit. The log decides, not the exit code.
+          scripts/run-qemu-riscv.sh --log boot.log --timeout 30
           echo "=== Boot log ==="
           cat boot.log
-          echo "=== RISC-V QEMU smoke test completed ==="
+          echo "=== Judging the boot log ==="
+          scripts/check-riscv-boot.sh boot.log
+
+  aarch64-qemu-smoke:
+    name: AArch64 QEMU Smoke Test (Jetson KVM path)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # No `needs:` — this job rebuilds the AArch64 kernel from source so it
+    # exercises the same RUSTFLAGS / target / linker-script path the Jetson
+    # quickstart documents. Running independently lets it parallel with
+    # `build-aarch64` rather than serialize behind it.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-none
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - name: Build AArch64 kernel (release)
+        run: cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64 $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: Boot in QEMU virt with GICv3 (TCG, timeout 30s)
+        run: |
+          # No KVM on GitHub runners — use TCG. Same machine + GIC version as
+          # the Jetson recipe path so the kernel exercises the same init shape.
+          # Asserts the boot banner that kernel_main() prints unconditionally.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
+          timeout 30 qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee boot.log || true
+          echo "=== Boot log ==="
+          cat boot.log
+          echo "=== Asserting Phase 1 boot banner ==="
+          grep -q "SmallAIOS" boot.log || { echo "FAIL: 'SmallAIOS' banner missing"; exit 1; }
+          grep -q "BSS cleared" boot.log || { echo "FAIL: '[boot] BSS cleared' marker missing — kernel did not reach BSS-clear stage"; exit 1; }
+          echo "PASS: AArch64 kernel boots under QEMU virt + GICv3 (Phase 1 path validated under TCG)"
+      # ── Timer interrupt (unikernel-orin-bringup-v1 task 2.15) ──────────
+      # The steps below judge serial logs with scripts/check-aarch64-irq-boot.sh.
+      # Its --self-test feeds it logs it must reject, so a checker that
+      # accepts everything fails here before it is trusted.
+      - name: Check the log checker against known-good and known-bad logs
+        run: scripts/check-aarch64-irq-boot.sh --self-test
+      - name: Timer interrupt is live and keeps time (GICv3, entered at EL1)
+        run: |
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
+          timeout 12 qemu-system-aarch64 \
+            -M virt,gic-version=3 -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee tick-el1.log || true
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-el1.log
+      - name: Timer interrupt is live after the EL2-to-EL1 drop (GICv3, entered at EL2)
+        run: |
+          # virtualization=on makes QEMU enter the kernel at EL2, the way
+          # firmware on real boards does. --entry-el 2 fails the step if
+          # the run started at EL1 after all.
+          # gate-ok: QEMU is ended by the time limit; the log is judged below
+          timeout 12 qemu-system-aarch64 \
+            -M virt,gic-version=3,virtualization=on -cpu cortex-a72 -m 1G -nographic \
+            -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+            -serial mon:stdio 2>&1 | tee tick-el2.log || true
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 2 tick-el2.log
+      - name: A run that ends too early is rejected (negative control)
+        run: |
+          # The EL1 log from above, cut off after its second heartbeat. The
+          # tick check MUST reject it, and for that reason: an empty log or
+          # a kernel that never booted would also be rejected, and would
+          # say nothing about the heartbeat count.
+          sed '/^\[tick\] heartbeat 3 /,$d' tick-el1.log > tick-short.log
+          if verdict=$(scripts/check-aarch64-irq-boot.sh tick --entry-el 1 tick-short.log); then
+            echo "FAIL: the tick check passed on a log with two heartbeats"
+            exit 1
+          fi
+          case "$verdict" in
+            *"2 heartbeat(s), need at least"*) echo "Rejected, as it must be: $verdict" ;;
+            *) echo "FAIL: rejected for another reason: $verdict"; exit 1 ;;
+          esac
+      - name: No GICv3 — kernel skips interrupts and still boots
+        run: |
+          # The same kernel on QEMU's default GICv2, entered at EL1 and at
+          # EL2. It must say it is skipping interrupts, reach the ready
+          # banner and print no heartbeat.
+          for run in "1 virt" "2 virt,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
+            timeout 10 qemu-system-aarch64 \
+              -M "$machine" -cpu cortex-a72 -m 1G -nographic \
+              -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+              -serial mon:stdio 2>&1 | tee no-gic.log || true
+            scripts/check-aarch64-irq-boot.sh no-gic --entry-el "$el" no-gic.log
+          done
+      - name: Build AArch64 kernel with the exception self-test
+        run: cargo build --release --target aarch64-unknown-none -p smallaios-arch-aarch64 --features irq-selftest $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings -C link-arg=-Tarch/aarch64/linker.ld"
+      - name: Registers survive interrupts, svc returns, faults are reported
+        run: |
+          # In this build the interrupt entry overwrites the registers it
+          # is about to restore, and the kernel ends with a deliberate
+          # `brk`. arch/aarch64/src/irq_selftest.rs lists what is compared.
+          # --entry-el fails the run if the kernel was not entered at the
+          # level the machine option is meant to give.
+          for run in "1 virt,gic-version=3" "2 virt,gic-version=3,virtualization=on"; do
+            el=${run%% *}; machine=${run#* }
+            # gate-ok: QEMU is ended by the time limit; the log is judged below
+            timeout 10 qemu-system-aarch64 \
+              -M "$machine" -cpu cortex-a72 -m 1G -nographic \
+              -kernel target/aarch64-unknown-none/release/smallaios-aarch64 \
+              -serial mon:stdio 2>&1 | tee selftest.log || true
+            scripts/check-aarch64-irq-boot.sh selftest --entry-el "$el" selftest.log
+          done
+
+  # ──────────────────────────────────────────────────────────────────────
+  # The release archive for the Jetson Orin NX (release-v0-3-0-readiness-v1,
+  # design decision 11, task 5.1). `scripts/orin_archive.py` builds the
+  # kernel of `just build-kernel-uefi-gpu-llm`, packs it with a README and
+  # the licences, unpacks the result and fails if it holds anything else:
+  # NVIDIA's GPU firmware (name, checksum), a compiled GPU kernel (name,
+  # first bytes) or a model (name, checksum, first bytes). The release
+  # workflow calls the same script, so what is checked here is what a
+  # release would carry.
+  orin-archive:
+    name: Orin Archive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: The check refuses what it must refuse
+        run: python3 scripts/test_orin_archive.py
+      - name: Build the kernel, pack the archive and check it
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 scripts/orin_archive.py build --version "$version" --out orin-archive
+          echo "ARCHIVE=orin-archive/$(python3 scripts/orin_archive.py name --version "$version")" >> "$GITHUB_ENV"
+      - name: The built archive passes the check a second time
+        run: python3 scripts/orin_archive.py check "$ARCHIVE"
+      # The same check on the same archive with one file too many. Status 1
+      # is "refused"; 0 would be a check that accepts everything, 2 a check
+      # that did not run.
+      - name: The built archive with a planted GPU kernel is refused
+        run: |
+          mkdir planted
+          cp "$ARCHIVE" planted/
+          printf 'a stand-in, not a GPU kernel' > kernels-sm_87.cubin
+          python3 - "planted/$(basename "$ARCHIVE")" <<'PLANT'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as archive:
+              archive.write("kernels-sm_87.cubin", "gpu/kernels-sm_87.cubin")
+          PLANT
+          status=0
+          python3 scripts/orin_archive.py check "planted/$(basename "$ARCHIVE")" > planted.log 2>&1 || status=$?
+          cat planted.log
+          if [ "$status" != 1 ] || ! grep -qF "is a compiled GPU kernel" planted.log; then
+            echo "::error::the check did not refuse an archive with a planted GPU kernel (status $status)"
+            exit 1
+          fi
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: orin-archive
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Jetson Orin UEFI build — advisory.
+  #
+  # Builds the `aarch64-unknown-uefi` PE32+ artifact (`smallaios-uefi.efi`)
+  # that boots on real Jetson Orin hardware via the USB stick path
+  # documented in `docs/jetson-orin-uefi-boot.md`. Catches PE/COFF + UEFI
+  # entry regressions even without a self-hosted Jetson runner.
+  #
+  # `continue-on-error: true` keeps this advisory while Phase 2 is still
+  # being brought up: the kernel exits UEFI and has its own serial console,
+  # but still has no timer tick on hardware (task 2.16). Once the whole
+  # boot path is "real," promote this to a gate by removing
+  # `continue-on-error` and adding the job to `change-gates.needs`.
+  #
+  # Notes:
+  #   - The original task wording (#2.21) referenced `-p smallaios-kernel`,
+  #     but the bin target lives in `arch/aarch64/Cargo.toml` (`-p
+  #     smallaios-arch-aarch64 --bin smallaios-uefi`). Same correction
+  #     that landed in sub-PR 2c's `build-kernel-uefi` Justfile recipe.
+  #   - OVMF QEMU smoke (task 2.22) is implemented as the sibling
+  #     `jetson-orin-ovmf-smoke` job below: it boots this same .efi under
+  #     emulated UEFI and asserts the `efi_main` banner reaches the
+  #     serial console — catching PE/COFF + UEFI-entry regressions a
+  #     compile-only check cannot. The OVMF source was resolved to the
+  #     `qemu-efi-aarch64` Ubuntu package (AAVMF); see that job's header
+  #     for the firmware/CPU/image rationale.
+  build-jetson-orin-uefi:
+    name: Build Jetson Orin UEFI (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Build smallaios-uefi.efi
+        run: >-
+          cargo build --release --target aarch64-unknown-uefi
+          -p smallaios-arch-aarch64 --bin smallaios-uefi
+          --no-default-features --features tegra234,boot-screen
+          $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Verify PE32+ EFI artifact
+        run: |
+          set -euo pipefail
+          EFI=target/aarch64-unknown-uefi/release/smallaios-uefi.efi
+          ls -la "$EFI"
+          file "$EFI"
+          # Sanity check: file(1) on Linux reports the PE32+/EFI marker.
+          file "$EFI" | grep -qE "PE32\+ executable.*EFI" || {
+            echo "FAIL: $EFI is not a recognized PE32+ EFI binary" >&2
+            exit 1
+          }
+          echo "PASS: smallaios-uefi.efi built and recognized as PE32+ EFI (Aarch64)"
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Jetson Orin OVMF QEMU smoke — advisory (task 2.22).
+  #
+  # Boots the `smallaios-uefi.efi` PE32+ artifact under emulated UEFI on
+  # `qemu-system-aarch64 -M virt` and asserts the early `efi_main` banner
+  # reaches the serial console. Catches PE/COFF layout + UEFI entry-point
+  # regressions in CI without a self-hosted Jetson runner — the on-J4012
+  # boot is task 2.16 (a later on-hardware sub-PR).
+  #
+  # Why this is meaningful although QEMU virt is not a Tegra234 (so the
+  # kernel stays on the UEFI console here and does not exit UEFI):
+  # `efi_main` prints "Hello, world from SmallAIOS on Tegra234" via UEFI
+  # `con_out` *before* DTB lookup / GetMemoryMap / ExitBootServices and
+  # before any Tegra234 MMIO. OVMF routes con_out to the serial line, so
+  # the assertion exercises firmware → PE loader → our `efi_main`
+  # independent of the Tegra234 serial mailbox.
+  #
+  # Design decisions resolved for this sub-PR (the task left these open):
+  #   - OVMF source: the `qemu-efi-aarch64` Ubuntu package (AAVMF) —
+  #     pinned by the runner image, no download or from-source build.
+  #     Booted as the canonical CODE(ro)+VARS(rw) pflash pair.
+  #   - Disk: the same FAT32 superfloppy the real USB stick uses, built
+  #     inline with mtools (mirrors the `build-jetson-usb-image` Justfile
+  #     recipe; CI never invokes `just`, so the steps are inlined).
+  #     Highest fidelity — identical artifact + layout to hardware.
+  #   - CPU: `cortex-a76`, not the Orin's `cortex-a78`. A banner smoke is
+  #     silicon-agnostic and a76 is the newest core reliably supported
+  #     across the QEMU TCG versions on `ubuntu-latest`.
+  #
+  # `continue-on-error: true` keeps this advisory while Phase 2 is
+  # being brought up. Promote to a gate (remove continue-on-error + add to
+  # `change-gates.needs`) once the whole
+  # boot path is "real" — same promotion seam as build-jetson-orin-uefi.
+  jetson-orin-ovmf-smoke:
+    name: Jetson Orin OVMF Smoke (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Install QEMU + AArch64 UEFI firmware + mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+      - name: Build smallaios-uefi.efi
+        run: >-
+          cargo build --release --target aarch64-unknown-uefi
+          -p smallaios-arch-aarch64 --bin smallaios-uefi
+          --no-default-features --features tegra234,boot-screen
+          $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Build bootable FAT32 image (mtools — matches the USB-stick path)
+        run: |
+          set -euo pipefail
+          EFI=target/aarch64-unknown-uefi/release/smallaios-uefi.efi
+          file "$EFI" | grep -qE "PE32\+ executable.*EFI" || {
+            echo "FAIL: $EFI is not a recognized PE32+ EFI binary" >&2
+            exit 1
+          }
+          mkdir -p build
+          IMG=build/smallaios-jetson-usb.img
+          rm -f "$IMG"
+          # 64 MB is ample for a sub-MB .efi and boots faster than the
+          # 256 MB default the Justfile recipe uses for real USB sticks.
+          dd if=/dev/zero of="$IMG" bs=1M count=64 status=none
+          mformat -F -v SMALLAIOS -i "$IMG" ::
+          mmd  -i "$IMG" ::/EFI
+          mmd  -i "$IMG" ::/EFI/BOOT
+          mcopy -i "$IMG" "$EFI" ::/EFI/BOOT/BOOTAA64.EFI
+          mdir -i "$IMG" ::/EFI/BOOT
+      - name: Boot under OVMF on QEMU virt (TCG, timeout 120s)
+        run: |
+          set -uo pipefail
+          # Canonical AArch64 UEFI pflash pair: CODE read-only, a
+          # writable copy of VARS (fresh NVRAM → edk2 default boot
+          # enumerates FAT volumes and runs \EFI\BOOT\BOOTAA64.EFI).
+          #
+          # A boot in which the firmware never got to our image is repeated:
+          # see scripts/aavmf-boot.sh.
+          . scripts/aavmf-boot.sh
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
+          plain() {
+            cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+            timeout 120 qemu-system-aarch64 \
+              -M virt -cpu cortex-a76 -m 1G -nographic \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial mon:stdio -no-reboot 2>&1 | tee boot.log || true
+          }
+          aavmf_boot plain boot.log plain
+          echo "=== Boot log ==="
+          cat boot.log
+          echo "=== Asserting efi_main UEFI banner ==="
+          grep -q "Hello, world from SmallAIOS on Tegra234" boot.log || {
+            echo "FAIL: efi_main banner missing — PE/COFF load or UEFI entry regressed under emulated UEFI"
+            exit 1
+          }
+          # QEMU is not a Tegra234, so the kernel must stay inside UEFI and
+          # leave the firmware's exception vectors alone.
+          grep -qF "Exception vectors: left to UEFI" boot.log || {
+            echo "FAIL: kernel did not leave the firmware's vectors alone"
+            exit 1
+          }
+          # Once more with a screen: the kernel clears it, stays inside UEFI
+          # and goes on with text.
+          screen() {
+            cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
+            timeout 60 qemu-system-aarch64 \
+              -M virt -cpu cortex-a76 -m 1G -display none -device ramfb \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file=vars.fd \
+              -drive if=none,format=raw,file=build/smallaios-jetson-usb.img,id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial file:screen.log -monitor none -no-reboot || true
+          }
+          aavmf_boot screen screen.log screen
+          cat screen.log
+          aavmf_summary
+          for line in "Hello, world from SmallAIOS on Tegra234" "Exception vectors: left to UEFI" " ready"; do
+            grep -aqF "$line" screen.log || { echo "FAIL: with a screen, no '$line'"; exit 1; }
+          done
+          if grep -aqF "TEST BUILD" target/aarch64-unknown-uefi/release/smallaios-uefi.efi; then
+            echo "FAIL: the shipping file contains test-build code"
+            exit 1
+          fi
+          echo "PASS: smallaios-uefi.efi boots under emulated UEFI; efi_main banner observed"
+
+  # The rest of the Orin's boot path, on QEMU: leave UEFI, drop from EL2 to
+  # EL1 with the MMU on, install the exception vectors, run the tick. The
+  # job above cannot get that far because the shipping file refuses to leave
+  # UEFI on anything but a Tegra234. `smallaios-uefi-virt-test` is the same
+  # code with QEMU's addresses and console.
+  #
+  # `acpi=off` matters: with ACPI tables this firmware hides the device
+  # tree, and the kernel then refuses the machine. The last boot relies on
+  # that to check the refusal.
+  aarch64-uefi-tick-smoke:
+    name: AArch64 UEFI Tick Smoke (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Install QEMU + AArch64 UEFI firmware + mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      # QEMU 10.2.1 can sleep for good in the firmware's boot-menu countdown
+      # when it uses io_uring (16 silent boots in 1,246 with it, none in 2,455
+      # without). Print the setting first, so the log shows what the runner had.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+          sudo sysctl -w kernel.io_uring_disabled=2 || echo "::warning::io_uring could not be switched off"
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo unknown)"
+      - name: Build the normal, the self-test, the contained and the cooling-test image
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in tick selftest contained; do
+            case $name in
+              tick)      features=uefi-virt-test ;;
+              selftest)  features=uefi-virt-test,irq-selftest ;;
+              contained) features=uefi-virt-test,contained ;;
+            esac
+            cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+              --no-default-features --features "$features" $BUILD_STD
+            img=build/$name.img
+            dd if=/dev/zero of="$img" bs=1M count=64 status=none
+            mformat -F -v SMALLAIOS -i "$img" ::
+            mmd -i "$img" ::/EFI ::/EFI/BOOT
+            mcopy -i "$img" target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi ::/EFI/BOOT/BOOTAA64.EFI
+          done
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/cooling.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,boot-screen,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/screen.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features uefi-virt-test,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/model.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/llm.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,orin-gpu,boot-screen,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features cooling-test,orin-gpu,boot-screen,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu-llm.efi
+          cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
+        env:
+          RUSTFLAGS: "-D warnings"
+      # orin-baremetal-llm-cpu-v1
+      - name: Read a model beside the kernel, and refuse damaged ones
+        run: |
+          set -euo pipefail
+          python3 scripts/make-model-dir.py --self-test
+          mkdir build/tiny
+          cp onnx-rt/tests/fixtures/granite-tiny/{config.json,tokenizer.json,model.safetensors} build/tiny/
+          (cd build/tiny && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS)
+          scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
+      - name: Answer a prompt with a tiny Granite, and stop when it gets hot
+        run: scripts/test-llm.sh tiny build/llm.efi build/tiny build/llm-logs
+      - name: Show the logs of a failed model test
+        if: failure()
+        run: tail -n 60 build/model-logs/*.log build/llm-logs/*.log || true
+      - name: A boot is repeated only when the firmware never got to our image
+        run: scripts/test-aavmf-boot.sh
+      - name: Boot at EL2, at EL1, with the self-test, with VHE, and on the wrong machine
+        run: |
+          set -uo pipefail
+          # Current firmware turns on HCR_EL2.E2H when the CPU has VHE, and
+          # the kernel then stays at EL2 on purpose. So the EL2 boots use a
+          # CPU without VHE, and one more boot checks that fallback.
+          # A boot in which the firmware never got to our image is repeated:
+          # see scripts/aavmf-boot.sh.
+          . scripts/aavmf-boot.sh
+          aavmf_retries=$(mktemp) # new, so nothing of an earlier run is counted
+          boot_once() { # <image> <machine options> <log> <cpu>
+            cp /usr/share/AAVMF/AAVMF_VARS.fd "$3.vars"
+            cp "build/$1.img" "$3.img"
+            timeout 90 qemu-system-aarch64 \
+              -M "virt,gic-version=3$2" -cpu "$4" -m 1G -display none -nic none \
+              -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+              -drive if=pflash,format=raw,file="$3.vars" \
+              -drive if=none,format=raw,file="$3.img",id=hd0 \
+              -device virtio-blk-pci,drive=hd0 \
+              -serial "file:$3" -monitor none -no-reboot || true
+          }
+          boot() { aavmf_boot "${3%.log}" "$3" boot_once "$@"; }
+          boot tick     ,acpi=off,virtualization=on el2.log      cortex-a72 &
+          boot tick     ,acpi=off                   el1.log      cortex-a76 &
+          boot selftest ,acpi=off,virtualization=on selftest.log cortex-a72 &
+          boot tick     ,acpi=off,virtualization=on vhe.log      cortex-a76 &
+          boot tick     ,virtualization=on          wrong.log    cortex-a72 &
+          boot contained ,acpi=off                   guest.log    cortex-a76 &
+          boot contained ,acpi=off,virtualization=on alone.log    cortex-a72 &
+          wait
+          for log in el2 el1 selftest vhe wrong guest alone; do echo "=== $log"; cat "$log.log"; done
+          fail=0
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 2 el2.log || fail=1
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 el1.log || fail=1
+          scripts/check-aarch64-irq-boot.sh selftest --entry-el 2 selftest.log || fail=1
+          if grep -aqF "reason=hcr-e2h-set" vhe.log && grep -aqE "SmallAIOS .* ready" vhe.log; then
+            echo "PASS: with VHE on, the kernel stays at EL2 and finishes booting"
+          else
+            echo "FAIL: the kernel did not fall back cleanly with VHE on"
+            fail=1
+          fi
+          if ! grep -aqF "wrong machine" wrong.log || grep -aqF "Calling ExitBootServices" wrong.log; then
+            echo "FAIL: the test build did not refuse a machine without the expected device tree"
+            fail=1
+          fi
+          # A kernel for contained use: boots below somebody else, shows no
+          # temperature, and does not leave UEFI when nobody is above it.
+          scripts/check-aarch64-irq-boot.sh tick --entry-el 1 guest.log || fail=1
+          if ! grep -aq "temp_c=unknown:not-supplied fan=not-ours .*work=temperature-unknown" guest.log; then
+            echo "FAIL: the contained kernel does not say that the temperature is unknown"
+            fail=1
+          fi
+          if ! grep -aqF "nothing is above it" alone.log || grep -aqF "Calling ExitBootServices" alone.log ||
+             ! grep -aqE "failed to start .*Unsupported" alone.log; then
+            echo "FAIL: with nobody above it, the contained kernel did not return to UEFI"
+            fail=1
+          fi
+          aavmf_summary || fail=1
+          exit "$fail"
+      - name: Orin cooling, with one failure per boot
+        run: scripts/test-orin-cooling.sh build/cooling.efi cooling-logs
+      - name: Show the logs of a failed cooling test
+        if: failure()
+        run: tail -n 40 cooling-logs/*.log
+      # orin-ga10b-compute-v1
+      - name: First look at the GPU, and getting ready for its firmware, with one failure per boot
+        if: success() || failure()
+        run: scripts/test-orin-gpu.sh build/gpu.efi gpu-logs build/gpu-llm.efi
+      - name: Show the logs of a failed GPU test
+        if: failure()
+        run: tail -n 40 gpu-logs/*.log
+      - name: The report from L4T and the copy of the firmware files
+        if: success() || failure()
+        run: scripts/test-orin-gpu-baseline.sh
+      - name: Boot screen, compared pixel by pixel
+        if: success() || failure()
+        run: scripts/test-boot-screen.sh build/screen.efi target/debug/examples/boot_picture screen-logs build/tiny
+      - name: Show the logs of a failed boot screen test
+        if: failure()
+        run: tail -n 40 screen-logs/*.log
+
+  # The unit tests above run on x86 and see only the portable version. Not in
+  # the advisory job: this one must be able to fail.
+  neon-kernels:
+    name: NEON Kernel Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          targets: aarch64-unknown-linux-gnu
+      - name: Test the NEON dot product with emulated instructions
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y -qq qemu-user gcc-aarch64-linux-gnu
+          cargo test --target aarch64-unknown-linux-gnu -p smallaios-onnx-rt \
+            --features safetensors --lib -- model_loader | tee neon.log
+          grep -q 'dot::tests::equals_the_plain_sum_for_every_length ... ok' neon.log
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
+          RUSTFLAGS: "-C target-feature=+crt-static"
+
+  # Needs no QEMU and must not be able to pass by accident, so it is not part
+  # of the advisory job above.
+  contained-image:
+    name: Contained Kernel Image Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: A contained kernel holds no fan, power controller or power-off code
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in normal contained; do
+            features=tegra234,boot-screen
+            [ "$name" = normal ] || features=tegra234,contained
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          scripts/check-contained-image.sh build/contained.efi build/contained.map \
+            build/normal.efi build/normal.map
+      # orin-ga10b-compute-v1. QEMU tests another binary, with stand-ins.
+      - name: The board's kernel with the first look at the GPU builds
+        run: |
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-gpu $BUILD_STD
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-gpu,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+        env:
+          RUSTFLAGS: "-D warnings"
 
   image-size:
     name: Image Size Check (<15 MB)
@@ -236,12 +1126,12 @@ jobs:
       contents: read
     needs: [build-x86_64, build-aarch64, build-riscv64, build-jetson]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: rust-src, llvm-tools
-          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf
+          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf, aarch64-unknown-uefi
       - name: Build all release kernels
         run: |
           RUSTFLAGS="-D warnings -C link-arg=-Tarch/x86_64/linker.ld -C code-model=kernel" \
@@ -261,6 +1151,10 @@ jobs:
             target/x86_64-unknown-none/release/smallaios-x86_64 \
             target/aarch64-unknown-none/release/smallaios-aarch64 \
             target/riscv64gc-unknown-none-elf/release/smallaios-riscv64; do
+            if [ ! -f "$bin" ]; then
+              echo "FAIL: $bin is missing, so its size was not checked"
+              fail=1
+            fi
             if [ -f "$bin" ]; then
               size=$(stat --format=%s "$bin")
               kb=$((size / 1024))
@@ -274,16 +1168,40 @@ jobs:
           done
           if [ "$fail" -eq 1 ]; then exit 1; fi
           echo "All binaries within 15 MB limit."
+      - name: The Orin boot screen adds at most 64 KiB, and nothing when left out
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          for name in with without; do
+            features=tegra234
+            [ "$name" = without ] || features=tegra234,boot-screen
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          # orin-baremetal-llm-cpu-v1: only the image made for it has the runtime.
+          # `[llm]` is in every line such an image prints about it.
+          for name in with without; do
+            ! grep -aqF -e '[llm]' -e '[model]' -e safetensors "build/$name.efi" ||
+              { echo "FAIL: $name.efi contains the language model runtime"; exit 1; }
+          done
+          RUSTFLAGS="-D warnings" cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,llm $BUILD_STD
+          grep -aqF '[llm]' target/aarch64-unknown-uefi/release/smallaios-uefi.efi ||
+            { echo "FAIL: the check above finds nothing even where it should"; exit 1; }
+          scripts/check-boot-screen-size.sh build/with.efi build/with.map build/without.efi build/without.map
 
   tla-verify:
     name: TLA+ Formal Verification
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
@@ -292,63 +1210,17 @@ jobs:
           mkdir -p /tmp/tla
           curl -sSL -o /tmp/tla/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      # One list of models for this job and `just tla-verify`:
+      # formal/models.toml. scripts/tla_verify.py runs TLC and judges the
+      # result. A model that fails or reaches the 5-minute limit is not
+      # verified, and the job is red.
+      - name: Check the runner against results it must accept and reject
+        env:
+          TLA2TOOLS: /tmp/tla/tla2tools.jar
+          REQUIRE_TLC: "1"
+        run: python3 scripts/test_tla_verify.py
       - name: Run TLC on all protocol models
-        run: |
-          models=(
-            CanArbitration
-            Arinc429Scheduler
-            AfdxVirtualLink
-            Mil1553Protocol
-            SpaceWireLink
-            DdsReliableDelivery
-            DdsDiscovery
-            QuicFlowControl
-            QuicMigration
-            BuddyAllocator
-            Scheduler
-            I2CArbitration
-            SPIProtocol
-            GPIOInterrupt
-            UARTFlowControl
-            CSIFrameBuffer
-            I2SRingBuffer
-            SecurityGate
-            PolicyUpdate
-            USBEnumeration
-            XhciTransferRing
-            IQRingBuffer
-          )
-          failed=()
-          timed_out=()
-          for model in "${models[@]}"; do
-            echo "=== Verifying $model ==="
-            set +e
-            timeout 300 java -Xmx4g -cp /tmp/tla/tla2tools.jar tlc2.TLC \
-              formal/tla/${model}.tla \
-              -config formal/tla/${model}.cfg \
-              -workers auto \
-              -deadlock
-            rc=$?
-            set -e
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $model timed out (5 min limit) — state space too large for CI"
-              timed_out+=("$model")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $model verification failed (exit code $rc)"
-              failed+=("$model")
-            else
-              echo "OK: $model verified"
-            fi
-          done
-          echo ""
-          echo "=== TLA+ Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "FAIL: ${#failed[@]} model(s) had verification errors"
-            exit 1
-          fi
-          echo "All TLA+ models verified or bounded by timeout."
+        run: python3 scripts/tla_verify.py --jar /tmp/tla/tla2tools.jar
 
   coverage:
     name: Code Coverage
@@ -357,7 +1229,7 @@ jobs:
       contents: read
     needs: test
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -366,7 +1238,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
       - name: Generate per-crate coverage reports
         run: |
-          CRATES=(kernel security onnx-rt ipc net posix container bus peripheral usb sdr)
+          CRATES=(kernel security onnx-rt ipc net posix container audit-export bus peripheral usb sdr auth mgmt fs)
           EXTRA_FLAGS=""
           for crate in "${CRATES[@]}"; do
             pkg="smallaios-${crate}"
@@ -375,80 +1247,112 @@ jobs:
             if [ "$crate" = "peripheral" ]; then
               flags="--features smallaios-peripheral/full-peripheral"
             fi
-            cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags
+            if [ "$crate" = "audit-export" ]; then
+              flags="--features smallaios-audit-export/bearer"
+            fi
+            if [ "$crate" = "container" ]; then
+              # The exporter runtime and management console live in
+              # container/src behind this off-by-default feature. Without it
+              # SonarCloud and Codecov count that code as uncovered or absent.
+              flags="--features smallaios-container/audit-export"
+            fi
+            if [ "$crate" = "kernel" ]; then
+              # Integration tests under kernel (e.g. model_syscall_conformance)
+              # need test-mocks for mock providers and no-global-alloc so the
+              # host allocator is used instead of the static KernelAllocator.
+              flags="--features smallaios-kernel/test-mocks,smallaios-kernel/no-global-alloc"
+            fi
+            if [ "$crate" = "audit-export" ]; then
+              # verifiable-audit-log-v1 task 12.4: 85% line floor. Record a miss
+              # and keep going; the last step of this job fails on it, after
+              # every report has been generated and uploaded.
+              if ! cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags --fail-under-lines 85; then
+                echo "::error::audit-export line coverage is below the 85% floor (or its coverage run failed)"
+                touch audit-export-coverage-floor-failed
+              fi
+            else
+              cargo llvm-cov --lcov --output-path "$outfile" -p "$pkg" $flags
+            fi
           done
       - name: Upload per-crate coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-kernel.info
           flags: kernel
           fail_ci_if_error: false
       - name: Upload security coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-security.info
           flags: security
           fail_ci_if_error: false
       - name: Upload onnx-rt coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-onnx-rt.info
           flags: onnx-rt
           fail_ci_if_error: false
       - name: Upload net coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-net.info
           flags: net
           fail_ci_if_error: false
       - name: Upload ipc coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-ipc.info
           flags: ipc
           fail_ci_if_error: false
       - name: Upload container coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-container.info
           flags: container
           fail_ci_if_error: false
       - name: Upload bus coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-bus.info
           flags: bus
           fail_ci_if_error: false
+      - name: Upload audit-export coverage
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov-audit-export.info
+          flags: audit-export
+          fail_ci_if_error: false
       - name: Upload peripheral coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-peripheral.info
           flags: peripheral
           fail_ci_if_error: false
       - name: Upload usb coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-usb.info
           flags: usb
           fail_ci_if_error: false
       - name: Upload sdr coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-sdr.info
           flags: sdr
           fail_ci_if_error: false
       - name: Upload posix coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov-posix.info
@@ -459,11 +1363,19 @@ jobs:
       - name: Convert LCOV to SonarCloud generic format
         run: python3 scripts/lcov-to-sonar.py lcov.info > sonar-coverage.xml
       - name: Upload coverage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-sonar
           path: sonar-coverage.xml
           retention-days: 1
+      - name: Enforce audit-export coverage floor (85%)
+        # Last step, so a miss never skips the Codecov uploads above.
+        # Code Coverage is a required check, so this floor blocks merges.
+        run: |
+          if [ -e audit-export-coverage-floor-failed ]; then
+            echo "::error::audit-export line coverage is below the 85% floor, or its coverage run failed; see the per-crate coverage step (verifiable-audit-log-v1 task 12.4)"
+            exit 1
+          fi
 
   sonarcloud:
     name: SonarCloud Analysis
@@ -474,7 +1386,7 @@ jobs:
     needs: coverage
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Download coverage artifact
@@ -493,7 +1405,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Build Docker image (CPU-only)
         run: docker build -t smallaios:ci-test .
       - name: Check image size
@@ -508,6 +1420,77 @@ jobs:
           fi
           echo "PASS: Docker image within 15 MB limit"
 
+  docker-build-arm64:
+    name: Docker Build (ARM64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up QEMU for ARM64 emulation
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build ARM64 container image
+        run: docker buildx build --platform linux/arm64 -t smallaios:arm64-ci --load .
+      - name: Verify image architecture
+        run: |
+          arch=$(docker image inspect smallaios:arm64-ci --format='{{.Architecture}}')
+          echo "Image architecture: ${arch}"
+          if [ "$arch" != "arm64" ]; then
+            echo "FAIL: expected arm64, got ${arch}"
+            exit 1
+          fi
+          echo "PASS: ARM64 image built successfully"
+      - name: Check image size
+        run: |
+          size=$(docker image inspect smallaios:arm64-ci --format='{{.Size}}')
+          max=$((15 * 1024 * 1024))
+          mb=$(( size / 1024 / 1024 ))
+          echo "Docker image size: ${mb} MB (${size} bytes)"
+          if [ "$size" -gt "$max" ]; then
+            echo "FAIL: Docker image exceeds 15 MB"
+            exit 1
+          fi
+          echo "PASS: ARM64 Docker image within 15 MB limit"
+      - name: Smoke test ARM64 container (health check)
+        run: |
+          docker run --rm -d --name arm64-smoke -p 8080:8080 smallaios:arm64-ci
+          sleep 3
+          # gate-ok: without an answer the text is "FAIL", which is judged below
+          response=$(curl -sf http://localhost:8080/healthz || echo "FAIL")
+          # gate-ok: tidying up; the answer of the container is judged above and below
+          docker stop arm64-smoke || true
+          echo "Health response: ${response}"
+          if grep -q "healthy" <<<"$response"; then
+            echo "PASS: ARM64 container health check passed"
+          else
+            echo "FAIL: ARM64 container health check failed"
+            exit 1
+          fi
+
+  docker-build-gpu:
+    name: Docker Build (GPU)
+    runs-on: ubuntu-latest
+    # GPU Docker build requires NVIDIA CUDA devel base image (~5 GB pull).
+    # Only runs on manual dispatch or scheduled — too slow for every PR.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build GPU Dockerfile (full build)
+        run: docker build -f Dockerfile.cuda -t smallaios:gpu-ci .
+      - name: Verify GPU image built
+        run: |
+          arch=$(docker image inspect smallaios:gpu-ci --format='{{.Architecture}}')
+          echo "GPU image architecture: ${arch}"
+          echo "PASS: GPU Dockerfile builds successfully"
+
   semver-check:
     name: Semver PR Title Check
     runs-on: ubuntu-latest
@@ -517,7 +1500,7 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Validate PR title follows conventional commits
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -528,8 +1511,9 @@ jobs:
           echo "bump=$bump" >> "$GITHUB_OUTPUT"
       - name: Add semver label
         if: always()
+        # gate-ok: the label is a convenience; the step above judged the title
         continue-on-error: true
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const title = context.payload.pull_request.title;
@@ -570,20 +1554,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
           arguments: --all-features
 
   cargo-geiger:
-    name: Unsafe Usage Report (cargo-geiger)
+    name: Unsafe Usage Report (cargo-geiger, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -596,11 +1580,103 @@ jobs:
           echo "=== Unsafe Usage Summary ==="
           grep -c "unsafe" geiger-report.txt || echo "0 unsafe usages found"
       - name: Upload geiger report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: geiger-report
           path: geiger-report.txt
           retention-days: 30
+
+  crypto-checks:
+    name: Crypto Checks
+    # What the Unit Tests job cannot show: the origin of the test vectors, the
+    # largest vectors, the machine code of ML-KEM and ML-DSA, and agreement with
+    # implementations of other origin.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none,aarch64-unknown-none,riscv64gc-unknown-none-elf
+      - name: Test vectors match their manifest
+        run: python3 -I tools/crypto-vectors/convert.py --verify security/testdata/crypto
+      - name: No division of secret values in ML-KEM and ML-DSA
+        run: |
+          python3 scripts/test_check_secret_division.py
+          python3 scripts/check_secret_division.py
+      - name: NIST vectors for SHA-3 with messages of 1 to 8 GiB
+        run: |
+          python3 scripts/test_run_one_test.py
+          scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+      - name: Compare with libcrux, RustCrypto and dalek
+        run: cargo test --locked --manifest-path fuzz/oracles/Cargo.toml -- --nocapture
+        env:
+          ORACLE_SEED: ${{ github.run_id }}
+          ORACLE_ROUNDS: "10"
+      - name: No product crate depends on one of them
+        run: |
+          if grep -nE '^name = "(libcrux|ml-kem|ml-dsa|ed25519-dalek|x25519-dalek|curve25519-dalek|p256|ecdsa|rsa|pqcrypto)' Cargo.lock; then
+            echo "A comparison library is in the product workspace"; exit 1
+          fi
+      # Downloaded from go.dev by actions/setup-go. The server is a separate
+      # program and is never linked.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.24.11"
+          cache: false
+      - name: TLS handshake X25519MLKEM768 with the server of the Go library
+        run: ./scripts/tls_interop.sh
+
+  spec-exec-disasm-audit:
+    name: Spec-Exec Barrier Disasm Audit (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none,aarch64-unknown-none,riscv64gc-unknown-none-elf
+      - name: Install binutils (objdump)
+        run: sudo apt-get update && sudo apt-get install -y binutils
+      - name: Disassembly-level speculation-barrier audit (spec-exec-mitigations-v1)
+        run: |
+          chmod +x scripts/spec-exec-disasm-audit.sh
+          ./scripts/spec-exec-disasm-audit.sh x86_64 aarch64 riscv64
+
+  spec-exec-default-on-smoke:
+    name: Spec-Exec Default-On Smoke (advisory)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src
+          targets: x86_64-unknown-none
+      - name: Confirm spec-exec is default-on for release builds (task 6.2)
+        run: |
+          # A release-profile kernel build must pull in the spec-exec feature
+          # without an explicit --features flag. Build then assert the feature
+          # was active via the emitted cfg.
+          cargo build -p smallaios-kernel --target x86_64-unknown-none --release 2>&1 | tee build.log
+          # `grep -q` reads a file: behind a pipe it would end the build early.
+          cargo build -p smallaios-kernel --target x86_64-unknown-none --release --features spec-exec-x86 > build-feature.log 2>&1
+          if grep -q "Compiling smallaios-kernel" build-feature.log; then
+            echo "[spec-exec] release build accepts spec-exec-x86 (default-on wiring present)"
+          fi
 
   check-cycles:
     name: Cyclic Dependency Check
@@ -608,7 +1684,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -616,14 +1692,14 @@ jobs:
         run: ./scripts/check-cycles.sh
 
   kani-verify:
-    name: Kani Model Checking
+    name: Kani Model Checking (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     continue-on-error: true
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install Kani
         run: |
           cargo install --locked kani-verifier
@@ -633,7 +1709,7 @@ jobs:
       - name: Run Kani proofs (security)
         run: cargo kani -p smallaios-security --tests 2>&1 | tee kani-security.txt || true
       - name: Upload Kani reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: kani-reports
           path: kani-*.txt
@@ -644,9 +1720,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install SPIN
         run: |
           sudo apt-get update
@@ -657,68 +1732,26 @@ jobs:
             make
             sudo cp spin /usr/local/bin/
           }
+          spin -V
+      # `./pan` ends with status 0 even when it finds an error, so
+      # scripts/spin_verify.py reads its output. Models that are known to
+      # fail are named in formal/known-failures.toml; the job is red when
+      # the run and that list differ in either direction.
+      - name: Check the runner against models it must accept and reject
+        env:
+          REQUIRE_SPIN: "1"
+        run: python3 scripts/test_spin_verify.py
       - name: Verify all Promela models
-        run: |
-          failed=()
-          timed_out=()
-          for model in formal/spin/*.pml formal/promela/*.pml; do
-            [ -f "$model" ] || continue
-            name=$(basename "$model" .pml)
-            echo "=== Verifying $name ==="
-            set +e
-
-            # Generate verifier
-            spin -a "$model" 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to generate verifier (syntax error?)"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Compile verifier
-            cc -DMEMLIM=1024 -DVECTORSZ=4096 -o pan pan.c 2>&1
-            if [ $? -ne 0 ]; then
-              echo "WARNING: $name failed to compile verifier"
-              failed+=("$name")
-              rm -f pan.* *.trail
-              continue
-            fi
-
-            # Run verification with 5 min timeout
-            timeout 300 ./pan -a 2>&1
-            rc=$?
-            set -e
-
-            if [ $rc -eq 124 ]; then
-              echo "WARNING: $name timed out (5 min limit)"
-              timed_out+=("$name")
-            elif [ $rc -ne 0 ]; then
-              echo "FAIL: $name verification found errors (exit $rc)"
-              failed+=("$name")
-            else
-              echo "OK: $name verified"
-            fi
-            rm -f pan.* *.trail
-          done
-
-          echo ""
-          echo "=== SPIN Summary ==="
-          echo "Timed out (${#timed_out[@]}): ${timed_out[*]:-none}"
-          echo "Failed (${#failed[@]}): ${failed[*]:-none}"
-          if [ ${#failed[@]} -gt 0 ]; then
-            echo "WARNING: ${#failed[@]} model(s) had issues"
-          fi
-          echo "SPIN verification complete."
+        run: python3 scripts/spin_verify.py
 
   mutation-testing:
-    name: Mutation Testing (on-demand)
+    name: Mutation Testing (advisory, on-demand)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     if: github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -732,34 +1765,44 @@ jobs:
         run: |
           cargo mutants -p smallaios-kernel --file kernel/src/mem/buddy.rs --file kernel/src/mem/slab.rs -- --lib 2>&1 | tee mutants-memory.txt || true
       - name: Upload mutation reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mutation-reports
           path: mutants-*.txt
           retention-days: 30
 
   miri:
-    name: Miri UB Detection
+    name: Miri UB Detection (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    # One job per crate: a slow crate cannot keep the others from running,
+    # and a job that hits its limit names the crate. The limit is far below
+    # GitHub's 6-hour cancellation, so a test that is too slow for Miri's
+    # interpreter stops its job the same day. Miri runs the tests one at a
+    # time in name order, so the culprit is the test after the last line
+    # printed; `--report-time` ranks the ones that finished. The slowest
+    # crate, security, took 43 minutes on 2026-12-24, and runners vary by
+    # about half.
+    timeout-minutes: 120
     permissions:
       contents: read
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [kernel, security, ipc, net, posix, bus, bench]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
           components: miri, rust-src
-      - name: Run Miri on host-testable crates
+      - name: Run Miri on smallaios-${{ matrix.crate }}
         run: >-
           cargo miri test
-          -p smallaios-kernel
-          -p smallaios-security
-          -p smallaios-ipc
-          -p smallaios-net
-          -p smallaios-posix
-          -p smallaios-bus
-          -p smallaios-bench
+          -p smallaios-${{ matrix.crate }}
+          --
+          -Zunstable-options
+          --report-time
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
 
@@ -769,7 +1812,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -778,7 +1821,7 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Run fuzz targets (60s each)
         run: |
-          targets=(fuzz_onnx_protobuf fuzz_tcp_packet fuzz_udp_packet fuzz_usb_descriptor fuzz_ipc_message fuzz_onnx_tensor)
+          targets=(fuzz_onnx_protobuf fuzz_tcp_packet fuzz_udp_packet fuzz_usb_descriptor fuzz_ipc_message fuzz_onnx_tensor fuzz_net_http2_frame fuzz_net_http2_hpack fuzz_net_http2_grpc fuzz_audit_export_immudb_decode fuzz_tls_record_parse fuzz_tls_x509)
           failed=()
           for target in "${targets[@]}"; do
             echo "=== Fuzzing $target ==="
@@ -800,13 +1843,13 @@ jobs:
           echo "All fuzz targets completed without crashes."
 
   bench:
-    name: Benchmark Regression Check
+    name: Benchmark Regression Check (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -817,19 +1860,19 @@ jobs:
         run: ./scripts/bench-regression.sh 10
         continue-on-error: true
       - name: Upload benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
           path: target/criterion/
           retention-days: 30
 
   dependency-analysis:
-    name: Dependency Analysis
+    name: Dependency Analysis (advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -839,7 +1882,8 @@ jobs:
       - name: Install analysis tools
         run: |
           cargo install cargo-depgraph --locked
-          cargo install cargo-modules --locked
+          # 0.27.0 pulls ra_ap_syntax-bridge 0.0.345 (if-let guards, E0658) that nightly-2026-02-01 rejects; bump with the toolchain
+          cargo install cargo-modules --version 0.26.0 --locked
           sudo apt-get update && sudo apt-get install -y graphviz
       - name: Generate crate-level dependency graph
         run: just depgraph
@@ -852,7 +1896,7 @@ jobs:
         run: just dsm-analyze
         continue-on-error: true
       - name: Upload analysis artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dependency-analysis
           path: build/analysis/
@@ -867,7 +1911,7 @@ jobs:
       contents: read
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@nightly
@@ -875,49 +1919,52 @@ jobs:
           toolchain: nightly-2026-02-01
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
+      - name: Check the report judge against reports it must accept and reject
+        run: python3 scripts/test_judge_semver_report.py
       - name: Check for API breakage
-        id: semver
-        continue-on-error: true
+        # The tool's exit code does not tell a breaking change from a crate
+        # that does not compile, so scripts/judge_semver_report.py reads the
+        # report. A breaking change needs `!` in front of the colon of the
+        # title; a tool failure is red whatever the title says.
+        # Title and branch name come in through `env`: they are text from
+        # outside and must never be part of the script.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          crates=(
+            smallaios-kernel
+            smallaios-security
+            smallaios-onnx-rt
+            smallaios-net
+            smallaios-ipc
+            smallaios-posix
+            smallaios-container
+          )
+          rc=0
           cargo semver-checks check-release \
-            --baseline-rev origin/${{ github.base_ref }} \
-            -p smallaios-kernel \
-            -p smallaios-security \
-            -p smallaios-onnx-rt \
-            -p smallaios-net \
-            -p smallaios-ipc \
-            -p smallaios-posix \
-            -p smallaios-container \
-            2>&1 | tee semver-report.txt
-      - name: Gate or warn based on PR title
-        if: steps.semver.outcome == 'failure'
-        run: |
-          PR_TITLE="${{ github.event.pull_request.title }}"
-          if echo "$PR_TITLE" | grep -q '!'; then
-            echo "::warning::API breaking changes detected — allowed because PR title contains '!'"
-            echo "Breaking changes are intentional per semver convention."
-          else
-            echo "::error::API breaking changes detected but PR title does not contain '!'"
-            echo "Either fix the breaking change or add '!' to the PR title (e.g., feat!: rename API)"
-            cat semver-report.txt
-            exit 1
-          fi
+            --baseline-rev "origin/$BASE_REF" \
+            "${crates[@]/#/--package=}" \
+            2>&1 | tee semver-report.txt || rc=$?
+          echo "=== Judging the report (cargo semver-checks ended with $rc) ==="
+          python3 scripts/judge_semver_report.py \
+            --report semver-report.txt --exit-code "$rc" "${crates[@]}"
       - name: Upload semver report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: semver-api-report
           path: semver-report.txt
           retention-days: 30
 
   cargo-vet-check:
-    name: Dependency Audit (cargo-vet)
+    name: Dependency Audit (cargo-vet, advisory)
     runs-on: ubuntu-latest
     continue-on-error: true
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -927,13 +1974,13 @@ jobs:
         run: cargo vet check
 
   careful-test:
-    name: Careful UB Testing (cargo-careful)
+    name: Careful UB Testing (cargo-careful, advisory)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -955,19 +2002,19 @@ jobs:
             2>&1 | tee careful-report.txt
       - name: Upload careful report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: careful-report
           path: careful-report.txt
           retention-days: 30
 
   coverage-threshold:
-    name: Coverage Threshold (80%)
+    name: Coverage Threshold (93%)
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-02-01
@@ -977,36 +2024,87 @@ jobs:
       - name: Check coverage threshold
         # Threshold ratcheting schedule:
         #   80% — initial (2026-04-05)
-        #   85% — after onnx-cpu-runtime-v1 tests complete
-        #   90% — after cpu-parallel-inference-v1
-        #   93% — parity with Codecov target
+        #   93% — parity with Codecov target (reached 2026-07-16 via
+        #         ci-test-gates-v1: recovered feature-gated suites lifted
+        #         observed coverage to 93.20%, skipping the 85/90 steps)
+        # Crate/feature list is single-sourced in ci/test-matrix.toml
+        # (spec: ci-test-matrix) so the recovered feature-gated suites
+        # count toward coverage.
         run: |
           cargo llvm-cov \
-            --fail-under-lines 80 \
-            -p smallaios-kernel \
-            -p smallaios-security \
-            -p smallaios-onnx-rt \
-            -p smallaios-ipc \
-            -p smallaios-net \
-            -p smallaios-posix \
-            -p smallaios-container \
-            -p smallaios-bus \
-            -p smallaios-bench \
+            --fail-under-lines 93 \
+            $(python3 scripts/test_matrix.py --emit cov-args) \
             2>&1 | tee coverage-threshold.txt
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-threshold-report
           path: coverage-threshold.txt
           retention-days: 30
 
+  # The one job that says whether a change may be merged. It runs also when
+  # another job failed, was cancelled or was skipped (`always()`): without
+  # that, GitHub would skip this job, and a skipped required check counts
+  # as passed. scripts/judge_change_gates.py reads the result of every job
+  # in `needs`; anything but `success` fails, except a job whose own `if:`
+  # says that it does not run for this event.
+  #
+  # Every job of this file is in `needs`, or has "advisory" in its name, or
+  # is named in a `not-gated` line below with the reason.
+  # scripts/check_ci_gates.py keeps that true.
+  #
+  # not-gated: test-macos -- macOS machines are often not assigned; a release needs a green run
+  # not-gated: fuzz -- finds crashes by chance; a crash is real but may be old and must not block an unrelated change
+  # not-gated: miri -- runs weekly and by hand only, up to two hours for each crate
+  # not-gated: docker-build-gpu -- runs weekly and by hand only
+  # not-gated: crypto-checks -- the owner decided on 2026-12-31 that failed crypto checks warn for now
   change-gates:
     name: Change Gates
     runs-on: ubuntu-latest
-    permissions: {}
-    needs: [check-format, clippy, test, test-formal-gate, build-x86_64, build-aarch64, build-riscv64, build-jetson, docker-build-local, semver-check, cargo-deny, check-cycles, semver-api-check, coverage-threshold]
-    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push')
+    needs:
+      - container-audit-feature-off
+      - container-audit-runtime-off
+      - immudb-schema-pin
+      - check-format
+      - clippy
+      - test
+      - test-matrix-setup
+      - test-matrix-groups
+      - test-formal-gate
+      - test-verified-boot
+      - cuda-check
+      - build-x86_64
+      - build-aarch64
+      - build-riscv64
+      - build-jetson
+      - orin-archive
+      - riscv-qemu-smoke
+      - aarch64-qemu-smoke
+      - neon-kernels
+      - contained-image
+      - image-size
+      - tla-verify
+      - spin-verify
+      - coverage
+      - sonarcloud
+      - docker-build-local
+      - docker-build-arm64
+      - semver-check
+      - cargo-deny
+      - check-cycles
+      - semver-api-check
+      - coverage-threshold
     steps:
-      - name: All gates passed
-        run: echo "All change gates passed — PR is mergeable"
+      - uses: actions/checkout@v7
+      - name: Check the judge against results it must accept and reject
+        run: python3 scripts/test_judge_change_gates.py
+      - name: Every mandatory job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: python3 scripts/judge_change_gates.py

@@ -7,14 +7,61 @@
 //! Designed for inference serving and Kubernetes probe endpoints.
 //! No external dependencies — hand-written request parser and response writer.
 
+use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Largest request body accepted, in bytes (4 MiB).
+///
+/// A request whose `Content-Length` is larger is answered with
+/// `413 Payload Too Large` before any of its body is read or buffered.
+/// The bound keeps one request from making the server allocate, and the
+/// tokenizer process, an arbitrarily large prompt. Chat prompts are far
+/// smaller; tensor inputs sent to `/v1/inference` as JSON must fit too.
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long one write to a client may block before the connection is
+/// given up, unless changed with [`HttpServer::set_write_timeout`].
+///
+/// The accept loop is single-threaded, so a client that stops reading a
+/// streamed response would otherwise hold the server for good once the
+/// socket's send buffer is full. A timed-out write fails, which cancels
+/// the generation behind a streamed response.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a request could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// The request is not well-formed HTTP, or could not be read.
+    Malformed(String),
+    /// `Content-Length` exceeds [`MAX_BODY_BYTES`]; holds the length
+    /// the client announced.
+    BodyTooLarge(usize),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RequestError::Malformed(reason) => f.write_str(reason),
+            RequestError::BodyTooLarge(len) => write!(
+                f,
+                "request body of {} bytes exceeds the {} byte limit",
+                len, MAX_BODY_BYTES
+            ),
+        }
+    }
+}
+
+impl From<String> for RequestError {
+    fn from(reason: String) -> Self {
+        RequestError::Malformed(reason)
+    }
+}
+
 /// A parsed HTTP request.
-#[derive(Debug)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
@@ -22,12 +69,45 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+/// Leaves out the query string, header values (`Authorization`, cookies) and
+/// the body (prompts).
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        let (path, query) = match self.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (self.path.as_str(), None),
+        };
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("path", &path)
+            .field("has_query", &query.is_some())
+            .field("header_names", &names)
+            .field(
+                "body",
+                &format_args!("<redacted, {} bytes>", self.body.len()),
+            )
+            .finish()
+    }
+}
+
+/// Writes the body of a streamed response.
+///
+/// Called once, after the response head has been sent, with a writer
+/// that frames each write as an HTTP chunk. Flushing the writer pushes
+/// what has been written so far to the client.
+pub type StreamBody = Box<dyn FnOnce(&mut dyn Write) -> std::io::Result<()> + Send>;
+
 /// An HTTP response to send.
 pub struct HttpResponse {
     pub status: u16,
     pub status_text: String,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// When set, the body is produced by this function while the
+    /// connection is open and sent with chunked transfer encoding;
+    /// `body` is ignored.
+    pub stream: Option<StreamBody>,
 }
 
 impl HttpResponse {
@@ -38,6 +118,7 @@ impl HttpResponse {
             status_text: status_text(status).into(),
             content_type: "application/json".into(),
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
@@ -48,11 +129,41 @@ impl HttpResponse {
             status_text: status_text(status).into(),
             content_type: "text/plain".into(),
             body: body.as_bytes().to_vec(),
+            stream: None,
         }
     }
 
-    /// Write the response to a TCP stream.
-    pub fn write_to(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+    /// Create a `text/event-stream` response whose events are written
+    /// by `stream` as they become available.
+    pub fn event_stream(stream: StreamBody) -> Self {
+        Self {
+            status: 200,
+            status_text: status_text(200).into(),
+            content_type: "text/event-stream".into(),
+            body: Vec::new(),
+            stream: Some(stream),
+        }
+    }
+
+    /// Write the response to a connection.
+    ///
+    /// A streamed response is sent with `Transfer-Encoding: chunked`
+    /// and ends with the terminating chunk. If the body function fails
+    /// part-way the terminating chunk is left out, so the client can
+    /// tell the response is incomplete.
+    pub fn write_to(self, stream: &mut dyn Write) -> std::io::Result<()> {
+        if let Some(body) = self.stream {
+            write!(
+                stream,
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                self.status, self.status_text, self.content_type
+            )?;
+            stream.flush()?;
+            let mut chunked = crate::sse::ChunkedWriter::new(stream);
+            body(&mut chunked)?;
+            return chunked.finish();
+        }
         write!(
             stream,
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -75,6 +186,7 @@ fn status_text(code: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Unknown",
@@ -84,8 +196,9 @@ fn status_text(code: u16) -> &'static str {
 /// Parse an HTTP request from a TCP stream.
 ///
 /// Reads the request line, headers, and body (based on Content-Length).
-/// Returns an error string on malformed requests.
-pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+/// A body longer than [`MAX_BODY_BYTES`] is refused without being read;
+/// anything else that goes wrong is [`RequestError::Malformed`].
+pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, RequestError> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| format!("set_read_timeout: {}", e))?;
@@ -99,12 +212,12 @@ pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .map_err(|e| format!("read request line: {}", e))?;
     let request_line = request_line.trim_end();
     if request_line.is_empty() {
-        return Err("empty request line".into());
+        return Err(String::from("empty request line").into());
     }
 
     let parts: Vec<&str> = request_line.splitn(3, ' ').collect();
     if parts.len() < 2 {
-        return Err(format!("malformed request line: {:?}", request_line));
+        return Err(format!("malformed request line: {:?}", request_line).into());
     }
     let method = parts[0].to_string();
     let path = parts[1].to_string();
@@ -135,6 +248,11 @@ pub fn parse_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     }
 
     // --- Body ---
+    // Checked before the buffer is allocated: the length is the client's
+    // claim, and nothing has been read to back it up yet.
+    if content_length > MAX_BODY_BYTES {
+        return Err(RequestError::BodyTooLarge(content_length));
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         reader
@@ -159,6 +277,16 @@ type BoxedHandler = Box<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>;
 /// A registered route: (HTTP method, path prefix, handler).
 type Route = (String, String, BoxedHandler);
 
+/// Observes each request on the server thread: `begin` before it is read, `end`
+/// once the response was written or abandoned.
+#[cfg(feature = "audit-export")]
+pub trait RequestObserver: Send + Sync {
+    fn begin(&self);
+    /// `route` is the matched [`HttpServer::route_table`] position. `completed`
+    /// is false when the response could not be written in full.
+    fn end(&self, route: Option<usize>, status: u16, completed: bool, elapsed: Duration);
+}
+
 /// Minimal HTTP/1.1 server.
 ///
 /// Routes are matched by exact method and path prefix.
@@ -170,6 +298,9 @@ pub struct HttpServer {
     listener: TcpListener,
     routes: Vec<Route>,
     shutdown: Arc<AtomicBool>,
+    write_timeout: Duration,
+    #[cfg(feature = "audit-export")]
+    observer: Option<Arc<dyn RequestObserver>>,
 }
 
 impl HttpServer {
@@ -182,7 +313,36 @@ impl HttpServer {
             listener,
             routes: Vec::new(),
             shutdown,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            #[cfg(feature = "audit-export")]
+            observer: None,
         })
+    }
+
+    /// Change how long one write to a client may block (default
+    /// [`DEFAULT_WRITE_TIMEOUT`]). When it elapses the response is
+    /// abandoned and the connection closed. Must not be zero.
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
+    }
+
+    /// Observe every request served from now on.
+    #[cfg(feature = "audit-export")]
+    pub fn set_request_observer(&mut self, observer: Arc<dyn RequestObserver>) {
+        self.observer = Some(observer);
+    }
+
+    #[cfg(all(test, feature = "audit-export"))]
+    pub fn has_request_observer(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    /// Registered `(method, path prefix)` pairs, in route-index order.
+    #[cfg(feature = "audit-export")]
+    pub fn route_table(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.routes
+            .iter()
+            .map(|(method, path, _)| (method.as_str(), path.as_str()))
     }
 
     /// Register a plain function pointer as a route handler.
@@ -211,7 +371,11 @@ impl HttpServer {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
                     // Set blocking for request/response handling.
-                    if stream.set_nonblocking(false).is_err() {
+                    // A write that cannot make progress must fail
+                    // rather than block: this thread serves every route.
+                    if stream.set_nonblocking(false).is_err()
+                        || stream.set_write_timeout(Some(self.write_timeout)).is_err()
+                    {
                         continue;
                     }
                     self.handle_connection(&mut stream);
@@ -229,25 +393,39 @@ impl HttpServer {
     }
 
     fn handle_connection(&self, stream: &mut TcpStream) {
-        let request = match parse_request(stream) {
-            Ok(req) => req,
-            Err(_) => {
-                let _ = HttpResponse::text(400, "Bad Request").write_to(stream);
-                return;
-            }
-        };
-
-        let response = self.dispatch(&request);
-        let _ = response.write_to(stream);
+        #[cfg(feature = "audit-export")]
+        if let Some(observer) = &self.observer {
+            observer.begin();
+            let started = std::time::Instant::now();
+            let (route, status, completed) = self.respond(stream);
+            observer.end(route, status, completed, started.elapsed());
+            return;
+        }
+        self.respond(stream);
     }
 
-    fn dispatch(&self, request: &HttpRequest) -> HttpResponse {
-        for (method, path_prefix, handler) in &self.routes {
+    /// Serve one request. Returns the matched route index, the status and
+    /// whether the whole response was written.
+    fn respond(&self, stream: &mut TcpStream) -> (Option<usize>, u16, bool) {
+        let (route, response) = match parse_request(stream) {
+            Ok(request) => self.dispatch(&request),
+            Err(RequestError::BodyTooLarge(_)) => {
+                (None, HttpResponse::text(413, "Payload Too Large"))
+            }
+            Err(RequestError::Malformed(_)) => (None, HttpResponse::text(400, "Bad Request")),
+        };
+        // Read the status first: writing may consume the response.
+        let status = response.status;
+        (route, status, response.write_to(stream).is_ok())
+    }
+
+    fn dispatch(&self, request: &HttpRequest) -> (Option<usize>, HttpResponse) {
+        for (index, (method, path_prefix, handler)) in self.routes.iter().enumerate() {
             if request.method == *method && request.path.starts_with(path_prefix) {
-                return handler(request);
+                return (Some(index), handler(request));
             }
         }
-        HttpResponse::json(404, r#"{"error":"not found"}"#)
+        (None, HttpResponse::json(404, r#"{"error":"not found"}"#))
     }
 }
 
@@ -352,6 +530,175 @@ mod tests {
         shutdown.store(true, Ordering::Relaxed);
     }
 
+    #[test]
+    fn oversized_body_is_refused_with_413_before_it_is_read() {
+        fn handler(_req: &HttpRequest) -> HttpResponse {
+            HttpResponse::text(200, "should not reach")
+        }
+        let (addr, shutdown) = start_test_server(vec![("POST", "/echo", handler)]);
+
+        // Only the head is sent. The server must answer from the
+        // announced length alone, without waiting for (or buffering) a
+        // body: a server that tried to read it would sit in its read
+        // timeout and then answer 400.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let head = format!(
+            "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "{}",
+            resp
+        );
+
+        // An absurd length must not be allocated either.
+        let resp = send_raw(
+            addr,
+            &format!(
+                "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                usize::MAX
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 413 "), "{}", resp);
+
+        // A body of exactly the limit is still served.
+        let mut req = format!(
+            "POST /echo HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES
+        )
+        .into_bytes();
+        req.resize(req.len() + MAX_BODY_BYTES, b'x');
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(&req).unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut stream, &mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn client_that_stops_reading_a_stream_does_not_hold_the_server() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server = HttpServer::bind("127.0.0.1:0", shutdown.clone()).unwrap();
+        server.set_write_timeout(Duration::from_millis(200));
+        // Set once the stream body has seen a write fail, which is what
+        // cancels generation in `chat_api::stream_chat`.
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&write_failed);
+        server.route_fn("GET", "/stream", move |_req| {
+            let flag = Arc::clone(&flag);
+            HttpResponse::event_stream(Box::new(move |out: &mut dyn Write| {
+                let event = [b'x'; 16 * 1024];
+                loop {
+                    if let Err(e) = out.write_all(&event) {
+                        flag.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
+            }))
+        });
+        server.route("GET", "/health", |_req| HttpResponse::text(200, "ok"));
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || server.run());
+
+        // Ask for the stream and never read a byte of it.
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"GET /stream HTTP/1.1\r\n\r\n").unwrap();
+
+        // The server must get back to its accept loop. Without a write
+        // timeout it blocks in the stream for as long as `stalled` lives.
+        let mut probe = TcpStream::connect(addr).unwrap();
+        probe
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        probe.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        std::io::Read::read_to_string(&mut probe, &mut resp)
+            .expect("server is still blocked writing to the stalled client");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+        assert!(write_failed.load(Ordering::Relaxed));
+
+        drop(stalled);
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
+    // --- Request observer (audit-export builds only) ---
+
+    #[cfg(feature = "audit-export")]
+    type Observed = (Option<usize>, u16, bool);
+
+    #[cfg(feature = "audit-export")]
+    struct Recorder(std::sync::mpsc::SyncSender<Option<Observed>>);
+
+    #[cfg(feature = "audit-export")]
+    impl RequestObserver for Recorder {
+        fn begin(&self) {
+            self.0.send(None).unwrap();
+        }
+        fn end(&self, route: Option<usize>, status: u16, completed: bool, _: Duration) {
+            self.0.send(Some((route, status, completed))).unwrap();
+        }
+    }
+
+    #[cfg(feature = "audit-export")]
+    #[test]
+    fn observer_sees_route_index_status_and_abandoned_responses() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut server = HttpServer::bind("127.0.0.1:0", shutdown.clone()).unwrap();
+        let (closed, client_closed) = std::sync::mpsc::channel::<()>();
+        let client_closed = std::sync::Mutex::new(client_closed);
+        server.route("GET", "/v1/models/", |_| HttpResponse::text(200, "one"));
+        server.route("GET", "/v1/models", |_| HttpResponse::text(200, "all"));
+        server.route_fn("GET", "/large", move |_| {
+            client_closed.lock().unwrap().recv().unwrap();
+            HttpResponse::text(200, &"x".repeat(16 * 1024 * 1024))
+        });
+        assert_eq!(
+            server.route_table().collect::<Vec<_>>(),
+            [
+                ("GET", "/v1/models/"),
+                ("GET", "/v1/models"),
+                ("GET", "/large")
+            ]
+        );
+        let (sender, seen) = std::sync::mpsc::sync_channel(16);
+        server.set_request_observer(Arc::new(Recorder(sender)));
+        let addr = server.local_addr().unwrap();
+        let running = std::thread::spawn(move || server.run());
+        let next = || {
+            let wait = Duration::from_secs(10);
+            assert_eq!(seen.recv_timeout(wait).unwrap(), None, "begin first");
+            seen.recv_timeout(wait).unwrap().expect("then end")
+        };
+
+        send_raw(addr, "GET /v1/models/m HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (Some(0), 200, true));
+        send_raw(addr, "GET /v1/models HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (Some(1), 200, true));
+        send_raw(addr, "GET /unknown HTTP/1.1\r\n\r\n");
+        assert_eq!(next(), (None, 404, true));
+        send_raw(addr, "GARBAGE\r\n\r\n");
+        assert_eq!(next(), (None, 400, true));
+
+        // The client leaves while the handler runs, so the write fails.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /large HTTP/1.1\r\n\r\n").unwrap();
+        drop(stream);
+        closed.send(()).unwrap();
+        assert_eq!(next(), (Some(2), 200, false));
+
+        shutdown.store(true, Ordering::Relaxed);
+        running.join().unwrap();
+    }
+
     // --- HttpResponse unit tests ---
 
     #[test]
@@ -367,6 +714,41 @@ mod tests {
         let resp = HttpResponse::text(404, "not found");
         assert_eq!(resp.content_type, "text/plain");
         assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn streamed_response_is_chunked() {
+        let resp = HttpResponse::event_stream(Box::new(|out: &mut dyn Write| {
+            out.write_all(b"data: one\n\n")?;
+            out.flush()?;
+            out.write_all(b"data: two\n\n")
+        }));
+        assert_eq!(resp.content_type, "text/event-stream");
+        let mut wire = Vec::new();
+        resp.write_to(&mut wire).unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.contains("Content-Type: text/event-stream"));
+        assert!(head.contains("Transfer-Encoding: chunked"));
+        assert!(head.contains("Cache-Control: no-cache"));
+        assert!(!head.contains("Content-Length"));
+        assert_eq!(
+            body,
+            "b\r\ndata: one\n\n\r\nb\r\ndata: two\n\n\r\n0\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn failed_stream_is_left_unterminated() {
+        let resp = HttpResponse::event_stream(Box::new(|out: &mut dyn Write| {
+            out.write_all(b"data: one\n\n")?;
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }));
+        let mut wire = Vec::new();
+        assert!(resp.write_to(&mut wire).is_err());
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.ends_with("b\r\ndata: one\n\n\r\n"));
     }
 
     #[test]
@@ -402,6 +784,7 @@ mod tests {
         assert_eq!(status_text(400), "Bad Request");
         assert_eq!(status_text(404), "Not Found");
         assert_eq!(status_text(405), "Method Not Allowed");
+        assert_eq!(status_text(413), "Payload Too Large");
         assert_eq!(status_text(500), "Internal Server Error");
         assert_eq!(status_text(503), "Service Unavailable");
         assert_eq!(status_text(999), "Unknown");
@@ -419,5 +802,22 @@ mod tests {
             server.run();
         });
         handle.join().unwrap(); // Should complete quickly.
+    }
+
+    #[test]
+    fn debug_output_hides_query_header_values_and_body() {
+        let request = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/messages?key=hidden-query".into(),
+            headers: vec![("authorization".into(), "Bearer hidden-token".into())],
+            body: vec![199u8; 3],
+        };
+        let text = format!("{request:?}");
+        assert!(text.contains("authorization"), "{text}");
+        assert!(text.contains("<redacted, 3 bytes>"), "{text}");
+        assert!(text.contains("\"/v1/messages\""), "{text}");
+        assert!(!text.contains("hidden-query"), "{text}");
+        assert!(!text.contains("hidden-token"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

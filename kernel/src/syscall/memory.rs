@@ -99,6 +99,54 @@ fn size_to_order(size: usize) -> usize {
     (usize::BITS - (pages - 1).leading_zeros()) as usize
 }
 
+/// Look up the current task's capability for `(resource_type, instance)`
+/// with the requested permission bits.
+///
+/// Returns `Ok(())` when the capability is held, or `Err(syscall_error_code)`
+/// (a negative `i64`) ready to be returned directly from a syscall handler.
+///
+/// This shared helper collapses the previously-repeated four-line block
+/// `let resource = ResourceRef::new(...); if let Err(e) = state::check_capability(...) { return e; }`
+/// that appeared in every capability-checked memory syscall.
+#[inline]
+fn require_capability(
+    resource_type: ResourceType,
+    instance: u64,
+    perm: Permissions,
+) -> Result<(), i64> {
+    let resource = ResourceRef::new(resource_type, instance);
+    let outcome = state::check_capability(current_task_id(), &resource, perm).map(|_| ());
+
+    // spec-exec-mitigations-v1 (Phase 3 — aarch64): emit a Consumption of
+    // Speculative Data Barrier (`csdb`) here, after the capability comparison
+    // has committed and before the caller decodes the attacker-supplied
+    // handle/tensor/device argument. This is the canonical post-check
+    // insertion point (the aarch64 mirror of the x86 `LFENCE`): the naked
+    // SVC vector (`arch/aarch64/src/syscall.rs`) dispatches to `dispatch`
+    // wholesale, so the only architecturally-meaningful "after the cap check"
+    // site is inside this shared helper rather than in the entry trampoline.
+    //
+    // The call is `cfg(target_arch = "aarch64")`-gated and isolated to a
+    // single line so it composes cleanly with the parallel x86 barrier hook
+    // landing in this same function on a sibling branch (do not touch x86
+    // cfg blocks here; conflict resolution, if any, is centralized).
+    #[cfg(target_arch = "aarch64")]
+    crate::syscall::spec_exec::speculation_barrier();
+
+    outcome
+}
+
+/// Convert a `Result<(), MemError>` into a `0`-on-success syscall return
+/// (negative on error). Used by `sys_mem_free` / `sys_tensor_free` to
+/// share their identical match-on-result tail.
+#[inline]
+fn unit_mem_result(r: Result<(), crate::mem::MemError>) -> SyscallResult {
+    match r {
+        Ok(()) => SyscallError::Success.as_i64(),
+        Err(err) => state::mem_error_to_syscall(err),
+    }
+}
+
 /// Allocate kernel memory.
 ///
 /// Args: [size, align, flags, 0, 0, 0]
@@ -154,23 +202,15 @@ pub fn sys_mem_free(args: &SyscallArgs) -> SyscallResult {
         return SyscallError::InvalidArgument.as_i64();
     }
 
-    // Try slab first for small sizes, fall back to buddy
+    // Try slab first for small sizes, fall back to buddy.
     if size <= 2048 {
         // SAFETY: Syscall handlers run with interrupts masked.
-        let result = unsafe { state::with_slab(|slab| slab.free(ptr as *mut u8, size)) };
-        match result {
-            Ok(()) => SyscallError::Success.as_i64(),
-            Err(err) => state::mem_error_to_syscall(err),
-        }
+        unit_mem_result(unsafe { state::with_slab(|slab| slab.free(ptr as *mut u8, size)) })
     } else {
         let order = size_to_order(size);
         let addr = PhysAddr::new(ptr);
         // SAFETY: Syscall handlers run with interrupts masked.
-        let result = unsafe { state::with_buddy(|buddy| buddy.free(addr, order)) };
-        match result {
-            Ok(()) => SyscallError::Success.as_i64(),
-            Err(err) => state::mem_error_to_syscall(err),
-        }
+        unit_mem_result(unsafe { state::with_buddy(|buddy| buddy.free(addr, order)) })
     }
 }
 
@@ -188,8 +228,7 @@ pub fn sys_mem_map(args: &SyscallArgs) -> SyscallResult {
     }
 
     // MMIO mapping is a privileged operation — require Device:WRITE capability.
-    let resource = ResourceRef::new(ResourceType::Device, 0);
-    if let Err(e) = state::check_capability(current_task_id(), &resource, Permissions::WRITE) {
+    if let Err(e) = require_capability(ResourceType::Device, 0, Permissions::WRITE) {
         return e;
     }
 
@@ -212,8 +251,7 @@ pub fn sys_mem_protect(args: &SyscallArgs) -> SyscallResult {
     }
 
     // Memory protection changes are privileged — require Device:WRITE capability.
-    let resource = ResourceRef::new(ResourceType::Device, 0);
-    if let Err(e) = state::check_capability(current_task_id(), &resource, Permissions::WRITE) {
+    if let Err(e) = require_capability(ResourceType::Device, 0, Permissions::WRITE) {
         return e;
     }
 
@@ -243,8 +281,7 @@ pub fn sys_tensor_alloc(args: &SyscallArgs) -> SyscallResult {
     };
 
     // Tensor allocation requires TensorBuffer:WRITE capability.
-    let resource = ResourceRef::new(ResourceType::TensorBuffer, 0);
-    if let Err(e) = state::check_capability(current_task_id(), &resource, Permissions::WRITE) {
+    if let Err(e) = require_capability(ResourceType::TensorBuffer, 0, Permissions::WRITE) {
         return e;
     }
 
@@ -292,8 +329,11 @@ pub fn sys_tensor_free(args: &SyscallArgs) -> SyscallResult {
     }
 
     // Tensor free requires TensorBuffer:WRITE capability.
-    let resource = ResourceRef::new(ResourceType::TensorBuffer, handle_raw as u64);
-    if let Err(e) = state::check_capability(current_task_id(), &resource, Permissions::WRITE) {
+    if let Err(e) = require_capability(
+        ResourceType::TensorBuffer,
+        handle_raw as u64,
+        Permissions::WRITE,
+    ) {
         return e;
     }
 
@@ -301,11 +341,35 @@ pub fn sys_tensor_free(args: &SyscallArgs) -> SyscallResult {
     let handle = crate::mem::tensor::TensorHandle::from_index(handle_idx as u32);
 
     // SAFETY: Syscall handlers run with interrupts masked.
-    let result = unsafe { state::with_tensor_pool(|pool| pool.release(handle)) };
-    match result {
-        Ok(()) => SyscallError::Success.as_i64(),
-        Err(err) => state::mem_error_to_syscall(err),
+    unit_mem_result(unsafe { state::with_tensor_pool(|pool| pool.release(handle)) })
+}
+
+/// Shared front-end for `sys_tensor_map_gpu` / `sys_tensor_unmap_gpu`.
+///
+/// Validates the tensor handle and checks both capabilities required to
+/// map a tensor across the GPU boundary:
+///   * `TensorBuffer:WRITE` on the tensor handle
+///   * `GpuDevice:EXECUTE` on the target device
+///
+/// Returns `Ok(())` when the caller is authorized, or a negative syscall
+/// error code on the first failure. Mirrors the (formerly duplicated)
+/// validation logic that previously lived inline in both syscalls.
+#[inline]
+fn validate_tensor_gpu_request(handle: usize, device_id: usize) -> Result<(), i64> {
+    if handle == 0 {
+        return Err(SyscallError::InvalidHandle.as_i64());
     }
+    require_capability(
+        ResourceType::TensorBuffer,
+        handle as u64,
+        Permissions::WRITE,
+    )?;
+    require_capability(
+        ResourceType::GpuDevice,
+        device_id as u64,
+        Permissions::EXECUTE,
+    )?;
+    Ok(())
 }
 
 /// Map a tensor buffer for GPU access.
@@ -313,22 +377,19 @@ pub fn sys_tensor_free(args: &SyscallArgs) -> SyscallResult {
 /// Args: [handle, device_id, 0, 0, 0, 0]
 /// Returns: GPU pointer on success, negative error code on failure.
 pub fn sys_tensor_map_gpu(args: &SyscallArgs) -> SyscallResult {
-    let handle = args.args[0];
-    let device_id = args.args[1];
-
-    if handle == 0 {
-        return SyscallError::InvalidHandle.as_i64();
-    }
-
-    // Requires TensorBuffer:WRITE on the tensor and GpuDevice:EXECUTE on the device.
-    let tensor_res = ResourceRef::new(ResourceType::TensorBuffer, handle as u64);
-    if let Err(e) = state::check_capability(current_task_id(), &tensor_res, Permissions::WRITE) {
+    if let Err(e) = validate_tensor_gpu_request(args.args[0], args.args[1]) {
         return e;
     }
-    let gpu_res = ResourceRef::new(ResourceType::GpuDevice, device_id as u64);
-    if let Err(e) = state::check_capability(current_task_id(), &gpu_res, Permissions::EXECUTE) {
-        return e;
-    }
+
+    // spec-exec-mitigations-v1 (Phase 3 — aarch64): this is a
+    // capability-gated DMA-setup boundary — mapping a tensor across the GPU
+    // boundary ultimately programs an SMMU stream-table / DMA descriptor with
+    // caller-influenced state. Emit a full-system `dsb sy` so no
+    // speculatively-issued memory access can be observed by the DMA engine
+    // before the (already-committed) capability gate. Cross-references
+    // `tegra-smmu-isolation-v1`, which owns the downstream SMMU setup.
+    #[cfg(target_arch = "aarch64")]
+    crate::syscall::spec_exec::dma_barrier();
 
     // GPU mapping requires the NVIDIA HAL which is not yet integrated.
     SyscallError::NotSupported.as_i64()
@@ -339,22 +400,16 @@ pub fn sys_tensor_map_gpu(args: &SyscallArgs) -> SyscallResult {
 /// Args: [handle, device_id, 0, 0, 0, 0]
 /// Returns: 0 on success, negative error code on failure.
 pub fn sys_tensor_unmap_gpu(args: &SyscallArgs) -> SyscallResult {
-    let handle = args.args[0];
-    let device_id = args.args[1];
-
-    if handle == 0 {
-        return SyscallError::InvalidHandle.as_i64();
-    }
-
-    // Requires TensorBuffer:WRITE on the tensor and GpuDevice:EXECUTE on the device.
-    let tensor_res = ResourceRef::new(ResourceType::TensorBuffer, handle as u64);
-    if let Err(e) = state::check_capability(current_task_id(), &tensor_res, Permissions::WRITE) {
+    if let Err(e) = validate_tensor_gpu_request(args.args[0], args.args[1]) {
         return e;
     }
-    let gpu_res = ResourceRef::new(ResourceType::GpuDevice, device_id as u64);
-    if let Err(e) = state::check_capability(current_task_id(), &gpu_res, Permissions::EXECUTE) {
-        return e;
-    }
+
+    // spec-exec-mitigations-v1 (Phase 3 — aarch64): tearing down a GPU
+    // mapping also touches DMA/SMMU state; mirror the `dsb sy` from
+    // `sys_tensor_map_gpu` so the unmap is fully ordered before any
+    // descriptor invalidation the NVIDIA HAL will perform here.
+    #[cfg(target_arch = "aarch64")]
+    crate::syscall::spec_exec::dma_barrier();
 
     // GPU unmapping requires the NVIDIA HAL which is not yet integrated.
     SyscallError::NotSupported.as_i64()

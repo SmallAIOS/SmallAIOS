@@ -229,6 +229,7 @@ impl DataflowRunner {
                     Ok(resp) => return resp.encode(),
                     Err(IpcError::NotFound) => ResponseStatus::ModelNotFound,
                     Err(IpcError::InvalidProtocol) => ResponseStatus::InvalidInput,
+                    Err(IpcError::InvalidState) => ResponseStatus::Unavailable,
                     Err(_) => ResponseStatus::InternalError,
                 }
             }
@@ -349,7 +350,7 @@ mod tests {
                 initializer: Vec::new(),
             }),
         };
-        let mut session = Session::new(SessionConfig::default());
+        let mut session = Session::new(SessionConfig::default()).unwrap();
         session.initialize(&model).unwrap();
         session
     }

@@ -67,6 +67,10 @@ flags:
     paths:
       - posix/src/
     carryforward: true
+  audit-export:
+    paths:
+      - audit-export/src/
+    carryforward: true
 
 # Paths excluded from coverage analysis
 ignore:
@@ -140,3 +144,7 @@ component_management:
       name: Container
       paths:
         - container/src/**
+    - component_id: audit_export
+      name: Audit Export (immudb)
+      paths:
+        - audit-export/src/**

@@ -1,47 +1,60 @@
 @startuml SmallAIOS Data Flow Diagram
-' Cross-boundary data flow with authentication requirements
+' Cross-boundary data flow: what runs today, and the required design
 ' SPDX-License-Identifier: Apache-2.0
+'
+' State of the develop branch. Sources:
+'   container/src/main.rs, container/src/server.rs   (HTTP, no TLS, no login)
+'   container/src/main.rs enable_dataflow_runner     (bus back ends)
+'   container/src/audit_export_runtime/, tls-client/ (audit export)
+'   security/src/boundary/data_flow_auth.rs          (required design, a table)
 
 skinparam backgroundColor white
+skinparam componentStyle rectangle
 
-title SmallAIOS Cross-Boundary Data Flow (AC-4)
+title SmallAIOS Cross-Boundary Data Flow (AC-4)\ncontainer build, today and planned
 
 rectangle "External Clients" as ext #LightGray
-rectangle "K8s Control Plane" as k8s #LightGray
+rectangle "K8s Control Plane\n(probes, scraping)" as k8s #LightGray
 rectangle "Physical Bus\n(CAN/ARINC/1553)" as bus #LightGray
-rectangle "NVIDIA GPU" as gpu #LightGray
+rectangle "NVIDIA GPU\n(PCIe card or Jetson, on chip)" as gpu #LightGray
+rectangle "immudb server" as immudb #LightGray
 
-frame "SmallAIOS Kernel" as kernel {
-    rectangle "ONNX Runtime" as onnx #LightBlue
-    rectangle "IPC Router\n(Zenoh)" as ipc #LightGreen
-    rectangle "Audit Subsystem" as audit #LightGreen
-    rectangle "Monitoring" as mon #LightGreen
+frame "SmallAIOS Container (Linux process)" as kernel {
+    rectangle "HTTP/1.1 server\n0.0.0.0:8080\nno TLS, no login" as http #MistyRose
+    rectangle "ONNX Runtime" as onnx #LightGreen
+    rectangle "Audit ring and exporter\n(feature audit-export)" as audit #LightGreen
+    rectangle "Data flow runner\n(in-process test controller)" as ipc #LightYellow
+    rectangle "Monitoring\n(crate security)" as mon #LightYellow
 }
 
-' Authenticated flows (green arrows)
-ext -[#green,bold]-> kernel : "Inference request\n[Mutual TLS, encrypted]"
-kernel -[#green,bold]-> ext : "Inference response\n[Mutual TLS, encrypted]"
-
-k8s -[#green,bold]-> kernel : "Pod management\n[Mutual TLS, encrypted]"
-kernel -[#green,bold]-> k8s : "Health + metrics\n[Mutual TLS, integrity]"
-
-bus -[#green,bold]-> kernel : "Sensor data\n[Bus frame integrity]"
-kernel -[#green,bold]-> bus : "Actuator commands\n[Capability + integrity]"
-
-kernel -[#green,bold]-> gpu : "Tensor DMA\n[DMA permissions]"
-gpu -[#green,bold]-> kernel : "Results DMA\n[DMA permissions]"
+' What runs today
+ext -[#red,bold]-> http : "POST /v1/inference\nPOST /v1/chat/completions\nPOST /v1/messages\nGET /v1/models\n[plain HTTP]"
+http -[#red,bold]-> ext : "Responses\n[plain HTTP]"
+k8s -[#red,bold]-> http : "GET /healthz, /readyz, /metrics\n[plain HTTP, fixed metric values]"
+onnx -[#red,bold]-> gpu : "Tensors through the CUDA driver\n(feature cuda)\n[no IOMMU control by SmallAIOS]"
+gpu -[#red,bold]-> onnx : "Results"
+audit -[#green,bold]-> immudb : "Audit records\n[TLS 1.3, server certificate pinned,\nbearer token, no client certificate]"
 
 ' Internal flows
-onnx -[#blue]-> ipc : "Results"
-ipc -[#blue]-> audit : "Audit events"
-ipc -[#blue]-> mon : "Metrics"
+http -[#blue]-> onnx : "Requests"
+http -[#blue]-> audit : "Request events"
+
+' Required design, not running
+ext -[#gray,dashed]-> kernel : "planned: mutual TLS"
+k8s -[#gray,dashed]-> kernel : "planned: pod management,\nmutual TLS"
+bus -[#gray,dashed]-> ipc : "planned: sensor data\n[bus frame integrity]"
+mon -[#gray,dashed]-> k8s : "planned: security metrics"
 
 ' Legend
 legend right
-  |= Color |= Meaning |
-  | <#green> | Authenticated cross-boundary flow |
-  | <#blue> | Internal kernel flow (capability-gated) |
-  | <#red> | Denied flow (AC-4 enforcement) |
+  |= Mark |= Meaning |
+  | <color:#FF0000>red arrow</color> | runs today without encryption or isolation |
+  | <color:#008000>green arrow</color> | runs today, encrypted, server is authenticated |
+  | <color:#0000FF>blue arrow</color> | runs today, inside the process, no capability check |
+  | <color:#808080>gray, dashed</color> | planned (rule table in data_flow_auth.rs only) |
+  | <#LightGreen> green box | works |
+  | <#LightYellow> yellow box | library only or test stand-in |
+  Put a proxy that ends TLS and checks clients in front of the container.
 endlegend
 
 @enduml

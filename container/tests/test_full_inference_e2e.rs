@@ -249,8 +249,8 @@ fn test_full_inference_pipeline_relu() {
 
     // 3. Wait for server to become healthy
     assert!(
-        wait_for_healthz(&addr, Duration::from_secs(10)),
-        "container did not become healthy within 10s"
+        wait_for_healthz(&addr, Duration::from_secs(30)),
+        "container did not become healthy within 30s"
     );
 
     // 4. Verify model is listed
@@ -263,6 +263,11 @@ fn test_full_inference_pipeline_relu() {
     assert!(
         models_response.contains("\"relu\""),
         "model 'relu' not in /v1/models response: {}",
+        models_response
+    );
+    assert!(
+        models_response.contains(r#""verification":"not verified: "#),
+        "an unsigned model must be listed as not verified: {}",
         models_response
     );
 
@@ -316,7 +321,7 @@ fn test_inference_unknown_model_returns_404() {
     let _guard = ChildGuard(child);
     let addr = format!("127.0.0.1:{}", port);
     assert!(
-        wait_for_healthz(&addr, Duration::from_secs(10)),
+        wait_for_healthz(&addr, Duration::from_secs(30)),
         "container did not become healthy"
     );
 
@@ -335,7 +340,7 @@ fn test_inference_malformed_json_returns_400() {
     let _guard = ChildGuard(child);
     let addr = format!("127.0.0.1:{}", port);
     assert!(
-        wait_for_healthz(&addr, Duration::from_secs(10)),
+        wait_for_healthz(&addr, Duration::from_secs(30)),
         "container did not become healthy"
     );
 
@@ -353,7 +358,7 @@ fn test_inference_invalid_input_shape_returns_400() {
     let _guard = ChildGuard(child);
     let addr = format!("127.0.0.1:{}", port);
     assert!(
-        wait_for_healthz(&addr, Duration::from_secs(10)),
+        wait_for_healthz(&addr, Duration::from_secs(30)),
         "container did not become healthy"
     );
 

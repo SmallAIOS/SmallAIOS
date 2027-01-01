@@ -1,7 +1,15 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! TLS 1.3 transport with ML-KEM-768 hybrid key exchange.
+//! Interface for a TLS 1.3 transport with X25519+ML-KEM-768 key exchange.
+//!
+//! **TLS is not available.** There is no handshake, key exchange or record
+//! protection here, so every attempt to start or continue a handshake
+//! returns [`IpcError::TlsUnavailable`]. No session reaches
+//! [`TlsState::Established`], and no peer counts as verified.
+//!
+//! The state machine below the refusal runs only in this crate's own unit
+//! tests, so that the real handshake can be built on it.
 
 #![allow(dead_code)]
 
@@ -139,7 +147,8 @@ impl TlsSession {
         &self.config
     }
 
-    /// Returns whether the peer has been verified.
+    /// Returns whether the peer has been verified. Always `false`: nothing
+    /// checks a certificate or key yet.
     pub fn peer_verified(&self) -> bool {
         self.peer_verified
     }
@@ -150,8 +159,12 @@ impl TlsSession {
     ///
     /// # Errors
     ///
+    /// Always [`IpcError::TlsUnavailable`] outside this crate's unit tests.
     /// Returns [`IpcError::InvalidState`] if the session is not in `Idle` state.
     pub fn start_handshake(&mut self) -> Result<Vec<u8>, IpcError> {
+        if cfg!(not(test)) {
+            return Err(IpcError::TlsUnavailable);
+        }
         if self.state != TlsState::Idle {
             return Err(IpcError::InvalidState);
         }
@@ -201,8 +214,12 @@ impl TlsSession {
     ///
     /// # Errors
     ///
+    /// Always [`IpcError::TlsUnavailable`] outside this crate's unit tests.
     /// Returns [`IpcError::InvalidState`] if called in an unexpected state.
     pub fn process_handshake(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, IpcError> {
+        if cfg!(not(test)) {
+            return Err(IpcError::TlsUnavailable);
+        }
         match self.state {
             TlsState::ClientHelloSent => {
                 // We received something (ServerHello equivalent).
@@ -234,9 +251,9 @@ impl TlsSession {
             }
             TlsState::Handshaking => {
                 // Received peer's Finished message.
+                // `peer_verified` stays false: nothing was checked.
                 let _ = data;
 
-                self.peer_verified = true;
                 self.state = TlsState::Established;
 
                 // Handshake complete -- no further message to send.
@@ -348,7 +365,10 @@ mod tests {
         assert!(response3.is_none());
         assert_eq!(*session.state(), TlsState::Established);
         assert!(session.is_established());
-        assert!(session.peer_verified());
+        assert!(
+            !session.peer_verified(),
+            "unchecked messages must not verify a peer"
+        );
     }
 
     #[test]

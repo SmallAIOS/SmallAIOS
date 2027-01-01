@@ -15,12 +15,27 @@ A minimal, secure, Rust-based OS kernel purpose-built for AI inference workloads
 Key Features
 ------------
 
-- **Unikernel architecture** — single address space, ~46 syscalls (vs Linux ~450)
-- **Clean-room ONNX runtime** — ``#![no_std]`` Rust, 7 operators, CPU + CUDA providers
-- **Post-quantum cryptography** — ML-KEM-768, ML-DSA-65, hybrid signatures
-- **Multi-architecture** — x86-64, AArch64, RISC-V 64, NVIDIA Tegra
-- **Safety-critical** — DO-178C DAL A compliance target, TLA+/SPIN/Kani verification
-- **Tiny footprint** — <8 MB kernel, <600 KB Docker image, <50ms container boot
+- **Unikernel design** — single address space and a small syscall table with
+  |count-syscalls| numbers (library; no kernel runs tasks yet)
+- **Clean-room ONNX runtime** — written in Rust, |count-onnx-operators| operators, runs on the
+  CPU, and on NVIDIA GPUs through CUDA
+- **Post-quantum cryptography** (library) — ML-KEM-768 and ML-DSA-65; they
+  pass the official NIST vectors, are not FIPS validated and are below CNSA 2.0
+- **Multi-architecture** — container for x86-64 and AArch64; kernels boot on
+  AArch64 (QEMU, Jetson Orin NX) and RISC-V (QEMU); the x86-64 kernel only builds
+- **Safety-critical** — DO-178C DAL A is the target, not reached; TLA+, SPIN and
+  Kani models of some parts
+- **Small** — container image below 1 MB; goal: start in less than 50 ms (not
+  measured)
+
+.. warning::
+
+   SmallAIOS is a prototype. The container serves plain HTTP without TLS or
+   login; put a proxy that ends TLS and checks clients in front of it. QUIC and
+   HTTP/3 have no cryptography and refuse to connect.
+
+.. |count-syscalls| replace:: 73
+.. |count-onnx-operators| replace:: 136
 
 Quick Links
 -----------
@@ -70,3 +85,4 @@ Quick Links
    :hidden:
 
    changelog
+   releases/v0.3.0

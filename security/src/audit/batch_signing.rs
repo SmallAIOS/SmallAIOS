@@ -1,11 +1,13 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! ML-DSA-65 batch signing for sealed audit batches.
+//! Queue and container for signatures over sealed audit batches.
 //!
-//! After a batch is sealed by the integrity chain, it can be signed
-//! with ML-DSA-65 for non-repudiation (NIST AU-10). Signing is
-//! designed to be non-blocking to the inference path.
+//! No signer is connected and nothing checks a signature, so a batch is
+//! never marked as signed: [`SignedAuditBatch::set_signature`] returns
+//! [`BatchSigningError::SigningUnsupported`] and the batch stays in the
+//! queue. Non-repudiation (NIST AU-10) is not provided. The tests of this
+//! crate use a stand-in that takes any bytes of the right length.
 
 use super::integrity::AuditBatch;
 use crate::crypto::sha3::{Sha3_256, SHA3_256_DIGEST_LEN};
@@ -13,7 +15,7 @@ use crate::crypto::sha3::{Sha3_256, SHA3_256_DIGEST_LEN};
 /// ML-DSA-65 signature size in bytes.
 pub const ML_DSA_65_SIG_SIZE: usize = 3309;
 
-/// A signed audit batch wrapping a sealed batch with an ML-DSA-65 signature.
+/// A sealed batch with room for an ML-DSA-65 signature.
 #[derive(Debug, Clone)]
 pub struct SignedAuditBatch {
     /// The sealed batch (hash-chained).
@@ -21,7 +23,7 @@ pub struct SignedAuditBatch {
     /// ML-DSA-65 signature over the batch hash.
     pub signature: [u8; ML_DSA_65_SIG_SIZE],
     /// Whether the signature has been populated.
-    pub is_signed: bool,
+    pub(crate) is_signed: bool,
     /// Signer key identifier (fingerprint of signing public key).
     pub signer_key_id: [u8; 16],
 }
@@ -35,6 +37,12 @@ impl SignedAuditBatch {
             is_signed: false,
             signer_key_id: [0u8; 16],
         }
+    }
+
+    /// Whether the batch carries a signature. Always `false` in a product
+    /// build.
+    pub fn is_signed(&self) -> bool {
+        self.is_signed
     }
 
     /// The data to be signed: SHA-3-256(batch_hash || sequence_be).
@@ -54,33 +62,22 @@ impl SignedAuditBatch {
     }
 
     /// Apply a signature to this batch.
-    pub fn set_signature(&mut self, sig: &[u8], key_id: [u8; 16]) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// `SigningUnsupported` in every product build, because nobody checks
+    /// that the bytes are a signature. `InvalidSignatureSize` in tests.
+    pub fn set_signature(&mut self, sig: &[u8], key_id: [u8; 16]) -> Result<(), BatchSigningError> {
+        if !cfg!(test) {
+            return Err(BatchSigningError::SigningUnsupported);
+        }
         if sig.len() != ML_DSA_65_SIG_SIZE {
-            return false;
+            return Err(BatchSigningError::InvalidSignatureSize);
         }
         self.signature[..].copy_from_slice(sig);
         self.signer_key_id = key_id;
         self.is_signed = true;
-        true
-    }
-
-    /// Verify that the signing input matches the batch content.
-    ///
-    /// This does NOT verify the cryptographic signature (ML-DSA-65
-    /// verification is in the crypto module). It verifies that the
-    /// signing input is correctly derived from the batch.
-    pub fn verify_signing_input(&self) -> bool {
-        let expected = self.signing_input();
-        // Re-derive and compare
-        let mut hasher = Sha3_256::new();
-        hasher
-            .update(&self.batch.batch_hash)
-            .expect("update cannot fail");
-        hasher
-            .update(&self.batch.sequence.to_be_bytes())
-            .expect("update cannot fail");
-        let digest = hasher.finalize().expect("finalize cannot fail");
-        *digest.as_bytes() == expected
+        Ok(())
     }
 }
 
@@ -128,8 +125,8 @@ impl BatchSigningQueue {
 
     /// Sign the next pending batch with the provided signature.
     ///
-    /// In production, the signing key would be passed here. For now,
-    /// the caller provides the pre-computed signature.
+    /// The caller provides the signature. When it is refused, the batch
+    /// stays pending; see [`SignedAuditBatch::set_signature`].
     pub fn sign_next(
         &mut self,
         sig: &[u8],
@@ -138,9 +135,9 @@ impl BatchSigningQueue {
         for slot in self.pending.iter_mut() {
             if let Some(ref mut signed_batch) = slot {
                 if !signed_batch.is_signed {
-                    if !signed_batch.set_signature(sig, key_id) {
+                    if let Err(error) = signed_batch.set_signature(sig, key_id) {
                         self.total_failures += 1;
-                        return Err(BatchSigningError::InvalidSignatureSize);
+                        return Err(error);
                     }
                     let result = signed_batch.clone();
                     *slot = None;
@@ -184,6 +181,8 @@ pub enum BatchSigningError {
     NoPending,
     /// Signature size does not match ML-DSA-65.
     InvalidSignatureSize,
+    /// This build has no signer and cannot check a signature.
+    SigningUnsupported,
 }
 
 #[cfg(test)]
@@ -248,7 +247,7 @@ mod tests {
         let mut signed = SignedAuditBatch::new(batch);
         let sig = [0x42u8; ML_DSA_65_SIG_SIZE];
         let key_id = [0xABu8; 16];
-        assert!(signed.set_signature(&sig, key_id));
+        assert_eq!(signed.set_signature(&sig, key_id), Ok(()));
         assert!(signed.is_signed);
         assert_eq!(signed.signer_key_id, key_id);
         assert_eq!(signed.signature[0], 0x42);
@@ -259,15 +258,11 @@ mod tests {
         let batch = make_sealed_batch(0);
         let mut signed = SignedAuditBatch::new(batch);
         let sig = [0x42u8; 100];
-        assert!(!signed.set_signature(&sig, [0u8; 16]));
+        assert_eq!(
+            signed.set_signature(&sig, [0u8; 16]),
+            Err(BatchSigningError::InvalidSignatureSize)
+        );
         assert!(!signed.is_signed);
-    }
-
-    #[test]
-    fn verify_signing_input() {
-        let batch = make_sealed_batch(0);
-        let signed = SignedAuditBatch::new(batch);
-        assert!(signed.verify_signing_input());
     }
 
     #[test]

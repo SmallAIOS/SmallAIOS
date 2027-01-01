@@ -1,0 +1,11 @@
+immudb release: v1.11.0
+upstream commit: f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc
+image digest: sha256:460cb34bb0a690ee743336a174c59f2f24edf79dd00c26d936717495db32d1cf
+transport: OpenSSL TLS 1.3 oracle (verified CA + hostname, ALPN h2); SmallAIOS Rust HTTP/2 + protobuf
+database: defaultdb
+state-signing key SHA-256 (uncompressed SEC1): aab0b0e203c967fe5f821c2e07207416159eacd8703d44cf666543800b42be4d
+fixture format: 3 exact emitted VerifiableSetRequest bodies and 6 unmodified live protobuf response bodies, without gRPC prefix
+request cases: absent metadata; explicit empty metadata; non_indexable=true
+request proveSinceTx: 0, 1, 2 respectively
+non_indexable case is codec-only: transaction verification deliberately returns UnsupportedMetadata
+no Login requests, tokens, headers, or private keys are recorded

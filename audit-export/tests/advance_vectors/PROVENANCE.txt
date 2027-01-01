@@ -1,0 +1,11 @@
+immudb release: v1.11.0
+upstream commit: f07d3ac01c068e3d6e760afaaf1f1db20b36d0bc
+image digest: sha256:460cb34bb0a690ee743336a174c59f2f24edf79dd00c26d936717495db32d1cf
+transport: OpenSSL TLS 1.3 oracle (verified CA + hostname, ALPN h2); SmallAIOS Rust HTTP/2 + protobuf
+database: defaultdb
+state-signing key SHA-256 (uncompressed SEC1): aab0b0e203c967fe5f821c2e07207416159eacd8703d44cf666543800b42be4d
+dataset source: test/data_long_linear_proof at pinned upstream commit, downloaded into temporary storage only
+fixture format: 47 unmodified live protobuf response bodies without gRPC prefix (1 CurrentState, 30 self-proven VerifiableTxById anchors, 16 proof-pair responses)
+anchor authenticity: every recomputed transaction ALH verified against its live response ECDSA signature and pinned signing key; tx30 also matched signed CurrentState
+all historical captures are read-only database RPCs; no upstream Go or historical database bytes are vendored
+proof pair coverage: source below target binary-link ID, source at/above target binary-link ID, long linear tails, identity proofs

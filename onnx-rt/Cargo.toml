@@ -11,11 +11,21 @@ publish = false
 default = ["cpu"]
 cpu = []
 std = []
-cuda = ["smallaios-arch-nvidia", "gpu"]
+# Safetensors models and the CPU decoder session, from bytes in memory. No
+# operating system needed.
+decoder = []
+# The same from files, memory-mapped.
+safetensors = ["std", "decoder", "dep:memmap2"]
+cuda = ["std", "smallaios-arch-nvidia", "gpu"]
+# Per-op timing instrumentation for the hybrid GPU executor.
+# When enabled, records per-op wall-clock time and host↔device byte
+# counts into a ring buffer on `CudaRuntime`, dumped to stderr at
+# session drop. Off by default — production builds pay zero overhead.
+gpu-profile = ["cuda"]
 tegra = ["cuda", "smallaios-arch-nvidia/tegra"]
 rocm = ["gpu"]
 level-zero = ["gpu"]
-metal = ["gpu"]
+metal = ["smallaios-arch-apple", "gpu"]
 gpu = ["dep:smallaios-compute"]
 formal-gate = ["dep:smallaios-security", "smallaios-security/formal-gate"]
 verified-boot = ["dep:smallaios-security", "smallaios-security/verified-boot"]
@@ -25,4 +35,6 @@ smallaios-kernel = { path = "../kernel" }
 smallaios-sched-types = { path = "../sched-types" }
 smallaios-compute = { path = "../compute", optional = true }
 smallaios-arch-nvidia = { path = "../arch/nvidia", optional = true }
+smallaios-arch-apple = { path = "../arch/apple", optional = true }
 smallaios-security = { path = "../security", optional = true }
+memmap2 = { version = "0.9", optional = true }

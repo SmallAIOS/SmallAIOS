@@ -9,7 +9,29 @@ publish = false
 
 [features]
 default = []
+# `fs-flash`: opt-in on-disk `/flash/` mount via the `smallaios-fs`
+# littlefs runtime. Pulls in `smallaios-fs` with its `fs-flash` feature.
+# Default off to keep the in-memory VFS path the only code surface that
+# ships in builds without raw-flash hardware.
+fs-flash = ["dep:smallaios-fs", "smallaios-fs/fs-flash"]
+# `fs-flash-mock`: enable the in-memory `MockFlashDevice` in
+# `smallaios-fs` so the mount conformance tests in `posix` and `fs`
+# can exercise `/flash/` without real hardware.
+fs-flash-mock = ["dep:smallaios-fs", "smallaios-fs/fs-flash-mock"]
+# `fs-on-disk-mounts`: opt-in `/models/` (squashfs) and `/data/` (F2FS)
+# mounts. Mirrors the same-named feature on `smallaios-fs` and pulls
+# in the GPT, A/B boot config, and integrity layers. Default off so
+# bare-metal targets that don't have block-device storage stay
+# byte-identical with the in-memory VFS path.
+fs-on-disk-mounts = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts"]
 
 [dependencies]
 smallaios-kernel = { path = "../kernel" }
-smallaios-net = { path = "../net" }
+# NOTE: no net dependency yet — socket data paths are ENOSYS stubs until
+# the network stack is wired up; re-add `smallaios-net` (the sanctioned
+# posix → net Layer-1 cross-edge) when the socket layer consumes it.
+# Layer-1 peer dep: opt-in `/flash/` mount routes through the littlefs
+# runtime in `smallaios-fs`. Default off, gated by the `fs-flash`
+# feature so the in-memory VFS path stays byte-identical when raw flash
+# hardware isn't present.
+smallaios-fs = { path = "../fs", optional = true }

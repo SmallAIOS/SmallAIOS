@@ -3,57 +3,65 @@ System and Communications Protection (SC)
 
 .. nist_control:: SC-8
    :title: Transmission Confidentiality and Integrity
-   :status: implemented
-   :implements: net/src/tls.rs, net/src/quic/, security/src/crypto/
+   :status: partial
+   :implements: tls-client/, container/src/server.rs
 
-   All network communication uses TLS 1.3 with post-quantum hybrid key
-   exchange. QUIC provides authenticated encryption (AES-256-GCM) for all
-   data in transit. No unencrypted transport protocols are available.
+   The optional audit export (container feature ``audit-export``) uses TLS 1.3
+   over TCP. All inbound traffic to the container is plain HTTP. The QUIC code in
+   ``net/src/quic/`` has no cryptography and refuses every connection.
 
 .. nist_control:: SC-12
    :title: Cryptographic Key Establishment and Management
-   :status: implemented
-   :implements: security/src/crypto/key_manager.rs, security/src/crypto/ml_kem.rs
+   :status: partial
+   :implements: tls-client/src/handshake/key_schedule.rs, security/src/crypto/key_manager.rs
 
-   Key establishment uses ML-KEM-768 (FIPS 203) for post-quantum key
-   encapsulation combined with X25519 for hybrid security. Keys are managed
-   through a dedicated key manager with secure zeroization on drop.
+   The TLS client agrees on keys with X25519, or with X25519 and ML-KEM-768 when
+   ``require_pqc`` is set, and derives session keys with HKDF. The key manager
+   (rotation, zeroization) is library only.
 
 .. nist_control:: SC-13
    :title: Cryptographic Protection
-   :status: implemented
+   :status: partial
    :implements: security/src/crypto/
 
-   Full post-quantum cryptographic stack:
+   Implemented primitives:
 
-   - **Hash**: SHA-3 (FIPS 202)
-   - **AEAD**: AES-256-GCM
+   - **Hash**: SHA-2, SHA-3 (FIPS 202)
+   - **AEAD**: AES-256-GCM, ChaCha20-Poly1305
    - **KEM**: ML-KEM-768 (FIPS 203)
-   - **Signatures**: ML-DSA-65 (FIPS 204) + Ed25519 hybrid
+   - **Signatures**: ML-DSA-65 (FIPS 204), Ed25519, and a hybrid of both;
+     ECDSA-P256 and RSA-PSS (verify only)
    - **Key exchange**: X25519
-   - **CSPRNG**: ChaCha20-based, seeded from hardware RNG
+   - **CSPRNG**: SHAKE256-based, not a NIST design. Containers seed it from the
+     operating system; no kernel seeds it
+
+   The primitives replay official vectors in CI; ``docs/crypto-validation.md``
+   lists them and the gaps. ML-KEM-768 and ML-DSA-65 are below CNSA 2.0; the
+   change ``pqc-cnsa2-migration-v1`` plans larger parameter sets. Nothing is FIPS
+   validated.
 
 .. nist_control:: SC-23
    :title: Session Authenticity
-   :status: implemented
-   :implements: net/src/quic/protection.rs, net/src/tls.rs
+   :status: partial
+   :implements: tls-client/
 
-   QUIC connection IDs and TLS 1.3 session tickets provide session
-   authenticity. Connection migration preserves session state with
-   cryptographic binding.
+   Only the outbound audit export has authenticated sessions (server certificate
+   and pinned trust anchor). Inbound sessions are plain HTTP without login. The
+   QUIC code refuses to connect.
 
 .. nist_control:: SC-28
    :title: Protection of Information at Rest
-   :status: partial
+   :status: planned
    :implements: security/src/crypto/aes_gcm.rs
 
-   AES-256-GCM encryption is available for data at rest. Full disk/partition
-   encryption is not yet implemented (bare-metal target has no filesystem).
+   AES-256-GCM is available in the library. No program encrypts models,
+   configuration or logs at rest.
 
 .. nist_control:: SC-39
    :title: Process Isolation
-   :status: implemented
+   :status: partial
    :implements: kernel/src/mem/, arch/*/src/paging.rs
 
-   Single address space unikernel with hardware page table isolation.
-   Capability-gated memory regions prevent unauthorized cross-process access.
+   In the container, isolation from other processes comes from the host. The
+   kernels are single address space unikernels: they do not load their own page
+   tables at boot, and there is no isolation inside the kernel.

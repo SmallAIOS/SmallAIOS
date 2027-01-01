@@ -10,6 +10,7 @@
 use super::packet::{decode_var_int, encode_var_int};
 use crate::NetError;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// QUIC frame type identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,12 +160,25 @@ pub struct AckFrame {
 }
 
 /// CRYPTO frame data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CryptoFrame {
     /// Byte offset in the crypto stream.
     pub offset: u64,
     /// Crypto data.
     pub data: Vec<u8>,
+}
+
+/// Leaves out the handshake bytes, which can be a session ticket.
+impl fmt::Debug for CryptoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CryptoFrame")
+            .field("offset", &self.offset)
+            .field(
+                "data",
+                &format_args!("<redacted, {} bytes>", self.data.len()),
+            )
+            .finish()
+    }
 }
 
 /// STREAM frame data.
@@ -192,7 +206,7 @@ pub struct ConnectionCloseFrame {
 }
 
 /// NEW_CONNECTION_ID frame data.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewConnectionIdFrame {
     /// Sequence number for this CID.
     pub sequence: u64,
@@ -202,6 +216,18 @@ pub struct NewConnectionIdFrame {
     pub connection_id: Vec<u8>,
     /// Stateless reset token (16 bytes).
     pub stateless_reset_token: [u8; 16],
+}
+
+/// Leaves out the reset token: whoever has it can end the connection.
+impl fmt::Debug for NewConnectionIdFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewConnectionIdFrame")
+            .field("sequence", &self.sequence)
+            .field("retire_prior_to", &self.retire_prior_to)
+            .field("connection_id", &self.connection_id)
+            .field("stateless_reset_token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl QuicFrame {
@@ -951,5 +977,29 @@ mod tests {
         } else {
             panic!("Expected Stream frame");
         }
+    }
+
+    #[test]
+    fn debug_output_hides_reset_token() {
+        let frame = NewConnectionIdFrame {
+            sequence: 1,
+            retire_prior_to: 0,
+            connection_id: vec![1, 2],
+            stateless_reset_token: [199u8; 16],
+        };
+        let text = alloc::format!("{frame:?}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
+    }
+
+    #[test]
+    fn debug_output_hides_handshake_bytes() {
+        let frame = CryptoFrame {
+            offset: 1,
+            data: vec![199u8; 5],
+        };
+        let text = alloc::format!("{frame:?}");
+        assert!(text.contains("<redacted, 5 bytes>"), "{text}");
+        assert!(!text.contains("199"), "{text}");
     }
 }

@@ -1,0 +1,98 @@
+{
+ "source": {
+  "repository": "ibm-granite/granite-4.0-350m",
+  "revision": "bd8a1497065c0d6ba1ef19af6b0d2b14bacf71c2",
+  "licence": "Apache-2.0",
+  "torch_version": "2.16.0",
+  "transformers_version": "5.27.1",
+  "tokenizers_version": "0.23.3"
+ },
+ "activation_dtype": "float32",
+ "conversation": "user_only",
+ "prompt_ids": [
+  100264,
+  9125,
+  100265,
+  2675,
+  527,
+  264,
+  11190,
+  18328,
+  13,
+  5321,
+  6106,
+  14847,
+  527,
+  6721,
+  11,
+  13687,
+  11,
+  323,
+  6220,
+  13,
+  100257,
+  198,
+  100264,
+  882,
+  100265,
+  3923,
+  374,
+  279,
+  6864,
+  315,
+  9822,
+  30,
+  100257,
+  198,
+  100264,
+  78191,
+  100265
+ ],
+ "next_token_top_logits": [
+  {
+   "id": 791,
+   "logit": 41.026466369628906
+  },
+  {
+   "id": 60704,
+   "logit": 34.04960250854492
+  },
+  {
+   "id": 50100,
+   "logit": 29.68636703491211
+  },
+  {
+   "id": 2170,
+   "logit": 27.993194580078125
+  },
+  {
+   "id": 40,
+   "logit": 27.281063079833984
+  },
+  {
+   "id": 16533,
+   "logit": 26.681228637695312
+  },
+  {
+   "id": 6219,
+   "logit": 26.04188346862793
+  },
+  {
+   "id": 8921,
+   "logit": 25.75090980529785
+  }
+ ],
+ "logit_tolerance": 0.05,
+ "max_new_tokens": 24,
+ "generated_ids": [
+  791,
+  6864,
+  315,
+  9822,
+  374,
+  12366,
+  13,
+  100257
+ ],
+ "generated_text": "The capital of France is Paris."
+}

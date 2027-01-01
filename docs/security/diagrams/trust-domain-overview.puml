@@ -1,49 +1,55 @@
 @startuml SmallAIOS Trust Domain Overview
 ' SmallAIOS Trust Domain Architecture
 ' SPDX-License-Identifier: Apache-2.0
+'
+' State of the develop branch. The rules between the domains are a table in
+' security/src/boundary/. No program enforces that table yet:
+' the default container does not call the capability system, and no bare-metal
+' kernel starts networking, IPC, tasks or the security subsystem.
 
 skinparam componentStyle rectangle
 skinparam backgroundColor white
 
-title SmallAIOS Trust Domain Overview
+title SmallAIOS Trust Domain Overview\ntarget design, coloured by what runs today
 
-frame "SmallAIOS Kernel (Single Address Space)" as kernel {
-    component "Capability System\n(AC-3, AC-6)" as caps #LightGreen
-    component "Scheduler\n(SYSTEM > IPC > INFERENCE)" as sched #LightBlue
-    component "Memory Management\n(Buddy + Slab + Tensor)" as mem #LightBlue
+frame "SmallAIOS (Single Address Space)" as kernel {
+    component "HTTP/1.1 server\n(container, no TLS, no login)" as http #MistyRose
+    component "Capability System\n(AC-3, AC-6)\nchecked in kernel syscalls only" as caps #LightYellow
+    component "Scheduler\n(SYSTEM > IPC > INFERENCE)" as sched #LightYellow
+    component "Memory Management\nheap runs in the AArch64 kernel;\ntensor pool: library only" as mem #LightGreen
 
     frame "ONNX Runtime" as onnx {
-        component "Model Parser\n(Protobuf)" as parser
-        component "Operators\n(CPU/GPU)" as ops
+        component "Model Loader\n(ONNX, safetensors)\nno signature check" as parser #LightGreen
+        component "Operators\n(CPU/GPU)" as ops #LightGreen
     }
 
     frame "Security Subsystem" as sec {
-        component "Audit Logging\n(AU-2, AU-9)" as audit #LightGreen
-        component "Crypto Module\n(SC-12, SC-13)" as crypto #LightGreen
-        component "Monitoring\n(SI-4)" as mon #LightGreen
-        component "Incident Response\n(IR-4)" as ir #LightGreen
+        component "Audit Logging (AU-2, AU-9)\nworks in crate mgmt\n(feature audit-export);\nthis module: library only" as audit #LightYellow
+        component "Crypto Module (SC-13)\nonly with feature audit-export;\nkey manager (SC-12):\nlibrary only" as crypto #LightGreen
+        component "Monitoring\n(SI-4)" as mon #LightYellow
+        component "Incident Response\n(IR-4)" as ir #LightYellow
     }
 
     frame "IPC Router" as ipc {
-        component "Zenoh Pub/Sub" as zenoh
+        component "Zenoh-style Pub/Sub" as zenoh #LightYellow
     }
 }
 
-frame "Network Boundary\n(Mutual TLS 1.3)" as netbound #LightYellow {
-    component "TLS Termination\n(PQ Hybrid)" as tls
-    component "Stateful Firewall" as fw
+frame "Network Boundary\n(planned: mutual TLS 1.3)" as netbound #WhiteSmoke {
+    component "TLS Termination\n(planned)" as tls #White
+    component "Stateless Packet Filter\n(library only)" as fw #LightYellow
 }
 
-frame "K8s Boundary\n(Mutual TLS)" as k8sbound #LightYellow {
-    component "Virtual Kubelet API" as vk
+frame "K8s Boundary\n(planned: mutual TLS)" as k8sbound #WhiteSmoke {
+    component "Virtual Kubelet API\n(planned)" as vk #White
 }
 
-frame "Bus Boundary\n(Frame Integrity)" as busbound #LightYellow {
-    component "CAN / ARINC / 1553\nSpaceWire / CCSDS" as bus
+frame "Bus Boundary\n(Frame Integrity)" as busbound #WhiteSmoke {
+    component "CAN / ARINC / 1553\nSpaceWire / CCSDS" as bus #LightYellow
 }
 
-frame "GPU Boundary\n(DMA Permissions)" as gpubound #LightYellow {
-    component "PCIe BAR\nDMA Engine" as gpu
+frame "GPU Boundary\n(no IOMMU isolation yet)" as gpubound #MistyRose {
+    component "CUDA driver of the host\n(PCIe card or Jetson, on chip)" as gpu #LightGreen
 }
 
 cloud "External Clients" as clients
@@ -51,24 +57,40 @@ cloud "K8s Control Plane" as k8s
 cloud "Physical Bus" as physbus
 cloud "NVIDIA GPU" as nvgpu
 
-' Trust boundary crossings
-clients --> tls : "Inference\nrequests"
-tls --> caps : "Capability-gated"
-k8s --> vk : "Pod management"
-vk --> caps : "Capability-gated"
-physbus --> bus : "Sensor data"
-bus --> caps : "Capability-gated"
-ops --> gpu : "Tensor DMA"
+' Runs today
+clients -[#red,bold]-> http : "plain HTTP"
+k8s -[#red,bold]-> http : "plain HTTP\nprobes, metrics"
+http --> parser
+http --> ops
+ops --> gpu : "tensors"
 gpu --> nvgpu : "DMA transfer"
 
-' Information flow enforcement
-audit --> zenoh : "smallaios/v1/audit"
-mon --> zenoh : "smallaios/v1/metrics"
-ir --> zenoh : "smallaios/v1/incidents"
+' Planned trust boundary crossings
+clients .[#gray].> tls : "planned"
+tls .[#gray].> caps : "Capability-gated"
+k8s .[#gray].> vk : "planned"
+vk .[#gray].> caps : "Capability-gated"
+physbus .[#gray].> bus : "Sensor data"
+bus .[#gray].> caps : "Capability-gated"
 
-' Denied flows (red dashed)
-onnx -[#red,dashed]-> netbound : "DENIED\n(AC-4)"
-ipc -[#red,dashed]-> gpubound : "DENIED\n(AC-4)"
-busbound -[#red,dashed]-> onnx : "DENIED\n(AC-4)"
+' Planned event publishing (message formats exist, nothing publishes them)
+audit .[#gray].> zenoh : "smallaios/v1/audit"
+mon .[#gray].> zenoh : "smallaios/v1/metrics"
+ir .[#gray].> zenoh : "smallaios/v1/incidents"
+
+' Denied flows: rules in security/src/boundary/, not hardware separation
+onnx -[#red,dashed]-> netbound : "forbidden by design (AC-4),\nNOT enforced"
+ipc -[#red,dashed]-> gpubound : "forbidden by design (AC-4),\nNOT enforced"
+busbound -[#red,dashed]-> onnx : "forbidden by design (AC-4),\nNOT enforced"
+
+legend right
+  |= Mark |= Meaning |
+  | <#LightGreen> green | works: runs in a container build or in a kernel |
+  | <#LightYellow> yellow | library only: code and unit tests, no program starts it |
+  | <#MistyRose> red box | runs today without protection |
+  | <#White> white | planned |
+  | gray, dashed | planned flow |
+  | red, dashed | flow the design forbids, not enforced today |
+endlegend
 
 @enduml

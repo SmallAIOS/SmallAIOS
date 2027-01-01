@@ -1,7 +1,11 @@
 # kernel-core Specification
 
 ## Purpose
-TBD - created by archiving change smallaios-kernel-v1. Update Purpose after archive.
+Defines the kernel basics: page, slab and tensor memory, the cooperative
+scheduler, the watchdog, operator time budgets, system calls, interrupts and
+the boot sequence. The allocators are in use, while the scheduler queues, work
+stealing and watchdog exist as tested code that the boot path does not start.
+
 ## Requirements
 ### Requirement: Buddy Allocator
 The kernel SHALL implement a buddy allocator for physical page-granularity memory allocation supporting 4 KiB, 2 MiB, and 1 GiB page sizes.

@@ -32,14 +32,17 @@ fn session_default_config() {
 
 #[test]
 fn session_custom_config() {
+    // Override only the fields this test exercises; remaining fields stay at
+    // their defaults via struct update syntax. Keeps the test resilient to
+    // future SessionConfig field additions.
     let config = SessionConfig {
         optimization_level: OptimizationLevel::Extended,
         enable_profiling: true,
         max_batch_size: 16,
         thread_count: 4,
-        parallel: smallaios_onnx_rt::parallel::ParallelConfig::default(),
+        ..SessionConfig::default()
     };
-    let session = Session::new(config);
+    let session = Session::new(config).unwrap();
     assert!(!session.is_initialized());
     assert!(session.input_names().is_empty());
     assert!(session.output_names().is_empty());
@@ -48,9 +51,9 @@ fn session_custom_config() {
 
 #[test]
 fn session_ids_are_unique_and_monotonic() {
-    let s1 = Session::new(SessionConfig::default());
-    let s2 = Session::new(SessionConfig::default());
-    let s3 = Session::new(SessionConfig::default());
+    let s1 = Session::new(SessionConfig::default()).unwrap();
+    let s2 = Session::new(SessionConfig::default()).unwrap();
+    let s3 = Session::new(SessionConfig::default()).unwrap();
     assert_ne!(s1.id, s2.id);
     assert_ne!(s2.id, s3.id);
     assert!(s2.id.0 > s1.id.0);
@@ -65,8 +68,12 @@ fn session_no_optimization_config() {
         max_batch_size: 1,
         thread_count: 1,
         parallel: smallaios_onnx_rt::parallel::ParallelConfig::default(),
+        gpu_config: None,
+        gpu_residency: smallaios_onnx_rt::session::GpuResidency::default(),
+        cuda_graph: smallaios_onnx_rt::session::CudaGraphMode::default(),
+        stream_config: smallaios_onnx_rt::session::StreamConfig::default(),
     };
-    let session = Session::new(config);
+    let session = Session::new(config).unwrap();
     assert!(!session.is_initialized());
 }
 
@@ -269,7 +276,7 @@ fn load_model_valid_header_decodes_model() {
     ];
     let result = load_model(&data);
     assert!(result.is_ok(), "expected Ok, got {:?}", result);
-    let model = result.unwrap();
+    let model = result.unwrap().model;
     assert_eq!(model.ir_version, 7);
     assert_eq!(model.opset_import.len(), 1);
     assert_eq!(model.opset_import[0].version, 17);
@@ -306,7 +313,7 @@ fn validate_model_without_graph_fails() {
 
 #[test]
 fn session_run_without_init_fails() {
-    let session = Session::new(SessionConfig::default());
+    let session = Session::new(SessionConfig::default()).unwrap();
     let input = InferenceInput {
         name: String::from("x"),
         tensor: Tensor::new(
@@ -477,12 +484,19 @@ fn protobuf_tag_field_zero_rejected() {
 
 #[test]
 fn protobuf_tag_invalid_wire_type_rejected() {
-    // Wire types 3, 4, 6, 7 are not recognized.
-    for invalid_wt in [3u8, 4, 6, 7] {
-        let tag_byte = (1 << 3) | invalid_wt; // field 1, invalid wire type
+    // Wire types 3 and 4 (deprecated groups) are now recognized.
+    // Only 6 and 7 remain invalid.
+    for invalid_wt in [6u8, 7] {
+        let tag_byte = (1 << 3) | invalid_wt;
         let data = [tag_byte];
         let mut dec = ProtoDecoder::new(&data);
         assert_eq!(dec.read_tag().unwrap_err(), ProtoError::InvalidWireType);
+    }
+    for valid_wt in [3u8, 4] {
+        let tag_byte = (1 << 3) | valid_wt;
+        let data = [tag_byte];
+        let mut dec = ProtoDecoder::new(&data);
+        assert!(dec.read_tag().is_ok());
     }
 }
 
@@ -491,9 +505,9 @@ fn protobuf_wire_type_from_u8_valid_and_invalid() {
     assert_eq!(WireType::from_u8(0), Some(WireType::Varint));
     assert_eq!(WireType::from_u8(1), Some(WireType::Fixed64));
     assert_eq!(WireType::from_u8(2), Some(WireType::LengthDelimited));
+    assert_eq!(WireType::from_u8(3), Some(WireType::StartGroup));
+    assert_eq!(WireType::from_u8(4), Some(WireType::EndGroup));
     assert_eq!(WireType::from_u8(5), Some(WireType::Fixed32));
-    assert!(WireType::from_u8(3).is_none());
-    assert!(WireType::from_u8(4).is_none());
     assert!(WireType::from_u8(6).is_none());
     assert!(WireType::from_u8(7).is_none());
 }

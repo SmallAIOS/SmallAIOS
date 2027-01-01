@@ -21,6 +21,32 @@
 //! 2. **Sign**: Using secret_key + message, produce signature
 //! 3. **Verify**: Using public_key + message + signature, verify authenticity
 //!
+//! # Validation status
+//!
+//! All NIST ACVP and Wycheproof vectors for ML-DSA-65 pass, including those with
+//! malformed keys and signatures (`crypto/kat/ml_dsa.rs`). Left out are only
+//! three with a seed of a length that the interface does not take. This is not
+//! a CMVP or CAVP validation. The parameter set is below CNSA 2.0, which asks
+//! for ML-DSA-87.
+//!
+//! Not offered: HashML-DSA and the "external mu" interface. Their vectors run
+//! against the internal functions.
+//!
+//! Two deviations from FIPS 204: the caller provides the seed and the random
+//! bytes (§6 keeps such interfaces for tests), because this `no_std` crate has
+//! no random source of its own here; and secret intermediate values are never
+//! erased (§3.6.3 asks for it).
+//!
+//! Keys and signatures made before 2026-12-30 do not work any more: the code
+//! before that followed neither FIPS 204 nor an earlier Dilithium version.
+//!
+//! # Timing
+//!
+//! No value that depends on a secret is divided. The rest of the code has not
+//! been audited for constant time. `Poly::check_norm` stops at the first
+//! coefficient that is too large; that reveals only facts about a rejected
+//! attempt, as in the reference code.
+//!
 //! # Security
 //!
 //! ML-DSA-65 provides EUF-CMA (Existential Unforgeability under Chosen Message
@@ -34,7 +60,7 @@
 // Crypto code uses indexed loops for audit clarity and to match reference implementations.
 #![allow(clippy::needless_range_loop)]
 
-use super::sha3::{sha3_256, Sha3_256, Shake256};
+use super::sha3::{Shake128, Shake256};
 use core::fmt;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -90,8 +116,19 @@ const GAMMA1: i32 = ML_DSA_65_GAMMA1 as i32;
 const GAMMA2: i32 = ML_DSA_65_GAMMA2 as i32;
 const TAU: usize = ML_DSA_65_TAU;
 
+/// Length of the commitment hash `c~`: lambda / 4 = 48 bytes.
+const C_TILDE_LEN: usize = 48;
+
+/// Longest context string (FIPS 204 §5.2).
+pub const ML_DSA_MAX_CONTEXT_LEN: usize = 255;
+
 /// Maximum rejection sampling iterations for signing.
+///
+/// A limit has to be high enough that a correct signer reaches it with a
+/// probability of at most 2^-256. FIPS 204 (appendix C) says 814 rounds, the
+/// NIST list of potential corrections of 2026-07-31 says 821.
 const SIGN_MAX_ATTEMPTS: usize = 1000;
+const _: () = assert!(SIGN_MAX_ATTEMPTS >= 821);
 
 // ─── NTT zetas ──────────────────────────────────────────────────────────────
 
@@ -145,6 +182,10 @@ pub enum MlDsaError {
     RngFailure,
     /// Message too large.
     MessageTooLarge,
+    /// The context string is longer than 255 bytes.
+    ContextTooLong,
+    /// The secret key has a coefficient outside `[-eta, eta]`.
+    InvalidSecretKey,
 }
 
 impl fmt::Display for MlDsaError {
@@ -177,6 +218,8 @@ impl fmt::Display for MlDsaError {
             }
             Self::RngFailure => write!(f, "random number generation failure"),
             Self::MessageTooLarge => write!(f, "message too large for signing"),
+            Self::ContextTooLong => write!(f, "context string longer than 255 bytes"),
+            Self::InvalidSecretKey => write!(f, "secret key has a coefficient out of range"),
         }
     }
 }
@@ -246,7 +289,17 @@ impl Poly {
     }
 
     /// NTT inverse transform (8-level Gentleman-Sande).
+    ///
+    /// The input may be a sum of several products. In the transform up to N
+    /// coefficients are added up without a reduction, so they are reduced
+    /// first: `reduce32` gives at most 6,283,009, and N times that is below
+    /// 2^31. The sender of a signature chooses `z` and so has an influence on
+    /// these values.
     fn inv_ntt(&mut self) {
+        const REDUCED_MAX: i64 = 6_283_009;
+        const _: () = assert!(N as i64 * REDUCED_MAX <= i32::MAX as i64);
+        self.reduce();
+
         let mut k = 256usize;
         let mut len = 1;
         while len < 256 {
@@ -451,11 +504,24 @@ fn use_hint_coeff(a: i32, hint: u8) -> i32 {
 
 // ─── Sampling ───────────────────────────────────────────────────────────────
 
-/// Sample a polynomial uniformly from SHAKE128/256 output.
-fn sample_uniform(seed: &[u8; 32], nonce: u16) -> Poly {
-    let mut xof = Shake256::new();
+/// ExpandA (FIPS 204, algorithm 32): the matrix in the NTT domain.
+///
+/// It writes to the caller's array: returning the 30 KiB would need them twice
+/// on the stack.
+fn expand_a(rho: &[u8; 32], a_hat: &mut [[Poly; L]; K]) {
+    for (row, polys) in a_hat.iter_mut().enumerate() {
+        for (column, poly) in polys.iter_mut().enumerate() {
+            *poly = sample_uniform(rho, row as u8, column as u8);
+        }
+    }
+}
+
+/// Sample the matrix entry `A[row][column]` in the NTT domain:
+/// RejNTTPoly(rho || column || row) with SHAKE128 (FIPS 204, algorithm 30).
+fn sample_uniform(seed: &[u8; 32], row: u8, column: u8) -> Poly {
+    let mut xof = Shake128::new();
     xof.absorb(seed).expect("absorb");
-    xof.absorb(&nonce.to_le_bytes()).expect("absorb nonce");
+    xof.absorb(&[column, row]).expect("absorb indices");
 
     let mut p = Poly::zero();
     let mut buf = [0u8; 3];
@@ -543,7 +609,7 @@ fn sample_mask(seed: &[u8; 64], nonce: u16) -> Poly {
 }
 
 /// Sample challenge polynomial c with exactly tau coefficients in {-1, +1}.
-fn sample_challenge(seed: &[u8; 32]) -> Poly {
+fn sample_challenge(seed: &[u8; C_TILDE_LEN]) -> Poly {
     let mut xof = Shake256::new();
     xof.absorb(seed).expect("absorb");
 
@@ -686,32 +752,46 @@ fn decode_hint(bytes: &[u8]) -> Option<[Poly; K]> {
     Some(h)
 }
 
-// ─── SHA-3 helpers ──────────────────────────────────────────────────────────
-
-/// H(input) -> 32 bytes using SHA3-256.
-fn h_hash(input: &[u8]) -> [u8; 32] {
-    let digest = sha3_256(input);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_bytes());
+/// Encode w1 (4 bits per coefficient, 128 bytes per polynomial).
+fn encode_w1(p: &Poly) -> [u8; N / 2] {
+    let mut out = [0u8; N / 2];
+    for (byte, pair) in out.iter_mut().zip(p.coeffs.chunks_exact(2)) {
+        *byte = pair[0] as u8 | (pair[1] as u8) << 4;
+    }
     out
 }
 
-/// CRH(input) -> 64 bytes using SHAKE256.
-fn crh(input: &[u8]) -> [u8; 64] {
+// ─── Hash helpers ───────────────────────────────────────────────────────────
+
+/// H(parts[0] || parts[1] || ...) with SHAKE256 and `LEN` bytes of output.
+fn h<const LEN: usize>(parts: &[&[u8]]) -> [u8; LEN] {
     let mut xof = Shake256::new();
-    xof.absorb(input).expect("absorb");
-    let mut out = [0u8; 64];
+    for part in parts {
+        xof.absorb(part).expect("absorb");
+    }
+    let mut out = [0u8; LEN];
     xof.squeeze(&mut out).expect("squeeze");
     out
 }
 
-/// SHAKE256(input) -> 32 bytes.
-fn shake256_32(input: &[u8]) -> [u8; 32] {
+/// c~ = H(mu || w1Encode(w1))
+fn commitment_hash(mu: &[u8; 64], w1: &[Poly; K]) -> [u8; C_TILDE_LEN] {
     let mut xof = Shake256::new();
-    xof.absorb(input).expect("absorb");
-    let mut out = [0u8; 32];
+    xof.absorb(mu).expect("absorb mu");
+    for poly in w1 {
+        xof.absorb(&encode_w1(poly)).expect("absorb w1");
+    }
+    let mut out = [0u8; C_TILDE_LEN];
     xof.squeeze(&mut out).expect("squeeze");
     out
+}
+
+/// The bytes before the message in the pure variant: `0 || |ctx|`.
+fn pure_prefix(context: &[u8]) -> Result<[u8; 2], MlDsaError> {
+    if context.len() > ML_DSA_MAX_CONTEXT_LEN {
+        return Err(MlDsaError::ContextTooLong);
+    }
+    Ok([0, context.len() as u8])
 }
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -921,6 +1001,21 @@ fn decode_eta(bytes: &[u8]) -> Poly {
     p
 }
 
+/// Whether encoded eta values hold a nibble above `2 * eta`.
+///
+/// Every byte is read and nothing branches on its value. The answer is only
+/// about whether the key is well formed.
+fn eta_out_of_range(bytes: &[u8]) -> bool {
+    // For eta = 4 the valid nibbles are 0 to 8, so 7 more carries into bit 4.
+    const CARRY: u8 = 15 - 2 * ETA as u8;
+    let mut carries = 0u8;
+    for byte in bytes {
+        carries |= (byte & 0x0F) + CARRY;
+        carries |= (byte >> 4) + CARRY;
+    }
+    carries & 0x10 != 0
+}
+
 fn encode_t0(p: &Poly, out: &mut [u8]) {
     // t0 in [-(2^(d-1)-1), 2^(d-1)], d=13: 13 bits per coeff
     for i in (0..N).step_by(8) {
@@ -1049,11 +1144,8 @@ fn unpack_sk(
 ///
 /// Requires a 32-byte random seed from the CSPRNG.
 pub fn ml_dsa_65_keygen(seed: &[u8; 32]) -> Result<MlDsaKeyPair, MlDsaError> {
-    // Expand seed: (rho, rho', K) = H(seed)
-    let mut expanded = [0u8; 128];
-    let mut xof = Shake256::new();
-    xof.absorb(seed).expect("absorb");
-    xof.squeeze(&mut expanded).expect("squeeze");
+    // Expand seed: (rho, rho', K) = H(seed || k || l)
+    let expanded: [u8; 128] = h(&[seed, &[K as u8, L as u8]]);
 
     let mut rho = [0u8; 32];
     rho.copy_from_slice(&expanded[..32]);
@@ -1062,15 +1154,8 @@ pub fn ml_dsa_65_keygen(seed: &[u8; 32]) -> Result<MlDsaKeyPair, MlDsaError> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&expanded[96..128]);
 
-    // Generate matrix A from rho and convert to NTT domain
     let mut a_hat = [[Poly::zero(); L]; K];
-    for i in 0..K {
-        for j in 0..L {
-            // lgtm[rust/hard-coded-cryptographic-value] — FIPS 204 §6.1 ExpandA(ρ) on public seed
-            a_hat[i][j] = sample_uniform(&rho, (i * 256 + j) as u16);
-            a_hat[i][j].ntt();
-        }
-    }
+    expand_a(&rho, &mut a_hat);
 
     // Generate secret vectors s1, s2
     let mut s1 = [Poly::zero(); L];
@@ -1113,8 +1198,8 @@ pub fn ml_dsa_65_keygen(seed: &[u8; 32]) -> Result<MlDsaKeyPair, MlDsaError> {
     // Pack public key
     let pk_bytes = pack_pk(&rho, &t1);
 
-    // tr = CRH(pk)
-    let tr = crh(&pk_bytes);
+    // tr = H(pk)
+    let tr: [u8; 64] = h(&[&pk_bytes]);
 
     // Pack secret key
     let sk_bytes = pack_sk(&rho, &key, &tr, &s1, &s2, &t0);
@@ -1123,6 +1208,18 @@ pub fn ml_dsa_65_keygen(seed: &[u8; 32]) -> Result<MlDsaKeyPair, MlDsaError> {
         public_key: MlDsaPublicKey::from_bytes(pk_bytes),
         secret_key: MlDsaSecretKey::from_bytes(sk_bytes),
     })
+}
+
+/// mu = H(tr || M'), with M' in parts.
+fn message_representative(tr: &[u8; 64], message: &[&[u8]]) -> [u8; 64] {
+    let mut xof = Shake256::new();
+    xof.absorb(tr).expect("absorb tr");
+    for part in message {
+        xof.absorb(part).expect("absorb message");
+    }
+    let mut mu = [0u8; 64];
+    xof.squeeze(&mut mu).expect("squeeze");
+    mu
 }
 
 /// Compute NTT forward transforms for the secret key vectors and matrix A.
@@ -1151,13 +1248,7 @@ fn prepare_ntt_vectors(
     }
 
     let mut a_hat = [[Poly::zero(); L]; K];
-    for i in 0..K {
-        for j in 0..L {
-            // lgtm[rust/hard-coded-cryptographic-value] — FIPS 204 §6.2 ExpandA(ρ) on public seed
-            a_hat[i][j] = sample_uniform(rho, (i * 256 + j) as u16);
-            a_hat[i][j].ntt();
-        }
-    }
+    expand_a(rho, &mut a_hat);
 
     (s1_hat, s2_hat, t0_hat, a_hat)
 }
@@ -1169,7 +1260,7 @@ fn compute_challenge(
     a_hat: &[[Poly; L]; K],
     y: &[Poly; L],
     mu: &[u8; 64],
-) -> ([Poly; K], [u8; 32], Poly) {
+) -> ([Poly; K], [u8; C_TILDE_LEN], Poly) {
     // w = A * NTT(y)
     let mut y_hat = [Poly::zero(); L];
     for i in 0..L {
@@ -1193,22 +1284,7 @@ fn compute_challenge(
         w1[i] = w[i].high_bits();
     }
 
-    // c_tilde = H(mu || encode(w1))
-    let c_tilde = {
-        let mut xof = Shake256::new();
-        xof.absorb(mu).expect("absorb mu");
-        // Encode w1 (simplified: hash the coefficients directly)
-        for i in 0..K {
-            for j in 0..N {
-                let val = w1[i].coeffs[j] as u32;
-                xof.absorb(&val.to_le_bytes()).expect("absorb w1");
-            }
-        }
-        let mut out = [0u8; 32];
-        xof.squeeze(&mut out).expect("squeeze");
-        out
-    };
-
+    let c_tilde = commitment_hash(mu, &w1);
     let c_poly = sample_challenge(&c_tilde);
     let mut c_hat = c_poly;
     c_hat.ntt();
@@ -1292,13 +1368,13 @@ fn check_signature_norms(
 
 /// Pack the final ML-DSA signature from its components: c_tilde, z, and h.
 fn pack_ml_dsa_signature(
-    c_tilde: &[u8; 32],
+    c_tilde: &[u8; C_TILDE_LEN],
     z: &[Poly; L],
     h: &[Poly; K],
 ) -> [u8; ML_DSA_65_SIG_LEN] {
     let mut sig = [0u8; ML_DSA_65_SIG_LEN];
-    sig[..32].copy_from_slice(c_tilde);
-    let mut offset = 32;
+    sig[..C_TILDE_LEN].copy_from_slice(c_tilde);
+    let mut offset = C_TILDE_LEN;
     // z encoding: 20 bits per coeff, 640 bytes per poly, L polys
     for i in 0..L {
         let mut z_bytes = [0u8; 640];
@@ -1311,55 +1387,86 @@ fn pack_ml_dsa_signature(
     sig
 }
 
-/// Sign a message using ML-DSA-65.
+/// Sign a message with ML-DSA-65, pure variant (FIPS 204, algorithm 2).
 ///
-/// Uses hedged signing with the provided random seed for side-channel resistance.
+/// `context` separates uses of the same key; the verifier needs the same one.
+/// It has 0 to 255 bytes. `random_seed` comes from the CSPRNG (hedged
+/// signing); all zero bytes give the deterministic variant.
+///
+/// # Stack
+///
+/// Signing needs about 161 KB of stack in release builds
+/// (`scripts/crypto_stack_use.py`). The kernel stack has 64 KiB: do not call
+/// this on a kernel path.
+///
+/// # Errors
+///
+/// [`MlDsaError::ContextTooLong`], [`MlDsaError::InvalidSecretKey`] for a key
+/// with values out of range, and [`MlDsaError::SigningFailed`] if no round of
+/// rejection sampling succeeds.
 pub fn ml_dsa_65_sign(
     sk: &MlDsaSecretKey,
     message: &[u8],
+    context: &[u8],
     random_seed: &[u8; 32],
 ) -> Result<MlDsaSignature, MlDsaError> {
-    let (rho, key, tr, s1, s2, t0) = unpack_sk(sk.as_bytes());
+    let prefix = pure_prefix(context)?;
+    sign_internal(
+        sk,
+        &[&prefix, context, message],
+        random_seed,
+        SIGN_MAX_ATTEMPTS,
+    )
+}
+
+/// ML-DSA.Sign_internal (FIPS 204, algorithm 7).
+///
+/// `message` is the message with its prefix, in parts. Not public, because a
+/// signature without the prefix is not an ML-DSA signature.
+pub(super) fn sign_internal(
+    sk: &MlDsaSecretKey,
+    message: &[&[u8]],
+    random_seed: &[u8; 32],
+    max_attempts: usize,
+) -> Result<MlDsaSignature, MlDsaError> {
+    let mut tr = [0u8; 64];
+    tr.copy_from_slice(&sk.bytes[64..128]);
+    let mu = message_representative(&tr, message);
+    sign_mu(sk, &mu, random_seed, max_attempts)
+}
+
+/// The part of [`sign_internal`] after the message is hashed to `mu`. By
+/// itself it is there for the official vectors that state only `mu`.
+pub(super) fn sign_mu(
+    sk: &MlDsaSecretKey,
+    mu: &[u8; 64],
+    random_seed: &[u8; 32],
+    max_attempts: usize,
+) -> Result<MlDsaSignature, MlDsaError> {
+    let eta_encoded = &sk.bytes[128..128 + (L + K) * ETA_POLY_BYTES];
+    if eta_out_of_range(eta_encoded) {
+        return Err(MlDsaError::InvalidSecretKey);
+    }
+    let (rho, key, _tr, s1, s2, t0) = unpack_sk(sk.as_bytes());
 
     // NTT forward transforms for secret key vectors and matrix A
     let (s1_hat, s2_hat, t0_hat, a_hat) = prepare_ntt_vectors(&rho, &s1, &s2, &t0);
 
-    // mu = CRH(tr || msg)
-    let mut mu_input = [0u8; 64];
-    mu_input.copy_from_slice(&tr);
-    let mu = {
-        let mut xof = Shake256::new();
-        xof.absorb(&mu_input).expect("absorb tr");
-        xof.absorb(message).expect("absorb msg");
-        let mut out = [0u8; 64];
-        xof.squeeze(&mut out).expect("squeeze");
-        out
-    };
-
-    // rho'' = CRH(key || rnd || mu) for hedged signing
-    let rho_pp = {
-        let mut xof = Shake256::new();
-        xof.absorb(&key).expect("absorb key");
-        xof.absorb(random_seed).expect("absorb rnd");
-        xof.absorb(&mu).expect("absorb mu");
-        let mut out = [0u8; 64];
-        xof.squeeze(&mut out).expect("squeeze");
-        out
-    };
+    // rho'' = H(key || rnd || mu)
+    let rho_pp: [u8; 64] = h(&[&key, random_seed, mu]);
 
     // Rejection sampling loop
     let mut kappa: u16 = 0;
-    for _attempt in 0..SIGN_MAX_ATTEMPTS {
+    for _attempt in 0..max_attempts {
         // Sample y from rho''
         let mut y = [Poly::zero(); L];
         for i in 0..L {
-            // lgtm[rust/hard-coded-cryptographic-value] — FIPS 204 §6.2 ExpandMask(ρ'') deterministic sampling
             y[i] = sample_mask(&rho_pp, kappa + i as u16);
         }
         kappa += L as u16;
 
         // Compute w, challenge hash, and challenge polynomial
-        let (w, c_tilde, c_hat) = compute_challenge(&a_hat, &y, &mu);
+        let (w, c_tilde, c_hat) = compute_challenge(&a_hat, &y, mu);
 
         // Check all signature norms (z, low_bits, ct0)
         let (accepted, z, w_minus_cs2, ct0) =
@@ -1401,7 +1508,7 @@ fn reconstruct_and_check(
     z: &[Poly; L],
     t1: &[Poly; K],
     h: &[Poly; K],
-    c_tilde: &[u8; 32],
+    c_tilde: &[u8; C_TILDE_LEN],
     mu: &[u8; 64],
 ) -> bool {
     // c = SampleInBall(c_tilde)
@@ -1442,28 +1549,51 @@ fn reconstruct_and_check(
         w1_prime[i] = w_prime[i].use_hint(&h[i]);
     }
 
-    // c_tilde' = H(mu || encode(w1'))
-    let c_tilde_verify = {
-        let mut xof = Shake256::new();
-        xof.absorb(mu).expect("absorb mu");
-        for i in 0..K {
-            for j in 0..N {
-                let val = w1_prime[i].coeffs[j] as u32;
-                xof.absorb(&val.to_le_bytes()).expect("absorb w1");
-            }
-        }
-        let mut out = [0u8; 32];
-        xof.squeeze(&mut out).expect("squeeze");
-        out
-    };
-
-    *c_tilde == c_tilde_verify
+    *c_tilde == commitment_hash(mu, &w1_prime)
 }
 
-/// Verify an ML-DSA-65 signature.
+/// Verify an ML-DSA-65 signature, pure variant (FIPS 204, algorithm 3).
+///
+/// `context` has to be the one that the signer used.
+///
+/// # Stack
+///
+/// Verification needs about 76 KB of stack in release builds
+/// (`scripts/crypto_stack_use.py`). The kernel stack has 64 KiB: do not call
+/// this on a kernel path.
+///
+/// # Errors
+///
+/// [`MlDsaError::ContextTooLong`] for more than 255 bytes of context, and
+/// [`MlDsaError::VerificationFailed`] for every signature that is not valid,
+/// malformed ones included.
 pub fn ml_dsa_65_verify(
     pk: &MlDsaPublicKey,
     message: &[u8],
+    context: &[u8],
+    signature: &MlDsaSignature,
+) -> Result<(), MlDsaError> {
+    let prefix = pure_prefix(context)?;
+    verify_internal(pk, &[&prefix, context, message], signature)
+}
+
+/// ML-DSA.Verify_internal (FIPS 204, algorithm 8). Takes the message with its
+/// prefix, in parts; see [`sign_internal`].
+pub(super) fn verify_internal(
+    pk: &MlDsaPublicKey,
+    message: &[&[u8]],
+    signature: &MlDsaSignature,
+) -> Result<(), MlDsaError> {
+    let tr: [u8; 64] = h(&[pk.as_bytes()]);
+    let mu = message_representative(&tr, message);
+    verify_mu(pk, &mu, signature)
+}
+
+/// The part of [`verify_internal`] after the message is hashed to `mu`; see
+/// [`sign_mu`].
+pub(super) fn verify_mu(
+    pk: &MlDsaPublicKey,
+    mu: &[u8; 64],
     signature: &MlDsaSignature,
 ) -> Result<(), MlDsaError> {
     let pk_bytes = pk.as_bytes();
@@ -1472,28 +1602,21 @@ pub fn ml_dsa_65_verify(
     // Unpack public key
     let (rho, t1) = unpack_pk(pk_bytes);
 
-    // Generate matrix A from rho and convert to NTT domain
     let mut a_hat = [[Poly::zero(); L]; K];
-    for i in 0..K {
-        for j in 0..L {
-            // lgtm[rust/hard-coded-cryptographic-value] — FIPS 204 §6.3 ExpandA(ρ) on public seed
-            a_hat[i][j] = sample_uniform(&rho, (i * 256 + j) as u16);
-            a_hat[i][j].ntt();
-        }
-    }
+    expand_a(&rho, &mut a_hat);
 
     // Unpack signature: c_tilde, z, h
-    let mut c_tilde = [0u8; 32];
-    c_tilde.copy_from_slice(&sig_bytes[..32]);
+    let mut c_tilde = [0u8; C_TILDE_LEN];
+    c_tilde.copy_from_slice(&sig_bytes[..C_TILDE_LEN]);
 
-    let mut offset = 32;
+    let mut offset = C_TILDE_LEN;
     let mut z = [Poly::zero(); L];
     for i in 0..L {
         z[i] = decode_z(&sig_bytes[offset..offset + 640]);
         offset += 640;
     }
 
-    let h = match decode_hint(&sig_bytes[offset..offset + OMEGA + K]) {
+    let hint = match decode_hint(&sig_bytes[offset..offset + OMEGA + K]) {
         Some(h) => h,
         None => return Err(MlDsaError::VerificationFailed),
     };
@@ -1506,19 +1629,8 @@ pub fn ml_dsa_65_verify(
         }
     }
 
-    // mu = CRH(CRH(pk) || msg)
-    let tr = crh(pk_bytes);
-    let mu = {
-        let mut xof = Shake256::new();
-        xof.absorb(&tr).expect("absorb tr");
-        xof.absorb(message).expect("absorb msg");
-        let mut out = [0u8; 64];
-        xof.squeeze(&mut out).expect("squeeze");
-        out
-    };
-
     // Reconstruct w1' and verify challenge hash matches
-    if reconstruct_and_check(&a_hat, &z, &t1, &h, &c_tilde, &mu) {
+    if reconstruct_and_check(&a_hat, &z, &t1, &hint, &c_tilde, mu) {
         Ok(())
     } else {
         Err(MlDsaError::VerificationFailed)
@@ -1749,6 +1861,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "two full ML-DSA-65 keygens take ~3 min under Miri's interpreter; keygen UB coverage comes from ml_dsa_keygen_succeeds / native runs"
+    )]
     fn ml_dsa_keygen_deterministic() {
         let seed = [0x42u8; 32];
         let kp1 = ml_dsa_65_keygen(&seed).unwrap();
@@ -1773,17 +1889,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "full ML-DSA-65 sign+verify takes many minutes under Miri's interpreter; UB coverage comes from the fast component tests (encode/decode, NTT) / native runs"
+    )]
     fn ml_dsa_sign_verify_roundtrip() {
         let seed = [0x42u8; 32];
         let keypair = ml_dsa_65_keygen(&seed).unwrap();
 
         let message = b"test message for ML-DSA-65";
         let rng_seed = [0x37u8; 32];
-        let sig = ml_dsa_65_sign(&keypair.secret_key, message, &rng_seed)
+        let sig = ml_dsa_65_sign(&keypair.secret_key, message, b"", &rng_seed)
             .expect("signing should succeed");
         assert_eq!(sig.len(), ML_DSA_65_SIG_LEN);
 
-        let result = ml_dsa_65_verify(&keypair.public_key, message, &sig);
+        let result = ml_dsa_65_verify(&keypair.public_key, message, b"", &sig);
         assert!(
             result.is_ok(),
             "verification should succeed: {:?}",
@@ -1792,6 +1912,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "full ML-DSA-65 keygen+sign+verify takes many minutes under Miri's interpreter; UB coverage comes from the fast component tests (encode/decode, NTT) / native runs"
+    )]
     fn ml_dsa_verify_wrong_message_fails() {
         let seed = [0x42u8; 32];
         let keypair = ml_dsa_65_keygen(&seed).unwrap();
@@ -1799,18 +1923,142 @@ mod tests {
         let message = b"test message";
         let rng_seed = [0x37u8; 32];
 
-        let sig = ml_dsa_65_sign(&keypair.secret_key, message, &rng_seed)
+        let sig = ml_dsa_65_sign(&keypair.secret_key, message, b"", &rng_seed)
             .expect("signing should succeed");
 
         let wrong_message = b"wrong message";
-        let result = ml_dsa_65_verify(&keypair.public_key, wrong_message, &sig);
+        let result = ml_dsa_65_verify(&keypair.public_key, wrong_message, b"", &sig);
         assert_eq!(result, Err(MlDsaError::VerificationFailed));
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "two full ML-DSA-65 keygens take ~3 min under Miri's interpreter; keygen UB coverage comes from ml_dsa_keygen_succeeds / native runs"
+    )]
     fn ml_dsa_different_seeds_different_keys() {
         let kp1 = ml_dsa_65_keygen(&[0x01u8; 32]).unwrap();
         let kp2 = ml_dsa_65_keygen(&[0x02u8; 32]).unwrap();
         assert_ne!(kp1.public_key.as_bytes(), kp2.public_key.as_bytes());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "signatures take many minutes under Miri")]
+    fn context_separates_signatures() {
+        let pair = ml_dsa_65_keygen(&[3; 32]).unwrap();
+        let sign = |context: &[u8]| ml_dsa_65_sign(&pair.secret_key, b"m", context, &[4; 32]);
+        let verify = |context: &[u8], sig: &MlDsaSignature| {
+            ml_dsa_65_verify(&pair.public_key, b"m", context, sig)
+        };
+
+        let longest = [0x5A; ML_DSA_MAX_CONTEXT_LEN];
+        for context in [&b""[..], b"a", &longest] {
+            let sig = sign(context).unwrap();
+            assert_eq!(verify(context, &sig), Ok(()));
+            assert_eq!(verify(b"other", &sig), Err(MlDsaError::VerificationFailed));
+        }
+
+        let too_long = [0; ML_DSA_MAX_CONTEXT_LEN + 1];
+        assert_eq!(sign(&too_long), Err(MlDsaError::ContextTooLong));
+        let sig = sign(b"").unwrap();
+        assert_eq!(verify(&too_long, &sig), Err(MlDsaError::ContextTooLong));
+        // The byte between context and message must not move to the other side.
+        let sig = ml_dsa_65_sign(&pair.secret_key, b"bc", b"a", &[4; 32]).unwrap();
+        assert_eq!(
+            ml_dsa_65_verify(&pair.public_key, b"c", b"ab", &sig),
+            Err(MlDsaError::VerificationFailed)
+        );
+    }
+
+    #[test]
+    fn secret_key_out_of_range_is_refused() {
+        let pair = ml_dsa_65_keygen(&[3; 32]).unwrap();
+        // First and last byte of s1 and s2, low and high nibble.
+        for at in [128, 128 + 5 * 128 - 1, 128 + 5 * 128, 128 + 11 * 128 - 1] {
+            for shift in [0, 4] {
+                for value in 9..16u8 {
+                    let mut key = pair.secret_key.bytes;
+                    key[at] = (key[at] & !(0x0F << shift)) | value << shift;
+                    assert_eq!(
+                        ml_dsa_65_sign(&MlDsaSecretKey::from_bytes(key), b"m", b"", &[4; 32]),
+                        Err(MlDsaError::InvalidSecretKey),
+                        "value {value} at byte {at}"
+                    );
+                }
+            }
+        }
+        for value in 0..=8u8 {
+            assert!(!eta_out_of_range(&[value, value << 4]));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "signatures take many minutes under Miri")]
+    fn signing_limit_is_an_error() {
+        let pair = ml_dsa_65_keygen(&[3; 32]).unwrap();
+        let sign = |rnd: u8, limit| sign_internal(&pair.secret_key, &[b"m"], &[rnd; 32], limit);
+        // A signature takes about five rounds, so one of these needs several.
+        let rnd = (0..100).find(|rnd| sign(*rnd, 1).is_err()).unwrap();
+        assert_eq!(sign(rnd, 1), Err(MlDsaError::SigningFailed));
+        assert!(sign(rnd, SIGN_MAX_ATTEMPTS).is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "3309 verifications take days under Miri")]
+    fn every_changed_signature_byte_is_refused() {
+        let pair = ml_dsa_65_keygen(&[3; 32]).unwrap();
+        let sig = ml_dsa_65_sign(&pair.secret_key, b"m", b"", &[4; 32]).unwrap();
+        for at in 0..ML_DSA_65_SIG_LEN {
+            let mut bytes = sig.bytes;
+            bytes[at] ^= 1 << (at % 8);
+            assert_eq!(
+                ml_dsa_65_verify(
+                    &pair.public_key,
+                    b"m",
+                    b"",
+                    &MlDsaSignature::from_bytes(bytes)
+                ),
+                Err(MlDsaError::VerificationFailed),
+                "byte {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_ntt_does_not_overflow_on_the_largest_sums() {
+        // Six products, each up to q in absolute value, as in verification.
+        for (value, twin) in [(6 * Q, 0), (6 * Q - 1, -1), (1 - 6 * Q, 1)] {
+            let mut large = Poly { coeffs: [value; N] };
+            let mut small = Poly { coeffs: [twin; N] };
+            large.inv_ntt();
+            small.inv_ntt();
+            for i in 0..N {
+                assert_eq!(freeze(large.coeffs[i]), freeze(small.coeffs[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_hints_are_refused() {
+        // Three positions in the first polynomial, none in the others.
+        let mut good = [0u8; OMEGA + K];
+        good[..3].copy_from_slice(&[4, 9, 200]);
+        good[OMEGA..].fill(3);
+        let changed = |changes: &[(usize, u8)]| {
+            let mut bytes = good;
+            for (at, value) in changes {
+                bytes[*at] = *value;
+            }
+            decode_hint(&bytes).is_none()
+        };
+        assert!(!changed(&[]));
+        assert!(changed(&[(1, 4)]), "repeated position");
+        assert!(changed(&[(1, 201)]), "wrong order");
+        assert!(changed(&[(3, 1)]), "surplus position");
+        assert!(changed(&[(OMEGA + 2, 2)]), "falling count");
+        assert!(
+            changed(&[(OMEGA + 5, OMEGA as u8 + 1)]),
+            "count above omega"
+        );
     }
 }

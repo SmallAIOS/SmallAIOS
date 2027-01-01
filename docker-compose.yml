@@ -1,6 +1,8 @@
 # SmallAIOS Local Development
-# CPU:  docker compose up --build
-# GPU:  docker compose --profile gpu up --build
+# CPU:          docker compose up --build
+# GPU:          docker compose --profile gpu up --build           (x86 + discrete GPU)
+# Jetson:       docker compose --profile jetson up --build        (ARM64 + Tegra Orin, ~9.8 GB)
+# Jetson slim:  docker compose --profile jetson-slim up --build   (ARM64 + Tegra Orin, ~4 GB)
 
 services:
   smallaios:
@@ -23,18 +25,26 @@ services:
       - SMALLAIOS_BUS_BACKEND=none
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      # The image is built FROM scratch: it has no shell and no curl. The
+      # binary asks its own server at /healthz and ends with an error if
+      # there is no good answer.
+      #
+      # Limit: the server answers one request at a time. While it writes a
+      # long answer, or another client holds its connection, the check gets
+      # no answer in its 3 seconds and fails. 30 failed checks in a row, about
+      # 5 minutes, make the container "unhealthy". That can still be a busy
+      # server and no dead one: do not let a supervisor restart on it without
+      # looking. Compose itself does not restart an unhealthy container.
+      test: ["CMD", "/smallaios", "--health-check"]
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 30
       start_period: 5s
 
   smallaios-gpu:
     build:
       context: .
-      dockerfile: Dockerfile
-      args:
-        ENABLE_GPU: "1"
+      dockerfile: Dockerfile.cuda
     ports:
       - "8080:8080"
     volumes:
@@ -45,14 +55,66 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - SMALLAIOS_MODEL_DIR=/models
       - SMALLAIOS_PORT=8080
-      - SMALLAIOS_GPU_BACKEND=nvidia
-      # Pub/sub dataflow runner backend; see docs/inference-bus.md.
+      - SMALLAIOS_GPU_BACKEND=cuda
       - SMALLAIOS_BUS_BACKEND=none
     profiles:
       - gpu
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/healthz || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  smallaios-jetson:
+    build:
+      context: .
+      dockerfile: Dockerfile.jetson
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./models:/models:ro
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - SMALLAIOS_MODEL_DIR=/models
+      - SMALLAIOS_PORT=8080
+      - SMALLAIOS_GPU_BACKEND=cuda
+      - SMALLAIOS_BUS_BACKEND=none
+    profiles:
+      - jetson
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      # Build is slow on first run (cold L4T pull + cold cargo); allow a
+      # generous start window before the runtime considers the container
+      # unhealthy.
+      start_period: 30s
+
+  smallaios-jetson-slim:
+    build:
+      context: .
+      dockerfile: Dockerfile.jetson.slim
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./models:/models:ro
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - SMALLAIOS_MODEL_DIR=/models
+      - SMALLAIOS_PORT=8080
+      - SMALLAIOS_GPU_BACKEND=cuda
+      - SMALLAIOS_BUS_BACKEND=none
+    profiles:
+      - jetson-slim
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

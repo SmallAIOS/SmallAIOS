@@ -1,4 +1,85 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.crossbeam-epoch]]
+who = "Evan Montgomery-Recht <montge@mianetworks.net>"
+criteria = "safe-to-run"
+delta = "0.9.18 -> 0.9.20"
+notes = "Delta review (full source diff, by Claude session 2026-07-16, approved workflow): fixes RUSTSEC-2026-0204 — fmt::Pointer for Atomic/Shared now formats the raw pointer value without dereferencing it (unsound T::deref removed, format_null regression tests added). Also: Atomic::fetch_update returns prev on success (#1197), epoch counters widen to AtomicU64 where target_has_atomic=64 (#1230), defer_destroy accepts unsized Pointable (#1201), ThreadSanitizer fence workaround gated behind crossbeam_sanitize_thread cfg (#998). New build.rs only reads CARGO_CFG_SANITIZE and emits rustc-check-cfg/rustc-cfg; no new dependencies, no network or filesystem access, test-only changes elsewhere."
+
+[[audits.libc]]
+who = "Evan Montgomery-Recht <montge@mianetworks.net>"
+criteria = "safe-to-deploy"
+delta = "0.2.186 -> 0.2.189"
+notes = "Delta review (full source diff, by Claude session 2026-07-25, approved workflow; reviewed then independently re-verified by a second adversarial pass). Spans three upstream releases, 181 files. Soundness fix: extern_ty! changes DIR/FILE/fpos_t/timezone from uninhabited enums to #[repr(C)] ZST structs carrying PhantomData<(*mut u8, PhantomPinned)>, which correctly drops auto Send/Sync and !Unpin for these opaque FFI types. One new unsafe block in src/types.rs (mem::transmute::<&[u8], &[c_char]>) guarded by a size_of assert; unsafe blocks 94 -> 96, unsafe impls 2 -> 10. New public seccomp user-notification ioctl constants and seccomp_notif* structs on Linux/Android — encodings checked against uapi/linux/seccomp.h. PTRACE_SET/GET_SYSCALL_USER_DISPATCH_CONFIG constants were previously truncated to 16/17, aliasing PTRACE_ATTACH/PTRACE_DETACH; now corrected — this fixes a latent misuse hazard rather than introducing one. No new dependencies, no network or filesystem access in shipped code. DISCLOSURE: 0.2.189 adds a new top-level etc/ directory to the published tarball containing etc/libc-util.py (1112 lines, mode 0755) which imports subprocess/multiprocessing and drives gh/git/rustup/cargo. Cargo.toml's exclude list does not cover etc/, so it ships to every consumer. Neither build.rs nor Cargo.toml references it, so it is inert during cargo build; it is upstream maintainer tooling, not a build step. Recorded here because a DAL A supply-chain trail should note an executable script entering the dependency tree even when it is never invoked."
+
+[[audits.libc]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-deploy"
+delta = "0.2.189 -> 0.2.192"
+notes = "Delta review (by Claude session 2026-12-31) of the two crates.io packages; package hash 8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308 matches Cargo.lock. SCOPE: three upstream releases, 280 changed or new files, 28,638 diff lines. Read in full: build.rs, Cargo.toml, src/lib.rs, src/types.rs, the new src/new/musl/signal.rs, and the 0.2.190 to 0.2.192 changelog. Read in part: src/macros.rs. The platform files were NOT read line by line; they were scanned by script for new unsafe blocks, new link names, process/network/file/env use, and for Linux constants whose definition changed. Findings. (1) Packaging: Cargo.toml changes from an exclude list to an include list (src, tests, examples, build.rs, CHANGELOG, LICENSE, README), so the etc/libc-util.py maintainer script disclosed in the 0.2.189 audit is no longer shipped; no file in the tarball is executable. (2) build.rs: the allowed cfgs become an enum with a self-check; new cfgs libc_elfv2, musl_v1_2 (renamed from musl_v1_2_3, old spellings still accepted with a warning), uclibc32_time64, three Emscripten cfgs and the entry point libc_unstable_time64; linux_time_bits64 is now also set on every 64-bit Linux target, where the crate uses it only together with a 32-bit pointer width, so x86_64 and aarch64 layouts do not change. It still reads only CARGO_* and RUST_LIBC_* environment variables and runs rustc --version, plus freebsd-version, emcc and the VxWorks probe now only when that target is built. No new command. (3) Unsafe: unsafe blocks 96 -> 161. 58 of the new ones are field reads from the siginfo_t unions inside new `unsafe fn` getters (glibc, musl, uClibc); the rest are mem::zeroed() in macro-generated Default impls for unions and plain structs, and types.rs replaces a mem::transmute of a byte slice by slice::from_raw_parts with the same length. unsafe impl stays at 10. (4) musl siginfo_t was rewritten with the union layout of musl's signal.h (padding 128 - 2*int - long); the public fields si_signo, si_errno, si_code keep their order. (5) Linux constants: IPPROTO_MAX 256 -> 263; FUTEX_CMD_MASK now also masks FUTEX_ROBUST_UNLOCK and FUTEX_ROBUST_LIST32; CLONE_CLEAR_SIGHAND and CLONE_INTO_CGROUP change type from c_int to c_ulonglong (their values never fitted in c_int); ELF32_R_INFO/ELF64_R_INFO precedence fixed; SO_RCVTIMEO and its siblings moved to new/linux_uapi and still resolve to the old values (20, 21, 29, 35, 37) on 64-bit targets. Removed on Linux: ENOATTR, SIGUNUSED, SYS_create_module, SYS_get_kernel_syms, SYS_query_module, VMADDR_CID_RESERVED, the unsound af_alg_iv trait impls, and most items deprecated before 0.2.100. This workspace uses none of them (smallaios-container, its only direct user, compiles on this version). New targets HelenOS, QTEE and wasm64 Emscripten are separate modules. No new dependency, no network or filesystem access in shipped code."
+
+[[audits.memmap2]]
+who = "Evan Montgomery-Recht <montge@mianetworks.net>"
+criteria = "safe-to-deploy"
+version = "0.9.10"
+
+[[audits.memmap2]]
+who = "Evan Montgomery-Recht <montge@mianetworks.net>"
+criteria = "safe-to-deploy"
+delta = "0.9.10 -> 0.9.11"
+notes = "Delta review (full source diff, by Claude session 2026-07-03, approved workflow): fixes RUSTSEC-2026-0186 by adding offset/len bounds checks before pointer arithmetic in advise_range/unchecked_advise_range/flush_range/flush_async_range (unix + windows); adopts deny(unsafe_op_in_unsafe_fn) with scoped unsafe + SAFETY comments; MmapInner::advise correctly marked unsafe. No new dependencies, no build scripts, no I/O additions."
+
+[[audits.memmap2]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-deploy"
+delta = "0.9.11 -> 0.9.12"
+notes = "Delta review (full source diff of the two crates.io packages, by Claude session 2026-12-31). Package hash 6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157 matches Cargo.lock. Existing API: every map function passes one more bool to the platform layer (probe_handle, used only on Windows, where MmapOptions::no_probe_handle() skips the two protection probes); Windows caches the allocation granularity in an AtomicUsize; OpenHarmony uses mmap instead of mmap64; io::Result is spelled out. The mmap, advise, flush and remap paths this workspace uses (Mmap::map in onnx-rt/src/model_loader) are otherwise unchanged. New API, not used here: Mmap::map_if_safe / MmapOptions::map_if_safe, a SAFE function that maps a file read-only when the kernel vouches that it cannot change: a memfd with both F_SEAL_SHRINK and F_SEAL_WRITE (Linux, Android, FreeBSD) or a file with fs-verity (Linux, Android), and offset + len within the file size (checked_add). Two new unsafe blocks: fcntl(fd, F_GET_SEALS), and ioctl(fd, FS_IOC_MEASURE_VERITY = 0xC0046686) with a zeroed 4-byte header, where both return 0 and EOVERFLOW count as `has fs-verity`. OBSERVATION for anyone who starts to use map_if_safe: it sends that ioctl number to whatever descriptor the caller passes, so its soundness rests on no other driver answering 0 or EOVERFLOW to the same number. The unit tests moved from src/lib.rs to test/map.rs, which no target builds (autotests = false). No build script, no new dependency (still only libc), no network access."
+
+[[audits.serde]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = "Delta review (full source diff of the two crates.io packages, by Claude session 2026-12-31). Replaces 1.0.229, which upstream yanked. Package hash 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9 matches Cargo.lock. rust-version rises from 1.56 to 1.71, and the code for older compilers goes: the cfgs no_serde_derive, no_core_cstr, no_std_atomic, no_std_atomic64 and no_target_has_atomic and the build.rs lines that set them. build.rs only loses lines; it still reads OUT_DIR, CARGO_PKG_VERSION_PATCH and the rustc version and writes private.rs into OUT_DIR. Rest: inline format arguments in error messages, map_or(false, ..) becomes is_some_and, the deprecation note of serde_if_integer128 gains a since field, the docs-only feature(never_type) attribute is removed. src/core is byte-identical to serde_core 1.0.230. No new dependency, no new unsafe, no network or file access added."
+
+[[audits.serde_core]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = 'Delta review (full source diff, by Claude session 2026-12-31). Package hash 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28 matches Cargo.lock. Same cleanup as serde 1.0.230: rust-version 1.56 -> 1.71; build.rs drops the TARGET-based atomic allowlist and the cfgs for compilers older than 1.71 and gains nothing; CStr now always comes from core::ffi; the atomic impls depend only on target_has_atomic; the two atomic_impl! lists are merged into one with the same ten types; inline format arguments. The attribute cfg_attr(feature = "unstable", feature(never_type)) is removed while the impls for `!` behind the `unstable` feature stay; nothing in this workspace enables that feature. No new dependency, no new unsafe.'
+
+[[audits.serde_derive]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.0.229 -> 1.0.230"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e matches Cargo.lock. Two lines of generated code change: #[automatically_derived] is no longer put on the inherent impl that a remote derive (serde(remote = ..)) produces, in src/de.rs and src/ser.rs (upstream #3133). The rest is the version number, html_root_url and README badges. No build script, no new dependency, no new unsafe."
+
+[[audits.serde_json]]
+who = "Evan Montgomery-Recht <montge@mianetworks.net>"
+criteria = "safe-to-run"
+delta = "1.0.150 -> 1.0.151"
+notes = "Delta review (full source diff, by Claude session 2026-07-25, approved workflow; reviewed then independently re-verified by a second adversarial pass). Package hash c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14 matches the crates.io index. 8 files changed; no files added or removed; build.rs byte-identical; dependency table unchanged. The deserializer, serializer, parser, number and value modules are all untouched — there is no quietly-folded security fix. Sole shipped-code change: src/raw.rs adds a new public `unsafe fn RawValue::from_string_unchecked(String) -> Box<Self>` which skips the re-parse that from_string performs. Its safety contract is enforced only by a debug_assert!, so in release builds a malformed string is written verbatim into any document embedding the RawValue — a JSON-injection primitive if a caller passes attacker-controlled input. The existing unsafe blocks are unchanged (still the same three transmutes); what is added is an unsafe contract, not widened unsafe usage. Note the debug_assert is also stricter than the documented contract: it routes through the deserializer's 128-level depth limit, so deeply-nested but valid JSON panics in debug and passes in release. Not currently reachable in this workspace: the whole raw module is gated behind the non-default `raw_value` feature, which nothing here enables (verified with cargo tree -e features). Remaining delta is CI action version bumps, html_root_url, the crate-internal dev Cargo.lock, and two new tests."
+
+[[audits.serde_spanned]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.1 -> 1.1.3"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782 matches Cargo.lock. One code change: SpannedDeserializer gains size_hint (number of start/end/value parts still to deliver, 0 to 3). The rest is the include list with leading slashes, the lint table, the copyright line in LICENSE-APACHE and the README. No build script, no new dependency, no unsafe, no I/O."
+
+[[audits.toml]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.5+spec-1.1.0 -> 1.2.3+spec-1.1.0"
+notes = "Delta review (full source diff of the two crates.io packages, by Claude session 2026-12-31). Package hash 26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073 matches Cargo.lock. Used here only as a dev-dependency of smallaios-mgmt with the features parse and serde. Reading side: deserializing into toml::Table now returns the error `duplicate key` instead of silently keeping the last value (value.rs already did; it only drops a key clone); the array and table deserializers gain size_hint; the document parser drops two unused prefix/suffix variables and one key clone. Writing side (feature display, not enabled in this workspace): the document serializer is rewritten from a list of per-table strings to one output string plus a BTreeMap of late insertions keyed by byte offset; the offsets are lengths of the output string taken between whole writes, so the slicing and insert_str calls stay on character boundaries; serialize_entry is implemented directly. Minimum versions of serde_spanned, toml_datetime, toml_parser and toml_writer are raised. No build script, no new dependency, no unsafe added, no I/O."
+
+[[audits.toml_datetime]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.1+spec-1.1.0 -> 1.1.3+spec-1.1.0"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49 matches Cargo.lock. One code change: DatetimeDeserializer gains size_hint (0 or 1). The rest is the include list with leading slashes, the lint table, the copyright line in LICENSE-APACHE and the README. No build script, no new dependency, no unsafe, no I/O."
+
+[[audits.toml_parser]]
+who = "Evan Montgomery-Recht"
+criteria = "safe-to-run"
+delta = "1.1.3+spec-1.1.0 -> 1.1.7+spec-1.1.0"
+notes = "Delta review (full source diff, by Claude session 2026-12-31). Package hash 0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a matches Cargo.lock. Hardening only. (1) RecursionGuard now also counts the parts of a dotted key and reports `max recursion depth met` beyond the limit; before, only arrays and inline tables were counted. (2) When an array or inline table is rejected, ignore_to_value_close returns the closing span and the caller sends the close event or an error, which keeps the guard's depth counter balanced; ten new tests pin this. (3) Lexer::into_vec estimates capacity as (len / 7) * 2 capped at isize::MAX / size_of::<Token>() instead of len.div_ceil(4). (4) Two get_unchecked calls behind the `unsafe` feature are replaced by checked get, and a no-op whitespace decode is removed. No build script, no new dependency, no I/O."

@@ -14,24 +14,36 @@
 //! - CUDA execution provider (NVIDIA PTX kernels)
 //! - Tensor type system and memory management
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "cuda")]
+extern crate std;
 
 pub mod byte_io;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 pub mod executor;
+#[cfg(feature = "cuda")]
+pub mod executor_hybrid;
 pub mod gemm;
 pub mod graph;
+pub mod kv_compression;
+pub mod llm;
 pub mod memory_planner;
+pub mod metal_dispatch;
+#[cfg(feature = "decoder")]
+pub mod model_loader;
 #[cfg(feature = "formal-gate")]
 pub mod model_policy;
-#[cfg(feature = "verified-boot")]
 pub mod model_verify;
 pub mod onnx_types;
 pub mod operators;
+pub mod ops;
 pub mod optimizer;
 pub mod parallel;
 pub mod profile;
 pub mod protobuf;
 pub mod session;
+pub mod sub_executor;
 pub mod tensor;

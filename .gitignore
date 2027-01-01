@@ -1,6 +1,9 @@
 # Build artifacts
 /target/
 /build/
+# Per-crate target dirs (e.g. fuzz/ has its own workspace and target).
+**/target/
+fuzz/Cargo.lock
 
 # IDE
 .idea/
@@ -16,10 +19,19 @@ Thumbs.db
 # Local artifacts (AI-generated, temp files, not for git)
 .local/
 
+# Local model fixtures pulled at runtime (e.g. by
+# scripts/test-jetson-gpu.sh or scripts/download-test-fixtures.sh).
+# Models are not source-of-truth and would balloon the repo.
+/models/
+
 # TLA+ model checker artifacts
 states/
 *_TTrace_*.bin
 *_TTrace_*.tla
+
+# Compiled GPU kernels: NVIDIA's licence does not clearly allow passing them on
+*.cubin
+*.fatbin
 
 # Compiled device tree blobs (built from dts/ sources)
 *.dtb
@@ -46,3 +58,14 @@ sonar-coverage.xml
 *.pem
 *.key
 .env
+
+# ONNX coverage probe fixture downloads (large; see
+# tools/coverage-probe/REPORT.md for re-download instructions).
+tests/fixtures/onnx-models/
+
+# Local agent worktrees and MCP logs (session-local, never committed)
+.claude/worktrees/
+proxmox_mcp.log
+
+# Python bytecode of the scripts and their tests
+__pycache__/

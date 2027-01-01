@@ -3,10 +3,10 @@
 
 //! Supply chain security subsystem.
 //!
-//! Provides data structures and validation for:
+//! No build or release job uses this code yet. Provides data structures and validation for:
 //! - CycloneDX SBOM generation (software bill of materials)
 //! - Vulnerability assessment (cargo-audit integration point)
-//! - Build attestation (ML-DSA-65 signed build provenance)
+//! - Build records (origin of a build; signing is refused, no signer exists)
 //! - Vendor assessment (hardware component tracking)
 //! - Reproducible build verification
 

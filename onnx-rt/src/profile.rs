@@ -70,10 +70,64 @@ pub fn classify_op(op_type: &str) -> OperatorClass {
     match op_type {
         "Add" | "Sub" | "Mul" | "Div" | "Relu" | "Sigmoid" | "Tanh" | "Clip" | "Cast"
         | "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze" | "Transpose" | "Concat" | "Slice"
-        | "Pad" | "Gather" => OperatorClass::Elementwise,
+        | "Pad" | "Gather"
+        // Tier 2 element-wise math
+        | "Pow" | "Sqrt" | "Exp" | "Log" | "Erf" | "Neg" | "Abs" | "Floor" | "Ceil" | "Round"
+        // Tier 2 comparison/selection
+        | "Equal" | "NotEqual" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual"
+        | "Where" | "Min" | "Max" | "Not"
+        // Tier 2 composite activations
+        | "Gelu" | "LeakyRelu" | "Elu" | "Swish"
+        // Tier 2 transformer shape ops
+        | "Split" | "Expand" | "Tile" | "OneHot"
+        // Tier 2 quantization conversion
+        | "QuantizeLinear" | "DequantizeLinear"
+        // Tier 3 Phase 1 element-wise math / bool
+        | "Mod" | "Sin" | "Cos" | "Reciprocal" | "Sign" | "Sum" | "Mean"
+        | "And" | "Or"
+        // Tier 3 Phase 1 shape / data-movement
+        | "Shape" | "Size" | "Identity" | "Constant" | "ConstantOfShape"
+        | "Range" | "Trilu" | "CumSum" | "GatherND" | "ScatterND"
+        // Phase 1 vision: shape/data-movement-style ops
+        | "DepthToSpace" | "SpaceToDepth" | "CenterCropPad"
+        // Phase 1 vision: data selection
+        | "TopK" | "Compress" | "NonZero" | "Unique"
+        | "GatherElements" | "ScatterElements"
+        // Phase 1 vision: composite activations
+        | "HardSigmoid" | "HardSwish" | "PRelu" | "Mish"
+        // Phase 2 generative: elementwise / samplers / small utilities
+        | "DynamicQuantizeLinear" | "EyeLike" | "RandomNormal" | "RandomNormalLike"
+        | "RandomUniform" | "RandomUniformLike" | "Bernoulli" | "Multinomial"
+        | "Dropout" | "Softplus"
+        // microsoft-fused-ops-v1: RoPE is elementwise per query position.
+        | "RotaryEmbedding" => {
+            OperatorClass::Elementwise
+        }
         "Softmax" | "LayerNormalization" | "BatchNormalization" | "MaxPool" | "AveragePool"
-        | "GlobalAveragePool" | "ReduceMean" | "ReduceSum" => OperatorClass::Reduction,
-        "MatMul" | "Gemm" | "Conv" => OperatorClass::Gemm,
+        | "GlobalAveragePool" | "ReduceMean" | "ReduceSum"
+        // Tier 3 Phase 1 reductions
+        | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ArgMax" | "ArgMin"
+        | "LogSoftmax"
+        // Phase 1 vision: pooling/resize/align — reduction-class budget.
+        | "GlobalMaxPool" | "Resize" | "RoiAlign" | "GridSample"
+        | "GroupNormalization" | "InstanceNormalization"
+        // Phase 2 reductions + RMS-style normalizations
+        | "RMSNormalization" | "LpNormalization" | "MeanVarianceNormalization"
+        | "ReduceL1" | "ReduceL2" | "ReduceLogSum" | "ReduceLogSumExp" | "ReduceSumSquare"
+        // microsoft-fused-ops-v1: RMSNorm wrappers classify as reduction.
+        | "SimplifiedLayerNormalization" | "SkipSimplifiedLayerNormalization"
+            => OperatorClass::Reduction,
+        "MatMul" | "Gemm" | "Conv"
+        // Tier 2: Einsum is matmul-like; quantized GEMM/Conv same.
+        | "Einsum" | "QLinearMatMul" | "QLinearConv"
+        // Phase 2: integer matmul.
+        | "MatMulInteger" => OperatorClass::Gemm,
+        // Recurrent layers do many GEMMs across time; classify as Attention budget.
+        "RNN" | "LSTM" | "GRU"
+        // microsoft-fused-ops-v1: fused attention operators.
+        | "MultiHeadAttention" | "GroupQueryAttention" => OperatorClass::Attention,
+        // Phase 2 control-flow ops: aggregate budget.
+        "If" | "Loop" | "Scan" => OperatorClass::ControlFlow,
         _ => OperatorClass::Elementwise,
     }
 }

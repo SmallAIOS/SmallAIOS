@@ -36,6 +36,11 @@ const MAX_PAGES: usize = 256 * 1024;
 #[cfg(test)]
 const MAX_PAGES: usize = 1024;
 
+/// Most physical memory the buddy allocator can track, in bytes:
+/// 1 GiB by default, 64 GiB with the `large-memory` feature. This is
+/// the memory ceiling of a bare-metal build.
+pub const MAX_TRACKED_BYTES: u64 = MAX_PAGES as u64 * PAGE_SIZE_4K as u64;
+
 /// Bitmap word type.
 type BitmapWord = u64;
 const BITS_PER_WORD: usize = 64;
@@ -97,7 +102,11 @@ impl OrderBitmap {
 
     /// Find any free block. Returns its index or None.
     fn find_free(&self) -> Option<usize> {
-        for (wi, &word) in self.bits.iter().enumerate() {
+        if self.free_count == 0 {
+            return None;
+        }
+        let words = bitmap_words(self.num_blocks);
+        for (wi, &word) in self.bits[..words].iter().enumerate() {
             if word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 let idx = wi * BITS_PER_WORD + bit;
@@ -161,6 +170,8 @@ pub struct BuddyAllocator {
     alloc_map: AllocBitmap,
     /// Total free pages (in order-0 equivalents).
     free_pages: usize,
+    /// The fewest there were after any allocation.
+    lowest_free: usize,
 }
 
 impl Default for BuddyAllocator {
@@ -180,16 +191,22 @@ impl BuddyAllocator {
             orders: [NEW_BITMAP; NUM_ORDERS],
             alloc_map: AllocBitmap::new(),
             free_pages: 0,
+            lowest_free: usize::MAX,
         }
     }
 
     /// Initialize the allocator for a physical memory range.
     ///
-    /// `base` must be page-aligned. `size` is in bytes.
+    /// `base` must be page-aligned. `size` is in bytes, at most
+    /// [`MAX_TRACKED_BYTES`].
     pub fn init(&mut self, base: PhysAddr, size: usize) {
         assert!(base.is_aligned(PAGE_SIZE_4K), "base must be page-aligned");
         self.base = base;
         self.total_pages = size / PAGE_SIZE_4K;
+        assert!(
+            self.total_pages <= MAX_PAGES,
+            "more memory than the bitmaps can describe"
+        );
 
         // Set num_blocks at each order
         for order in 0..NUM_ORDERS {
@@ -279,6 +296,7 @@ impl BuddyAllocator {
         let page_idx = current_idx * (1 << order);
         let addr = self.base.as_usize() + page_idx * PAGE_SIZE_4K;
         self.free_pages -= 1 << order;
+        self.lowest_free = self.lowest_free.min(self.free_pages);
         self.alloc_map.mark_allocated(page_idx, 1 << order);
 
         Ok(PhysAddr::new(addr))
@@ -349,6 +367,11 @@ impl BuddyAllocator {
         self.free(addr, 0)
     }
 
+    /// Start of the managed region.
+    pub fn base(&self) -> PhysAddr {
+        self.base
+    }
+
     /// Total managed pages.
     pub fn total_pages(&self) -> usize {
         self.total_pages
@@ -357,6 +380,12 @@ impl BuddyAllocator {
     /// Number of free pages.
     pub fn free_pages(&self) -> usize {
         self.free_pages
+    }
+
+    /// The fewest free pages there have been, for judging how much memory
+    /// something took at most.
+    pub fn lowest_free_pages(&self) -> usize {
+        self.lowest_free.min(self.free_pages)
     }
 
     /// Number of free blocks at a given order.

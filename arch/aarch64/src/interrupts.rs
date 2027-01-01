@@ -3,8 +3,10 @@
 
 //! ARM64 interrupt handling: GIC, Generic Timer, exception vectors.
 //!
-//! GICv3 functions are available under `qemu-virt`.
-//! GICv2 functions live in the separate `gicv2` module under `tegra-x1`.
+//! GIC drivers live in separate modules: [`crate::gicv3`] for the
+//! GICv3 platforms (`qemu-virt`, `tegra234`) and [`crate::gicv2`] for
+//! `tegra-x1`. The GICv3 entry points are re-exported here so callers
+//! using the `interrupts::` path keep working.
 //!
 //! Timer, VBAR, and PSCI are platform-independent (same on both).
 //!
@@ -15,103 +17,29 @@
 
 use core::arch::asm;
 
-#[cfg(feature = "qemu-virt")]
-use crate::platform;
-
 /// Interrupt IDs.
 pub const TIMER_IRQ: u32 = 30; // EL1 physical timer PPI
+/// EL1 virtual timer PPI. The scheduler tick uses this timer: see
+/// [`vtimer_start`].
+pub const VTIMER_IRQ: u32 = 27;
 pub const IPI_IRQ: u32 = 0; // SGI 0
 
-// ─── GICv3 (QEMU virt only) ─────────────────────────────────────────────────
-
-#[cfg(feature = "qemu-virt")]
-mod gicv3 {
-    use super::*;
-
-    const GICD_BASE: usize = platform::GICD_BASE;
-    const GICR_BASE: usize = platform::GICR_BASE;
-
-    const GICD_CTLR: usize = 0x000;
-
-    const GICR_ISENABLER0: usize = 0x10100;
-    const GICR_IPRIORITYR0: usize = 0x10400;
-    const GICR_WAKER: usize = 0x14;
-
-    unsafe fn gicd_write(offset: usize, value: u32) {
-        let ptr = (GICD_BASE + offset) as *mut u32;
-        core::ptr::write_volatile(ptr, value);
-    }
-
-    unsafe fn gicr_read(offset: usize) -> u32 {
-        let ptr = (GICR_BASE + offset) as *const u32;
-        core::ptr::read_volatile(ptr)
-    }
-
-    unsafe fn gicr_write(offset: usize, value: u32) {
-        let ptr = (GICR_BASE + offset) as *mut u32;
-        core::ptr::write_volatile(ptr, value);
-    }
-
-    /// # Safety
-    /// Must be called with GICD mapped and accessible.
-    pub unsafe fn init_gicd() {
-        gicd_write(GICD_CTLR, 0);
-        // Enable with affinity routing: group 0, group 1, ARE_S
-        gicd_write(GICD_CTLR, (1 << 0) | (1 << 1) | (1 << 4));
-    }
-
-    /// # Safety
-    /// Must be called with GICR mapped and accessible.
-    pub unsafe fn init_gicr() {
-        let waker = gicr_read(GICR_WAKER);
-        gicr_write(GICR_WAKER, waker & !(1 << 1));
-        while gicr_read(GICR_WAKER) & (1 << 2) != 0 {
-            core::hint::spin_loop();
-        }
-        gicr_write(GICR_ISENABLER0, 1 << TIMER_IRQ);
-        let prio_offset = GICR_IPRIORITYR0 + (TIMER_IRQ as usize);
-        let ptr = (GICR_BASE + prio_offset) as *mut u8;
-        core::ptr::write_volatile(ptr, 0x20);
-    }
-
-    /// # Safety
-    /// Must be called at EL1 with ICC system registers accessible.
-    pub unsafe fn init_icc() {
-        let icc_sre: u64;
-        asm!("mrs {}, S3_0_C12_C12_5", out(reg) icc_sre, options(nomem, nostack));
-        asm!("msr S3_0_C12_C12_5, {}", in(reg) icc_sre | 1, options(nomem, nostack));
-        asm!("msr S3_0_C4_C6_0, {}", in(reg) 0xFFu64, options(nomem, nostack));
-        asm!("msr S3_0_C12_C12_7, {}", in(reg) 1u64, options(nomem, nostack));
-        asm!("msr S3_0_C12_C12_3, {}", in(reg) 0u64, options(nomem, nostack));
-    }
-
-    pub fn icc_iar() -> u32 {
-        let irq: u64;
-        unsafe {
-            asm!("mrs {}, S3_0_C12_C12_0", out(reg) irq, options(nomem, nostack));
-        }
-        irq as u32
-    }
-
-    pub fn icc_eoir(irq: u32) {
-        unsafe {
-            asm!("msr S3_0_C12_C12_1, {}", in(reg) irq as u64, options(nomem, nostack));
-        }
-    }
-
-    /// # Safety
-    /// Must be called with ICC system registers accessible.
-    pub unsafe fn send_sgi(target_list: u16, intid: u8) {
-        let val: u64 = (target_list as u64) | ((intid as u64) << 24);
-        asm!("msr S3_0_C12_C11_5, {}", in(reg) val, options(nomem, nostack));
-    }
-}
-
-// Re-export GICv3 functions under qemu-virt
-#[cfg(feature = "qemu-virt")]
-pub use gicv3::{icc_eoir, icc_iar, init_gicd, init_gicr, init_icc, send_sgi};
+// ─── GICv3 re-export ─────────────────────────────────────────────────────────
+//
+// The GICv3 driver was extracted to `crate::gicv3` (OpenSpec
+// `unikernel-orin-bringup-v1` task 2.13) so the `tegra234` platform can
+// share the exact same code path as `qemu-virt`. Re-exported here, on
+// the GICv3 platforms only, so existing `interrupts::`-path callers
+// keep resolving (task 2.14: `gicv3` for `qemu-virt` + `tegra234`,
+// `gicv2` stays for `tegra-x1`).
+#[cfg(any(feature = "qemu-virt", feature = "tegra234"))]
+pub use crate::gicv3::{icc_eoir, icc_iar, init_gicd, init_gicr, init_icc, send_sgi};
 
 // ─── ARM64 Generic Timer (platform-independent) ─────────────────────────────
+//
+// EL1 physical timer helpers, for the Tegra X1 GICv2 path (not wired up)
+// and for the tick's fallback, see [`Timer`]. The tick prefers the virtual
+// timer further down.
 
 /// Initialize the EL1 physical timer with a periodic-like countdown.
 ///
@@ -145,6 +73,231 @@ pub fn timer_status() -> u64 {
     val
 }
 
+// ─── Virtual timer (the scheduler tick) ─────────────────────────────────────
+//
+// The tick uses the EL1 *virtual* timer (`CNTV_*`, PPI 27) and not the
+// physical one above. A hypervisor can trap the physical timer and
+// counter (`CNTHCTL_EL2`), and KVM without VHE emulates every access to
+// them; the virtual timer cannot be trapped on ARMv8.0 and is the one a
+// guest is meant to use. With no hypervisor the two count the same once
+// `_start` has zeroed `CNTVOFF_EL2`. One code path is therefore meant to
+// serve QEMU, KVM on the Jetson, and bare metal. So far it has run under
+// QEMU's emulation only.
+
+/// `CNTV_CTL_EL0.ENABLE`.
+pub const CNTV_CTL_ENABLE: u64 = 1 << 0;
+/// `CNTV_CTL_EL0.IMASK`: timer runs but its interrupt is masked.
+pub const CNTV_CTL_IMASK: u64 = 1 << 1;
+/// `CNTV_CTL_EL0.ISTATUS`: the timer condition is met (read-only).
+pub const CNTV_CTL_ISTATUS: u64 = 1 << 2;
+
+// Checked at build time: this crate's unit tests are not run in CI.
+const _: () = assert!(CNTV_CTL_ENABLE == 0b001 && CNTV_CTL_IMASK == 0b010);
+const _: () = assert!(CNTV_CTL_ISTATUS == 0b100);
+const _: () = assert!(VTIMER_IRQ >= 16 && VTIMER_IRQ < 32);
+
+/// Read the virtual counter (`CNTVCT_EL0`).
+pub fn vcounter() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntvct_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Read the virtual timer's compare value (`CNTV_CVAL_EL0`).
+pub fn vtimer_deadline() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntv_cval_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Set the virtual timer's compare value. The timer's interrupt line is
+/// high for as long as the counter is at or past this value, so moving it
+/// into the future is also what lowers the line.
+pub fn vtimer_set_deadline(deadline: u64) {
+    unsafe {
+        asm!("msr cntv_cval_el0, {}", in(reg) deadline, options(nomem, nostack));
+        // Make sure the write has taken effect before the caller's next
+        // step, which in the interrupt handler is the end-of-interrupt.
+        asm!("isb", options(nomem, nostack));
+    }
+}
+
+/// Start the virtual timer with its first interrupt at `deadline`.
+///
+/// # Safety
+/// The interrupt controller must be ready to deliver [`VTIMER_IRQ`] and an
+/// IRQ handler must be installed before interrupts are unmasked.
+pub unsafe fn vtimer_start(deadline: u64) {
+    vtimer_set_deadline(deadline);
+    asm!("msr cntv_ctl_el0, {}", in(reg) CNTV_CTL_ENABLE, options(nomem, nostack));
+    asm!("isb", options(nomem, nostack));
+}
+
+/// Stop the virtual timer and mask its interrupt.
+pub fn vtimer_stop() {
+    unsafe {
+        asm!("msr cntv_ctl_el0, {}", in(reg) CNTV_CTL_IMASK, options(nomem, nostack));
+        asm!("isb", options(nomem, nostack));
+    }
+}
+
+/// Read the virtual timer's control register (`CNTV_CTL_EL0`).
+pub fn vtimer_control() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, cntv_ctl_el0", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+// ─── Either timer, for the tick ─────────────────────────────────────────────
+
+/// Which EL1 timer drives the tick.
+///
+/// The virtual one is the normal choice (see above). The physical one is
+/// there for hardware whose secure firmware keeps the virtual timer's
+/// interrupt: UEFI on Tegra234 is known to use the physical timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timer {
+    Virtual,
+    Physical,
+}
+
+impl Timer {
+    /// The private interrupt the timer raises.
+    pub const fn irq(self) -> u32 {
+        match self {
+            Self::Virtual => VTIMER_IRQ,
+            Self::Physical => TIMER_IRQ,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Virtual => "virtual timer",
+            Self::Physical => "physical timer",
+        }
+    }
+
+    /// The counter this timer compares against.
+    pub fn counter(self) -> u64 {
+        match self {
+            Self::Virtual => vcounter(),
+            Self::Physical => {
+                let val: u64;
+                unsafe {
+                    asm!("mrs {}, cntpct_el0", out(reg) val, options(nomem, nostack));
+                }
+                val
+            }
+        }
+    }
+
+    pub fn deadline(self) -> u64 {
+        match self {
+            Self::Virtual => vtimer_deadline(),
+            Self::Physical => {
+                let val: u64;
+                unsafe {
+                    asm!("mrs {}, cntp_cval_el0", out(reg) val, options(nomem, nostack));
+                }
+                val
+            }
+        }
+    }
+
+    /// As [`vtimer_set_deadline`].
+    pub fn set_deadline(self, deadline: u64) {
+        match self {
+            Self::Virtual => vtimer_set_deadline(deadline),
+            Self::Physical => unsafe {
+                asm!("msr cntp_cval_el0, {}", in(reg) deadline, options(nomem, nostack));
+                asm!("isb", options(nomem, nostack));
+            },
+        }
+    }
+
+    /// Start the timer with its first interrupt at `deadline`.
+    ///
+    /// # Safety
+    /// As [`vtimer_start`].
+    pub unsafe fn start(self, deadline: u64) {
+        match self {
+            Self::Virtual => vtimer_start(deadline),
+            Self::Physical => {
+                self.set_deadline(deadline);
+                asm!("msr cntp_ctl_el0, {}", in(reg) CNTV_CTL_ENABLE, options(nomem, nostack));
+                asm!("isb", options(nomem, nostack));
+            }
+        }
+    }
+
+    /// Stop the timer and mask its interrupt.
+    pub fn stop(self) {
+        match self {
+            Self::Virtual => vtimer_stop(),
+            Self::Physical => {
+                timer_disable();
+                unsafe { asm!("isb", options(nomem, nostack)) };
+            }
+        }
+    }
+
+    /// The control register. Same bits for both timers.
+    pub fn control(self) -> u64 {
+        match self {
+            Self::Virtual => vtimer_control(),
+            Self::Physical => timer_status(),
+        }
+    }
+}
+
+// ─── CPU interrupt mask ─────────────────────────────────────────────────────
+
+/// `ISR_EL1.I`: an IRQ is pending at the CPU, whether or not it is masked.
+pub const ISR_EL1_IRQ: u64 = 1 << 7;
+
+/// Read `ISR_EL1`: which interrupt kinds are pending at this CPU.
+pub fn pending_at_cpu() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, isr_el1", out(reg) val, options(nomem, nostack));
+    }
+    val
+}
+
+/// Let the CPU take IRQs (clear `PSTATE.I`). FIQ, SError and debug
+/// exceptions stay masked.
+///
+/// # Safety
+/// `VBAR_EL1` must point at a vector table with a working IRQ entry.
+pub unsafe fn irq_unmask() {
+    asm!("msr daifclr, #2", options(nomem, nostack));
+    // After this synchronisation an interrupt that is already pending
+    // has been taken by the time the function returns.
+    asm!("isb", options(nomem, nostack));
+}
+
+/// Stop the CPU taking IRQs (set `PSTATE.I`).
+pub fn irq_mask() {
+    unsafe {
+        asm!("msr daifset, #2", options(nomem, nostack));
+    }
+}
+
+/// The exception level the CPU is running at (`CurrentEL`).
+pub fn current_el() -> u64 {
+    let val: u64;
+    unsafe {
+        asm!("mrs {}, CurrentEL", out(reg) val, options(nomem, nostack));
+    }
+    (val >> 2) & 0x3
+}
+
 // ─── Exception Vector Table ─────────────────────────────────────────────────
 
 /// Install the exception vector table.
@@ -160,6 +313,26 @@ pub unsafe fn set_vbar(vbar: u64) {
 // ─── PSCI (Power State Coordination Interface) ──────────────────────────────
 
 const PSCI_CPU_ON: u64 = 0xC400_0003;
+#[cfg(not(feature = "contained"))]
+const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+
+/// Ask the firmware to switch the machine off (PSCI 1.1, 5.10). Does not
+/// return if it works. `hvc` is for machines whose device tree says that a
+/// hypervisor answers, not the firmware.
+#[cfg(not(feature = "contained"))]
+pub fn psci_system_off(hvc: bool) -> i64 {
+    let mut x0 = PSCI_SYSTEM_OFF;
+    // SAFETY: a firmware call. By its calling convention it may change
+    // x0-x17 and keeps everything else.
+    unsafe {
+        if hvc {
+            asm!("hvc #0", inout("x0") x0, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack));
+        } else {
+            asm!("smc #0", inout("x0") x0, out("x1") _, out("x2") _, out("x3") _, clobber_abi("C"), options(nostack));
+        }
+    }
+    x0 as i64
+}
 
 /// Start an application processor using PSCI CPU_ON.
 ///
@@ -196,6 +369,7 @@ mod tests {
     #[test]
     fn test_interrupt_constants() {
         assert_eq!(TIMER_IRQ, 30);
+        assert_eq!(VTIMER_IRQ, 27);
         assert_eq!(IPI_IRQ, 0);
     }
 }

@@ -1,0 +1,29 @@
+name: "SmallAIOS CodeQL Configuration"
+
+# This configuration is consumed by the workflow-driven CodeQL setup in
+# .github/workflows/codeql.yml. The workflow passes `config-file:` to
+# `github/codeql-action/init`, which then honors the directives below.
+#
+# The policy is in docs/code-quality.md; the normative rules are in
+# openspec/specs/codeql-suppression-policy/. When CodeQL reports a false
+# positive:
+#   1. Change the code if that is reasonable.
+#   2. Move test vectors into a sibling `*_test_vectors.rs` (or
+#      `test_vectors/<topic>.rs`). The `paths-ignore` globs below cover them.
+#   3. Otherwise record the alert in docs/codeql-dismissals.md and ask the
+#      owner before it is dismissed on GitHub.
+#
+# Do not add `query-filters` with source paths: the filters select queries by
+# their metadata (id, tags, ...), so an entry with `paths:` has no effect.
+
+# ────────────────────────────────────────────────────────────────────────────
+# Path filters
+# ────────────────────────────────────────────────────────────────────────────
+#
+# Files matching these globs are excluded from every query. Reserved
+# for modules whose only contents are known-answer-test (KAT) vectors or
+# other reference fixtures. Byte-array constants in these files would
+# otherwise re-fire `rust/hard-coded-cryptographic-value` on every scan.
+paths-ignore:
+  - "**/*_test_vectors.rs"
+  - "**/test_vectors/**"

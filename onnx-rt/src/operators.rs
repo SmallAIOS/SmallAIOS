@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::byte_io::{
-    allocate_tensor_data, read_f32, read_i32, read_i64, write_f32, write_i32, write_i64, I64_SIZE,
+    allocate_tensor_data, read_f32, read_i32, read_i64, write_f32, write_i32, write_i64,
 };
-use crate::tensor::{DataType, Tensor, TensorShape};
+use crate::onnx_types::AttributeProto;
+use crate::tensor::{bf16_to_f32, f32_to_bf16, DataType, Tensor, TensorShape};
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -43,6 +44,35 @@ impl fmt::Display for OpError {
             OpError::InvalidAttribute(msg) => write!(f, "invalid attribute: {}", msg),
             OpError::InternalError(msg) => write!(f, "internal error: {}", msg),
             OpError::NotImplemented => write!(f, "operator not implemented"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator domain
+// ---------------------------------------------------------------------------
+
+/// ONNX operator domain. SmallAIOS distinguishes the standard ONNX op set
+/// from the `com.microsoft` contrib op set so that operators with the same
+/// name but different semantics can coexist in the registry (see the
+/// `microsoft-fused-ops-v1` OpenSpec change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Domain {
+    /// The default ONNX operator set (`""` or `"ai.onnx"`).
+    StandardOnnx,
+    /// The `com.microsoft` contrib op set: fused operators emitted by
+    /// HuggingFace `optimum-cli export onnx` for modern decoder-only LLMs.
+    MicrosoftFused,
+}
+
+impl Domain {
+    /// Parse an ONNX `NodeProto.domain` string to a [`Domain`]. The empty
+    /// string and `"ai.onnx"` both map to [`Domain::StandardOnnx`].
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "" | "ai.onnx" => Some(Domain::StandardOnnx),
+            "com.microsoft" => Some(Domain::MicrosoftFused),
+            _ => None,
         }
     }
 }
@@ -128,9 +158,294 @@ pub enum OpKind {
     ReduceMean,
     /// Reduce tensor by computing the sum.
     ReduceSum,
+
+    // ---- Tier 2: math primitives ----
+    /// Element-wise power.
+    Pow,
+    /// Element-wise square root.
+    Sqrt,
+    /// Element-wise natural exponential.
+    Exp,
+    /// Element-wise natural logarithm.
+    Log,
+    /// Element-wise error function.
+    Erf,
+    /// Element-wise negation.
+    Neg,
+    /// Element-wise absolute value.
+    Abs,
+    /// Element-wise floor.
+    Floor,
+    /// Element-wise ceiling.
+    Ceil,
+    /// Element-wise rounding.
+    Round,
+
+    // ---- Tier 2: comparison and selection ----
+    /// Element-wise equality.
+    Equal,
+    /// Element-wise inequality.
+    NotEqual,
+    /// Element-wise less-than.
+    Less,
+    /// Element-wise less-than-or-equal.
+    LessOrEqual,
+    /// Element-wise greater-than.
+    Greater,
+    /// Element-wise greater-than-or-equal.
+    GreaterOrEqual,
+    /// Element-wise ternary select.
+    Where,
+    /// Element-wise minimum.
+    Min,
+    /// Element-wise maximum.
+    Max,
+    /// Element-wise boolean negation.
+    Not,
+
+    // ---- Tier 2: composite activations ----
+    /// Gaussian Error Linear Unit.
+    Gelu,
+    /// Leaky ReLU.
+    LeakyRelu,
+    /// Exponential Linear Unit.
+    Elu,
+    /// Sigmoid Linear Unit (Swish/SiLU).
+    Swish,
+
+    // ---- Tier 2: recurrent ----
+    /// Basic RNN.
+    RNN,
+    /// Long Short-Term Memory.
+    LSTM,
+    /// Gated Recurrent Unit.
+    GRU,
+
+    // ---- Tier 2: transformer building blocks ----
+    /// Split tensor along an axis.
+    Split,
+    /// Expand (broadcast) to a target shape.
+    Expand,
+    /// Repeat tensor along axes.
+    Tile,
+    /// One-hot encoding.
+    OneHot,
+    /// Einstein summation.
+    Einsum,
+
+    // ---- Tier 2: quantized ----
+    /// Float -> int8/uint8 quantization.
+    QuantizeLinear,
+    /// int8/uint8 -> float dequantization.
+    DequantizeLinear,
+    /// Quantized matrix multiply.
+    QLinearMatMul,
+    /// Quantized convolution.
+    QLinearConv,
+
+    // ---- Tier 3 (Phase 1): transformer-model math ----
+    /// Element-wise modulo.
+    Mod,
+    /// Element-wise sine.
+    Sin,
+    /// Element-wise cosine.
+    Cos,
+    /// Element-wise reciprocal (1/x).
+    Reciprocal,
+    /// Element-wise sign function.
+    Sign,
+    /// Variadic element-wise sum.
+    Sum,
+    /// Variadic element-wise mean.
+    Mean,
+    /// Element-wise boolean AND.
+    And,
+    /// Element-wise boolean OR.
+    Or,
+    /// Numerically-stable log-softmax.
+    LogSoftmax,
+
+    // ---- Tier 3 (Phase 1): reductions ----
+    /// Reduce by maximum.
+    ReduceMax,
+    /// Reduce by minimum.
+    ReduceMin,
+    /// Reduce by product.
+    ReduceProd,
+    /// Argmax (index of max).
+    ArgMax,
+    /// Argmin (index of min).
+    ArgMin,
+
+    // ---- Tier 3 (Phase 1): shape / data movement ----
+    /// Runtime tensor shape.
+    Shape,
+    /// Runtime tensor element count.
+    Size,
+    /// Identity pass-through.
+    Identity,
+    /// Constant value (attribute-decoded).
+    Constant,
+    /// Broadcast a scalar to a shape.
+    ConstantOfShape,
+    /// Construct a 1-D arithmetic sequence.
+    Range,
+    /// Upper/lower triangular mask.
+    Trilu,
+    /// Cumulative sum along an axis.
+    CumSum,
+    /// N-dimensional gather.
+    GatherND,
+    /// N-dimensional scatter.
+    ScatterND,
+
+    // ---- Phase 1 vision: image ops ----
+    /// 2D image resize (nearest/bilinear).
+    Resize,
+    /// Rearrange depth into spatial blocks.
+    DepthToSpace,
+    /// Rearrange spatial blocks into depth.
+    SpaceToDepth,
+    /// Region-of-interest align (bilinear avg).
+    RoiAlign,
+    /// 2D grid sampling (bilinear/nearest).
+    GridSample,
+    /// Global max pooling.
+    GlobalMaxPool,
+    /// Symmetric crop/pad to target shape.
+    CenterCropPad,
+
+    // ---- Phase 1 vision: data selection ----
+    /// Top-k values and indices along an axis.
+    TopK,
+    /// Select elements where condition is true.
+    Compress,
+    /// Indices of non-zero elements.
+    NonZero,
+    /// Unique values (primary output only).
+    Unique,
+    /// Element-wise gather along an axis.
+    GatherElements,
+    /// Element-wise scatter along an axis.
+    ScatterElements,
+
+    // ---- Phase 1 vision: normalization ----
+    /// Group normalization.
+    GroupNormalization,
+    /// Instance normalization.
+    InstanceNormalization,
+
+    // ---- Phase 1 vision: composite activations ----
+    /// Hard sigmoid (clipped affine).
+    HardSigmoid,
+    /// Hard swish (x * relu6(x+3)/6).
+    HardSwish,
+    /// Parametric ReLU (per-channel negative slope).
+    PRelu,
+    /// Mish activation (x * tanh(softplus(x))).
+    Mish,
+
+    // ---- Phase 2 (generative-llm-v1): control flow ----
+    /// Conditional branch selecting `then_branch` or `else_branch`.
+    If,
+    /// Iterated sub-graph with loop-carried state.
+    Loop,
+    /// Sequence-axis scan over an inner body.
+    Scan,
+
+    // ---- Phase 2: generative / quantized LLM primitives ----
+    /// RMS-based layer normalization (LLaMA/Mistral).
+    RMSNormalization,
+    /// Integer matrix multiply with zero-point folding.
+    MatMulInteger,
+    /// Compute scale + zero-point at runtime and quantize.
+    DynamicQuantizeLinear,
+
+    // ---- Phase 2: samplers / random ----
+    /// Gaussian random tensor.
+    RandomNormal,
+    /// Gaussian random tensor with input-derived shape.
+    RandomNormalLike,
+    /// Uniform random tensor.
+    RandomUniform,
+    /// Uniform random tensor with input-derived shape.
+    RandomUniformLike,
+    /// Multinomial sampling (per-row categorical).
+    Multinomial,
+    /// Bernoulli draws (per-element probability).
+    Bernoulli,
+    /// Dropout (inference-mode pass-through by default).
+    Dropout,
+    /// Identity matrix generator.
+    EyeLike,
+
+    // ---- Phase 2: extra reductions ----
+    /// Sum of absolute values.
+    ReduceL1,
+    /// Euclidean norm.
+    ReduceL2,
+    /// Log of sum.
+    ReduceLogSum,
+    /// Log of sum of exponentials.
+    ReduceLogSumExp,
+    /// Sum of squares.
+    ReduceSumSquare,
+
+    // ---- Phase 2: normalization + elementwise ----
+    /// Lp normalization.
+    LpNormalization,
+    /// Mean/variance normalization.
+    MeanVarianceNormalization,
+    /// Softplus activation: ln(1 + e^x).
+    Softplus,
+
+    // ---- microsoft-fused-ops-v1: com.microsoft-domain fused LLM ops ----
+    /// `com.microsoft.SimplifiedLayerNormalization` — RMSNorm alias used
+    /// by canonical HF ONNX exports of Llama / Gemma / DeepSeek.
+    SimplifiedLayerNormalization,
+    /// `com.microsoft.SkipSimplifiedLayerNormalization` — fused residual
+    /// add + RMSNorm, emits both the normalized output and the pre-sum.
+    SkipSimplifiedLayerNormalization,
+    /// `com.microsoft.RotaryEmbedding` — standalone fused RoPE op used by
+    /// DeepSeek upstream of MultiHeadAttention.
+    RotaryEmbedding,
+    /// `com.microsoft.MultiHeadAttention` — non-grouped attention fusion
+    /// with KV-cache support (DeepSeek).
+    MultiHeadAttention,
+    /// `com.microsoft.GroupQueryAttention` — grouped-query attention with
+    /// fused RoPE, KV-cache concat, and on-the-fly causal masking
+    /// (Llama / Gemma).
+    GroupQueryAttention,
 }
 
 impl OpKind {
+    /// Returns the [`Domain`] this operator belongs to. Every variant
+    /// except the `microsoft-fused-ops-v1` additions is
+    /// [`Domain::StandardOnnx`].
+    pub fn domain(&self) -> Domain {
+        match self {
+            OpKind::SimplifiedLayerNormalization
+            | OpKind::SkipSimplifiedLayerNormalization
+            | OpKind::RotaryEmbedding
+            | OpKind::MultiHeadAttention
+            | OpKind::GroupQueryAttention => Domain::MicrosoftFused,
+            _ => Domain::StandardOnnx,
+        }
+    }
+
+    /// Resolve a `(domain, op_type)` pair to a canonical [`OpKind`]
+    /// variant. Used by the dispatcher to differentiate standard-domain
+    /// ops from `com.microsoft`-domain contrib ops that may share names.
+    pub fn lookup_by_domain_and_name(domain: &str, name: &str) -> Option<Self> {
+        let d = Domain::parse_str(domain)?;
+        let kind = Self::parse_str(name)?;
+        if kind.domain() == d {
+            Some(kind)
+        } else {
+            None
+        }
+    }
+
     /// Converts an ONNX operator type string to an `OpKind`.
     ///
     /// Returns `None` if the operator name is not recognized.
@@ -165,6 +480,132 @@ impl OpKind {
             "Clip" => Some(OpKind::Clip),
             "ReduceMean" => Some(OpKind::ReduceMean),
             "ReduceSum" => Some(OpKind::ReduceSum),
+            // Tier 2: math
+            "Pow" => Some(OpKind::Pow),
+            "Sqrt" => Some(OpKind::Sqrt),
+            "Exp" => Some(OpKind::Exp),
+            "Log" => Some(OpKind::Log),
+            "Erf" => Some(OpKind::Erf),
+            "Neg" => Some(OpKind::Neg),
+            "Abs" => Some(OpKind::Abs),
+            "Floor" => Some(OpKind::Floor),
+            "Ceil" => Some(OpKind::Ceil),
+            "Round" => Some(OpKind::Round),
+            // Tier 2: comparison
+            "Equal" => Some(OpKind::Equal),
+            "NotEqual" => Some(OpKind::NotEqual),
+            "Less" => Some(OpKind::Less),
+            "LessOrEqual" => Some(OpKind::LessOrEqual),
+            "Greater" => Some(OpKind::Greater),
+            "GreaterOrEqual" => Some(OpKind::GreaterOrEqual),
+            "Where" => Some(OpKind::Where),
+            "Min" => Some(OpKind::Min),
+            "Max" => Some(OpKind::Max),
+            "Not" => Some(OpKind::Not),
+            // Tier 2: activations
+            "Gelu" => Some(OpKind::Gelu),
+            "LeakyRelu" => Some(OpKind::LeakyRelu),
+            "Elu" => Some(OpKind::Elu),
+            "Swish" => Some(OpKind::Swish),
+            // Tier 2: recurrent
+            "RNN" => Some(OpKind::RNN),
+            "LSTM" => Some(OpKind::LSTM),
+            "GRU" => Some(OpKind::GRU),
+            // Tier 2: transformer
+            "Split" => Some(OpKind::Split),
+            "Expand" => Some(OpKind::Expand),
+            "Tile" => Some(OpKind::Tile),
+            "OneHot" => Some(OpKind::OneHot),
+            "Einsum" => Some(OpKind::Einsum),
+            // Tier 2: quantized
+            "QuantizeLinear" => Some(OpKind::QuantizeLinear),
+            "DequantizeLinear" => Some(OpKind::DequantizeLinear),
+            "QLinearMatMul" => Some(OpKind::QLinearMatMul),
+            "QLinearConv" => Some(OpKind::QLinearConv),
+            // Tier 3 Phase 1: math
+            "Mod" => Some(OpKind::Mod),
+            "Sin" => Some(OpKind::Sin),
+            "Cos" => Some(OpKind::Cos),
+            "Reciprocal" => Some(OpKind::Reciprocal),
+            "Sign" => Some(OpKind::Sign),
+            "Sum" => Some(OpKind::Sum),
+            "Mean" => Some(OpKind::Mean),
+            "And" => Some(OpKind::And),
+            "Or" => Some(OpKind::Or),
+            "LogSoftmax" => Some(OpKind::LogSoftmax),
+            // Tier 3 Phase 1: reductions
+            "ReduceMax" => Some(OpKind::ReduceMax),
+            "ReduceMin" => Some(OpKind::ReduceMin),
+            "ReduceProd" => Some(OpKind::ReduceProd),
+            "ArgMax" => Some(OpKind::ArgMax),
+            "ArgMin" => Some(OpKind::ArgMin),
+            // Tier 3 Phase 1: shape / data
+            "Shape" => Some(OpKind::Shape),
+            "Size" => Some(OpKind::Size),
+            "Identity" => Some(OpKind::Identity),
+            "Constant" => Some(OpKind::Constant),
+            "ConstantOfShape" => Some(OpKind::ConstantOfShape),
+            "Range" => Some(OpKind::Range),
+            "Trilu" => Some(OpKind::Trilu),
+            "CumSum" => Some(OpKind::CumSum),
+            "GatherND" => Some(OpKind::GatherND),
+            "ScatterND" => Some(OpKind::ScatterND),
+            // Phase 1 vision: image
+            "Resize" => Some(OpKind::Resize),
+            "DepthToSpace" => Some(OpKind::DepthToSpace),
+            "SpaceToDepth" => Some(OpKind::SpaceToDepth),
+            "RoiAlign" => Some(OpKind::RoiAlign),
+            "GridSample" => Some(OpKind::GridSample),
+            "GlobalMaxPool" => Some(OpKind::GlobalMaxPool),
+            "CenterCropPad" => Some(OpKind::CenterCropPad),
+            // Phase 1 vision: data selection
+            "TopK" => Some(OpKind::TopK),
+            "Compress" => Some(OpKind::Compress),
+            "NonZero" => Some(OpKind::NonZero),
+            "Unique" => Some(OpKind::Unique),
+            "GatherElements" => Some(OpKind::GatherElements),
+            "ScatterElements" => Some(OpKind::ScatterElements),
+            // Phase 1 vision: normalization
+            "GroupNormalization" => Some(OpKind::GroupNormalization),
+            "InstanceNormalization" => Some(OpKind::InstanceNormalization),
+            // Phase 1 vision: activations
+            "HardSigmoid" => Some(OpKind::HardSigmoid),
+            "HardSwish" => Some(OpKind::HardSwish),
+            "PRelu" => Some(OpKind::PRelu),
+            "Mish" => Some(OpKind::Mish),
+            // Phase 2: control flow
+            "If" => Some(OpKind::If),
+            "Loop" => Some(OpKind::Loop),
+            "Scan" => Some(OpKind::Scan),
+            // Phase 2: generative / quantized
+            "RMSNormalization" => Some(OpKind::RMSNormalization),
+            "MatMulInteger" => Some(OpKind::MatMulInteger),
+            "DynamicQuantizeLinear" => Some(OpKind::DynamicQuantizeLinear),
+            // Phase 2: random / samplers
+            "RandomNormal" => Some(OpKind::RandomNormal),
+            "RandomNormalLike" => Some(OpKind::RandomNormalLike),
+            "RandomUniform" => Some(OpKind::RandomUniform),
+            "RandomUniformLike" => Some(OpKind::RandomUniformLike),
+            "Multinomial" => Some(OpKind::Multinomial),
+            "Bernoulli" => Some(OpKind::Bernoulli),
+            "Dropout" => Some(OpKind::Dropout),
+            "EyeLike" => Some(OpKind::EyeLike),
+            // Phase 2: reductions
+            "ReduceL1" => Some(OpKind::ReduceL1),
+            "ReduceL2" => Some(OpKind::ReduceL2),
+            "ReduceLogSum" => Some(OpKind::ReduceLogSum),
+            "ReduceLogSumExp" => Some(OpKind::ReduceLogSumExp),
+            "ReduceSumSquare" => Some(OpKind::ReduceSumSquare),
+            // Phase 2: normalization / elementwise
+            "LpNormalization" => Some(OpKind::LpNormalization),
+            "MeanVarianceNormalization" => Some(OpKind::MeanVarianceNormalization),
+            "Softplus" => Some(OpKind::Softplus),
+            // microsoft-fused-ops-v1: com.microsoft-domain fused LLM ops
+            "SimplifiedLayerNormalization" => Some(OpKind::SimplifiedLayerNormalization),
+            "SkipSimplifiedLayerNormalization" => Some(OpKind::SkipSimplifiedLayerNormalization),
+            "RotaryEmbedding" => Some(OpKind::RotaryEmbedding),
+            "MultiHeadAttention" => Some(OpKind::MultiHeadAttention),
+            "GroupQueryAttention" => Some(OpKind::GroupQueryAttention),
             _ => None,
         }
     }
@@ -201,6 +642,115 @@ impl OpKind {
             OpKind::Clip => "Clip",
             OpKind::ReduceMean => "ReduceMean",
             OpKind::ReduceSum => "ReduceSum",
+            OpKind::Pow => "Pow",
+            OpKind::Sqrt => "Sqrt",
+            OpKind::Exp => "Exp",
+            OpKind::Log => "Log",
+            OpKind::Erf => "Erf",
+            OpKind::Neg => "Neg",
+            OpKind::Abs => "Abs",
+            OpKind::Floor => "Floor",
+            OpKind::Ceil => "Ceil",
+            OpKind::Round => "Round",
+            OpKind::Equal => "Equal",
+            OpKind::NotEqual => "NotEqual",
+            OpKind::Less => "Less",
+            OpKind::LessOrEqual => "LessOrEqual",
+            OpKind::Greater => "Greater",
+            OpKind::GreaterOrEqual => "GreaterOrEqual",
+            OpKind::Where => "Where",
+            OpKind::Min => "Min",
+            OpKind::Max => "Max",
+            OpKind::Not => "Not",
+            OpKind::Gelu => "Gelu",
+            OpKind::LeakyRelu => "LeakyRelu",
+            OpKind::Elu => "Elu",
+            OpKind::Swish => "Swish",
+            OpKind::RNN => "RNN",
+            OpKind::LSTM => "LSTM",
+            OpKind::GRU => "GRU",
+            OpKind::Split => "Split",
+            OpKind::Expand => "Expand",
+            OpKind::Tile => "Tile",
+            OpKind::OneHot => "OneHot",
+            OpKind::Einsum => "Einsum",
+            OpKind::QuantizeLinear => "QuantizeLinear",
+            OpKind::DequantizeLinear => "DequantizeLinear",
+            OpKind::QLinearMatMul => "QLinearMatMul",
+            OpKind::QLinearConv => "QLinearConv",
+            OpKind::Mod => "Mod",
+            OpKind::Sin => "Sin",
+            OpKind::Cos => "Cos",
+            OpKind::Reciprocal => "Reciprocal",
+            OpKind::Sign => "Sign",
+            OpKind::Sum => "Sum",
+            OpKind::Mean => "Mean",
+            OpKind::And => "And",
+            OpKind::Or => "Or",
+            OpKind::LogSoftmax => "LogSoftmax",
+            OpKind::ReduceMax => "ReduceMax",
+            OpKind::ReduceMin => "ReduceMin",
+            OpKind::ReduceProd => "ReduceProd",
+            OpKind::ArgMax => "ArgMax",
+            OpKind::ArgMin => "ArgMin",
+            OpKind::Shape => "Shape",
+            OpKind::Size => "Size",
+            OpKind::Identity => "Identity",
+            OpKind::Constant => "Constant",
+            OpKind::ConstantOfShape => "ConstantOfShape",
+            OpKind::Range => "Range",
+            OpKind::Trilu => "Trilu",
+            OpKind::CumSum => "CumSum",
+            OpKind::GatherND => "GatherND",
+            OpKind::ScatterND => "ScatterND",
+            OpKind::Resize => "Resize",
+            OpKind::DepthToSpace => "DepthToSpace",
+            OpKind::SpaceToDepth => "SpaceToDepth",
+            OpKind::RoiAlign => "RoiAlign",
+            OpKind::GridSample => "GridSample",
+            OpKind::GlobalMaxPool => "GlobalMaxPool",
+            OpKind::CenterCropPad => "CenterCropPad",
+            OpKind::TopK => "TopK",
+            OpKind::Compress => "Compress",
+            OpKind::NonZero => "NonZero",
+            OpKind::Unique => "Unique",
+            OpKind::GatherElements => "GatherElements",
+            OpKind::ScatterElements => "ScatterElements",
+            OpKind::GroupNormalization => "GroupNormalization",
+            OpKind::InstanceNormalization => "InstanceNormalization",
+            OpKind::HardSigmoid => "HardSigmoid",
+            OpKind::HardSwish => "HardSwish",
+            OpKind::PRelu => "PRelu",
+            OpKind::Mish => "Mish",
+            // Phase 2
+            OpKind::If => "If",
+            OpKind::Loop => "Loop",
+            OpKind::Scan => "Scan",
+            OpKind::RMSNormalization => "RMSNormalization",
+            OpKind::MatMulInteger => "MatMulInteger",
+            OpKind::DynamicQuantizeLinear => "DynamicQuantizeLinear",
+            OpKind::RandomNormal => "RandomNormal",
+            OpKind::RandomNormalLike => "RandomNormalLike",
+            OpKind::RandomUniform => "RandomUniform",
+            OpKind::RandomUniformLike => "RandomUniformLike",
+            OpKind::Multinomial => "Multinomial",
+            OpKind::Bernoulli => "Bernoulli",
+            OpKind::Dropout => "Dropout",
+            OpKind::EyeLike => "EyeLike",
+            OpKind::ReduceL1 => "ReduceL1",
+            OpKind::ReduceL2 => "ReduceL2",
+            OpKind::ReduceLogSum => "ReduceLogSum",
+            OpKind::ReduceLogSumExp => "ReduceLogSumExp",
+            OpKind::ReduceSumSquare => "ReduceSumSquare",
+            OpKind::LpNormalization => "LpNormalization",
+            OpKind::MeanVarianceNormalization => "MeanVarianceNormalization",
+            OpKind::Softplus => "Softplus",
+            // microsoft-fused-ops-v1
+            OpKind::SimplifiedLayerNormalization => "SimplifiedLayerNormalization",
+            OpKind::SkipSimplifiedLayerNormalization => "SkipSimplifiedLayerNormalization",
+            OpKind::RotaryEmbedding => "RotaryEmbedding",
+            OpKind::MultiHeadAttention => "MultiHeadAttention",
+            OpKind::GroupQueryAttention => "GroupQueryAttention",
         }
     }
 }
@@ -240,6 +790,118 @@ const ALL_OPS: &[OpKind] = &[
     OpKind::Clip,
     OpKind::ReduceMean,
     OpKind::ReduceSum,
+    // Tier 2
+    OpKind::Pow,
+    OpKind::Sqrt,
+    OpKind::Exp,
+    OpKind::Log,
+    OpKind::Erf,
+    OpKind::Neg,
+    OpKind::Abs,
+    OpKind::Floor,
+    OpKind::Ceil,
+    OpKind::Round,
+    OpKind::Equal,
+    OpKind::NotEqual,
+    OpKind::Less,
+    OpKind::LessOrEqual,
+    OpKind::Greater,
+    OpKind::GreaterOrEqual,
+    OpKind::Where,
+    OpKind::Min,
+    OpKind::Max,
+    OpKind::Not,
+    OpKind::Gelu,
+    OpKind::LeakyRelu,
+    OpKind::Elu,
+    OpKind::Swish,
+    OpKind::RNN,
+    OpKind::LSTM,
+    OpKind::GRU,
+    OpKind::Split,
+    OpKind::Expand,
+    OpKind::Tile,
+    OpKind::OneHot,
+    OpKind::Einsum,
+    OpKind::QuantizeLinear,
+    OpKind::DequantizeLinear,
+    OpKind::QLinearMatMul,
+    OpKind::QLinearConv,
+    // Tier 3 Phase 1
+    OpKind::Mod,
+    OpKind::Sin,
+    OpKind::Cos,
+    OpKind::Reciprocal,
+    OpKind::Sign,
+    OpKind::Sum,
+    OpKind::Mean,
+    OpKind::And,
+    OpKind::Or,
+    OpKind::LogSoftmax,
+    OpKind::ReduceMax,
+    OpKind::ReduceMin,
+    OpKind::ReduceProd,
+    OpKind::ArgMax,
+    OpKind::ArgMin,
+    OpKind::Shape,
+    OpKind::Size,
+    OpKind::Identity,
+    OpKind::Constant,
+    OpKind::ConstantOfShape,
+    OpKind::Range,
+    OpKind::Trilu,
+    OpKind::CumSum,
+    OpKind::GatherND,
+    OpKind::ScatterND,
+    // Phase 1 vision
+    OpKind::Resize,
+    OpKind::DepthToSpace,
+    OpKind::SpaceToDepth,
+    OpKind::RoiAlign,
+    OpKind::GridSample,
+    OpKind::GlobalMaxPool,
+    OpKind::CenterCropPad,
+    OpKind::TopK,
+    OpKind::Compress,
+    OpKind::NonZero,
+    OpKind::Unique,
+    OpKind::GatherElements,
+    OpKind::ScatterElements,
+    OpKind::GroupNormalization,
+    OpKind::InstanceNormalization,
+    OpKind::HardSigmoid,
+    OpKind::HardSwish,
+    OpKind::PRelu,
+    OpKind::Mish,
+    // Phase 2 (generative-llm-v1)
+    OpKind::If,
+    OpKind::Loop,
+    OpKind::Scan,
+    OpKind::RMSNormalization,
+    OpKind::MatMulInteger,
+    OpKind::DynamicQuantizeLinear,
+    OpKind::RandomNormal,
+    OpKind::RandomNormalLike,
+    OpKind::RandomUniform,
+    OpKind::RandomUniformLike,
+    OpKind::Multinomial,
+    OpKind::Bernoulli,
+    OpKind::Dropout,
+    OpKind::EyeLike,
+    OpKind::ReduceL1,
+    OpKind::ReduceL2,
+    OpKind::ReduceLogSum,
+    OpKind::ReduceLogSumExp,
+    OpKind::ReduceSumSquare,
+    OpKind::LpNormalization,
+    OpKind::MeanVarianceNormalization,
+    OpKind::Softplus,
+    // microsoft-fused-ops-v1: com.microsoft-domain fused LLM operators
+    OpKind::SimplifiedLayerNormalization,
+    OpKind::SkipSimplifiedLayerNormalization,
+    OpKind::RotaryEmbedding,
+    OpKind::MultiHeadAttention,
+    OpKind::GroupQueryAttention,
 ];
 
 /// Registry of supported ONNX operators.
@@ -281,6 +943,357 @@ impl OperatorRegistry {
 }
 
 // ---------------------------------------------------------------------------
+// Operator coverage inventory
+// ---------------------------------------------------------------------------
+
+/// Coverage roadmap phases for standard ONNX operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Phase 1 — transformer models (e.g., BERT).
+    P1,
+    /// Phase 2 — generative / control-flow operators.
+    P2,
+    /// Phase 3 — audio + detection models.
+    P3,
+    /// Phase 4 — long tail (rarely used operators).
+    P4,
+}
+
+/// Status of an ONNX operator within SmallAIOS's coverage roadmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorStatus {
+    /// Implemented and dispatched by the runtime today.
+    Implemented,
+    /// Listed in a future roadmap phase.
+    Planned(Phase),
+    /// Requires a subsystem we have not yet built (sequence types,
+    /// optional types, control-flow executor, string tensors, ONNX-ML, ...).
+    DeferredSubsystem(&'static str),
+    /// Training-only operator; SmallAIOS is inference-only.
+    SkippedTraining,
+    /// Replaced by a newer ONNX operator.
+    SkippedDeprecated,
+    /// Vendor (non-standard) operator.
+    #[allow(dead_code)]
+    SkippedVendor,
+}
+
+/// Complete inventory of standard ONNX operators recognised by SmallAIOS's
+/// coverage roadmap.
+///
+/// Used by the `test_inventory_matches_registry` unit test to prevent
+/// drift between the runtime dispatch registry and the planning document.
+/// Every entry marked [`OperatorStatus::Implemented`] must correspond to a
+/// real [`OpKind`] variant and vice-versa.
+pub const SUPPORTED_OPS_INVENTORY: &[(&str, OperatorStatus)] = &[
+    // ---------------- Implemented (Tier 1 + Tier 2 + Tier 3 Phase 1) ----
+    ("Add", OperatorStatus::Implemented),
+    ("Sub", OperatorStatus::Implemented),
+    ("Mul", OperatorStatus::Implemented),
+    ("Div", OperatorStatus::Implemented),
+    ("MatMul", OperatorStatus::Implemented),
+    ("Relu", OperatorStatus::Implemented),
+    ("Sigmoid", OperatorStatus::Implemented),
+    ("Tanh", OperatorStatus::Implemented),
+    ("Softmax", OperatorStatus::Implemented),
+    ("Conv", OperatorStatus::Implemented),
+    ("MaxPool", OperatorStatus::Implemented),
+    ("AveragePool", OperatorStatus::Implemented),
+    ("BatchNormalization", OperatorStatus::Implemented),
+    ("Reshape", OperatorStatus::Implemented),
+    ("Transpose", OperatorStatus::Implemented),
+    ("Flatten", OperatorStatus::Implemented),
+    ("Squeeze", OperatorStatus::Implemented),
+    ("Unsqueeze", OperatorStatus::Implemented),
+    ("Concat", OperatorStatus::Implemented),
+    ("Gather", OperatorStatus::Implemented),
+    ("Slice", OperatorStatus::Implemented),
+    ("Pad", OperatorStatus::Implemented),
+    ("Gemm", OperatorStatus::Implemented),
+    ("GlobalAveragePool", OperatorStatus::Implemented),
+    ("LayerNormalization", OperatorStatus::Implemented),
+    ("Cast", OperatorStatus::Implemented),
+    ("Clip", OperatorStatus::Implemented),
+    ("ReduceMean", OperatorStatus::Implemented),
+    ("ReduceSum", OperatorStatus::Implemented),
+    ("Pow", OperatorStatus::Implemented),
+    ("Sqrt", OperatorStatus::Implemented),
+    ("Exp", OperatorStatus::Implemented),
+    ("Log", OperatorStatus::Implemented),
+    ("Erf", OperatorStatus::Implemented),
+    ("Neg", OperatorStatus::Implemented),
+    ("Abs", OperatorStatus::Implemented),
+    ("Floor", OperatorStatus::Implemented),
+    ("Ceil", OperatorStatus::Implemented),
+    ("Round", OperatorStatus::Implemented),
+    ("Equal", OperatorStatus::Implemented),
+    ("NotEqual", OperatorStatus::Implemented),
+    ("Less", OperatorStatus::Implemented),
+    ("LessOrEqual", OperatorStatus::Implemented),
+    ("Greater", OperatorStatus::Implemented),
+    ("GreaterOrEqual", OperatorStatus::Implemented),
+    ("Where", OperatorStatus::Implemented),
+    ("Min", OperatorStatus::Implemented),
+    ("Max", OperatorStatus::Implemented),
+    ("Not", OperatorStatus::Implemented),
+    ("Gelu", OperatorStatus::Implemented),
+    ("LeakyRelu", OperatorStatus::Implemented),
+    ("Elu", OperatorStatus::Implemented),
+    ("Swish", OperatorStatus::Implemented),
+    ("RNN", OperatorStatus::Implemented),
+    ("LSTM", OperatorStatus::Implemented),
+    ("GRU", OperatorStatus::Implemented),
+    ("Split", OperatorStatus::Implemented),
+    ("Expand", OperatorStatus::Implemented),
+    ("Tile", OperatorStatus::Implemented),
+    ("OneHot", OperatorStatus::Implemented),
+    ("Einsum", OperatorStatus::Implemented),
+    ("QuantizeLinear", OperatorStatus::Implemented),
+    ("DequantizeLinear", OperatorStatus::Implemented),
+    ("QLinearMatMul", OperatorStatus::Implemented),
+    ("QLinearConv", OperatorStatus::Implemented),
+    ("Mod", OperatorStatus::Implemented),
+    ("Sin", OperatorStatus::Implemented),
+    ("Cos", OperatorStatus::Implemented),
+    ("Reciprocal", OperatorStatus::Implemented),
+    ("Sign", OperatorStatus::Implemented),
+    ("Sum", OperatorStatus::Implemented),
+    ("Mean", OperatorStatus::Implemented),
+    ("And", OperatorStatus::Implemented),
+    ("Or", OperatorStatus::Implemented),
+    ("LogSoftmax", OperatorStatus::Implemented),
+    ("ReduceMax", OperatorStatus::Implemented),
+    ("ReduceMin", OperatorStatus::Implemented),
+    ("ReduceProd", OperatorStatus::Implemented),
+    ("ArgMax", OperatorStatus::Implemented),
+    ("ArgMin", OperatorStatus::Implemented),
+    ("Shape", OperatorStatus::Implemented),
+    ("Size", OperatorStatus::Implemented),
+    ("Identity", OperatorStatus::Implemented),
+    ("Constant", OperatorStatus::Implemented),
+    ("ConstantOfShape", OperatorStatus::Implemented),
+    ("Range", OperatorStatus::Implemented),
+    ("Trilu", OperatorStatus::Implemented),
+    ("CumSum", OperatorStatus::Implemented),
+    ("GatherND", OperatorStatus::Implemented),
+    ("ScatterND", OperatorStatus::Implemented),
+    // ---------------- Phase 1B: vision ----
+    ("Resize", OperatorStatus::Implemented),
+    ("DepthToSpace", OperatorStatus::Implemented),
+    ("SpaceToDepth", OperatorStatus::Implemented),
+    ("RoiAlign", OperatorStatus::Implemented),
+    ("GridSample", OperatorStatus::Implemented),
+    ("GlobalMaxPool", OperatorStatus::Implemented),
+    ("CenterCropPad", OperatorStatus::Implemented),
+    ("TopK", OperatorStatus::Implemented),
+    ("Compress", OperatorStatus::Implemented),
+    ("NonZero", OperatorStatus::Implemented),
+    ("Unique", OperatorStatus::Implemented),
+    ("GatherElements", OperatorStatus::Implemented),
+    ("ScatterElements", OperatorStatus::Implemented),
+    ("GroupNormalization", OperatorStatus::Implemented),
+    ("InstanceNormalization", OperatorStatus::Implemented),
+    ("HardSigmoid", OperatorStatus::Implemented),
+    ("HardSwish", OperatorStatus::Implemented),
+    ("PRelu", OperatorStatus::Implemented),
+    ("Mish", OperatorStatus::Implemented),
+    // ---------------- Phase 2: generative / control-flow (generative-llm-v1) ----
+    ("If", OperatorStatus::Implemented),
+    ("Loop", OperatorStatus::Implemented),
+    ("Scan", OperatorStatus::Implemented),
+    ("RMSNormalization", OperatorStatus::Implemented),
+    ("MatMulInteger", OperatorStatus::Implemented),
+    ("DynamicQuantizeLinear", OperatorStatus::Implemented),
+    ("RandomNormal", OperatorStatus::Implemented),
+    ("RandomNormalLike", OperatorStatus::Implemented),
+    ("RandomUniform", OperatorStatus::Implemented),
+    ("RandomUniformLike", OperatorStatus::Implemented),
+    ("Multinomial", OperatorStatus::Implemented),
+    ("Bernoulli", OperatorStatus::Implemented),
+    ("Dropout", OperatorStatus::Implemented),
+    ("EyeLike", OperatorStatus::Implemented),
+    ("ReduceL1", OperatorStatus::Implemented),
+    ("ReduceL2", OperatorStatus::Implemented),
+    ("ReduceLogSum", OperatorStatus::Implemented),
+    ("ReduceLogSumExp", OperatorStatus::Implemented),
+    ("ReduceSumSquare", OperatorStatus::Implemented),
+    ("LpNormalization", OperatorStatus::Implemented),
+    ("MeanVarianceNormalization", OperatorStatus::Implemented),
+    ("Softplus", OperatorStatus::Implemented),
+    // ---- microsoft-fused-ops-v1: com.microsoft-domain fused LLM ops ----
+    ("SimplifiedLayerNormalization", OperatorStatus::Implemented),
+    (
+        "SkipSimplifiedLayerNormalization",
+        OperatorStatus::Implemented,
+    ),
+    ("RotaryEmbedding", OperatorStatus::Implemented),
+    ("MultiHeadAttention", OperatorStatus::Implemented),
+    ("GroupQueryAttention", OperatorStatus::Implemented),
+    // Phase 2 deferred: attention + integer conv still pending
+    ("Attention", OperatorStatus::Planned(Phase::P2)),
+    ("ConvInteger", OperatorStatus::Planned(Phase::P2)),
+    // ---------------- Phase 3: audio + detection ----
+    ("NonMaxSuppression", OperatorStatus::Planned(Phase::P3)),
+    ("STFT", OperatorStatus::Planned(Phase::P3)),
+    ("DFT", OperatorStatus::Planned(Phase::P3)),
+    ("MelWeightMatrix", OperatorStatus::Planned(Phase::P3)),
+    ("HammingWindow", OperatorStatus::Planned(Phase::P3)),
+    ("HannWindow", OperatorStatus::Planned(Phase::P3)),
+    ("BlackmanWindow", OperatorStatus::Planned(Phase::P3)),
+    ("ConvTranspose", OperatorStatus::Planned(Phase::P3)),
+    // ---------------- Phase 4: long tail ----
+    ("BitShift", OperatorStatus::Planned(Phase::P4)),
+    ("BitwiseAnd", OperatorStatus::Planned(Phase::P4)),
+    ("BitwiseOr", OperatorStatus::Planned(Phase::P4)),
+    ("BitwiseXor", OperatorStatus::Planned(Phase::P4)),
+    ("BitwiseNot", OperatorStatus::Planned(Phase::P4)),
+    ("Xor", OperatorStatus::Planned(Phase::P4)),
+    ("Asin", OperatorStatus::Planned(Phase::P4)),
+    ("Acos", OperatorStatus::Planned(Phase::P4)),
+    ("Atan", OperatorStatus::Planned(Phase::P4)),
+    ("Sinh", OperatorStatus::Planned(Phase::P4)),
+    ("Cosh", OperatorStatus::Planned(Phase::P4)),
+    ("Asinh", OperatorStatus::Planned(Phase::P4)),
+    ("Acosh", OperatorStatus::Planned(Phase::P4)),
+    ("Atanh", OperatorStatus::Planned(Phase::P4)),
+    ("Tan", OperatorStatus::Planned(Phase::P4)),
+    ("IsNaN", OperatorStatus::Planned(Phase::P4)),
+    ("IsInf", OperatorStatus::Planned(Phase::P4)),
+    ("Selu", OperatorStatus::Planned(Phase::P4)),
+    ("Softsign", OperatorStatus::Planned(Phase::P4)),
+    ("ThresholdedRelu", OperatorStatus::Planned(Phase::P4)),
+    ("CastLike", OperatorStatus::Planned(Phase::P4)),
+    ("Shrink", OperatorStatus::Planned(Phase::P4)),
+    ("LpPool", OperatorStatus::Planned(Phase::P4)),
+    ("GlobalLpPool", OperatorStatus::Planned(Phase::P4)),
+    // ---------------- Deferred: needs subsystems we haven't built ----
+    (
+        "SequenceConstruct",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SequenceEmpty",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SequenceAt",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SequenceInsert",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SequenceErase",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SequenceLength",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "SplitToSequence",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "ConcatFromSequence",
+        OperatorStatus::DeferredSubsystem("sequence types"),
+    ),
+    (
+        "Optional",
+        OperatorStatus::DeferredSubsystem("optional types"),
+    ),
+    (
+        "OptionalGetElement",
+        OperatorStatus::DeferredSubsystem("optional types"),
+    ),
+    (
+        "OptionalHasElement",
+        OperatorStatus::DeferredSubsystem("optional types"),
+    ),
+    (
+        "StringNormalizer",
+        OperatorStatus::DeferredSubsystem("string tensors"),
+    ),
+    (
+        "StringConcat",
+        OperatorStatus::DeferredSubsystem("string tensors"),
+    ),
+    (
+        "StringSplit",
+        OperatorStatus::DeferredSubsystem("string tensors"),
+    ),
+    (
+        "RegexFullMatch",
+        OperatorStatus::DeferredSubsystem("string tensors"),
+    ),
+    ("LabelEncoder", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    (
+        "CategoryMapper",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    (
+        "DictVectorizer",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    (
+        "FeatureVectorizer",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    ("Imputer", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    (
+        "LinearClassifier",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    (
+        "LinearRegressor",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    ("Normalizer", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    (
+        "OneHotEncoder",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    (
+        "SVMClassifier",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    ("SVMRegressor", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    ("Scaler", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    (
+        "TreeEnsembleClassifier",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    (
+        "TreeEnsembleRegressor",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    ("ZipMap", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    (
+        "ArrayFeatureExtractor",
+        OperatorStatus::DeferredSubsystem("ONNX-ML"),
+    ),
+    ("Binarizer", OperatorStatus::DeferredSubsystem("ONNX-ML")),
+    // ---------------- Skipped: training-only ----
+    ("Gradient", OperatorStatus::SkippedTraining),
+    ("GradientDescent", OperatorStatus::SkippedTraining),
+    ("Momentum", OperatorStatus::SkippedTraining),
+    ("Adagrad", OperatorStatus::SkippedTraining),
+    ("Adam", OperatorStatus::SkippedTraining),
+    ("SoftmaxCrossEntropyLoss", OperatorStatus::SkippedTraining),
+    ("NegativeLogLikelihoodLoss", OperatorStatus::SkippedTraining),
+    // ---------------- Skipped: deprecated / replaced ----
+    ("Upsample", OperatorStatus::SkippedDeprecated),
+    ("Scatter", OperatorStatus::SkippedDeprecated),
+    ("GivensGather", OperatorStatus::SkippedDeprecated),
+    ("ImageScaler", OperatorStatus::SkippedDeprecated),
+    ("Crop", OperatorStatus::SkippedDeprecated),
+    ("ParametricSoftplus", OperatorStatus::SkippedDeprecated),
+    ("ScaledTanh", OperatorStatus::SkippedDeprecated),
+    ("Affine", OperatorStatus::SkippedDeprecated),
+];
+
+// ---------------------------------------------------------------------------
 // Operator stub implementations
 // ---------------------------------------------------------------------------
 
@@ -312,7 +1325,7 @@ const F32_MANTISSA_BITS: u32 = 23;
 /// Computes e^x for f32 using range reduction and polynomial approximation.
 ///
 /// Accurate to ~1 ULP for typical inference ranges.
-fn expf_approx(x: f32) -> f32 {
+pub(crate) fn expf_approx(x: f32) -> f32 {
     // Clamp to avoid overflow/underflow
     let x = x.clamp(EXP_CLAMP_MIN, EXP_CLAMP_MAX);
 
@@ -324,6 +1337,13 @@ fn expf_approx(x: f32) -> f32 {
     } else {
         (t - 0.5) as i32
     };
+    // Guard against IEEE-754 exponent underflow: if `k + bias` would go
+    // negative, the bitmask `((k+bias) as u32) << 23` reinterprets as a
+    // huge exponent and yields -inf instead of a tiny positive number.
+    // Treat that as genuine underflow → 0.
+    if k + F32_EXPONENT_BIAS < 0 {
+        return 0.0;
+    }
     let f = x - (k as f32) * core::f32::consts::LN_2;
 
     // Polynomial approximation of e^f for f in [-0.5*ln2, 0.5*ln2]
@@ -406,6 +1426,65 @@ fn broadcast_linear_index(
         })
 }
 
+/// BFloat16 element-wise unary op helper. Widens the input to `f32`, applies
+/// `f`, and packs the result back into a BF16 tensor with the same shape.
+fn bf16_unary<F: Fn(f32) -> f32>(input: &Tensor, f: F) -> Result<Tensor, OpError> {
+    let values = bf16_to_f32(&input.raw_data);
+    let n = input.shape.total_elements();
+    if values.len() < n {
+        return Err(OpError::ShapeMismatch(String::from(
+            "BF16 input buffer smaller than shape",
+        )));
+    }
+    let mut out = alloc::vec![0.0f32; n];
+    for i in 0..n {
+        out[i] = f(values[i]);
+    }
+    Ok(Tensor {
+        data_type: DataType::BFloat16,
+        shape: input.shape.clone(),
+        name: String::new(),
+        raw_data: f32_to_bf16(&out),
+    })
+}
+
+/// BFloat16 element-wise binary op helper. Widens both inputs to `f32`,
+/// applies `f` element-wise using NumPy-style broadcasting, and packs the
+/// result back into a BF16 tensor. Used by the BF16 paths of Add and Mul.
+#[allow(clippy::needless_range_loop)]
+fn bf16_binary_broadcast<F: Fn(f32, f32) -> f32>(
+    a: &Tensor,
+    b: &Tensor,
+    _op: &str,
+    f: F,
+) -> Result<Tensor, OpError> {
+    let a_f32 = bf16_to_f32(&a.raw_data);
+    let b_f32 = bf16_to_f32(&b.raw_data);
+    let out_shape = infer_binary_shape(&a.shape, &b.shape)?;
+    let total = out_shape.total_elements();
+    let mut out = alloc::vec![0.0f32; total];
+    let a_strides = compute_strides(&a.shape.dims);
+    let b_strides = compute_strides(&b.shape.dims);
+    let ndim = out_shape.dims.len();
+    let a_dim_offset = ndim.saturating_sub(a.shape.dims.len());
+    let b_dim_offset = ndim.saturating_sub(b.shape.dims.len());
+    let mut coord = alloc::vec![0usize; ndim];
+    for i in 0..total {
+        if i > 0 {
+            next_coord(&mut coord, &out_shape.dims);
+        }
+        let a_idx = broadcast_linear_index(&coord, &a.shape.dims, &a_strides, a_dim_offset);
+        let b_idx = broadcast_linear_index(&coord, &b.shape.dims, &b_strides, b_dim_offset);
+        out[i] = f(a_f32[a_idx], b_f32[b_idx]);
+    }
+    Ok(Tensor {
+        data_type: DataType::BFloat16,
+        shape: out_shape,
+        name: String::new(),
+        raw_data: f32_to_bf16(&out),
+    })
+}
+
 /// Element-wise addition of two input tensors with broadcasting.
 ///
 /// Supports ONNX NumPy-style broadcasting. Both inputs must be Float type.
@@ -417,6 +1496,9 @@ pub fn op_add(inputs: &[&Tensor]) -> Result<Tensor, OpError> {
     }
     let a = inputs[0];
     let b = inputs[1];
+    if a.data_type == DataType::BFloat16 && b.data_type == DataType::BFloat16 {
+        return bf16_binary_broadcast(a, b, "Add", |x, y| x + y);
+    }
     if a.data_type != DataType::Float || b.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Add only supports float32",
@@ -730,10 +1812,238 @@ pub fn op_reshape(input: &Tensor, shape: &[i64]) -> Result<Tensor, OpError> {
     })
 }
 
+/// Parsed Conv operator attributes with ONNX-11 defaults.
+///
+/// Shared by the CPU (`op_conv`) and CUDA (`cuda::conv::gpu_conv2d`)
+/// dispatch paths so both agree on attribute semantics. Built via
+/// [`ConvAttrs::from_attributes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvAttrs {
+    /// Spatial padding as `[top, left, bottom, right]`. Default `[0; 4]`.
+    pub pads: [i32; 4],
+    /// Stride along `[H, W]` axes. Default `[1, 1]`.
+    pub strides: [i32; 2],
+    /// Kernel dilation along `[H, W]` axes. Default `[1, 1]`.
+    pub dilations: [i32; 2],
+    /// Group count. `1` for standard conv, `C_in` for depthwise. Default `1`.
+    pub group: i32,
+}
+
+impl Default for ConvAttrs {
+    fn default() -> Self {
+        Self {
+            pads: [0; 4],
+            strides: [1, 1],
+            dilations: [1, 1],
+            group: 1,
+        }
+    }
+}
+
+impl ConvAttrs {
+    /// True when every field holds its ONNX default — enables the
+    /// legacy fast path in `conv_compute` that skips stride/pad/dilation
+    /// bounds checks and the group partitioning logic.
+    pub fn is_default(&self) -> bool {
+        self.pads == [0; 4] && self.strides == [1, 1] && self.dilations == [1, 1] && self.group == 1
+    }
+
+    /// Parse a Conv node's `AttributeProto` list into a `ConvAttrs`.
+    ///
+    /// Unknown or unsupported attribute values (for example a non-NOTSET
+    /// `auto_pad` mode) produce `OpError::InvalidAttribute`. Benign
+    /// unrelated attributes like `kernel_shape` are ignored because the
+    /// weight tensor shape is authoritative.
+    pub fn from_attributes(attrs: &[AttributeProto]) -> Result<Self, OpError> {
+        let mut out = Self::default();
+        for attr in attrs {
+            Self::apply_attribute(&mut out, attr)?;
+        }
+        Ok(out)
+    }
+
+    /// Apply a single attribute to the in-progress `ConvAttrs`.
+    ///
+    /// Unknown attributes (including the informational `kernel_shape`) are
+    /// silently ignored — the weight tensor shape is authoritative.
+    fn apply_attribute(out: &mut Self, attr: &AttributeProto) -> Result<(), OpError> {
+        match attr.name.as_str() {
+            "strides" => out.strides = parse_pair_i32("Conv", "strides", &attr.ints)?,
+            "pads" => out.pads = parse_quad_i32("Conv", "pads", &attr.ints)?,
+            "dilations" => out.dilations = parse_pair_i32("Conv", "dilations", &attr.ints)?,
+            "group" => out.group = parse_group("Conv", attr.i)?,
+            "auto_pad" => validate_auto_pad_notset("Conv", &attr.s)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Parse a `[i32; 2]` attribute, rejecting wrong lengths.
+fn parse_pair_i32(op: &str, name: &str, ints: &[i64]) -> Result<[i32; 2], OpError> {
+    if ints.len() != 2 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "{}: {} must be length 2 (got {})",
+            op,
+            name,
+            ints.len()
+        )));
+    }
+    Ok([ints[0] as i32, ints[1] as i32])
+}
+
+/// Parse a `[i32; 4]` attribute, rejecting wrong lengths.
+fn parse_quad_i32(op: &str, name: &str, ints: &[i64]) -> Result<[i32; 4], OpError> {
+    if ints.len() != 4 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "{}: {} must be length 4 (got {})",
+            op,
+            name,
+            ints.len()
+        )));
+    }
+    Ok([
+        ints[0] as i32,
+        ints[1] as i32,
+        ints[2] as i32,
+        ints[3] as i32,
+    ])
+}
+
+/// Parse a `group` attribute, rejecting values `< 1`.
+fn parse_group(op: &str, value: i64) -> Result<i32, OpError> {
+    if value < 1 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "{}: group must be >= 1 (got {})",
+            op,
+            value
+        )));
+    }
+    Ok(value as i32)
+}
+
+/// Ensure an `auto_pad` attribute is either empty or `"NOTSET"`. The
+/// `Conv` variant appends the legacy "only NOTSET + explicit pads
+/// supported" hint to preserve its original error string.
+fn validate_auto_pad_notset(op: &str, raw: &[u8]) -> Result<(), OpError> {
+    let val = core::str::from_utf8(raw).unwrap_or("<invalid utf8>");
+    if val == "NOTSET" || val.is_empty() {
+        return Ok(());
+    }
+    Err(OpError::InvalidAttribute(if op == "Conv" {
+        alloc::format!(
+            "Conv: unsupported auto_pad value '{}' (only NOTSET + explicit pads supported)",
+            val
+        )
+    } else {
+        alloc::format!("{}: unsupported auto_pad value '{}'", op, val)
+    }))
+}
+
+/// Parsed BatchNormalization attributes with ONNX defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchNormAttrs {
+    pub epsilon: f32,
+    pub momentum: f32,
+}
+
+impl Default for BatchNormAttrs {
+    fn default() -> Self {
+        Self {
+            epsilon: 1e-5,
+            momentum: 0.9,
+        }
+    }
+}
+
+impl BatchNormAttrs {
+    pub fn from_attributes(attrs: &[AttributeProto]) -> Result<Self, OpError> {
+        let mut out = Self::default();
+        for attr in attrs {
+            match attr.name.as_str() {
+                "epsilon" => out.epsilon = attr.f,
+                "momentum" => out.momentum = attr.f,
+                // spatial / training_mode are ignored in inference
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parsed pooling attributes with ONNX defaults.
+///
+/// `kernel_shape = [0, 0]` means "unset" — `from_attributes(true)` will
+/// error in that case. `GlobalAveragePool` uses `from_attributes(false)`
+/// because kernel is inferred from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolAttrs {
+    pub kernel_shape: [i32; 2],
+    pub pads: [i32; 4],
+    pub strides: [i32; 2],
+    pub ceil_mode: bool,
+    pub count_include_pad: bool,
+}
+
+impl Default for PoolAttrs {
+    fn default() -> Self {
+        Self {
+            kernel_shape: [0, 0],
+            pads: [0; 4],
+            strides: [1, 1],
+            ceil_mode: false,
+            count_include_pad: false,
+        }
+    }
+}
+
+impl PoolAttrs {
+    pub fn from_attributes(
+        attrs: &[AttributeProto],
+        require_kernel: bool,
+    ) -> Result<Self, OpError> {
+        let mut out = Self::default();
+        for attr in attrs {
+            Self::apply_attribute(&mut out, attr)?;
+        }
+        if require_kernel && out.kernel_shape == [0, 0] {
+            return Err(OpError::InvalidAttribute(String::from(
+                "Pool: kernel_shape attribute is required",
+            )));
+        }
+        // Strides default to kernel dims if explicit strides weren't set.
+        if out.strides == [1, 1] && out.kernel_shape != [0, 0] {
+            // Actually ONNX defaults strides to 1, not kernel_shape. Keep 1s.
+            // (The pool op defaults stride to kernel_shape only when pool
+            // was used as subsample — ONNX spec says default = 1 for all.)
+        }
+        Ok(out)
+    }
+
+    /// Apply a single attribute to the in-progress `PoolAttrs`.
+    fn apply_attribute(out: &mut Self, attr: &AttributeProto) -> Result<(), OpError> {
+        match attr.name.as_str() {
+            "kernel_shape" => {
+                out.kernel_shape = parse_pair_i32("Pool", "kernel_shape", &attr.ints)?
+            }
+            "strides" => out.strides = parse_pair_i32("Pool", "strides", &attr.ints)?,
+            "pads" => out.pads = parse_quad_i32("Pool", "pads", &attr.ints)?,
+            "ceil_mode" => out.ceil_mode = attr.i != 0,
+            "count_include_pad" => out.count_include_pad = attr.i != 0,
+            "auto_pad" => validate_auto_pad_notset("Pool", &attr.s)?,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// Dimensions for a 2D convolution operation, used to reduce the number
 /// of arguments passed to the inner convolution helper.
 struct ConvDims {
+    /// Total input channels (across all groups).
     c_in: usize,
+    /// Input channels per group — `c_in / group`, matching weight.dims[1].
+    c_in_per_group: usize,
     h: usize,
     w: usize,
     kh: usize,
@@ -741,30 +2051,52 @@ struct ConvDims {
 }
 
 /// Computes the convolution sum for a single output pixel at position
-/// `(oy, ox)` over all input channels and kernel positions.
+/// `(oy, ox)` over this output channel's input-channel group and all
+/// kernel positions. Honors `strides`, `pads`, `dilations`, and `group`.
 ///
-/// Returns the accumulated dot product of the input patch and the weight
-/// kernel for the given batch, output channel, and spatial position.
+/// `ci_base` is the starting absolute input-channel index for this
+/// output channel's group; weights are already laid out per-group as
+/// `[C_out, C_in/group, KH, KW]`, so the inner loop iterates
+/// `0..c_in_per_group` and reads `weight[co, ci_local, ky, kx]` while
+/// reading `input[batch, ci_base + ci_local, iy, ix]`.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn convolve_at(
     input_data: &[u8],
     weight_data: &[u8],
     batch: usize,
     co: usize,
+    ci_base: usize,
     oy: usize,
     ox: usize,
     dims: &ConvDims,
+    attrs: &ConvAttrs,
 ) -> f32 {
+    let stride_h = attrs.strides[0] as isize;
+    let stride_w = attrs.strides[1] as isize;
+    let dilation_h = attrs.dilations[0] as isize;
+    let dilation_w = attrs.dilations[1] as isize;
+    let pad_top = attrs.pads[0] as isize;
+    let pad_left = attrs.pads[1] as isize;
+
     let mut sum = 0.0f32;
-    for ci in 0..dims.c_in {
+    for ci_local in 0..dims.c_in_per_group {
         for ky in 0..dims.kh {
             for kx in 0..dims.kw {
-                let iy = oy + ky;
-                let ix = ox + kx;
-                let in_idx =
-                    batch * dims.c_in * dims.h * dims.w + ci * dims.h * dims.w + iy * dims.w + ix;
-                let w_idx =
-                    co * dims.c_in * dims.kh * dims.kw + ci * dims.kh * dims.kw + ky * dims.kw + kx;
+                let iy = (oy as isize) * stride_h + (ky as isize) * dilation_h - pad_top;
+                let ix = (ox as isize) * stride_w + (kx as isize) * dilation_w - pad_left;
+                if iy < 0 || iy >= dims.h as isize || ix < 0 || ix >= dims.w as isize {
+                    continue;
+                }
+                let abs_ci = ci_base + ci_local;
+                let in_idx = batch * dims.c_in * dims.h * dims.w
+                    + abs_ci * dims.h * dims.w
+                    + (iy as usize) * dims.w
+                    + (ix as usize);
+                let w_idx = co * dims.c_in_per_group * dims.kh * dims.kw
+                    + ci_local * dims.kh * dims.kw
+                    + ky * dims.kw
+                    + kx;
                 sum += read_f32(input_data, in_idx) * read_f32(weight_data, w_idx);
             }
         }
@@ -772,14 +2104,22 @@ fn convolve_at(
     sum
 }
 
-/// 2D convolution with optional bias, stride=1, no padding, dilation=1.
+/// 2D convolution with optional bias, honoring `strides`, `pads`,
+/// `dilations`, and `group` attributes.
 ///
-/// Input shape: [N, C_in, H, W]
-/// Weight shape: [C_out, C_in, KH, KW]
-/// Bias shape: [C_out] (optional)
-/// Output shape: [N, C_out, H-KH+1, W-KW+1]
-pub fn op_conv(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor, OpError> {
-    validate_conv_inputs(input, weight)?;
+/// Input shape: `[N, C_in, H, W]`
+/// Weight shape: `[C_out, C_in / group, KH, KW]`
+/// Bias shape: `[C_out]` (optional)
+/// Output shape: `[N, C_out, OH, OW]` where
+///   `OH = (H + pad_top + pad_bottom - (KH - 1) * dilation_h - 1) / stride_h + 1`
+///   `OW = (W + pad_left + pad_right - (KW - 1) * dilation_w - 1) / stride_w + 1`
+pub fn op_conv(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    attrs: &ConvAttrs,
+) -> Result<Tensor, OpError> {
+    validate_conv_inputs(input, weight, attrs)?;
 
     let n = input.shape.dims[0] as usize;
     let c_in = input.shape.dims[1] as usize;
@@ -787,14 +2127,21 @@ pub fn op_conv(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result
     let w = input.shape.dims[3] as usize;
 
     let c_out = weight.shape.dims[0] as usize;
+    let c_in_per_group = weight.shape.dims[1] as usize;
     let kh = weight.shape.dims[2] as usize;
     let kw = weight.shape.dims[3] as usize;
 
-    let oh = h - kh + 1;
-    let ow = w - kw + 1;
+    let (oh, ow) = compute_conv_out_dims(h, w, kh, kw, attrs);
     let out_total = n * c_out * oh * ow;
     let mut raw_data = allocate_tensor_data(out_total, DataType::Float);
-    let dims = ConvDims { c_in, h, w, kh, kw };
+    let dims = ConvDims {
+        c_in,
+        c_in_per_group,
+        h,
+        w,
+        kh,
+        kw,
+    };
     let mut params = ConvParams {
         n,
         c_out,
@@ -803,7 +2150,14 @@ pub fn op_conv(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result
         raw_data: &mut raw_data,
     };
 
-    conv_compute(&input.raw_data, &weight.raw_data, bias, &dims, &mut params);
+    conv_compute(
+        &input.raw_data,
+        &weight.raw_data,
+        bias,
+        &dims,
+        attrs,
+        &mut params,
+    );
 
     Ok(Tensor {
         data_type: DataType::Float,
@@ -813,8 +2167,38 @@ pub fn op_conv(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result
     })
 }
 
-/// Validate Conv operator inputs: types, ranks, and channel compatibility.
-fn validate_conv_inputs(input: &Tensor, weight: &Tensor) -> Result<(), OpError> {
+/// Compute Conv output spatial dimensions per the ONNX Conv-11 formula.
+/// Uses `isize` arithmetic internally so negative results (kernel larger
+/// than padded input) surface as zero-sized outputs rather than panics.
+pub(crate) fn compute_conv_out_dims(
+    h: usize,
+    w: usize,
+    kh: usize,
+    kw: usize,
+    attrs: &ConvAttrs,
+) -> (usize, usize) {
+    let ih = h as isize + attrs.pads[0] as isize + attrs.pads[2] as isize
+        - (kh as isize - 1) * attrs.dilations[0] as isize
+        - 1;
+    let iw = w as isize + attrs.pads[1] as isize + attrs.pads[3] as isize
+        - (kw as isize - 1) * attrs.dilations[1] as isize
+        - 1;
+    let oh = if ih < 0 {
+        0
+    } else {
+        ih as usize / attrs.strides[0] as usize + 1
+    };
+    let ow = if iw < 0 {
+        0
+    } else {
+        iw as usize / attrs.strides[1] as usize + 1
+    };
+    (oh, ow)
+}
+
+/// Validate Conv operator inputs: types, ranks, channel compatibility
+/// (group-aware), and kernel-vs-input sizing.
+fn validate_conv_inputs(input: &Tensor, weight: &Tensor, attrs: &ConvAttrs) -> Result<(), OpError> {
     if input.data_type != DataType::Float || weight.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Conv only supports float32",
@@ -822,17 +2206,42 @@ fn validate_conv_inputs(input: &Tensor, weight: &Tensor) -> Result<(), OpError> 
     }
     if input.shape.ndim() != 4 || weight.shape.ndim() != 4 {
         return Err(OpError::ShapeMismatch(String::from(
-            "Conv requires 4D input [N,C,H,W] and 4D weight [Co,Ci,KH,KW]",
+            "Conv requires 4D input [N,C,H,W] and 4D weight [Co,Ci/group,KH,KW]",
         )));
     }
-    if input.shape.dims[1] != weight.shape.dims[1] {
-        return Err(OpError::ShapeMismatch(String::from(
-            "Conv: input channels do not match weight channels",
+    let group = attrs.group as i64;
+    if group < 1 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "Conv: group must be >= 1 (got {})",
+            group
         )));
     }
-    if weight.shape.dims[2] > input.shape.dims[2] || weight.shape.dims[3] > input.shape.dims[3] {
+    let c_in = input.shape.dims[1];
+    let c_out = weight.shape.dims[0];
+    let w_in = weight.shape.dims[1];
+    if c_in != w_in * group {
+        return Err(OpError::ShapeMismatch(alloc::format!(
+            "Conv: input channels ({}) must equal weight channels ({}) * group ({})",
+            c_in,
+            w_in,
+            group
+        )));
+    }
+    if c_out % group != 0 {
+        return Err(OpError::ShapeMismatch(alloc::format!(
+            "Conv: C_out ({}) must be divisible by group ({})",
+            c_out,
+            group
+        )));
+    }
+    // Effective (dilated) kernel size must fit inside the padded input.
+    let pad_h = attrs.pads[0] as i64 + attrs.pads[2] as i64;
+    let pad_w = attrs.pads[1] as i64 + attrs.pads[3] as i64;
+    let eff_kh = (weight.shape.dims[2] - 1) * attrs.dilations[0] as i64 + 1;
+    let eff_kw = (weight.shape.dims[3] - 1) * attrs.dilations[1] as i64 + 1;
+    if eff_kh > input.shape.dims[2] + pad_h || eff_kw > input.shape.dims[3] + pad_w {
         return Err(OpError::ShapeMismatch(String::from(
-            "Conv: kernel larger than input",
+            "Conv: effective kernel larger than padded input",
         )));
     }
     Ok(())
@@ -850,11 +2259,15 @@ struct ConvParams<'a> {
 }
 
 /// Execute the Conv inner loops, writing results into `params.raw_data`.
+/// Partitions output channels into `attrs.group` contiguous blocks; each
+/// block's output channels read only from the corresponding
+/// input-channel slice `[g * c_in_per_group .. (g+1) * c_in_per_group)`.
 fn conv_compute(
     input_data: &[u8],
     weight_data: &[u8],
     bias: Option<&Tensor>,
     dims: &ConvDims,
+    attrs: &ConvAttrs,
     params: &mut ConvParams<'_>,
 ) {
     let ConvParams {
@@ -865,11 +2278,26 @@ fn conv_compute(
         raw_data,
     } = params;
     let (n, c_out, oh, ow) = (*n, *c_out, *oh, *ow);
+    let group = attrs.group as usize;
+    let c_out_per_group = c_out / group;
+
     for batch in 0..n {
         for co in 0..c_out {
+            let group_idx = co / c_out_per_group;
+            let ci_base = group_idx * dims.c_in_per_group;
             for oy in 0..oh {
                 for ox in 0..ow {
-                    let mut sum = convolve_at(input_data, weight_data, batch, co, oy, ox, dims);
+                    let mut sum = convolve_at(
+                        input_data,
+                        weight_data,
+                        batch,
+                        co,
+                        ci_base,
+                        oy,
+                        ox,
+                        dims,
+                        attrs,
+                    );
                     if let Some(b) = bias {
                         sum += read_f32(&b.raw_data, co);
                     }
@@ -937,6 +2365,9 @@ pub fn op_mul(inputs: &[&Tensor]) -> Result<Tensor, OpError> {
     }
     let a = inputs[0];
     let b = inputs[1];
+    if a.data_type == DataType::BFloat16 && b.data_type == DataType::BFloat16 {
+        return bf16_binary_broadcast(a, b, "Mul", |x, y| x * y);
+    }
     if a.data_type != DataType::Float || b.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Mul only supports float32",
@@ -1024,6 +2455,27 @@ pub fn op_gemm(
     trans_a: bool,
     trans_b: bool,
 ) -> Result<Tensor, OpError> {
+    validate_gemm_inputs(a, b)?;
+    let (m, n, k) = gemm_dims(a, b, trans_a, trans_b)?;
+
+    let a_buf = pack_gemm_a(a, m, k, trans_a);
+    let b_buf = pack_gemm_b(b, k, n, trans_b);
+
+    let mut c_buf = alloc::vec![0.0f32; m * n];
+    crate::gemm::gemm_f32(m, n, k, &a_buf, &b_buf, &mut c_buf);
+
+    let raw_data = apply_alpha_beta_c(&c_buf, c, alpha, beta, m, n);
+
+    Ok(Tensor {
+        data_type: DataType::Float,
+        shape: TensorShape::new(Vec::from([m as i64, n as i64])),
+        name: String::new(),
+        raw_data,
+    })
+}
+
+/// Validate that both Gemm operands are 2-D float32 tensors.
+fn validate_gemm_inputs(a: &Tensor, b: &Tensor) -> Result<(), OpError> {
     if a.data_type != DataType::Float || b.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Gemm only supports float32",
@@ -1034,6 +2486,16 @@ pub fn op_gemm(
             "Gemm requires 2D inputs",
         )));
     }
+    Ok(())
+}
+
+/// Resolve `(m, n, k)` from the Gemm operands honoring transpose flags.
+fn gemm_dims(
+    a: &Tensor,
+    b: &Tensor,
+    trans_a: bool,
+    trans_b: bool,
+) -> Result<(usize, usize, usize), OpError> {
     let (m, k_a) = if trans_a {
         (a.shape.dims[1] as usize, a.shape.dims[0] as usize)
     } else {
@@ -1049,9 +2511,11 @@ pub fn op_gemm(
             "Gemm inner dimensions mismatch",
         )));
     }
-    let k = k_a;
+    Ok((m, n, k_a))
+}
 
-    // Build contiguous A and B (handling transpose via index remapping)
+/// Materialize Gemm operand `A` as a row-major `[M, K]` buffer.
+fn pack_gemm_a(a: &Tensor, m: usize, k: usize, trans_a: bool) -> Vec<f32> {
     let mut a_buf = alloc::vec![0.0f32; m * k];
     for i in 0..m {
         for j in 0..k {
@@ -1059,6 +2523,11 @@ pub fn op_gemm(
             a_buf[i * k + j] = read_f32(&a.raw_data, idx);
         }
     }
+    a_buf
+}
+
+/// Materialize Gemm operand `B` as a row-major `[K, N]` buffer.
+fn pack_gemm_b(b: &Tensor, k: usize, n: usize, trans_b: bool) -> Vec<f32> {
     let mut b_buf = alloc::vec![0.0f32; k * n];
     for i in 0..k {
         for j in 0..n {
@@ -1066,38 +2535,48 @@ pub fn op_gemm(
             b_buf[i * n + j] = read_f32(&b.raw_data, idx);
         }
     }
+    b_buf
+}
 
-    let mut c_buf = alloc::vec![0.0f32; m * n];
-    crate::gemm::gemm_f32(m, n, k, &a_buf, &b_buf, &mut c_buf);
-
-    // Apply alpha and add beta * C
+/// Scale the `M*K x K*N` product by `alpha` and fold in `beta * C` (with
+/// 1-D bias broadcast). Returns the packed raw-bytes output buffer.
+fn apply_alpha_beta_c(
+    c_buf: &[f32],
+    c: Option<&Tensor>,
+    alpha: f32,
+    beta: f32,
+    m: usize,
+    n: usize,
+) -> Vec<u8> {
     let mut raw_data = allocate_tensor_data(m * n, DataType::Float);
     for i in 0..m {
         for j in 0..n {
-            let mut val = alpha * c_buf[i * n + j];
-            if let Some(c_tensor) = c {
-                if beta != 0.0 {
-                    // C can be [M, N] or [N] (bias broadcast)
-                    let c_idx = if c_tensor.shape.ndim() == 1 {
-                        j
-                    } else {
-                        i * n + j
-                    };
-                    if c_idx < c_tensor.shape.total_elements() {
-                        val += beta * read_f32(&c_tensor.raw_data, c_idx);
-                    }
-                }
-            }
+            let val = alpha * c_buf[i * n + j] + gemm_bias_contribution(c, beta, i, j, n);
             write_f32(&mut raw_data, i * n + j, val);
         }
     }
+    raw_data
+}
 
-    Ok(Tensor {
-        data_type: DataType::Float,
-        shape: TensorShape::new(Vec::from([m as i64, n as i64])),
-        name: String::new(),
-        raw_data,
-    })
+/// Read the optional `beta * C` term at `(i, j)` for the Gemm output,
+/// supporting `[M, N]` matrices and `[N]` bias-broadcast vectors.
+fn gemm_bias_contribution(c: Option<&Tensor>, beta: f32, i: usize, j: usize, n: usize) -> f32 {
+    let Some(c_tensor) = c else {
+        return 0.0;
+    };
+    if beta == 0.0 {
+        return 0.0;
+    }
+    let c_idx = if c_tensor.shape.ndim() == 1 {
+        j
+    } else {
+        i * n + j
+    };
+    if c_idx < c_tensor.shape.total_elements() {
+        beta * read_f32(&c_tensor.raw_data, c_idx)
+    } else {
+        0.0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,6 +2585,9 @@ pub fn op_gemm(
 
 /// Element-wise sigmoid: 1 / (1 + exp(-x)).
 pub fn op_sigmoid(input: &Tensor) -> Result<Tensor, OpError> {
+    if input.data_type == DataType::BFloat16 {
+        return bf16_unary(input, |x| 1.0 / (1.0 + expf_approx(-x)));
+    }
     if input.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Sigmoid only supports float32",
@@ -1128,6 +2610,17 @@ pub fn op_sigmoid(input: &Tensor) -> Result<Tensor, OpError> {
 
 /// Element-wise tanh: (exp(x) - exp(-x)) / (exp(x) + exp(-x)).
 pub fn op_tanh(input: &Tensor) -> Result<Tensor, OpError> {
+    if input.data_type == DataType::BFloat16 {
+        return bf16_unary(input, |x| {
+            let ep = expf_approx(x);
+            let em = expf_approx(-x);
+            if ep + em != 0.0 {
+                (ep - em) / (ep + em)
+            } else {
+                0.0
+            }
+        });
+    }
     if input.data_type != DataType::Float {
         return Err(OpError::InvalidAttribute(String::from(
             "Tanh only supports float32",
@@ -1210,6 +2703,7 @@ fn copy_tensor_to_concat_output(
     resolved_axis: usize,
     axis_offset: usize,
     ndim: usize,
+    elem_size: usize,
 ) {
     let in_total = input.shape.total_elements();
     let mut in_coord = alloc::vec![0usize; ndim];
@@ -1226,16 +2720,41 @@ fn copy_tensor_to_concat_output(
             };
             out_idx += c * out_strides[d];
         }
-        write_f32(out_data, out_idx, read_f32(&input.raw_data, i));
+        let src = i * elem_size;
+        let dst = out_idx * elem_size;
+        out_data[dst..dst + elem_size].copy_from_slice(&input.raw_data[src..src + elem_size]);
     }
 }
 
-/// Concatenate tensors along axis.
+/// Concatenate tensors along `axis`.
+///
+/// Preserves input dtype via byte-level copy — works for any fixed-width
+/// element type (Float, BFloat16, Int8/16/32/64, Uint variants, Bool,
+/// Float16, Float8, Double). All inputs must share the same dtype per
+/// the ONNX spec.
 pub fn op_concat(inputs: &[&Tensor], axis: i64) -> Result<Tensor, OpError> {
     if inputs.is_empty() {
         return Err(OpError::ShapeMismatch(String::from(
             "Concat requires at least 1 input",
         )));
+    }
+    let dtype = inputs[0].data_type;
+    let elem_size = dtype.element_size();
+    if elem_size == 0 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "Concat: unsupported variable-width dtype {:?}",
+            dtype
+        )));
+    }
+    for (i, input) in inputs.iter().enumerate().skip(1) {
+        if input.data_type != dtype {
+            return Err(OpError::ShapeMismatch(alloc::format!(
+                "Concat: input {} dtype {:?} does not match input 0 dtype {:?}",
+                i,
+                input.data_type,
+                dtype
+            )));
+        }
     }
     let ndim = inputs[0].shape.ndim();
     let resolved_axis = if axis < 0 {
@@ -1256,7 +2775,7 @@ pub fn op_concat(inputs: &[&Tensor], axis: i64) -> Result<Tensor, OpError> {
     out_dims[resolved_axis] = concat_size;
     let out_shape = TensorShape::new(out_dims);
     let total = out_shape.total_elements();
-    let mut raw_data = allocate_tensor_data(total, DataType::Float);
+    let mut raw_data = alloc::vec![0u8; total * elem_size];
 
     let out_strides = compute_strides(&out_shape.dims);
     let mut axis_offset = 0usize;
@@ -1268,11 +2787,12 @@ pub fn op_concat(inputs: &[&Tensor], axis: i64) -> Result<Tensor, OpError> {
             resolved_axis,
             axis_offset,
             ndim,
+            elem_size,
         );
         axis_offset += input.shape.dims[resolved_axis] as usize;
     }
     Ok(Tensor {
-        data_type: DataType::Float,
+        data_type: dtype,
         shape: out_shape,
         name: String::new(),
         raw_data,
@@ -1426,70 +2946,144 @@ pub fn op_cast(input: &Tensor, to: DataType) -> Result<Tensor, OpError> {
     }
 }
 
-/// Gather elements along axis using index tensor.
+/// Gather elements along `axis` using `indices`.
+///
+/// Preserves the input dtype and operates as a byte-level copy so any
+/// fixed-width type (Float, BFloat16, Int8/16/32/64, Uint8/16/32/64,
+/// Bool, Float16, Float8, Double) passes through unchanged.
+/// `indices` must be Int32 or Int64. Variable-width types (String) are
+/// rejected.
+///
+/// Semantics match ONNX Gather-11: the output has shape
+/// `input.dims[..axis] ++ indices.dims ++ input.dims[axis+1..]` and each
+/// output element at output-coord `o` reads the input at
+/// `input[..o_axis_prefix, indices[o_idx_slice], ..o_axis_suffix]`.
 pub fn op_gather(input: &Tensor, indices: &Tensor, axis: i64) -> Result<Tensor, OpError> {
-    if input.data_type != DataType::Float {
-        return Err(OpError::InvalidAttribute(String::from(
-            "Gather only supports float32 input",
-        )));
-    }
+    let elem_size = input.data_type.element_size();
+    validate_gather_inputs(input, indices, elem_size)?;
     let ndim = input.shape.ndim();
-    let resolved_axis = if axis < 0 {
-        (ndim as i64 + axis) as usize
-    } else {
-        axis as usize
-    };
-    let num_indices = indices.shape.total_elements();
-
-    // Output shape: input dims with axis dim replaced by indices shape
-    let mut out_dims = Vec::new();
-    for (d, &dim) in input.shape.dims.iter().enumerate() {
-        if d == resolved_axis {
-            for &id in &indices.shape.dims {
-                out_dims.push(id);
-            }
-        } else {
-            out_dims.push(dim);
-        }
-    }
-    let out_shape = TensorShape::new(out_dims);
-    let total = out_shape.total_elements();
-    let mut raw_data = allocate_tensor_data(total, DataType::Float);
+    let resolved_axis = resolve_gather_axis(axis, ndim)?;
 
     let axis_size = input.shape.dims[resolved_axis] as usize;
 
-    // Simple 1D gather for common case
-    if ndim == 1 {
+    // Output shape: input.dims[..axis] ++ indices.dims ++ input.dims[axis+1..]
+    let mut out_dims = Vec::with_capacity(ndim - 1 + indices.shape.ndim());
+    out_dims.extend(input.shape.dims[..resolved_axis].iter().copied());
+    out_dims.extend(indices.shape.dims.iter().copied());
+    out_dims.extend(input.shape.dims[resolved_axis + 1..].iter().copied());
+    let out_shape = TensorShape::new(out_dims);
+
+    // Block sizes measured in elements:
+    //   outer_count = product(input.dims[..axis])
+    //   slice_size  = product(input.dims[axis+1..])
+    //   num_indices = product(indices.dims)
+    let outer_count: usize = input.shape.dims[..resolved_axis]
+        .iter()
+        .map(|&d| d as usize)
+        .product();
+    let slice_size: usize = input.shape.dims[resolved_axis + 1..]
+        .iter()
+        .map(|&d| d as usize)
+        .product();
+    let num_indices = indices.shape.total_elements();
+
+    let total_elems = outer_count * num_indices * slice_size;
+    let mut raw_data = alloc::vec![0u8; total_elems * elem_size];
+
+    let slice_bytes = slice_size * elem_size;
+    let input_outer_stride = axis_size * slice_bytes;
+    let out_outer_stride = num_indices * slice_bytes;
+
+    for outer in 0..outer_count {
         for i in 0..num_indices {
-            let off = i * I64_SIZE;
-            let idx = if indices.data_type == DataType::Int64
-                && indices.raw_data.len() >= off + I64_SIZE
-            {
-                read_i64(&indices.raw_data, i) as usize
-            } else {
-                0
-            };
-            let safe_idx = idx.min(axis_size.saturating_sub(1));
-            write_f32(&mut raw_data, i, read_f32(&input.raw_data, safe_idx));
-        }
-    } else {
-        // General N-D case: iterate output coordinates
-        let mut out_coord = alloc::vec![0usize; out_shape.ndim()];
-        for i in 0..total {
-            if i > 0 {
-                next_coord(&mut out_coord, &out_shape.dims);
-            }
-            // TODO: full N-D gather implementation
-            write_f32(&mut raw_data, i, 0.0);
+            let idx = read_gather_index(indices, i, axis_size)?;
+            let src_start = outer * input_outer_stride + idx * slice_bytes;
+            let dst_start = outer * out_outer_stride + i * slice_bytes;
+            raw_data[dst_start..dst_start + slice_bytes]
+                .copy_from_slice(&input.raw_data[src_start..src_start + slice_bytes]);
         }
     }
 
     Ok(Tensor {
-        data_type: DataType::Float,
+        data_type: input.data_type,
         shape: out_shape,
         name: String::new(),
         raw_data,
     })
+}
+
+/// Validate Gather inputs: dtype must be fixed-width, indices must be
+/// integer, and input must have at least one dimension.
+fn validate_gather_inputs(
+    input: &Tensor,
+    indices: &Tensor,
+    elem_size: usize,
+) -> Result<(), OpError> {
+    if elem_size == 0 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "Gather: unsupported variable-width input dtype {:?}",
+            input.data_type
+        )));
+    }
+    if !matches!(indices.data_type, DataType::Int32 | DataType::Int64) {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "Gather: indices must be Int32 or Int64 (got {:?})",
+            indices.data_type
+        )));
+    }
+    if input.shape.ndim() == 0 {
+        return Err(OpError::ShapeMismatch(String::from(
+            "Gather: input must have at least 1 dimension",
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve a (possibly negative) Gather `axis` against the input rank.
+fn resolve_gather_axis(axis: i64, ndim: usize) -> Result<usize, OpError> {
+    let resolved = if axis < 0 { ndim as i64 + axis } else { axis };
+    if resolved < 0 || resolved >= ndim as i64 {
+        return Err(OpError::InvalidAttribute(alloc::format!(
+            "Gather: axis {} out of range for rank {}",
+            axis,
+            ndim
+        )));
+    }
+    Ok(resolved as usize)
+}
+
+/// Read index `i` from the Int32/Int64 indices tensor, wrap negative
+/// values per ONNX spec, and bounds-check against `axis_size`.
+fn read_gather_index(indices: &Tensor, i: usize, axis_size: usize) -> Result<usize, OpError> {
+    let raw = read_gather_raw_index(indices, i)?;
+    let wrapped = if raw < 0 { raw + axis_size as i64 } else { raw };
+    if wrapped < 0 || wrapped >= axis_size as i64 {
+        return Err(OpError::ShapeMismatch(alloc::format!(
+            "Gather: index {} out of bounds for axis size {}",
+            raw,
+            axis_size
+        )));
+    }
+    Ok(wrapped as usize)
+}
+
+/// Decode a single index value from the Int32 or Int64 indices buffer.
+fn read_gather_raw_index(indices: &Tensor, i: usize) -> Result<i64, OpError> {
+    if indices.data_type == DataType::Int64 {
+        return Ok(read_i64(&indices.raw_data, i));
+    }
+    let offset = i * 4;
+    if offset + 4 > indices.raw_data.len() {
+        return Err(OpError::ShapeMismatch(String::from(
+            "Gather: indices buffer too small",
+        )));
+    }
+    Ok(i32::from_le_bytes([
+        indices.raw_data[offset],
+        indices.raw_data[offset + 1],
+        indices.raw_data[offset + 2],
+        indices.raw_data[offset + 3],
+    ]) as i64)
 }
 
 /// Extract sub-tensor with starts, ends, axes, steps.
@@ -1506,62 +3100,10 @@ pub fn op_slice(
         )));
     }
     let ndim = input.shape.ndim();
-    let mut actual_starts = alloc::vec![0i64; ndim];
-    let mut actual_ends: Vec<i64> = input.shape.dims.clone();
-    let mut actual_steps = alloc::vec![1i64; ndim];
+    let (actual_starts, actual_ends, actual_steps) =
+        resolve_slice_ranges(input, starts, ends, axes, steps, ndim);
 
-    let axes_vec: Vec<usize> = match axes {
-        Some(ax) => ax
-            .iter()
-            .map(|&a| {
-                if a < 0 {
-                    (ndim as i64 + a) as usize
-                } else {
-                    a as usize
-                }
-            })
-            .collect(),
-        None => (0..starts.len()).collect(),
-    };
-
-    for (i, &ax) in axes_vec.iter().enumerate() {
-        if ax >= ndim {
-            continue;
-        }
-        let dim = input.shape.dims[ax];
-        let mut s = if i < starts.len() { starts[i] } else { 0 };
-        let mut e = if i < ends.len() { ends[i] } else { dim };
-        let step = if let Some(st) = steps {
-            if i < st.len() {
-                st[i]
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        if s < 0 {
-            s += dim;
-        }
-        if e < 0 {
-            e += dim;
-        }
-        s = s.clamp(0, dim);
-        e = e.clamp(0, dim);
-        actual_starts[ax] = s;
-        actual_ends[ax] = e;
-        actual_steps[ax] = step;
-    }
-
-    let out_dims: Vec<i64> = (0..ndim)
-        .map(|d| {
-            let s = actual_starts[d];
-            let e = actual_ends[d];
-            let step = actual_steps[d];
-            ((e - s + step - 1) / step).max(0)
-        })
-        .collect();
-    let out_shape = TensorShape::new(out_dims);
+    let out_shape = slice_output_shape(&actual_starts, &actual_ends, &actual_steps, ndim);
     let total = out_shape.total_elements();
     let mut raw_data = allocate_tensor_data(total, DataType::Float);
 
@@ -1584,6 +3126,91 @@ pub fn op_slice(
         name: String::new(),
         raw_data,
     })
+}
+
+/// Resolve the per-axis `(start, end, step)` ranges for `op_slice`,
+/// applying negative-index wrapping and clamping to the input dims.
+fn resolve_slice_ranges(
+    input: &Tensor,
+    starts: &[i64],
+    ends: &[i64],
+    axes: Option<&[i64]>,
+    steps: Option<&[i64]>,
+    ndim: usize,
+) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let mut actual_starts = alloc::vec![0i64; ndim];
+    let mut actual_ends: Vec<i64> = input.shape.dims.clone();
+    let mut actual_steps = alloc::vec![1i64; ndim];
+
+    let axes_vec = slice_axes(axes, ndim, starts.len());
+
+    for (i, &ax) in axes_vec.iter().enumerate() {
+        if ax >= ndim {
+            continue;
+        }
+        let dim = input.shape.dims[ax];
+        let (s, e) = clamp_slice_range(starts, ends, i, dim);
+        actual_starts[ax] = s;
+        actual_ends[ax] = e;
+        actual_steps[ax] = step_at(steps, i);
+    }
+    (actual_starts, actual_ends, actual_steps)
+}
+
+/// Normalize the optional `axes` parameter, defaulting to `0..starts.len()`.
+fn slice_axes(axes: Option<&[i64]>, ndim: usize, starts_len: usize) -> Vec<usize> {
+    match axes {
+        Some(ax) => ax
+            .iter()
+            .map(|&a| {
+                if a < 0 {
+                    (ndim as i64 + a) as usize
+                } else {
+                    a as usize
+                }
+            })
+            .collect(),
+        None => (0..starts_len).collect(),
+    }
+}
+
+/// Resolve and clamp `(start, end)` for axis index `i` against `dim`.
+fn clamp_slice_range(starts: &[i64], ends: &[i64], i: usize, dim: i64) -> (i64, i64) {
+    let mut s = if i < starts.len() { starts[i] } else { 0 };
+    let mut e = if i < ends.len() { ends[i] } else { dim };
+    if s < 0 {
+        s += dim;
+    }
+    if e < 0 {
+        e += dim;
+    }
+    (s.clamp(0, dim), e.clamp(0, dim))
+}
+
+/// Resolve the step for axis index `i`, defaulting to `1`.
+fn step_at(steps: Option<&[i64]>, i: usize) -> i64 {
+    match steps {
+        Some(st) if i < st.len() => st[i],
+        _ => 1,
+    }
+}
+
+/// Compute the output shape after slicing.
+fn slice_output_shape(
+    actual_starts: &[i64],
+    actual_ends: &[i64],
+    actual_steps: &[i64],
+    ndim: usize,
+) -> TensorShape {
+    let out_dims: Vec<i64> = (0..ndim)
+        .map(|d| {
+            let s = actual_starts[d];
+            let e = actual_ends[d];
+            let step = actual_steps[d];
+            ((e - s + step - 1) / step).max(0)
+        })
+        .collect();
+    TensorShape::new(out_dims)
 }
 
 /// Pad tensor with constant value.
@@ -1681,7 +3308,7 @@ pub fn op_clip(
 // ---------------------------------------------------------------------------
 
 /// Approximate square root using Newton's method (no_std).
-fn sqrt_approx(x: f32) -> f32 {
+pub(crate) fn sqrt_approx(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -1808,48 +3435,15 @@ pub fn op_maxpool(
     strides: Option<&[i64]>,
     pads: Option<&[i64]>,
 ) -> Result<Tensor, OpError> {
-    if input.data_type != DataType::Float || input.shape.ndim() != 4 {
-        return Err(OpError::ShapeMismatch(String::from(
-            "MaxPool requires 4D float input",
-        )));
-    }
-    let (n, c, h, w) = (
-        input.shape.dims[0] as usize,
-        input.shape.dims[1] as usize,
-        input.shape.dims[2] as usize,
-        input.shape.dims[3] as usize,
-    );
-    let kh = kernel_shape[0] as usize;
-    let kw = kernel_shape[1] as usize;
-    let sh = strides.map(|s| s[0] as usize).unwrap_or(kh);
-    let sw = strides.map(|s| s[1] as usize).unwrap_or(kw);
-    let (pt, pl, pb, pr) = match pads {
-        Some(p) if p.len() >= 4 => (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize),
-        _ => (0, 0, 0, 0),
-    };
-    let oh = (h + pt + pb - kh) / sh + 1;
-    let ow = (w + pl + pr - kw) / sw + 1;
-    let out_shape = TensorShape::new(Vec::from([n as i64, c as i64, oh as i64, ow as i64]));
+    let geom = PoolGeom::from_inputs("MaxPool", input, kernel_shape, strides, pads)?;
+    let out_shape = geom.out_shape();
     let mut raw_data = allocate_tensor_data(out_shape.total_elements(), DataType::Float);
-    for bn in 0..n {
-        for ch in 0..c {
-            for oi in 0..oh {
-                for oj in 0..ow {
-                    let mut max_val = f32::NEG_INFINITY;
-                    for ki in 0..kh {
-                        for kj in 0..kw {
-                            let hi = oi * sh + ki;
-                            let wi = oj * sw + kj;
-                            if hi >= pt && hi < h + pt && wi >= pl && wi < w + pl {
-                                let idx = bn * c * h * w + ch * h * w + (hi - pt) * w + (wi - pl);
-                                let v = read_f32(&input.raw_data, idx);
-                                if v > max_val {
-                                    max_val = v;
-                                }
-                            }
-                        }
-                    }
-                    let out_idx = bn * c * oh * ow + ch * oh * ow + oi * ow + oj;
+    for bn in 0..geom.n {
+        for ch in 0..geom.c {
+            for oi in 0..geom.oh {
+                for oj in 0..geom.ow {
+                    let max_val = pool_reduce_max(&geom, input, bn, ch, oi, oj);
+                    let out_idx = geom.out_index(bn, ch, oi, oj);
                     write_f32(&mut raw_data, out_idx, max_val);
                 }
             }
@@ -1863,6 +3457,29 @@ pub fn op_maxpool(
     })
 }
 
+/// Maximum activation over a single pooling window.
+fn pool_reduce_max(
+    geom: &PoolGeom,
+    input: &Tensor,
+    bn: usize,
+    ch: usize,
+    oi: usize,
+    oj: usize,
+) -> f32 {
+    let mut max_val = f32::NEG_INFINITY;
+    for ki in 0..geom.kh {
+        for kj in 0..geom.kw {
+            if let Some(idx) = geom.input_index(bn, ch, oi, oj, ki, kj) {
+                let v = read_f32(&input.raw_data, idx);
+                if v > max_val {
+                    max_val = v;
+                }
+            }
+        }
+    }
+    max_val
+}
+
 /// Average pooling over NCHW input.
 pub fn op_averagepool(
     input: &Tensor,
@@ -1870,52 +3487,16 @@ pub fn op_averagepool(
     strides: Option<&[i64]>,
     pads: Option<&[i64]>,
 ) -> Result<Tensor, OpError> {
-    if input.data_type != DataType::Float || input.shape.ndim() != 4 {
-        return Err(OpError::ShapeMismatch(String::from(
-            "AvgPool requires 4D float input",
-        )));
-    }
-    let (n, c, h, w) = (
-        input.shape.dims[0] as usize,
-        input.shape.dims[1] as usize,
-        input.shape.dims[2] as usize,
-        input.shape.dims[3] as usize,
-    );
-    let kh = kernel_shape[0] as usize;
-    let kw = kernel_shape[1] as usize;
-    let sh = strides.map(|s| s[0] as usize).unwrap_or(kh);
-    let sw = strides.map(|s| s[1] as usize).unwrap_or(kw);
-    let (pt, pl, pb, pr) = match pads {
-        Some(p) if p.len() >= 4 => (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize),
-        _ => (0, 0, 0, 0),
-    };
-    let oh = (h + pt + pb - kh) / sh + 1;
-    let ow = (w + pl + pr - kw) / sw + 1;
-    let out_shape = TensorShape::new(Vec::from([n as i64, c as i64, oh as i64, ow as i64]));
+    let geom = PoolGeom::from_inputs("AvgPool", input, kernel_shape, strides, pads)?;
+    let out_shape = geom.out_shape();
     let mut raw_data = allocate_tensor_data(out_shape.total_elements(), DataType::Float);
-    for bn in 0..n {
-        for ch in 0..c {
-            for oi in 0..oh {
-                for oj in 0..ow {
-                    let mut sum = 0.0f32;
-                    let mut count = 0u32;
-                    for ki in 0..kh {
-                        for kj in 0..kw {
-                            let hi = oi * sh + ki;
-                            let wi = oj * sw + kj;
-                            if hi >= pt && hi < h + pt && wi >= pl && wi < w + pl {
-                                let idx = bn * c * h * w + ch * h * w + (hi - pt) * w + (wi - pl);
-                                sum += read_f32(&input.raw_data, idx);
-                                count += 1;
-                            }
-                        }
-                    }
-                    let out_idx = bn * c * oh * ow + ch * oh * ow + oi * ow + oj;
-                    write_f32(
-                        &mut raw_data,
-                        out_idx,
-                        if count > 0 { sum / count as f32 } else { 0.0 },
-                    );
+    for bn in 0..geom.n {
+        for ch in 0..geom.c {
+            for oi in 0..geom.oh {
+                for oj in 0..geom.ow {
+                    let avg = pool_reduce_avg(&geom, input, bn, ch, oi, oj);
+                    let out_idx = geom.out_index(bn, ch, oi, oj);
+                    write_f32(&mut raw_data, out_idx, avg);
                 }
             }
         }
@@ -1926,6 +3507,132 @@ pub fn op_averagepool(
         name: String::new(),
         raw_data,
     })
+}
+
+/// Mean activation over a single pooling window (zero if window empty).
+fn pool_reduce_avg(
+    geom: &PoolGeom,
+    input: &Tensor,
+    bn: usize,
+    ch: usize,
+    oi: usize,
+    oj: usize,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    for ki in 0..geom.kh {
+        for kj in 0..geom.kw {
+            if let Some(idx) = geom.input_index(bn, ch, oi, oj, ki, kj) {
+                sum += read_f32(&input.raw_data, idx);
+                count += 1;
+            }
+        }
+    }
+    if count > 0 {
+        sum / count as f32
+    } else {
+        0.0
+    }
+}
+
+/// Shared 2-D pool geometry: NCHW dims, kernel, stride, pads, output dims.
+struct PoolGeom {
+    n: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+    oh: usize,
+    ow: usize,
+}
+
+impl PoolGeom {
+    /// Validate inputs and build the geometry for a 2-D pool over NCHW.
+    fn from_inputs(
+        op: &str,
+        input: &Tensor,
+        kernel_shape: &[i64],
+        strides: Option<&[i64]>,
+        pads: Option<&[i64]>,
+    ) -> Result<Self, OpError> {
+        if input.data_type != DataType::Float || input.shape.ndim() != 4 {
+            return Err(OpError::ShapeMismatch(alloc::format!(
+                "{} requires 4D float input",
+                op
+            )));
+        }
+        let n = input.shape.dims[0] as usize;
+        let c = input.shape.dims[1] as usize;
+        let h = input.shape.dims[2] as usize;
+        let w = input.shape.dims[3] as usize;
+        let kh = kernel_shape[0] as usize;
+        let kw = kernel_shape[1] as usize;
+        let sh = strides.map(|s| s[0] as usize).unwrap_or(kh);
+        let sw = strides.map(|s| s[1] as usize).unwrap_or(kw);
+        let (pt, pl, pb, pr) = match pads {
+            Some(p) if p.len() >= 4 => (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize),
+            _ => (0, 0, 0, 0),
+        };
+        let oh = (h + pt + pb - kh) / sh + 1;
+        let ow = (w + pl + pr - kw) / sw + 1;
+        Ok(Self {
+            n,
+            c,
+            h,
+            w,
+            kh,
+            kw,
+            sh,
+            sw,
+            pt,
+            pl,
+            oh,
+            ow,
+        })
+    }
+
+    fn out_shape(&self) -> TensorShape {
+        TensorShape::new(Vec::from([
+            self.n as i64,
+            self.c as i64,
+            self.oh as i64,
+            self.ow as i64,
+        ]))
+    }
+
+    fn out_index(&self, bn: usize, ch: usize, oi: usize, oj: usize) -> usize {
+        bn * self.c * self.oh * self.ow + ch * self.oh * self.ow + oi * self.ow + oj
+    }
+
+    /// Map a pool window position to a linear input index, or `None` when
+    /// the position lies in the (zero-) padded region.
+    fn input_index(
+        &self,
+        bn: usize,
+        ch: usize,
+        oi: usize,
+        oj: usize,
+        ki: usize,
+        kj: usize,
+    ) -> Option<usize> {
+        let hi = oi * self.sh + ki;
+        let wi = oj * self.sw + kj;
+        if hi >= self.pt && hi < self.h + self.pt && wi >= self.pl && wi < self.w + self.pl {
+            Some(
+                bn * self.c * self.h * self.w
+                    + ch * self.h * self.w
+                    + (hi - self.pt) * self.w
+                    + (wi - self.pl),
+            )
+        } else {
+            None
+        }
+    }
 }
 
 /// Global average pooling: NCHW → NC11.
@@ -1986,38 +3693,8 @@ pub fn op_reduce_sum(input: &Tensor, axes: &[i64], keepdims: bool) -> Result<Ten
         )));
     }
     let ndim = input.shape.ndim();
-    let resolved: Vec<usize> = if axes.is_empty() {
-        (0..ndim).collect()
-    } else {
-        axes.iter()
-            .map(|&a| {
-                if a < 0 {
-                    (ndim as i64 + a) as usize
-                } else {
-                    a as usize
-                }
-            })
-            .collect()
-    };
-
-    let out_dims: Vec<i64> = (0..ndim)
-        .filter_map(|d| {
-            if resolved.contains(&d) {
-                if keepdims {
-                    Some(1)
-                } else {
-                    None
-                }
-            } else {
-                Some(input.shape.dims[d])
-            }
-        })
-        .collect();
-    let out_shape = TensorShape::new(if out_dims.is_empty() {
-        Vec::from([1i64])
-    } else {
-        out_dims
-    });
+    let resolved = resolve_reduce_axes(axes, ndim);
+    let out_shape = reduce_output_shape(input, &resolved, ndim, keepdims);
     let total_out = out_shape.total_elements();
     let mut raw_data = allocate_tensor_data(total_out, DataType::Float);
 
@@ -2028,22 +3705,7 @@ pub fn op_reduce_sum(input: &Tensor, axes: &[i64], keepdims: bool) -> Result<Ten
         if i > 0 {
             next_coord(&mut in_coord, &input.shape.dims);
         }
-        // Compute output index by dropping reduced dimensions
-        let mut out_idx = 0usize;
-        let mut od = 0usize;
-        #[allow(clippy::needless_range_loop)]
-        for d in 0..ndim {
-            if resolved.contains(&d) {
-                if keepdims {
-                    od += 1;
-                }
-            } else {
-                if od < out_strides.len() {
-                    out_idx += in_coord[d] * out_strides[od];
-                }
-                od += 1;
-            }
-        }
+        let out_idx = reduce_output_index(&in_coord, &resolved, &out_strides, ndim, keepdims);
         let prev = read_f32(&raw_data, out_idx);
         write_f32(&mut raw_data, out_idx, prev + read_f32(&input.raw_data, i));
     }
@@ -2053,6 +3715,74 @@ pub fn op_reduce_sum(input: &Tensor, axes: &[i64], keepdims: bool) -> Result<Ten
         name: String::new(),
         raw_data,
     })
+}
+
+/// Resolve a possibly negative or empty axes list into concrete indices.
+/// An empty list reduces over all axes.
+fn resolve_reduce_axes(axes: &[i64], ndim: usize) -> Vec<usize> {
+    if axes.is_empty() {
+        return (0..ndim).collect();
+    }
+    axes.iter()
+        .map(|&a| {
+            if a < 0 {
+                (ndim as i64 + a) as usize
+            } else {
+                a as usize
+            }
+        })
+        .collect()
+}
+
+/// Compute the output shape after reduction, honoring `keepdims`. An
+/// all-axes reduction with `keepdims=false` collapses to `[1]`.
+fn reduce_output_shape(
+    input: &Tensor,
+    resolved: &[usize],
+    ndim: usize,
+    keepdims: bool,
+) -> TensorShape {
+    let out_dims: Vec<i64> = (0..ndim)
+        .filter_map(|d| {
+            if resolved.contains(&d) {
+                keepdims.then_some(1)
+            } else {
+                Some(input.shape.dims[d])
+            }
+        })
+        .collect();
+    TensorShape::new(if out_dims.is_empty() {
+        Vec::from([1i64])
+    } else {
+        out_dims
+    })
+}
+
+/// Map an input coord to a reduced-output linear index by skipping
+/// reduced dimensions (or keeping a placeholder when `keepdims`).
+fn reduce_output_index(
+    in_coord: &[usize],
+    resolved: &[usize],
+    out_strides: &[usize],
+    ndim: usize,
+    keepdims: bool,
+) -> usize {
+    let mut out_idx = 0usize;
+    let mut od = 0usize;
+    #[allow(clippy::needless_range_loop)]
+    for d in 0..ndim {
+        if resolved.contains(&d) {
+            if keepdims {
+                od += 1;
+            }
+            continue;
+        }
+        if od < out_strides.len() {
+            out_idx += in_coord[d] * out_strides[od];
+        }
+        od += 1;
+    }
+    out_idx
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,83 +3914,197 @@ pub fn op_conv_parallel(
     input: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
+    attrs: &ConvAttrs,
     threshold: usize,
 ) -> Result<Tensor, OpError> {
-    validate_conv_inputs(input, weight)?;
+    validate_conv_inputs(input, weight, attrs)?;
 
-    let n = input.shape.dims[0] as usize;
-    let c_in = input.shape.dims[1] as usize;
-    let h = input.shape.dims[2] as usize;
-    let w = input.shape.dims[3] as usize;
-
-    let c_out = weight.shape.dims[0] as usize;
-    let kh = weight.shape.dims[2] as usize;
-    let kw = weight.shape.dims[3] as usize;
-
-    let oh = h - kh + 1;
-    let ow = w - kw + 1;
-
-    // Check threshold
-    if pool.num_threads() <= 1 || c_out * oh * ow <= threshold {
-        return op_conv(input, weight, bias);
+    // For non-default attributes, fall through to the single-threaded
+    // `op_conv` — parallelizing the grouped / strided / padded case is
+    // a perf follow-up, not a correctness concern.
+    if !attrs.is_default() {
+        return op_conv(input, weight, bias, attrs);
     }
 
-    let out_total = n * c_out * oh * ow;
-    let dims = ConvDims { c_in, h, w, kh, kw };
-    let input_data = &input.raw_data;
-    let weight_data = &weight.raw_data;
+    let geom = ConvParallelGeom::from_default_attrs(input, weight);
 
-    // Split output channels across threads
-    let results = pool.parallel_for(0..c_out, |ch_range| {
-        let ch_count = ch_range.end - ch_range.start;
-        let chunk_size = n * ch_count * oh * ow;
-        let mut chunk_data = allocate_tensor_data(chunk_size, DataType::Float);
-
-        for batch in 0..n {
-            for (local_co, global_co) in ch_range.clone().enumerate() {
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let mut sum =
-                            convolve_at(input_data, weight_data, batch, global_co, oy, ox, &dims);
-                        if let Some(b) = bias {
-                            sum += read_f32(&b.raw_data, global_co);
-                        }
-                        let local_idx =
-                            batch * ch_count * oh * ow + local_co * oh * ow + oy * ow + ox;
-                        write_f32(&mut chunk_data, local_idx, sum);
-                    }
-                }
-            }
-        }
-        (ch_range.start, ch_count, chunk_data)
-    });
-
-    // Assemble output
-    let mut raw_data = allocate_tensor_data(out_total, DataType::Float);
-    for (start_co, ch_count, chunk_data) in results {
-        // Copy each batch's channel data to the correct position
-        for batch in 0..n {
-            for local_co in 0..ch_count {
-                let global_co = start_co + local_co;
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let src_idx =
-                            batch * ch_count * oh * ow + local_co * oh * ow + oy * ow + ox;
-                        let dst_idx = batch * c_out * oh * ow + global_co * oh * ow + oy * ow + ox;
-                        let val = read_f32(&chunk_data, src_idx);
-                        write_f32(&mut raw_data, dst_idx, val);
-                    }
-                }
-            }
-        }
+    if pool.num_threads() <= 1 || geom.c_out * geom.oh * geom.ow <= threshold {
+        return op_conv(input, weight, bias, attrs);
     }
+
+    let results = conv_parallel_compute(pool, input, weight, bias, attrs, &geom);
+    let raw_data = conv_parallel_assemble(results, &geom);
 
     Ok(Tensor {
         data_type: DataType::Float,
-        shape: TensorShape::new(Vec::from([n as i64, c_out as i64, oh as i64, ow as i64])),
+        shape: TensorShape::new(Vec::from([
+            geom.n as i64,
+            geom.c_out as i64,
+            geom.oh as i64,
+            geom.ow as i64,
+        ])),
         name: String::new(),
         raw_data,
     })
+}
+
+/// Shape constants for the default-attrs `op_conv_parallel` fast path.
+struct ConvParallelGeom {
+    n: usize,
+    c_in: usize,
+    h: usize,
+    w: usize,
+    c_out: usize,
+    kh: usize,
+    kw: usize,
+    oh: usize,
+    ow: usize,
+}
+
+impl ConvParallelGeom {
+    fn from_default_attrs(input: &Tensor, weight: &Tensor) -> Self {
+        let n = input.shape.dims[0] as usize;
+        let c_in = input.shape.dims[1] as usize;
+        let h = input.shape.dims[2] as usize;
+        let w = input.shape.dims[3] as usize;
+        let c_out = weight.shape.dims[0] as usize;
+        let kh = weight.shape.dims[2] as usize;
+        let kw = weight.shape.dims[3] as usize;
+        let oh = h - kh + 1;
+        let ow = w - kw + 1;
+        Self {
+            n,
+            c_in,
+            h,
+            w,
+            c_out,
+            kh,
+            kw,
+            oh,
+            ow,
+        }
+    }
+}
+
+/// Compute each parallel chunk: `(start_co, ch_count, chunk_data_f32_bytes)`.
+fn conv_parallel_compute(
+    pool: &CorePool,
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    attrs: &ConvAttrs,
+    geom: &ConvParallelGeom,
+) -> Vec<(usize, usize, Vec<u8>)> {
+    let dims = ConvDims {
+        c_in: geom.c_in,
+        c_in_per_group: geom.c_in,
+        h: geom.h,
+        w: geom.w,
+        kh: geom.kh,
+        kw: geom.kw,
+    };
+    let input_data = &input.raw_data;
+    let weight_data = &weight.raw_data;
+    let (n, oh, ow) = (geom.n, geom.oh, geom.ow);
+
+    pool.parallel_for(0..geom.c_out, |ch_range| {
+        let ch_count = ch_range.end - ch_range.start;
+        let mut chunk_data = allocate_tensor_data(n * ch_count * oh * ow, DataType::Float);
+        for batch in 0..n {
+            for (local_co, global_co) in ch_range.clone().enumerate() {
+                conv_parallel_fill_channel(
+                    &mut chunk_data,
+                    input_data,
+                    weight_data,
+                    bias,
+                    attrs,
+                    &dims,
+                    batch,
+                    global_co,
+                    local_co,
+                    ch_count,
+                    oh,
+                    ow,
+                );
+            }
+        }
+        (ch_range.start, ch_count, chunk_data)
+    })
+}
+
+/// Fill one `(batch, local_co)` plane of the per-thread output chunk.
+#[allow(clippy::too_many_arguments)]
+fn conv_parallel_fill_channel(
+    chunk_data: &mut [u8],
+    input_data: &[u8],
+    weight_data: &[u8],
+    bias: Option<&Tensor>,
+    attrs: &ConvAttrs,
+    dims: &ConvDims,
+    batch: usize,
+    global_co: usize,
+    local_co: usize,
+    ch_count: usize,
+    oh: usize,
+    ow: usize,
+) {
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let mut sum = convolve_at(
+                input_data,
+                weight_data,
+                batch,
+                global_co,
+                0,
+                oy,
+                ox,
+                dims,
+                attrs,
+            );
+            if let Some(b) = bias {
+                sum += read_f32(&b.raw_data, global_co);
+            }
+            let local_idx = batch * ch_count * oh * ow + local_co * oh * ow + oy * ow + ox;
+            write_f32(chunk_data, local_idx, sum);
+        }
+    }
+}
+
+/// Stitch per-thread channel chunks into the final NCHW output buffer.
+fn conv_parallel_assemble(
+    results: Vec<(usize, usize, Vec<u8>)>,
+    geom: &ConvParallelGeom,
+) -> Vec<u8> {
+    let out_total = geom.n * geom.c_out * geom.oh * geom.ow;
+    let mut raw_data = allocate_tensor_data(out_total, DataType::Float);
+    for (start_co, ch_count, chunk_data) in results {
+        conv_parallel_copy_chunk(&mut raw_data, &chunk_data, start_co, ch_count, geom);
+    }
+    raw_data
+}
+
+/// Copy one parallel chunk back into its NCHW destination slot.
+fn conv_parallel_copy_chunk(
+    raw_data: &mut [u8],
+    chunk_data: &[u8],
+    start_co: usize,
+    ch_count: usize,
+    geom: &ConvParallelGeom,
+) {
+    let (n, c_out, oh, ow) = (geom.n, geom.c_out, geom.oh, geom.ow);
+    for batch in 0..n {
+        for local_co in 0..ch_count {
+            let global_co = start_co + local_co;
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let src_idx = batch * ch_count * oh * ow + local_co * oh * ow + oy * ow + ox;
+                    let dst_idx = batch * c_out * oh * ow + global_co * oh * ow + oy * ow + ox;
+                    let val = read_f32(chunk_data, src_idx);
+                    write_f32(raw_data, dst_idx, val);
+                }
+            }
+        }
+    }
 }
 
 /// Parallel reduce sum: partial sums per chunk, then merge.
@@ -2359,135 +4203,193 @@ pub fn op_softmax_parallel(
         )));
     }
     let total = input.shape.total_elements();
-    // For multi-dimensional or small tensors, use sequential
     if pool.num_threads() <= 1 || total <= threshold {
         return op_softmax(input, axis);
     }
 
-    // Simple case: 1D or last-axis softmax on flat data
     let ndim = input.shape.ndim();
     if ndim == 0 {
-        let mut raw_data = alloc::vec![0u8; 4];
-        write_f32(&mut raw_data, 0, 1.0);
-        return Ok(Tensor {
-            data_type: DataType::Float,
-            shape: input.shape.clone(),
-            name: String::new(),
-            raw_data,
-        });
+        return softmax_parallel_scalar(input);
     }
 
-    let resolved_axis = if axis < 0 {
-        (ndim as i64 + axis) as usize
-    } else {
-        axis as usize
-    };
-
-    // For non-last-axis softmax, fall back to sequential (complex strided access)
+    let resolved_axis = resolve_softmax_axis(axis, ndim);
     if resolved_axis != ndim - 1 || ndim > 2 {
+        // For non-last-axis softmax, fall back to sequential
         return op_softmax(input, axis);
     }
 
+    if ndim == 1 {
+        softmax_parallel_1d(pool, input, total)
+    } else {
+        softmax_parallel_2d(pool, input, total)
+    }
+}
+
+/// Resolve a (possibly negative) softmax `axis` against the input rank.
+fn resolve_softmax_axis(axis: i64, ndim: usize) -> usize {
+    if axis < 0 {
+        (ndim as i64 + axis) as usize
+    } else {
+        axis as usize
+    }
+}
+
+/// Softmax of a 0-D tensor: identity-with-value `1.0`.
+fn softmax_parallel_scalar(input: &Tensor) -> Result<Tensor, OpError> {
+    let mut raw_data = alloc::vec![0u8; 4];
+    write_f32(&mut raw_data, 0, 1.0);
+    Ok(Tensor {
+        data_type: DataType::Float,
+        shape: input.shape.clone(),
+        name: String::new(),
+        raw_data,
+    })
+}
+
+/// Three-pass parallel softmax over a 1-D tensor.
+fn softmax_parallel_1d(pool: &CorePool, input: &Tensor, total: usize) -> Result<Tensor, OpError> {
+    let input_data = &input.raw_data;
+    let global_max = softmax_parallel_max(pool, input_data, total);
+    let partial_results = softmax_parallel_exp(pool, input_data, total, global_max);
+    let global_sum: f32 = partial_results.iter().map(|(_, _, s)| s).sum();
+
+    let mut raw_data = allocate_tensor_data(total, DataType::Float);
+    for (start, chunk, _) in partial_results {
+        let count = chunk.len() / 4;
+        for i in 0..count {
+            let v = read_f32(&chunk, i);
+            write_f32(&mut raw_data, start + i, v / global_sum);
+        }
+    }
+    Ok(Tensor {
+        data_type: DataType::Float,
+        shape: input.shape.clone(),
+        name: String::new(),
+        raw_data,
+    })
+}
+
+/// Parallel max-reduction pass for `softmax_parallel_1d`.
+fn softmax_parallel_max(pool: &CorePool, input_data: &[u8], total: usize) -> f32 {
+    let partial_maxes = pool.parallel_for(0..total, |range| {
+        let mut max_val = f32::NEG_INFINITY;
+        for i in range {
+            let v = read_f32(input_data, i);
+            if v > max_val {
+                max_val = v;
+            }
+        }
+        max_val
+    });
+    partial_maxes
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Parallel `exp(x - max)` pass with per-chunk partial sums.
+fn softmax_parallel_exp(
+    pool: &CorePool,
+    input_data: &[u8],
+    total: usize,
+    global_max: f32,
+) -> Vec<(usize, Vec<u8>, f32)> {
+    pool.parallel_for(0..total, |range| {
+        let mut local_data = allocate_tensor_data(range.len(), DataType::Float);
+        let mut local_sum = 0.0f32;
+        for (local_i, global_i) in range.clone().enumerate() {
+            let v = read_f32(input_data, global_i);
+            let exp_v = expf_approx(v - global_max);
+            write_f32(&mut local_data, local_i, exp_v);
+            local_sum += exp_v;
+        }
+        (range.start, local_data, local_sum)
+    })
+}
+
+/// Row-parallel softmax over a `[num_rows, row_len]` tensor.
+fn softmax_parallel_2d(pool: &CorePool, input: &Tensor, total: usize) -> Result<Tensor, OpError> {
+    let num_rows = input.shape.dims[0] as usize;
+    let row_len = input.shape.dims[1] as usize;
     let input_data = &input.raw_data;
 
-    if ndim == 1 {
-        // Single vector softmax — parallelize the 3 passes
-        // Pass 1: parallel max
-        let partial_maxes = pool.parallel_for(0..total, |range| {
-            let mut max_val = f32::NEG_INFINITY;
-            for i in range {
-                let v = read_f32(input_data, i);
-                if v > max_val {
-                    max_val = v;
-                }
-            }
-            max_val
-        });
-        let global_max = partial_maxes
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-
-        // Pass 2: parallel exp + partial sum
-        let partial_results = pool.parallel_for(0..total, |range| {
-            let mut local_data = allocate_tensor_data(range.len(), DataType::Float);
-            let mut local_sum = 0.0f32;
-            for (local_i, global_i) in range.clone().enumerate() {
-                let v = read_f32(input_data, global_i);
-                let exp_v = expf_approx(v - global_max);
-                write_f32(&mut local_data, local_i, exp_v);
-                local_sum += exp_v;
-            }
-            (range.start, local_data, local_sum)
-        });
-
-        let global_sum: f32 = partial_results.iter().map(|(_, _, s)| s).sum();
-
-        // Pass 3: normalize (assemble and divide)
-        let mut raw_data = allocate_tensor_data(total, DataType::Float);
-        for (start, chunk, _) in partial_results {
-            let count = chunk.len() / 4;
-            for i in 0..count {
-                let v = read_f32(&chunk, i);
-                write_f32(&mut raw_data, start + i, v / global_sum);
-            }
+    let results = pool.parallel_for(0..num_rows, |row_range| {
+        let mut chunk_data = allocate_tensor_data(row_range.len() * row_len, DataType::Float);
+        for (local_r, global_r) in row_range.clone().enumerate() {
+            softmax_row(input_data, &mut chunk_data, global_r, local_r, row_len);
         }
+        (row_range.start, chunk_data)
+    });
 
-        Ok(Tensor {
-            data_type: DataType::Float,
-            shape: input.shape.clone(),
-            name: String::new(),
-            raw_data,
-        })
-    } else {
-        // ndim == 2, axis == 1: each row is independent softmax
-        let num_rows = input.shape.dims[0] as usize;
-        let row_len = input.shape.dims[1] as usize;
+    let mut raw_data = allocate_tensor_data(total, DataType::Float);
+    for (start_row, chunk) in results {
+        let offset = start_row * row_len * 4;
+        raw_data[offset..offset + chunk.len()].copy_from_slice(&chunk);
+    }
 
-        let results = pool.parallel_for(0..num_rows, |row_range| {
-            let mut chunk_data = allocate_tensor_data(row_range.len() * row_len, DataType::Float);
-            for (local_r, global_r) in row_range.clone().enumerate() {
-                let base = global_r * row_len;
-                let out_base = local_r * row_len;
-                // Find max
-                let mut max_val = f32::NEG_INFINITY;
-                for j in 0..row_len {
-                    let v = read_f32(input_data, base + j);
-                    if v > max_val {
-                        max_val = v;
-                    }
-                }
-                // Exp + sum
-                let mut sum = 0.0f32;
-                for j in 0..row_len {
-                    let v = read_f32(input_data, base + j);
-                    let exp_v = expf_approx(v - max_val);
-                    write_f32(&mut chunk_data, out_base + j, exp_v);
-                    sum += exp_v;
-                }
-                // Normalize
-                if sum > 0.0 {
-                    for j in 0..row_len {
-                        let v = read_f32(&chunk_data, out_base + j);
-                        write_f32(&mut chunk_data, out_base + j, v / sum);
-                    }
-                }
-            }
-            (row_range.start, chunk_data)
-        });
+    Ok(Tensor {
+        data_type: DataType::Float,
+        shape: input.shape.clone(),
+        name: String::new(),
+        raw_data,
+    })
+}
 
-        let mut raw_data = allocate_tensor_data(total, DataType::Float);
-        for (start_row, chunk) in results {
-            let offset = start_row * row_len * 4;
-            raw_data[offset..offset + chunk.len()].copy_from_slice(&chunk);
+/// Compute softmax for a single row, writing the normalized values into
+/// `chunk_data` at the per-thread output base offset.
+fn softmax_row(
+    input_data: &[u8],
+    chunk_data: &mut [u8],
+    global_r: usize,
+    local_r: usize,
+    row_len: usize,
+) {
+    let base = global_r * row_len;
+    let out_base = local_r * row_len;
+    let max_val = softmax_row_max(input_data, base, row_len);
+    let sum = softmax_row_exp_into(input_data, chunk_data, base, out_base, row_len, max_val);
+    if sum > 0.0 {
+        softmax_row_normalize(chunk_data, out_base, row_len, sum);
+    }
+}
+
+/// Max across one input row.
+fn softmax_row_max(input_data: &[u8], base: usize, row_len: usize) -> f32 {
+    let mut max_val = f32::NEG_INFINITY;
+    for j in 0..row_len {
+        let v = read_f32(input_data, base + j);
+        if v > max_val {
+            max_val = v;
         }
+    }
+    max_val
+}
 
-        Ok(Tensor {
-            data_type: DataType::Float,
-            shape: input.shape.clone(),
-            name: String::new(),
-            raw_data,
-        })
+/// Compute `exp(x - max)` per row element, write into `chunk_data`,
+/// return the row sum.
+fn softmax_row_exp_into(
+    input_data: &[u8],
+    chunk_data: &mut [u8],
+    base: usize,
+    out_base: usize,
+    row_len: usize,
+    max_val: f32,
+) -> f32 {
+    let mut sum = 0.0f32;
+    for j in 0..row_len {
+        let v = read_f32(input_data, base + j);
+        let exp_v = expf_approx(v - max_val);
+        write_f32(chunk_data, out_base + j, exp_v);
+        sum += exp_v;
+    }
+    sum
+}
+
+/// Divide every element of one row by its sum (in place in `chunk_data`).
+fn softmax_row_normalize(chunk_data: &mut [u8], out_base: usize, row_len: usize, sum: f32) {
+    for j in 0..row_len {
+        let v = read_f32(chunk_data, out_base + j);
+        write_f32(chunk_data, out_base + j, v / sum);
     }
 }
 
@@ -2656,7 +4558,63 @@ mod tests {
     #[test]
     fn test_registry_supported_count() {
         let registry = OperatorRegistry::new();
-        assert_eq!(registry.supported_count(), 29);
+        assert_eq!(registry.supported_count(), 136);
+    }
+
+    #[test]
+    fn test_inventory_matches_registry() {
+        // Every Implemented inventory entry must parse to an OpKind.
+        // Every entry in ALL_OPS must appear in the inventory as Implemented.
+        use alloc::collections::BTreeSet;
+
+        let impl_names: BTreeSet<&str> = SUPPORTED_OPS_INVENTORY
+            .iter()
+            .filter(|(_, s)| *s == OperatorStatus::Implemented)
+            .map(|(n, _)| *n)
+            .collect();
+
+        let registry_names: BTreeSet<&str> = ALL_OPS.iter().map(|k| k.name()).collect();
+
+        for name in &impl_names {
+            assert!(
+                OpKind::parse_str(name).is_some(),
+                "inventory lists '{}' as Implemented but parse_str returned None",
+                name
+            );
+        }
+
+        // Every ALL_OPS entry must be listed Implemented.
+        for name in &registry_names {
+            assert!(
+                impl_names.contains(name),
+                "registry contains '{}' but inventory does not mark it Implemented",
+                name
+            );
+        }
+        // And no Implemented inventory entry should be missing from ALL_OPS.
+        for name in &impl_names {
+            assert!(
+                registry_names.contains(name),
+                "inventory marks '{}' Implemented but it is not in ALL_OPS",
+                name
+            );
+        }
+
+        // Sanity: must match the advertised 136-op count (131 standard
+        // ONNX + 5 microsoft-fused-ops-v1 additions).
+        assert_eq!(impl_names.len(), 136);
+
+        // No duplicate entries in the inventory.
+        let mut all_names: alloc::vec::Vec<&str> =
+            SUPPORTED_OPS_INVENTORY.iter().map(|(n, _)| *n).collect();
+        all_names.sort_unstable();
+        let orig = all_names.len();
+        all_names.dedup();
+        assert_eq!(
+            orig,
+            all_names.len(),
+            "duplicate entry in SUPPORTED_OPS_INVENTORY"
+        );
     }
 
     #[test]
@@ -2896,7 +4854,7 @@ mod tests {
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
         );
         let weight = make_f32_tensor(&[1, 1, 1, 1], &[1.0]);
-        let result = op_conv(&input, &weight, None).unwrap();
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default()).unwrap();
         assert_eq!(result.shape.dims, vec![1, 1, 3, 3]);
         let vals = read_f32_vec(&result);
         assert_eq!(vals, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
@@ -2910,7 +4868,7 @@ mod tests {
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
         );
         let weight = make_f32_tensor(&[1, 1, 2, 2], &[1.0, 0.0, 0.0, 1.0]);
-        let result = op_conv(&input, &weight, None).unwrap();
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default()).unwrap();
         assert_eq!(result.shape.dims, vec![1, 1, 2, 2]);
         let vals = read_f32_vec(&result);
         // (0,0): 1*1 + 2*0 + 4*0 + 5*1 = 6
@@ -2925,7 +4883,7 @@ mod tests {
         let input = make_f32_tensor(&[1, 1, 2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let weight = make_f32_tensor(&[1, 1, 1, 1], &[2.0]);
         let bias = make_f32_tensor(&[1], &[10.0]);
-        let result = op_conv(&input, &weight, Some(&bias)).unwrap();
+        let result = op_conv(&input, &weight, Some(&bias), &ConvAttrs::default()).unwrap();
         let vals = read_f32_vec(&result);
         assert_eq!(vals, vec![12.0, 14.0, 16.0, 18.0]);
     }
@@ -2934,8 +4892,325 @@ mod tests {
     fn test_op_conv_channel_mismatch() {
         let input = make_f32_tensor(&[1, 3, 4, 4], &[1.0; 48]);
         let weight = make_f32_tensor(&[1, 2, 3, 3], &[1.0; 18]); // Wrong c_in
-        let result = op_conv(&input, &weight, None);
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default());
         assert!(matches!(result, Err(OpError::ShapeMismatch(_))));
+    }
+
+    // ---- ConvAttrs parser tests ----
+
+    fn attr_ints(name: &str, vals: &[i64]) -> AttributeProto {
+        AttributeProto {
+            name: String::from(name),
+            attr_type: crate::onnx_types::AttributeType::Ints,
+            ints: vals.to_vec(),
+            ..AttributeProto::default()
+        }
+    }
+    fn attr_int(name: &str, val: i64) -> AttributeProto {
+        AttributeProto {
+            name: String::from(name),
+            attr_type: crate::onnx_types::AttributeType::Int,
+            i: val,
+            ..AttributeProto::default()
+        }
+    }
+    fn attr_str(name: &str, val: &str) -> AttributeProto {
+        AttributeProto {
+            name: String::from(name),
+            attr_type: crate::onnx_types::AttributeType::String,
+            s: val.as_bytes().to_vec(),
+            ..AttributeProto::default()
+        }
+    }
+
+    #[test]
+    fn test_conv_attrs_default_when_empty() {
+        let parsed = ConvAttrs::from_attributes(&[]).unwrap();
+        assert_eq!(parsed, ConvAttrs::default());
+        assert!(parsed.is_default());
+    }
+
+    #[test]
+    fn test_conv_attrs_populates_each_field() {
+        let attrs = [
+            attr_ints("strides", &[2, 2]),
+            attr_ints("pads", &[1, 2, 3, 4]),
+            attr_ints("dilations", &[2, 3]),
+            attr_int("group", 4),
+        ];
+        let parsed = ConvAttrs::from_attributes(&attrs).unwrap();
+        assert_eq!(parsed.strides, [2, 2]);
+        assert_eq!(parsed.pads, [1, 2, 3, 4]);
+        assert_eq!(parsed.dilations, [2, 3]);
+        assert_eq!(parsed.group, 4);
+        assert!(!parsed.is_default());
+    }
+
+    #[test]
+    fn test_conv_attrs_ignores_kernel_shape() {
+        let attrs = [attr_ints("kernel_shape", &[3, 3])];
+        let parsed = ConvAttrs::from_attributes(&attrs).unwrap();
+        assert_eq!(parsed, ConvAttrs::default());
+    }
+
+    #[test]
+    fn test_conv_attrs_rejects_unsupported_auto_pad() {
+        let attrs = [attr_str("auto_pad", "SAME_UPPER")];
+        let err = ConvAttrs::from_attributes(&attrs).unwrap_err();
+        assert!(matches!(err, OpError::InvalidAttribute(_)));
+    }
+
+    #[test]
+    fn test_conv_attrs_accepts_notset_auto_pad() {
+        let attrs = [attr_str("auto_pad", "NOTSET")];
+        let parsed = ConvAttrs::from_attributes(&attrs).unwrap();
+        assert_eq!(parsed, ConvAttrs::default());
+    }
+
+    #[test]
+    fn test_conv_attrs_rejects_bad_lengths() {
+        let strides_bad = [attr_ints("strides", &[1, 1, 1])];
+        assert!(matches!(
+            ConvAttrs::from_attributes(&strides_bad),
+            Err(OpError::InvalidAttribute(_))
+        ));
+        let pads_bad = [attr_ints("pads", &[0, 0])];
+        assert!(matches!(
+            ConvAttrs::from_attributes(&pads_bad),
+            Err(OpError::InvalidAttribute(_))
+        ));
+        let group_bad = [attr_int("group", 0)];
+        assert!(matches!(
+            ConvAttrs::from_attributes(&group_bad),
+            Err(OpError::InvalidAttribute(_))
+        ));
+    }
+
+    // ---- Conv validator group-aware tests ----
+
+    #[test]
+    fn test_validate_conv_accepts_depthwise() {
+        let input = make_f32_tensor(&[1, 32, 8, 8], &[0.0f32; 32 * 64]);
+        let weight = make_f32_tensor(&[32, 1, 3, 3], &[0.0f32; 32 * 9]);
+        let attrs = ConvAttrs {
+            group: 32,
+            ..ConvAttrs::default()
+        };
+        assert!(validate_conv_inputs(&input, &weight, &attrs).is_ok());
+    }
+
+    #[test]
+    fn test_validate_conv_rejects_cout_not_divisible_by_group() {
+        let input = make_f32_tensor(&[1, 16, 4, 4], &[0.0f32; 16 * 16]);
+        let weight = make_f32_tensor(&[15, 8, 3, 3], &[0.0f32; 15 * 8 * 9]);
+        let attrs = ConvAttrs {
+            group: 2,
+            ..ConvAttrs::default()
+        };
+        let err = validate_conv_inputs(&input, &weight, &attrs).unwrap_err();
+        assert!(matches!(err, OpError::ShapeMismatch(ref m) if m.contains("divisible")));
+    }
+
+    // ---- Attribute-honoring Conv kernel tests ----
+
+    // ---- PoolAttrs / BatchNormAttrs parser tests ----
+
+    #[test]
+    fn test_pool_attrs_defaults_when_empty() {
+        let err = PoolAttrs::from_attributes(&[], true).unwrap_err();
+        assert!(matches!(err, OpError::InvalidAttribute(_)));
+
+        let no_kernel = PoolAttrs::from_attributes(&[], false).unwrap();
+        assert_eq!(no_kernel.kernel_shape, [0, 0]);
+        assert_eq!(no_kernel.strides, [1, 1]);
+        assert_eq!(no_kernel.pads, [0, 0, 0, 0]);
+        assert!(!no_kernel.ceil_mode);
+        assert!(!no_kernel.count_include_pad);
+    }
+
+    #[test]
+    fn test_pool_attrs_populates_fields() {
+        let attrs = [
+            attr_ints("kernel_shape", &[3, 3]),
+            attr_ints("strides", &[2, 2]),
+            attr_ints("pads", &[1, 1, 1, 1]),
+            attr_int("ceil_mode", 1),
+            attr_int("count_include_pad", 1),
+        ];
+        let p = PoolAttrs::from_attributes(&attrs, true).unwrap();
+        assert_eq!(p.kernel_shape, [3, 3]);
+        assert_eq!(p.strides, [2, 2]);
+        assert_eq!(p.pads, [1, 1, 1, 1]);
+        assert!(p.ceil_mode);
+        assert!(p.count_include_pad);
+    }
+
+    #[test]
+    fn test_pool_attrs_rejects_bad_auto_pad() {
+        let attrs = [
+            attr_ints("kernel_shape", &[2, 2]),
+            attr_str("auto_pad", "SAME_UPPER"),
+        ];
+        assert!(matches!(
+            PoolAttrs::from_attributes(&attrs, true),
+            Err(OpError::InvalidAttribute(_))
+        ));
+    }
+
+    #[test]
+    fn test_batchnorm_attrs_defaults_and_overrides() {
+        let d = BatchNormAttrs::from_attributes(&[]).unwrap();
+        assert_eq!(d.epsilon, 1e-5);
+        assert_eq!(d.momentum, 0.9);
+
+        let over = BatchNormAttrs::from_attributes(&[
+            AttributeProto {
+                name: String::from("epsilon"),
+                attr_type: crate::onnx_types::AttributeType::Float,
+                f: 1e-3,
+                ..AttributeProto::default()
+            },
+            AttributeProto {
+                name: String::from("momentum"),
+                attr_type: crate::onnx_types::AttributeType::Float,
+                f: 0.5,
+                ..AttributeProto::default()
+            },
+        ])
+        .unwrap();
+        assert_eq!(over.epsilon, 1e-3);
+        assert_eq!(over.momentum, 0.5);
+    }
+
+    #[test]
+    fn test_conv_stride2_halves_spatial() {
+        // 1x1x4x4 input with identity 1x1 kernel at stride 2 -> 1x1x2x2 output
+        let input = make_f32_tensor(
+            &[1, 1, 4, 4],
+            &[
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ],
+        );
+        let weight = make_f32_tensor(&[1, 1, 1, 1], &[1.0]);
+        let attrs = ConvAttrs {
+            strides: [2, 2],
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 1, 2, 2]);
+        assert_eq!(read_f32_vec(&out), vec![1.0, 3.0, 9.0, 11.0]);
+    }
+
+    #[test]
+    fn test_conv_pad1_keeps_3x3_spatial_dims() {
+        // 1x1x3x3 input with 3x3 kernel of weight 1/9 + pad=1 → same spatial dims
+        let input = make_f32_tensor(&[1, 1, 3, 3], &[1.0f32; 9]);
+        let weight = make_f32_tensor(&[1, 1, 3, 3], &[1.0f32 / 9.0; 9]);
+        let attrs = ConvAttrs {
+            pads: [1, 1, 1, 1],
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 1, 3, 3]);
+        // Corners see 4 ones out of 9 kernel taps; edges see 6; center sees 9.
+        let vals = read_f32_vec(&out);
+        let approx_eq = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(approx_eq(vals[0], 4.0 / 9.0)); // top-left corner
+        assert!(approx_eq(vals[4], 9.0 / 9.0)); // center
+        assert!(approx_eq(vals[8], 4.0 / 9.0)); // bottom-right corner
+    }
+
+    #[test]
+    fn test_conv_dilation2_expands_receptive_field() {
+        // 1x1x5x5 with 2x2 kernel, dilation=[2,2] -> output spatial 2x2
+        // input = row-major 0..25
+        let input_vals: Vec<f32> = (0..25).map(|i| i as f32).collect();
+        let input = make_f32_tensor(&[1, 1, 5, 5], &input_vals);
+        let weight = make_f32_tensor(&[1, 1, 2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let attrs = ConvAttrs {
+            dilations: [2, 2],
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 1, 3, 3]);
+        // Dilated kernel samples (0,0) and (2,2) of the input window.
+        // Output (0,0): input[0,0] + input[2,2] = 0 + 12 = 12
+        // Output (2,2): input[2,2] + input[4,4] = 12 + 24 = 36
+        let vals = read_f32_vec(&out);
+        assert!((vals[0] - 12.0).abs() < 1e-5);
+        assert!((vals[8] - 36.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_conv_group2_independent_halves() {
+        // Input [1, 4, 2, 2] split into 2 groups of 2 channels each.
+        // Weight [4, 2, 1, 1] — output channels 0,1 read input channels 0,1;
+        // output channels 2,3 read input channels 2,3.
+        let input = make_f32_tensor(
+            &[1, 4, 2, 2],
+            &[
+                1.0, 2.0, 3.0, 4.0, // ch0
+                5.0, 6.0, 7.0, 8.0, // ch1
+                9.0, 10.0, 11.0, 12.0, // ch2
+                13.0, 14.0, 15.0, 16.0, // ch3
+            ],
+        );
+        // Each output channel reads 2 input channels via a 1x1 kernel.
+        // co=0: (1*ch0 + 0*ch1) => ch0
+        // co=1: (0*ch0 + 1*ch1) => ch1
+        // co=2: (1*ch2 + 0*ch3) => ch2
+        // co=3: (0*ch2 + 1*ch3) => ch3
+        let weight = make_f32_tensor(&[4, 2, 1, 1], &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+        let attrs = ConvAttrs {
+            group: 2,
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 4, 2, 2]);
+        let vals = read_f32_vec(&out);
+        // co=0 should equal ch0 of input.
+        assert_eq!(&vals[0..4], &[1.0, 2.0, 3.0, 4.0]);
+        // co=1 should equal ch1.
+        assert_eq!(&vals[4..8], &[5.0, 6.0, 7.0, 8.0]);
+        // co=2 should equal ch2.
+        assert_eq!(&vals[8..12], &[9.0, 10.0, 11.0, 12.0]);
+        // co=3 should equal ch3.
+        assert_eq!(&vals[12..16], &[13.0, 14.0, 15.0, 16.0]);
+    }
+
+    #[test]
+    fn test_conv_depthwise_matches_reference() {
+        // Depthwise 2-channel 1x1x2x2 input, 2-channel 1x1 kernel with
+        // distinct weights — each output channel reads exactly one input
+        // channel.
+        let input = make_f32_tensor(&[1, 2, 2, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        // Weight shape [C, 1, 1, 1] for depthwise conv.
+        let weight = make_f32_tensor(&[2, 1, 1, 1], &[10.0, 100.0]);
+        let attrs = ConvAttrs {
+            group: 2,
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 2, 2, 2]);
+        let vals = read_f32_vec(&out);
+        assert_eq!(&vals[0..4], &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(&vals[4..8], &[500.0, 600.0, 700.0, 800.0]);
+    }
+
+    #[test]
+    fn test_conv_asymmetric_pads_output_shape() {
+        // 1x1x4x4 input, 2x2 kernel, pads = [top=1, left=2, bottom=0, right=0]
+        // OH = (4 + 1 + 0 - 1 - 1) / 1 + 1 = 4
+        // OW = (4 + 2 + 0 - 1 - 1) / 1 + 1 = 5
+        let input = make_f32_tensor(&[1, 1, 4, 4], &[1.0f32; 16]);
+        let weight = make_f32_tensor(&[1, 1, 2, 2], &[1.0f32; 4]);
+        let attrs = ConvAttrs {
+            pads: [1, 2, 0, 0],
+            ..ConvAttrs::default()
+        };
+        let out = op_conv(&input, &weight, None, &attrs).unwrap();
+        assert_eq!(out.shape.dims, vec![1, 1, 4, 5]);
     }
 
     // ---- Shape inference tests ----
@@ -3083,7 +5358,13 @@ mod tests {
         // Conv bias: [2]
         let conv_bias = make_f32_tensor(&[2], &[0.1, 0.2]);
 
-        let conv_out = op_conv(&input, &conv_weight, Some(&conv_bias)).unwrap();
+        let conv_out = op_conv(
+            &input,
+            &conv_weight,
+            Some(&conv_bias),
+            &ConvAttrs::default(),
+        )
+        .unwrap();
         // Output should be [1, 2, 4, 4] (6-3+1 = 4)
         assert_eq!(conv_out.shape.dims, vec![1, 2, 4, 4]);
 
@@ -3176,7 +5457,7 @@ mod tests {
                 -0.1, 0.0, 0.1, -0.2, 0.0, 0.2, -0.1, 0.0, 0.1, // edge
             ],
         );
-        let conv1_out = op_conv(&input, &conv1_w, None).unwrap();
+        let conv1_out = op_conv(&input, &conv1_w, None, &ConvAttrs::default()).unwrap();
         assert_eq!(conv1_out.shape.dims, vec![1, 2, 6, 6]);
 
         let relu1_out = op_relu(&conv1_out).unwrap();
@@ -3186,7 +5467,7 @@ mod tests {
             .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
             .collect();
         let conv2_w = make_f32_tensor(&[4, 2, 3, 3], &conv2_w_data);
-        let conv2_out = op_conv(&relu1_out, &conv2_w, None).unwrap();
+        let conv2_out = op_conv(&relu1_out, &conv2_w, None, &ConvAttrs::default()).unwrap();
         assert_eq!(conv2_out.shape.dims, vec![1, 4, 4, 4]);
 
         let relu2_out = op_relu(&conv2_out).unwrap();
@@ -3228,7 +5509,7 @@ mod tests {
             raw_data: alloc::vec![0u8; 9 * 4],
         };
         let weight = make_f32_tensor(&[1, 1, 1, 1], &[1.0]);
-        let result = op_conv(&input, &weight, None);
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default());
         assert!(matches!(result, Err(OpError::InvalidAttribute(_))));
     }
 
@@ -3237,7 +5518,7 @@ mod tests {
         // 3D input (missing batch dim) should be rejected
         let input = make_f32_tensor(&[1, 3, 3], &[1.0; 9]);
         let weight = make_f32_tensor(&[1, 1, 1, 1], &[1.0]);
-        let result = op_conv(&input, &weight, None);
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default());
         assert!(matches!(result, Err(OpError::ShapeMismatch(_))));
     }
 
@@ -3246,7 +5527,7 @@ mod tests {
         // 4x4 kernel on 3x3 input should be rejected
         let input = make_f32_tensor(&[1, 1, 3, 3], &[1.0; 9]);
         let weight = make_f32_tensor(&[1, 1, 4, 4], &[1.0; 16]);
-        let result = op_conv(&input, &weight, None);
+        let result = op_conv(&input, &weight, None, &ConvAttrs::default());
         assert!(matches!(result, Err(OpError::ShapeMismatch(_))));
     }
 
@@ -4002,6 +6283,118 @@ mod tests {
         assert_eq!(vals, vec![20.0, 40.0]);
     }
 
+    #[test]
+    fn test_op_gather_1d_int64_input() {
+        // Classic MobileNetV2 pattern: int64 shape vector, int64 scalar index.
+        let input = make_i64_tensor(&[4], &[1, 3, 224, 224]);
+        let indices = make_i64_tensor(&[], &[0]);
+        let result = op_gather(&input, &indices, 0).unwrap();
+        assert_eq!(result.data_type, DataType::Int64);
+        // Scalar output — rank 0.
+        assert_eq!(result.shape.dims, Vec::<i64>::new());
+        assert_eq!(result.raw_data.len(), 8);
+        assert_eq!(read_i64(&result.raw_data, 0), 1);
+    }
+
+    #[test]
+    fn test_op_gather_1d_int32_indices() {
+        let input = make_f32_tensor(&[5], &[10.0, 20.0, 30.0, 40.0, 50.0]);
+        let indices = make_i32_tensor(&[3], &[4, 0, 2]);
+        let result = op_gather(&input, &indices, 0).unwrap();
+        assert_eq!(result.shape.dims, vec![3]);
+        assert_eq!(read_f32_vec(&result), vec![50.0, 10.0, 30.0]);
+    }
+
+    #[test]
+    fn test_op_gather_2d_along_axis0() {
+        // 2-D float gather — previously silently zeroed.
+        // Input shape [3, 4], axis=0, indices=[2, 0] -> shape [2, 4].
+        let input = make_f32_tensor(
+            &[3, 4],
+            &[
+                1.0, 2.0, 3.0, 4.0, // row 0
+                5.0, 6.0, 7.0, 8.0, // row 1
+                9.0, 10.0, 11.0, 12.0, // row 2
+            ],
+        );
+        let indices = make_i64_tensor(&[2], &[2, 0]);
+        let result = op_gather(&input, &indices, 0).unwrap();
+        assert_eq!(result.shape.dims, vec![2, 4]);
+        assert_eq!(
+            read_f32_vec(&result),
+            vec![9.0, 10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn test_op_gather_2d_along_axis1() {
+        // Input shape [3, 4], axis=1, indices=[3, 1] -> shape [3, 2].
+        let input = make_f32_tensor(
+            &[3, 4],
+            &[
+                1.0, 2.0, 3.0, 4.0, // row 0
+                5.0, 6.0, 7.0, 8.0, // row 1
+                9.0, 10.0, 11.0, 12.0, // row 2
+            ],
+        );
+        let indices = make_i64_tensor(&[2], &[3, 1]);
+        let result = op_gather(&input, &indices, 1).unwrap();
+        assert_eq!(result.shape.dims, vec![3, 2]);
+        assert_eq!(read_f32_vec(&result), vec![4.0, 2.0, 8.0, 6.0, 12.0, 10.0]);
+    }
+
+    #[test]
+    fn test_op_gather_scalar_index_removes_axis() {
+        // Scalar index (rank-0 indices) gathers one element along axis
+        // and removes that dimension from the output.
+        let input = make_f32_tensor(&[4], &[10.0, 20.0, 30.0, 40.0]);
+        let indices = make_i64_tensor(&[], &[2]);
+        let result = op_gather(&input, &indices, 0).unwrap();
+        assert_eq!(result.shape.dims, Vec::<i64>::new());
+        assert_eq!(read_f32_vec(&result), vec![30.0]);
+    }
+
+    #[test]
+    fn test_op_gather_negative_index_wraps() {
+        let input = make_f32_tensor(&[4], &[10.0, 20.0, 30.0, 40.0]);
+        let indices = make_i64_tensor(&[2], &[-1, -4]);
+        let result = op_gather(&input, &indices, 0).unwrap();
+        assert_eq!(read_f32_vec(&result), vec![40.0, 10.0]);
+    }
+
+    #[test]
+    fn test_op_gather_out_of_bounds_errors() {
+        let input = make_f32_tensor(&[3], &[1.0, 2.0, 3.0]);
+        let indices = make_i64_tensor(&[1], &[5]);
+        let err = op_gather(&input, &indices, 0).unwrap_err();
+        assert!(matches!(err, OpError::ShapeMismatch(_)));
+    }
+
+    #[test]
+    fn test_op_gather_string_input_rejected() {
+        let input = Tensor {
+            data_type: DataType::String,
+            shape: TensorShape::new(vec![2]),
+            name: String::new(),
+            raw_data: Vec::new(),
+        };
+        let indices = make_i64_tensor(&[1], &[0]);
+        assert!(matches!(
+            op_gather(&input, &indices, 0),
+            Err(OpError::InvalidAttribute(_))
+        ));
+    }
+
+    #[test]
+    fn test_op_gather_float_indices_rejected() {
+        let input = make_f32_tensor(&[3], &[1.0, 2.0, 3.0]);
+        let bad_indices = make_f32_tensor(&[1], &[0.0]);
+        assert!(matches!(
+            op_gather(&input, &bad_indices, 0),
+            Err(OpError::InvalidAttribute(_))
+        ));
+    }
+
     // ---- Parallel operator tests ----
 
     fn make_float_tensor(shape: Vec<i64>, data: Vec<f32>) -> Tensor {
@@ -4143,9 +6536,9 @@ mod tests {
             w_data,
         );
 
-        let seq = op_conv(&input, &weight, None).unwrap();
+        let seq = op_conv(&input, &weight, None, &ConvAttrs::default()).unwrap();
         let pool = CorePool::new(4);
-        let par = op_conv_parallel(&pool, &input, &weight, None, 0).unwrap();
+        let par = op_conv_parallel(&pool, &input, &weight, None, &ConvAttrs::default(), 0).unwrap();
 
         assert_eq!(seq.shape.dims, par.shape.dims);
         let total = seq.shape.total_elements();
@@ -4320,5 +6713,108 @@ mod tests {
                 vp
             );
         }
+    }
+
+    #[test]
+    fn test_expf_approx_very_negative_is_finite_zero() {
+        // Very negative inputs must not produce -inf due to exponent
+        // underflow reinterpretation; they should clamp to 0.
+        let v = expf_approx(-1000.0);
+        assert!(v.is_finite(), "expf_approx(-1000) = {} must be finite", v);
+        assert_eq!(v, 0.0);
+    }
+
+    // ---------------------------------------------------------------------
+    // BFloat16 operator coverage (safetensors-model-loader-v1 Section 3)
+    // ---------------------------------------------------------------------
+
+    fn make_bf16_tensor(dims: Vec<i64>, values: &[f32]) -> Tensor {
+        Tensor {
+            data_type: DataType::BFloat16,
+            shape: TensorShape::new(dims),
+            name: String::new(),
+            raw_data: f32_to_bf16(values),
+        }
+    }
+
+    fn read_bf16_tensor(t: &Tensor) -> Vec<f32> {
+        let raw = bf16_to_f32(&t.raw_data);
+        let n = t.shape.total_elements();
+        raw[..n].to_vec()
+    }
+
+    #[test]
+    fn test_op_add_bf16_element_wise() {
+        let a = make_bf16_tensor(vec![4], &[1.0, 2.0, 3.0, 4.0]);
+        let b = make_bf16_tensor(vec![4], &[0.5, 0.5, -1.0, 2.0]);
+        let out = op_add(&[&a, &b]).unwrap();
+        assert_eq!(out.data_type, DataType::BFloat16);
+        assert_eq!(out.shape.dims, vec![4]);
+        let v = read_bf16_tensor(&out);
+        assert_eq!(v, vec![1.5, 2.5, 2.0, 6.0]);
+    }
+
+    #[test]
+    fn test_op_add_bf16_broadcast() {
+        // [2, 3] + [3] -> [2, 3]
+        let a = make_bf16_tensor(vec![2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        let b = make_bf16_tensor(vec![3], &[10.0, 20.0, 30.0]);
+        let out = op_add(&[&a, &b]).unwrap();
+        let v = read_bf16_tensor(&out);
+        assert_eq!(v, vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]);
+    }
+
+    #[test]
+    fn test_op_mul_bf16_element_wise() {
+        let a = make_bf16_tensor(vec![3], &[2.0, 4.0, 8.0]);
+        let b = make_bf16_tensor(vec![3], &[0.5, 0.25, -1.0]);
+        let out = op_mul(&[&a, &b]).unwrap();
+        let v = read_bf16_tensor(&out);
+        assert_eq!(v, vec![1.0, 1.0, -8.0]);
+    }
+
+    #[test]
+    fn test_op_sigmoid_bf16() {
+        // sigmoid(0) = 0.5 ; round-trip at BF16 precision.
+        let t = make_bf16_tensor(vec![3], &[0.0, 2.0, -2.0]);
+        let out = op_sigmoid(&t).unwrap();
+        assert_eq!(out.data_type, DataType::BFloat16);
+        let v = read_bf16_tensor(&out);
+        assert!((v[0] - 0.5).abs() < 1e-2);
+        assert!((v[1] - 0.8808).abs() < 1e-2);
+        assert!((v[2] - 0.1192).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_op_tanh_bf16() {
+        let t = make_bf16_tensor(vec![3], &[0.0, 1.0, -1.0]);
+        let out = op_tanh(&t).unwrap();
+        let v = read_bf16_tensor(&out);
+        assert!(v[0].abs() < 1e-2);
+        assert!((v[1] - 0.7616).abs() < 2e-2);
+        assert!((v[2] + 0.7616).abs() < 2e-2);
+    }
+
+    #[test]
+    fn test_op_relu_bf16_rejected() {
+        // op_relu has not been extended to BF16 — it must return a clear
+        // error rather than panicking or silently coercing.
+        let t = make_bf16_tensor(vec![3], &[-1.0, 0.0, 2.0]);
+        let err = op_relu(&t).unwrap_err();
+        assert!(
+            matches!(err, OpError::InvalidAttribute(_)),
+            "expected InvalidAttribute for BF16 Relu, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_op_conv_bf16_rejected() {
+        // Conv has no BF16 path — handing it BF16 input should surface a
+        // clear error, not panic.
+        let x = make_bf16_tensor(vec![1, 1, 3, 3], &[0.0f32; 9]);
+        let w = make_bf16_tensor(vec![1, 1, 2, 2], &[0.0f32; 4]);
+        let res = op_conv(&x, &w, None, &ConvAttrs::default());
+        assert!(res.is_err(), "Conv with BF16 must return an error");
     }
 }

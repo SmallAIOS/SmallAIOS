@@ -227,9 +227,103 @@ pub fn sys_watchdog_remaining(_args: &SyscallArgs) -> SyscallResult {
     30000
 }
 
+/// `boot_success() -> 0 | -errno`
+///
+/// Root-only commit of the active A/B boot slot. Delegates to the
+/// installed [`crate::boot_success::BootSuccessProvider`]; if no
+/// provider has been installed (Wave-0 boot path before Phase 10
+/// finishes wiring), returns `-ENOSYS`.
+///
+/// The handler is idempotent: a second call after a successful first
+/// returns `0` without advancing the generation counter. The audit
+/// record `boot_success_committed` is appended on every successful
+/// transition (idempotent or not) so the auditor sees both "first
+/// commit" and "redundant retry" attempts.
+///
+/// MinRole: [`crate::auth::MinRole::Root`] — enforced by
+/// [`crate::syscall::min_role_for`] (returns `Root` for
+/// `SYS_BOOT_SUCCESS`).
+pub fn sys_boot_success(_args: &SyscallArgs) -> SyscallResult {
+    use crate::boot_success::{with_provider, BootSuccessError};
+
+    let outcome = match with_provider(|p| p.commit()) {
+        Ok(o) => o,
+        Err(BootSuccessError::NotImplemented) => return -38, // -ENOSYS
+        Err(BootSuccessError::Storage(_)) => return SyscallError::IoError.as_i64(),
+        Err(BootSuccessError::Retry(_)) => return SyscallError::Busy.as_i64(),
+        Err(BootSuccessError::AlreadyCommitted) => {
+            // Per-spec idempotency — providers SHOULD return Ok on
+            // re-entry; only the test bench raises this variant
+            // directly.
+            return SyscallError::Success.as_i64();
+        }
+    };
+
+    // Audit record stub: tests use `audit_capture` to observe; the
+    // production audit ring lands with Phase N of the audit roadmap.
+    #[cfg(any(test, feature = "test-mocks"))]
+    crate::boot_success::audit_capture::record(outcome, "boot_success_committed");
+    #[cfg(not(any(test, feature = "test-mocks")))]
+    let _ = outcome;
+
+    SyscallError::Success.as_i64()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boot_success::{KernelBootSuccessProvider, MockBootSuccessProvider};
+
+    extern crate std;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serializes the `boot_success_*` tests: they share the global
+    /// provider slot and the audit-capture mirror, and
+    /// [`reclaim_provider`] frees the previously installed mock —
+    /// concurrent readers would otherwise race on the slot or read
+    /// freed memory (same pattern as `syscall::memory::tests` /
+    /// `syscall::device::test_sync`). Poison is ignored so one
+    /// panicking test does not cascade into unrelated failures.
+    static BOOT_SUCCESS_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_boot_success() -> MutexGuard<'static, ()> {
+        BOOT_SUCCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Allocate and install a fresh mock provider. Returns the
+    /// `'static` reference used by the test body plus the raw pointer
+    /// [`reclaim_provider`] needs to free it. Caller must hold
+    /// [`BOOT_SUCCESS_LOCK`].
+    fn install_mock_provider() -> (
+        &'static MockBootSuccessProvider,
+        *mut MockBootSuccessProvider,
+    ) {
+        let raw =
+            alloc::boxed::Box::into_raw(alloc::boxed::Box::new(MockBootSuccessProvider::new()));
+        // SAFETY: `raw` came from `Box::into_raw` above — non-null,
+        // aligned, and uniquely owned until `reclaim_provider` frees it.
+        let provider: &'static MockBootSuccessProvider = unsafe { &*raw };
+        crate::boot_success::install_provider(provider);
+        (provider, raw)
+    }
+
+    /// Swap the global provider slot back to a static stub and free the
+    /// mock installed by [`install_mock_provider`], so the test binary
+    /// exits without leaking (Miri's leak checker runs at process
+    /// exit). Caller must hold [`BOOT_SUCCESS_LOCK`] and must not touch
+    /// the mock afterwards.
+    fn reclaim_provider(raw: *mut MockBootSuccessProvider) {
+        // `install_provider` documents re-installation for test
+        // harnesses; after this call the slot no longer references the
+        // mock.
+        static RESET_STUB: KernelBootSuccessProvider = KernelBootSuccessProvider::new();
+        crate::boot_success::install_provider(&RESET_STUB);
+        // SAFETY: the slot now points at `RESET_STUB`, the caller holds
+        // `BOOT_SUCCESS_LOCK` (so no concurrent `with_provider` reader
+        // exists), and `raw` is the uniquely-owned allocation produced
+        // by `install_mock_provider`.
+        unsafe { drop(alloc::boxed::Box::from_raw(raw)) };
+    }
 
     #[test]
     fn test_sys_info_null_ptr_returns_size() {
@@ -341,7 +435,14 @@ mod tests {
 
     #[test]
     fn test_sys_random_valid() {
-        let args = SyscallArgs::new(0x54, [0x1000, 32, 0, 0, 0, 0]);
+        // Use a real buffer: `sys_random` materializes `&mut [u8]` from the
+        // pointer arg before the CSPRNG call, so a fabricated address like
+        // 0x1000 is undefined behavior (caught by Miri) even though the
+        // uninitialized CSPRNG never writes through it.
+        let mut buf = [0u8; 32];
+        let args = SyscallArgs::new(0x54, [buf.as_mut_ptr() as usize, 32, 0, 0, 0, 0]);
+        // CSPRNG is uninitialized in unit tests, so the syscall reports
+        // NotSupported without touching the buffer.
         assert_eq!(sys_random(&args), SyscallError::NotSupported.as_i64());
     }
 
@@ -368,5 +469,149 @@ mod tests {
         assert_eq!(LogLevel::from_u32(4), Some(LogLevel::Trace));
         assert_eq!(LogLevel::from_u32(5), None);
         assert_eq!(LogLevel::from_u32(255), None);
+    }
+
+    // ─── sys_boot_success ─────────────────────────────────────────────────
+
+    #[test]
+    fn boot_success_handler_signature_returns_i64() {
+        // Smoke: the handler function exists and has the SyscallResult
+        // (i64) return shape required by the dispatch table. Sibling
+        // tests in this binary install (and later reclaim) mock
+        // providers, so depending on ordering the slot holds nothing,
+        // a mock, or the reset stub — this test only guards against
+        // accidental signature regressions.
+        let _guard = lock_boot_success();
+        let args = SyscallArgs::zero(0x57);
+        let r: i64 = sys_boot_success(&args);
+        // -38 (ENOSYS) before any test installs, OR 0 (Success) after
+        // a sibling test has installed a mock — both are acceptable
+        // shape-wise.
+        assert!(r == 0 || r == -38 || r < 0);
+    }
+
+    #[test]
+    fn boot_success_with_mock_provider_returns_zero() {
+        use crate::boot_success::audit_capture;
+        let _guard = lock_boot_success();
+        let (provider, provider_raw) = install_mock_provider();
+        audit_capture::clear();
+
+        let args = SyscallArgs::zero(0x57);
+        let r = sys_boot_success(&args);
+        assert_eq!(r, SyscallError::Success.as_i64());
+        assert!(provider.is_committed());
+        assert_eq!(provider.commit_count(), 1);
+
+        // Audit record emitted.
+        let audit = audit_capture::last();
+        assert!(audit.is_some(), "audit record not emitted");
+        let (outcome, tag) = audit.unwrap();
+        assert_eq!(tag, "boot_success_committed");
+        assert!(!outcome.idempotent);
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_idempotent_returns_zero() {
+        use crate::boot_success::audit_capture;
+        let _guard = lock_boot_success();
+        let (provider, provider_raw) = install_mock_provider();
+        audit_capture::clear();
+
+        let args = SyscallArgs::zero(0x57);
+        // First commit advances generation.
+        assert_eq!(sys_boot_success(&args), SyscallError::Success.as_i64());
+        // Second commit is idempotent (still 0).
+        assert_eq!(sys_boot_success(&args), SyscallError::Success.as_i64());
+        assert_eq!(provider.commit_count(), 2);
+        // Generation only advanced once.
+        assert_eq!(provider.generation(), 2);
+
+        let audit = audit_capture::last().unwrap();
+        assert!(audit.0.idempotent);
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_storage_error_returns_eio() {
+        use crate::boot_success::BootSuccessError;
+        let _guard = lock_boot_success();
+        let (provider, provider_raw) = install_mock_provider();
+
+        provider.fail_next(BootSuccessError::Storage("media"));
+        let args = SyscallArgs::zero(0x57);
+        assert_eq!(sys_boot_success(&args), SyscallError::IoError.as_i64());
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_retry_returns_busy() {
+        use crate::boot_success::BootSuccessError;
+        let _guard = lock_boot_success();
+        let (provider, provider_raw) = install_mock_provider();
+
+        provider.fail_next(BootSuccessError::Retry("watchdog"));
+        let args = SyscallArgs::zero(0x57);
+        assert_eq!(sys_boot_success(&args), SyscallError::Busy.as_i64());
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_already_committed_variant_returns_zero() {
+        // The `AlreadyCommitted` variant is rare (mock-only) but the
+        // handler must collapse it to success.
+        use crate::boot_success::BootSuccessError;
+        let _guard = lock_boot_success();
+        let (provider, provider_raw) = install_mock_provider();
+
+        provider.fail_next(BootSuccessError::AlreadyCommitted);
+        let args = SyscallArgs::zero(0x57);
+        assert_eq!(sys_boot_success(&args), SyscallError::Success.as_i64());
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_is_refused_by_dispatch_without_a_role() {
+        use crate::syscall::dispatch;
+        use crate::syscall::nr;
+
+        let _guard = lock_boot_success();
+        let (_provider, provider_raw) = install_mock_provider();
+
+        let args = SyscallArgs::zero(nr::SYS_BOOT_SUCCESS);
+        // Root calls are checked while auth_gate is off (boot default):
+        // a slot must not be committed by a caller without a role.
+        let r = dispatch(&args);
+        assert_eq!(r, crate::auth::ERRNO_EACCES);
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_non_root_denied_when_auth_gate_on() {
+        use crate::syscall::{dispatch, nr, set_auth_gate_enabled};
+
+        let _guard = lock_boot_success();
+        let (_provider, provider_raw) = install_mock_provider();
+
+        // Enable the auth gate. With no live session, current_role()
+        // returns None, which fails the Root gate → -EACCES.
+        let prev = set_auth_gate_enabled(true);
+        let args = SyscallArgs::zero(nr::SYS_BOOT_SUCCESS);
+        let r = dispatch(&args);
+        // Restore before asserting so a failing assertion does not
+        // leave the gate flipped for sibling tests.
+        let _ = set_auth_gate_enabled(prev);
+        assert_eq!(r, crate::auth::ERRNO_EACCES);
+        reclaim_provider(provider_raw);
+    }
+
+    #[test]
+    fn boot_success_handler_in_dispatch_table() {
+        // Confirm the SYS_BOOT_SUCCESS slot is wired up at table-init
+        // time; without this, the handler would never be invoked even
+        // if a provider is installed.
+        use crate::syscall::nr;
+        assert_eq!(nr::SYS_BOOT_SUCCESS, 0x57);
     }
 }

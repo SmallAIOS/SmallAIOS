@@ -1,7 +1,11 @@
 # dependency-visualization Specification
 
 ## Purpose
-TBD - created by archiving change dependency-analysis-v1. Update Purpose after archive.
+
+Defines the tools that draw the dependency graphs of the workspace, between
+crates and between modules, and that detect dependency cycles. The `just`
+recipes `depgraph`, `modgraph` and `arch-check` provide them.
+
 ## Requirements
 ### Requirement: Crate-level dependency graph generation
 The system SHALL provide a Makefile target `make depgraph` that generates a workspace-level dependency graph using `cargo-depgraph`, filtered to workspace members only, and outputs DOT and SVG files to `build/analysis/`.

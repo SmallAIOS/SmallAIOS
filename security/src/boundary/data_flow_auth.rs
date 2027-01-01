@@ -1,10 +1,12 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cross-boundary data flow authentication and integrity verification.
+//! Table of the data flows across trust boundaries and the protection that
+//! each one requires.
 //!
-//! Ensures all data flows across trust boundaries are authenticated
-//! and integrity-protected using one of:
+//! The functions compare what a caller reports with this table. They look at
+//! no connection, and no program calls them. Mutual TLS does not exist in
+//! SmallAIOS yet. The mechanisms are:
 //! - Capability tokens (kernel-internal)
 //! - Mutual TLS (network/K8s)
 //! - Bus framing (CRC/checksum per protocol spec)
@@ -170,14 +172,15 @@ pub fn verify_flow(
     FlowVerificationResult::Verified
 }
 
-/// Verify all data flows. Returns the first failure, or Verified if all pass.
+/// Compare the reported state of all data flows with the table. Returns the
+/// first failure, or Verified if all pass. A flow without a reported state
+/// counts as unprotected.
 pub fn verify_all_flows(
     flow_states: &[(bool, bool, bool)], // (has_auth, has_integrity, has_confidentiality)
 ) -> FlowVerificationResult {
-    for (i, &(auth, integrity, confidentiality)) in flow_states.iter().enumerate() {
-        if i >= CROSS_BOUNDARY_FLOWS.len() {
-            break;
-        }
+    for i in 0..CROSS_BOUNDARY_FLOWS.len() {
+        let (auth, integrity, confidentiality) =
+            flow_states.get(i).copied().unwrap_or((false, false, false));
         let result = verify_flow(i, auth, integrity, confidentiality);
         if result != FlowVerificationResult::Verified {
             return result;
@@ -208,6 +211,17 @@ pub fn flows_between(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flows_without_a_reported_state_are_not_verified() {
+        let all = [(true, true, true); CROSS_BOUNDARY_FLOWS.len()];
+        assert_eq!(verify_all_flows(&all), FlowVerificationResult::Verified);
+        assert_ne!(verify_all_flows(&[]), FlowVerificationResult::Verified);
+        assert_ne!(
+            verify_all_flows(&all[..all.len() - 1]),
+            FlowVerificationResult::Verified
+        );
+    }
 
     #[test]
     fn flows_defined() {
