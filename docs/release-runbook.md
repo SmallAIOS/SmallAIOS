@@ -229,8 +229,14 @@ Board image: compare the kernel inside the draft's image with the one that was b
 step 5.
 
 ```bash
-sha256sum "draft-v$V"/* "rehearsal-v$V"/*
+for d in draft rehearsal; do
+  unzip -q "$d-v$V/smallaios-orin-nx-v$V.zip" -d "$d-orin-v$V"
+done
+sha256sum "draft-orin-v$V/EFI/BOOT/BOOTAA64.EFI" "rehearsal-orin-v$V/EFI/BOOT/BOOTAA64.EFI"
 ```
+
+Compare the kernels and not the zip files: those always differ, because `README.txt` names the
+commit, and the merge commit on `main` is not the commit of the rehearsal.
 
 Same SHA-256: no boot is needed. Different: repeat the two boots of step 5 with the draft's
 image, and write its SHA-256 into the record. The kernel in a published release must have a
