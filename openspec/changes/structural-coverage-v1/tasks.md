@@ -1,5 +1,7 @@
 # Tasks
 
+Order: groups 1 to 7 as numbered. Group 8 (data and control coupling) needs groups 1 to 3 only. It may run beside groups 4 to 7, and they do not wait for it.
+
 ## 1. Measurement
 
 - [ ] 1.1 Spike: run the coverage command with `condition` instrumentation on `smallaios-security`, confirm `llvm-cov export` JSON carries per-condition true/false counts, and record command, job time delta and one sample record in `docs/structural-coverage.md`
@@ -51,7 +53,25 @@
 - [ ] 7.1 Switch the job to failing and rename it; verify with a throwaway branch that removing one scoped test turns the job red
 - [ ] 7.2 Add the job to `change-gates` `needs` and run `tools/ci/check-gate-parity.sh`; record in `CLAUDE.md` whether it is a required check
 
+## 8. Data and control coupling
+
+- [ ] 8.1 Spike on the capability area: list cross-component calls and uses of statics with `syn`, and compare with a source that knows types (compiler output or a `rust-analyzer` index); record found, missed and unresolved places in `docs/structural-coverage.md` and choose the source of candidates (design D10)
+- [ ] 8.2 Define the `ci/safety-couplings.toml` format (components, areas under analysis, entries with cases, requirement, state, review fields and the confirmation per case) and the coupling form of a justification in `docs/structural-coverage.md`
+- [ ] 8.3 Add the missing requirement for boot integrity to `docs/requirements.rst`, and the detail that the coupling cases of capability checks and syscall dispatch need (design D15); verify that every requirement the list names exists
+- [ ] 8.4 Implement candidate extraction (calls leaving a component, statics used from another component, raw memory access and assembly), with unit tests for a path call, a method call, a trait object, a function pointer table, a static behind an accessor function, and an unresolved place that must be reported
+- [ ] 8.5 Implement list validation (unlisted, unresolved, stale, changed signature or type, missing review fields, unknown requirement, scoped file in no component), with a unit test for each failure
+- [ ] 8.6 Implement the test markers and the check of each marked test against its own coverage data, run alone; unit-test with recorded fixtures: both sides ran, one side did not run, a side is a stand-in, unknown coupling or case, requirement does not match, confirmation missing or older than the test
+- [ ] 8.7 Write the list for the three first areas from the tool's candidates, including the couplings with assembly, firmware and hardware as `target-only`; verify that the tool reports nothing unlisted or unresolved for these areas
+- [ ] 8.8 Have a person other than the author review every entry (meaning, unit, range, order, cases) and fill in the review fields; verify that the tool reports no unreviewed entry
+- [ ] 8.9 Add `just coverage-couplings` and the CI job `Coupling Coverage (scope, report-only)`, including the `verified-boot` feature for boot integrity; verify on a PR that it reports gaps and stays green, and record the first figures and the job time in `docs/structural-coverage.md`
+- [ ] 8.10 Capability checks: add requirements-based tests that join handlers, kernel state and registry until no case is open, among them expiry through the syscall path; a fault found is fixed in a change of its own
+- [ ] 8.11 Syscall dispatch: same, from `dispatch` through the table to the real handler, including the role check before the handler and the largest and invalid arguments
+- [ ] 8.12 Boot integrity: same, with the real signature check, measurement log and policy; verify that missing production callers are shown as such and not as exercised
+- [ ] 8.13 Write the coupling section of `docs/structural-coverage.md`: definitions, what Rust rules out and what it does not, the evidence rule, the limits, and the open points about the standard with the result of checking them in a licensed copy
+- [ ] 8.14 Switch the coupling job to failing, rename it and add it to `change-gates` `needs`; verify with a throwaway branch that removing one marked test, and adding one unlisted call, each turn the job red
+
 ## Workflow follow-up
 
-- The repository owner decides whether to add the enforcing job to branch protection.
+- The repository owner decides whether to add each enforcing job to branch protection.
+- The remaining areas of the scope manifest get their coupling list one area at a time, each in its own change.
 - Archive the change after review.
