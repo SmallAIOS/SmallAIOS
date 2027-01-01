@@ -395,6 +395,13 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
+    #[test]
+    fn c_plus_keeps_only_the_mode_and_the_timer_scale() {
+        let value = |current| Write::CPlus(CPlus::from_current(current)).encode().value();
+        assert_eq!(value(0xffff), 0x2003);
+        assert_eq!(value(0), 0);
+    }
+
     /// Position in the list below. The match has no catch-all, so a new
     /// operation does not compile until it is numbered here, and the test
     /// fails until `every_write` produces it.

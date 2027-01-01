@@ -8,7 +8,9 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::model::{Delivery, Event, Model, MODEL_BUS, MODEL_MAC};
+use super::model::{
+    Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
+};
 use super::regs::Width;
 use super::*;
 use crate::LinkSpeed;
@@ -22,13 +24,13 @@ const GIGABIT: Link = Link::Up {
 const PEER: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x02];
 
 fn driver(model: &Model) -> Driver {
-    Rtl8168::without_version_settings(model.clone(), model.dma_block())
+    model.driver()
 }
 
 /// Poll until running or stopped, checking every call on the way: at most
 /// one step, few register accesses, less than a millisecond.
 fn start(model: &Model, driver: &mut Driver) -> Result<(), Error> {
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         let (step, time, accesses) = (driver.step, model.time(), model.counters().accesses);
         let outcome = driver.poll();
         assert!(driver.step == step || driver.step == step.next());
@@ -66,6 +68,19 @@ fn frame(to: [u8; 6], length: usize, seed: u8) -> Vec<u8> {
     frame[..6].copy_from_slice(&to);
     frame[6..12].copy_from_slice(&PEER);
     frame
+}
+
+/// Bus addresses of the first buffer of each ring.
+const TX_BUFFERS: u64 = MODEL_BUS + 2 * 4096;
+const RX_BUFFERS: u64 = TX_BUFFERS + 256 * 2048;
+
+/// An entry as the driver writes it.
+fn fresh(flags: u32, address: u64) -> Entry {
+    Entry {
+        flags,
+        options: 0,
+        address,
+    }
 }
 
 fn receive(driver: &mut Driver) -> Option<Vec<u8>> {
@@ -137,7 +152,7 @@ fn all_ones_is_a_missing_device_not_a_version() {
 #[test]
 fn a_chip_without_settings_is_refused_before_any_write() {
     let model = Model::new();
-    let mut driver = Rtl8168::new(model.clone(), model.dma_block());
+    let mut driver = model.driver_as_on_the_board();
     assert_eq!(driver.poll(), Err(Error::SettingsMissing("RTL8168H")));
     assert_eq!(model.take_log(), []);
 }
@@ -184,9 +199,11 @@ fn a_chip_left_running_is_stopped_and_reset_first() {
             .unwrap_or_else(|| panic!("no write of {value:#x} to {offset:#x}"))
     };
     let mask = position(0x3c, 0);
+    let acknowledge = position(0x3e, 0x25);
     let stop = position(0x37, 0);
     let reset = position(0x37, 0x10);
     let run = position(0x37, 0x0c);
+    assert!(mask < acknowledge && acknowledge < reset);
     assert!(mask < stop && stop < reset && reset < run);
     assert_eq!(run, log.len() - 1, "traffic is enabled last");
 }
@@ -216,10 +233,19 @@ fn a_reset_that_never_completes_ends_in_an_error() {
     let mut driver = driver(&model);
     let began = model.time();
     assert_eq!(start(&model, &mut driver), Err(Error::ResetTimeout));
-    assert!(model.time() - began < 110_000);
+    let took = model.time() - began;
+    assert!((100_000..110_000).contains(&took), "{took}");
     assert!(!model.has_traffic_on());
     let line = driver.status().to_string();
     assert!(line.contains("did not finish its reset"), "{line}");
+}
+
+#[test]
+fn a_chip_that_just_keeps_its_limits_is_not_given_up() {
+    let model = Model::new();
+    model.set_faults(|f| (f.reset_takes, f.phy_takes) = (99_000, 900));
+    let mut driver = driver(&model);
+    start(&model, &mut driver).unwrap();
 }
 
 #[test]
@@ -275,6 +301,27 @@ fn a_chip_that_vanishes_at_any_step_is_noticed() {
         assert_eq!(driver.link(), Link::Down);
         assert_eq!(driver.send(&[0; 60]), Err(SendError::NotRunning));
     }
+}
+
+#[test]
+fn rings_are_complete_before_the_chip_is_told_about_them() {
+    let model = Model::new();
+    let mut driver = driver(&model);
+    while driver.step != Step::SetUpRings {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    model.take_log();
+    driver.poll().unwrap();
+    let log = model.take_log();
+    // One barrier before each entry is given away, and one after the last.
+    assert_eq!(log.len(), RING_ENTRIES + 1);
+    let last = RING_ENTRIES - 1;
+    let flags = OWN | memory::END_OF_RING | 2048;
+    let expected = fresh(flags, RX_BUFFERS + 2048 * last as u64);
+    assert!(matches!(log[last], Event::Barrier { receive, .. }
+        if receive.address == expected.address && receive.flags & OWN == 0));
+    assert!(matches!(log[last + 1], Event::Barrier { receive, .. } if receive == expected));
 }
 
 // ---- register programming ----
@@ -349,8 +396,15 @@ fn a_silent_phy_ends_start_up_with_an_error() {
     let model = Model::new();
     model.set_faults(|f| f.phy_never_ready = true);
     let mut driver = driver(&model);
+    while driver.step != Step::PhyIdHigh {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    let began = model.time();
     let error = Error::PhyTimeout(Step::PhyIdHigh);
     assert_eq!(start(&model, &mut driver), Err(error));
+    let took = model.time() - began;
+    assert!((1_000..1_300).contains(&took), "{took}");
     assert!(!model.has_traffic_on());
     let line = driver.status().to_string();
     assert!(line.contains("the PHY did not answer"), "{line}");
@@ -575,8 +629,8 @@ fn bad_descriptors_are_dropped_counted_and_handed_back() {
         assert_eq!(receive(&mut driver), Some(good), "case {i}");
         let c = driver.counters();
         assert_eq!((count(&c), c.dropped(), c.received), (1, 1, 1), "case {i}");
-        let buffer = MODEL_BUS + 2 * 4096 + 256 * 2048;
-        assert_eq!(model.receive_entry(0), (OWN | 2048, buffer), "case {i}");
+        let back = fresh(OWN | 2048, RX_BUFFERS);
+        assert_eq!(model.receive_entry(0), back, "case {i}");
     }
 }
 
@@ -646,13 +700,43 @@ fn a_ring_refilled_while_it_is_drained_keeps_its_order() {
 }
 
 #[test]
-fn a_received_frame_is_out_of_the_chips_reach() {
+fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
     let (model, mut driver) = running();
     let sent = frame(MODEL_MAC, 500, 3);
     model.deliver(&sent);
-    let received = receive(&mut driver).unwrap();
-    model.scribble_over_receive_buffers();
-    assert_eq!(received, sent);
+    model.take_log();
+    // The model overwrites the buffer at the barrier before the hand-back.
+    assert_eq!(receive(&mut driver), Some(sent));
+    let flags = FIRST | LAST | 504;
+    let as_received = Entry {
+        flags,
+        options: SPOILED_OPTIONS,
+        address: SPOILED_ADDRESS,
+    };
+    let seen: Vec<Entry> = model
+        .take_log()
+        .into_iter()
+        .map(|event| match event {
+            Event::Barrier { receive, .. } => receive,
+            Event::Write { .. } => panic!("receiving needs no register"),
+        })
+        .collect();
+    // One between the look at the flags and the copy, one between the
+    // rewritten entry and the change of owner.
+    assert_eq!(seen, [as_received, fresh(flags, RX_BUFFERS)]);
+    assert_eq!(model.receive_entry(0), fresh(OWN | 2048, RX_BUFFERS));
+}
+
+#[test]
+fn either_overrun_bit_is_counted() {
+    for bit in [4, 6] {
+        let (model, mut driver) = running();
+        model.raise_events(1 << bit);
+        driver.poll().unwrap();
+        assert_eq!(driver.counters().overruns, 1, "bit {bit}");
+        driver.poll().unwrap();
+        assert_eq!(driver.counters().overruns, 1, "acknowledged");
+    }
 }
 
 #[test]
@@ -713,21 +797,39 @@ fn a_transmit_entry_is_complete_before_the_chip_owns_it() {
     model.take_log();
     driver.send(&frame(PEER, 100, 1)).unwrap();
     let flags = FIRST | LAST | 100;
-    let address = MODEL_BUS + 2 * 4096;
+    let receive = model.receive_entry(255);
+    let barrier = |flags| Event::Barrier {
+        transmit: fresh(flags, TX_BUFFERS),
+        receive,
+    };
     assert_eq!(
         model.take_log(),
         [
-            Event::Barrier { flags, address },
-            Event::Barrier {
-                flags: flags | OWN,
-                address
-            },
+            barrier(flags),
+            barrier(flags | OWN),
             Event::Write {
                 offset: 0x38,
                 width: Width::Bits8,
                 value: 0x40
             },
         ]
+    );
+}
+
+#[test]
+fn sent_entries_are_taken_back_behind_a_barrier() {
+    let (model, mut driver) = running();
+    driver.send(&frame(PEER, 100, 1)).unwrap();
+    model.take_log();
+    driver.poll().unwrap();
+    assert_eq!(driver.counters().sent, 1);
+    let log = model.take_log();
+    assert!(
+        matches!(
+            log[..],
+            [Event::Write { offset: 0x3e, .. }, Event::Barrier { .. }]
+        ),
+        "{log:?}"
     );
 }
 
@@ -766,8 +868,11 @@ fn a_chip_that_keeps_every_entry_makes_sending_busy() {
 
     // When the chip wakes up, everything goes out in order.
     model.set_faults(|f| f.holds_transmit = false);
-    for _ in 0..5 {
+    driver.poll().unwrap();
+    for polls in 1..=4 {
         driver.poll().unwrap();
+        let share = FRAMES_PER_POLL as u64;
+        assert_eq!(driver.counters().sent, polls * share, "one share a poll");
     }
     for i in 0..256 {
         assert_eq!(model.next_sent(), Some(frame(PEER, 60, i as u8)));

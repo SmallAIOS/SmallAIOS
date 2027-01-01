@@ -22,6 +22,7 @@ use core::ptr::NonNull;
 
 use super::memory::{DmaBlock, BLOCK_ALIGN, BLOCK_SIZE};
 use super::regs::{Reg, Registers, Width, Write};
+use super::Rtl8168;
 use crate::LinkSpeed;
 
 /// The model's address: from the range RFC 7042 sets aside for documents.
@@ -37,11 +38,21 @@ const LAST: u32 = 1 << 28;
 /// Writes kept in the log; later ones are not recorded.
 const LOG_LIMIT: usize = 8192;
 
+/// What the chip leaves in the rest of an entry it is done with. Assumed: a
+/// real chip writes at least part of it, and nothing in it may be relied on.
+pub const SPOILED_OPTIONS: u32 = 0xbad0_bad0;
+/// Outside the block, so the model panics when it is sent there.
+pub const SPOILED_ADDRESS: u64 = 0xbad0_bad0_bad0_bad0;
+
 /// Things that go wrong on request.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Faults {
     /// The reset bit stays set.
     pub reset_never_completes: bool,
+    /// How long a reset takes, in microseconds.
+    pub reset_takes: u64,
+    /// How long one PHY access takes, in microseconds.
+    pub phy_takes: u64,
     /// The PHY window never says "done".
     pub phy_never_ready: bool,
     /// Transmit entries stay with the chip.
@@ -52,6 +63,29 @@ pub struct Faults {
     pub flaps_every: Option<u64>,
     /// The PHY status byte reads as this.
     pub phy_status: Option<u8>,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            reset_never_completes: false,
+            reset_takes: 50,
+            phy_takes: 20,
+            phy_never_ready: false,
+            holds_transmit: false,
+            gone: false,
+            flaps_every: None,
+            phy_status: None,
+        }
+    }
+}
+
+/// A ring entry as it lies in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub flags: u32,
+    pub options: u32,
+    pub address: u64,
 }
 
 /// What became of a frame that arrived on the cable.
@@ -86,8 +120,10 @@ pub enum Event {
         width: Width,
         value: u32,
     },
-    /// A barrier, and what the next transmit entry held at that moment.
-    Barrier { flags: u32, address: u64 },
+    /// A barrier, and what two entries held at that moment: the next one the
+    /// chip will send, and the oldest one it has received into and not been
+    /// given back. If it has been given back all, the one given back last.
+    Barrier { transmit: Entry, receive: Entry },
 }
 
 struct Memory {
@@ -155,8 +191,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout. The driver that holds
-        // the block also holds a handle to the model, so it is gone too.
+        // SAFETY: allocated in `new` with this layout. The only other pointer
+        // is in the block inside an `Rtl8168<Model>`. That driver also owns a
+        // handle to this model and gives neither away, so it is gone too.
         unsafe { dealloc(self.start.as_ptr(), Self::LAYOUT) }
     }
 }
@@ -188,6 +225,8 @@ struct Chip {
     rx_ring: u64,
     tx_next: u64,
     rx_next: u64,
+    /// Entries received into and not yet seen back.
+    rx_filled: u64,
     mac_ocp: u32,
 
     phy: BTreeMap<u16, u16>,
@@ -252,6 +291,7 @@ impl Model {
             rx_ring: 0,
             tx_next: 0,
             rx_next: 0,
+            rx_filled: 0,
             mac_ocp: 0,
             phy,
             phy_word_index: 0,
@@ -283,14 +323,34 @@ impl Model {
         model
     }
 
-    /// The memory for the driver. Once per model.
-    pub fn dma_block(&self) -> DmaBlock {
+    /// A driver for this chip that goes on without the version's settings,
+    /// which the model does not need. One driver per model.
+    pub fn driver(&self) -> Rtl8168<Self> {
+        let mut driver = self.driver_as_on_the_board();
+        driver.settings_waived = true;
+        driver
+    }
+
+    /// A driver as the board builds it: it refuses a chip whose settings are
+    /// missing. One driver per model.
+    pub fn driver_as_on_the_board(&self) -> Rtl8168<Self> {
+        Rtl8168::new(self.clone(), self.dma_block())
+    }
+
+    /// The memory for the driver. Not public: the block points into memory
+    /// that goes with the last handle, so safe code must not get it alone.
+    ///
+    /// ```compile_fail,E0624
+    /// let block = smallaios_net::rtl8168::model::Model::new().dma_block();
+    /// ```
+    fn dma_block(&self) -> DmaBlock {
         let mut chip = self.0.borrow_mut();
         assert!(!chip.memory.taken, "the block was handed out already");
         chip.memory.taken = true;
         // SAFETY: the allocation has this size and alignment. It lives as
-        // long as any handle, and the driver owns one next to the block. Only
-        // the modelled chip and the driver touch it.
+        // long as any handle, and the one caller puts the block into a driver
+        // together with a handle. Only the modelled chip and that driver
+        // touch it.
         match unsafe { DmaBlock::new(chip.memory.start, MODEL_BUS, BLOCK_SIZE) } {
             Ok(block) => block,
             Err(error) => panic!("the model's own block is refused: {error:?}"),
@@ -401,15 +461,13 @@ impl Model {
         chip.store(bytes, flags)
     }
 
-    /// Overwrite every receive buffer, whoever it belongs to.
-    pub fn scribble_over_receive_buffers(&self) {
-        let mut chip = self.0.borrow_mut();
-        let start = MODEL_BUS + 2 * 4096 + 256 * 2048;
-        chip.memory.write_bytes(start, &[0xa5; 256 * 2048]);
+    /// Set bits in the interrupt status, as if the chip had.
+    pub fn raise_events(&self, events: u16) {
+        self.0.borrow_mut().events |= events;
     }
 
-    /// Flags and buffer address of an entry in the receive ring.
-    pub fn receive_entry(&self, index: u64) -> (u32, u64) {
+    /// An entry in the receive ring.
+    pub fn receive_entry(&self, index: u64) -> Entry {
         let chip = self.0.borrow();
         chip.entry(chip.rx_ring, index)
     }
@@ -452,13 +510,7 @@ impl Registers for Model {
     }
 
     fn barrier(&mut self) {
-        let mut chip = self.0.borrow_mut();
-        let (flags, address) = if chip.tx_ring == MODEL_BUS {
-            chip.entry(chip.tx_ring, chip.tx_next)
-        } else {
-            (0, 0)
-        };
-        chip.record(Event::Barrier { flags, address });
+        self.0.borrow_mut().barrier();
     }
 
     fn now(&mut self) -> u64 {
@@ -473,11 +525,52 @@ impl Chip {
         }
     }
 
-    fn entry(&self, ring: u64, index: u64) -> (u32, u64) {
+    fn entry(&self, ring: u64, index: u64) -> Entry {
         let at = ring + index * 16;
         let low = u64::from(self.memory.read_word(at + 8));
         let high = u64::from(self.memory.read_word(at + 12));
-        (self.memory.read_word(at), high << 32 | low)
+        Entry {
+            flags: self.memory.read_word(at),
+            options: self.memory.read_word(at + 4),
+            address: high << 32 | low,
+        }
+    }
+
+    /// The chip is done with an entry: new flags, and the rest spoiled.
+    fn finish(&mut self, ring: u64, index: u64, flags: u32) {
+        let at = ring + index * 16;
+        self.memory.write_word(at + 4, SPOILED_OPTIONS);
+        self.memory.write_word(at + 8, SPOILED_ADDRESS as u32);
+        self.memory
+            .write_word(at + 12, (SPOILED_ADDRESS >> 32) as u32);
+        self.memory.write_word(at, flags);
+    }
+
+    /// The receive entry a barrier reports, after noticing those that the
+    /// driver gave back.
+    fn receive_entry_in_work(&mut self) -> Entry {
+        // Where the driver's layout puts it; the chip may not know yet.
+        let ring = MODEL_BUS + 4096;
+        loop {
+            let back = self.rx_filled.max(1);
+            let entry = self.entry(ring, (self.rx_next + 256 - back) % 256);
+            if self.rx_filled == 0 || entry.flags & OWN == 0 {
+                return entry;
+            }
+            self.rx_filled -= 1;
+        }
+    }
+
+    fn barrier(&mut self) {
+        let transmit = self.entry(MODEL_BUS, self.tx_next);
+        let receive = self.receive_entry_in_work();
+        self.record(Event::Barrier { transmit, receive });
+        // The driver has made the entry ready to go back. This barrier is the
+        // last thing that holds its reads of the frame before the hand-back,
+        // so from here on the buffer may change under it.
+        if self.rx_filled > 0 && receive.address != SPOILED_ADDRESS {
+            self.memory.write_bytes(receive.address, &[0xa5; 64]);
+        }
     }
 
     fn link(&self) -> Option<(LinkSpeed, bool)> {
@@ -644,13 +737,13 @@ impl Chip {
 
     fn command(&mut self, value: u8) {
         if value & 0x10 != 0 {
-            self.resetting_until = Some(self.now + 50);
+            self.resetting_until = Some(self.now + self.faults.reset_takes);
             self.enabled = 0;
             self.unlocked = false;
             self.interrupt_mask = 0;
             self.events = 0;
             (self.tx_ring, self.rx_ring) = (0, 0);
-            (self.tx_next, self.rx_next) = (0, 0);
+            (self.tx_next, self.rx_next, self.rx_filled) = (0, 0, 0);
             (self.tx_config, self.rx_config) = (0, 0);
             return;
         }
@@ -666,7 +759,7 @@ impl Chip {
     fn phy_request(&mut self, value: u32) {
         assert!(self.phy_ready_at.is_none(), "PHY asked while busy");
         self.phy_window = value;
-        self.phy_ready_at = Some(self.now + 20);
+        self.phy_ready_at = Some(self.now + self.faults.phy_takes);
         if value & 1 << 31 == 0 || self.faults.phy_never_ready {
             return;
         }
@@ -689,7 +782,7 @@ impl Chip {
         }
         // One turn of the ring at most.
         for _ in 0..256 {
-            let (flags, address) = self.entry(self.tx_ring, self.tx_next);
+            let Entry { flags, address, .. } = self.entry(self.tx_ring, self.tx_next);
             if flags & OWN == 0 {
                 return;
             }
@@ -697,8 +790,7 @@ impl Chip {
             let frame = self.memory.read_bytes(address, (flags & 0x3fff) as usize);
             self.sent.push_back(frame);
             self.counters.sent += 1;
-            let at = self.tx_ring + self.tx_next * 16;
-            self.memory.write_word(at, flags & !OWN);
+            self.finish(self.tx_ring, self.tx_next, flags & !OWN);
             self.tx_next = Self::after(self.tx_next, flags);
             self.events |= 1 << 2;
         }
@@ -731,7 +823,12 @@ impl Chip {
     }
 
     fn store(&mut self, bytes: &[u8], flags: u32) -> Delivery {
-        let (entry, address) = self.entry(self.rx_ring, self.rx_next);
+        self.receive_entry_in_work();
+        let Entry {
+            flags: entry,
+            address,
+            ..
+        } = self.entry(self.rx_ring, self.rx_next);
         if entry & OWN == 0 {
             self.counters.lost += 1;
             self.events |= 1 << 4;
@@ -740,10 +837,10 @@ impl Chip {
         let room = (entry & 0x3fff) as usize;
         let bytes = &bytes[..bytes.len().min(room)];
         self.memory.write_bytes(address, bytes);
-        let at = self.rx_ring + self.rx_next * 16;
-        self.memory
-            .write_word(at, flags & !(OWN | END) | entry & END);
+        let flags = flags & !(OWN | END) | entry & END;
+        self.finish(self.rx_ring, self.rx_next, flags);
         self.rx_next = Self::after(self.rx_next, entry);
+        self.rx_filled += 1;
         self.counters.stored += 1;
         self.events |= 1;
         Delivery::Stored

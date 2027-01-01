@@ -215,6 +215,8 @@ pub enum ReceiveError {
 pub struct Rtl8168<R: Registers> {
     regs: R,
     memory: DmaBlock,
+    /// Go on without the version's settings. Only the model's driver has this
+    /// set ([`model::Model::driver`]); nothing outside this module can.
     settings_waived: bool,
     step: Step,
     failure: Option<Error>,
@@ -272,15 +274,6 @@ impl<R: Registers> Rtl8168<R> {
             tx_moved_at: 0,
             rx_share: 0,
             tx_share: 0,
-        }
-    }
-
-    /// As [`Self::new`], but goes on without the version's settings. For the
-    /// model; a real chip may not receive or may lose frames without them.
-    pub fn without_version_settings(regs: R, memory: DmaBlock) -> Self {
-        Self {
-            settings_waived: true,
-            ..Self::new(regs, memory)
         }
     }
 
@@ -684,7 +677,8 @@ impl<R: Registers> Rtl8168<R> {
         None
     }
 
-    /// Hand a receive entry to the chip, rewritten in full.
+    /// Hand a receive entry to the chip, rewritten in full. The buffer must
+    /// not be read any more: past the barrier it may be the chip's.
     fn give_to_receiver(&mut self, index: usize) {
         self.memory.set_address(Ring::Receive, index);
         self.regs.barrier();
