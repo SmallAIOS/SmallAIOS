@@ -1,6 +1,6 @@
 # Proposal
 
-> Planned on 2026-12-31. Since then stages T0 and T1 are built and T0 has run on the board (V1, 2027-01-01, `docs/benchmarks/granite-orin-speed.md`); T2 to T5 are built for tests only. tasks.md says what is done. It follows step 10 of `orin-ga10b-compute-v1` (task 9.3, passed 2026-12-31) and the CPU answer of `orin-baremetal-llm-cpu-v1`.
+> Planned on 2026-12-31. Since then stages T0 and T1 are built and have passed on the board (V1 and V2, 2027-01-01, `docs/benchmarks/granite-orin-speed.md`; T1 only after one of its boots missed the plan's limits, the owner raised two of them, and the boot was run again); T2 to T5 are built for tests only. tasks.md says what is done. It follows step 10 of `orin-ga10b-compute-v1` (task 9.3, passed 2026-12-31) and the CPU answer of `orin-baremetal-llm-cpu-v1`.
 
 ## Why
 
@@ -81,7 +81,7 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 20 | May the memory be held at 3199 MHz, if Linux is seen there in the 25W mode? One report, of another board, tells of a power controller that hung in memory training | Yes, in a visit of its own, only at a rate Linux was seen at here, with a check that the power controller still answers |
 | 21 | After that, do you want MAXN's rates as well (918 MHz with four units, 1984 MHz)? NVIDIA gives that mode no power budget | Not now. Ask again after F4 with its readings; then only with a meter and a reading under Linux in MAXN. Never 1173 MHz |
 | 22 | *(Answered yes to (a) on 2027-01-01: the strap may go while the power controller reports the GPU's power as on. The conditions are in design.md, point 22.)* | |
-| 23 | *(Answered yes on 2027-01-01: the early warning of stages T1 to T5 rises from 12 W and 2.4 A to 16 W and 3.2 A; the stop at 25 W, 4.8 A or 85 °C and every other row stay. Boot B of V2 stays not passed and is run again. What was asked, what was measured and the reasons are in design.md, point 23.)* | |
+| 23 | *(Answered yes on 2027-01-01: the early warning of stages T1 to T5 rises from 12 W and 2.4 A to 16 W and 3.2 A; the stop at 25 W, 4.8 A or 85 °C and every other row stay. Boot B of V2 stays not passed; it was run again the same day and passed within the new limits. What was asked, what was measured and the reasons are in design.md, point 23.)* | |
 
 ## Impact
 

@@ -238,7 +238,8 @@ t1_looks='stage t1: VDD_IN is looked at'
 ends='stage t[1-5] ends:|No further answer'
 verdict='stage t[2-5]: (passed|not passed|ended with|two units)|stage t[2-5] ends:'
 gpu_done='GPU step 2 of 2 done|FAILED|stays untouched|is not started'
-# T0 is recorded in the repository (RECORDED in rates.rs), so t1 needs no flag.
+# T0 and T1 are recorded in the repository (RECORDED in rates.rs), so t1 and
+# t2 need no flag.
 t1=rate-trace
 # The stage file judged as a kernel for the board judges it.
 board=rate-trace,image-reads
@@ -313,12 +314,13 @@ run line-f2-918     'f2 918\n'   none $all "$beat"
 run line-f4         'f4 1173\n'  none $all "$beat"
 run line-f5         'f5\n'       none $all "$beat"
 run line-then-gpu   't4 918\n'   '2'  $all 'GPU step 2 of 2 done|FAILED' 3
-run t2-not-recorded 't2\n'       none rate-trace "$beat"
-run t3-not-recorded 't3\n'       none rate-trace,rate-recorded-t1 "$beat"
-run t4-not-recorded 't4\n'       none rate-trace,rate-recorded-t1,rate-recorded-t2 "$beat"
+run t2-not-recorded 't2\n'       none rate-trace,rate-forget-t1 "$beat"
+run t2-recorded     't2\n'       none rate-trace "$verdict"
+run t3-not-recorded 't3\n'       none rate-trace "$beat"
+run t4-not-recorded 't4\n'       none rate-trace,rate-recorded-t2 "$beat"
 # The record is kept for each line: `t4` before `t4 408`, that before
 # `t4 612`, and that before `t5`.
-to_t3=rate-trace,rate-recorded-t1,rate-recorded-t2,rate-recorded-t3
+to_t3=rate-trace,rate-recorded-t2,rate-recorded-t3
 run t4-408-not-recorded 't4 408\n' none $to_t3 "$beat"
 run t4-612-not-recorded 't4 612\n' none $to_t3,rate-recorded-t4 "$beat"
 run t5-not-recorded 't5\n'       none $to_t3,rate-recorded-t4,rate-recorded-t4-408 "$beat"
@@ -775,6 +777,8 @@ requests t2-good "$first
 $hold
 $release"
 writes t2-good ''
+# The same with nothing but the repository's own record.
+expect t2-recorded "$m_at" "$m_back" "$(passed t2)" "${quiet[@]}"
 expect t2-moves 'memory: rate before: 665600000 Hz' 'memory: held 665600000 Hz: at most' \
     "$m_asked" "$m_seen" "$m_at" 'memory: asked for the rate before; seen after it: 665600000 Hz' \
     "$(passed t2)" "${quiet[@]}"

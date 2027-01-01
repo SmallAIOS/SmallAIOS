@@ -1830,7 +1830,7 @@ Rules that hold for each of these lines:
 
 - It is offered only if the repository records the line before as passed on
   the board: the stage before, and within `t4` each line in turn (`t4`, then
-  `t4 408`, then `t4 612`, and only then `t5`). Only `t0` is recorded.
+  `t4 408`, then `t4 612`, and only then `t5`). `t0` and `t1` are recorded.
 - The boot first asks everything that `t0` asks and reads the sensor as `t1`
   does. The line acts only on what this boot read: no 2133 MHz in the
   memory's table, a firmware that does not know the floor or the strap, no

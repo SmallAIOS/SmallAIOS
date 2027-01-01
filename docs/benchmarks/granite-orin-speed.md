@@ -180,7 +180,8 @@ from the visit's sheet: the logs carry neither.
   *Answered later on 2027-01-01: 16 W and 3.2 A for T1 to T5; the stop stays at
   25 W, 4.8 A and 85 °C. This run is judged by the limits that it ran under, so
   boot B stays not passed, and it is run again with a new kernel. Nothing below
-  was changed for the new figures.*
+  was changed for the new figures.* *Run again the same day, and passed within the
+  new limits: the section after this one.*
 
 ### Did the visit pass?
 
@@ -333,3 +334,93 @@ the usual spread, one run does not say.
   holds no limit for `VDD_IN`, so an alarm that rests on that would not fire. The
   limits of its other two channels were not read.
 - **Power with a rate held or raised by us.** That is T2 and later.
+
+## V2 repeated, stage T1: the minute within the new limits (2027-01-01)
+
+**Task:** 9.5, its last open part. One attended cold start, `t1` in
+`\gpu\stage.txt`, `9` in `\gpu\step.txt`, `2` in `\gpu\matrix.txt`: the minute of
+steady launches, as in boot B above.
+**Software:** SmallAIOS at `f413d3f`, built with
+`just build-kernel-uefi-rates-llm`, image SHA-256
+`28170e1dba134462fd306d88c28ad74c5a897c0480bfafbd03d7265ca7178f9c`. Both are
+from the visit's sheet: the log carries neither. Serial and screen call it 0.2.1;
+v0.3.0 was not merged into this branch yet.
+**Serial log:** `2027-01-01-v2c-t1-minute.log`, SHA-256
+`c5be08026ed15a3eb209e61e145b9c9134c4cabcc2468e42627f893c5ad2a257`, not in the
+repository, the source of every figure below.
+
+**In short.** This boot passed. With boot A above, **stage T1 has passed**.
+
+- The module drew 10.65 W in the mean and **13.27 W, 2.632 A** at most, in 300 looks
+  over 60.0 s. None failed.
+- **It passed against limits that had been raised.** That morning's boot B missed
+  the limits of then, 12 W and 2.4 A, and stays not passed. Afterwards, on the same
+  day, the owner raised these two to 16 W and 3.2 A (decision 23 in the change's
+  design.md). The load did not get lighter: **by the old limits this boot would have
+  missed as well**, with at least six looks above both.
+- The stop, 25 W, 4.8 A or 85 °C, was not changed and not reached.
+
+### Did the boot pass?
+
+Each rule of the visit's sheet, judged from the log:
+
+| Rule | In the log | Met |
+|---|---|---|
+| 60,000 ms or more in both lines after the minute | `300 looks in 60022 ms`; `156534 launches in 60022 ms` | yes |
+| 4.0 looks a second or more | 4.9 | yes |
+| No failed look in the minute, and none beside the CPU's answer | `0 of them failed`; `in 25 looks of which 0 failed` | yes |
+| Longest gap under 500 ms | 200 ms in the minute, 214 ms up to the CPU's answer. Both are below the 250 ms that would be noted | yes |
+| Highest look 16.000 W or less, and none above 3.2 A | 13.265 W, 2.632 A; `above 3.200 A: 0` | yes |
+| No look above 16 W, above 3.2 A, below 4.75 V, at 70 °C or more | `0`, `0`, `0`, `0` | yes |
+| The limits table was left 0 times | `left 0 times`, in both lines | yes |
+| Nowhere `outside the limits table`, `STOP,`, `not read again`, `NOTE: the sensor`, `launches are the most` | none of them | yes |
+| Every `VDD_IN:` line within 16 W, 3.2 A, 70 °C and 4.75 V, none `unknown` | 224 lines once a second: 13.205 W, 2.616 A and 37.8 °C at most, 5.040 V at least; no `unknown` in the log | yes |
+| `THE MATRIX PRODUCT IS RIGHT`, the same N four times, 41 more than the minute's launches | `156575 of 156575, bits equal in 156575 of 156575`; 156575 is 156534 + 41 | yes |
+| `DONE` came | yes | yes |
+
+The CPU's answer was the seven tokens, "The capital of France is Paris." The boot
+firmware called it a cold start (`Boot-mode : Coldboot`). All 226 heartbeats are
+there, with at most 1025 ms between two, and the fan turned at 6,221 rpm or more.
+How long the board was without power before is not in the log.
+
+### Beside that morning's boot
+
+All measured, at `VDD_IN`. The kernel counted the looks of the minute for the first
+time; for the morning only the lines told once a second exist.
+
+| | Boot B, morning | Repeated |
+|---|---|---|
+| Limits of the boot, one look | 12 W, 2.4 A | 16 W, 3.2 A |
+| Result against them | **not passed** | passed |
+| The minute | 46.2 s, 120,000 launches | 60.0 s, 156,534 launches |
+| Mean, all looks | not counted | 10.646 W |
+| Mean, lines told | 10.79 W, 46 lines | 10.67 W, 60 lines |
+| Lowest and highest line told | 9.77 and 13.29 W | 9.72 and 13.21 W |
+| Highest look | 13.286 W, 2.632 A (of those told) | 13.265 W, 2.632 A (of all 300) |
+| Lines told above 12 W and 2.4 A | 6 of 46 | 6 of 60 |
+| The 20 s before the GPU is switched on, lines told | 6.58 W | 6.52 W |
+| The CPU's answer, highest look | 8.332 W, 1.648 A | 8.251 W, 1.632 A |
+| The watch, mean | 7.90 W | 7.84 W |
+| Chip at the start, and at most | 39.5 and 41.1 °C | 32.0 and 37.8 °C |
+| Weights read by the kernels | 24.95 GB/s | 24.91 GB/s |
+| A token's 184 launches, in the kernels | 28,231 us | 28,273 us |
+| Beside each launch | 228 us | 227 us |
+| The memory in the minute, by its own choice | 2133 MHz | 2133 MHz |
+
+- **The high looks are still there, and still a group of their own:** 54 lines told
+  lie from 9.72 to 11.75 W, and six from 12.94 to 13.21 W.
+- **The true number of looks above 12 W is still not known.** The kernel now counts
+  against 16 W.
+- The sensor was found as in the morning: configuration 0x7127, both limit registers
+  0x7ff8, a bus of 100,000 Hz, 0 resets. First reading of the channels: `VDD_IN` 5.064 V,
+  1.336 A, 6.765 W; `VDD_CPU_GPU_CV` 5.056 V, 0.408 A, 2.062 W; `VDD_SOC` 5.056 V,
+  0.600 A, 3.033 W.
+
+### What it does not show
+
+- **Step 10 with this exact kernel.** Boot A ran it with the kernel before. The next
+  stage that runs step 10 will show it.
+- **A single failed look** between the CPU's answer and the minute, or after the
+  minute, unless it fell on a line told once a second. None of those lines says so.
+- **That the fall back and the stop work on the board.** No boot has needed them.
+- **Power with a rate held by us.** That is T2.

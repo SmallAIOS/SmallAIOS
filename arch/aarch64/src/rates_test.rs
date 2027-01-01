@@ -12,7 +12,8 @@
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
 //! | `image-reads` | the stage file is judged as a kernel for the board judges it: by the two stages that read (`Image::READS`) |
-//! | `rate-recorded-t1` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` needs none: the repository does record it (`RECORDED` in `rates.rs`) |
+//! | `rate-recorded-t2` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` and `t1` need none: the repository does record them (`RECORDED` in `rates.rs`) |
+//! | `rate-forget-t1` | as if it did not record `t1` |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
 //! | `i2c-clock-refuse`, `i2c-clock-silent` | the request to switch that clock on is refused; it is never answered |
@@ -167,6 +168,10 @@ pub fn recorded(line: Line) -> bool {
             Some(612) => has_parts("rate-recorded-", "t4-612"),
             Some(_) => false,
         }
+}
+
+pub fn forgets(line: Line) -> bool {
+    line.mhz.is_none() && has_parts("rate-forget-", line.stage.name())
 }
 
 pub fn judges_as_the_board() -> bool {

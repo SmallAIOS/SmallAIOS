@@ -65,14 +65,24 @@ use crate::rates_test as hardware;
 use board as hardware;
 
 /// The lines that the repository records as passed on the board. A line
-/// enters this list in the commit that records its board task (8.4 for T0),
-/// and only then is the stage after it offered.
+/// enters this list in the commit that records its board task (8.4 for T0, 9.5
+/// for T1), and only then is the stage after it offered.
 ///
-/// - `t0`: visit V1 of 2027-01-01, `docs/benchmarks/granite-orin-speed.md`.
-const RECORDED: &[stage::Line] = &[stage::Line {
-    stage: Stage::T0,
-    mhz: None,
-}];
+/// Both of 2027-01-01, in `docs/benchmarks/granite-orin-speed.md`:
+///
+/// - `t0`: visit V1.
+/// - `t1`: visit V2, its boot A, and its boot B as it was repeated within the
+///   limits of owner decision 23. The first boot B missed the limits of then.
+const RECORDED: &[stage::Line] = &[
+    stage::Line {
+        stage: Stage::T0,
+        mhz: None,
+    },
+    stage::Line {
+        stage: Stage::T1,
+        mhz: None,
+    },
+];
 
 /// What this image holds.
 #[cfg(not(feature = "rates-test"))]
@@ -196,6 +206,10 @@ fn recorded(line: stage::Line) -> bool {
     #[cfg(feature = "rates-test")]
     if crate::rates_test::recorded(line) {
         return true;
+    }
+    #[cfg(feature = "rates-test")]
+    if crate::rates_test::forgets(line) {
+        return false;
     }
     RECORDED.contains(&line)
 }
