@@ -10,6 +10,7 @@
 use core::fmt;
 
 use crate::ethernet::MacAddress;
+use crate::ipv4::checksum;
 use crate::NetError;
 
 // ---------------------------------------------------------------------------
@@ -25,6 +26,11 @@ pub struct Ipv6Addr {
 impl Ipv6Addr {
     /// The unspecified address `::`.
     pub const UNSPECIFIED: Self = Self { octets: [0; 16] };
+
+    /// The link-local all-nodes group `ff02::1`.
+    pub const ALL_NODES: Self = Self {
+        octets: [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    };
 
     /// The loopback address `::1`.
     pub const LOOPBACK: Self = Self {
@@ -180,6 +186,25 @@ impl fmt::Debug for Ipv6Addr {
     }
 }
 
+/// Compute the checksum of an upper-layer message (TCP, UDP or ICMPv6)
+/// including the IPv6 pseudo-header (RFC 8200 section 8.1). Over a message
+/// whose checksum field is already filled in, the result is zero when that
+/// checksum is right.
+pub fn upper_layer_checksum(
+    src: &Ipv6Addr,
+    dst: &Ipv6Addr,
+    next_header: u8,
+    message: &[u8],
+) -> u16 {
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(src.as_bytes());
+    pseudo[16..32].copy_from_slice(dst.as_bytes());
+    pseudo[32..36].copy_from_slice(&(message.len() as u32).to_be_bytes());
+    pseudo[39] = next_header;
+    let sum = u32::from(!checksum(&pseudo)) + u32::from(!checksum(message));
+    !((sum & 0xFFFF) + (sum >> 16)) as u16
+}
+
 // ---------------------------------------------------------------------------
 // Ipv6Header
 // ---------------------------------------------------------------------------
@@ -219,6 +244,8 @@ impl Ipv6Header {
     /// Parse an IPv6 header from a byte slice.
     ///
     /// Returns the parsed header and a sub-slice pointing to the payload.
+    /// A payload length beyond the received bytes is an error; bytes after it
+    /// (Ethernet padding) are not part of the payload.
     pub fn parse(data: &[u8]) -> Result<(Ipv6Header, &[u8]), NetError> {
         if data.len() < Self::HEADER_LEN {
             return Err(NetError::PacketTooShort);
@@ -253,11 +280,10 @@ impl Ipv6Header {
         };
 
         let payload_end = Self::HEADER_LEN + payload_length as usize;
-        let payload = if payload_end <= data.len() {
-            &data[Self::HEADER_LEN..payload_end]
-        } else {
-            &data[Self::HEADER_LEN..]
-        };
+        if payload_end > data.len() {
+            return Err(NetError::PacketTooShort);
+        }
+        let payload = &data[Self::HEADER_LEN..payload_end];
 
         Ok((header, payload))
     }
@@ -477,5 +503,37 @@ mod tests {
         assert_eq!(b[13], 0xdd);
         assert_eq!(b[14], 0xee);
         assert_eq!(b[15], 0xff);
+    }
+
+    #[test]
+    fn test_parse_rejects_payload_length_beyond_the_data() {
+        let hdr = Ipv6Header {
+            version: 6,
+            traffic_class: 0,
+            flow_label: 0,
+            payload_length: 9,
+            next_header: Ipv6Header::NEXT_HEADER_ICMPV6,
+            hop_limit: 255,
+            src_addr: Ipv6Addr::LOOPBACK,
+            dst_addr: Ipv6Addr::ALL_NODES,
+        };
+        let mut data = [0u8; 48];
+        data[..40].copy_from_slice(&hdr.serialize());
+        assert!(matches!(
+            Ipv6Header::parse(&data),
+            Err(NetError::PacketTooShort)
+        ));
+    }
+
+    #[test]
+    fn test_upper_layer_checksum_by_hand() {
+        // ::1 -> ff02::1, ICMPv6 echo request, id 1, sequence 1. Words:
+        // 0001 + ff02 + 0001 + 0008 + 003a (pseudo-header)
+        // + 8000 + 0001 + 0001 = 17f48 -> 7f49 -> 80b6.
+        let mut message = [128, 0, 0, 0, 0, 1, 0, 1];
+        let sum = |m: &[u8]| upper_layer_checksum(&Ipv6Addr::LOOPBACK, &Ipv6Addr::ALL_NODES, 58, m);
+        assert_eq!(sum(&message), 0x80b6);
+        message[2..4].copy_from_slice(&0x80b6u16.to_be_bytes());
+        assert_eq!(sum(&message), 0);
     }
 }
