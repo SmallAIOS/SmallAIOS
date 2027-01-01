@@ -21,7 +21,7 @@ The same crates are used in two separate ways. The bare-metal kernels do **not**
 | TCP/IP and QUIC, IPC transport, POSIX calls, file systems, bus, USB, SDR and peripheral drivers | library only | the crates below |
 | Task scheduler, capabilities, verified boot, network, IPC and storage in a bare-metal kernel | planned | no `kernel_main` calls them |
 | Granite on the bare Jetson Orin NX, on the CPU (feature `llm`): one prompt, one core, answer on serial | works, own build only | `arch/aarch64/src/boot_uefi.rs`, [`benchmarks/granite-orin-bare-metal.md`](benchmarks/granite-orin-bare-metal.md) |
-| The GPU on the bare Jetson Orin (open pull requests #297 to #301) | in progress, not merged | [`architecture/orin-path.puml`](architecture/orin-path.puml) |
+| The GPU on the bare Jetson Orin NX (feature `orin-gpu`): Granite's matrix products, through a driver of our own | works, own build only | `arch/nvidia/src/tegra234/`, [`benchmarks/granite-orin-ga10b.md`](benchmarks/granite-orin-ga10b.md) |
 
 "Library only" means: the code is built and tested, but no program does its real work with it yet. The diagrams in [`docs/architecture/`](architecture/README.md) show the same states in color.
 

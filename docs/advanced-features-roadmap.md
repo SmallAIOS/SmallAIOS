@@ -197,7 +197,7 @@ progress is in each `tasks.md`. Brackets mean that work has started.
            |                        |                 |
            v                        +--------+--------+
  [orin-ga10b-compute-v1]                     v
-   (in progress, not merged)       remote-attestation-v1
+   (on develop, #301)              remote-attestation-v1
            |                                 |
            v                                 v
  tegra-smmu-isolation-v1           confidential-compute-v1
@@ -207,8 +207,8 @@ progress is in each `tasks.md`. Brackets mean that work has started.
  M0 Granite in the container, CPU     shown 2026-12-20
   --> M1 llm-operator-contract-v1    (kernels, quantized weights)
   --> M2 orin-baremetal-llm-cpu-v1   (merged, pull request #296)
-  --> M3 orin-ga10b-compute-v1       (open pull requests #297 to #301)
- M2 is merged and M3 is open before M1 is merged.
+  --> M3 orin-ga10b-compute-v1       (#301 merged; its speed step is open)
+ M2 and M3 are merged before M1.
 
  ALSO AFTER EL1 ON THE ORIN        NEEDS OTHER HARDWARE
    aarch64-mte-pac-hardening-v1      ecc-scrubbing-v1, watchdog-lockstep-v1

@@ -33,7 +33,7 @@ code and its tests exist, but no such program uses it. **Planned** — not on th
 | Kernel for Jetson Nano (Tegra X1) | builds in CI | Its boot ends with a small ONNX demo on the CPU |
 | Kernel for Jetson Orin NX, started by UEFI | works | Leaves UEFI, runs the fan at full speed, watches the temperature, shows a boot screen and runs a 1000 Hz timer tick on the board; the longest run was 64 minutes, with someone beside it. Nothing recovers a kernel that hangs, so do not leave it alone |
 | IBM Granite on the bare Jetson Orin NX, on the CPU | works, own build only | Kernel feature `llm`: reads the model from the USB stick and answers one prompt on one core, with the answer on serial; [measured](docs/benchmarks/granite-orin-bare-metal.md) with `granite-4.0-350m`. No Linux involved |
-| The GPU on the bare Jetson Orin NX | in progress | Not merged (open pull requests #297 to #301): a GPU driver of our own |
+| The GPU on the bare Jetson Orin NX | works, own build only | Kernel features `orin-gpu` and `llm`: a GPU driver of our own does Granite's matrix products; [measured](docs/benchmarks/granite-orin-ga10b.md) in one attended run. The answer was faster than on the CPU, the prompt slower. Needs NVIDIA's GPU firmware and our compiled GPU kernels on the USB stick; neither is in this repository |
 | Network stack, USB, SDR, sensors, field buses, file systems | library only | See the [crate table](#workspace-crates) |
 | AMD and Intel GPUs | library only | Device models without access to real hardware |
 
