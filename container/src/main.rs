@@ -1229,8 +1229,8 @@ mod tests {
             .expect("write relu");
 
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../onnx-rt/tests/fixtures/granite-tiny");
-        let granite = root.path().join("granite-tiny");
+            .join("../onnx-rt/tests/fixtures/starry-night");
+        let granite = root.path().join("starry-night");
         std::fs::create_dir_all(&granite).expect("mkdir");
         for file in ["config.json", "model.safetensors", "tokenizer.json"] {
             std::fs::copy(fixture.join(file), granite.join(file)).expect("copy fixture");
@@ -1266,12 +1266,12 @@ mod tests {
         );
         #[cfg(feature = "safetensors")]
         {
-            assert_eq!(registry.keys().collect::<Vec<_>>(), ["granite-tiny"]);
+            assert_eq!(registry.keys().collect::<Vec<_>>(), ["starry-night"]);
             let req = server::HttpRequest {
                 method: "POST".into(),
                 path: "/v1/chat/completions".into(),
                 headers: vec![],
-                body: br#"{"model":"granite-tiny","temperature":0,"max_tokens":8,
+                body: br#"{"model":"starry-night","temperature":0,"max_tokens":8,
                     "messages":[{"role":"system","content":"be brief."},
                                 {"role":"user","content":"hi there"}]}"#
                     .to_vec(),
