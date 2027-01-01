@@ -98,6 +98,12 @@ llm = ["model-files", "dep:smallaios-onnx-rt", "smallaios-onnx-rt/decoder"]
 # board with someone beside it, and never beside anything more critical. See
 # `gpu.rs`. Together with `cooling-test`, a stand-in for QEMU: `gpu_test.rs`.
 orin-gpu = ["uefi", "dep:smallaios-arch-nvidia", "smallaios-arch-nvidia/tegra234", "smallaios-kernel/orin-gpu"]
+# Bring-up only: print the state of the network chip's PCIe port before and
+# after leaving UEFI. Reads only, and only what is known to have power. With
+# `tegra234`, for a board with someone beside it. See `pcie_probe.rs`.
+pcie-probe = ["uefi", "smallaios-kernel/orin-pcie"]
+# QEMU only: the same against QEMU's PCI devices. See `pcie_test.rs`.
+pcie-probe-test = ["pcie-probe", "cooling-test"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
 # virtio-blk transport. Built on by `embedded-filesystem-v1` Phase 1.
 fs-block-virtio = ["dep:smallaios-fs", "smallaios-fs/fs-on-disk-mounts", "smallaios-fs/fs-block-virtio"]

@@ -422,6 +422,11 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
         };
+        // SAFETY: as above.
+        #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+        unsafe {
+            crate::pcie_probe::before_exit(system_table, dtb)
+        };
         uart::puts("[boot] Calling ExitBootServices\n");
         let status = unsafe { exit_boot_services(image_handle, system_table) };
         if !status.is_success() {
@@ -446,6 +451,8 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe {
             crate::cooling::take_charge(dtb)
         };
+        #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+        crate::pcie_probe::lay_pattern();
         uart::puts("[boot] UEFI boot services exited: ");
         uart::put_dec(efi_memory_region_count() as u64);
         uart::puts(" conventional region(s)\n");

@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Copyright 2026 SmallAIOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# test-orin-pcie-probe.sh — boot the PCIe probe in QEMU against QEMU's own
+# host bridge, and compare what it prints with what QEMU's monitor says
+# (OpenSpec orin-ethernet-rtl8168-v1, tasks 2.4 to 2.7).
+#
+# Usage: test-orin-pcie-probe.sh <smallaios-uefi-virt-test.efi> [log directory]
+#
+# The image must be built with `--features pcie-probe-test`. What goes wrong is
+# chosen by flags in the device tree; arch/aarch64/src/pcie_test.rs lists
+# them. Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and
+# python3. One boot at a time.
+
+set -uo pipefail
+
+[ $# -ge 1 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
+efi=$1
+logs=${2:-pcie-probe-logs}
+mkdir -p "$logs"
+here=$(dirname "$0")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+. "$here/aavmf-boot.sh"
+aavmf_retries=$work/firmware-retries
+
+img=$work/boot.img
+dd if=/dev/zero of="$img" bs=1M count=64 status=none
+mformat -F -v SMALLAIOS -i "$img" ::
+mmd -i "$img" ::/EFI ::/EFI/BOOT
+mcopy -i "$img" "$efi" ::/EFI/BOOT/BOOTAA64.EFI
+
+el2="virt,gic-version=3,acpi=off,virtualization=on"
+el1="virt,gic-version=3,acpi=off"
+
+# boot <name> <machine> <device behind the port, or -> <flags, or "-" for a
+#      machine that is no Orin> <pattern that ends the run>
+boot_once() {
+    local name=$1 machine=$2 device=$3 flags=$4 until=$5
+    local d=$work/$name log=$logs/$name.log
+    local devices=()
+    mkdir -p "$d"
+    [ "$device" = - ] || devices=(-device "$device,bus=rp0,id=nic0")
+    qemu-system-aarch64 -M "$machine,dumpdtb=$d/virt.dtb" -cpu cortex-a72 -m 1G \
+        -display none -nic none >/dev/null 2>&1
+    dtc -q -I dtb -O dts "$d/virt.dtb" > "$d/virt.dts"
+    if [ "$flags" != - ]; then
+        # The pins' node doubles as the port's, with the properties that the
+        # probe compares.
+        python3 - "$d/virt.dts" "$flags" <<'PY' || return 1
+import re, sys
+path, flags = sys.argv[1:]
+text = open(path).read()
+text, n = re.subn(r'compatible = "linux,dummy-virt";',
+    'compatible = "linux,dummy-virt", "nvidia,tegra234";', text, count=1)
+domain = "9" if "pcie-tree" in flags.split(",") else "0"
+node = re.search(r'\tpl061@9030000 \{.*?\n\t\};', text, re.S).group(0)
+new = re.sub(r'\n\t\t(reg|clocks|clock-names) = [^\n]*', '', node)
+new = new.replace('{', '''{
+\t\treg = <0 0x9030000 0 0x1000 0 0 0 0 0 0 0 0 0 0 0 0 0x40 0x10000000 0 0x10000000>;
+\t\tlinux,pci-domain = <%s>;
+\t\tclocks = <0x8000 172>;
+\t\tpower-domains = <0x8000 13>;
+\t\tranges = <0x43000000 0x80 0 0x80 0 1 0 0x02000000 0 0x10000000 0 0x10000000 0 0x2eff0000>;''' % domain, 1)
+text = text.replace(node, new)
+text = text.rstrip().removesuffix("};") + '''
+\tsmallaios-test { flags = "%s"; temperatures = "40250"; speeds = "5000"; };
+};
+''' % flags.replace(",", '", "')
+assert n == 1
+open(path, "w").write(text)
+PY
+    fi
+    dtc -q -I dts -O dtb "$d/virt.dts" > "$d/test.dtb" || return 1
+    cp /usr/share/AAVMF/AAVMF_VARS.fd "$d/vars"
+    cp "$img" "$d/img"
+    : > "$log"
+    rm -f "$d/monitor"
+    timeout 150 qemu-system-aarch64 -M "$machine" -cpu cortex-a72 -m 1G \
+        -display none -nic none -monitor "unix:$d/monitor,server,nowait" -dtb "$d/test.dtb" \
+        -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+        -drive if=pflash,format=raw,file="$d/vars" \
+        -drive if=none,format=raw,file="$d/img",id=hd0 \
+        -device pcie-root-port,id=rp0,bus=pcie.0,addr=1,chassis=1 "${devices[@]}" \
+        -device virtio-blk-pci,drive=hd0,bus=pcie.0,addr=2 \
+        -serial "file:$log" >"$d/err" 2>&1 &
+    local qemu=$!
+    while kill -0 "$qemu" 2>/dev/null; do
+        sleep 0.2
+        if grep -aqE -- "$until" "$log"; then
+            sleep 1
+            [ "$flags" = - ] || [ "$device" = - ] || python3 "$here/compare-pcie-probe.py" \
+                ask "$d/monitor" "$logs/$name.monitor" || true
+            kill "$qemu" 2>/dev/null
+            break
+        fi
+    done
+    wait "$qemu" 2>/dev/null
+    cat "$d/err" >> "$log"
+    sed -i 's/\r$//' "$log"
+}
+boot() { aavmf_boot "$1" "$logs/$1.log" boot_once "$@"; }
+
+failures=$work/failures
+: > "$failures"
+fail() { echo "FAIL $1: $2" | tee -a "$failures"; }
+
+# expect <name> <pattern>...   A pattern starting with "!" must not appear.
+# The others must appear in this order.
+expect() {
+    local name=$1 log=$logs/$1.log from=1 line p ok=1
+    shift
+    for p in "$@"; do
+        if [ "${p#!}" != "$p" ]; then
+            ! grep -aqE -- "${p#!}" "$log" || { fail "$name" "found '${p#!}'"; ok=0; }
+            continue
+        fi
+        line=$(tail -n "+$from" "$log" | grep -anE -m1 -- "$p" | cut -d: -f1)
+        [ -n "$line" ] || { fail "$name" "no '$p' after line $from"; ok=0; break; }
+        from=$((from + line))
+    done
+    [ $ok -eq 0 ] || echo "PASS $name"
+}
+same() {
+    python3 "$here/compare-pcie-probe.py" compare "$logs/$1.monitor" "$logs/$1.log" \
+        || fail "$1" "differs from QEMU's monitor"
+}
+
+ends='done. The kernel goes on.*'
+e1000e=e1000e,mac=52:54:00:12:34:56
+rtl8139=rtl8139,mac=52:54:00:12:34:56
+virtio=virtio-net-pci,mac=52:54:00:12:34:56
+boot not-an-orin "$el2" "$e1000e" - 'heartbeat 3 '
+boot no-device "$el2" - none "$ends"
+boot network "$el2" "$virtio" none "$ends"
+# The monitor shows regions only while memory access is on.
+boot listed "$el2" "$e1000e" pcie-memory "$ends"
+boot chip-asleep "$el2" "$rtl8139" none "$ends"
+boot chip "$el2" "$rtl8139" pcie-memory "$ends"
+boot chip-el1 "$el1" "$rtl8139" pcie-memory "$ends"
+boot other-tree "$el2" "$e1000e" pcie-tree "$ends"
+for flag in clock-off power-off refuses silent dead dead-early abort abort-late spoil; do
+    boot "$flag" "$el2" "$e1000e" "pcie-$flag" "$ends"
+done
+boot unmarked "$el2" "$e1000e" pcie-unmarked 'halted|off in 1 s|Switch off by hand'
+
+alive='heartbeat [0-9]+ .*unexpected=0 .*fan=full.* work=accepted$'
+marked='good address: its value, bad address: no answer, and goes on'
+port_read='>> .pcie. reading'
+intact='memory pattern: intact'
+off='RESULT: the port is OFF'
+answers='RESULT: the port answers'
+mac='!(52:?54:?00|56:?34:?12|12:?34:?56|123456|12005452|5634)'
+
+expect not-an-orin 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
+    'After leaving UEFI' 'not a Tegra234, nothing read' 'registers read so far: 0, written: 0' \
+    'heartbeat 3 ' "!$port_read" '!ask the power controller' '!STOP' '!FATAL'
+expect no-device 'in ours the port: yes, a device behind it: none' 'no register is read' \
+    'registers read so far: 0,' 'After' 'no register is read' "$intact" 'registers read so far: 0,' "!$port_read"
+expect network 'ACPI table installed: no' 'started the ports of segments: 0' 'UEFI lists 0:1:0.0 IDs 1AF4:1041' \
+    'a device behind it: yes' "network services: 1, on this device: 1" 'not the chip this kernel knows' \
+    "$answers" "$intact" "$mac"
+expect listed "at EL2, $marked" 'no abort is pending' 'reading the port' 'port: link .*, active' 'reading the chip' \
+    'NOT READ: not the chip' 'SMMU: control 0x400, on, unknown streams are BLOCKED' 'After leaving UEFI' \
+    '>> .pcie. ask .*domain 13.* -> 0x1$' '>> .pcie. ask .*clock 172.* -> 0x1$' "at EL1, $marked" \
+    "reading the port's control block" 'link status 0x1 .up' "reading the port's conf" "reading the chip's conf" \
+    "$answers" 'waiting 10 s' "$alive" "$intact" "$mac" '!STOP' '!FATAL'
+expect chip-asleep 'NOT READ: memory access is off in the chip' 'After' 'NOT READ: memory access is off' "$answers"
+for name in chip chip-el1; do
+    expect $name 'it is the one' "reading the chip's registers" 'transmit configuration' 'receiver off transmitter off' \
+        'PHY status' 'MAC address set' 'After' "reading the chip's registers" 'receiver off transmitter off' \
+        "$answers" "$intact" "$mac" '!STOP'
+done
+expect chip-el1 "at EL1, $marked" 'After' "at EL1, $marked"
+expect other-tree 'segment is 0x9, expected 0x0' 'the device tree differs: no register' 'registers read so far: 0,' \
+    'After' 'no register is read' 'registers read so far: 0,' "!$port_read"
+expect clock-off 'After' "$off.* its clock is off" "$intact" "!reading the port's control"
+expect power-off 'After' "$off.* its power domain is off" "$intact" "!reading the port's control"
+expect refuses 'After' 'NO ANSWER: refused' "$off.* nobody knows" "!reading the port's control"
+expect silent 'After' 'NO ANSWER: timeout' "$off.* nobody knows" 'heartbeat' "!reading the port's control"
+expect dead 'After' "reading the port's control block" 'STOP: no answer, the read faulted @ 0xB000000 syndrome 0x96' \
+    'NOT usable' "$alive" "$intact" 'done' '!FATAL'
+expect dead-early "reading the port's conf" 'STOP: no answer, the read faulted' 'registers read so far: 1,' 'After' \
+    'no register is read' "$intact" 'registers read so far: 1,' '!FATAL'
+expect abort 'After' 'WARNING: an abort was pending before the first read' "$answers" "$intact" '!FATAL'
+expect abort-late 'After' "reading the port's control block" 'STOP: no answer, an abort was pending after' 'NOT usable' "$intact" '!FATAL'
+expect spoil "$answers" 'memory pattern: DAMAGED, words: 1 first'
+expect unmarked 'an ordinary read where nothing is' 'exc. FATAL' '!TEST FAILED' '!memory pattern: intact'
+# With the port off, not one register is read after leaving UEFI.
+for name in clock-off power-off refuses silent; do
+    [ "$(grep -a 'registers read so far' "$logs/$name.log" | sort | uniq -c | awk '{print $1}')" = 2 ] \
+        || fail "$name" "a register was read after leaving UEFI"
+done
+for name in network listed chip chip-el1; do same $name; done
+
+aavmf_summary || echo firmware >> "$failures"
+if [ -s "$failures" ]; then
+    echo "$(wc -l < "$failures") check(s) failed; logs are in $logs"
+    exit 1
+fi
+echo "All PCIe probe checks passed"
