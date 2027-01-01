@@ -7,7 +7,8 @@
 //! - Ethernet frame handling
 //! - IPv4 with ARP, static routing
 //! - IPv6 with NDP, SLAAC, static routing
-//! - TCP with CUBIC congestion control, SACK, window scaling
+//! - TCP that carries data: in-order delivery, resending, a listener with fixed
+//!   slots; no congestion control, SACK or window scaling (see [`tcp`])
 //! - UDP for DNS/NTP
 //! - ICMPv4/ICMPv6 (echo, neighbor discovery)
 //! - Built-in packet filter / firewall

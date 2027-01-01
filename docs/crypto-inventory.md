@@ -105,7 +105,8 @@ No kernel image starts this code today.
 | N1 | `ipc/src/tls.rs` | None | TLS for the IPC listener | Refused | Years | X25519 with ML-KEM-768 planned in the spec `ipc-messaging` |
 | N2 | `net/src/quic/` | None | QUIC and HTTP/3 | Refused | Years | X25519 with ML-KEM-768 (`0x11EC`) is the only post-quantum group the code names |
 | N3 | `bus/src/dds/security.rs` | None | DDS security | Refused | Years | Not decided |
-| N4 | `net/src/tcp.rs`, `net/src/dhcp.rs` | None: fixed values or the MAC address | TCP sequence numbers and DHCP transaction ids | Library only, **guessable**. Not solved in this change | Session | – |
+| N4 | `net/src/dhcp.rs` | None: the MAC address | DHCP transaction ids | Library only, **guessable** | Session | – |
+| N5 | `net/src/tcp/seq.rs` | SHA-3-256 over a secret, the two ends and the time (RFC 6528); the secret comes from the SHAKE256 generator | TCP initial sequence numbers. Without a seeded generator there is no TCP | Library only | Session | – |
 
 ## 6. Library parts of the `security` crate without a caller
 

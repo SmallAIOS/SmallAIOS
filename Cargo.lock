@@ -972,6 +972,7 @@ name = "smallaios-net"
 version = "0.3.0"
 dependencies = [
  "smallaios-kernel",
+ "smallaios-security",
 ]
 
 [[package]]

@@ -23,3 +23,5 @@ tegra-net = ["rtl8169", "dhcp", "static-ip"]
 
 [dependencies]
 smallaios-kernel = { path = "../kernel" }
+# The random generator and the hash behind TCP's initial sequence numbers.
+smallaios-security = { path = "../security" }

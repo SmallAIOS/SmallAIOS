@@ -99,7 +99,7 @@ Design Structure Matrix (DSM) of the workspace, made with `just dsm-analyze` on 
 
 | Crate | Layer | Fan-In | Fan-Out | Propagation Cost |
 |-------|-------|--------|---------|------------------|
-| `security` | 0 | 10 | 0 | 86% |
+| `security` | 0 | 11 | 0 | 86% |
 | `sched-types` | 0 | 2 | 0 | 82% |
 | `kernel` | 0 | 20 | 2 | 79% |
 | `compute` | 0 | 5 | 0 | 36% |
@@ -112,7 +112,7 @@ Design Structure Matrix (DSM) of the workspace, made with `just dsm-analyze` on 
 | `bus` | 2 | 1 | 1 | 7% |
 | `ipc` | 1 | 1 | 3 | 7% |
 | `mgmt` | 1 | 1 | 3 | 7% |
-| `net` | 1 | 1 | 1 | 7% |
+| `net` | 1 | 1 | 2 | 7% |
 | `posix` | 1 | 1 | 2 | 7% |
 | `tls-client` | 1 | 1 | 2 | 7% |
 | `usb` | 1 | 1 | 1 | 7% |
@@ -195,7 +195,7 @@ Layer 0:
 
 Layer 1:
   onnx-rt → kernel, sched-types, arch-apple (opt), arch-nvidia (opt), compute (opt), security (opt)
-  net → kernel
+  net → kernel, security
   ipc → kernel, security, onnx-rt (opt)
   posix → kernel, fs (opt)
   fs → auth, kernel, security
