@@ -186,7 +186,7 @@ Later steps, outside this change: 100 MHz; 4-bit weights with a 256-bit datapath
 
 - **[Core and unit miss the budget or 66.7 MHz]** → G0 gives the real size of the core first; the unit is built at 64 and 128 bits; a lower clock is accepted for the proof.
 - **[The public port is withdrawn or changes]** → pinned commit with checksum, with a copy kept outside this repository; the port's facts needed here are in `sources.md`.
-- **[Vivado version]** → the port was tested with 2022.2 only (S8). Try 2025.2, fall back to 2022.2; the version is pinned in the provenance. WSL is not on AMD's list (S22), so a native system may be needed.
+- **[Vivado version]** → the port was tested with 2022.2 only (S8). The build PC has 2026.1, which starts there under WSL and knows the KR260 (checked 2027-01-01; no design built yet). Try that first, then 2025.2, and fall back to 2022.2; the version is pinned in the provenance. WSL is not on AMD's list (S22), so a native system may be needed.
 - **[Scalar work eats the gain]** → cycle counters per operator from G5 on, before the unit is finished.
 - **[Order between core and unit]** → load-only unit, fence rule, random tests, and a test on the board for the two memory ports (D4).
 - **[CV-X-IF needs more changes than the three of D5]** → spike before the real unit (task 6.2); then the weaker form or the older CVA6, as an owner decision.
