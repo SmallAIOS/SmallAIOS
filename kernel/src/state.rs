@@ -242,7 +242,30 @@ pub unsafe fn csprng_generate(buf: &mut [u8]) -> Result<(), CsprngError> {
     with_csprng(|rng| rng.generate(buf))
 }
 
+/// The time that capability expiry is compared with.
+///
+/// It is the clock of `sys_time`, in the same unit, so that a caller can
+/// compute an expiry from what `sys_time` returns.
+///
+/// A clock that still reads 0 is not running. Nobody could then say when a
+/// capability expires, so this returns the latest possible time: every
+/// capability with an expiry counts as expired, and those without one are not
+/// affected.
+pub fn capability_time() -> u64 {
+    expiry_time(crate::syscall::system::clock())
+}
+
+const fn expiry_time(clock: u64) -> u64 {
+    if clock == 0 {
+        u64::MAX
+    } else {
+        clock
+    }
+}
+
 /// Check whether a task holds a capability for the given resource/permissions.
+///
+/// A capability that has expired (see [`capability_time`]) does not count.
 ///
 /// Returns `Ok(cap_id)` if the task has the required capability, or
 /// `Err(SyscallError::PermissionDenied)` if not.
@@ -271,7 +294,8 @@ pub fn check_capability(
     resource: &smallaios_security::capability::ResourceRef,
     required: smallaios_security::capability::Permissions,
 ) -> Result<u64, i64> {
-    let result = with_cap_registry_ref(|registry| registry.check(task_id, resource, required, 0))
+    let now = capability_time();
+    let result = with_cap_registry_ref(|registry| registry.check(task_id, resource, required, now))
         .map_err(cap_error_to_syscall);
 
     if result.is_ok() {
@@ -288,6 +312,13 @@ pub fn check_capability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clock_that_does_not_run_ends_every_expiry() {
+        assert_eq!(expiry_time(0), u64::MAX);
+        assert_eq!(expiry_time(1), 1);
+        assert_eq!(expiry_time(i64::MAX as u64), i64::MAX as u64);
+    }
 
     #[test]
     fn test_initial_state_not_initialized() {
