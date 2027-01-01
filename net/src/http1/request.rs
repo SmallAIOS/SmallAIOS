@@ -4,8 +4,8 @@
 //! Reading a request piece by piece, within fixed limits.
 //!
 //! The parser is strict where leniency has led to trouble elsewhere: lines end
-//! in CR LF, no space before a colon, no folded headers, one `Host`, at most
-//! one length.
+//! in CR LF, no space before a colon, no folded headers, one well-formed
+//! `Host`, at most one length.
 
 use alloc::vec::Vec;
 
@@ -84,10 +84,10 @@ pub struct RequestParser {
     line: Vec<u8>,
     body: Vec<u8>,
     method: Method,
-    /// Where the path lies in `request_line`.
+    /// Where the path lies in `request_line`. Empty stands for `/`.
     path: (usize, usize),
-    /// HTTP/1.1 rather than 1.0.
-    needs_host: bool,
+    /// HTTP/1.1 (or a later 1.x) rather than 1.0.
+    is_1_1: bool,
     has_host: bool,
     content_length: Option<usize>,
     transfer_encoding: bool,
@@ -110,7 +110,7 @@ impl RequestParser {
             body: Vec::with_capacity(limits.body),
             method: Method::Other,
             path: (0, 0),
-            needs_host: false,
+            is_1_1: false,
             has_host: false,
             content_length: None,
             transfer_encoding: false,
@@ -134,7 +134,7 @@ impl RequestParser {
             status: Status::Head,
             method: Method::Other,
             path: (0, 0),
-            needs_host: false,
+            is_1_1: false,
             has_host: false,
             content_length: None,
             transfer_encoding: false,
@@ -170,9 +170,10 @@ impl RequestParser {
             return None;
         }
         let path = self.request_line.get(self.path.0..self.path.1)?;
+        let path = core::str::from_utf8(path).ok()?;
         Some(Request {
             method: self.method,
-            path: core::str::from_utf8(path).ok()?,
+            path: if path.is_empty() { "/" } else { path },
             body: &self.body,
         })
     }
@@ -253,7 +254,7 @@ impl RequestParser {
             b"POST" => Method::Post,
             _ => Method::Other,
         };
-        self.needs_host = minor_version(version)? >= 1;
+        self.is_1_1 = minor_version(version)? >= 1;
         let (start, end) = find_path(target).ok_or(Refusal::BadRequest)?;
         let target_start = method_len + 1;
         self.path = (target_start + start, target_start + end);
@@ -276,7 +277,9 @@ impl RequestParser {
             return Err(Refusal::BadRequest);
         }
         if name.eq_ignore_ascii_case(b"host") {
-            if core::mem::replace(&mut self.has_host, true) {
+            // Empty is what a client without a host name has to send.
+            let well_formed = value.is_empty() || is_authority(value);
+            if core::mem::replace(&mut self.has_host, true) || !well_formed {
                 return Err(Refusal::BadRequest);
             }
         } else if name.eq_ignore_ascii_case(b"content-length") {
@@ -294,7 +297,7 @@ impl RequestParser {
     }
 
     fn end_head(&mut self) -> Result<(), Refusal> {
-        if self.needs_host && !self.has_host {
+        if self.is_1_1 && !self.has_host {
             return Err(Refusal::BadRequest);
         }
         if self.transfer_encoding {
@@ -308,7 +311,8 @@ impl RequestParser {
         if length > self.limits.body {
             return Err(Refusal::BodyTooLarge);
         }
-        if self.expect {
+        // RFC 9110 section 10.1.1: to be ignored in HTTP/1.0.
+        if self.expect && self.is_1_1 {
             return Err(Refusal::ExpectationFailed);
         }
         self.status = Status::Body;
@@ -340,24 +344,57 @@ fn minor_version(version: &[u8]) -> Result<u8, Refusal> {
     }
 }
 
+/// Whether `value` is a host with an optional port, judged by its characters
+/// (RFC 3986 section 3.2). The host may not be empty. User names are refused
+/// as RFC 9110 section 4.2.4 advises. The value itself is not used.
+fn is_authority(value: &[u8]) -> bool {
+    let is_name = |b: &u8| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=".contains(b);
+    let (host_fits, port) = if let Some(rest) = value.strip_prefix(b"[") {
+        // An IPv6 address. `%` lets a zone pass, which some clients leave in.
+        let Some(end) = rest.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        let fits = !host.is_empty() && host.iter().all(|b| *b == b':' || is_name(b));
+        (fits, &rest[end + 1..])
+    } else {
+        let end = value.iter().position(|&b| b == b':');
+        let (host, port) = value.split_at(end.unwrap_or(value.len()));
+        (!host.is_empty() && host.iter().all(is_name), port)
+    };
+    let port_fits = match port {
+        [] => true,
+        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    host_fits && port_fits
+}
+
 /// Where the path lies in a request target. Takes `/path?query` and, as RFC
-/// 9112 section 3.2.2 demands, `http://host/path?query`.
+/// 9112 section 3.2.2 demands, `http://host/path?query`, where the path may
+/// be empty.
 fn find_path(target: &[u8]) -> Option<(usize, usize)> {
     const SCHEME: &[u8] = b"http://";
-    if !target.iter().all(u8::is_ascii_graphic) {
+    // A fragment (`#`) is never part of a request.
+    if !target.iter().all(|b| b.is_ascii_graphic() && *b != b'#') {
         return None;
     }
     let absolute = target
         .get(..SCHEME.len())
         .is_some_and(|s| s.eq_ignore_ascii_case(SCHEME));
     let start = if absolute {
-        SCHEME.len() + target[SCHEME.len()..].iter().position(|&b| b == b'/')?
-    } else {
+        let rest = &target[SCHEME.len()..];
+        let end = rest.iter().position(|b| b"/?".contains(b));
+        let end = end.unwrap_or(rest.len());
+        if !is_authority(&rest[..end]) {
+            return None;
+        }
+        SCHEME.len() + end
+    } else if target.first() == Some(&b'/') {
         0
-    };
-    if target.get(start) != Some(&b'/') {
+    } else {
         return None;
-    }
+    };
     let path = target[start..].iter().take_while(|&&b| b != b'?').count();
     Some((start, start + path))
 }
@@ -412,6 +449,9 @@ mod tests {
             ("/a?b=/c", "/a"),
             ("http://board:80/a/b?c", "/a/b"),
             ("HTTP://board/", "/"),
+            ("http://board", "/"),
+            ("http://board?/health", "/"),
+            ("http://[2001:db8::1]:80/a", "/a"),
         ] {
             let parser = parse(format!("GET {target} HTTP/1.0\r\n\r\n").as_bytes());
             assert_eq!(parser.request().unwrap().path, path);
@@ -420,7 +460,13 @@ mod tests {
             "",
             "a",
             "*",
-            "http://board",
+            "http://",
+            "http:///health",
+            "http://?/health",
+            "http://:80/health",
+            "http://user@board/health",
+            "http://board#/health",
+            "/health#part",
             "ftp://x/y",
             "/\x07",
             "/\u{e9}",
@@ -431,6 +477,47 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn host_values() {
+        let with = |host: &str| refusal(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        for good in [
+            "",
+            "board",
+            "board:8080",
+            "board:",
+            "192.0.2.1:80",
+            "[2001:db8::1]",
+            "[2001:db8::1]:8080",
+            "[fe80::1%25eth0]",
+            "a-b.example",
+        ] {
+            assert_eq!(with(good), None, "{good}");
+        }
+        for bad in [
+            "a b",
+            "a/b",
+            "a@b",
+            "a b/@,",
+            ":80",
+            "a:b",
+            "a:80:80",
+            "2001:db8::1",
+            "[2001:db8::1",
+            "[]",
+            "[::1]80",
+            "a\\b",
+            "\u{e9}",
+        ] {
+            assert_eq!(with(bad), Some(Refusal::BadRequest), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_expectation_in_http_1_0_is_ignored() {
+        let text = "POST / HTTP/1.0\r\nExpect: 100-continue\r\n\r\n";
+        assert_eq!(parse(text.as_bytes()).status(), Status::Complete);
     }
 
     #[test]

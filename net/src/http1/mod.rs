@@ -12,7 +12,7 @@
 //! request makes the memory grow.
 //!
 //! Left out on purpose: keep-alive, chunked request bodies (answered with
-//! 411), `Expect` (answered with 417) and HTTP/2.
+//! 411), `Expect` (answered with 417 in HTTP/1.1) and HTTP/2.
 
 mod request;
 mod response;

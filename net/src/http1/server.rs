@@ -428,6 +428,31 @@ mod tests {
         assert!(link.now - started > 9_000, "there was a free slot");
     }
 
+    /// A client that keeps its side open gives up its slot once it has the
+    /// answer.
+    #[test]
+    fn a_client_that_never_closes_does_not_keep_the_slot() {
+        let mut link = Link::new(1, Faults::default());
+        let mut server = server(HttpConfig {
+            connections: 1,
+            ..HttpConfig::default()
+        });
+        let mut lazy = connect(&link, 4000);
+        while lazy.state() != TcpState::CloseWait {
+            link.step(&mut lazy, &mut server);
+            if lazy.state() == TcpState::Established && lazy.send_room() == 16 * 1024 {
+                lazy.send(HEALTH.as_bytes()).unwrap();
+            }
+            assert!(link.now < 2_000);
+        }
+        link.step(&mut lazy, &mut server);
+        link.step(&mut lazy, &mut server);
+        let started = link.now;
+        let answer = fetch(&mut link, &mut server, 4001, HEALTH.as_bytes(), 1000);
+        assert!(answer.ends_with(HEALTHY));
+        assert!(link.now - started < 1_000, "had to wait for the slot");
+    }
+
     /// More requests than slots, one after the other, on a link that loses,
     /// repeats and reorders.
     #[test]
