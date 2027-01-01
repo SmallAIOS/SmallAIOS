@@ -42,7 +42,7 @@ The daemon's state machine:
 1. Send periodic `PDelay_Req` to the upstream peer. Capture TX timestamp.
 2. Receive `PDelay_Resp` with peer's RX timestamp. Receive `PDelay_Resp_Follow_Up` with peer's TX timestamp. Compute mean propagation delay.
 3. Receive `Sync` + `Follow_Up` from the grandmaster (forwarded by the upstream peer with residence-time correction). Compute clock offset.
-4. Apply offset to local PHC (Precision Hardware Clock) via a NIC-driver-specific call, and hand a time sample to this domain's steered clock (`net-time-sync-v1`, design D2).
+4. Apply offset to local PHC (Precision Hardware Clock) via a NIC-driver-specific call, and hand a time sample to this domain's steered clock (`net-time-sync-v1`, design D2). The sample is on the grandmaster's scale, TAI or arbitrary, for which the steered clock was created, and holds for a few Sync intervals. If the domain may also set the wall clock, a second sample is made in UTC with the announced offset; without a valid offset there is none.
 
 Implementation: ~600 LOC in `net/src/tsn/gptp.rs`. Hardware-timestamp hooks abstracted via a `PhcDriver` trait that each supported NIC implements.
 

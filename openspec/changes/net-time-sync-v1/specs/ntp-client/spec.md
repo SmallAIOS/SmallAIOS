@@ -7,15 +7,15 @@ Defines the small client that asks network time servers for the date: whom it as
 ## ADDED Requirements
 
 ### Requirement: Time requests only when configured
-The client SHALL send nothing unless the operator named servers or explicitly allowed the addresses offered by DHCP. It SHALL accept one to four servers, as literal IPv4 addresses of single stations. The image SHALL contain no server address or name. A full server address SHALL be printed only where the network file allows full addresses.
+The client SHALL send nothing unless the operator named servers or explicitly allowed the addresses offered by DHCP. It SHALL accept one to four servers, as literal IPv4 addresses of single stations, in a file of their own. A mistake in that file SHALL switch off the client only and SHALL NOT change the network settings. The image SHALL contain no server address or name. A full server address SHALL be printed only where the network file allows full addresses.
 
 #### Scenario: No configuration
-- **WHEN** the board starts without a time server in its network file
+- **WHEN** the board starts without a time file
 - **THEN** it SHALL send no time request and SHALL NOT ask DHCP for time servers
 
 #### Scenario: Unusable address
 - **WHEN** the file names a broadcast, multicast, zero or loopback address
-- **THEN** the entry SHALL be refused with its line number, and no request SHALL be sent to it
+- **THEN** the file SHALL be refused with the line number, no time request SHALL be sent, and a fixed address of the board SHALL stay in use
 
 ### Requirement: Requests reveal nothing and are hard to guess
 Each request SHALL be a client request of NTP version 4 whose transmit field is an unpredictable 64-bit value and not the time. All other fields after the first byte SHALL be zero. Each request SHALL leave from a newly chosen source port, and at most one request per server SHALL be open.
@@ -51,7 +51,7 @@ An answer that belongs to a request SHALL be used only if:
 - **THEN** the round trip SHALL include those 300 ms, so that the error bound still covers the true time
 
 ### Requirement: Agreement between servers
-The client SHALL hand a sample to the clock only if the time ranges of more than half of the configured servers have a point in common. The result SHALL be the range they share. With one server configured, its answer alone SHALL be enough, and the state SHALL show that only one source exists.
+The client SHALL hand a sample to the clock only if the time ranges of more than half of the configured servers have a point in common. Answers of different age SHALL be widened by the assumed drift before they are compared, and an answer SHALL stop counting after three pauses of its server and the time limit of a request. With one server configured, its answer alone SHALL be enough, and the state SHALL show that only one source exists.
 
 #### Scenario: One of three servers is wrong
 - **WHEN** two of three servers agree and the third is an hour off
@@ -65,8 +65,23 @@ The client SHALL hand a sample to the clock only if the time ranges of more than
 - **WHEN** only one of three configured servers answers
 - **THEN** no sample SHALL be delivered
 
+### Requirement: The agreed range covers the true time
+The number of servers that may be wrong is the number configured less the smallest majority. The agreed range SHALL span every point that lies in at least as many ranges as there are answers less that number. The true time SHALL lie in it whenever no more servers than that are wrong, even if others are silent.
+
+#### Scenario: Lying server tries to narrow the result
+- **WHEN** two honest servers of three give the ranges −10 to 10 and −5 to 20, and the third gives 8 to 9
+- **THEN** the result SHALL be −5 to 10, and SHALL NOT be 8 to 9
+
+#### Scenario: One server silent, one wrong but overlapping
+- **WHEN** of three servers one is silent, one gives −10 to 2 and one gives 1 to 5
+- **THEN** the result SHALL be −10 to 5, since either answer may be the wrong one
+
 ### Requirement: Considerate polling
-Requests to one server SHALL never be closer together than 15 seconds. After the clock is set, the pause SHALL grow from 64 to 1,024 seconds while samples are good. Without an answer the pause SHALL grow up to 1,024 seconds.
+Requests to one server SHALL never be closer together than 15 seconds. After the clock is set, the pause SHALL grow from 64 to 1,024 seconds while samples are good. From the third missing answer in a row the pause SHALL grow up to 1,024 seconds. Each sample SHALL say that it holds until too few of the answers used still count for a majority.
+
+#### Scenario: Two answers lost
+- **WHEN** one server is configured and two answers in a row are lost, but the third arrives in time
+- **THEN** the clock SHALL stay `synchronised`
 
 #### Scenario: Silent server
 - **WHEN** a server has not answered for an hour

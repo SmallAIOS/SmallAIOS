@@ -19,8 +19,10 @@
 ### 1b. PTPv2 packet handling
 
 - [ ] 1.4 After `net-time-sync-v1`: implement, in `net/src/ptp/` so that other PTP profiles can share it, the PTPv2 message types `Sync`, `Follow_Up`, `PDelay_Req`, `PDelay_Resp`, `PDelay_Resp_Follow_Up`. Layer 2 framing with destination MAC `01:80:C2:00:00:0E` and ethertype `0x88F7`.
-- [ ] 1.5 Implement the 802.1AS state machine in `net/src/tsn/gptp.rs` — peer-delay measurement, offset computation, clock adjustment; deliver time samples to one steered clock per domain as defined in `net-time-sync-v1`.
+- [ ] 1.5 Implement the 802.1AS state machine in `net/src/tsn/gptp.rs` — peer-delay measurement, offset computation, clock adjustment; deliver time samples, with the time they hold, to one steered clock per domain, created for the domain's scale (TAI or arbitrary) as defined in `net-time-sync-v1`.
 - [ ] 1.6 Hook the daemon into the existing `net` packet path with priority over best-effort traffic (gPTP is the foundation everything else depends on).
+
+- [ ] 1.12 Convert samples to UTC for the wall clock with the offset the grandmaster announces, only if its time is traceable, the offset is valid and the operator allowed it; test each condition, a changed offset, and an arbitrary scale (never converted).
 
 ### 1c. Hardware-timestamp shim
 

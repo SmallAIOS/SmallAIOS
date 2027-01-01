@@ -16,8 +16,8 @@ This is a Tier 3 industrial-automation feature. The Jetson Orin AI-inference swe
 
 That change defines the kernel's monotonic clock, the wall clock, the time sample and the steered clock. This change uses them:
 
-- gPTP keeps one steered clock per domain: the *working clock* of the network. It delivers time samples; it does not write to the monotonic clock or to the wall clock.
-- A gPTP sample may set the wall clock only if the grandmaster's time is traceable, its distance to UTC is valid, and the operator allowed it.
+- gPTP keeps one steered clock per domain: the *working clock* of the network. That clock is created for the scale the grandmaster uses (TAI or arbitrary) and refuses others. gPTP delivers time samples, each saying how long it holds (a few Sync intervals); it does not write to the monotonic clock or to the wall clock.
+- A gPTP sample may set the wall clock only if the grandmaster's time is traceable, its distance to UTC is valid, and the operator allowed it. The wall clock takes UTC only, so this change converts the sample first.
 - The network chip's own clock stays in this change. It is steered for the gates, and read together with the monotonic clock to make a sample.
 - All gPTP and TSN work stays here. Other PTP profiles may later share the message code, so that code goes to `net/src/ptp/`.
 
