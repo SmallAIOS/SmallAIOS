@@ -124,6 +124,10 @@ A stage SHALL change one of GPU clock, memory rate and CPU rate, except the stag
 - **WHEN** the file names two stages that change a rate
 - **THEN** neither is run, and serial says why
 
+#### Scenario: A line that raises the GPU's clock further
+- **WHEN** the file names a line of the GPU stage with a rate, and the line before it (two units at 306 MHz before 408 MHz, 408 MHz before 612 MHz, 612 MHz before all three rates together) is not recorded as passed on the board
+- **THEN** the line is not run, and serial says why
+
 ### Requirement: Only listed rates are asked for
 The kernel SHALL send only rates from a list in the image, each with a recorded source: up to the target the plan's steps for the GPU's core clock, one rate for the memory and one setting for the CPU; for full performance, and only with the recorded Linux run in that mode, one further rate for each of the three. It SHALL never ask for 1173 MHz. A refusal by the power controller SHALL end the stage and SHALL NOT be asked again.
 
@@ -159,6 +163,10 @@ The kernel SHALL send only rates from a list in the image, each with a recorded 
 - **WHEN** the power controller refuses a request
 - **THEN** the stage ends with the answer's words on serial, and work goes on only at the rates before
 
+#### Scenario: CPU limits of another cluster
+- **WHEN** the working core is not in the cluster whose limits the power controller was asked for
+- **THEN** no setting is computed from those limits and nothing is written
+
 #### Scenario: CPU setting outside the firmware's limits
 - **WHEN** the setting computed for the CPU's target lies outside the lowest and highest that the power controller reports, or is not on a step that the recorded source says Linux uses
 - **THEN** nothing is written
@@ -173,6 +181,14 @@ A stage up to the target or up to the full-performance mode's rates SHALL raise 
 #### Scenario: Next step
 - **WHEN** a step's 10 seconds of load end with every look within the limits
 - **THEN** the next step is asked for, or at the last step the compared pass begins
+
+#### Scenario: A look failed during the load
+- **WHEN** a look of a step's load showed no power or no temperature, or the load had no look at all
+- **THEN** the next step is not asked for, and the rate reached is held or, before the first step, nothing is asked for
+
+#### Scenario: Sensor not read before a stage
+- **WHEN** the first look of a boot fails, is outside the limits, or comes from a sensor that is not set up as after power on
+- **THEN** no stage of that boot raises a rate
 
 ### Requirement: A raised rate falls back by itself
 The kernel SHALL ask for the rate before the stage, by itself, as soon as a look passes one of the plan's limits or cannot be made, the power controller reports another rate than it promised, or a result is wrong. The stage SHALL then end as not passed, and the kernel SHALL start no further answer or launch in that boot. The limits SHALL be recorded with the stage, and SHALL lie below the module's rating and below the firmware's own alarms.
@@ -215,6 +231,14 @@ To run the GPU with fewer units, the kernel SHALL send only the one request that
 #### Scenario: First run with fewer units
 - **WHEN** the GPU runs with fewer units for the first time on the board
 - **THEN** the GPU's clock is 306 MHz, and every result is compared
+
+#### Scenario: The GPU's power is not reported as off
+- **WHEN** the power controller's last answer for the GPU's power domain in that boot is not "off", or the question was not answered
+- **THEN** the request is not sent, and a stage that has changed nothing yet changes nothing
+
+#### Scenario: Nobody would read the units
+- **WHEN** the boot is not permitted to run the GPU step that reads which units the GPU shows
+- **THEN** the request is not sent and nothing of the stage is changed
 
 #### Scenario: Request refused
 - **WHEN** the power controller refuses or does not know the request

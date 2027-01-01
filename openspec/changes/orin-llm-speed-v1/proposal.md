@@ -48,7 +48,7 @@ Each is explained in design.md, "Owner decisions".
 **Decided 2026-12-31, point 9.** Asked "May SmallAIOS send that one message to the power firmware to switch off two of the GPU's four units, tried first at 306 MHz?", the owner answered: "yes you can send two fo fhte 4 units but would liek to get to the full performance within safe power limits to compare." The yes has these limits and no wider ones:
 
 - one message to the power controller (message 68, "set a strap"), one id (3) and one value (0xC, two of the four units off), as Linux sends them in its 15W mode;
-- only before the GPU's power is switched on;
+- only before the GPU's power is switched on (on the board the power controller reports it as on at every start, so held to the letter the strap is never sent: point 22);
 - first at 306 MHz, with every result compared, before any clock is raised with two units;
 - the cold start afterwards must show four units again; if it does not, nothing further runs and the owner is told;
 - if the firmware refuses, or the GPU does not show two units, the GPU is not started in that boot and the question comes back;
@@ -80,6 +80,7 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 19 | Do you accept the limits of the full-performance stages: fall back at the lower of 20 W or 4.0 A and one and a half times Linux's reading in that mode, at a rise above Linux's (5 W at most), at 4.75 V or 70 °C; stop unchanged at 25 W, 4.8 A or 85 °C? | Accept; you may set them lower |
 | 20 | May the memory be held at 3199 MHz, if Linux is seen there in the 25W mode? One report, of another board, tells of a power controller that hung in memory training | Yes, in a visit of its own, only at a rate Linux was seen at here, with a check that the power controller still answers |
 | 21 | After that, do you want MAXN's rates as well (918 MHz with four units, 1984 MHz)? NVIDIA gives that mode no power budget | Not now. Ask again after F4 with its readings; then only with a meter and a reading under Linux in MAXN. Never 1173 MHz |
+| 22 | The GPU's power already reads "on" when our kernel starts, so "only before the GPU's power is on" means the strap is never sent. May it go while the power reads "on", before our kernel asks for the power and before any GPU clock is switched on, as Linux's driver most likely sends it? Or may the GPU's power be asked off first? Or neither? | The first, once an independent reader has confirmed Linux's order from its files. Until you answer, neither: the kernel does not send the strap, and the GPU stays at 306 MHz with four units |
 
 ## Impact
 

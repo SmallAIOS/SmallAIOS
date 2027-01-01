@@ -1762,7 +1762,7 @@ stages in one file mean that neither runs.
 | Line | What the kernel does | Offered |
 |---|---|---|
 | `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
-| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 400 kHz, or if the sensor does not answer | only once the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`) |
+| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it switches clock 49 on if it is off and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | only once the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`) |
 
 No other line is taken by this kernel: it holds no stage that changes a rate,
 and no rate is on any of its lists. Every line that the kernel prints for a
@@ -1772,7 +1772,7 @@ announced first on a line that begins with `>> [rate]`.
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 117 boots). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 127 boots). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing. What is missing before they may
 be offered is listed after the table.
@@ -1781,23 +1781,27 @@ be offered is listed after the table.
 |---|---|
 | `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0 |
 | `t3` | Computes the rate number for 1420.8 MHz from the power controller's answer (111 if the step is 12.8 MHz), writes it to the working core's rate register, measures the rate with the core's two counters, and writes the number read before back |
-| `t4` | Sends the one strap (message 68, command 1, id 3, value 0xC: units 2 and 3 of the GPU off) before this kernel asks for the GPU's power, and reads in the GPU's step 2 which units it shows. No clock is raised. Needs step 2 in `step.txt` |
+| `t4` | Asks the power controller for the state of the GPU's power domain. Only if the answer is "off": sends the one strap (message 68, command 1, id 3, value 0xC: units 2 and 3 of the GPU off), and reads in the GPU's step 2 which units it shows. No clock is raised. Needs step 2 in `step.txt`; without it the stage ends before anything is sent |
 | `t4 408`, `t4 612` | The same, and then the GPU's core clock from 306 MHz to that rate, through 408 MHz, and back to 306 MHz |
 | `t5` | All three in one boot: the memory, then the CPU, then the strap; the GPU's clock to 612 MHz after its step 2; and back in the opposite order |
 
 Rules that hold for each of these lines:
 
-- It is offered only if the repository records the stage before as passed on
-  the board. No stage is recorded.
+- It is offered only if the repository records the line before as passed on
+  the board: the stage before, and within `t4` each line in turn (`t4`, then
+  `t4 408`, then `t4 612`, and only then `t5`). No line is recorded.
 - The boot first asks everything that `t0` asks and reads the sensor as `t1`
   does. The line acts only on what this boot read: no 2133 MHz in the
   memory's table, a firmware that does not know the floor or the strap, no
   rate number that lies within the firmware's limits and on one of Linux's
   steps, a sensor that does not answer or reads outside the limits table,
-  and the stage ends with nothing asked for.
+  a first look without power or temperature, a sensor that is not set up as
+  after power on, a working core outside cluster 0, and the stage ends with
+  nothing asked for.
 - Each rate rises only after a load at the rate before, with looks at
   `VDD_IN` and the temperature five times a second, and is looked at for as
-  long as it is raised. Outside the limits table (12 W, 2.4 A, 3 W above the
+  long as it is raised. A step is asked for only if every look of the load
+  before it showed power and temperature. Outside the limits table (12 W, 2.4 A, 3 W above the
   step before, under 4.75 V, 70 °C, or two looks lost): **FALL BACK**, every
   rate before is asked for and read, and no further answer or launch runs
   in the boot. At 25 W, 4.8 A or 85 °C, or if the request for the rate
@@ -1805,8 +1809,13 @@ Rules that hold for each of these lines:
 - A refusal is not asked twice. A rate that the power controller reports, or
   that is read afterwards, and that is not the one asked for, is a fall back.
   A "round rate" answer that is not the step means the step is not asked for.
-- The strap is sent once, with that one id and that one value, and never
-  after this kernel asked for the GPU's power. If it is refused, the GPU is
+- The strap is sent once, with that one id and that one value, never after
+  this kernel asked for the GPU's power, and only if the power controller's
+  last answer for the GPU's power domain was "off". **On the board that
+  answer has been "on" at every start, so as things stand the strap is not
+  sent there:** `t4` and `t5` end with nothing changed and the GPU starts
+  with four units. Whether the strap may go while the domain reads "on" is
+  owner decision 22 of `orin-llm-speed-v1`. If the strap is refused, the GPU is
   not started in that boot. If the GPU then shows anything but units 0 and 1,
   it is not used and no clock is raised. The strap is not taken back: it
   stays until the power is cut, and the next start must be a cold one
@@ -1827,6 +1836,8 @@ What is missing before a board kernel may hold these lines:
 - A wrong token or compared result of the real answer does not reach the
   stage yet.
 - Lowering a CPU that the boot left above 1420.8 MHz (owner decision 12).
+- An answer to owner decision 22: without it no strap is sent on the board,
+  and so no GPU clock above 306 MHz is asked for.
 
 ## What this does NOT do
 
