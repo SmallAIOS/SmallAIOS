@@ -47,8 +47,16 @@ place for mistakes that this use does not pay for.
 | SYN cookies | Unfinished openings are given up after 5 s | A flood of requests can fill all slots while it lasts. Open connections go on |
 | Connections opened by the board | The board is a server | `connect` exists for tests |
 
+Before TCP comes address resolution, and a flood can hit that too. The board
+answers at most 100 ARP requests and 100 IPv6 neighbour solicitations per
+second, and 10 of each from one station. One station alone cannot hide the board
+from others. One that invents a new sender address for every frame can: while it
+does so, a machine that does not know the board yet may wait many seconds.
+
 Most time limits are shorter than the RFCs ask for, because a few slots have to
-serve everyone. `TcpConfig` names each limit, the RFC's value and the reason.
+serve everyone. `TcpConfig` names each limit, the RFC's value and the reason. If
+nobody polled the network for a while, the limits wait until the frames that
+arrived meanwhile have been read, for at most eight polls.
 
 ## Difference from the `networking` specification
 

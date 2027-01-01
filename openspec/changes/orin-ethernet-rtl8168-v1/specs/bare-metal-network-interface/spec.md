@@ -60,6 +60,10 @@ The interface SHALL answer ARP requests for its IPv4 address, and ICMP and ICMPv
 - **WHEN** echo requests arrive faster than the reply limit
 - **THEN** the excess is dropped and counted, and other traffic is still served
 
+#### Scenario: One station floods with address questions
+- **WHEN** one station sends ARP requests or neighbour solicitations for the board's address faster than its share
+- **THEN** the excess is dropped and counted, and another station's question is still answered over IPv4 and IPv6
+
 ### Requirement: Inbound traffic dropped unless allowed
 The interface SHALL drop every received frame that is not address resolution, neighbour discovery, an echo request, an expected DHCP reply, or TCP to a port the kernel listens on. It SHALL open no connection of its own.
 
@@ -96,6 +100,14 @@ The kernel SHALL hold at most a fixed number of TCP connections and a fixed amou
 #### Scenario: Connection goes silent
 - **WHEN** a peer opens a connection and then sends nothing
 - **THEN** the slot is freed after the idle time limit
+
+#### Scenario: Request waiting behind other frames
+- **WHEN** no poll happens for longer than a time limit, and the request that meets it waits in the device behind more frames than one poll takes
+- **THEN** the request is answered and the connection is not ended
+
+#### Scenario: Connection request that cannot be answered
+- **WHEN** a connection request comes from an address the board has no way to
+- **THEN** it is dropped and counted, and takes no slot
 
 ### Requirement: Health endpoint over HTTP
 The kernel SHALL serve `GET /health` over HTTP/1.1 on its TCP port and answer with status 200 and the same body format as the container build. Requests that are malformed, too long or use another method or path SHALL get the matching error status, and no request SHALL make the server allocate beyond fixed limits.
