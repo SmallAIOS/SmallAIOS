@@ -325,6 +325,7 @@ the usual spread, one run does not say.
   minute: the kernel must count and print them (task 9.7).
 - **The power of the whole board.** The carrier, the fan and the stick are not in
   these figures.
-- **Whether anything slows the chip at 25 W without Linux.** The sensor itself
-  holds no limit, so an alarm that rests on the sensor's limits would not fire.
+- **Whether anything slows the chip at 25 W without Linux.** The sensor
+  holds no limit for `VDD_IN`, so an alarm that rests on that would not fire. The
+  limits of its other two channels were not read.
 - **Power with a rate held or raised by us.** That is T2 and later.
