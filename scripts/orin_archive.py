@@ -161,7 +161,8 @@ def only_own_crates(root, entry):
     """The archive carries no list of third-party crates, so the kernel must
     have none. Fails if Cargo links a crate that is not of this repository."""
     result = subprocess.run(
-        ["cargo", "tree", "--locked", "-p", entry["package"], "--target", entry["target"],
+        # CI sets CARGO_TERM_COLOR=always, and colour codes would end up in the lines.
+        ["cargo", "--color", "never", "tree", "--locked", "-p", entry["package"], "--target", entry["target"],
          "--no-default-features", "--features", entry["features"],
          "-e", "normal", "--prefix", "none", "--format", "{p}"],
         cwd=root, capture_output=True, text=True, check=False,

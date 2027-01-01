@@ -8,8 +8,10 @@ Each planted file is a stand-in made here; none is NVIDIA's or a real model.
 # Copyright 2026 SmallAIOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import hashlib
 import io
+import os
 import pathlib
 import re
 import shlex
@@ -19,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -340,6 +343,25 @@ class OrinArchiveTests(unittest.TestCase):
         result = self.run_script("--firmware-check", str(broken), "check", str(self.good_archive()))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("did not say PASS", result.stderr)
+
+    def test_colours_of_cargo_do_not_look_like_a_foreign_crate(self):
+        # CI sets CARGO_TERM_COLOR=always. This stand-in for Cargo then does
+        # what Cargo does: it colours the mark of a crate it has shown before.
+        cargo = self.work / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            "echo 'own v0.3.0 (/repository/own)'\n"
+            "case \" $* \" in\n"
+            "  *' --color never '*) echo 'own v0.3.0 (/repository/own) (*)' ;;\n"
+            "  *) printf 'own v0.3.0 (/repository/own) \\033[33m\\033[2m(*)\\033[0m\\n' ;;\n"
+            "esac\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        path = f"{self.work}{os.pathsep}{os.environ['PATH']}"
+        entry = orin_archive.archive_entry(REPOSITORY)
+        with unittest.mock.patch.dict(os.environ, {"PATH": path}):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                orin_archive.only_own_crates(REPOSITORY, entry)
+        self.assertIn("links 1 crates", said.getvalue())
 
 
 if __name__ == "__main__":

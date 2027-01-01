@@ -89,7 +89,8 @@ def feature_options(release_list):
 
 def run_cargo(root, arguments):
     result = subprocess.run(
-        ["cargo", *arguments], cwd=root, capture_output=True, text=True, check=False,
+        # CI sets CARGO_TERM_COLOR=always, and colour codes would end up in the list.
+        ["cargo", "--color", "never", *arguments], cwd=root, capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:
         raise LicenceError(f"cargo {' '.join(arguments)} failed:\n{result.stderr.strip()}")
