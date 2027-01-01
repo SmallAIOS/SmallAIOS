@@ -19,8 +19,8 @@ server=$!
 for _ in $(seq 100); do [ -e "$work/port" ] && break; sleep 0.1; done
 
 TLS_PQC_SERVER="localhost:$(cat "$work/port")" TLS_PQC_TRUST_PEM="$work/root.pem" \
-    cargo test --manifest-path "$repo/Cargo.toml" -p smallaios-tls-client --features std \
-    --test pqc_interop -- --ignored --exact --nocapture hybrid_handshake_and_data
+    "$repo/scripts/run_one_test.sh" hybrid_handshake_and_data \
+    --manifest-path "$repo/Cargo.toml" -p smallaios-tls-client --features std --test pqc_interop
 
 wait "$server" # its exit code says whether it saw a clean session
 server=

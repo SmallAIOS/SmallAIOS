@@ -371,7 +371,7 @@ test-all:
 # Hash 30 GiB for the eight largest NIST vectors, which are too slow for a
 # debug build. All other vectors run in `just test`.
 crypto-large-vectors:
-    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 {{cargo}} test --release -p smallaios-security --lib -- --ignored --nocapture acvp_sha3_large_data
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3 ./scripts/run_one_test.sh crypto::kat::hashes::acvp_sha3_large_data --release -p smallaios-security --lib
 
 # Check that the release code of ML-KEM and ML-DSA divides no secret value
 crypto-division-check:
