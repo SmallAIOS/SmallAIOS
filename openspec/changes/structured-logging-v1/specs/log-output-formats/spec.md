@@ -18,16 +18,28 @@ Readable text SHALL be one line per record, beginning with the module's tag. Mov
 - **AND** the line SHALL NOT appear a second time when the result is logged
 
 ### Requirement: RFC 5424 messages
-Syslog output SHALL follow the grammar of RFC 5424, with at most six digits after the second, the event name as MSGID, and the elements `meta` (`sequenceId`, `sysUpTime`) and `timeQuality`. The host name SHALL be the configured name or `-`, never an address.
+Syslog output SHALL follow the grammar of RFC 5424, with at most six digits after the second, the event name as MSGID, and the elements `meta` (`sequenceId`, `sysUpTime`) and `timeQuality`. `sequenceId` SHALL start at 1 for each sender and SHALL be 1 again after 2147483647. The host name SHALL be the configured name or `-`, never an address.
 
 #### Scenario: Message with known time
 - **WHEN** a `warning` record of the kernel is written at a known time
 - **THEN** the message SHALL begin with `<4>1 ` and a UTC time ending in `Z`
 - **AND** an independent RFC 5424 parser SHALL accept it and return the same severity, event name and sequence number
 
+#### Scenario: Sequence number at its end
+- **WHEN** a message was sent with `sequenceId="2147483647"`
+- **THEN** the next SHALL have `sequenceId="1"`
+
 #### Scenario: No host name configured
 - **WHEN** no name is configured
 - **THEN** the host name field SHALL be `-`
+
+### Requirement: Syslog message text is ASCII
+The message text (MSG) of a syslog message SHALL contain only printable ASCII, so that it needs no byte order mark. Other characters in outside text SHALL be written there as `\u{...}` with their number. Message templates SHALL be ASCII, which the build SHALL check.
+
+#### Scenario: Name with an accent
+- **WHEN** a field that stands in the message text has the value `modèle`
+- **THEN** the message text SHALL contain `mod\u{e8}le` and no byte above 0x7E
+- **AND** JSON output SHALL give the value `modèle`
 
 ### Requirement: Own fields only under a registered number
 An own structured data element SHALL be written only if it uses an enterprise number registered for the project. Otherwise fields that the message does not show SHALL follow in the message as `name=value`.
@@ -84,10 +96,10 @@ In every format, outside text SHALL stay within its own field. Line breaks, cont
 - **THEN** no output SHALL contain the byte 0x1B
 
 ### Requirement: Shortening keeps the message valid
-A message that exceeds the size limit of its output SHALL lose whole fields from the end and SHALL be marked as shortened. The result SHALL still follow its format.
+A message that exceeds the size limit of its output SHALL lose whole values from the end, first those that the template does not name, and SHALL be marked as shortened. The result SHALL still follow its format.
 
 #### Scenario: Record larger than the limit
-- **WHEN** a record with eight long fields is written with a limit of 480 bytes
+- **WHEN** a record with the longest template and as much outside text as it can hold, all of it control characters, is written with a limit of 480 bytes
 - **THEN** the message SHALL be at most 480 bytes, a parser SHALL accept it, and it SHALL say that it was shortened
 
 ### Requirement: Container output and level
