@@ -665,6 +665,8 @@ Still open, each with a recommendation:
 
     Which of (a), (b) and (c) is right does not follow from this.
 
+    **Answered by the owner on 2027-01-01: yes to (a).** The strap may go while the power controller reports the GPU's power as on. The conditions, as put to the owner: one message (id 3, value 0xC), once in a boot, before this kernel starts the GPU; first at 306 MHz; only at a visit with somebody at the board; the GPU is not used unless it shows exactly two units; and the next cold start must show four. Way (b), switching the domain off first, was not asked for and is not permitted. The code still holds to "off" and is changed in the image for V5.
+
 ## Risks / Trade-offs
 
 - **A removed check hides a stray write** → decision 3; the second pass keeps all checks; a review before the board.
