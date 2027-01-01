@@ -47,6 +47,7 @@ codeql-open-alerts-v1 = { release = "unassigned" }
 confidential-compute-v1 = { release = "later", blocked_by = ["remote-attestation-v1"] }
 console-monitor-v1 = { release = "later" }
 deterministic-scheduling-v1 = { release = "later" }
+docs-site-readability-v1 = { release = "v0.4.0" }
 dynamic-batching-v1 = { release = "later" }
 ecc-scrubbing-v1 = { release = "later", needs_board = true }
 embedded-flash-fs-v1 = { release = "later" }
