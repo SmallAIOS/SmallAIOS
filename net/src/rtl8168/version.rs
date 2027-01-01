@@ -20,12 +20,13 @@ const XID_COMPARED: u16 = 0x7cf;
 
 /// Known versions.
 ///
-/// The first is an assumption: nobody has read the board's chip yet (task 1.2
-/// of `orin-ethernet-rtl8168-v1`).
+/// The first is the board's: the read-only probe found `0x541` there on
+/// 2027-01-01 (`orin-ethernet-rtl8168-v1`, design D1). Which of Realtek's
+/// variants it is, is not known yet (task 1.2).
 static VERSIONS: [ChipVersion; 1] = [ChipVersion {
     name: "RTL8168H", // main.c:133
     xid: 0x541,       // main.c:2259
-    // Task 3.7 adds the settings once the board's chip is known.
+    // Task 3.7 adds the settings once the board's variant is known.
     settings_known: false,
 }];
 

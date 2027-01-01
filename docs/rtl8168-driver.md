@@ -5,9 +5,9 @@ written for the one on NVIDIA's Orin NX module, in Rust, from public facts
 about the chip, and loads no vendor code.
 
 **State:** the driver runs against a model of the chip on a PC. It has not met
-hardware. On a real chip it stops before its first write, because the start-up
-settings of that chip version are not in the driver yet (see
-"Add a chip version" at the end of this page).
+hardware; only a read-only probe has. On a real chip it stops before its first
+write, because the start-up settings of that chip version are not in the driver
+yet (see "Add a chip version" at the end of this page).
 
 Design decisions and open board work are in
 `openspec/changes/orin-ethernet-rtl8168-v1/`.
@@ -16,7 +16,7 @@ Design decisions and open board work are in
 
 | Item | Supported |
 |---|---|
-| Chip version | RTL8168H, version number ("XID") `541`. That this is the board's chip is an assumption until someone has read it there. Any other number is reported and refused |
+| Chip version | RTL8168H, version number ("XID") `541`. The read-only probe found this number on the Orin NX on 2027-01-01. Any other number is reported and refused |
 | Link | 10, 100 and 1000 Mb/s by negotiation; speed and duplex as the chip reports them, read once a second |
 | Frames | 60 to 1518 bytes without the check bytes: 1500 bytes of content and one VLAN tag. Shorter ones are filled up with zeros before sending |
 | Receive filter | Our address, broadcast and multicast. Never every frame |
