@@ -4,7 +4,7 @@
 //! System syscalls (0x50-0x5F).
 //!
 //! - `sys_info() -> SystemInfo`
-//! - `sys_time() -> u64` (nanoseconds since boot)
+//! - `sys_time() -> u64` (counts of the timer, not nanoseconds)
 //! - `sys_shutdown(code)`
 //! - `sys_log(level, msg, len)`
 //! - `sys_random(buf, len)` — CSPRNG
@@ -120,20 +120,24 @@ pub fn sys_info(args: &SyscallArgs) -> SyscallResult {
     SyscallError::Success.as_i64()
 }
 
-/// Get nanoseconds since boot.
+/// The kernel's clock as `sys_time` tells it.
+///
+/// The unit is the one of the timer, not nanoseconds: TSC cycles on x86-64,
+/// counts of CNTPCT_EL0 on ARM64, timer ticks elsewhere.
+pub(crate) fn clock() -> u64 {
+    // Keep to the positive i64 range so that the value encodes as a success
+    // in the syscall ABI (negative values are reserved for errors).
+    crate::sched::timer::Timestamp::now().as_u64() & (i64::MAX as u64)
+}
+
+/// Get the time since the timer started.
 ///
 /// Args: [0, 0, 0, 0, 0, 0]
-/// Returns: nanoseconds since boot (positive value).
+/// Returns: counts of the timer (positive value), **not nanoseconds**. They
+/// are TSC cycles on x86-64, counts of CNTPCT_EL0 on ARM64, and timer ticks
+/// elsewhere. The expiry of a capability is given in the same unit.
 pub fn sys_time(_args: &SyscallArgs) -> SyscallResult {
-    // Read the architecture high-resolution timer. On x86-64 this returns
-    // TSC cycles, on ARM64 CNTPCT_EL0 ticks, on RISC-V CLINT mtime. On host
-    // test builds this is a monotonic tick counter. The unit (cycles vs ns)
-    // depends on whether TIMER_FREQ_HZ has been calibrated — callers that
-    // need nanoseconds should multiply by the calibrated frequency.
-    let now = crate::sched::timer::Timestamp::now();
-    // Clamp to the positive i64 range so it encodes as a success value in
-    // the syscall ABI (negative values are reserved for errors).
-    (now.as_u64() & (i64::MAX as u64)) as SyscallResult
+    clock() as SyscallResult
 }
 
 /// Shut down the system.
