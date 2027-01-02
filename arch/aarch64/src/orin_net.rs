@@ -244,8 +244,12 @@ static STILL_OPEN: AtomicBool = AtomicBool::new(false);
 static LAST_WRITE: LastWrite = LastWrite::new();
 
 /// At the end of the kernel by a panic or a fatal exception: keep the chip off
-/// memory, with one write, whatever state the driver is in. Takes no lock and
-/// waits for nothing. Does nothing before [`begin`] and the second time.
+/// memory, with one write, whatever state the driver is in. Takes no lock.
+/// Does nothing before [`begin`] and the second time.
+///
+/// MAY NEVER RETURN: the CPU waits until the write has left, and on a dead
+/// port that can take for ever. So nothing that the board needs may wait for
+/// this: the fan runs already, or the power-off was tried.
 ///
 /// Without a look whether it worked: a read could fault. Errors that the bus
 /// reports later stay pending, because they are masked first.
@@ -253,6 +257,11 @@ pub fn cut_off() {
     let Some((at, value)) = LAST_WRITE.take() else {
         return;
     };
+    #[cfg(feature = "pcie-probe-test")]
+    if crate::cooling_test::has("net-hangs") {
+        uart::puts("[net]  TEST: the last write never ends\n");
+        crate::halt_loop();
+    }
     // SAFETY: the chip's command register, device memory as `prepare` has
     // checked. Masking aborts is for the better: nothing runs after this.
     unsafe {
@@ -269,6 +278,8 @@ pub fn cut_off() {
 
 type Driver = Attached<Chip, Surroundings>;
 
+// There is one of these, in a static, and it is moved once.
+#[cfg_attr(feature = "orin-net-reply", expect(clippy::large_enum_variant))]
 enum Work {
     /// Starting, or only listening.
     Listening(Driver),

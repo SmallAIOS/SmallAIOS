@@ -106,18 +106,18 @@ PY
         -device pcie-root-port,id=rp0,bus=pcie.0,addr=1,chassis=1 "${devices[@]}" \
         -device virtio-blk-pci,drive=hd0,bus=pcie.0,addr=2 \
         -serial "file:$log" >"$d/err" 2>&1 &
-    local qemu=$!
+    local qemu=$! stopped=
     while kill -0 "$qemu" 2>/dev/null; do
         sleep 0.2
         if grep -aqE -- "$until" "$log"; then
             sleep 1
             [ "$flags" = - ] || [ "$device" = - ] || python3 "$here/compare-pcie-probe.py" \
                 ask "$d/monitor" "$logs/$name.monitor" || true
-            kill "$qemu" 2>/dev/null
+            kill "$qemu" 2>/dev/null && stopped=1
             break
         fi
     done
-    wait "$qemu" 2>/dev/null
+    wait "$qemu" 2>/dev/null && [ -z "$stopped" ] && echo '[host] switched itself off' >> "$log"
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
@@ -335,6 +335,10 @@ by_hand='Switch off by hand'
 boot net-panic "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
 boot net-panic-el1 "$el1" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
 boot net-brk "$el2" "$rtl8139" pcie-memory,net-unleash,brk@net "$by_hand"
+hangs='TEST: the last write never ends'
+boot net-hangs "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,net-hangs "$hangs"
+boot net-no-fan "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,net-hangs,fan-lost "$hangs"
+boot net-stays-on "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,fan-lost,off-returns 'Nobody checks'
 printf 'address=192.0.2.10/24\n' > "$work/address"
 printf 'address=nonsense\n' > "$work/nonsense"
 use "$reply"
@@ -382,6 +386,13 @@ for name in net-panic net-panic-el1 net-brk; do
     [ "$(grep -acE 'PANIC|exc. FATAL' "$logs/$name.log")" = 1 ] || fail $name "more than one fatal error"
     [ "$(command $name)" = 0402 ] || fail $name "the chip's command is $(command $name)"
 done
+# On a dead port that write never ends. With the fan at full speed the board
+# then waits for somebody; without one it has switched itself off before.
+expect net-hangs PANIC "$hangs" '!SYSTEM_OFF'
+expect net-no-fan PANIC 'The fan does not run. The board switches off in 10 s' 'PSCI SYSTEM_OFF' 'host. switched itself off' \
+    "!$hangs" '!FAILED'
+expect net-stays-on PANIC 'The fan does not run' 'PSCI SYSTEM_OFF' 'FAILED: the firmware returned' "$cut" '!Full speed, and'
+[ "$(command net-stays-on)" = 0402 ] || fail net-stays-on "the chip's command is $(command net-stays-on)"
 expect reply-no-file 'no network file, opening it failed, so this boot only listens' 'Calling ExitBootServices' \
     "$candidate" 'this build sends' "$refused" 'net=stopped' "$mac" '!FATAL'
 expect reply 'network file: a fixed address, not printed' 'Calling ExitBootServices' "$candidate" 'this build sends' \

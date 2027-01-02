@@ -165,6 +165,10 @@ pub struct DmaBlock {
     bus: u64,
     tx_ring: RingAddress,
     rx_ring: RingAddress,
+    /// Each entry given to the chip, in order. No other look at the block
+    /// shows in which order that happens.
+    #[cfg(test)]
+    pub(crate) given: alloc::vec::Vec<(Ring, usize)>,
 }
 
 // SAFETY: the block is owned (see `new`), so it may move to another core.
@@ -197,6 +201,8 @@ impl DmaBlock {
             bus,
             tx_ring: ring(TX_RING).ok_or(BlockError::Misaligned)?,
             rx_ring: ring(RX_RING).ok_or(BlockError::Misaligned)?,
+            #[cfg(test)]
+            given: alloc::vec::Vec::new(),
         })
     }
 
@@ -279,6 +285,10 @@ impl DmaBlock {
 
     /// Write an entry's flag word, with the end mark where it belongs.
     pub(crate) fn set_flags(&mut self, ring: Ring, index: usize, flags: u32) {
+        #[cfg(test)]
+        if flags & OWN != 0 {
+            self.given.push((ring, index));
+        }
         let end = if index % RING_ENTRIES == RING_ENTRIES - 1 {
             END_OF_RING
         } else {

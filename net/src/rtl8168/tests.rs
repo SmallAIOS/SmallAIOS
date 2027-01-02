@@ -8,7 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::memory::END_OF_RING;
+use super::memory::{Ring, END_OF_RING};
 use super::model::{
     Cache, Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
 };
@@ -899,6 +899,7 @@ fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
         assert_eq!(model.receive_entry(0).address, SPOILED_ADDRESS);
     }
     model.take_log();
+    driver.memory.given.clear();
     // The model overwrites the buffers at the barrier before the hand-back.
     assert_eq!(receive(&mut driver), Some(sent(3)));
     let flags = FIRST | LAST | 504;
@@ -918,6 +919,11 @@ fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
     // One between the look at the flags and the copy, one between the
     // rewritten entry and the change of owner.
     assert_eq!(seen, [as_received, fresh(flags, RX_BUFFERS)]);
+    // The entry at which the chip waits was given to it last.
+    assert_eq!(
+        driver.memory.given,
+        [3, 2, 1, 0].map(|i| (Ring::Receive, i))
+    );
     for i in 0..3 {
         let back = fresh(OWN | 2048, RX_BUFFERS + 2048 * i);
         assert_eq!(model.receive_entry(i), back);
@@ -1026,6 +1032,7 @@ fn a_line_in_which_the_chip_owns_an_entry_is_left_alone() {
         assert_ne!(model.transmit_entry(0).flags & OWN, 0);
         assert_eq!(model.transmit_entry(1).flags & OWN, 0);
     }
+    driver.memory.given.clear();
     // The chip is done with the first one and says so.
     model.set_faults(|f| f.holds_transmit = false);
     driver.poll().unwrap();
@@ -1033,6 +1040,11 @@ fn a_line_in_which_the_chip_owns_an_entry_is_left_alone() {
         driver.poll().unwrap();
     }
     assert_eq!((driver.held(), driver.counters().sent), (0, 6));
+    // In each line the entry at which the chip waits was given to it last.
+    assert_eq!(
+        driver.memory.given,
+        [3, 2, 1, 5, 4].map(|i| (Ring::Transmit, i))
+    );
     for i in 0..6 {
         assert_eq!(model.next_sent(), Some(frame(PEER, 60, i)));
     }

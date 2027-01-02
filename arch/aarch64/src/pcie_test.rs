@@ -31,6 +31,7 @@
 //! | `net-not-known` | with `orin-net`: no exception for a chip without a PCI Express capability |
 //! | `net-stuck` | writes to the chip's PCI command go nowhere |
 //! | `net-unleash` | when the driver has stopped, the chip may use memory again; then `panic@net` or `brk@net` |
+//! | `net-hangs` | the last write to the chip's PCI command never ends, as on a port that is dead |
 //! | `exit-twice` | UEFI refuses the first try to leave it |
 
 #![cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]

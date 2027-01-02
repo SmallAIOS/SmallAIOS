@@ -104,7 +104,11 @@ With a port that the firmware left configured, the kernel SHALL write nothing to
 
 #### Scenario: The kernel ends by a panic or a fatal exception
 - **WHEN** the kernel panics or takes a fatal exception after the driver was prepared
-- **THEN** after the fan was told to run at full speed, bus mastering is switched off with one write that takes no lock, waits for no answer and is not repeated
+- **THEN** if the fan runs, it is told to run at full speed, and then bus mastering is switched off with one write that takes no lock, is not read back and is not repeated
+
+#### Scenario: The kernel ends by a fatal error and the fan does not run
+- **WHEN** the kernel panics or takes a fatal exception and the fan does not run
+- **THEN** the board switches itself off without an access to the port before it, and only if that fails is bus mastering switched off by the one write
 
 #### Scenario: Link may go to sleep by itself
 - **WHEN** the energy saving of the PCIe link is switched on in the port or the device

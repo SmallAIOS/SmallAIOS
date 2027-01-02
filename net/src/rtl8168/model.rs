@@ -21,7 +21,7 @@ use core::cell::RefCell;
 use core::ptr::NonNull;
 
 use super::attach::{Attached, Host};
-use super::memory::{DmaBlock, Shared, BLOCK_ALIGN, BLOCK_SIZE, LINE_BYTES};
+use super::memory::{DmaBlock, Shared, BLOCK_ALIGN, BLOCK_SIZE, BUFFER_SIZE, LINE_BYTES};
 use super::regs::{Reg, Registers, Width, Write};
 use super::Rtl8168;
 use crate::LinkSpeed;
@@ -769,9 +769,16 @@ impl Registers for Model {
     }
 
     fn to_memory(&mut self, part: Shared) {
-        let memory = &mut self.0.borrow_mut().memory;
-        let offset = part.start().addr().get() - memory.start.addr().get();
-        memory.write_back(offset, part.length());
+        let mut chip = self.0.borrow_mut();
+        let offset = part.start().addr().get() - chip.memory.start.addr().get();
+        // What the cache holds of a receive buffer is thrown away only after
+        // the CPU has seen that the chip is done with it. Thrown away before,
+        // it could come back old.
+        if let Some(into) = offset.checked_sub(Chip::RECEIVE_BUFFERS) {
+            let entry = chip.entry_as_cpu(Chip::RECEIVE_RING, (into / BUFFER_SIZE) as u64);
+            assert_eq!(entry.flags & OWN, 0, "a buffer read before its entry");
+        }
+        chip.memory.write_back(offset, part.length());
     }
 
     fn now(&mut self) -> u64 {
@@ -818,6 +825,7 @@ impl Chip {
 
     /// Where the driver's layout puts it; the chip may not know yet.
     const RECEIVE_RING: u64 = MODEL_BUS + 4096;
+    const RECEIVE_BUFFERS: usize = BLOCK_SIZE - 256 * BUFFER_SIZE;
 
     /// Entry number `back` before the next one to fill.
     const fn filled(&self, back: u64) -> u64 {
