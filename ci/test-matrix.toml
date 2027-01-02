@@ -138,7 +138,7 @@ min_tests = 1378
 name = "orin-pcie"
 crates = ["smallaios-kernel"]
 features = ["smallaios-kernel/orin-pcie", "smallaios-kernel/no-global-alloc"]
-# 824 observed 2027-01-01
+# 826 observed 2027-01-02
 min_tests = 810
 
 [[group]]
@@ -148,7 +148,7 @@ min_tests = 810
 name = "orin-pcie-keep"
 crates = ["smallaios-kernel"]
 features = ["smallaios-kernel/orin-pcie-keep", "smallaios-kernel/no-global-alloc"]
-# 836 observed 2027-01-01
+# 838 observed 2027-01-02
 min_tests = 822
 
 [[group]]
@@ -158,7 +158,7 @@ min_tests = 822
 name = "orin-net"
 crates = ["smallaios-kernel"]
 features = ["smallaios-kernel/orin-net", "smallaios-kernel/no-global-alloc"]
-# 841 observed 2027-01-01
+# 843 observed 2027-01-02
 min_tests = 825
 
 [[group]]

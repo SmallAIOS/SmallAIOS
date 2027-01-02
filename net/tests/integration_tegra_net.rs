@@ -218,6 +218,9 @@ impl Host for Calm {
     fn look(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    fn cannot_forbid(&mut self) {
+        unreachable!("taking the access away always works here");
+    }
 }
 
 /// What the image for the first reply does: the whole stack runs, and one

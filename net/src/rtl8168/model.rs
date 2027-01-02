@@ -213,7 +213,7 @@ impl Memory {
     /// What the driver asks for with [`Registers::to_memory`], and what a
     /// cache may do by itself: changed lines go to memory, then every line
     /// comes from there.
-    fn to_memory(&mut self, offset: usize, length: usize) {
+    fn write_back(&mut self, offset: usize, length: usize) {
         if self.cache == Cache::Coherent {
             return;
         }
@@ -771,7 +771,7 @@ impl Registers for Model {
     fn to_memory(&mut self, part: Shared) {
         let memory = &mut self.0.borrow_mut().memory;
         let offset = part.start().addr().get() - memory.start.addr().get();
-        memory.to_memory(offset, part.length());
+        memory.write_back(offset, part.length());
     }
 
     fn now(&mut self) -> u64 {
@@ -837,7 +837,7 @@ impl Chip {
 
     fn barrier(&mut self) {
         if self.memory.cache == Cache::Evicting {
-            self.memory.to_memory(0, BLOCK_SIZE);
+            self.memory.write_back(0, BLOCK_SIZE);
         }
         self.notice_what_came_back();
         let transmit = self.entry_as_cpu(MODEL_BUS, self.tx_next);
@@ -1518,13 +1518,13 @@ mod tests {
             assert_eq!(sees(&chip), cache == Cache::Coherent);
             chip.barrier();
             assert_eq!(sees(&chip), cache != Cache::Kept);
-            chip.memory.to_memory(64, 64);
+            chip.memory.write_back(64, 64);
             assert!(sees(&chip));
             chip.memory.write_word(at, 8);
             let as_cpu = chip.memory.read_word_as_cpu(at);
             assert_eq!(as_cpu == 8, cache == Cache::Coherent);
             // Not changed by the CPU, so not written over the chip's.
-            chip.memory.to_memory(64, 64);
+            chip.memory.write_back(64, 64);
             assert_eq!(chip.memory.read_word(at), 8);
             assert_eq!(chip.memory.read_word_as_cpu(at), 8);
         }
