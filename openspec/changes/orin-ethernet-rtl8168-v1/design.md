@@ -390,25 +390,120 @@ The old `net/src/rtl8169.rs`, its feature and its test file are removed in the s
 
 The reader takes (bus, device, function, offset) and refuses anything but the port (0:0.0) and the chip (1:0.0), any offset beyond 4 KiB, and any access before the mapping check passed. Capability lists are walked with a step limit and a visited set, because a list read from a device may loop.
 
-Writes in ways A and B are limited to the chip's command register, in two steps. First: memory access on, legacy interrupt off, **bus mastering off**. Then the driver stops and resets the chip and gives it its own rings (D5, steps 2 to 5). Only then: bus mastering on. So the chip can never write to memory through addresses the firmware gave it. The address registers are used as found; they are checked to lie inside the port's device memory window and not to overlap, and the kernel refuses to go on otherwise. Nothing else in configuration space is written: no address sizing (which writes all-ones to the address registers), no power-state change, no vital-product-data access.
+The write side is smaller still: `Space::grant` takes one of two values for one register, the chip's command register at offset `0x04`, and there is no other write. First `0x0402`: memory access on, legacy interrupt off, **bus mastering off**. Then the driver stops and resets the chip and gives it its own rings (D5). Only then `0x0406`: bus mastering on. Each write is read back. Visit 3 showed why the first write matters: after the handover the chip has bus mastering **on** (command `0x0007`). So the chip can never write to memory through addresses the firmware gave it. The register shares its word with the status register, whose bits are cleared by writing ones; we write zeros there, which changes nothing.
 
-### D5. The driver's start-up, from facts
+The address registers are used as found; they are checked to lie inside the port's device memory window and not to overlap, and the kernel refuses to go on otherwise. Nothing else in configuration space is written: no address sizing (which writes all-ones to the address registers), no power-state change, no link setting, no vital-product-data access. If the port or the chip has the energy saving of the PCIe link switched on, the driver does not start: Linux switches it off before some of the settings below, and we have no write for it.
 
-All register names and numbers below are from `r8169_main.c` (Linux v6.12) unless marked.
+### D5. The driver's start-up, and every write it makes
 
-1. **Identify.** Read the transmit configuration register, take bits 20 to 31 under the mask `0xfcf`, look the version up in a table. Unknown version: say so with the number, and stop. First table entry: XID `541` (RTL8168H), plus whatever visit 1 shows. The further register that Realtek's driver uses to tell newer variants apart (facts table) is read and printed, so the log names the variant even where the settings are the same.
-2. **Stop.** Mask all interrupts, acknowledge any pending, clear receiver and transmitter enable. Then set the reset bit in the command register (`0x37`, bit 4) and wait until the chip clears it. Linux allows 100 tries of 100 µs; our limit is 100 ms by the counter that always runs.
-3. **MAC address.** Read six bytes from the address registers at `0x00` to `0x05`. Reject all-zero, all-ones and multicast addresses. It is never written (D8).
-4. **Rings.** One receive ring and one transmit ring of 256 entries of 16 bytes, each ring starting on a 256-byte boundary; one buffer of 2,048 bytes per entry. The last entry carries the end mark (bit 30). Receive entries are handed to the chip (bit 31) with the buffer size in the low bits.
-5. **Program.** Unlock the configuration registers (`0x50` = `0xC0`); set the largest receive size (`0xDA`) to the buffer size and the largest transmit size (`0xEC`); write both ring addresses, high half first (`0x24`/`0x20`, `0xE8`/`0xE4`); set the C+ command register (`0xE0`) without checksum or VLAN handling (Linux sets no extra bit there for 64-bit addresses; see the facts table); set receive configuration (`0x44`) to accept frames for our address and broadcast, plus multicast for IPv6 neighbour discovery, never all frames; set transmit configuration (`0x40`); lock again (`0x50` = `0x00`).
-6. **Version settings.** Linux writes about thirty further values for this chip version (to the PCIe-side PHY, to extended registers and to "MAC OCP" registers) before it enables traffic. They are facts about the chip, and several look necessary (buffer thresholds, clearing a receive gate). They go into one table per version, each row with its source line and a word on what it is for where known. Rows that are power saving only (ASPM, EEE) are left out and the features stay off.
-7. **PHY.** Through the chip's PHY access register (`0xB8`: write address and data, wait for the ready bit with a limit; Linux allows 25 tries of 10 µs): read the ID; read and print the patch version word the PHY reports (D7); apply the plain PHY settings Linux lists for this version after its patch step (`r8169_phy_config.c`; each row with its source line, power-saving rows left out); start auto-negotiation advertising 10, 100 and 1000 Mb/s. No patch is loaded (D7).
-8. **Enable** receiver and transmitter (`0x37`, bits 3 and 2). Interrupts stay masked while polling (D9).
-9. **Link.** The PHY status byte (`0x6C`) gives link, speed and duplex. No link is not an error: the driver reports "down" and keeps polling it once a second.
+Names of sources: `main.c` is `r8169_main.c` and `phy_config.c` is `r8169_phy_config.c`, both of Linux v6.12; the rest as in `regs.rs`.
 
-Every wait in these steps has a limit in time, and a limit that is reached returns an error that names the step. Between steps that may take long (reset, PHY, negotiation, which can take three seconds) control returns to the caller, so start-up is a small state machine driven by the poll, not one long call.
+1. **Identify.** Read the transmit configuration register, take bits 20 to 31 under the mask `0xfcf`, look the version up in a table. Unknown version: say so with the number, and stop, with nothing written to the chip's own registers. The only entry is XID `541` (RTL8168H). The register that Realtek's driver uses to name the variant is read and printed.
+2. **Quiet.** Mask and acknowledge interrupts. Close the receive gate, wait until nothing is being sent and both queues are empty, then receiver and transmitter off. Take the queues from the chip's own controller, and let it set up its buffer list. These waits are 5 ms at most, and go on with a count in the log when they run out, as Linux does.
+3. **Reset**, and wait until the chip clears the bit; 100 ms at most, then the driver stops.
+4. **MAC address.** Read six bytes. Reject all-zero, all-ones and multicast addresses. It is never written (D8).
+5. **Rings** in our memory: one receive ring and one transmit ring of 256 entries of 16 bytes, one buffer of 2,048 bytes per entry.
+6. **PHY on the cable side.** Read its ID and the patch version word (D7), apply the plain settings, restart it (600 ms at most), say what we offer.
+7. **Settings of the chip**, with the configuration lock open.
+8. **Ring addresses**, high half first, and the lock closed. Start negotiation.
+9. **Bus mastering on**, by the board side, only when the driver asks for it here.
+10. **Enable** the receiver, and in the second image the transmitter; then filter and settings. Interrupts stay masked while polling (D9).
+11. **Link.** The PHY status byte (`0x6C`) gives link, speed and duplex. No link is not an error: the driver reports "down" and keeps polling it once a second.
 
-In way B the firmware's own driver has used the chip before us. We do not rely on anything it left: step 2 resets the chip.
+Every wait has a limit in time, and a limit that is reached returns an error that names the step, or for a setting its source line. Start-up is a state machine of 37 steps driven by the poll, not one long call. Nothing the firmware's own driver left is relied on.
+
+#### The write table
+
+**For the owner's approval. Not approved yet.** These are all writes that reach the chip, in the order in which they are made. The code cannot make another one: the lists are closed types (D8), and the tests compare what the driver sends with them.
+
+- Registers named "MAC OCP", "extended", "PCIe PHY" and "PHY" are behind windows in the chip: `0xb0`, `0x70` with `0x74`, `0x80`, and `0xb8`. Each access is a write of a request to the window, also when the register is only read.
+- "clear, then set" keeps all other bits as they are.
+- "Gone after" says what undoes the write. **None is meant to last, and we know of none that does.** "reset": a reset of the chip is enough, as far as the sources show; Linux does one at every start. "power": we only rely on removing the power, and a warm restart may leave such a value in place. The evidence that none is kept without power: Linux v6.12 writes each of these registers at every start of this chip. The index value `0x801e` is the exception; Realtek's driver writes that one at every start.
+
+| # | Register | Value | Why | Source | Gone after |
+|---|----------|-------|-----|--------|------------|
+| 1 | **PCI** `0x04` | `0x0402`, twice | the chip answers register accesses, no legacy interrupt, **bus mastering off**: it cannot touch memory. It is on when we get the chip | PCI standard | power |
+| 2 | chip `0x3c` | `0` | no interrupts | main.c:186 | reset |
+| 3 | chip `0x3e` | the bits just read; also while running | acknowledge events | main.c:187 | reset |
+| 4 | chip `0xf0` | set `0x80000` | nothing from the cable gets in | main.c:2709 | power |
+| 5 | chip `0x37` | `0x00`; also when the driver stops | receiver and transmitter off | main.c:184 | reset |
+| 6 | chip `0xd3` | clear `0x80` | the chip's own controller gives the queues to us | main.c:5267 | power |
+| 7 | MAC OCP `0xe8de` | clear `0x4000` | the chip sets up its buffer list | main.c:5269 | power |
+| 8 | MAC OCP `0xe8de` | set `0x8000` | the chip sets up its buffer list | main.c:5272 | power |
+| 9 | chip `0x37` | `0x10` | reset; ends by itself | main.c:380 | reset |
+| 10 | PHY `0xa436` | `0x801e` | index register: choose the word with the patch version, which is then only read | r8168_n.c:11380 | power |
+| 11 | PHY `0xa436` | `0x808a` | index register: choose the next row's word | phy_config.c | power |
+| 12 | PHY word `0x808a` | clear `0x3f`, then set `0xa` | channel estimation | phy_config.c:805 | power |
+| 13 | PHY `0xa436` | `0x0811` | index register: choose the next row's word | phy_config.c | power |
+| 14 | PHY word `0x0811` | set `0x800` | self-tuning of resistors and amplifier | phy_config.c:808 | power |
+| 15 | PHY `0xa42c` | set `0x2` | the same | phy_config.c:809 | power |
+| 16 | PHY `0xa442` | set `0x800` | 10 Mb/s works | phy_config.c:730 | power |
+| 17 | PHY `0xbcde` | `0x1111` times (level read from `0xbcdc`, less 3) | transmit filter, from a level the PHY gives | phy_config.c:817 | power |
+| 18 | PHY `0xa442` | clear `0x80` | a PHY power saving mode off | phy_config.c:827 | power |
+| 19 | PHY `0xa430` | clear `0x5` | no dozing without a cable, no stopped clock at 10 Mb/s | phy_config.c:830, phy_config.c:725 | power |
+| 20 | PHY `0xa400` | `0x9200` | restart the PHY with these settings. A standard register | main.c:2452 | power |
+| 21 | PHY `0xa5d0` | `0` | offer no Energy-Efficient Ethernet | phy/realtek.c:738 | power |
+| 22 | PHY `0xa408` | `0x01e1` | offer 10 and 100 Mb/s. A standard register | mii.h | power |
+| 23 | PHY `0xa412` | `0x0200` | offer 1000 Mb/s. A standard register | mii.h | power |
+| 24 | chip `0x50` | `0xc0` | open the lock of the configuration registers, in the chip's working registers only | main.c:391 | reset |
+| 25 | chip `0xe0` | what it holds, and `0x2003` | no checksum or VLAN help | main.c:460 | reset |
+| 26 | chip `0xec` | `0x27` | largest frame to send | main.c:3902 | reset |
+| 27 | PCIe PHY `0x1e` | clear `0x800`, then set `0x1` | tuning of the PCIe side; Linux does not say what each is for | main.c:3396 | power |
+| 28 | PCIe PHY `0x1d` | set `0x800` | tuning of the PCIe side; Linux does not say what each is for | main.c:3397 | power |
+| 29 | PCIe PHY `0x05` | `0x2089` | tuning of the PCIe side; Linux does not say what each is for | main.c:3398 | power |
+| 30 | PCIe PHY `0x06` | `0x5881` | tuning of the PCIe side; Linux does not say what each is for | main.c:3399 | power |
+| 31 | PCIe PHY `0x04` | `0x854a` | tuning of the PCIe side; Linux does not say what each is for | main.c:3400 | power |
+| 32 | PCIe PHY `0x01` | `0x68b` | tuning of the PCIe side; Linux does not say what each is for | main.c:3401 | power |
+| 33 | extended `0xc8` | `0x80002` | sizes of the receive queue | main.c:3026 | power |
+| 34 | extended `0xe8` | `0x100006` | sizes of the transmit queue | main.c:3027 | power |
+| 35 | extended `0xcc` | `0x38` (low byte) | queue level at which a pause ends | main.c:3034 | power |
+| 36 | extended `0xd0` | `0x48` (low byte) | queue level at which a pause begins | main.c:3035 | power |
+| 37 | extended `0xdc` | clear `0x1` | restart of the packet filter, first half | main.c:1471 | power |
+| 38 | extended `0xdc` | set `0x1` | restart of the packet filter, second half | main.c:1472 | power |
+| 39 | extended `0xdc` | set `0x1c` | Linux does not say | main.c:3414 | power |
+| 40 | extended `0x5f0` | `0x4f87` (low 2 bytes) | Linux does not say | main.c:3416 | power |
+| 41 | chip `0xf0` | clear `0x80000` | the receive gate opens; the receiver is still off | main.c:3418, main.c:2704 | power |
+| 42 | extended `0xc0` | `0x0` (low 2 bytes) | Linux does not say | main.c:3420 | power |
+| 43 | extended `0xb8` | `0x0` (low 2 bytes) | Linux does not say | main.c:3421 | power |
+| 44 | chip `0xd0` | clear `0xc0` | PHY power-down and 10 Mb/s transmitter saving off | main.c:3425, main.c:3428 | power |
+| 45 | extended `0x1b0` | clear `0x1000` | Linux does not say | main.c:3430 | power |
+| 46 | MAC OCP `0xd412` | low 12 bits: 16,000,000 / (count read from PHY `0xc426`) | the chip's millisecond; not written if the count is 0 | main.c:3434 | power |
+| 47 | MAC OCP `0xe056` | clear `0xf0`, then set `0x70` | Linux does not say | main.c:3443 | power |
+| 48 | MAC OCP `0xe052` | clear `0x6000`, then set `0x8008` | Linux does not say | main.c:3444 | power |
+| 49 | MAC OCP `0xe0d6` | clear `0x1ff`, then set `0x17f` | Linux does not say | main.c:3445 | power |
+| 50 | MAC OCP `0xd420` | clear `0xfff`, then set `0x47f` | Linux does not say | main.c:3446 | power |
+| 51 | MAC OCP `0xe63e` | `0x1` | a pulse: on | main.c:3448 | power |
+| 52 | MAC OCP `0xe63e` | `0x0` | and off | main.c:3449 | power |
+| 53 | MAC OCP `0xc094` | `0x0` | Linux does not say | main.c:3450 | power |
+| 54 | MAC OCP `0xc09e` | `0x0` | Linux does not say | main.c:3451 | power |
+| 55 | chip `0xda` | `0x0800` | largest frame to accept: 2048, the size of a buffer | main.c:216 | reset |
+| 56 | chip `0x24`, `0x20` | address of our transmit ring | the chip reads entries here | main.c:178 | reset |
+| 57 | chip `0xe8`, `0xe4` | address of our receive ring | the chip reads entries here | main.c:228 | reset |
+| 58 | chip `0x50` | `0x00` | close the lock | main.c:391 | reset |
+| 59 | PHY `0xa400` | `0x1200` | negotiate. A standard register | mii.h | power |
+| 60 | **PCI** `0x04` | `0x0406` | **bus mastering on.** From here the chip can use memory | PCI standard | power |
+| 61 | chip `0x37` | `0x08` in the first image, `0x0c` in the second | receiver on; the second also turns the transmitter on | main.c:380 | reset |
+| 62 | chip `0x08`, `0x0c` | all ones | let multicast groups through | main.c:2789 | reset |
+| 63 | chip `0x40` | `0x03000780` | transmit settings | main.c:2739 | reset |
+| 64 | chip `0x44` | `0x0000cf0e` | receive settings; our address, multicast, broadcast | main.c:2497, main.c:398 | reset |
+| 65 | chip `0x38` | `0x40` | look at the transmit ring. Second image only, per frame sent | main.c:387 | reset |
+| 66 | **PCI** `0x04` | `0x0402` | bus mastering off again, whenever the driver stops for any reason | PCI standard | power |
+
+Besides these, three things in the board's **memory** are written, and none is a register: the ACPI entry of way B (D2), in UEFI's memory before the handover; the block with rings and buffers (D6); and a pattern before and behind it. All are gone without power.
+
+Nothing is written to the port, to its control block, to the SMMU, or to the power controller beyond its two read-only questions.
+
+**Rows of Linux's that we leave out:**
+
+| What | Source | Why |
+|------|--------|-----|
+| the PHY patch | phy_config.c:802 | no vendor code (D7) |
+| receiver calibration, PHY `0xbcf6` | phy_config.c:813, main.c:2412 | its value is fetched by *writing* to MAC OCP `0xdd02`, which looks like a door to the chip's fuses. The first thing to try if the link is poor, and the owner's decision |
+| Energy-Efficient Ethernet: PHY `0xa432`, chip `0x1b`, extended `0x1b0` bits 0 and 1, MAC OCP `0xe048` | phy_config.c:833, main.c:3423, main.c:2099 | power saving |
+| energy saving of the PCIe link: `0x70f` in configuration space, MAC OCP `0xc0ac`, `0xe092`, `0xe094` | main.c:3410, main.c:2918, main.c:2957 | power saving; the first is configuration space |
+| chip `0xf2` bit 6 | main.c:3426 | a sleep state for when the computer is off |
+| chip `0x53`, `0x54`, `0x56` | main.c:2957, main.c:3432 | the chip loads them from its storage at power-on; not written at all |
+| chip `0xe2` | main.c:3909 | groups interrupts; we use none |
 
 ### D6. DMA memory
 
@@ -416,6 +511,7 @@ In way B the firmware's own driver has used the chip before us. We do not rely o
 - **Addresses:** the kernel runs on UEFI's tables, which map memory at its physical address; the port has no `dma-ranges`; so with the SMMU letting traffic through, the address the chip must be given equals the physical address. The driver does not compute it: the board layer hands it "CPU pointer, bus address, length" triples, so a later SMMU mapping changes one place. The board's memory reaches above 4 GiB, so 64-bit addressing is switched on.
 - **Cache:** the device tree marks the port `dma-coherent`, so no cache flushing is planned. This is checked rather than believed: a board test sends and receives known patterns and compares them (visit 4). If it fails, `cache.rs` already has the two operations needed.
 - **Ordering:** descriptor words are read and written with volatile accesses, in the order "address, then length and flags, then ownership last", with a memory barrier before the transmit-poll register is written and after ownership is read.
+- **What keeps the chip inside the block:** only the driver. All addresses it is given point into this block, and the largest frame it may store is the size of one buffer. Nothing in hardware enforces it (D12). On each side of the block lie 64 KiB with a pattern that is checked once a second.
 - **Copies:** receive copies each frame out of its DMA buffer into a buffer of the interface layer before any parsing, and hands the DMA buffer back at once. So the parsers never look at memory the chip can still change. Transmit copies in. No zero-copy in this change.
 
 ### D7. No firmware patch, in either form
@@ -455,9 +551,11 @@ The register interface the driver is given is not "write any offset". It is a se
 - any access to the eFuse register (`0xDC`), the flash register (`0x30`) or the vital-product-data capability;
 - writing the PHY's ID or its one-time-programmable pages.
 
-A test goes through every operation the interface offers and checks the offset and value sets against this list; the model on the PC also panics if such a write ever arrives, so every driver test checks it again. In configuration space the same holds through D4.
+The values of D5's settings are of a type that can only be made from a row of the table in `settings.rs`, and each register behind a window is named by a closed list.
 
-What is not covered: a chip fault, or a register whose side effect is not public. The version settings of D5 step 6 write registers whose purpose Linux's source does not always state; each row is taken only if Linux writes it for this version at every start, which is the evidence that it is not a one-time programming step. The chip's reset bit and a power cycle undo everything this driver sets.
+A test goes through every operation the interface offers and checks the offset and value sets against this list, and against the addresses behind each window; the model on the PC also panics if such a write ever arrives, so every driver test checks it again. In configuration space the same holds through D4.
+
+What is not covered: a chip fault, or a register whose side effect is not public. The settings of D5 write registers whose purpose Linux's source does not always state; each row is taken only if Linux writes it for this version at every start, which is the evidence that it is not a one-time programming step. Removing the power undoes everything this driver sets; the chip's reset alone may not (last column of the write table).
 
 ### D9. Polling now, interrupts later
 
@@ -529,6 +627,22 @@ A device that masters the bus can write wherever its addresses point. Today noth
 - `tegra-smmu-isolation-v1` lists the PCIe stream IDs as `0x10` to `0x17`. The device tree says `0x09` for this port and `0x13` for the NVMe port. A task corrects that text.
 - Under `smallaios-guest-containment-v1` the layer below SmallAIOS owns the second translation stage, and the DMA block of D6 is the only memory it has to open to this chip. That is why D6 keeps it in one block with its addresses handed in.
 
+**How the chip's access to memory is confined, stated plainly: it is not, by any hardware.** Once bus mastering is on, a fault in the chip, or a wrong address from us, could overwrite any memory. What stands against it:
+
+1. Bus mastering is off from our first write until the chip was reset and has our addresses.
+2. All addresses come from one block that is checked page by page to have the same address for the CPU and on the bus; the code that makes them cannot name another.
+3. Bus mastering goes off when the driver stops for any reason.
+4. What is left is noticing. It does not prevent anything.
+
+| If | What happens | What is seen |
+|----|--------------|--------------|
+| the SMMU **blocks** the chip | no frame arrives and nothing is written anywhere. The chip, the bus, or neither may report it | "the chip reports a failed memory access" or "the bus reports that an access of the chip was refused": the driver stops and bus mastering goes off. If nobody reports it: link up, and the counter of received frames stays 0. Both mean: stop, and pull the SMMU work forward |
+| the SMMU **translates** with something left from UEFI | the chip's writes may land elsewhere | as in the next two rows, or as above |
+| the chip writes **just beside** its block | the pattern changes | within a second "MEMORY BESIDE THE CHIP'S BLOCK CHANGED. Switch the board off"; the driver stops and bus mastering goes off |
+| the chip writes **far away** | may go unseen. UEFI's old memory is compared for five minutes; the kernel's own memory is not | possibly a crash or wrong results. The reason why this image is for attended tests, and why every session ends by switching the board off |
+
+What is at stake in the worst case is the content of memory, which is gone with the power. The chip cannot reach the board's storage by itself; but a kernel with overwritten memory is not predictable. After the handover this image has no code that writes to any storage.
+
 ### D13. Testing without the board, and what each test proves
 
 | Test | Proves | Does not prove |
@@ -540,6 +654,7 @@ A device that masters the bus can write wherever its addresses point. Today noth
 | **QEMU: way B.** The entry installed for real in QEMU's UEFI; also refused, already there, a failed first `ExitBootServices`, a chip left running, and old memory changed on purpose | That the entry is at the handover and is valid, that every failure leaves an ordinary probe, and that the watch finds a changed page | That NVIDIA's firmware then leaves the port on: QEMU's has no such code. That the watch finds a device's write: the test changes the page with the CPU |
 | **QEMU: ECAM reader** against the `virt` machine's own host bridge with any PCI device attached | The reader, capability walk and limits on a second, independent implementation of configuration space | Anything about the Tegra port |
 | **QEMU: the stack end to end** through `rtl8139` in C+ mode, driven by a small test-only front end that shares the ring code (same descriptor format; ring address and command registers at the same offsets; transmit-poll at `0xD9` instead of `0x38`) | Ring handling, 64-bit addresses, barriers and DMA against QEMU's implementation; ARP, ping, TCP and HTTP from a real client (the test runner) in CI | The 8168's start-up, its PHY, its version settings. It is a relative, not the chip. The front end is test-only and is never built into a board image |
+| **QEMU: the network image** (`orin-net`), with an `rtl8139` behind the port, and with the port off, asleep, dead, empty or on another machine | That probe, command register, chip registers, marked reads, heartbeat and poll work together; that the chip is kept off memory first; that an unknown chip is refused; that without a usable port one line says why and nothing is written | The start-up itself: QEMU has no chip of our version, so the driver stops after reading the version |
 | **The board** | Everything else | — |
 
 `e1000e`, `igb` and `virtio-net` would test the stack but none of the driver; `rtl8139` C+ tests the stack and the shared ring code, which is why it is chosen. If the front end turns out to cost more than a day or two, a `virtio-net` driver is the fallback for the end-to-end test, and the table above is corrected.
@@ -647,7 +762,10 @@ What we wanted out of it: the variant (`chipset` in release 8.053.00: 28 is Real
 - [The chip is not the variant we plan for] → the version table is keyed by what the chip says; an unknown version stops with its number; visit 1 tells us before any driver code is written for the wrong one. For a variant Linux v6.12 does not know, the settings have no clean source yet (D7).
 - [The link stays at 100 Mb/s without the patch] → measured in visit 4; owner decision (D7).
 - [The SMMU blocks the chip's stream] → still open, visit 2 could not read its register (D12); if it does, stop and pull the SMMU work forward.
-- [The chip writes outside its buffers] → not preventable here. One fixed block, correct sizes checked at build time, and a canary pattern around the block that the soak test checks.
+- [The chip writes outside its buffers] → not preventable here. One fixed block, correct sizes checked at build time, and a pattern around the block that is checked once a second (D12).
+- [A setting does harm on this board] → each is written by Linux at every start of this chip version; the PCIe side's six rows matter most, because they tune the link that we reach the chip through. The worst case seen from here is a chip that stops answering until the power is removed: reads give all ones, the driver says so and stops.
+- [Settings survive a warm restart, and Linux or UEFI then behaves differently] → every session ends with the power removed, not with a restart.
+- [Energy saving of the PCIe link is on after the handover] → the driver does not start, and says so; then a write for it has to be proposed to the owner.
 - [Frames from the cable crash a parser] → fuzzing before the cable is used; copy-out before parsing; fixed-size tables.
 - [Polling starves during a long operator] → drops are counted and shown; the measured numbers decide about D9's later steps.
 - [TCP is more work than it looks] → it is the largest software item in the plan and is cut down on purpose (D10). M1 does not need it.
@@ -676,6 +794,9 @@ Decisions for the owner. Work can start on stage 0 and stage 1 without them; eac
 9. **Is a result taken after a warm restart from Linux, where Realtek's patch may still be in the chip, acceptable for everyday bench use?** *Recommendation: yes for convenience, as long as every published number comes from a cold boot and says so.*
 10. **May the first Linux visit include Realtek's driver's own status file and its plain register list?** Corrected 2027-01-01: `ethtool -d`, which stood here, is **not** only reading. Realtek's driver writes index registers and the PHY's page register for it. It is out, and so are the other commands that write (see "Linux visit"). What is left: `debug/driver_var`, which prints the driver's variables and touches no register, and `debug/registers`, which reads the chip's first 256 bytes one by one and writes nothing. **Answered 2027-01-01: yes. The owner ran both, as blocks 2b and 2c.** *Recommendation was: yes to both; the first is the only way under Linux to get the variant and the patch state.*
 11. **The board was 4.2 °C warmer with the entry than without, and 3 °C was our limit for going on without talking about it. What now?** **Answered 2027-01-01: the owner accepts the extra heat for attended bench tests and agrees to go on with way B.** The choices were (a) repeat the two boots in the other order, equally long, with a room thermometer and a power meter, and decide then; (b) accept the warmth for bench use, without knowing its cause; (c) drop way B and go to way C now. The recommendation had been (a); the owner chose (b). The condition itself stays missed. Not covered by the answer: a board that runs unattended, and any image given to others. The cause is still open; (a) remains the way to find it.
+
+12. **May the kernel make the writes of "The write table" (D5) in attended bench tests?** Open. Until the owner says yes, the image is a candidate and does not go on the board. What is asked: two values for one register of the chip's configuration space; about sixty writes to the chip's own registers, each also made by Linux at every start; and, in between, permission for the chip to use memory with nothing in hardware that confines it (D12). Nothing in the list is kept without power, as far as any source shows. Of 17 settings Linux does not say what they do; six of them tune the PCIe side. *Recommendation: yes, in two steps, each with its own yes: first the image that only listens, then, if that boot was clean, the one that answers one ping. An independent review of the code and the table comes before both.*
+13. **Is it right to leave out the receiver calibration (`0xbcf6`) at first?** Linux writes it for this chip. To get its value we would have to write to a register that looks like a door to the chip's fuses; Linux does just that at every start, so it most likely only selects what is read. *Recommendation: leave it out. Ask again only if the link is poor.*
 
 ## Sources
 

@@ -36,7 +36,7 @@ The answers above cannot rule out a port held in reset. The first read of each b
 
 #### Scenario: Read answers
 - **WHEN** the first read of a block returns with no fault and nothing pending
-- **THEN** the value is used and later reads of that block are made normally
+- **THEN** the value is used and later reads of that block may be made normally
 
 ### Requirement: Addresses checked and announced before use
 Before its first access to each block of a port (control, configuration space, device memory window), the kernel SHALL confirm that the block is mapped at its own address as device memory, and SHALL print a line naming the access before making it.
@@ -93,6 +93,25 @@ With a port that the firmware left configured, the kernel SHALL write nothing to
 #### Scenario: Driver not started
 - **WHEN** identification fails
 - **THEN** no configuration-space write is made at all
+
+#### Scenario: Driver stops
+- **WHEN** the driver stops for any reason after it was started
+- **THEN** the kernel switches bus mastering off again
+
+#### Scenario: Link may go to sleep by itself
+- **WHEN** the energy saving of the PCIe link is switched on in the port or the device
+- **THEN** the driver is not started, and the kernel says why
+
+### Requirement: A device that nothing confines is watched
+As long as no hardware limits which memory the device can reach, the kernel SHALL give it addresses of one block of memory only, SHALL keep a known pattern directly before and behind this block and check it whenever it is called and a second has passed since the last check, for as long as the device may use memory, and SHALL print at every start that only the driver keeps the device inside.
+
+#### Scenario: Memory beside the block changes
+- **WHEN** the pattern before or behind the block has changed
+- **THEN** the driver stops, bus mastering is switched off, and the kernel prints that the board must be switched off
+
+#### Scenario: Memory access refused
+- **WHEN** the device or its configuration space reports that an access to memory was refused
+- **THEN** the driver stops, bus mastering is switched off, and the kernel prints which of the two reported it
 
 ### Requirement: Only listed requests to the power controller
 For a PCIe port the kernel SHALL send the power controller only requests on a fixed list. In builds that use a port as the firmware left it, the list SHALL hold read-only questions about that port's clock and power domain and nothing else.
