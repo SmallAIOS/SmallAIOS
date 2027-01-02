@@ -8,6 +8,7 @@ See `proposal.md` for why. This section holds the facts the plan rests on. Each 
 - **board** — read on the project's board under its own Linux on 2026-12-31;
 - **visit 2** — printed by the probe on that board on 2027-01-01 (log outside the repository, SHA-256 `b987e5444b88…0112fb`); all answers are under "What visit 2 showed" in D1;
 - **visit 3** — printed by the two images of way B on that board on 2027-01-01 (logs outside the repository, SHA-256 `db2002c80f0f…899d14` and `4edceb494373…51aa74`); see "What visit 3 showed" in D2;
+- **visit 1** — read on that board under its own Linux on 2027-01-01, after visits 2 and 3, with the commands of "Linux visit" (output outside the repository, SHA-256 `986e67686ce0…f16c33`); see "What the Linux visit showed" in D1;
 - **code** — read in this repository at `ed9249c`;
 - **assumed** — not yet confirmed; the visit or probe that settles it is named.
 
@@ -21,8 +22,8 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | The device hangs under `140a0000.pcie`, PCI domain 8. The NVMe drive is on another root port, domain 4 | board |
 | The Realtek chip is on the Orin NX module, not on the carrier. NVIDIA staff: "the PHY is built-in inside the module and it is a PCIe based card from Realtek", "that one is on PCIe controller #8", and "There is only PCIe/USB interface you can use for ethernet card on Orin NX/Nano" (so no MAC of the SoC reaches the module's connector) | source: NVIDIA forum (read) |
 | The carrier supplies only the transformer and the socket | assumed: design guide DG-10931 and the J401 schematic were found by search but did not load. Task 1.4 reads them |
-| Controller 8 in the device tree: `pcie@140a0000`, two lanes (`p2u_gbe_2`, `p2u_gbe_3`), commented "C8 - Ethernet" | source: Linux v6.12 `tegra234-p3768-0000+p3767.dtsi`. That file is for NVIDIA's own carrier; that the J401 carrier matches it is assumed (visit 1 lists the node). Visit 2: the device tree the firmware hands over has the port, enabled, with the addresses, clock, power domain and window of this table |
-| The same node names two supplies for the port: a 1.8 V control supply (`vdd_1v8_ao`), and a 3.3 V supply `vdd_3v3_pcie` that is a regulator switched by a pin (always-on GPIO AA.05, active high) | source: same file. Whether this board switches the chip's supply the same way, and what state the firmware leaves the pin in, is not known (visit 1 reads the regulator and the pin) |
+| Controller 8 in the device tree: `pcie@140a0000`, two lanes (`p2u_gbe_2`, `p2u_gbe_3`), commented "C8 - Ethernet" | source: Linux v6.12 `tegra234-p3768-0000+p3767.dtsi`. That file is for NVIDIA's own carrier; visit 1: on this board the node is switched on, and marked `dma-coherent`. Visit 2: the device tree the firmware hands over has the port, enabled, with the addresses, clock, power domain and window of this table |
+| The same node names two supplies for the port: a 1.8 V control supply (`vdd_1v8_ao`), and a 3.3 V supply `vdd_3v3_pcie` that is a regulator switched by a pin (always-on GPIO AA.05, active high) | source: same file. Visit 1: the same on this board. The regulator `VDD_3V3_PCIE` is on, and its pin AA.05 is an output at high. What state the firmware leaves the pin in is not known; the chip answered after the handover in visit 3, so it had power |
 | Its register blocks: control ("appl") at `0x140a0000` (128 KiB); configuration window at `0x2a000000`; address translation at `0x2a040000`; port registers ("dbi") at `0x2a080000`; ECAM at `0x35_3000_0000` (256 MiB) | source: `tegra234.dtsi` |
 | Device memory window: PCI addresses from `0x4000_0000` appear to the CPU at `0x35_2800_0000` (128 MiB, not prefetchable) | source: `tegra234.dtsi` |
 | Clock `PEX2_C8_CORE` = 172; resets `PEX2_CORE_8` = 25 and `PEX2_CORE_8_APB` = 26; power domain `PCIEX4CA` = 13; BPMP controller number 8; interrupts SPI 356 (port, also carries the legacy pin) and SPI 357 (MSI) | source: `tegra234.dtsi` and the three `dt-bindings` headers |
@@ -31,13 +32,13 @@ Reading rule (clean-room): Linux's `r8169`, Realtek's GPL `r8168`, EDK2, device 
 | Revision 15 with ID `10ec:8168` is a chip of the RTL8168H / RTL8111H family | assumed: user reports only, among them another hobby kernel on an Orin Nano ("10ec:8168 rev 15, RTL8168H/8111H"). No source read ties the revision to the family. **Visit 2 settles it:** the transmit configuration register reads `0x57100f80`, which is XID `541`, and Linux calls that RTL8168H |
 | Within that family Linux v6.12 knows two XIDs, `541` (RTL8168H) and `6c0` (which Realtek calls RTL8168M), and treats both as its version 46. XID `540` is in the table but switched off; such a chip is refused as unknown | source: `r8169_main.c` |
 | Realtek's driver tells five variants apart: methods 29 and 30 by the version bits, methods 35 and 36 by a further register (MAC OCP `0xD006`) on what would otherwise be method 30, and method 37 for the RTL8168M | source: `r8168_n.c` (a mirror of Realtek's release). Release 8.053.00, which NVIDIA ships with L4T 36.4.4, decides the same way |
-| Which variant is on the board | XID `541`: visit 2. Which of Realtek's methods 30, 35 and 36 it is, is not known: that takes the further register, which the probe does not read (it would need a write first). Visit 1 tells |
+| Which variant is on the board | **XID `541`, Realtek's method 30.** XID: visit 2. Method: visit 1. The driver reports `chipset` 29, which is a position in its table of chips, counted from 0. Position 29 is method 30 (`rtl_chip_info`, `n4.c:355`; position n holds method n + 1 all the way). `HwIcVerUnknown` is 0, so the driver did not guess. This is the chip Linux v6.12 calls version 46 |
 | For version 46 Linux asks for the file `rtl_nic/rtl8168h-2.fw`. It holds writes to the PHY. If the file is missing Linux carries on | source: `r8169_main.c`, `r8169_firmware.c` |
 | Realtek's own driver, which the board uses, names files `rtl8168h-1.fw` to `rtl8168h-4.fw` for methods 29, 30, 35 and 36, but only uses files when built with a special option. Built the usual way it carries the PHY patch inside its source as tables of register writes, one routine per variant (none for method 36), and writes them at start-up unless the PHY already reports the patch's version number | source: `r8168_n.c` |
-| So under the board's Linux the chip most likely runs with a patch, loaded without any file and without a kernel message | assumed, from the row above. Visit 1 reads the driver's own status (`hw_ram_code_ver`, `sw_ram_code_ver`) |
+| So under the board's Linux the chip most likely runs with a patch, loaded without any file and without a kernel message | visit 1: confirmed that the code is in the PHY. Both version words are `0x83`. Who put it there cannot be told from this (D7) |
 | The patch lives in the PHY until the PHY loses power; a warm restart from Linux, or the firmware's own Realtek driver, may leave one in place | assumed: inferred from the driver's "already has this version" test. No source states how long it lasts |
 | After the patch file, Linux writes about ten further PHY settings for this version that are plain register facts (tuning parameters, two calibration values read from the chip and written back, power-saving modes off) | source: `r8169_phy_config.c` |
-| Without the file, reports differ: one board links at 1000 Mb/s, another only at 100 Mb/s | source: two user reports; weak evidence. Settled on our board |
+| Without the patch, reports differ: one board links at 1000 Mb/s, another only at 100 Mb/s | source: two user reports; weak evidence. Settled on our board |
 | The chip can take 64-bit memory addresses: Linux allows them from version 18 on, and writes both halves of each ring address. v6.12 defines a "dual address" bit in the C+ command register but never sets it | source: `r8169_main.c`. That no further switch is needed is assumed until the pattern test of visit 4 |
 | Descriptors are 16 bytes; a ring's start address must be a multiple of 256; the last entry carries an end mark | source: `r8169_main.c` |
 | The address registers at `0x00` hold the address after a reset | assumed. For this version Linux first reads the copy in the extended registers and falls back to `0x00` only if that is unusable (`r8169_main.c`, `rtl_init_mac_address`). Our driver reads `0x00` only and stops if it is unusable. Visit 4 |
@@ -181,6 +182,49 @@ The PHY patch word and Realtek's name for the variant are not among the probe's 
 
 *Alternative:* skip the probe and write the bring-up code straight away. Rejected: it is the large branch, and the probe may show a cheaper one.
 
+#### What the Linux visit showed
+
+Visit 1, on 2027-01-01, after visits 2 and 3. Every command gave an answer, except one that looked for a quick-boot setting and printed nothing: no setting with such a name was found. That does not prove there is none.
+
+| Question | Answer |
+|----------|--------|
+| Driver | Realtek's `r8168`, release 8.053.00-NAPI. Linux's own `r8169` was not in use |
+| Variant | position 29 of its table, which is its method 30; name "RTL8168H/8111H"; not a guess |
+| PHY patch | version `0x83` in the PHY and in the driver; who wrote it is not known (D7) |
+| Further marks | `RequireAdcBiasPatch` 1, `RequireAdjustUpsTxLinkPulseTiming` 1 (D7); ASPM and EEE switched on in the driver; eFuse kind 3 |
+| Interrupt | MSI-X, one vector |
+| Clock 172 | on, 62,500,000 Hz |
+| Power domain 13 (`pciex4ca`) | on |
+| 3.3 V supply | on; its pin AA.05 is an output at high. The wake pin L.02 is an input at high |
+| SMMU | the port has its own group, of the kind that **translates**. The ring addresses in the chip were translated ones, just below 4 GiB. The unit at `0x8000000` is an SMMUv2 with 128 stream entries and 128 translation contexts |
+| Coherence | the port's node carries `dma-coherent` |
+| Window | `0x35_2800_0000` appears on the bus as `0x4000_0000`, as in our table. The chip's two regions are at the addresses UEFI gave them in visits 2 and 3 |
+| MAC blocks of the SoC | all five `disabled` |
+| Link | up at 1000 Mb/s full duplex, about 7 s after the driver was loaded |
+
+**What this means for the SMMU.** Under Linux the chip's traffic is translated, and the SMMU is known to work for it. After UEFI it is not known what the SMMU does with it (D12). Linux's state says nothing about that.
+
+#### The chip's registers under Linux, beside what we write
+
+Read while the link was up. Our values are those of D5.
+
+| Register | Under Linux | Ours | Why they differ |
+|----------|-------------|------|-----------------|
+| `0x40` transmit settings | `0x57100f80` | `0x03000780` | they do not: the rest is the chip's version and bit 11, "nothing waiting to be sent" |
+| `0x44` receive settings | `0x0002cf4e` | `0x0000cf0e` | same settings and same filter (our address, multicast, broadcast). Bit 6 says which kind of EEPROM is fitted; the driver never sets it. Bit 17 is not named in either driver. Realtek's driver keeps it as found; we write 0, as Linux's own driver does |
+| `0x50` lock | `0x10` | `0x00` written | locked. Bit 4 is the chip's own |
+| `0x53`, `0x56` stored settings | `0x1c`, `0x02` | not written | both say that the energy saving of the PCIe link was off at that moment. Realtek's driver switches it with the load |
+| `0x6c` PHY status | `0xf3` | read only | link up, 1000 Mb/s, full duplex. Bits 5 and 6: pause frames agreed in both directions. We offer no pause frames |
+| `0xd0` | `0xe1` | bits 6 and 7 off | both are energy saving (PHY power-down, 10 Mb/s transmitter). Linux's own driver switches them off for this chip, Realtek's leaves them on. We follow Linux |
+| `0xd3` | `0x32` | bit 7 off | queues empty, buffer list ready, "out of band" mode off: where our start-up wants to get |
+| `0xda` largest frame | `0x05f2` (1522) | `0x0800` (2048) | our buffers are 2048 bytes; longer frames than 1522 are dropped by the driver |
+| `0xe0` C+ | `0x2061` | `0x2001` expected | bits 5 and 6 are checksum and VLAN help, which we do not use |
+| `0xe2` interrupt timing | `0x5f51` | not written | groups interrupts. We use none |
+| `0xe4`, `0xe8`, `0x20`, `0x24` rings | translated addresses | our block's | see D6 |
+| `0xec` largest sent frame | `0x3f` | `0x27` | unit 128 bytes: 8064 against 4992. Linux's own driver writes `0x27` for this chip. Both are above our 1518 |
+
+Our choices rest on Linux v6.12 alone. This table only shows that the chip on the board takes the same values in the places where both drivers agree.
+
 ### D2. Three ways to a live port; the probe picks
 
 | | Way | Size | Depends on |
@@ -253,7 +297,7 @@ So the image looks. Right after the handover it takes a sum of every page UEFI d
 
 **What visit 3 showed (2027-01-01, attended, images built from `6a68882`).** Boot 1 was the comparison image `e9a01a7e…`, boot 2 the keep image `0508d243…`. Judged from the two serial logs, against the conditions written down before the visit.
 
-**Way B missed one condition of the visit's sheet, the temperature: 4.2 °C more at heartbeat 300, where 3 °C was the limit for going on without talking about it. The owner then accepted this on 2027-01-01, for attended bench tests, and agreed to keep using way B** (open question 11). So way B is in use by the owner's decision, not because it met every condition. Every other condition that the logs can show is met. One is not in the logs: whether the picture stayed on the screen. Where the extra heat comes from is not known.
+**Way B missed one condition of the visit's sheet, the temperature: 4.2 °C more at heartbeat 300, where 3 °C was the limit for going on without talking about it. The owner then accepted this on 2027-01-01, for attended bench tests, and agreed to keep using way B** (open question 11). So way B is in use by the owner's decision, not because it met every condition. Every other condition that the logs can show is met. One is not in the logs: whether the picture stayed on the screen (the owner, asked afterwards: "I think so"). Where the extra heat comes from is not known.
 
 The sheet also says that any difference we cannot explain ends way B. The temperature is such a difference. The owner's decision sets that rule aside for this one difference, and for no other.
 
@@ -276,7 +320,7 @@ The sheet also says that any difference we cannot explain ends way B. The temper
 | Model files | 3 files, checksums right, 8,211 ms | the same, 8,230 ms | met |
 | Fan start, less the time of the sums | 2,439 − 2,170 = 269 ms | 2,434 − 2,165 = 269 ms | met |
 | Fan speed, heartbeats 4 to 303 | 6,192 to 6,303 rpm | 6,195 to 6,294 rpm | met |
-| Screen and live panel | first drawing 2,455 µs | 2,484 µs | met **as far as the log goes**. Whether the picture stayed on the screen is in no log; the owner's word is missing |
+| Screen and live panel | first drawing 2,455 µs | 2,484 µs | met **as far as the log goes**. Whether the picture stayed on the screen is in no log; the owner, asked afterwards, said "I think so" |
 | **Temperature at heartbeat 300 at most 3 °C above boot 1** | 36.6 °C | 40.8 °C | **not met: 4.2 °C more.** Accepted afterwards by the owner, 2027-01-01 |
 
 The cable was in, in both boots: before the handover the chip reported a link at 1000 Mb/s. After it nobody looked at the cable side.
@@ -320,7 +364,7 @@ How to find out, cheapest first. None of it writes to a register:
 
 **What the decision of 2027-01-01 allows:** images that use way B, on the bench, with someone beside the board from power-on to power-off. Our own limits stay as they are: no new work from 85 °C, power off from 100 °C. An unattended board, or an image for others, needs a new decision or way C. The next visit with way B notes the room temperature and the time the power was off, and compares its temperatures with the table above, so that the cause is not forgotten. Way C stays the plan for the final product.
 
-Task 2.11 stays open for one thing only, the owner's word about the screen.
+Task 2.11 stays open for one thing only, the screen. Asked on 2027-01-01 whether picture and live panel stayed on in both boots, the owner said "I think so": a recollection, not an observation made at the time. In visit 4 the owner watches both for the whole boot.
 
 **If the firmware never started the port** (probe step 1), B has nothing to keep alive. The loader would then first ask the firmware to connect its drivers to that port (a standard UEFI call; nothing is stored), let it train the link and assign the regions, and then apply B. This is "B2". It makes the firmware's Realtek driver touch the chip, which may leave a PHY patch in it (D7).
 - C is written as a separate change, `tegra234-pcie-root-port-v1`, when visit 2 or 3 shows it is needed or when the owner wants B replaced. This change's board stages then wait for it; all PC-side work goes on.
@@ -388,7 +432,19 @@ How it is measured, so the result means what it says:
 
 If 1000 Mb/s cannot be had without it, the owner decides between: live with 100 Mb/s (the chat endpoint needs a few kilobytes per second); or allow the file to be read from the USB stick at boot, like the GPU firmware, never committed, with a parser that treats it as untrusted input. The second is a new decision and a new task group, not part of this plan. A third thing must be said plainly: on a warm restart from Linux the chip may simply still carry Realtek's patch. That is not our driver's doing, but it is not "no blob in the chip" either, and the report states which case each number comes from.
 
-Which variants this plan can serve without a patch is open until visit 1. For XID `541` and `6c0` Linux's settings are public and listed. For a variant Linux v6.12 does not know, there is no clean source for the settings yet, and task 1.3 stops to look for one.
+The board's chip is the variant whose settings Linux v6.12 lists (visit 1), so there is a clean source for everything but the patch.
+
+**Was the patch in the PHY before Linux?** Not known, and visit 1 could not tell. At start Realtek's driver reads the version word from the PHY. If it is `0x83` already, it writes nothing and notes "patched". If not, it writes its tables, sets the word to `0x83` and notes the same. Afterwards all three values look alike (`rtl8168_check_hw_phy_mcu_code_ver` and `rtl8168_init_hw_phy_mcu`, `n4.c:11129` and `23055`). So:
+
+- *Known:* while Linux ran, patch `0x83` was in the PHY, and that is the version this driver carries for this chip.
+- *Not known:* whether Linux wrote it, or the firmware's own Realtek driver did before, or whether it was left from an earlier start. Both drivers load it again at every start, so they expect it to be lost with the power. No source states how long it lasts.
+- *What tells us:* the word our driver reads in visit 4, in a boot from power off in which Linux never ran. `0x0083` then means that the firmware loaded it. Another value means that it did not. Our driver changes nothing in either case.
+
+**What running without the patch means for us.** Said plainly: we know of no proof that this chip works well without it, and some signs against.
+
+- Realtek's driver says that this chip needs two corrections besides the patch: a timing value (`RequireAdjustUpsTxLinkPulseTiming` 1), and a per-chip calibration value for the receiver (`RequireAdcBiasPatch` 1). Linux's own driver writes both for this chip, and so neither is vendor code. We write the first. The second we leave out for now, because its value has to be fetched through registers that look like a door to the chip's fuses (D5, rows left out). So our receiver runs on its default calibration. If the link is poor, that row is the first thing to try, before any patch, and it is the owner's decision.
+- So the link may settle at 100 Mb/s instead of 1000, drop now and then, or show receive errors, more so on a long or poor cable. It may also be fine. Visit 4 measures it on one cable.
+- The fallback needs no vendor code: 100 Mb/s is enough for everything planned here.
 
 ### D8. Nothing permanent, by construction
 
@@ -494,7 +550,7 @@ Every visit is attended from power-on to power-off. Each ends at once on: a miss
 
 | Stage | Work | Visit | The owner sees | Ends when |
 |-------|------|-------|----------------|-----------|
-| 0a | Facts under Linux | **1** (Linux, owner types) | command output on the terminal | all commands have run; output kept outside the repository |
+| 0a | Facts under Linux. Done 2027-01-01, after visits 2 and 3 | **1** (Linux, owner types) | command output on the terminal | all commands have run; output kept outside the repository |
 | 0b | Probe image | **2** | lines `[pcie]` before and after the handover: port up or down, IDs, link, chip version, SMMU state | the probe's last line, or 60 s |
 | gate | A, B or C (D2) | **3**, only if A failed and the owner agreed to B. Done 2027-01-01: B, by the owner's decision, for attended bench tests | the same lines with the table entry installed; whether the chip was left running; whether UEFI's old memory changes; screen, fan, temperature and stick files as before | the watch's last line, after five minutes; before it one boot without the entry to compare |
 | 1 | Driver, model, fuzz targets, QEMU tests (PC only; may start before visit 1) | — | CI results | — |
@@ -574,9 +630,11 @@ grep -ciE "$MAC|${MAC//:/ }|${MAC//:/}|$(uname -n)" "$OUT"
 
 **Never** read the other files in `debug/`, and nothing in `test/` beside it: `eth_phy`, `pcie_phy`, `ext_regs`, `tally` and `mac_mcu_bp` write registers, and `test/cdt` starts a cable test that interrupts the link. So no `cat *`. Also not: `ethtool` with any option, `lspci`, `setpci`, Realtek's own tools, `modprobe`, `ip link set`, `nmcli`.
 
-Assumed until it has run once: that the board's driver is release 8.053.00, like the L4T releases before and after the board's. If `debug/` is missing or the version is another one, stop after the two `ls`-and-version lines of block 2, go on with block 3, and read the source of that release first.
+Assumed before it ran (and true): that the board's driver is release 8.053.00, like the L4T releases before and after the board's. If `debug/` is missing or the version is another one, stop after the two `ls`-and-version lines of block 2, go on with block 3, and read the source of that release first.
 
-What we want out of it: the variant (`chipset` in release 8.053.00: 28 is Realtek's method 29, 29 is 30, 34 is 35, 35 is 36); whether a PHY patch was written and which (`hw_ram_code_ver`, `sw_ram_code_ver`); the chip's working settings to compare with D5; MSI or MSI-X; the clock rate; the state of the port's 3.3 V supply and its pin; the IOMMU group type; the status of the SoC's own Ethernet nodes; whether the firmware has a quick-boot setting.
+**Done on 2027-01-01**, blocks 1 to 6 with 2b and 2c. What it gave is in D1, "What the Linux visit showed". The driver was release 8.053.00, as assumed.
+
+What we wanted out of it: the variant (`chipset` in release 8.053.00: 28 is Realtek's method 29, 29 is 30, 34 is 35, 35 is 36); whether a PHY patch was written and which (`hw_ram_code_ver`, `sw_ram_code_ver`); the chip's working settings to compare with D5; MSI or MSI-X; the clock rate; the state of the port's 3.3 V supply and its pin; the IOMMU group type; the status of the SoC's own Ethernet nodes; whether the firmware has a quick-boot setting.
 
 ## Risks / Trade-offs
 
@@ -613,10 +671,10 @@ Decisions for the owner. Work can start on stage 0 and stage 1 without them; eac
 4. **Is the board's network a bench network where plain HTTP without login is acceptable?** Needed before visit 6. *Recommendation: yes for the bench; nothing else until TLS and login exist on the board.*
 5. **Should TCP with data and the HTTP server stay in this change, or move to their own?** *Recommendation: keep them here up to the health endpoint, because a driver is not proven until TCP has run over it; if stage 4 grows past its estimate, split the chat endpoint off.*
 6. **Is a test-only front end for QEMU's `rtl8139` worth a day or two, to get the stack and the ring code tested end to end in CI?** *Recommendation: yes.* Without it nothing in CI sends a frame through code that will run on the board.
-7. **Realtek chip or the SoC's own MAC?** Looked up: NVIDIA staff say the module's Ethernet is the Realtek chip and that the Orin NX offers Ethernet only through PCIe or USB (visit 1 reads the device-tree status of the SoC's MAC nodes). *Recommendation: the Realtek chip; there is no alternative on this hardware short of a USB adapter, which would need a USB host stack we do not have.*
+7. **Realtek chip or the SoC's own MAC?** Looked up: NVIDIA staff say the module's Ethernet is the Realtek chip and that the Orin NX offers Ethernet only through PCIe or USB. Visit 1: all five MAC nodes of the SoC are `disabled` in the board's device tree. *Recommendation: the Realtek chip; there is no alternative on this hardware short of a USB adapter, which would need a USB host stack we do not have.*
 8. **IPv4 address: DHCP or static?** *Recommendation: IPv6 link-local for the first ping (no set-up), DHCP by default for IPv4, a static address from the stick file when wanted.*
 9. **Is a result taken after a warm restart from Linux, where Realtek's patch may still be in the chip, acceptable for everyday bench use?** *Recommendation: yes for convenience, as long as every published number comes from a cold boot and says so.*
-10. **May the first Linux visit include Realtek's driver's own status file and its plain register list?** Corrected 2027-01-01: `ethtool -d`, which stood here, is **not** only reading. Realtek's driver writes index registers and the PHY's page register for it. It is out, and so are the other commands that write (see "Linux visit"). What is left: `debug/driver_var`, which prints the driver's variables and touches no register, and `debug/registers`, which reads the chip's first 256 bytes one by one and writes nothing. *Recommendation: yes to both; the first is the only way under Linux to get the variant and the patch state.*
+10. **May the first Linux visit include Realtek's driver's own status file and its plain register list?** Corrected 2027-01-01: `ethtool -d`, which stood here, is **not** only reading. Realtek's driver writes index registers and the PHY's page register for it. It is out, and so are the other commands that write (see "Linux visit"). What is left: `debug/driver_var`, which prints the driver's variables and touches no register, and `debug/registers`, which reads the chip's first 256 bytes one by one and writes nothing. **Answered 2027-01-01: yes. The owner ran both, as blocks 2b and 2c.** *Recommendation was: yes to both; the first is the only way under Linux to get the variant and the patch state.*
 11. **The board was 4.2 °C warmer with the entry than without, and 3 °C was our limit for going on without talking about it. What now?** **Answered 2027-01-01: the owner accepts the extra heat for attended bench tests and agrees to go on with way B.** The choices were (a) repeat the two boots in the other order, equally long, with a room thermometer and a power meter, and decide then; (b) accept the warmth for bench use, without knowing its cause; (c) drop way B and go to way C now. The recommendation had been (a); the owner chose (b). The condition itself stays missed. Not covered by the answer: a board that runs unattended, and any image given to others. The cause is still open; (a) remains the way to find it.
 
 ## Sources
