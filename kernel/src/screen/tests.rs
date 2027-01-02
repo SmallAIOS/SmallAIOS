@@ -681,6 +681,8 @@ mod live {
         uptime_s: 59,
         temperature: Some(Reading::Known(36_040, 0)),
         fan: Fan::Full(Rotation::Turning, Some(6247)),
+        #[cfg(feature = "orin-net")]
+        network: Network::Starting,
     };
 
     struct Screen {
@@ -719,7 +721,7 @@ mod live {
     }
 
     /// The same picture drawn at once.
-    fn expected(size: (i32, i32), machine: &str, values: [&str; 4]) -> Vec<u32> {
+    fn expected(size: (i32, i32), machine: &str, values: [&str; 4], net: &str) -> Vec<u32> {
         let labels = [
             "Version",
             "Machine",
@@ -727,8 +729,11 @@ mod live {
             "Uptime",
             "Temperature",
             "Fan",
+            #[cfg(feature = "orin-net")]
+            "Network",
         ];
-        let values = [&["0.2.1", machine], &values[..]].concat();
+        // One more than there are labels, without the network.
+        let values = [&["0.2.1", machine], &values[..], &[net]].concat();
         let rows: Vec<Row> = labels
             .iter()
             .zip(values)
@@ -754,17 +759,19 @@ mod live {
             let mut buffer = vec![0; 100];
             panel.update(&FACTS, &mut buffer, |t| screen.put(t));
             let first = ["running", "0:00:59", "36.0 C", "full, 6247 rpm"];
-            assert!(screen.pixels == expected(size, machine, first));
+            assert!(screen.pixels == expected(size, machine, first, "starting"));
 
             let later = Facts {
                 status: Status::NoWork,
                 uptime_s: 36_000,
                 temperature: Some(Reading::Unknown(Unknown::TooOld)),
                 fan: Fan::Full(Rotation::Stopped, Some(0)),
+                #[cfg(feature = "orin-net")]
+                network: Network::Link(1000, 7),
             };
             panel.update(&later, &mut buffer, |t| screen.put(t));
             let then = ["no work accepted", "10:00:00", "unknown", "NOT TURNING"];
-            assert!(screen.pixels == expected(size, machine, then));
+            assert!(screen.pixels == expected(size, machine, then, "1000, in 7"));
         }
     }
 
@@ -805,7 +812,7 @@ mod live {
                 .map(|l| String::from(core::str::from_utf8(&l).unwrap().trim_end()))
         };
         let with = |temperature, fan| {
-            let [_, _, t, f] = text(Facts {
+            let [_, _, t, f, ..] = text(Facts {
                 temperature,
                 fan,
                 ..FACTS
@@ -839,6 +846,14 @@ mod live {
         let status = |status| text(Facts { status, ..FACTS })[0].clone();
         assert_eq!(status(Status::NoWork), "no work accepted");
         assert_eq!(status(Status::Stopped), "STOPPED");
+        #[cfg(feature = "orin-net")]
+        {
+            let network = |network| text(Facts { network, ..FACTS })[4].clone();
+            assert_eq!(network(Network::Off), "off");
+            assert_eq!(network(Network::Stopped), "STOPPED");
+            assert_eq!(network(Network::NoLink), "no link");
+            assert_eq!(network(Network::Link(1000, 1_234_567)), "1000, in 1234567");
+        }
         // Ten years.
         let uptime_s = 315_360_000 + 61;
         assert_eq!(text(Facts { uptime_s, ..FACTS })[1], "87600:01:01");

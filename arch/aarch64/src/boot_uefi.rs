@@ -444,6 +444,11 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe {
             crate::memory_watch::before_exit(system_table)
         };
+        // SAFETY: as above.
+        #[cfg(all(feature = "orin-net-reply", target_os = "uefi"))]
+        unsafe {
+            crate::orin_net::read_address(image_handle, system_table)
+        };
         // Last, so that nothing in UEFI sees the entry except its exit.
         // SAFETY: as above.
         #[cfg(all(feature = "pcie-keep", target_os = "uefi"))]

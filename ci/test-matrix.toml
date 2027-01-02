@@ -30,9 +30,9 @@ schema = 1
 name = "default"
 crates = ["smallaios-kernel", "smallaios-security", "smallaios-compute", "smallaios-sched-types", "smallaios-onnx-rt", "smallaios-ipc", "smallaios-net", "smallaios-posix", "smallaios-container", "smallaios-bus", "smallaios-peripheral", "smallaios-usb", "smallaios-sdr", "smallaios-bench", "smallaios-auth", "smallaios-mgmt", "smallaios-fs", "xtask"]
 features = ["smallaios-net/tegra-net", "smallaios-peripheral/full-peripheral"]
-# 7392 observed 2026-12-31; 7599 on 2027-01-01 (network interface layer, TCP
+# 7392 observed 2026-12-31; 7632 on 2027-01-01 (network interface layer, TCP
 # with data, HTTP server, RTL8168 driver against the model of its chip)
-min_tests = 7560
+min_tests = 7590
 
 [[group]]
 # The replay of the official cryptographic vectors, which "default" also runs.
@@ -150,6 +150,16 @@ crates = ["smallaios-kernel"]
 features = ["smallaios-kernel/orin-pcie-keep", "smallaios-kernel/no-global-alloc"]
 # 836 observed 2027-01-01
 min_tests = 822
+
+[[group]]
+# The two writes to the network chip's configuration space that its driver
+# needs, and the network's row on the live panel (same change, task 5.1). Only
+# for a board test.
+name = "orin-net"
+crates = ["smallaios-kernel"]
+features = ["smallaios-kernel/orin-net", "smallaios-kernel/no-global-alloc"]
+# 841 observed 2027-01-01
+min_tests = 825
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist

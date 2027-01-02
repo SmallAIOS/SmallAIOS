@@ -104,6 +104,14 @@ build-kernel-uefi-pcie-probe:
 # Output: build/smallaios-pcie-keep.efi and build/smallaios-pcie-watch.efi
 build-kernel-uefi-pcie-keep: (_uefi-pcie "keep" "pcie-keep") (_uefi-pcie "watch" "memory-watch")
 
+# CANDIDATES, not released: the first images that write to the network chip
+# (the same change, tasks 5.1 to 5.3), for a board with someone beside it and
+# only after the owner has approved the writes listed in the change's design.
+# The first one listens and sends nothing. The second one also answers one
+# ping, at the address in `smallaios-net.txt` on the stick.
+# Output: build/smallaios-pcie-net.efi and build/smallaios-pcie-net-reply.efi
+build-kernel-uefi-net-candidate: (_uefi-pcie "net" "orin-net") (_uefi-pcie "net-reply" "orin-net-reply")
+
 _uefi-pcie NAME FEATURE:
     RUSTFLAGS="-D warnings -C link-arg=/Brepro" {{cargo}} build --release --target aarch64-unknown-uefi -p smallaios-arch-aarch64 --bin smallaios-uefi --no-default-features --features tegra234,boot-screen,model-files,{{FEATURE}} {{build_std}}
     mkdir -p build && cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi build/smallaios-pcie-{{NAME}}.efi

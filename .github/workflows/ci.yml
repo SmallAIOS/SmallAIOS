@@ -965,6 +965,12 @@ jobs:
               --no-default-features --features "pcie-probe-test,boot-screen,$feature" $BUILD_STD
             cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi "build/pcie-$name.efi"
           done
+          for name in net net-reply; do
+            cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+              --no-default-features --features "pcie-probe-test,boot-screen,model-files,orin-$name" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi "build/pcie-$name.efi"
+          done
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -1067,7 +1073,7 @@ jobs:
       # orin-ethernet-rtl8168-v1
       - name: The PCIe probe against QEMU's host bridge, compared with its monitor
         if: success() || failure()
-        run: scripts/test-orin-pcie-probe.sh build/pcie-probe.efi pcie-probe-logs build/pcie-keep.efi build/pcie-watch.efi
+        run: scripts/test-orin-pcie-probe.sh build/pcie-probe.efi pcie-probe-logs build/pcie-keep.efi build/pcie-watch.efi build/pcie-net.efi build/pcie-net-reply.efi
       - name: Show the logs of a failed PCIe probe test
         if: failure()
         run: tail -n 60 pcie-probe-logs/*.log
@@ -1131,11 +1137,12 @@ jobs:
       - name: The normal kernel holds nothing of the PCIe probe, and the probe nothing that keeps the port on
         run: |
           set -euo pipefail
-          for name in probe watch keep; do
+          for name in probe watch keep net; do
             case $name in
               probe) features=pcie-probe ;;
               watch) features=memory-watch,model-files ;;
               keep) features=pcie-keep,model-files ;;
+              net) features=orin-net-reply ;;
             esac
             RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
               cargo build --release --target aarch64-unknown-uefi \
@@ -1144,7 +1151,8 @@ jobs:
             cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
           done
           scripts/check-pcie-probe-image.sh build/normal.efi build/normal.map \
-            build/probe.efi build/probe.map build/watch.efi build/watch.map build/keep.efi build/keep.map
+            build/probe.efi build/probe.map build/watch.efi build/watch.map build/keep.efi build/keep.map \
+            build/net.efi build/net.map
       # orin-ga10b-compute-v1. QEMU tests another binary, with stand-ins.
       - name: The board's kernel with the first look at the GPU builds
         run: |

@@ -320,6 +320,8 @@ pub fn idle_loop() -> ! {
     loop {
         #[cfg(all(feature = "uefi", target_os = "uefi"))]
         crate::heat::poll();
+        #[cfg(all(feature = "orin-net", target_os = "uefi"))]
+        crate::orin_net::poll();
         heartbeat_if_due();
         #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
         crate::memory_watch::poll();
@@ -347,6 +349,8 @@ fn heartbeat(beat: u64, ticks: u64, irqs: u64) {
     uart::put_dec(SPURIOUS.load(Ordering::Relaxed));
     uart::puts(" unexpected=");
     uart::put_dec(UNEXPECTED.load(Ordering::Relaxed));
+    #[cfg(all(feature = "orin-net", target_os = "uefi"))]
+    crate::orin_net::heartbeat_fields();
     #[cfg(all(feature = "uefi", target_os = "uefi"))]
     crate::heat::heartbeat_fields();
     uart::puts("\n");

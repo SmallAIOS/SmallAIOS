@@ -6,7 +6,8 @@
 //! may be read (OpenSpec `orin-ethernet-rtl8168-v1`, design D1 and D4).
 //!
 //! No register access here. The reader asks [`Ecam`] for 32 bits at an offset,
-//! so all of it is tested on a PC. There is no way to write.
+//! so all of it is tested on a PC. There is no way to write, except in
+//! `orin-net` builds: [`Grant`] is all that can be written there.
 //!
 //! Where the numbers are from, as facts and not as code:
 //! - `tegra234.dtsi`, `tegra234-clock.h`, `tegra234-powergate.h` and
@@ -459,6 +460,22 @@ impl<A: Ecam> Space<A> {
         }))
     }
 
+    /// Whether the link may go to sleep by itself (ASPM, bits 0 and 1 of the
+    /// link's control register) or stop its clock (bit 8). `None` if there is
+    /// no PCI Express capability.
+    #[cfg(feature = "orin-net")]
+    pub fn link_may_sleep(
+        &mut self,
+        function: Function,
+        list: &Capabilities,
+    ) -> Result<Option<bool>, ReadError<A::Error>> {
+        let Some(express) = list.find(CAP_EXPRESS).filter(|cap| cap.offset <= 0xEC) else {
+            return Ok(None);
+        };
+        let control = self.read(function, express.offset as u32 + 0x10)?;
+        Ok(Some(control & 0x103 != 0))
+    }
+
     /// The power state, 0 to 3. `None` if the device does not say.
     pub fn power_state(
         &mut self,
@@ -473,6 +490,86 @@ impl<A: Ecam> Space<A> {
         ))
     }
 }
+
+// ─── What a driver may change ────────────────────────────────────────────────
+
+/// What the chip is allowed, in its PCI command register. The only two values
+/// that can be written to configuration space.
+#[cfg(feature = "orin-net")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    /// It answers when asked. It may not read or write memory by itself.
+    Registers,
+    /// And it may (bus mastering).
+    RegistersAndMemory,
+}
+
+#[cfg(feature = "orin-net")]
+impl Grant {
+    /// The command register's new value, in the lower half. The upper half is
+    /// the status register, where writing a one clears a bit: all zeros, so
+    /// that nothing there changes. Its old-style interrupt stays off.
+    const fn value(self) -> u32 {
+        const NO_INTERRUPT: u16 = 1 << 10;
+        let command = COMMAND_MEMORY | NO_INTERRUPT;
+        match self {
+            Self::Registers => command as u32,
+            Self::RegistersAndMemory => (command | COMMAND_MASTER) as u32,
+        }
+    }
+}
+
+/// Writes 32 bits at an offset from the start of ECAM. For [`Space::grant`].
+#[cfg(feature = "orin-net")]
+pub trait EcamWrite: Ecam {
+    fn write(&mut self, offset: u32, value: u32) -> Result<(), Self::Error>;
+}
+
+/// Bits of the status register that say that an access of the chip failed, or
+/// one to it: a bad transfer, and each kind of refusal.
+#[cfg(feature = "orin-net")]
+const STATUS_REFUSED: u16 = 0xF900;
+
+/// What the chip's command and status registers say.
+#[cfg(feature = "orin-net")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    command: u16,
+    status: u16,
+}
+
+#[cfg(feature = "orin-net")]
+impl State {
+    pub const fn is(self, grant: Grant) -> bool {
+        const BOTH: u16 = COMMAND_MEMORY | COMMAND_MASTER;
+        self.command & BOTH == grant.value() as u16 & BOTH
+    }
+
+    /// Whether an access was refused since `before`.
+    pub const fn was_refused_since(self, before: Self) -> bool {
+        self.status & !before.status & STATUS_REFUSED != 0
+    }
+}
+
+#[cfg(feature = "orin-net")]
+impl<A: EcamWrite> Space<A> {
+    /// Set what the chip may do. Look with [`Self::state`] whether it took it.
+    pub fn grant(&mut self, grant: Grant) -> Result<(), A::Error> {
+        self.0.write(COMMAND_OF_CHIP, grant.value())
+    }
+
+    pub fn state(&mut self) -> Result<State, ReadError<A::Error>> {
+        let both = self.read(CHIP, 0x04)?;
+        Ok(State {
+            command: both as u16,
+            status: (both >> 16) as u16,
+        })
+    }
+}
+
+/// The one place in configuration space that may be written.
+#[cfg(feature = "orin-net")]
+const COMMAND_OF_CHIP: u32 = (CHIP.0 as u32) << 20 | 0x04;
 
 // ─── Is it the chip, and may its registers be read? ──────────────────────────
 

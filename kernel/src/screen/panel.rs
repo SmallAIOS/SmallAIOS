@@ -12,7 +12,10 @@ use crate::thermal::{tenths, Reading, Rotation};
 
 /// Rows above the panel's own: version and machine.
 const FIRST_ROW: usize = 2;
+#[cfg(not(feature = "orin-net"))]
 const LABELS: [&str; 4] = ["Status", "Uptime", "Temperature", "Fan"];
+#[cfg(feature = "orin-net")]
+const LABELS: [&str; 5] = ["Status", "Uptime", "Temperature", "Fan", "Network"];
 /// Every value fits into this, whatever the machine is called.
 const COLUMNS: usize = MIN_VALUE_COLUMNS;
 
@@ -39,6 +42,22 @@ pub struct Facts {
     /// `None` if this kernel does not watch the temperature.
     pub temperature: Option<Reading>,
     pub fan: Fan,
+    #[cfg(feature = "orin-net")]
+    pub network: Network,
+}
+
+/// What the network driver says.
+#[cfg(feature = "orin-net")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    /// No driver was started.
+    Off,
+    Starting,
+    /// It gave up. The console says why.
+    Stopped,
+    NoLink,
+    /// Speed in Mb/s, and frames received.
+    Link(u32, u64),
 }
 
 /// One line of text, filled up with spaces. Longer text is cut off.
@@ -96,7 +115,22 @@ impl Facts {
             Fan::Full(Rotation::Turning, Some(rpm)) => write!(l, "full, {rpm} rpm"),
             Fan::Full(Rotation::Turning, None) => l.write_str("full"),
         });
-        [status, uptime, temperature, fan]
+        #[cfg(feature = "orin-net")]
+        let network = line(|l| match self.network {
+            Network::Off => l.write_str("off"),
+            Network::Starting => l.write_str("starting"),
+            Network::Stopped => l.write_str("STOPPED"),
+            Network::NoLink => l.write_str("no link"),
+            Network::Link(speed, received) => write!(l, "{speed}, in {received}"),
+        });
+        [
+            status,
+            uptime,
+            temperature,
+            fan,
+            #[cfg(feature = "orin-net")]
+            network,
+        ]
     }
 }
 
@@ -116,6 +150,8 @@ pub fn rows_before<'a>(version: &'a str, machine: &'a str) -> [Row<'a>; MAX_ROWS
         row(LABELS[0], "starting"),
         EMPTY,
         EMPTY,
+        EMPTY,
+        #[cfg(feature = "orin-net")]
         EMPTY,
     ]
 }

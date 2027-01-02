@@ -169,7 +169,9 @@ mod tests {
     #[test]
     fn the_orins_screen_holds_the_longest_answer() {
         let t = talk(1280, 1024);
-        assert_eq!((t.columns, t.lines), (76, 9));
+        // The network's row takes one.
+        let lines = if cfg!(feature = "orin-net") { 8 } else { 9 };
+        assert_eq!((t.columns, t.lines), (76, lines));
         let t = talk(640, 480);
         assert!(t.columns >= 70 && t.lines >= 6, "{} {}", t.columns, t.lines);
         for (width, height) in [(8192, 480), (640, 8192), (3840, 2160), (8192, 8192)] {

@@ -8,7 +8,8 @@
 # tasks 2.6 and 2.10).
 #
 # Usage: check-pcie-probe-image.sh <normal.efi> <normal.map> <probe.efi> <probe.map>
-#                                  [<watch.efi> <watch.map> <keep.efi> <keep.map>]
+#                                  [<watch.efi> <watch.map> <keep.efi> <keep.map>
+#                                   [<net.efi> <net.map>]]
 #
 # The maps come from the linker: build with `-C link-arg=/MAP:<file>`. Each
 # search must find something in the image that should have it, or it shows
@@ -16,7 +17,7 @@
 
 set -uo pipefail
 
-[ $# -eq 4 ] || [ $# -eq 8 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
+[ $# -eq 4 ] || [ $# -eq 8 ] || [ $# -eq 10 ] || { sed -n '/^# Usage/,/^$/p' "$0"; exit 2; }
 for file; do
     [ -s "$file" ] || { echo "FAIL: $file is missing or empty"; exit 1; }
 done
@@ -53,7 +54,7 @@ check "questions to UEFI"     '13pcie_firmware|pcie_firmware::'     "$4" "$2"
 check "configuration reader"  '8tegra234.*4pcie|tegra234::pcie'     "$4" "$2"
 check "probe messages"        '\[pcie\]|PROBE BUILD'                "$3" "$1"
 
-if [ $# -eq 8 ]; then
+if [ $# -ge 8 ]; then
     watch=$5 watch_map=$6 keep=$7 keep_map=$8
     check "watch functions"   '12memory_watch|memory_watch::|10page_watch|page_watch::' "$watch_map" "$2" "$4"
     check "watch messages"    '\[watch\]'                           "$watch" "$1" "$3"
@@ -61,6 +62,19 @@ if [ $# -eq 8 ]; then
     check "keep functions"    '9pcie_keep|pcie_keep::'              "$keep_map" "$2" "$4" "$watch_map"
     check "keep messages"     '\[keep\]'                            "$keep" "$1" "$3" "$watch"
     check "empty ACPI tables" 'RSD PTR|XSDT'                        "$keep" "$1" "$3" "$watch"
+fi
+
+if [ $# -eq 10 ]; then
+    net=$9 net_map=${10}
+    # Nothing that can write to the chip or to its configuration space is in an
+    # image that says it only reads.
+    check "network driver"    '7rtl8168|rtl8168::|8orin_net|orin_net::' "$net_map" "$2" "$4" "$watch_map" "$keep_map"
+    check "network messages"  '\[net\]|CANDIDATE IMAGE'          "$net" "$1" "$3" "$watch" "$keep"
+    # The model of the chip is for tests on a PC.
+    if grep -qE '8rtl81685model|rtl8168::model' "$net_map"; then
+        echo "FAIL: the model of the chip is in the board's image"
+        failed=1
+    fi
 fi
 
 # The calls that store a firmware setting or restart the machine are behind

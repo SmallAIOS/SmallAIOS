@@ -536,3 +536,81 @@ fn chip_registers() {
     assert_eq!(cable(0x07), Some(10));
     assert_eq!(cable(0x02), Some(0));
 }
+
+#[cfg(feature = "orin-net")]
+mod writes {
+    use super::*;
+
+    impl EcamWrite for Fake {
+        /// Only the chip's command register can be written, and its status
+        /// register in the upper half must get zeros.
+        fn write(&mut self, offset: u32, value: u32) -> Result<(), &'static str> {
+            assert_eq!(offset, WHERE_CHIP + 4, "written at {offset:#x}");
+            assert_eq!(value >> 16, 0, "status bits would be cleared");
+            if self.dead == Some(offset) {
+                return Err("fault");
+            }
+            self.chip[1] = self.chip[1] & 0xFFFF_0000 | value;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_two_grants_are_all_that_is_written() {
+        let mut space = board();
+        let before = space.state().unwrap();
+        // As UEFI leaves it: bus mastering on.
+        assert!(before.is(Grant::RegistersAndMemory));
+        space.grant(Grant::Registers).unwrap();
+        assert_eq!(space.0.chip[1], 0x0010_0402);
+        assert!(space.state().unwrap().is(Grant::Registers));
+        assert!(!space.state().unwrap().is(Grant::RegistersAndMemory));
+        space.grant(Grant::RegistersAndMemory).unwrap();
+        assert_eq!(space.0.chip[1], 0x0010_0406);
+        assert!(space.state().unwrap().is(Grant::RegistersAndMemory));
+        // Memory access off is neither.
+        space.0.chip[1] = 0x0010_0400;
+        assert!(!space.state().unwrap().is(Grant::Registers));
+        space.0.dead = Some(WHERE_CHIP + 4);
+        assert_eq!(space.grant(Grant::Registers), Err("fault"));
+        assert_eq!(space.state(), Err(ReadError::Failed("fault")));
+    }
+
+    #[test]
+    fn a_refused_access_shows_in_the_status() {
+        let mut space = board();
+        space.0.chip[1] |= 1 << 31;
+        let before = space.state().unwrap();
+        assert!(
+            !before.was_refused_since(before),
+            "an old one does not count"
+        );
+        for bit in 16..32 {
+            space.0.chip[1] = 0x8010_0406 | 1 << bit;
+            let counts = matches!(bit - 16, 8 | 11 | 12 | 13 | 14);
+            let now = space.state().unwrap();
+            assert_eq!(now.was_refused_since(before), counts, "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_may_sleep_is_noticed() {
+        for function in [PORT, CHIP] {
+            let mut space = board();
+            let header = space.header(function).unwrap().unwrap();
+            let list = space.capabilities(function, &header).unwrap();
+            assert_eq!(space.link_may_sleep(function, &list), Ok(Some(false)));
+            for (bits, sleeps) in [(1, true), (2, true), (0x100, true), (0x40, false)] {
+                let space_of = if function == PORT {
+                    &mut space.0.port
+                } else {
+                    &mut space.0.chip
+                };
+                space_of[0x80 / 4] = 0x1011_0000 | bits;
+                assert_eq!(space.link_may_sleep(function, &list), Ok(Some(sleeps)));
+            }
+            let none = Capabilities::EMPTY;
+            assert_eq!(space.link_may_sleep(function, &none), Ok(None));
+        }
+    }
+}
