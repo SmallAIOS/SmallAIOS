@@ -2232,12 +2232,14 @@ sync && umount "$STICK"
 ```
 
 **Ten seconds without power,** then as before. New is that memory of launches is
-used again and that the GPU works for most of a minute. **It is the longest load so
+used again and that the GPU works for a minute. **It is the longest load so
 far:** watch `temp_c` and listen to the fan. If there is a wattmeter, note its highest
 value. If the board goes dark, do not repeat the run.
 
 On 2026-12-30 the memory's rate went from 204 to 2133 MHz by itself under this load,
-and back afterwards. The 120000 launches that are enough were then done after 48 s.
+and back afterwards. The minute ended after 48 s then, and after 46 s on 2027-01-01,
+because 120000 launches were the most. Since then 240000 are, so it lasts 60 s by
+the clock, with about 156000 launches at that speed.
 
 | Line | Meaning |
 |---|---|
@@ -2452,6 +2454,171 @@ hardware" is a manual test against this doc — the captured TTL output
 above is the acceptance evidence.
 
 ---
+
+## Rates and power: the stage file
+
+For OpenSpec `orin-llm-speed-v1`. **`t0` ran on the board on 2027-01-01 and
+passed. `t1` ran there on the same day and has not passed:** see
+`docs/benchmarks/granite-orin-speed.md`. Everything else here is built and tested
+on the PC and in QEMU only (`scripts/test-orin-rates.sh`). The visit sheets come
+with the board tasks of that change.
+
+A kernel built with `just build-kernel-uefi-rates-llm`
+(`build/smallaios-rates-llm.efi`) looks for one more file on the stick,
+`\gpu\stage.txt`, beside `\gpu\step.txt`. Without that file it does and says
+what `build/smallaios-gpu-llm.efi` does. The file holds one line that names
+one stage; lines that are empty or begin with `#` do not count, and two
+stages in one file mean that neither runs.
+
+| Line | What the kernel does | Offered |
+|---|---|---|
+| `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
+| `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it asks for clock 49 to be switched on and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
+
+One more line is in this kernel, `t2`, which changes a rate (next section). It
+passed on the board at visit V3 on 2027-01-01, attended. Each further boot with it
+needs the same: somebody at the plug, and the owner's go. No other line is taken, and
+no rate is on any of its lists. Every line that the kernel prints for a
+stage begins with `[rate]`, and each access that could stop the chip is
+announced first on a line that begins with `>> [rate]`.
+
+What to know when reading serial in these two stages:
+
+- `t0` begins by saying whether a bus error is pending at the CPU. If it ends
+  with "The block is NOT complete", the visit has not passed.
+- A failed look at the sensor is followed by a reset of the bus controller and
+  a new set-up; the next look may be good again. After ten failed looks in a
+  row serial says that the sensor is not read again in this boot, and how
+  often the controller was reset. "no look came in time" means
+  that the kernel was busy for half a second or more, and says nothing about
+  the sensor. The longest gap stands beside each answer.
+- "outside the limits table, …" names every limit that the look passed: above
+  16 W or 3.2 A, below 4.75 V, 70 °C or more, two failed looks in a row, or no
+  look for half a second (16 W and 3.2 A since 2027-01-01, before 12 W and
+  2.4 A). Nothing was raised, so nothing is taken back, and the work goes on; the
+  stage is not within its limits. "within the limits table again after … looks"
+  is the return. The first 20 times are told. Then one line says that from there
+  on they are counted, and only a limit that was not passed before in the boot is
+  told: 55 lines at most.
+- After the minute of the GPU's step 9 one line begins with "power in the
+  minute:". It gives the looks, how many a second, the failed ones, the longest
+  gap, the mean and the highest power, and how many looks were above each limit.
+- "stage t1 ends" without a bus error is safe: the clock was refused or gives a
+  bus that is too fast, a pin is not set, or the sensor does not answer. The
+  boot goes on to the answer and the GPU, without a power figure. For a visit
+  that is there to measure power it is a reason to cut the power.
+- After a bus error in `t0` or `t1` no answer and no GPU step runs in that
+  boot: serial says "no work is accepted for the rest of this boot" and "the
+  GPU stays untouched". Cut the power. If it comes later in `t1`, the work that
+  is running ends, and the board switches itself off if a GPU step has changed
+  the GPU. Serial then names `t1`, but the GPU's step may have caused the error:
+  the last line that begins with `>>` says what was being done.
+- "NOTE: the sensor is not set up as after power on" means that a look may
+  show an old value: note it, and do not use the readings for a later stage.
+- At "STOP" the board switches itself off if a GPU step is running that has
+  changed the GPU. If it has not done so, cut the power.
+
+### The stages that change a rate: `t2` has passed, the others are in no kernel for the board
+
+The lines below are written and tested against stand-ins in QEMU
+(`scripts/test-orin-rates.sh`, 165 boots, and for `t2` with the GPU's own
+launches `STAGES=1 scripts/test-orin-gpu.sh`, 16 of its 27). **Of these a kernel for
+the board takes `t2` only**, since 2027-01-01. It answers the others with "this
+image does not hold that stage", and asks for nothing; the code that writes the
+CPU's rate, sends the strap or raises the GPU's clock is not in its image, and
+the build fails if a stage gets in that is not named in the check
+(`arch/aarch64/src/rates.rs`). What is missing before each may be used is
+listed after the table.
+
+| Line | What the test image does |
+|---|---|
+| `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0. With `10` in `step.txt` nothing is asked for before the GPU's step 9 has passed its case 1; then the GPU's launches are the load, 10 s before the floor and 10 s with it, step 10 runs with the floor held, and it is taken back before serial says DONE. While it is held the memory's rate is read once a second, and another one than 2133 MHz is a fall back. "GIVEN BACK" comes only from a later reading of a lower rate, one to ten seconds after the request; "NOT CONFIRMED" means that only a power cut ends the floor for certain, and the stage has not passed |
+| `t3` | Computes the rate number for 1420.8 MHz from the power controller's answer (111 if the step is 12.8 MHz), writes it to the working core's rate register, measures the rate with the core's two counters, and writes the number read before back |
+| `t4` | Asks the power controller for the state of the GPU's power domain. Only if the answer is "off": sends the one strap (message 68, command 1, id 3, value 0xC: units 2 and 3 of the GPU off), and reads in the GPU's step 2 which units it shows. No clock is raised. Needs step 2 in `step.txt`; without it the stage ends before anything is sent |
+| `t4 408`, `t4 612` | The same, and then the GPU's core clock from 306 MHz to that rate, through 408 MHz, and back to 306 MHz |
+| `t5` | All three in one boot: the memory, then the CPU, then the strap; the GPU's clock to 612 MHz after its step 2; and back in the opposite order |
+
+Rules that hold for each of these lines:
+
+- It is offered only if the repository records the line before as passed on
+  the board: the stage before, and within `t4` each line in turn (`t4`, then
+  `t4 408`, then `t4 612`, and only then `t5`). `t0`, `t1` and `t2` are recorded.
+- The boot first asks everything that `t0` asks and reads the sensor as `t1`
+  does. The line acts only on what this boot read: no 2133 MHz in the
+  memory's table, a firmware that does not know the floor or the strap, no
+  rate number that lies within the firmware's limits and on one of Linux's
+  steps, a sensor that does not answer or reads outside the limits table,
+  a first look without power or temperature, a sensor that is not set up as
+  after power on, a working core outside cluster 0, and the stage ends with
+  nothing asked for.
+- Each rate rises only after a load at the rate before, with looks at
+  `VDD_IN` and the temperature five times a second, and is looked at for as
+  long as it is raised. A step is asked for only if every look of the load
+  before it showed power and temperature. Outside the limits table (16 W, 3.2 A, 3 W above the
+  step before, under 4.75 V, 70 °C, two looks lost, or no look for half a second): **FALL BACK**, every
+  rate before is asked for and read, and no further answer or launch runs
+  in the boot. At 25 W, 4.8 A or 85 °C, or if the request for the rate
+  before is not answered: **STOP**, and serial asks for the power to be cut.
+- A bus error, or a sensor that failed ten looks in a row, ends the stage
+  whether or not it has raised a rate yet, and no further answer or launch runs.
+- A refusal is not asked twice. A rate that the power controller reports, or
+  that is read afterwards, and that is not the one asked for, is a fall back.
+  A "round rate" answer that is not the step means the step is not asked for.
+- The strap is sent once, with that one id and that one value, never after
+  this kernel asked for the GPU's power, and only if the power controller's
+  last answer for the GPU's power domain was "off". **On the board that
+  answer has been "on" at every start, so as things stand the strap is not
+  sent there:** `t4` and `t5` end with nothing changed and the GPU starts
+  with four units. That it may go while the domain reads "on" was
+  agreed on 2027-01-01 (owner decision 22 of `orin-llm-speed-v1`) and is not built. If the strap is refused, the GPU is
+  not started in that boot. If the GPU then shows anything but units 0 and 1,
+  it is not used and no clock is raised. The strap is not taken back: it
+  stays until the power is cut, and the next start must be a cold one
+  without the stage line that shows four units again.
+- No rate above 306 MHz is asked for while the GPU shows four units, none
+  above 612 MHz at all, and 1173 MHz never. The lines `f0` to `f5` (full
+  performance: four units, the rates of Linux's 25W mode) are refused: they
+  wait for a reading of Linux in that mode on this board.
+
+What is missing before these lines may be used on the board:
+
+- For `t2` nothing: it passed at V3 (`docs/benchmarks/granite-orin-speed.md`).
+- The load of `t3` and `t5`. On the board it must be the CPU's answer between
+  the looks; today it is a stand-in's.
+- The GPU's start with two units. The driver starts four and no other
+  number, so in a boot with the strap the GPU's steps end after step 2.
+- A wrong token of the CPU's answer does not reach `t3` yet. A GPU step that
+  fails does reach the stage.
+- Lowering a CPU that the boot left above 1420.8 MHz (owner decision 12).
+  `t0` showed that our board does: 1984 MHz.
+- The strap while the GPU's power domain reads "on". The owner has agreed to it
+  under conditions (owner decision 22, 2027-01-01), and the code still refuses it.
+  Until that is built no strap is sent on the board, and so no GPU clock above
+  306 MHz is asked for.
+
+### The measuring kernel: where the time of an answer goes
+
+Stage S0 of `orin-llm-speed-v1`. **Not yet run on the board**; tested on the PC
+and in QEMU. `just build-kernel-uefi-times-llm` builds
+`build/smallaios-times-llm.efi`: the kernel of the section above with the feature
+`launch-times`. It reads the same files, sends the GPU the same launches in the
+same order and judges the same results. It reads the counter at more places, asks
+the power controller for the memory's rate once after each answer, and prints more
+lines. The other kernels take and print none of these times. Use it for
+measuring only.
+
+| Line | What it says |
+|---|---|
+| `[llm]  Rates right after the CPU's answer: memory ... Hz, this CPU core ... kHz by a loop of additions` | The same comes after the GPU's answer. The core's rate assumes one dependent addition a cycle. In QEMU it means nothing |
+| `[gpu]  the answer, us beside each launch: prepare ..., flushes ... ... ..., drop the CPU's copies ..., read the results ..., look beside them ..., look for errors .... Together ... of ...` | The mean of each part of a launch outside the kernel. The last number is the time beside a launch as it was measured before, by two readings of its own |
+| `[gpu]  the answer: flushes not done at the first look: ..., ... and ... of ... each. ...` | A flush that is not done at its first look costs a pause before the next one |
+| `[gpu]  the answer, from doorbell to mark in the mean: 256x1024 ... times ... us, ...` | One entry for each shape of matrix |
+| `[llm]  the answer's work, ms for the prompt + for the steps: ...` | Each kind of CPU operator. `products on the GPU` are the launches with all that the CPU does beside them |
+| `[llm]  All of that work together: ... ms of ... ms ...` | Checked against the time of the whole answer |
+
+The three `[gpu]` lines also come for the compared token and for the second pass.
+If a line begins with `NOTE: THE PARTS DO NOT ADD UP` or `NOTE: THE KINDS OF WORK
+DO NOT ADD UP`, more than 5 % is missing, and that split must not be used.
 
 ## What this does NOT do
 

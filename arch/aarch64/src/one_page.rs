@@ -29,7 +29,7 @@ use crate::uefi_el1::{
 #[repr(C, align(4096))]
 struct Tables(UnsafeCell<[[u64; 512]; 2]>);
 
-// SAFETY: `map_like` uses them once, guarded by `USED`.
+// SAFETY: each pair is used once, guarded by `USED` or `MORE_USED`.
 unsafe impl Sync for Tables {}
 
 static TABLES: Tables = Tables(UnsafeCell::new([[0; 512]; 2]));
@@ -61,6 +61,87 @@ const _: () = {
     assert!(page_like(BLOCK | LEAF_CONTIGUOUS, 0x039C_0000).is_none());
 };
 
+/// The body of [`map_like`]. `$tables` is the address of two new tables and
+/// `$used` says, and notes, whether they were used before. A macro, so that
+/// [`map_like`] stays, instruction for instruction, what it was before
+/// [`map_one_more`] came.
+macro_rules! map_like {
+    ($va:ident, $like:ident, $tables:expr, $used:expr) => {{
+        if check_device_page($va).is_ok() {
+            return Ok(0);
+        }
+        check_device_page($like)?;
+        if interrupts::current_el() != 1 {
+            return Err("not at EL1");
+        }
+        let (ttbr, tcr): (u64, u64);
+        // SAFETY: reading these registers has no side effects.
+        unsafe {
+            asm!("mrs {}, ttbr0_el1", "mrs {}, tcr_el1", out(reg) ttbr, out(reg) tcr,
+                 options(nomem, nostack, preserves_flags))
+        };
+        let size = tcr & 0x3F;
+        if (tcr >> 14) & 0b11 != 0 || !(16..=39).contains(&size) || $va >> (64 - size) != 0 {
+            return Err("unexpected page table format");
+        }
+        let tree = Tree::new(ttbr, size);
+        // SAFETY: the live tree, as the caller promises.
+        let entry =
+            page_like(unsafe { leaf_of(tree, $like) }, $va).ok_or("unexpected page attributes")?;
+
+        // Down to the hole.
+        let (mut table, mut level, mut entries) = (tree.root, tree.level, tree.entries);
+        let hole = loop {
+            let index = ($va >> level_shift(level)) as usize & (entries - 1);
+            let slot = (table as *mut u64).wrapping_add(index);
+            // SAFETY: an entry of a live table.
+            let desc = unsafe { slot.read_volatile() };
+            if desc & DESC_VALID == 0 {
+                break slot;
+            }
+            if level == 3 || desc & DESC_TABLE_OR_PAGE == 0 {
+                return Err("mapped, but not as device memory");
+            }
+            if desc & TABLE_LIMITS != 0 {
+                return Err("unexpected page table entry");
+            }
+            table = desc & DESC_ADDRESS;
+            level += 1;
+            entries = 512;
+        };
+        if level == 0 {
+            return Err("too much is missing");
+        }
+        let tables = $tables;
+        if !is_writable_memory(hole as u64) || !is_writable_memory(tables) {
+            return Err("page tables not writable");
+        }
+        if $used {
+            return Err("only one page can be added");
+        }
+
+        // From the last level up, so that the live tree changes last and at once.
+        let mut desc = entry;
+        for (i, below) in (level + 1..=3).rev().enumerate() {
+            let new = tables + 4096 * i as u64;
+            let index = ($va >> level_shift(below)) as usize & 511;
+            // SAFETY: our own table, not in use yet. `level` is at least 1, so
+            // there are at most two.
+            unsafe { (new as *mut u64).wrapping_add(index).write_volatile(desc) };
+            desc = new | DESC_TABLE_OR_PAGE | DESC_VALID;
+        }
+        // SAFETY: `hole` was invalid and is writable. The new tables are
+        // complete before the CPU can find them.
+        unsafe {
+            asm!("dsb ishst", options(nostack, preserves_flags));
+            hole.write_volatile(desc);
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+        }
+        check_device_page($va)?;
+        Ok(3 - level)
+    }};
+}
+
 /// Map the page at `va` to itself, as `like` is mapped. Works once per boot,
 /// and only at EL1. Returns how many tables that took.
 ///
@@ -68,76 +149,34 @@ const _: () = {
 /// `va` must be the address of device registers, `like` a device page in
 /// use. The page tables must be UEFI's, mapped at their own addresses.
 pub unsafe fn map_like(va: u64, like: u64) -> Result<u32, &'static str> {
-    if check_device_page(va).is_ok() {
-        return Ok(0);
-    }
-    check_device_page(like)?;
-    if interrupts::current_el() != 1 {
-        return Err("not at EL1");
-    }
-    let (ttbr, tcr): (u64, u64);
-    // SAFETY: reading these registers has no side effects.
-    unsafe {
-        asm!("mrs {}, ttbr0_el1", "mrs {}, tcr_el1", out(reg) ttbr, out(reg) tcr,
-             options(nomem, nostack, preserves_flags))
-    };
-    let size = tcr & 0x3F;
-    if (tcr >> 14) & 0b11 != 0 || !(16..=39).contains(&size) || va >> (64 - size) != 0 {
-        return Err("unexpected page table format");
-    }
-    let tree = Tree::new(ttbr, size);
-    // SAFETY: the live tree, as the caller promises.
-    let entry =
-        page_like(unsafe { leaf_of(tree, like) }, va).ok_or("unexpected page attributes")?;
+    map_like!(va, like, TABLES.0.get() as u64, USED.swap(true, Relaxed))
+}
 
-    // Down to the hole.
-    let (mut table, mut level, mut entries) = (tree.root, tree.level, tree.entries);
-    let hole = loop {
-        let index = (va >> level_shift(level)) as usize & (entries - 1);
-        let slot = (table as *mut u64).wrapping_add(index);
-        // SAFETY: an entry of a live table.
-        let desc = unsafe { slot.read_volatile() };
-        if desc & DESC_VALID == 0 {
-            break slot;
-        }
-        if level == 3 || desc & DESC_TABLE_OR_PAGE == 0 {
-            return Err("mapped, but not as device memory");
-        }
-        if desc & TABLE_LIMITS != 0 {
-            return Err("unexpected page table entry");
-        }
-        table = desc & DESC_ADDRESS;
-        level += 1;
-        entries = 512;
-    };
-    if level == 0 {
-        return Err("too much is missing");
-    }
-    let tables = TABLES.0.get() as u64;
-    if !is_writable_memory(hole as u64) || !is_writable_memory(tables) {
-        return Err("page tables not writable");
-    }
-    if USED.swap(true, Relaxed) {
-        return Err("only one page can be added");
-    }
+/// More pages for the stages that read the board's rates and its power
+/// sensor: the CPU's rate registers, the pins and the I2C controller.
+#[cfg(feature = "orin-rates")]
+static MORE: [Tables; MORE_PAGES] = [const { Tables(UnsafeCell::new([[0; 512]; 2])) }; MORE_PAGES];
+#[cfg(feature = "orin-rates")]
+const MORE_PAGES: usize = 6;
+#[cfg(feature = "orin-rates")]
+static MORE_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-    // From the last level up, so that the live tree changes last and at once.
-    let mut desc = entry;
-    for (i, below) in (level + 1..=3).rev().enumerate() {
-        let new = tables + 4096 * i as u64;
-        let index = (va >> level_shift(below)) as usize & 511;
-        // SAFETY: our own table, not in use yet. `level` is at least 1, so
-        // there are at most two.
-        unsafe { (new as *mut u64).wrapping_add(index).write_volatile(desc) };
-        desc = new | DESC_TABLE_OR_PAGE | DESC_VALID;
-    }
-    // SAFETY: `hole` was invalid and is writable. The new tables are
-    // complete before the CPU can find them.
-    unsafe {
-        asm!("dsb ishst", options(nostack, preserves_flags));
-        hole.write_volatile(desc);
-        asm!("dsb ishst", "isb", options(nostack, preserves_flags));
-    }
-    check_device_page(va)?;
-    Ok(3 - level)
+/// As [`map_like`], for up to six further pages in a boot.
+///
+/// # Safety
+/// As for [`map_like`]. Not from two places at once.
+#[cfg(feature = "orin-rates")]
+pub unsafe fn map_one_more(va: u64, like: u64) -> Result<u32, &'static str> {
+    let next = MORE_USED.load(Relaxed);
+    let Some(more) = MORE.get(next) else {
+        return if check_device_page(va).is_ok() {
+            Ok(0)
+        } else {
+            Err("no more pages can be added")
+        };
+    };
+    map_like!(va, like, more.0.get() as u64, {
+        MORE_USED.store(next + 1, Relaxed);
+        false
+    })
 }

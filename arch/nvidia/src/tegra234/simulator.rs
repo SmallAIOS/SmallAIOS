@@ -16,6 +16,9 @@
 //! for each part; and the CPU sees what the GPU wrote to memory only after it
 //! has invalidated its caches.
 
+#[cfg(feature = "orin-rates")]
+extern crate std;
+
 use alloc::{
     boxed::Box,
     format,
@@ -724,6 +727,15 @@ impl Registers for Gpu {
 
 /// The kernel's side: what `arch/aarch64/src/gpu.rs` does on the board.
 pub struct Orin {
+    /// The reading stage of `orin-llm-speed-v1` was asked for.
+    #[cfg(feature = "orin-rates")]
+    pub reads_units: bool,
+    /// What step 2 told the board of the units in force.
+    #[cfg(feature = "orin-rates")]
+    pub units_told: Option<(Option<u32>, Option<u32>)>,
+    /// When case 2's minute began and ended, in launches of step 9.
+    #[cfg(feature = "orin-rates")]
+    pub minutes: Vec<(bool, usize)>,
     pub chip: Shared,
     client: Client<Wire>,
     asked: u64,
@@ -847,6 +859,12 @@ impl Orin {
             receive: [0; 64],
         }));
         Self {
+            #[cfg(feature = "orin-rates")]
+            reads_units: false,
+            #[cfg(feature = "orin-rates")]
+            units_told: None,
+            #[cfg(feature = "orin-rates")]
+            minutes: Vec::new(),
             client: Client::new(Wire(chip.clone()), BPMP_LIMIT),
             chip,
             asked: 0,
@@ -980,7 +998,41 @@ impl Orin {
     }
 }
 
+#[cfg(feature = "orin-rates")]
+std::thread_local! {
+    /// How many launches a stage wants as its load before step 10, and how many
+    /// of them went well.
+    pub static LOAD: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
 impl Board for Orin {
+    #[cfg(feature = "orin-rates")]
+    fn reads_units(&self) -> bool {
+        self.reads_units
+    }
+    #[cfg(feature = "orin-rates")]
+    fn units_in_force(&mut self, tpcs_off: Option<u32>, fbps_off: Option<u32>) {
+        self.units_told = Some((tpcs_off, fbps_off));
+    }
+    #[cfg(feature = "orin-rates")]
+    fn minute(&mut self, begins: bool) {
+        let doorbells = self.chip.borrow().copy.as_ref().unwrap().doorbells;
+        self.minutes
+            .push((begins, doorbells - 2 - super::matrix_tests::BEFORE));
+        if !begins {
+            // As long as the kernel's own line.
+            self.say(format_args!("power in the minute: {:.<380}", ""));
+        }
+    }
+    #[cfg(feature = "orin-rates")]
+    fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
+        LOAD.with(|load| {
+            let (wanted, _) = load.get();
+            let done = (0..wanted).filter(|_| launch().is_ok()).count();
+            load.set((wanted, done));
+        });
+    }
+
     type Registers = Gpu;
     const WATCH_SECONDS: u64 = WATCH_SECONDS;
 

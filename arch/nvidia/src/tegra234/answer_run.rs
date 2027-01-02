@@ -34,6 +34,7 @@ use super::channel_run::{Gap, NO_MEMORY};
 use super::compute::Step;
 use super::context_report::Reached;
 use super::launch::{entry_of, place_of};
+use super::launch_times::{Lap, Laps};
 use super::matrix::{Shape, COPIES};
 use super::matrix_run::{speed, LOOK_EVERY_US};
 use super::programs::check_clocks;
@@ -85,6 +86,8 @@ pub(super) struct Answered {
     parts: [OfPart; 3],
     said: Option<Said>,
     gap: Option<Gap>,
+    /// The split of the part that runs, in an image that measures.
+    pub laps: Laps,
 }
 
 impl Answered {
@@ -92,7 +95,23 @@ impl Answered {
         parts: [OfPart::NONE; 3],
         said: None,
         gap: None,
+        laps: Laps::NONE,
     };
+}
+
+/// What a part is called on serial.
+const fn name_of(part: Part) -> &'static str {
+    match part {
+        Part::Compared => "one token, compared",
+        Part::Answer => "the answer",
+        Part::Checked => "the second pass, compared",
+    }
+}
+
+fn shape_of(product: Product) -> Shape {
+    let [rows, cols] =
+        [product.rows, product.cols].map(|number| u32::try_from(number).unwrap_or(0));
+    Shape { rows, cols }
 }
 
 /// The GPU as the model sees it.
@@ -129,7 +148,12 @@ impl<B: Board> Gpu for OnTheChannel<'_, '_, '_, B> {
             let last = me.step.gap.map_or(0, |gap| gap.last);
             match me.step.going.since(last) {
                 ..SOON_US => Ok(()),
-                _ => me.serve(),
+                _ => {
+                    me.step.lap_from_here();
+                    me.serve()?;
+                    me.step.lap(Lap::Pmu);
+                    Ok(())
+                }
             }
         })
     }
@@ -181,6 +205,7 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
             }
         }
         self.part = Some(part);
+        self.step.laps_begin();
         self.began = self.step.going.board.now();
         self.looked = self.began;
         self.serve()
@@ -197,6 +222,8 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         self.is_ours(true);
         self.step.tell_part(part);
         served?;
+        let beside = self.step.own.answered.parts[part as usize].beside;
+        self.step.tell_laps(name_of(part), beside)?;
         self.look()
     }
 
@@ -231,15 +258,19 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
     ) -> Result<(), Failure> {
         const NONE: Failure = Failure::Answer("it asks for a product outside of all parts");
         let part = self.part.ok_or(NONE)?;
+        self.step.lap_from_here();
         self.serve()?;
+        self.step.lap(Lap::Pmu);
         if self.step.going.since(self.looked) >= LOOK_EVERY_US {
             self.look()?;
+            self.step.lap(Lap::Memory);
         }
         let number = self.step.launches() + 1;
         if let Some(gap) = &mut self.step.gap {
             gap.launch_begins(number);
         }
         let start = self.step.going.board.now();
+        self.step.lap_from_here();
         let kernel = self
             .step
             .product_given(self.submitted, product, input, output)?;
@@ -248,7 +279,10 @@ impl<B: Board> OnTheChannel<'_, '_, '_, B> {
         of_part.kernels.add(kernel);
         of_part.beside.add(all.saturating_sub(kernel));
         of_part.bytes += product.rows as u64 * product.cols as u64 * 2;
+        self.step.launched(shape_of(product), kernel);
+        self.step.lap_from_here();
         self.serve()?;
+        self.step.lap(Lap::Pmu);
         self.is_ours(false);
         Ok(())
     }
@@ -348,9 +382,7 @@ impl<B: Board> Step<'_, '_, B> {
         let wrong = |why| Failure::Launch(launch as u32 + 1, why);
         let board = &mut *self.going.board;
         let clean = |piece| board.clean_and_invalidate(piece);
-        let [rows, cols] =
-            [product.rows, product.cols].map(|number| u32::try_from(number).unwrap_or(0));
-        let weights = (product.at, Shape { rows, cols });
+        let weights = (product.at, shape_of(product));
         let ready = matrix
             .prepare_given(weights, input, vector, memory, clean)
             .map_err(wrong)?;
@@ -366,13 +398,16 @@ impl<B: Board> Step<'_, '_, B> {
             });
             first_and_second(Err(why), later).map_err(wrong)?;
         }
+        self.lap(Lap::Read);
         let matrix = self.own.matrix.as_ref().ok_or(NO_MEMORY)?;
         let board = &mut *self.going.board;
         matrix
             .look_beside(ready.place, |piece| board.clean_and_invalidate(piece))
             .map_err(wrong)?;
+        self.lap(Lap::Beside);
         // A fault that left the results alone.
         self.trouble()?;
+        self.lap(Lap::Errors);
         Ok(took)
     }
 
@@ -402,11 +437,7 @@ impl<B: Board> Step<'_, '_, B> {
     /// The times of a part, right after it: what comes later may fail.
     #[inline(never)]
     fn tell_part(&mut self, part: Part) {
-        let name = match part {
-            Part::Compared => "one token, compared",
-            Part::Answer => "the answer",
-            Part::Checked => "the second pass, compared",
-        };
+        let name = name_of(part);
         let part = self.own.answered.parts[part as usize];
         let rate = speed(part.bytes, part.kernels.sum);
         self.going.tell(format_args!(

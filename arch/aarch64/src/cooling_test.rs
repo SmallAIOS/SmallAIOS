@@ -33,6 +33,7 @@
 //! | `llm-tiny`, `llm-slow` | with `llm`: the prompt of the tiny test model; 20 ms more before every operator |
 //! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
 //! | `gpu-…` | with `orin-gpu`: see `gpu_test.rs` |
+//! | `rate-…`, `ina-…`, `power…` and more | with `rates-test`: see `rates_test.rs` |
 //! | `pcie-…` | with `pcie-probe-test`: see `pcie_test.rs` |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
@@ -68,6 +69,14 @@ pub fn has_parts(first: &str, second: &str) -> bool {
                 .is_some_and(|rest| rest == second.as_bytes())
         })
     })
+}
+
+/// What follows `prefix` in the flag that begins with it.
+#[cfg(feature = "rates-test")]
+pub fn value_of(prefix: &str) -> Option<&'static str> {
+    flags()?
+        .split(|&b| b == 0)
+        .find_map(|flag| core::str::from_utf8(flag.strip_prefix(prefix.as_bytes())?).ok())
 }
 
 /// The flags in the device tree. Looked for once: that takes most of a
@@ -261,6 +270,10 @@ impl FakeBpmp {
         if crate::gpu_test::since_power("gpu-mute") {
             return;
         }
+        #[cfg(feature = "rates-test")]
+        if crate::rates_test::is_busy() {
+            return;
+        }
         let ours = RECEIVE[STATE / 4].load(Relaxed);
         let next = match (ours, SEND[STATE / 4].load(Relaxed)) {
             (_, SYNC) => ACK,
@@ -280,6 +293,24 @@ impl FakeBpmp {
             return;
         }
         let word = |i: usize| SEND[MESSAGE / 4 + i].load(Relaxed);
+        // The stages that read rates and power, with answers of many words.
+        #[cfg(feature = "rates-test")]
+        if crate::rates_test::takes_long(&word) {
+            return;
+        }
+        #[cfg(feature = "rates-test")]
+        if let Some(answer) = crate::rates_test::answer(&word) {
+            if let Some((error, data)) = answer {
+                RECEIVE[MESSAGE / 4].store(error as u32, Relaxed);
+                for (i, value) in data.into_iter().enumerate() {
+                    RECEIVE[MESSAGE / 4 + 2 + i].store(value, Relaxed);
+                }
+                RECEIVE[WRITE_COUNT / 4].fetch_add(1, Relaxed);
+            }
+            // Taken, whether it is answered or not.
+            SEND[READ_COUNT / 4].store(sent, Relaxed);
+            return;
+        }
         let (error, low): (i32, u32) = match (word(0), word(2)) {
             _ if has("refuses") => (-22, 0),
             #[cfg(feature = "orin-gpu")]

@@ -79,6 +79,9 @@ launches of 450 us in the mean, 8.49 GB/s.
 | The channel's page | says it has read 108 entries of its ring |
 | Most memory, CPU's answer | 67 MiB of heap, 11 KiB of stack; the model used 35 KiB of stack in the GPU step |
 
+The speed stages that follow this run, and what each visit measured, are in
+`granite-orin-speed.md`.
+
 ## What this run does not show
 
 - **The whole model on the GPU.** Only the products with weight matrices ran there.

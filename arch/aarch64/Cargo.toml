@@ -98,6 +98,19 @@ llm = ["model-files", "dep:smallaios-onnx-rt", "smallaios-onnx-rt/decoder"]
 # board with someone beside it, and never beside anything more critical. See
 # `gpu.rs`. Together with `cooling-test`, a stand-in for QEMU: `gpu_test.rs`.
 orin-gpu = ["uefi", "dep:smallaios-arch-nvidia", "smallaios-arch-nvidia/tegra234", "smallaios-kernel/orin-gpu"]
+# The stages of `orin-llm-speed-v1` that only read: the board's rates (T0)
+# and the module's power sensor (T1), each only with its line in
+# `\gpu\stage.txt` beside the kernel. Without that file nothing of it runs
+# and nothing is printed. See `rates.rs`.
+orin-rates = ["orin-gpu", "smallaios-arch-nvidia/orin-rates"]
+# Stage S0 of the same change: measure where the time of an answer goes, each
+# part of a GPU launch and each kind of CPU operator, and tell it. Changes
+# nothing else. Not in the normal image. See `launch_times.rs`.
+launch-times = ["orin-gpu", "llm", "smallaios-arch-nvidia/launch-times"]
+# QEMU only: stand-ins for what those stages read and change, and the stages
+# that change a rate (T2 to T5), of which a kernel for the board holds T2 only.
+# See `rates_test.rs`.
+rates-test = ["orin-rates", "cooling-test", "smallaios-kernel/rates-stand-in"]
 # Bring-up only: print the state of the network chip's PCIe port before and
 # after leaving UEFI. Reads only, and only what is known to have power. With
 # `tegra234`, for a board with someone beside it. See `pcie_probe.rs`.

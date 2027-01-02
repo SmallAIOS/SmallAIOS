@@ -1072,6 +1072,61 @@ jobs:
         if: failure()
         run: tail -n 60 pcie-probe-logs/*.log
 
+  # orin-llm-speed-v1: the stages that read the Orin's rates and its power
+  # sensor, and the rules by which a rate is raised, looked at and taken
+  # back, against stand-ins in QEMU. These rules guard requests for clocks
+  # and power on the one board, so the job is mandatory: it is in the needs
+  # of Change Gates, and nothing in it throws a result away.
+  orin-rates-qemu:
+    name: Orin Rate Stages in QEMU
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-02-01
+          components: rust-src, llvm-tools
+          targets: aarch64-unknown-uefi
+      - name: Install QEMU + AArch64 UEFI firmware + mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64 mtools device-tree-compiler
+      # As in the job above: QEMU can sleep for good in the firmware's
+      # countdown when it uses io_uring.
+      - name: Switch io_uring off for QEMU
+        run: |
+          echo "io_uring_disabled before: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null)"
+          sudo sysctl -w kernel.io_uring_disabled=2
+          echo "io_uring_disabled after: $(cat /proc/sys/kernel/io_uring_disabled)"
+      - name: The checks reject logs they must reject
+        run: scripts/test-orin-rates.sh --self-test
+      - name: Build the two test images
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features rates-test,boot-screen,model-files $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features rates-test,boot-screen,llm,launch-times \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates-llm.efi
+        env:
+          RUSTFLAGS: "-D warnings"
+      - name: Stages that read rates and power, and the rules for raising a rate, with one failure per boot
+        run: scripts/test-orin-rates.sh build/rates.efi rates-logs build/rates-llm.efi
+      - name: The GPU's steps to the answer while the power sensor is looked at
+        if: success() || failure()
+        run: STAGES=1 scripts/test-orin-gpu.sh build/rates.efi rates-logs build/rates-llm.efi
+      - name: Show the logs of a failed rates test
+        # gate-ok: only prints logs after a failure; the step above is the verdict
+        if: failure()
+        run: tail -n 40 rates-logs/*.log
+
   # The unit tests above run on x86 and see only the portable version. Not in
   # the advisory job: this one must be able to fail.
   neon-kernels:
@@ -1154,6 +1209,19 @@ jobs:
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi \
             --no-default-features --features tegra234,boot-screen,orin-gpu,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          # orin-llm-speed-v1: with the stages that read rates and power.
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates $BUILD_STD
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          # And its measuring build, stage S0.
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates,llm,launch-times \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"
@@ -1299,7 +1367,11 @@ jobs:
               # Integration tests under kernel (e.g. model_syscall_conformance)
               # need test-mocks for mock providers and no-global-alloc so the
               # host allocator is used instead of the static KernelAllocator.
-              flags="--features smallaios-kernel/test-mocks,smallaios-kernel/no-global-alloc"
+              # orin-rates (and orin-gpu, which it turns on): the Orin's
+              # power controller requests, power sensor reader, limits table
+              # and stage rules live in kernel/src/tegra234 behind it. Without
+              # it SonarCloud counts that code as absent or uncovered.
+              flags="--features smallaios-kernel/test-mocks,smallaios-kernel/no-global-alloc,smallaios-kernel/orin-rates"
             fi
             if [ "$crate" = "audit-export" ]; then
               # verifiable-audit-log-v1 task 12.4: 85% line floor. Record a miss
@@ -2125,6 +2197,7 @@ jobs:
       - riscv-qemu-smoke
       - aarch64-qemu-smoke
       - neon-kernels
+      - orin-rates-qemu
       - contained-image
       - image-size
       - tla-verify

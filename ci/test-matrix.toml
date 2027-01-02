@@ -131,6 +131,14 @@ features = ["smallaios-arch-nvidia/tegra234"]
 min_tests = 1378
 
 [[group]]
+# The stages that read the Orin's rates and its power sensor, the limits
+# table and the rules for raising a rate (orin-llm-speed-v1). Off by default.
+name = "orin-rates"
+crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
+features = ["smallaios-arch-nvidia/orin-rates", "smallaios-arch-nvidia/launch-times"]
+min_tests = 1490
+
+[[group]]
 # The reader for the network chip's PCIe port and its questions to the power
 # controller (orin-ethernet-rtl8168-v1). Off by default as well, and without
 # the GPU's wider list of requests. Alone, the kernel crate would bring its

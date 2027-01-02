@@ -97,6 +97,8 @@ No signed firmware, no GPU memory access.
 
 ## 10. Speed: step 12
 
+> Planned to move: `orin-llm-speed-v1` takes 10.1 (its group 9), 10.1a (its group 5) and 10.2 (its groups 5, 9 and 10) once the owner agrees. Until then they stay listed here.
+
 - [ ] 10.1 Extend the power controller client for the memory rate message; verify its encoding and that only listed rates are sent
 - [ ] 10.1a Write a kernel that multiplies several vectors in one pass over the panels; verify it as `mv_panel`, and that a prompt reads the weights once for each piece
 - [ ] 10.2 On the board, attended, one change per run: memory rate, GPU rate up to 918 MHz, batched prompt, tensor cores; verify beforehand that the measured power of the stage is at or below 35 W, then that tokens still match and temperature stays below 85 °C

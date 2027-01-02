@@ -16,10 +16,22 @@ pub mod empty_acpi;
 pub mod fan;
 #[cfg(feature = "orin-gpu")]
 pub mod gpu;
+#[cfg(feature = "orin-rates")]
+pub mod i2c;
+#[cfg(feature = "orin-rates")]
+pub mod ina3221;
 #[cfg(feature = "orin-page-watch")]
 pub mod page_watch;
 #[cfg(feature = "orin-pcie")]
 pub mod pcie;
+#[cfg(feature = "orin-rates")]
+pub mod power;
+#[cfg(feature = "orin-rates")]
+pub mod raise;
+#[cfg(feature = "orin-rates")]
+pub mod rates;
+#[cfg(feature = "orin-rates")]
+pub mod stage;
 pub mod tach;
 
 /// Message types.

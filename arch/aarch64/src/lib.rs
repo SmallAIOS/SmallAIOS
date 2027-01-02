@@ -96,6 +96,13 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
+/// Where the time of an answer goes.
+#[cfg(all(
+    feature = "launch-times",
+    not(feature = "contained"),
+    target_os = "uefi"
+))]
+mod launch_times;
 /// An answer from that model.
 #[cfg(all(feature = "llm", target_os = "uefi"))]
 pub mod llm;
@@ -122,6 +129,11 @@ pub mod pcie_probe;
 #[cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]
 mod pcie_test;
 pub mod platform;
+/// The stages that read the Orin's rates and its power sensor.
+#[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+pub mod rates;
+#[cfg(all(feature = "rates-test", target_os = "uefi"))]
+mod rates_test;
 /// Speculative-execution silicon detection + profile selection
 /// (OpenSpec `spec-exec-mitigations-v1`, Phase 3 — aarch64).
 pub mod security;
@@ -508,10 +520,17 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         unsafe {
             pcie_probe::after_exit(dtb_addr as *const core::ffi::c_void)
         };
+        // Only with a line in `\gpu\stage.txt`; without one this does and
+        // says nothing.
+        #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+        rates::run();
         #[cfg(all(feature = "llm", target_os = "uefi"))]
         llm::run();
         #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]
         gpu::run();
+        // A stage that changed a rate and did not end with the GPU's steps.
+        #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+        rates::work_ended();
         #[cfg(feature = "irq-selftest")]
         irq_selftest::run();
         #[cfg(all(

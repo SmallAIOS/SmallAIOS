@@ -165,6 +165,9 @@ pub fn check_rotation() {
 /// Ask for the temperature if a second has passed, and do what follows from
 /// it. Never from an interrupt handler.
 pub fn poll() {
+    // The looks at the module's power, if a stage has begun them.
+    #[cfg(feature = "orin-rates")]
+    crate::rates::poll();
     let due = SENSOR.with(|sensor| {
         let fan_news = sensor.look_at_fan();
         if fan_news.is_none() && counter().wrapping_sub(sensor.asked) < frequency() {
@@ -285,6 +288,44 @@ pub fn ask_for_gpu(request: Request) -> Result<[u32; 2], Error> {
         .unwrap_or(Err(Error::NotPermitted))
 }
 
+/// Ask the power controller one question of the reading stage, through the
+/// one client there is. None of these questions changes anything.
+#[cfg(feature = "orin-rates")]
+pub fn read_rates(
+    read: smallaios_kernel::tegra234::rates::Read,
+) -> Result<smallaios_kernel::tegra234::rates::Reply, Error> {
+    SENSOR
+        .with(|sensor| sensor.client.read(read))
+        .unwrap_or(Err(Error::NotPermitted))
+}
+
+/// The temperature as the sensor shows it now, for a look while a stage holds a
+/// rate: [`millidegrees`] may be a second old and more. The monitor goes on
+/// asking for itself, and judges nothing of this.
+#[cfg(feature = "orin-rates")]
+pub fn millidegrees_now() -> Option<i32> {
+    SENSOR.with(|sensor| sensor.client.temperature(ZONE_TJ_MAX).ok())?
+}
+
+/// One of the few requests of a stage that change something, through the one
+/// client there is.
+#[cfg(feature = "orin-rates")]
+pub fn change(
+    change: smallaios_kernel::tegra234::raise::Change,
+) -> Result<smallaios_kernel::tegra234::rates::Reply, Error> {
+    SENSOR
+        .with(|sensor| sensor.client.change(change))
+        .unwrap_or(Err(Error::NotPermitted))
+}
+
+/// Ask for the clock or the reset of the power sensor's bus, and nothing else.
+#[cfg(feature = "orin-rates")]
+pub fn ask_for_power_sensor(request: Request) -> Result<[u32; 2], Error> {
+    SENSOR
+        .with(|sensor| sensor.client.request_for_power_sensor(request))
+        .unwrap_or(Err(Error::NotPermitted))
+}
+
 /// Ask the power controller about the network chip's PCIe port. Questions
 /// only: the client refuses everything else.
 #[cfg(feature = "pcie-probe")]
@@ -373,6 +414,7 @@ pub fn set_limits(limits: Limits) {
     feature = "cooling-test",
     feature = "heat-board-test",
     feature = "soak-board-test",
+    feature = "orin-rates",
     feature = "llm"
 ))]
 pub fn millidegrees() -> Option<i32> {

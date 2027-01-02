@@ -929,3 +929,49 @@ fn a_write_beside_the_gpus_memory_ends_everything() {
     has(&both, "GPU step 2 of 2 FAILED: unexpected chip");
     has(&both, &changed(&both));
 }
+
+/// The reading stage of `orin-llm-speed-v1`: two more reads in step 2, right
+/// after the other fuses, and nothing else changes.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn the_reading_stage_also_reads_the_units_in_force_and_changes_nothing_else() {
+    let plain = go(Orin::new(), 2);
+    assert!(!plain.text().contains("units in force"));
+    let mut board = Orin::new().value(0x820c38, 0xc).value(0x820d38, 0x2);
+    board.reads_units = true;
+    let board = go(board, 2);
+    has(
+        &board,
+        "units in force, TPCs of GPC 0 off: mask 0xc, so 2 off",
+    );
+    has(&board, "units in force, FBPs off: mask 0x2, so 1 off");
+    // And the board is told both, for the stage that asked for two units.
+    assert_eq!(board.units_told, Some((Some(0xc), Some(0x2))));
+    assert_eq!(plain.units_told, None);
+    let mut wanted = tidy(plain.deeds());
+    let at = wanted
+        .iter()
+        .position(|event| *event == Read(0x820c1c))
+        .unwrap();
+    wanted.splice(at + 1..at + 1, [Read(0x820c38), Read(0x820d38)]);
+    assert_eq!(tidy(board.deeds()), wanted);
+    // Nothing was written that a run without the stage does not write.
+    assert!(regs::STEP_2_AND_UNITS[..regs::STEP_2.len()] == *regs::STEP_2);
+    assert_eq!(regs::STEP_2_AND_UNITS.len(), regs::STEP_2.len() + 2);
+}
+
+/// This crate's tests link the kernel as a kernel for the board is built:
+/// not as its own tests are, and without QEMU's stand-in. Such a kernel knows
+/// the one memory floor, and its image offers one stage that changes a rate:
+/// T2, which sends that floor.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn a_kernel_for_the_board_knows_one_floor_and_offers_only_t2_with_it() {
+    use smallaios_kernel::tegra234::raise::Floor;
+    use smallaios_kernel::tegra234::stage::{Image, Stage};
+    assert!(Floor::chosen().is_some());
+    for (stage, rates) in Image::BOARD.stages {
+        assert_eq!(stage.changes_a_rate(), *stage == Stage::T2);
+        assert!(rates.is_empty());
+    }
+}

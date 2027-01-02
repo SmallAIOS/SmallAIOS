@@ -56,7 +56,16 @@ pub(super) const fn may_enable(clock: u32) -> bool {
     matches!(clock, CLK_GPUSYS | CLK_GPC0 | CLK_GPC1 | CLK_FUSE)
 }
 
+/// The highest rate that the GPU's own requests may ask for. A kernel with
+/// the rate stages of `orin-llm-speed-v1` asks for more than the first rate
+/// only through `raise::Change`, which wants to know how many units the GPU
+/// shows.
+#[cfg(not(feature = "orin-rates"))]
+const SET_MAX_HZ: u64 = GPC_MAX_HZ;
+#[cfg(feature = "orin-rates")]
+const SET_MAX_HZ: u64 = GPC_FIRST_HZ;
+
 /// Whether a clock may be set to this rate. Zero is not a rate.
 pub(super) const fn may_set(clock: u32, rate: u64) -> bool {
-    matches!(clock, CLK_GPC0 | CLK_GPC1) && rate != 0 && rate <= GPC_MAX_HZ
+    matches!(clock, CLK_GPC0 | CLK_GPC1) && rate != 0 && rate <= SET_MAX_HZ
 }

@@ -430,6 +430,11 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::gpu::read_limit(image_handle, system_table)
         };
         // SAFETY: as above.
+        #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
+        unsafe {
+            crate::rates::read_stage(image_handle, system_table)
+        };
+        // SAFETY: as above.
         #[cfg(feature = "thermal-probe")]
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)

@@ -38,7 +38,12 @@ const FIRST_PRODUCTS: u32 = 41;
 /// Of a matrix. The largest one of step 9 has 6272 rows, and takes 0.7 s here
 /// instead of milliseconds: all 41 products were right, and took longer than the
 /// step may. The minute of case 2 has still fewer, so that the ring goes round.
+/// Under a stage's looks no launch may take long, so its matrices are as small.
 pub fn most_rows(case: Case) -> u32 {
+    #[cfg(feature = "rates-test")]
+    if crate::rates_test::is_staged() {
+        return 128;
+    }
     match case {
         Case::Minute => 128,
         Case::Products | Case::Window => 512,
@@ -78,6 +83,12 @@ static HANGS: AtomicBool = AtomicBool::new(false);
 static LATE_PLACE: AtomicU64 = AtomicU64::new(0);
 static LATE_VALUE: AtomicU32 = AtomicU32::new(0);
 static LATE_FLUSHES: AtomicU32 = AtomicU32::new(0);
+/// Products after case 1 whose matrix is in the GPU's own memory: those of the
+/// minute, or the load of a stage that raises a rate. Those of step 10 are
+/// counted without them.
+static OF_LOAD: AtomicU32 = AtomicU32::new(0);
+/// Where the window with weights begins for the GPU.
+const WINDOW: u64 = 0x4000_0000;
 /// The vector of the last matrix product.
 static LAST_INPUT: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +119,12 @@ pub fn is_hot() -> bool {
             || wrong_product("hot")
             || wrong_answer("hot")
             || wrong_answer("checked-hot"))
+}
+
+/// Step 9 has started its first matrix product.
+#[cfg(feature = "rates-test")]
+pub fn matrix_begun() -> bool {
+    STARTED.load(Relaxed) > BEFORE
 }
 
 /// After the first launches the log would only repeat itself.
@@ -259,12 +276,23 @@ fn product(
 ) {
     let start = counter();
     assert_eq!((blocks * threads, threads), (u64::from(rows), 128));
+    let is_load = number > FIRST_PRODUCTS && weights < WINDOW;
+    let number = if is_load {
+        OF_LOAD.fetch_add(1, Relaxed);
+        number
+    } else {
+        number - OF_LOAD.load(Relaxed)
+    };
+    #[cfg(feature = "rates-test")]
+    let wrong_load = is_load && crate::rates_test::load().is_err();
+    #[cfg(not(feature = "rates-test"))]
+    let wrong_load = false;
     let wrong = |what| number == 3 && wrong_product(what);
     // Launch 201 + 41 + 310 of the boot: its place is used for the third time.
     let in_minute = |what| number == FIRST_PRODUCTS + 310 && wrong_product(what);
-    let in_compared = |what| number == WRONG_COMPARED && wrong_answer(what);
-    let in_answer = |what| number == WRONG_ANSWER && wrong_answer(what);
-    let in_checked = |what| number == WRONG_CHECKED && wrong_answer(what);
+    let in_compared = |what| !is_load && number == WRONG_COMPARED && wrong_answer(what);
+    let in_answer = |what| !is_load && number == WRONG_ANSWER && wrong_answer(what);
+    let in_checked = |what| !is_load && number == WRONG_CHECKED && wrong_answer(what);
     if wrong("hang")
         || wrong("hot")
         || in_minute("minute-hang")
@@ -280,7 +308,7 @@ fn product(
     let is_old = wrong("old-input")
         || in_minute("minute-input")
         || in_compared("old-input")
-        || number == WRONG_STEP && wrong_answer("step-input");
+        || !is_load && number == WRONG_STEP && wrong_answer("step-input");
     let input = if is_old { before } else { input };
     let (start_of_high, end_of_high) = weights_memory();
     // The first one reads from the region, then come 45 tiles.
@@ -325,7 +353,7 @@ fn product(
             let mut value = ((a + b) + (c + d)).to_bits();
             let place = see(output + 4 * row, true);
             match row {
-                100 if wrong("wrong-row") => value ^= 1 << 31,
+                100 if wrong("wrong-row") || wrong_load => value ^= 1 << 31,
                 100 if wrong("bits-only") => value ^= 1,
                 // The matrices have 16 rows at least, and the rest is zeros.
                 3 if in_compared("wrong-row") => value ^= 1 << 31,
@@ -335,7 +363,9 @@ fn product(
                 3 if in_answer("both-bits") || in_checked("both-bits") => value ^= 1,
                 // From the second word on every sign is wrong: numbers, and no fault
                 // but in what they say.
-                _ if number >= SECOND_WORD && wrong_answer("wrong-word") => value ^= 1 << 31,
+                _ if !is_load && number >= SECOND_WORD && wrong_answer("wrong-word") => {
+                    value ^= 1 << 31
+                }
                 3 if in_answer("no-number") => value = 0x7fc0_0000,
                 3 if in_answer("no-row") => continue,
                 3 if in_answer("late-result") => {

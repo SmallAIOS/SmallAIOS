@@ -41,6 +41,14 @@ test-mocks = []
 # `orin-ga10b-compute-v1`). Off by default: without it those requests do not
 # exist.
 orin-gpu = []
+# Reading the Orin's rates and its power sensor (OpenSpec `orin-llm-speed-v1`,
+# stages T0 and T1), the rules by which a rate may be raised, and the requests
+# of the target stages T2 to T5 (`tegra234::raise`). Off by default: without
+# it none of those requests exists.
+orin-rates = ["orin-gpu"]
+# A made-up I2C controller with the power sensor behind it, for tests on a PC
+# and in QEMU. Never in a build for the board.
+rates-stand-in = ["orin-rates"]
 # The two questions about the PCIe port of the Orin's network chip, and the
 # reader for its configuration space (OpenSpec `orin-ethernet-rtl8168-v1`).
 orin-pcie = []

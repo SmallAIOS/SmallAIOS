@@ -511,6 +511,121 @@ fn a_model_answers_with_the_gpu() {
     assert!(!events[..at].iter().any(touched));
 }
 
+/// Stage S0: each part of step 10 has its split, the parts of a launch add up, and
+/// each shape is counted.
+#[cfg(feature = "launch-times")]
+#[test]
+fn each_part_of_a_launch_is_measured() {
+    // Here each flush is busy at its first look, and done at the next one.
+    let (result, _) = go(None, |_| {});
+    passed(&result);
+    let board = &result.0;
+    let all = text(board);
+    for (name, launches) in [
+        ("one token, compared", 3),
+        ("the answer", 300),
+        ("the second pass, compared", 300),
+    ] {
+        let of = launches / 3;
+        let start = format!("\n{name}, us beside each launch: prepare ");
+        assert_eq!(all.matches(&start).count(), 1, "{all}");
+        has(
+            board,
+            format_args!(
+                "\n{name}: flushes not done at the first look: {launches}, {launches} and {launches} of {launches} each. "
+            ),
+        );
+        has(
+            board,
+            format_args!("\n{name}, from doorbell to mark in the mean: 128x1024 {of} times "),
+        );
+        for shape in ["256x1024", "128x2048"] {
+            has(board, format_args!(", {shape} {of} times "));
+        }
+    }
+    // The whole beside a launch is the one that is told without the split, too.
+    for line in all
+        .lines()
+        .filter(|line| line.contains(" us beside each launch: "))
+    {
+        let (_, ends) = line.rsplit_once(". Together ").unwrap();
+        let (parts, whole) = ends.split_once(" of ").unwrap();
+        let [parts, whole] = [parts, whole].map(|us| us.parse::<f64>().unwrap());
+        assert!((parts - whole).abs() <= whole * 0.05, "{line}");
+    }
+    assert!(!all.contains("DO NOT ADD UP"), "{all}");
+}
+
+/// In an image that does not measure nothing of it is told.
+#[cfg(not(feature = "launch-times"))]
+#[test]
+fn nothing_of_a_launch_is_split_without_the_feature() {
+    let (result, _) = go(None, |_| {});
+    passed(&result);
+    let all = text(&result.0);
+    for line in [
+        "beside each launch: ",
+        "at the first look",
+        "to mark in the mean",
+    ] {
+        assert!(!all.contains(line), "{all}");
+    }
+}
+
+/// A stage that raises the memory's rate gets the launches of a token as its
+/// load, between case 1 and step 10, each with its own vector and compared.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn a_stage_gets_its_load_before_the_answer() {
+    use super::matrix_run::{shape_in_round, task_of_minute};
+    use super::simulator::LOAD;
+    const WANTED: usize = 200;
+    LOAD.set((WANTED, 0));
+    let (result, _) = go(None, |_| {});
+    assert_eq!(LOAD.take(), (WANTED, WANTED));
+    let (board, end) = &result;
+    assert_eq!(*end, Ok(true), "{}", board.text());
+    let all = board.text();
+    for line in [
+        "200 launches of the minute, whole tokens: 1\n",
+        "THE MATRIX PRODUCT IS RIGHT: 241 of 241, bits equal in 241 of 241. ",
+        "THE MODEL HAS ANSWERED WITH ALL ITS MATRIX PRODUCTS ON THE GPU: 300 products in 300",
+    ] {
+        assert!(all.contains(line), "no '{line}' in:\n{all}");
+    }
+    no_long_gap(board);
+    let chip = board.chip.borrow();
+    let launches = &chip.copy.as_ref().unwrap().kernels.launches[EARLIER..];
+    assert_eq!(launches.len(), WANTED + ALL);
+    for (number, (program, places, rows)) in launches[..WANTED].iter().enumerate() {
+        let shape = super::matrix::SHAPES[shape_in_round(number % 184)];
+        assert_eq!((*program, *rows), (Program::Product, shape.rows.min(128)));
+        let copy = task_of_minute(number).copy.unwrap() as u64;
+        assert_eq!(places[1], 0x100e_8000 + 0x2000 * copy, "{number}");
+    }
+}
+
+/// The launch that fails is the last one, whatever the stage asks for after it,
+/// and step 10 does not begin. The failure is the launch's own.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn a_launch_that_fails_in_a_stages_load_is_the_last_one() {
+    use super::simulator::LOAD;
+    LOAD.set((50, 0));
+    let faults = vec![(EARLIER + 10, Fault::Nothing)];
+    let (result, _) = go(None, |board| {
+        change_kernels(board, |kernels| kernels.faults = faults)
+    });
+    assert_eq!(LOAD.take(), (50, 10));
+    let (board, end) = &result;
+    assert!(matches!(end, Err(End::SwitchOff(_))), "{end:?}");
+    let all = board.text();
+    assert!(all.contains("GPU step 9 of 10 FAILED: "), "{all}");
+    assert!(!all.contains("GPU step 10: "), "{all}");
+    let chip = board.chip.borrow();
+    assert_eq!(chip.copy.as_ref().unwrap().doorbells, 2 + EARLIER + 11);
+}
+
 /// Up to the first doorbell of step 10 nothing of the chip notices the limit. The
 /// weights are in the tables, so only what is written there may differ.
 #[test]

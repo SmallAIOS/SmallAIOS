@@ -399,6 +399,8 @@ fn answer() -> Result<(), Failure> {
             true
         },
     )?;
+    #[cfg(all(feature = "launch-times", not(feature = "contained")))]
+    let rates = crate::launch_times::Rates::now();
     let speed = measured.speed;
     #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
     let logits = measured.logits.take();
@@ -427,6 +429,8 @@ fn answer() -> Result<(), Failure> {
         speed.step_ms(),
         Rate(speed.step_rate())
     );
+    #[cfg(all(feature = "launch-times", not(feature = "contained")))]
+    say!("{}", rates.line("the CPU's"));
     say!(
         "Longest time between two checks: {} ms while loading, {} ms while answering",
         speed.milliseconds(loading),
@@ -553,6 +557,11 @@ pub(crate) fn on_own_stack(mut work: &mut dyn FnMut()) -> Option<usize> {
 /// Answer the prompt, if there is a model. Whatever fails, this returns;
 /// only running out of memory or stack is fatal.
 pub fn run() {
+    #[cfg(all(feature = "orin-rates", not(feature = "contained")))]
+    if !crate::rates::may_work() {
+        uart::puts("[llm]  No answer: a stage fell back or stopped in this boot\n");
+        return;
+    }
     if model::files().is_empty() {
         uart::puts("[llm]  No model, no answer\n");
         show(
@@ -591,4 +600,7 @@ pub(crate) fn say_highest_temperature() {
             say!("Highest temperature: {sign}{whole}.{tenth} C");
         }
     }
+    // Beside every answer, in a boot with a stage: the module's input.
+    #[cfg(all(feature = "orin-rates", not(feature = "contained")))]
+    crate::rates::say_power();
 }

@@ -83,6 +83,15 @@ static GPC_HZ: AtomicU32 = AtomicU32::new(918_000_000);
 
 /// Whether the GPU's power was asked for.
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// Whether the state of the GPU's power domain was asked for.
+#[cfg(feature = "rates-test")]
+static STATE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the GPU's power was asked for.
+#[cfg(feature = "rates-test")]
+pub fn power_asked() -> bool {
+    ASKED.load(Relaxed)
+}
 
 /// Whether the power controller has this fault by now.
 pub fn since_power(flag: &str) -> bool {
@@ -123,6 +132,17 @@ pub fn answer(number: u32, first: u32, second: u32, third: u32) -> Option<Option
         uart::puts(" Hz\n");
     }
     let low = match (number, first >> 24) {
+        // `gpu-power-off`: the domain reads "off" until its power is asked
+        // for. Without the flag it reads "on" from the start, as the board's.
+        #[cfg(feature = "rates-test")]
+        (66, _)
+            if first == 2
+                && has("gpu-power-off")
+                && !ASKED.load(Relaxed)
+                && !(has("gpu-power-on-later") && STATE_ASKED.swap(true, Relaxed)) =>
+        {
+            0
+        }
         (66, _) => 1,
         (22, 6) => u32::from(clock == 31),
         (22, 1) if has("gpu-fast") && ON.load(Relaxed) & GPC != 0 => 918_000_000,
@@ -610,6 +630,12 @@ impl Registers for Gpu {
             0x82_0410 if has("gpu-ones") => u32::MAX,
             0x82_0434 | 0x82_0410 | 0x82_05EC => 1,
             0x82_0C1C => 2,
+            // Read only in the stage that reads the units in force: no TPC
+            // off, one FBP off.
+            #[cfg(feature = "rates-test")]
+            0x82_0C38 => crate::rates_test::tpcs_off(),
+            #[cfg(feature = "rates-test")]
+            0x82_0D38 => 2,
             0x12_004C => 4 * u32::from(ring),
             0x12_0050 => u32::from(!has("gpu-ring-fails")),
             0x12_0058 => u32::from(ring || has("gpu-ring-fails")),

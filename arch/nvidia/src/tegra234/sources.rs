@@ -122,6 +122,45 @@ fn compare(document: &str, code: &[(&str, u64)]) -> Vec<String> {
     wrong
 }
 
+/// The section of the reading stage and the power sensor has a column of its
+/// own, because its constants exist only with `orin-rates`.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn every_constant_of_the_reading_stage_has_its_row() {
+    use smallaios_kernel::tegra234::{i2c, ina3221, rates};
+    let document = document();
+    let (_, section) = document
+        .split_once("## Reading stage and power sensor")
+        .unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    assert!(section.contains("| In code, with `orin-rates` |"));
+    let section = section.replace("| In code, with `orin-rates` |", "| In code |");
+    let code = [rates::SOURCED, i2c::SOURCED, ina3221::SOURCED].concat();
+    assert!(code.len() >= 80);
+    assert_eq!(compare(&section, &code), Vec::<String>::new());
+    // And it notices a difference.
+    let mut changed = code.clone();
+    changed[0].1 ^= 1;
+    assert_eq!(compare(&section, &changed).len(), 1);
+}
+
+/// And so has the section of the requests that change something.
+#[cfg(feature = "orin-rates")]
+#[test]
+fn every_constant_of_the_target_stages_has_its_row() {
+    use smallaios_kernel::tegra234::raise;
+    let document = document();
+    let (_, section) = document.split_once("## Target stages").unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    assert!(section.contains("| In code, with `orin-rates` |"));
+    let section = section.replace("| In code, with `orin-rates` |", "| In code |");
+    assert!(raise::SOURCED.len() >= 10);
+    assert_eq!(compare(&section, raise::SOURCED), Vec::<String>::new());
+    let mut changed = raise::SOURCED.to_vec();
+    changed[2].1 ^= 1;
+    assert_eq!(compare(&section, &changed).len(), 1);
+}
+
 #[test]
 fn every_constant_has_its_row_and_every_row_its_constant() {
     assert_eq!(compare(&document(), &code()), Vec::<String>::new());
@@ -292,11 +331,11 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 54,
+        looked_at, 55,
         "access, acr, acr_files, acr_image, acr_walk, answer, answer_run, buffers, channel, channel_run, channel_walk, commands, \
          compute, context, context_lists, context_report, context_walk, copy, copy_ask, copy_report, copy_stop, devices, falcons, \
          finish, firmware, first_context, floorsweep, image, instance, launch, \
-         launch_commands, launch_walk, lines, matrix, matrix_run, mod, netlist, node, \
+         launch_commands, launch_times, launch_walk, lines, matrix, matrix_run, mod, netlist, node, \
          page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, probe, \
          programs, region, report, steps, vector, vector_run, weights, window"
     );

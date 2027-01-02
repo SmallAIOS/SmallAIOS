@@ -153,6 +153,12 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
     }
 }
 
+/// How many of the GPU's steps `\gpu\step.txt` permits in this boot.
+#[cfg(feature = "orin-rates")]
+pub(crate) fn permitted_steps() -> u32 {
+    LIMIT.load(Relaxed)
+}
+
 /// Do the permitted steps. Call once, with the fan and the timer running.
 /// Returns, unless something wrote where it should not or a step failed after
 /// it had changed the GPU: then the board is switched off. After steps
@@ -160,6 +166,21 @@ pub unsafe fn read_limit(image: Handle, system_table: *const SystemTable) {
 /// somebody cuts the power, and the board does nothing but cool and say so.
 pub fn run() {
     let limit = LIMIT.swap(0, Relaxed);
+    if limit == 0 {
+        return;
+    }
+    #[cfg(feature = "orin-rates")]
+    if !crate::rates::may_work() {
+        say(format_args!(
+            "Not started, the GPU stays untouched: a stage fell back or stopped in this boot"
+        ));
+        return;
+    }
+    // A stage that asked for two of the GPU's units ends the steps early, or
+    // does not let the GPU start at all.
+    #[cfg(feature = "orin-rates")]
+    let limit = crate::rates::gpu_steps(limit);
+    #[cfg(feature = "orin-rates")]
     if limit == 0 {
         return;
     }
@@ -198,6 +219,14 @@ pub fn run() {
         limit,
     );
     let end = tegra234::run(&mut board, limit);
+    // A stage that changed a rate ends here, whatever follows: the rates
+    // before are asked for. Steps that failed are a wrong result to it: a
+    // wrong token, a product or a logit with other bits, a launch without an
+    // end.
+    #[cfg(feature = "orin-rates")]
+    crate::rates::after_gpu_steps(
+        matches!(end, End::SwitchOff(_)).then_some("the GPU's steps did not end well"),
+    );
     #[cfg(feature = "cooling-test")]
     crate::gpu_test::stack_ends();
     match end {
@@ -271,6 +300,26 @@ impl Board for Orin {
 
     fn may_begin(&mut self) -> Result<(), Reason> {
         work_gate::begin().map(drop)
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn reads_units(&self) -> bool {
+        crate::rates::reads_units()
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn units_in_force(&mut self, tpcs_off: Option<u32>, fbps_off: Option<u32>) {
+        crate::rates::units_shown(tpcs_off, fbps_off);
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn minute(&mut self, begins: bool) {
+        crate::rates::minute(begins);
+    }
+
+    #[cfg(feature = "orin-rates")]
+    fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
+        crate::rates::raise_with(launch);
     }
 
     fn changes_now(&mut self) {

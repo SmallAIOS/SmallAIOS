@@ -45,7 +45,18 @@ pub trait MatrixProduct {
     fn between(&mut self) -> Result<(), DecoderError> {
         Ok(())
     }
+
+    /// From now on the session works on this: an operator by its name in the
+    /// graph, [`BOOKKEEPING`] or [`LOOKS`]. None: a pass has ended. Only for
+    /// somebody who measures; it changes nothing.
+    fn at_work(&mut self, _kind: Option<&str>) {}
 }
+
+/// What the session does around its operators: which tensor is needed until when,
+/// taking results and dropping them, the cache, the logits as numbers.
+pub const BOOKKEEPING: &str = "bookkeeping";
+/// The work gate and [`MatrixProduct::between`].
+pub const LOOKS: &str = "looks at the board";
 
 impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
     fn multiply(
@@ -60,6 +71,10 @@ impl<P: MatrixProduct + ?Sized> MatrixProduct for &mut P {
 
     fn between(&mut self) -> Result<(), DecoderError> {
         (**self).between()
+    }
+
+    fn at_work(&mut self, kind: Option<&str>) {
+        (**self).at_work(kind);
     }
 }
 
@@ -206,6 +221,10 @@ impl<P: MatrixProduct, B: FnMut() -> Result<(), DecoderError>> MatrixProduct for
 
     fn between(&mut self) -> Result<(), DecoderError> {
         self.products.between()
+    }
+
+    fn at_work(&mut self, kind: Option<&str>) {
+        self.products.at_work(kind);
     }
 }
 
