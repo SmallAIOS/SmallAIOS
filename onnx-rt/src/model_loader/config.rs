@@ -1410,7 +1410,7 @@ mod tests {
 
     // --- Granite ---
 
-    const GRANITE_FIXTURE: &str = include_str!("../../tests/fixtures/granite-tiny/config.json");
+    const GRANITE_FIXTURE: &str = include_str!("../../tests/fixtures/starry-night/config.json");
 
     #[test]
     fn detects_granite_architecture() {

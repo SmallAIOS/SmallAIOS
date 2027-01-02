@@ -10,9 +10,9 @@
 
 ## 2. G0: the scalar design builds (PC, needs O1 and O2)
 
-- [ ] 2.1 Build the public port unchanged, with the pinned Vivado; verify timing at 66.667 MHz and record LUTs, block RAM and DSP by part
-- [ ] 2.2 Apply our configuration: 2 GiB cacheable, window borders with their error register, design version register, fan pin; verify the build is inside the budget with room for the vector unit, and compare the device tree with QEMU's
-- [ ] 2.3 Replace the port's boot ROM by an own one that touches no device and jumps to the firmware with the hart number in `a0` and the loader's device-tree address in `a1`; verify in simulation that the same design starts with the trees for 33.333 and 66.667 MHz and the serial text is readable at both
+- [ ] 2.1 Build the public port unchanged, with the pinned Vivado; verify timing at 66.667 MHz and record LUTs, block RAM and DSP by part. (2027-01-01: a trial build did this with Vivado 2026.1, figures in `design.md` D6. Open until the version, the sources and the toolchain are pinned by task 1.3 and the build is repeated from the pins.)
+- [ ] 2.2 Apply our configuration: 2 GiB cacheable, window borders with their error register, design version register, fan pin; remove the crossbar ports we do not use and look for a smaller atomic unit (D6: the trial build left 14,728 LUTs); verify the build is inside the budget with room for the vector unit, and compare the device tree with QEMU's
+- [ ] 2.3 Replace the port's boot ROM by an own one that touches no device and starts at the first address of the ROM (no build-id note before it, D6) and jumps to the firmware with the hart number in `a0` and the loader's device-tree address in `a1`; verify in simulation that the same design starts with the trees for 33.333 and 66.667 MHz and the serial text is readable at both
 - [ ] 2.4 Record G0. If the scalar part leaves less than 15,000 LUTs below the ceiling, stop and bring the owner the choices of `design.md` D6
 
 ## 3. G1: simulation and ARM program (PC, needs O4 and groups 1 to 3 of the QEMU change)

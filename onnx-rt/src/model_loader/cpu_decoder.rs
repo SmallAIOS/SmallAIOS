@@ -1049,7 +1049,7 @@ mod tests {
             diff <= tolerance,
             "max |Δlogit| = {diff}, tolerance {tolerance}"
         );
-        std::println!("granite-tiny full pass: max |Δlogit| = {diff:e}");
+        std::println!("starry-night full pass: max |Δlogit| = {diff:e}");
         // The reference values are not all alike, so agreement is not
         // vacuous.
         let spread = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
