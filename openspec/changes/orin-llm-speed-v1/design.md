@@ -162,7 +162,7 @@ Calculated on 2027-01-01 from one boot with the memory held at 2133 MHz (V3, `do
 
 What follows from it:
 
-- **The answer can reach Linux's rate without any clock.** S1 at its goal and S2 together leave about 420 ms, 16.7 tokens/s (calculated: 791 submits at 100 us, 165 ms in launches, 176 ms the rest). Linux needs 394 ms. What is missing would be S4's or T4's.
+- **The answer can come near Linux's rate without any clock.** S1 at its goal and S2 together leave about 420 ms, 16.7 tokens/s (calculated: 791 submits at 100 us, 165 ms in launches, 176 ms the rest). Linux needs 394 ms. What is missing would be S4's or T4's.
 - **The prompt cannot without S3 and S6.** With launches that cost nothing the rest alone holds it at 66 tokens/s. Linux has 710.
 - **T3 makes the bare board slower,** since two thirds of the time are the CPU's.
 - **For larger models the order turns.** A model ten times as large has about ten times the reading for each token and not ten times the launches. Then the 28 ms in launches of an answer token become the largest part, and T4, the full-performance stages F2 and F3, and 4-bit weights count most ("Larger models" below).
