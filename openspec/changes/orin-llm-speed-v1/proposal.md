@@ -82,6 +82,9 @@ Tasks 8.4 and 12.1 will show what the firmware says of the message and the check
 | 21 | After that, do you want MAXN's rates as well (918 MHz with four units, 1984 MHz)? NVIDIA gives that mode no power budget | Not now. Ask again after F4 with its readings; then only with a meter and a reading under Linux in MAXN. Never 1173 MHz |
 | 22 | *(Answered yes to (a) on 2027-01-01: the strap may go while the power controller reports the GPU's power as on. The conditions are in design.md, point 22.)* | |
 | 23 | *(Answered yes on 2027-01-01: the early warning of stages T1 to T5 rises from 12 W and 2.4 A to 16 W and 3.2 A; the stop at 25 W, 4.8 A or 85 °C and every other row stay. Boot B of V2 stays not passed; it was run again the same day and passed within the new limits. What was asked, what was measured and the reasons are in design.md, point 23.)* | |
+| 24 | *(Answered yes on 2027-01-01: the other limits of point 11, and T2's one memory request. Used at V3 the same day; T2 passed.)* | |
+| 25 | May T4 (the GPU with two units and a higher clock) go before T3 (the CPU slowed to 1420.8 MHz)? | Yes. By V3's time split T3 makes our answers slower; it serves only the like-for-like table |
+| 26 | May a speed stage's visit also have one boot with the memory held at 2133 MHz, under T2's rules? | Yes |
 
 ## Impact
 

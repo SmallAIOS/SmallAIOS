@@ -424,3 +424,156 @@ time; for the morning only the lines told once a second exist.
   minute, unless it fell on a line told once a second. None of those lines says so.
 - **That the fall back and the stop work on the board.** No boot has needed them.
 - **Power with a rate held by us.** That is T2.
+
+## V3, stage T2: the memory held at 2133 MHz (2027-01-01)
+
+**Tasks:** 10.4 and 10.5. Two attended cold starts, both with `10` in
+`\gpu\step.txt`. The first had `t2` in `\gpu\stage.txt`; the second had no stage
+file, and is there to show that nothing stayed.
+**Software:** SmallAIOS at `c3136ce`, built with
+`just build-kernel-uefi-rates-llm`, image SHA-256
+`4bc659af4f4c644f1919b9c2e2d1b22350a87910f287108f22fedbac32b8ae41`. Both are
+from the visit's sheet: the logs carry neither.
+**Serial logs**, not in the repository, the source of every figure below:
+
+| Boot | Log | SHA-256 |
+|---|---|---|
+| With `t2` | `2027-01-01-v3-t2-memory.log` | `729a67bf4ab65ef5f9ed00dfa04b462861c25eb3987bdaf0a463170101d68e5b` |
+| The one after it | `2027-01-01-v3-followup.log` | `4c83bc3faec241190cac8d11b7b717100f6d6604a6cdecb9873042236b6a715a` |
+
+**In short.** Stage T2 passed.
+
+- The power controller took the one request. The memory read 2133 MHz in all 152
+  readings while the floor was held, and 204 MHz 1021 ms after it was taken back.
+- The module drew at most 13.064 W and 2.592 A. The limits are 16 W and 3.2 A.
+- With the GPU the prompt ran at 13.01 tokens/s and the answer at 10.62. In the
+  boot after it, without the floor: 10.71 and 8.41. That is 21 and 26 % more.
+- **One run is one run.** Each figure is from a single boot, and the answer has only
+  seven steps. No stage so far has a median of three boots.
+
+### Did the visit pass?
+
+| Rule | In the logs | Met |
+|---|---|---|
+| The looks within 16 W, 3.2 A, 4.75 V and 70 °C | 13.064 W, 2.592 A, 5.040 V and 37.1 °C at the worst; `held at 2133000000 Hz, within the limits` | yes |
+| The second load not more than 3 W above the first | 13.064 W before the floor, 13.063 W with it | yes |
+| Every look made | 50 in each load of 10 s; none failed in the two `power:` lines; the longest gap 205 ms | yes |
+| The seven reference tokens | `[791, 6864, 315, 9822, 374, 12366, 13]`, from the CPU and from the GPU | yes |
+| Equal bits in the compared passes | 169 of 169 for the first token, 7,400 of 7,400 in the second pass | yes |
+| Nothing read above 2133 MHz | none of the 152 readings, and none of the 20 `clocks:` lines made meanwhile | yes, so the memory was at the target |
+| `GIVEN BACK` came, by a later reading | `seen at 204000000 Hz 1021 ms after the request` | yes |
+| The power controller answers after the stage | That reading, and the temperature in the 13 heartbeats after it | yes |
+| No `FALL BACK`, `STOP,`, `NOT CONFIRMED` or `outside the limits table` | none in either log | yes |
+| `DONE` came | in both | yes |
+
+The `held` line of the second load says "in 100 looks". The count and the longest
+gap run on from the first load, so that is 50 and 50; the highest look is that of the
+one load. The owner saw the picture and the live panel stay on.
+
+**The boot after it (task 10.5).** The coordinator of the visit notes about two
+minutes without power before it. The log shows a cold start (`Boot-mode : Coldboot`)
+and no stage:
+
+| Place | GPC 0 | Memory | As V2's boot A |
+|---|---|---|---|
+| The GPU's step 1, after the CPU's answer | 918 MHz | 665.6 MHz | yes |
+| `clocks:` lines from step 4 to the end of step 9 | 306 MHz | 204 MHz | yes |
+| Step 10 | 306 MHz | 665.6 MHz | yes |
+| The 120 s watch, 12 lines | 306 MHz | 204 MHz | yes |
+
+So the floor did not outlast the power cut. All seven tokens and all 7,569 compared
+products were right here as well.
+
+### Power at the module's input
+
+Measured at `VDD_IN`. Mean and range are of the lines told once a second; a star marks
+the highest of all looks.
+
+| Load | Lines | Mean | Lowest | Highest |
+|---|---|---|---|---|
+| The 20 s before the GPU is switched on | 20 | 6.47 W | 6.40 W | 6.48 W |
+| The CPU's answer, with loading the model | | | | 8.210 W, 1.624 A * |
+| 10 s of launches, no floor; the memory went to 2133 MHz by itself | 10 | 10.24 W | 7.97 W | 13.064 W, 2.584 A * |
+| 10 s of launches with the floor | 10 | 10.66 W | 9.81 W | 13.063 W, 2.592 A * |
+| Step 10, with the floor | 22 | 9.63 W | 8.66 W | 11.953 W, 2.368 A * |
+| The watch: GPU on, no work, floor held | 119 | 8.46 W | 8.09 W | 8.49 W |
+| After the floor | 12 | 7.81 W | 7.77 W | 7.85 W |
+
+**What the floor costs at rest is about 0.65 W**, the difference of the last two rows.
+Under load it cost nothing that shows, because the memory goes there by itself.
+
+### Speed, with date and conditions
+
+GPU at 306 MHz with four units, one CPU core at 1984 MHz as the boot firmware leaves
+it (read in the boot with `t2` and at V1), fan at full speed, Granite 350M in BF16, 37 prompt
+tokens and 7 steps. One boot for each column, all on 2027-01-01.
+
+| Measure | V2, boot A | V3, no floor | **V3, floor 2133 MHz** |
+|---|---|---|---|
+| Memory in step 10 | 665.6 MHz | 665.6 MHz | **2133 MHz** |
+| With the GPU: prompt | 10.75 tokens/s | 3454 ms, 10.71 tokens/s | **2843 ms, 13.01 tokens/s** |
+| With the GPU: answer | 8.38 tokens/s | 832 ms, 8.41 tokens/s | **658 ms, 10.62 tokens/s** |
+| CPU alone: prompt, answer | 12.40 and 6.11 tokens/s | 12.40 and 6.11 tokens/s | 12.33 and 6.05 tokens/s, before the floor |
+| The timed answer in all | | 4325 ms | **3541 ms** |
+| Of it in 7,520 launches | | 1816 ms, 241 us each | **1106 ms, 147 us each** |
+| The CPU's work beside each launch | | 231 us | **221 us** |
+| Weights read by the kernels, timed answer | 12.97 GB/s | 12.99 GB/s | **21.32 GB/s** |
+| The same, one token's 184 launches | | 8.61 GB/s, the memory was still rising | **24.93 GB/s** |
+| Chip, at most | 39.4 °C | 37.3 °C | 37.1 °C |
+
+Against the plan's starting values: the timed answer read **1.66 times** B-stream
+(12.86 GB/s), where about 1.9 times was expected. One token's launches read as fast as
+B-case2 (24.83 GB/s). The two differ because most launches of the prompt are small, and
+a small launch is mostly fixed cost; the 16 large ones of the head come only when a
+token is chosen.
+
+For Linux on the same board (llama.cpp, 15W mode, 2026-12-31): 710.21 tokens/s for the
+prompt and 17.77 for the answer, medians of 5 runs of the same question. Not equal
+conditions: Linux had the GPU at 612 MHz with two units and the CPU at 1420.8 MHz.
+
+### Where the time of a GPU answer goes
+
+"In launches" runs from the doorbell until the CPU has seen the mark, so it holds the
+GPU's fixed cost too. "Beside" is the CPU's work for a launch: preparing and checking
+it, three flushes, dropping cache lines, reading the results, looking at guards and
+errors. "The rest" is what is left: embedding, norms, attention, activation, cache,
+choice of the token, and about 40 ms outside all tokens.
+
+The timed answer:
+
+| Part | No floor | | Floor 2133 MHz | | Basis |
+|---|---|---|---|---|---|
+| In launches | 1816 ms | 42 % | **1106 ms** | 31 % | measured |
+| Beside the launches | 1737 ms | 40 % | **1662 ms** | 47 % | 7,520 times the measured mean |
+| The rest | 772 ms | 18 % | **773 ms** | 22 % | what is left; not measured apart |
+| In all | 4325 ms | | 3541 ms | | measured |
+
+One token, with the floor:
+
+| Part | A prompt token | An answer token | Basis |
+|---|---|---|---|
+| Launches | 168 | 184 | counted |
+| In launches | 24.6 ms | 28.2 ms, 30 % | the answer's from the compared token's mean (153 us), the prompt's from what is left of the 1106 ms |
+| Beside them | 37.2 ms | 40.7 ms, 43 % | 221 us each, taken as the same for both |
+| The rest | 15.1 ms | 25.1 ms, 27 % | what is left |
+| In all | 76.8 ms | 94.0 ms | measured |
+| Linux, llama.cpp | 1.4 ms | 56.3 ms | from its rates |
+
+- **The GPU works for less than a third of the time.** For the other two thirds it
+  waits for one CPU core.
+- **The answer** is 37.7 ms a token behind Linux. The CPU's work beside the launches
+  alone is 40.7 ms.
+- **The prompt** is some 55 times behind. No clock can close that: we multiply one token
+  after the other, and Linux takes many in one pass. Even with launches that cost
+  nothing, the CPU's 15.1 ms a token would hold us at 66 tokens/s.
+
+What each coming stage can win at most of this is in the change's design.md, "What each
+stage can win at most, after V3".
+
+### What this visit does not show
+
+- **Spread.** One boot with the floor, and seven answer steps.
+- **The split of the 221 us and of the rest.** That is stage S0.
+- **That the fall back and the stop work on the board.** No boot has needed them.
+- **How much of the 10 W is the memory's.** Channels 2 and 3 of the sensor are read once.
+- **A memory rate that left 2133 MHz between two readings.** It is read once a second.

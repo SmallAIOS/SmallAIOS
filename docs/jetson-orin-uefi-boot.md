@@ -2475,9 +2475,10 @@ stages in one file mean that neither runs.
 | `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
 | `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it asks for clock 49 to be switched on and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
 
-One more line is in this kernel, `t2`, which changes a rate. **It is a candidate
-and not released: do not use it on the board before its visit V3 is released**
-(next section). No other line is taken, and no rate is on any of its lists. Every line that the kernel prints for a
+One more line is in this kernel, `t2`, which changes a rate (next section). It
+passed on the board at visit V3 on 2027-01-01, attended. Each further boot with it
+needs the same: somebody at the plug, and the owner's go. No other line is taken, and
+no rate is on any of its lists. Every line that the kernel prints for a
 stage begins with `[rate]`, and each access that could stop the chip is
 announced first on a line that begins with `>> [rate]`.
 
@@ -2517,7 +2518,7 @@ What to know when reading serial in these two stages:
 - At "STOP" the board switches itself off if a GPU step is running that has
   changed the GPU. If it has not done so, cut the power.
 
-### The stages that change a rate: `t2` as a candidate, the others in no kernel for the board
+### The stages that change a rate: `t2` has passed, the others are in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
 (`scripts/test-orin-rates.sh`, 165 boots, and for `t2` with the GPU's own
@@ -2541,7 +2542,7 @@ Rules that hold for each of these lines:
 
 - It is offered only if the repository records the line before as passed on
   the board: the stage before, and within `t4` each line in turn (`t4`, then
-  `t4 408`, then `t4 612`, and only then `t5`). `t0` and `t1` are recorded.
+  `t4 408`, then `t4 612`, and only then `t5`). `t0`, `t1` and `t2` are recorded.
 - The boot first asks everything that `t0` asks and reads the sensor as `t1`
   does. The line acts only on what this boot read: no 2133 MHz in the
   memory's table, a firmware that does not know the floor or the strap, no
@@ -2568,8 +2569,8 @@ Rules that hold for each of these lines:
   last answer for the GPU's power domain was "off". **On the board that
   answer has been "on" at every start, so as things stand the strap is not
   sent there:** `t4` and `t5` end with nothing changed and the GPU starts
-  with four units. Whether the strap may go while the domain reads "on" is
-  owner decision 22 of `orin-llm-speed-v1`. If the strap is refused, the GPU is
+  with four units. That it may go while the domain reads "on" was
+  agreed on 2027-01-01 (owner decision 22 of `orin-llm-speed-v1`) and is not built. If the strap is refused, the GPU is
   not started in that boot. If the GPU then shows anything but units 0 and 1,
   it is not used and no clock is raised. The strap is not taken back: it
   stays until the power is cut, and the next start must be a cold one
@@ -2581,12 +2582,7 @@ Rules that hold for each of these lines:
 
 What is missing before these lines may be used on the board:
 
-- For `t2` the gate of its visit: the second reading of the code and the visit
-  sheet by an independent reviewer, and the owner's go for the visit (tasks 10.3
-  and 10.4 of `orin-llm-speed-v1`; the limits and the request were agreed on
-  2027-01-01). The memory request itself is chosen: client 2 (the
-  CPU's cluster 0), in kHz, 2133000, from a public source and not from our
-  board.
+- For `t2` nothing: it passed at V3 (`docs/benchmarks/granite-orin-speed.md`).
 - The load of `t3` and `t5`. On the board it must be the CPU's answer between
   the looks; today it is a stand-in's.
 - The GPU's start with two units. The driver starts four and no other
@@ -2595,8 +2591,10 @@ What is missing before these lines may be used on the board:
   fails does reach the stage.
 - Lowering a CPU that the boot left above 1420.8 MHz (owner decision 12).
   `t0` showed that our board does: 1984 MHz.
-- An answer to owner decision 22: without it no strap is sent on the board,
-  and so no GPU clock above 306 MHz is asked for.
+- The strap while the GPU's power domain reads "on". The owner has agreed to it
+  under conditions (owner decision 22, 2027-01-01), and the code still refuses it.
+  Until that is built no strap is sent on the board, and so no GPU clock above
+  306 MHz is asked for.
 
 ## What this does NOT do
 

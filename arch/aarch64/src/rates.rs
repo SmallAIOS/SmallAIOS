@@ -64,13 +64,15 @@ use board as hardware;
 
 /// The lines that the repository records as passed on the board. A line
 /// enters this list in the commit that records its board task (8.4 for T0, 9.5
-/// for T1), and only then is the stage after it offered.
+/// for T1, 10.4 for T2), and only then is the stage after it offered, if the
+/// image holds that one ([`Image::BOARD`]).
 ///
-/// Both of 2027-01-01, in `docs/benchmarks/granite-orin-speed.md`:
+/// All of 2027-01-01, in `docs/benchmarks/granite-orin-speed.md`:
 ///
 /// - `t0`: visit V1.
 /// - `t1`: visit V2, its boot A, and its boot B as it was repeated within the
 ///   limits of owner decision 23. The first boot B missed the limits of then.
+/// - `t2`: visit V3, and the cold start without a stage line after it.
 const RECORDED: &[stage::Line] = &[
     stage::Line {
         stage: Stage::T0,
@@ -78,6 +80,10 @@ const RECORDED: &[stage::Line] = &[
     },
     stage::Line {
         stage: Stage::T1,
+        mhz: None,
+    },
+    stage::Line {
+        stage: Stage::T2,
         mhz: None,
     },
 ];

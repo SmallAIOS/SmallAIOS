@@ -12,8 +12,8 @@
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
 //! | `image-reads` | the stage file is judged as a kernel for the board judges it: by what it holds (`Image::BOARD`) |
-//! | `rate-recorded-t2` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` and `t1` need none: the repository does record them (`RECORDED` in `rates.rs`) |
-//! | `rate-forget-t1` | as if it did not record `t1` |
+//! | `rate-recorded-t3`, `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` to `t2` need none: the repository does record them (`RECORDED` in `rates.rs`) |
+//! | `rate-forget-t1`, `-t2` | as if it did not record that stage |
 //! | `pins-unset` | the data line's pin has its output off |
 //! | `i2c-clock-off`, `i2c-clock-fast` | the bus controller's clock is off at first; it runs at 800 MHz |
 //! | `i2c-clock-refuse`, `i2c-clock-silent` | the request to switch that clock on is refused; it is never answered |
