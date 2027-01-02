@@ -118,6 +118,23 @@ Ceiling 70 %, so that 30 % stay free for debugging and timing:
 
 Only the CVA6 column is published. The rest is estimated, not measured. Order of saving if it does not fit: smaller caches, no second debug aid, 64-bit vector datapath. Raising the ceiling is an owner decision.
 
+**Measured on 2027-01-01** (trial build on the PC, not simulated, not on a board): the public port at the commit of S7, sources unchanged, Vivado 2026.1, 64-bit configuration for Linux. Timing is met at 66.667 MHz: 0.950 ns to spare for setup, 0.010 ns for hold, no failing endpoint. One build; the spread between builds is not known.
+
+| Part | LUTs | Registers | Block RAM (36 Kb) | DSP |
+|---|---|---|---|---|
+| Core with caches (its floating-point unit: 11,147 LUTs; caches: 7,405) | 48,749 | 23,927 | 24 | 27 |
+| Atomic operations on the bus | 7,804 | 4,485 | 0 | 0 |
+| Crossbar | 6,275 | 4,988 | 0 | 0 |
+| UART, timer, interrupts, GPIO | 2,782 | 3,809 | 0 | 0 |
+| Debug unit (module, JTAG, bus bridges) | 2,315 | 1,215 | 0 | 0 |
+| **Whole design** (the rows above and small parts) | **67,256** | **38,675** | **28** | **27** |
+
+- **LUTs: 14,728 are left below the ceiling of 81,984.** That is 272 fewer than the 15,000 at which task 2.4 stops. The parts around the core take about 18,500, not the 6,000 estimated above. Task 2.4 judges the build with our configuration, not this one, so nothing is decided yet; but without savings the vector unit does not fit its estimate of 15,000 to 20,000.
+- **Where to save first** (not tried): the crossbar has ports for devices we do not use, and the atomic unit is the largest part outside the core. Both come before the savings in the core named above.
+- **CLBs:** 12,375 of 14,640 (84.5 %) are used at least in part, though only 57.4 % of the LUTs are. Vivado packs tighter when it must, at a cost in timing that is not known.
+- **Boot ROM:** a RISC-V GCC that adds a build-id note by default puts it at the first address of the ROM, where the core starts. The build meets timing and the core would run the note. The linker needs `--build-id=none`, and a check has to confirm that the reset code is at the first address.
+- **Cost:** 89 minutes with 2 threads, 20 GiB of memory at the peak (shared pages counted more than once).
+
 ### D7: Clock and reset
 
 Timing is closed for 66.667 MHz. The first runs of every new bitstream use 33.333 MHz, which gives the same serial speed of 115,200 with an error below 0.5 % (calculated, divisor 18 and 36). Then 66.667. Anything higher is a task of its own after G7. A build that misses timing is an error, not a warning, and is never loaded.
@@ -186,7 +203,7 @@ Later steps, outside this change: 100 MHz; 4-bit weights with a 256-bit datapath
 
 - **[Core and unit miss the budget or 66.7 MHz]** → G0 gives the real size of the core first; the unit is built at 64 and 128 bits; a lower clock is accepted for the proof.
 - **[The public port is withdrawn or changes]** → pinned commit with checksum, with a copy kept outside this repository; the port's facts needed here are in `sources.md`.
-- **[Vivado version]** → the port was tested with 2022.2 only (S8). The build PC has 2026.1, which starts there under WSL and knows the KR260 (checked 2027-01-01; no design built yet). Try that first, then 2025.2, and fall back to 2022.2; the version is pinned in the provenance. WSL is not on AMD's list (S22), so a native system may be needed.
+- **[Vivado version]** → the port was tested with 2022.2 only (S8). The build PC has 2026.1, which starts there under WSL and knows the KR260 (checked 2027-01-01). It built the port unchanged that day and met timing (D6), so 2025.2 and 2022.2 are only needed if a later design fails with it; the version is pinned in the provenance. WSL is not on AMD's list (S22), so a native system may be needed.
 - **[Scalar work eats the gain]** → cycle counters per operator from G5 on, before the unit is finished.
 - **[Order between core and unit]** → load-only unit, fence rule, random tests, and a test on the board for the two memory ports (D4).
 - **[CV-X-IF needs more changes than the three of D5]** → spike before the real unit (task 6.2); then the weaker form or the older CVA6, as an owner decision.
