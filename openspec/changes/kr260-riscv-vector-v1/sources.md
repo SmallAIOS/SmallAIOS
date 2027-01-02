@@ -37,7 +37,7 @@ Read on 2027-01-01 for facts only. Nothing is copied. "Excerpt" means that only 
 
 ## Not established
 
-- CVA6's size on the KR260, and whether Vivado 2025.2 builds the port.
+- Whether Vivado 2025.2 builds the port. (2026.1 does, and CVA6's size on the KR260 is measured: `design.md` D6.)
 - Memory speed from the fabric on this board, and how fast JTAG loads a model.
 - What the fan does under a design that does not drive its pin.
 - Whether the time counter can be read from S-mode on CVA6 directly or through the firmware.

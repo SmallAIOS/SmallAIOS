@@ -444,200 +444,159 @@ mod tests {
 
     // --- Dudect-style constant-time statistical tests (Task 5.11) ---
     //
-    // These tests measure execution time distributions for two classes of
-    // inputs and apply a statistical test (Welch's t-test) to check whether
-    // the distributions are distinguishably different. If the t-statistic
-    // exceeds a threshold, the operation is likely not constant-time.
+    // Each test times one operation on two classes of inputs and applies
+    // Welch's t-test: a large |t| means the two classes take different
+    // time. What else could make them differ is kept out:
     //
-    // Note: These tests are probabilistic. On a heavily loaded system they
-    // may produce false positives. The threshold is intentionally generous.
+    // - Both classes run through the same machine code and the same memory
+    //   (`time_one`). Two separate loops differ in their alignment alone.
+    // - The order of the classes is random, so a periodic disturbance does
+    //   not always hit the same one.
+    // - The slowest tenth of all samples is dropped (as in the dudect
+    //   paper): those were interrupted by other tests or the system.
+    // - A leak is there in every round, a disturbance is not: a test fails
+    //   only if all rounds are above the threshold.
+    //
+    // `dudect_finds_a_leak` checks that a real leak is still found.
 
-    /// Simple Welch's t-test: returns |t| for two sample sets.
-    fn welch_t_statistic(
-        n1: usize,
-        sum1: f64,
-        sum_sq1: f64,
-        n2: usize,
-        sum2: f64,
-        sum_sq2: f64,
-    ) -> f64 {
-        if n1 < 2 || n2 < 2 {
-            return 0.0;
+    /// Threshold for |t|.
+    const DUDECT_THRESHOLD: f64 = 10.0;
+    const DUDECT_ROUNDS: usize = 5;
+    const DUDECT_SAMPLES: usize = 10_000;
+
+    /// Time of 100 calls of `op` on a private copy of `input`, in ns.
+    #[inline(never)]
+    fn time_one<T: Copy, R>(op: fn(&T) -> R, input: T) -> f64 {
+        let input = core::hint::black_box(input);
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            core::hint::black_box(op(core::hint::black_box(&input)));
         }
-        let mean1 = sum1 / n1 as f64;
-        let mean2 = sum2 / n2 as f64;
-        let var1 = (sum_sq1 - sum1 * sum1 / n1 as f64) / (n1 - 1) as f64;
-        let var2 = (sum_sq2 - sum2 * sum2 / n2 as f64) / (n2 - 1) as f64;
-        let se = (var1 / n1 as f64 + var2 / n2 as f64).sqrt();
-        if se < f64::EPSILON {
-            return 0.0;
-        }
-        ((mean1 - mean2) / se).abs()
+        start.elapsed().as_nanos() as f64
     }
 
-    /// Threshold for the t-statistic. Values below this indicate the
-    /// timing difference is not statistically significant.
-    /// 10.0 gives headroom for noisy shared CI runners while remaining
-    /// well below the dudect paper's ~100 threshold for declaring a
-    /// real timing leak.
-    const DUDECT_THRESHOLD: f64 = 10.0;
+    /// Mean and variance of the samples not above `limit`, and their number.
+    fn moments(samples: &[f64], limit: f64) -> (f64, f64, f64) {
+        let kept: std::vec::Vec<f64> = samples.iter().copied().filter(|x| *x <= limit).collect();
+        let n = kept.len() as f64;
+        let mean = kept.iter().sum::<f64>() / n;
+        let variance = kept.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0);
+        (n, mean, variance)
+    }
+
+    /// |t| of Welch's test over the samples of both classes, without the
+    /// slowest tenth of them all.
+    fn welch_t(classes: &[std::vec::Vec<f64>; 2]) -> f64 {
+        let mut all: std::vec::Vec<f64> = classes.iter().flatten().copied().collect();
+        all.sort_by(f64::total_cmp);
+        let limit = all[all.len() * 9 / 10];
+        // One class lies above the limit altogether: no doubt is left.
+        if classes
+            .iter()
+            .any(|c| c.iter().filter(|x| **x <= limit).count() < 2)
+        {
+            return f64::INFINITY;
+        }
+        let (n0, mean0, var0) = moments(&classes[0], limit);
+        let (n1, mean1, var1) = moments(&classes[1], limit);
+        let difference = (mean0 - mean1).abs();
+        if difference == 0.0 {
+            return 0.0;
+        }
+        difference / (var0 / n0 + var1 / n1).sqrt()
+    }
+
+    /// The smallest |t| of up to `DUDECT_ROUNDS` rounds; stops at the first
+    /// one below the threshold. `input(i, class)` gives the inputs.
+    fn smallest_t<T: Copy, R>(op: fn(&T) -> R, input: impl Fn(usize, usize) -> T) -> f64 {
+        let mut random = 0x9E37_79B9_7F4A_7C15u64;
+        let mut smallest = f64::INFINITY;
+        for _ in 0..DUDECT_ROUNDS {
+            let mut classes = [std::vec::Vec::new(), std::vec::Vec::new()];
+            for i in 0..2 * DUDECT_SAMPLES {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let class = (random >> 32) as usize & 1;
+                classes[class].push(time_one(op, input(i, class)));
+            }
+            smallest = smallest.min(welch_t(&classes));
+            if smallest < DUDECT_THRESHOLD {
+                break;
+            }
+        }
+        smallest
+    }
+
+    fn assert_constant_time<T: Copy, R>(
+        name: &str,
+        op: fn(&T) -> R,
+        input: impl Fn(usize, usize) -> T,
+    ) {
+        let t = smallest_t(op, input);
+        assert!(
+            t < DUDECT_THRESHOLD,
+            "{name} timing difference in each of {DUDECT_ROUNDS} rounds: \
+             t={t:.2} at least (threshold={DUDECT_THRESHOLD:.1})"
+        );
+    }
+
+    /// 32 equal bytes, or the same with one byte changed at `at`.
+    fn two_slices(class: usize, at: usize) -> ([u8; 32], [u8; 32]) {
+        let a = [0xAAu8; 32];
+        let mut b = a;
+        b[at] ^= 0x11 * class as u8;
+        (a, b)
+    }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn dudect_ct_eq_byte_constant_time() {
-        // Class A: compare byte to itself (equal)
-        // Class B: compare byte to different value (not equal)
-        // Both should take the same time.
-        let iterations = 10_000;
-        let mut n_a = 0usize;
-        let mut sum_a = 0.0f64;
-        let mut sum_sq_a = 0.0f64;
-        let mut n_b = 0usize;
-        let mut sum_b = 0.0f64;
-        let mut sum_sq_b = 0.0f64;
-
-        for i in 0..iterations {
-            let a = (i & 0xFF) as u8;
-            let b_eq = a;
-            let b_neq = a.wrapping_add(1);
-
-            // Measure class A (equal)
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_eq_byte(
-                    core::hint::black_box(a),
-                    core::hint::black_box(b_eq),
-                ));
-            }
-            let elapsed_a = start.elapsed().as_nanos() as f64;
-            n_a += 1;
-            sum_a += elapsed_a;
-            sum_sq_a += elapsed_a * elapsed_a;
-
-            // Measure class B (not equal)
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_eq_byte(
-                    core::hint::black_box(a),
-                    core::hint::black_box(b_neq),
-                ));
-            }
-            let elapsed_b = start.elapsed().as_nanos() as f64;
-            n_b += 1;
-            sum_b += elapsed_b;
-            sum_sq_b += elapsed_b * elapsed_b;
-        }
-
-        let t = welch_t_statistic(n_a, sum_a, sum_sq_a, n_b, sum_b, sum_sq_b);
-        assert!(
-            t < DUDECT_THRESHOLD,
-            "ct_eq_byte timing difference detected: t={:.2} (threshold={:.1})",
-            t,
-            DUDECT_THRESHOLD
+        // Equal bytes against different ones.
+        assert_constant_time(
+            "ct_eq_byte",
+            |(a, b): &(u8, u8)| ct_eq_byte(*a, *b),
+            |i, class| (i as u8, (i as u8).wrapping_add(class as u8)),
         );
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn dudect_ct_eq_slices_constant_time() {
-        let iterations = 5_000;
-        let mut n_a = 0usize;
-        let mut sum_a = 0.0f64;
-        let mut sum_sq_a = 0.0f64;
-        let mut n_b = 0usize;
-        let mut sum_b = 0.0f64;
-        let mut sum_sq_b = 0.0f64;
-
-        let data_a = [0xAAu8; 32];
-        let data_b_eq = [0xAAu8; 32];
-        let mut data_b_neq = [0xAAu8; 32];
-        data_b_neq[31] = 0xBB; // Last byte differs
-
-        for _ in 0..iterations {
-            // Class A: equal slices
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_eq(
-                    core::hint::black_box(&data_a),
-                    core::hint::black_box(&data_b_eq),
-                ));
-            }
-            let elapsed_a = start.elapsed().as_nanos() as f64;
-            n_a += 1;
-            sum_a += elapsed_a;
-            sum_sq_a += elapsed_a * elapsed_a;
-
-            // Class B: different slices (last byte differs)
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_eq(
-                    core::hint::black_box(&data_a),
-                    core::hint::black_box(&data_b_neq),
-                ));
-            }
-            let elapsed_b = start.elapsed().as_nanos() as f64;
-            n_b += 1;
-            sum_b += elapsed_b;
-            sum_sq_b += elapsed_b * elapsed_b;
+        // Equal slices against a difference in the first or the last byte.
+        for at in [0, 31] {
+            assert_constant_time(
+                "ct_eq",
+                |(a, b): &([u8; 32], [u8; 32])| ct_eq(a, b),
+                |_, class| two_slices(class, at),
+            );
         }
-
-        let t = welch_t_statistic(n_a, sum_a, sum_sq_a, n_b, sum_b, sum_sq_b);
-        assert!(
-            t < DUDECT_THRESHOLD,
-            "ct_eq timing difference detected: t={:.2} (threshold={:.1})",
-            t,
-            DUDECT_THRESHOLD
-        );
     }
 
     #[cfg_attr(miri, ignore)]
     #[test]
     fn dudect_ct_select_byte_constant_time() {
-        let iterations = 5_000;
-        let mut n_a = 0usize;
-        let mut sum_a = 0.0f64;
-        let mut sum_sq_a = 0.0f64;
-        let mut n_b = 0usize;
-        let mut sum_b = 0.0f64;
-        let mut sum_sq_b = 0.0f64;
-
-        for _ in 0..iterations {
-            // Class A: condition = TRUE
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_select_byte(
-                    core::hint::black_box(CtBool::TRUE),
-                    core::hint::black_box(0xAA),
-                    core::hint::black_box(0xBB),
-                ));
-            }
-            let elapsed_a = start.elapsed().as_nanos() as f64;
-            n_a += 1;
-            sum_a += elapsed_a;
-            sum_sq_a += elapsed_a * elapsed_a;
-
-            // Class B: condition = FALSE
-            let start = core::hint::black_box(std::time::Instant::now());
-            for _ in 0..100 {
-                let _ = core::hint::black_box(ct_select_byte(
-                    core::hint::black_box(CtBool::FALSE),
-                    core::hint::black_box(0xAA),
-                    core::hint::black_box(0xBB),
-                ));
-            }
-            let elapsed_b = start.elapsed().as_nanos() as f64;
-            n_b += 1;
-            sum_b += elapsed_b;
-            sum_sq_b += elapsed_b * elapsed_b;
-        }
-
-        let t = welch_t_statistic(n_a, sum_a, sum_sq_a, n_b, sum_b, sum_sq_b);
-        assert!(
-            t < DUDECT_THRESHOLD,
-            "ct_select_byte timing difference detected: t={:.2} (threshold={:.1})",
-            t,
-            DUDECT_THRESHOLD
+        assert_constant_time(
+            "ct_select_byte",
+            |c: &CtBool| ct_select_byte(*c, 0xAA, 0xBB),
+            |_, class| [CtBool::TRUE, CtBool::FALSE][class],
         );
+    }
+
+    /// The tests above would pass with a measurement that sees nothing.
+    /// This one compares until the first difference, as `ct_eq` must not.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn dudect_finds_a_leak() {
+        let t = smallest_t(
+            |(a, b): &([u8; 32], [u8; 32])| {
+                a.iter()
+                    .zip(b)
+                    .all(|(x, y)| core::hint::black_box(x) == core::hint::black_box(y))
+            },
+            |_, class| two_slices(class, 16),
+        );
+        assert!(t >= DUDECT_THRESHOLD, "a leak was not seen: t={t:.2}");
     }
 }
 

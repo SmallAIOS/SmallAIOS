@@ -510,7 +510,7 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     pub(crate) fn fixture_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/granite-tiny")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/starry-night")
     }
 
     pub(crate) fn fixture() -> (GraniteConfig, SafetensorsFile) {

@@ -69,7 +69,7 @@ const REFERENCE: (&[u32], FinishReason) =
     (&[791, 6864, 315, 9822, 374, 12366, 13], FinishReason::Stop);
 
 /// Or the tiny model of the tests: `chat` in
-/// `onnx-rt/tests/fixtures/granite-tiny/reference.json`.
+/// `onnx-rt/tests/fixtures/starry-night/reference.json`.
 fn reference() -> (&'static [u32], FinishReason) {
     #[cfg(feature = "cooling-test")]
     if crate::cooling_test::has("llm-tiny") {

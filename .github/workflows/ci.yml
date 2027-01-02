@@ -974,7 +974,7 @@ jobs:
           set -euo pipefail
           python3 scripts/make-model-dir.py --self-test
           mkdir build/tiny
-          cp onnx-rt/tests/fixtures/granite-tiny/{config.json,tokenizer.json,model.safetensors} build/tiny/
+          cp onnx-rt/tests/fixtures/starry-night/{config.json,tokenizer.json,model.safetensors} build/tiny/
           (cd build/tiny && sha256sum -- * > "$RUNNER_TEMP/sums" && mv "$RUNNER_TEMP/sums" SHA256SUMS)
           scripts/test-model-files.sh build/model.efi build/tiny build/model-logs
       - name: Answer a prompt with a tiny Granite, and stop when it gets hot

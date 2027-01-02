@@ -20,7 +20,7 @@
 
 - [ ] 3.1 Implement `DecoderPlan` for both supported Granite classes from `GraniteConfig`; unit-test that the plan for the pinned checkpoint's config contains only contract kernels and the expected weight names (using the checked-in `tensors.json`)
 - [ ] 3.2 Implement `DecoderSession` (`no_std + alloc`): static binding with ordered fallback, weight preparation once, single-back-end rule for `attention`, runtime fallback with a counter, cache untouched on a failed step; unit-test each with a mock back end
-- [ ] 3.3 Prove equivalence: plan-based logits vs the existing graph walk on `granite-tiny` across prefill and several steps, within contract tolerance
+- [ ] 3.3 Prove equivalence: plan-based logits vs the existing graph walk on `starry-night` across prefill and several steps, within contract tolerance
 - [ ] 3.4 Switch `CpuDecoderSession` to wrap `DecoderSession`; verify `just test-group safetensors`, the container's safetensors tests, and the four `granite_checkpoint` tests on the pinned checkpoint (reference answer unchanged, worst logit delta within 0.05)
 - [ ] 3.5 Remove the graph-walk execution from the session, keep the graph builder; verify `onnx-rt` builds for `aarch64-unknown-none` with the decoder session included and no `std` item in its dependency path
 - [ ] 3.6 Update `docs/safetensors-integration.md` and record scalar tokens/s before and after in `docs/benchmarks/granite-cpu-m0.md`
@@ -48,7 +48,7 @@
 - [ ] 6.3 Implement scalar quantized `linear` and quantized `embed` operating on encoded bytes; verify conformance and decode-then-multiply agreement
 - [ ] 6.4 Implement NEON quantized `linear` (and RVV if group 5 is complete); verify conformance under emulation
 - [ ] 6.5 Implement `tools/llm-quantize` (host tool sharing the encode functions) writing `W.q`, `W.scale` and `smallaios_quant.json`; verify byte-identical output on two runs and classify the tool in `ci/test-matrix.toml`
-- [ ] 6.6 Load quantized directories through the session and the container, with the memory budget evaluated on encoded size and a clear error when no back end supports the encoding; test with a quantized `granite-tiny`
+- [ ] 6.6 Load quantized directories through the session and the container, with the memory budget evaluated on encoded size and a clear error when no back end supports the encoding; test with a quantized `starry-night`
 - [ ] 6.7 On the pinned checkpoint: verify Q8 gives the reference answer; measure Q4 top-token agreement on the fixture prompts and peak resident memory against encoded size (within 10%); choose and run one larger dense Granite checkpoint under Q4
 - [ ] 6.8 Write `docs/benchmarks/granite-quantized.md` with the figures from 6.7 and document the format and tool in `docs/llm-operator-contract.md`
 

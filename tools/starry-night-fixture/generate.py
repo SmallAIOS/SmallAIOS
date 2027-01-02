@@ -9,8 +9,8 @@ for it. The Rust tests compare the SmallAIOS CPU decoder against these
 numbers; nothing here is linked into SmallAIOS.
 
 Usage:
-    python tools/granite-fixture/generate.py onnx-rt/tests/fixtures/granite-tiny
-    python tools/granite-fixture/generate.py --check onnx-rt/tests/fixtures/granite-tiny
+    python tools/starry-night-fixture/generate.py onnx-rt/tests/fixtures/starry-night
+    python tools/starry-night-fixture/generate.py --check onnx-rt/tests/fixtures/starry-night
 
 `--check` regenerates into a temporary directory and fails unless every
 file is byte-identical to the committed one.

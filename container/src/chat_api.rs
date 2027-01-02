@@ -2459,7 +2459,7 @@ mod tests {
     #[cfg(feature = "safetensors")]
     fn granite_fixture() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../onnx-rt/tests/fixtures/granite-tiny")
+            .join("../onnx-rt/tests/fixtures/starry-night")
     }
 
     #[cfg(feature = "safetensors")]
@@ -2479,15 +2479,15 @@ mod tests {
             .map(|v| v.as_f64().unwrap() as u32)
             .collect();
 
-        let model = load_cpu_chat_model(&dir, "granite-tiny").unwrap();
+        let model = load_cpu_chat_model(&dir, "starry-night").unwrap();
         assert_eq!(model.template.kind, TemplateKind::Granite);
         assert_eq!(model.eos_token_ids, vec![0]);
         let expected_text = model.tokenizer.decode(&expected_ids, true);
         let mut registry = ChatRegistry::new();
-        registry.insert("granite-tiny".to_string(), model);
+        registry.insert("starry-night".to_string(), model);
 
         let request = ChatRequest::from_openai_json(&format!(
-            r#"{{"model":"granite-tiny","temperature":0,"max_tokens":{},"messages":{}}}"#,
+            r#"{{"model":"starry-night","temperature":0,"max_tokens":{},"messages":{}}}"#,
             chat.get("max_tokens").unwrap().as_f64().unwrap(),
             chat.get("messages").unwrap().serialize()
         ))
@@ -2512,12 +2512,12 @@ mod tests {
     #[cfg(feature = "safetensors")]
     #[test]
     fn prompt_longer_than_the_context_window_is_a_client_error() {
-        let model = load_cpu_chat_model(&granite_fixture(), "granite-tiny").unwrap();
+        let model = load_cpu_chat_model(&granite_fixture(), "starry-night").unwrap();
         let mut registry = ChatRegistry::new();
-        registry.insert("granite-tiny".to_string(), model);
+        registry.insert("starry-night".to_string(), model);
         let long = "a".repeat(200);
         let request = ChatRequest::from_openai_json(&format!(
-            r#"{{"model":"granite-tiny","messages":[{{"role":"user","content":"{long}"}}]}}"#
+            r#"{{"model":"starry-night","messages":[{{"role":"user","content":"{long}"}}]}}"#
         ))
         .unwrap();
         let error = run_chat(&request, &registry).unwrap_err();
