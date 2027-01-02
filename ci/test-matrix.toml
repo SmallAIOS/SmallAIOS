@@ -30,8 +30,9 @@ schema = 1
 name = "default"
 crates = ["smallaios-kernel", "smallaios-security", "smallaios-compute", "smallaios-sched-types", "smallaios-onnx-rt", "smallaios-ipc", "smallaios-net", "smallaios-posix", "smallaios-container", "smallaios-bus", "smallaios-peripheral", "smallaios-usb", "smallaios-sdr", "smallaios-bench", "smallaios-auth", "smallaios-mgmt", "smallaios-fs", "xtask"]
 features = ["smallaios-net/tegra-net", "smallaios-peripheral/full-peripheral"]
-# 7392 observed 2026-12-31
-min_tests = 7350
+# 7392 observed 2026-12-31; 7599 on 2027-01-01 (network interface layer, TCP
+# with data, HTTP server, RTL8168 driver against the model of its chip)
+min_tests = 7560
 
 [[group]]
 # The replay of the official cryptographic vectors, which "default" also runs.
@@ -83,8 +84,8 @@ min_tests = 150
 name = "net-http2"
 crates = ["smallaios-net"]
 features = ["smallaios-net/http2"]
-# 533 observed 2026-12-20
-min_tests = 460
+# 533 observed 2026-12-20; 655 on 2027-01-01
+min_tests = 610
 
 [[group]]
 # smallaios-container appears here a second time (also in "default")
@@ -136,6 +137,27 @@ name = "orin-rates"
 crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
 features = ["smallaios-arch-nvidia/orin-rates", "smallaios-arch-nvidia/launch-times"]
 min_tests = 1490
+
+[[group]]
+# The reader for the network chip's PCIe port and its questions to the power
+# controller (orin-ethernet-rtl8168-v1). Off by default as well, and without
+# the GPU's wider list of requests. Alone, the kernel crate would bring its
+# own allocator into the tests.
+name = "orin-pcie"
+crates = ["smallaios-kernel"]
+features = ["smallaios-kernel/orin-pcie", "smallaios-kernel/no-global-alloc"]
+# 824 observed 2027-01-01
+min_tests = 810
+
+[[group]]
+# The empty ACPI entry that keeps that port on, and the sums that show who
+# still writes to memory (same change, way B). Only for a board test, so no
+# other group sees them.
+name = "orin-pcie-keep"
+crates = ["smallaios-kernel"]
+features = ["smallaios-kernel/orin-pcie-keep", "smallaios-kernel/no-global-alloc"]
+# 836 observed 2027-01-01
+min_tests = 822
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist

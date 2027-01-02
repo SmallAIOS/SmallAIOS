@@ -230,13 +230,25 @@ unsafe fn exit_boot_services(image_handle: Handle, system_table: *const SystemTa
             Ok(map) => map,
             Err(e) => return e,
         };
+        #[cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]
+        let map = MemoryMap {
+            key: crate::pcie_test::map_key(map.key),
+            ..map
+        };
         status = unsafe { (bs.exit_boot_services)(image_handle, map.key) };
         if status.is_success() {
             // UEFI used interrupts for its own timer. Nothing here can
             // handle one yet.
             unsafe { core::arch::asm!("msr daifset, #3", options(nostack)) };
             unsafe { record_regions(&map) };
-            #[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
+            #[cfg(all(
+                any(
+                    feature = "boot-screen",
+                    feature = "orin-gpu",
+                    feature = "memory-watch"
+                ),
+                target_os = "uefi"
+            ))]
             unsafe {
                 FINAL_MAP = Some(map)
             };
@@ -427,6 +439,22 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe {
             crate::thermal_probe::before_exit(system_table, dtb)
         };
+        // SAFETY: as above.
+        #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+        unsafe {
+            crate::pcie_probe::before_exit(system_table, dtb)
+        };
+        // SAFETY: as above.
+        #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+        unsafe {
+            crate::memory_watch::before_exit(system_table)
+        };
+        // Last, so that nothing in UEFI sees the entry except its exit.
+        // SAFETY: as above.
+        #[cfg(all(feature = "pcie-keep", target_os = "uefi"))]
+        unsafe {
+            crate::pcie_keep::install(system_table)
+        };
         uart::puts("[boot] Calling ExitBootServices\n");
         let status = unsafe { exit_boot_services(image_handle, system_table) };
         if !status.is_success() {
@@ -446,11 +474,18 @@ pub unsafe extern "efiapi" fn efi_main(
             crate::halt_loop();
         }
         BOOT_SERVICES_EXITED.store(true, Ordering::Relaxed);
+        // First of all, so that a stop after this is not blamed on UEFI.
+        #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+        crate::memory_watch::next("UEFI is gone, next: the probe's pattern");
         // SAFETY: `dtb` is what UEFI published.
         #[cfg(target_os = "uefi")]
         unsafe {
             crate::cooling::take_charge(dtb)
         };
+        #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+        crate::pcie_probe::lay_pattern();
+        #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+        crate::memory_watch::start();
         uart::puts("[boot] UEFI boot services exited: ");
         uart::put_dec(efi_memory_region_count() as u64);
         uart::puts(" conventional region(s)\n");
@@ -564,12 +599,26 @@ struct MemoryMap {
 }
 
 /// The map UEFI left behind. Nothing writes to its buffer after this is set.
-#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
+#[cfg(all(
+    any(
+        feature = "boot-screen",
+        feature = "orin-gpu",
+        feature = "memory-watch"
+    ),
+    target_os = "uefi"
+))]
 static mut FINAL_MAP: Option<MemoryMap> = None;
 
 /// All of the memory map as UEFI left it: type, first address and number of
 /// pages. Empty while UEFI is running.
-#[cfg(all(any(feature = "boot-screen", feature = "orin-gpu"), target_os = "uefi"))]
+#[cfg(all(
+    any(
+        feature = "boot-screen",
+        feature = "orin-gpu",
+        feature = "memory-watch"
+    ),
+    target_os = "uefi"
+))]
 pub fn final_memory_map() -> impl Iterator<Item = (u32, u64, u64)> {
     // SAFETY: set once, before anything calls this.
     let (count, step) = match unsafe { FINAL_MAP } {

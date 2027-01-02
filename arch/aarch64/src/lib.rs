@@ -106,12 +106,28 @@ mod launch_times;
 /// An answer from that model.
 #[cfg(all(feature = "llm", target_os = "uefi"))]
 pub mod llm;
+/// A register read that may fail. Probe builds only.
+#[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+pub mod marked_read;
+/// Whether anything still writes to UEFI's old memory. Probe builds only.
+#[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+pub mod memory_watch;
 #[cfg(all(not(feature = "contained"), target_os = "uefi"))]
 pub(crate) mod mmio;
 /// A model from the stick the kernel was started from.
 #[cfg(all(feature = "model-files", target_os = "uefi"))]
 pub mod model;
 pub mod paging;
+#[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+mod pcie_firmware;
+/// Make UEFI leave that port on. For a board test only.
+#[cfg(all(feature = "pcie-keep", target_os = "uefi"))]
+pub mod pcie_keep;
+/// What is left of the network chip's PCIe port after leaving UEFI.
+#[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+pub mod pcie_probe;
+#[cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]
+mod pcie_test;
 pub mod platform;
 /// The stages that read the Orin's rates and its power sensor.
 #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]
@@ -498,6 +514,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         // runs, too, if that is our job.
         #[cfg(all(feature = "boot-screen", target_os = "uefi"))]
         live_panel::start();
+        // SAFETY: `dtb_addr` is the device tree UEFI published, UEFI is gone
+        // and faults are caught.
+        #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
+        unsafe {
+            pcie_probe::after_exit(dtb_addr as *const core::ffi::c_void)
+        };
         // Only with a line in `\gpu\stage.txt`; without one this does and
         // says nothing.
         #[cfg(all(feature = "orin-rates", not(feature = "contained"), target_os = "uefi"))]

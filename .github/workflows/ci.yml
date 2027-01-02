@@ -953,6 +953,18 @@ jobs:
             --no-default-features --features cooling-test,orin-gpu,boot-screen,llm \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/gpu-llm.efi
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+            --no-default-features --features pcie-probe-test,boot-screen $BUILD_STD
+          cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/pcie-probe.efi
+          for name in keep watch; do
+            feature=pcie-keep
+            [ "$name" = keep ] || feature=memory-watch
+            cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
+              --no-default-features --features "pcie-probe-test,boot-screen,$feature" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi "build/pcie-$name.efi"
+          done
           cargo build -p smallaios-kernel --features no-global-alloc --example boot_picture
         env:
           RUSTFLAGS: "-D warnings"
@@ -1052,6 +1064,13 @@ jobs:
       - name: Show the logs of a failed boot screen test
         if: failure()
         run: tail -n 40 screen-logs/*.log
+      # orin-ethernet-rtl8168-v1
+      - name: The PCIe probe against QEMU's host bridge, compared with its monitor
+        if: success() || failure()
+        run: scripts/test-orin-pcie-probe.sh build/pcie-probe.efi pcie-probe-logs build/pcie-keep.efi build/pcie-watch.efi
+      - name: Show the logs of a failed PCIe probe test
+        if: failure()
+        run: tail -n 60 pcie-probe-logs/*.log
 
   # orin-llm-speed-v1: the stages that read the Orin's rates and its power
   # sensor, and the rules by which a rate is raised, looked at and taken
@@ -1163,6 +1182,24 @@ jobs:
           done
           scripts/check-contained-image.sh build/contained.efi build/contained.map \
             build/normal.efi build/normal.map
+      # orin-ethernet-rtl8168-v1
+      - name: The normal kernel holds nothing of the PCIe probe, and the probe nothing that keeps the port on
+        run: |
+          set -euo pipefail
+          for name in probe watch keep; do
+            case $name in
+              probe) features=pcie-probe ;;
+              watch) features=memory-watch,model-files ;;
+              keep) features=pcie-keep,model-files ;;
+            esac
+            RUSTFLAGS="-D warnings -C link-arg=/MAP:$PWD/build/$name.map" \
+              cargo build --release --target aarch64-unknown-uefi \
+              -p smallaios-arch-aarch64 --bin smallaios-uefi \
+              --no-default-features --features "tegra234,boot-screen,$features" $BUILD_STD
+            cp target/aarch64-unknown-uefi/release/smallaios-uefi.efi "build/$name.efi"
+          done
+          scripts/check-pcie-probe-image.sh build/normal.efi build/normal.map \
+            build/probe.efi build/probe.map build/watch.efi build/watch.map build/keep.efi build/keep.map
       # orin-ga10b-compute-v1. QEMU tests another binary, with stand-ins.
       - name: The board's kernel with the first look at the GPU builds
         run: |
@@ -1895,12 +1932,13 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Run fuzz targets (60s each)
         run: |
-          targets=(fuzz_onnx_protobuf fuzz_tcp_packet fuzz_udp_packet fuzz_usb_descriptor fuzz_ipc_message fuzz_onnx_tensor fuzz_net_http2_frame fuzz_net_http2_hpack fuzz_net_http2_grpc fuzz_audit_export_immudb_decode fuzz_tls_record_parse fuzz_tls_x509)
+          targets=(fuzz_onnx_protobuf fuzz_tcp_packet fuzz_udp_packet fuzz_usb_descriptor fuzz_ipc_message fuzz_onnx_tensor fuzz_net_http2_frame fuzz_net_http2_hpack fuzz_net_http2_grpc fuzz_audit_export_immudb_decode fuzz_tls_record_parse fuzz_tls_x509 fuzz_net_rtl8168_rings fuzz_net_interface fuzz_net_tcp_segments fuzz_net_http1_request)
           failed=()
           for target in "${targets[@]}"; do
             echo "=== Fuzzing $target ==="
             set +e
-            cargo fuzz run "$target" -- -max_total_time=60 2>&1
+            # An input that takes 20 seconds counts as a hang and fails.
+            cargo fuzz run "$target" -- -max_total_time=60 -timeout=20 2>&1
             rc=$?
             set -e
             if [ $rc -ne 0 ]; then

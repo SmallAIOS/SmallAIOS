@@ -1,262 +1,385 @@
 // Copyright 2026 SmallAIOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Integration tests for Tegra networking stack.
-//!
-//! Tests the wiring between DHCP, static IP, and the existing
-//! Ethernet/ARP/IPv4 stack. Uses test constructors and mock data —
-//! no real hardware MMIO.
+//! Integration tests of the networking a Tegra board gets with `tegra-net`:
+//! the RTL8168 driver on the model of its chip, the interface layer on top,
+//! and the address from DHCP or fixed. Every frame crosses the chip's rings.
 
-#![cfg(all(feature = "rtl8169", feature = "dhcp", feature = "static-ip"))]
+#![cfg(all(
+    feature = "rtl8168",
+    feature = "netif",
+    feature = "dhcp",
+    feature = "static-ip"
+))]
 
-extern crate alloc;
+mod common;
 
-use alloc::vec::Vec;
-use smallaios_net::dhcp::{DhcpClient, DhcpMessage, MSG_TYPE_ACK, MSG_TYPE_OFFER};
-use smallaios_net::ethernet::{EthernetFrame, MacAddress, ETHERTYPE_ARP, ETHERTYPE_IPV4};
-use smallaios_net::static_ip::{InterfaceConfig, StaticIpConfig};
+use common::{started, static_address, OUR_IP, PEER_IP, PEER_MAC};
+use smallaios_net::arp::{self, ArpOperation, ArpPacket};
+use smallaios_net::dhcp::{
+    DhcpClient, DhcpMessage, CLIENT_PORT, MSG_TYPE_ACK, MSG_TYPE_DISCOVER, MSG_TYPE_OFFER,
+    MSG_TYPE_REQUEST, OPT_LEASE_TIME, OPT_MSG_TYPE, OPT_ROUTER, OPT_SERVER_ID, OPT_SUBNET_MASK,
+    SERVER_PORT,
+};
+use smallaios_net::ethernet::{
+    EthernetFrame, MacAddress, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_IPV6,
+};
+use smallaios_net::icmp;
+use smallaios_net::ipv4::{Ipv4Addr, Ipv4Header, PROTOCOL_ICMP, PROTOCOL_UDP};
+use smallaios_net::ipv6::{Ipv6Addr, Ipv6Header};
+use smallaios_net::ndp;
+use smallaios_net::netif::{Interface, Ipv4Config, Ipv4Source, Ipv6State, NetEvent, NoTcp};
+use smallaios_net::rtl8168::model::{Delivery, Event, Model, MODEL_MAC};
+use smallaios_net::rtl8168::{Error, Rtl8168, Step, FRAMES_PER_POLL};
+use smallaios_net::static_ip::{self, InterfaceConfig, StaticIpConfig};
+use smallaios_net::udp::UdpHeader;
+use smallaios_net::{LinkSpeed, NetError, NetworkDevice};
 use std::sync::Mutex;
+
+const SERVER_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// Serialize tests that mutate global static IP state.
 static STATIC_IP_LOCK: Mutex<()> = Mutex::new(());
 
-// ─── 12.8: Full DHCP flow ───────────────────────────────────────────────────
+// --- A board and the machine at the other end of its cable ------------------
+
+struct Board {
+    model: Model,
+    interface: Interface<Rtl8168<Model>>,
+    now_ms: u64,
+}
+
+impl Board {
+    fn new(source: Ipv4Source) -> Self {
+        let model = Model::new();
+        let interface = Interface::new(started(&model), source, 7).unwrap();
+        Board {
+            model,
+            interface,
+            now_ms: 0,
+        }
+    }
+
+    /// Fixed IPv4 address, IPv6 address checked, nothing on the cable.
+    fn ready() -> Self {
+        let mut board = Board::new(Ipv4Source::Static(static_address(OUR_IP)));
+        board.run_for(3_000);
+        assert_eq!(board.interface.status().ipv6_state, Ipv6State::Ready);
+        board
+    }
+
+    /// Let time pass, poll once, and return what came out of the chip.
+    fn poll_after(&mut self, ms: u64) -> Vec<Vec<u8>> {
+        self.now_ms += ms;
+        self.model.advance(ms * 1_000);
+        self.interface.poll(self.now_ms, &mut NoTcp);
+        std::iter::from_fn(|| self.model.next_sent()).collect()
+    }
+
+    fn run_for(&mut self, ms: u64) -> Vec<Vec<u8>> {
+        (0..ms / 10).flat_map(|_| self.poll_after(10)).collect()
+    }
+
+    fn exchange(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
+        assert_eq!(self.model.deliver(frame), Delivery::Stored);
+        self.poll_after(1)
+    }
+
+    fn events(&mut self) -> Vec<NetEvent> {
+        std::iter::from_fn(|| self.interface.next_event()).collect()
+    }
+}
+
+fn mac(octets: [u8; 6]) -> MacAddress {
+    MacAddress::from_bytes(&octets).unwrap()
+}
+
+fn frame(dst: MacAddress, ether_type: u16, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = EthernetFrame {
+        dst_mac: dst,
+        src_mac: mac(PEER_MAC),
+        ether_type,
+        payload: payload.to_vec(),
+    }
+    .serialize();
+    bytes.resize(bytes.len().max(EthernetFrame::MIN_FRAME_LEN), 0);
+    bytes
+}
+
+fn ipv4_frame(addresses: (Ipv4Addr, Ipv4Addr), protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let header = Ipv4Header {
+        version: 4,
+        ihl: 5,
+        dscp: 0,
+        total_length: (20 + payload.len()) as u16,
+        identification: 1,
+        flags: 0,
+        fragment_offset: 0,
+        ttl: 64,
+        protocol,
+        checksum: 0,
+        src_addr: addresses.0,
+        dst_addr: addresses.1,
+    };
+    let packet = [&header.serialize()[..], payload].concat();
+    frame(mac(MODEL_MAC), ETHERTYPE_IPV4, &packet)
+}
+
+fn arp_request(target: Ipv4Addr) -> Vec<u8> {
+    let request = arp::create_request(mac(PEER_MAC), *PEER_IP.as_bytes(), *target.as_bytes());
+    frame(MacAddress::BROADCAST, ETHERTYPE_ARP, &request.serialize())
+}
+
+/// A neighbour tells everyone that it has this address.
+fn objection(address: Ipv6Addr) -> Vec<u8> {
+    let (group, peer) = (Ipv6Addr::ALL_NODES, mac(PEER_MAC));
+    let message = ndp::create_neighbor_advertisement(&address, &group, &peer, false).unwrap();
+    let header = Ipv6Header {
+        version: 6,
+        traffic_class: 0,
+        flow_label: 0,
+        payload_length: message.len() as u16,
+        next_header: 58,
+        hop_limit: 255,
+        src_addr: address,
+        dst_addr: group,
+    };
+    let packet = [&header.serialize()[..], &message].concat();
+    frame(mac([0x33, 0x33, 0, 0, 0, 1]), ETHERTYPE_IPV6, &packet)
+}
+
+// --- The driver below the interface layer -----------------------------------
 
 #[test]
-fn test_dhcp_full_handshake() {
-    let mac = [0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x01];
-    let mut client = DhcpClient::new(mac);
+fn the_real_chip_is_refused_while_its_settings_are_missing() {
+    let model = Model::new();
+    let mut driver = model.driver_as_on_the_board();
+    for _ in 0..10 {
+        assert!(matches!(driver.poll(), Err(Error::SettingsMissing(_))));
+    }
+    driver.upkeep();
+    assert_eq!(driver.link_status(), None);
+    let writes = |event: &Event| matches!(event, Event::Write { .. });
+    assert!(!model.take_log().iter().any(writes), "the chip was written");
+    // No interface either: there is no address to build it on.
+    let interface = Interface::new(driver, Ipv4Source::Dhcp, 0);
+    assert!(matches!(interface, Err(NetError::InvalidAddress)));
+}
 
-    // 1. DISCOVER
-    let discover = client.start_discover();
-    assert_eq!(discover.op, 1);
-    assert_eq!(discover.htype, 1);
-    assert_eq!(discover.hlen, 6);
+#[test]
+fn an_interface_needs_a_started_driver() {
+    let model = Model::new();
+    let driver = model.driver();
+    assert_eq!(driver.status().step, Step::Identify);
+    let interface = Interface::new(driver, Ipv4Source::Dhcp, 0);
+    assert!(matches!(interface, Err(NetError::InvalidAddress)));
+}
 
-    // 2. Simulate OFFER
-    let mut offer = DhcpMessage {
+#[test]
+fn arp_and_ping_are_answered_through_the_rings() {
+    let mut board = Board::ready();
+    // More than one turn of the ring
+    let rounds = if cfg!(miri) { 3 } else { 300 };
+    for round in 0..rounds {
+        let sent = board.exchange(&arp_request(OUR_IP));
+        assert_eq!(sent.len(), 1, "round {round}");
+        let reply = ArpPacket::parse(&sent[0][14..]).unwrap();
+        assert_eq!(reply.operation, ArpOperation::Reply);
+        assert_eq!(reply.sender_hw, mac(MODEL_MAC));
+        assert_eq!(reply.sender_ip, *OUR_IP.as_bytes());
+
+        let data: Vec<u8> = (0..round * 4).map(|i: u16| i as u8).collect();
+        let ping = icmp::create_echo_request(5, round, &data).serialize();
+        let sent = board.exchange(&ipv4_frame((PEER_IP, OUR_IP), PROTOCOL_ICMP, &ping));
+        assert_eq!(sent.len(), 1, "round {round}");
+        assert_eq!(sent[0][..6], PEER_MAC);
+        let (_, reply) = Ipv4Header::parse(&sent[0][14..]).unwrap();
+        assert_eq!(reply, icmp::create_echo_reply(5, round, &data).serialize());
+        board.poll_after(100); // stay below the limit on replies to one station
+    }
+    assert!(board.exchange(&arp_request(PEER_IP)).is_empty());
+}
+
+/// The driver hands out a fixed number of frames per poll and counts bad ones
+/// too. The address check must not take that for "nobody has objected".
+#[test]
+fn an_objection_behind_many_bad_frames_is_heard() {
+    let mut board = Board::new(Ipv4Source::Dhcp);
+    board.run_for(1_500);
+    assert_ne!(board.interface.status().ipv6_state, Ipv6State::Ready);
+    for _ in 0..FRAMES_PER_POLL {
+        // No first and last mark: dropped by the driver
+        board.model.deliver_raw(&[0; 64], 64);
+    }
+    let ours = board.interface.status().ipv6_addr;
+    assert_eq!(board.model.deliver(&objection(ours)), Delivery::Stored);
+    board.poll_after(10_000);
+    assert_ne!(board.interface.status().ipv6_state, Ipv6State::Ready);
+    board.poll_after(1);
+    assert_eq!(board.interface.status().ipv6_state, Ipv6State::InUse);
+}
+
+#[test]
+fn a_pulled_cable_stops_the_interface_and_it_resumes() {
+    let mut board = Board::ready();
+    board.events();
+    board.model.set_cable(None);
+    board.run_for(1_100);
+    assert!(!board.interface.status().link_up);
+    assert_eq!(board.events(), [NetEvent::LinkDown]);
+
+    board.model.set_cable(Some((LinkSpeed::Mbps100, true)));
+    board.run_for(1_100);
+    assert_eq!(board.events(), [NetEvent::LinkUp]);
+    let link = board.interface.device().link_status();
+    assert_eq!(link, Some(LinkSpeed::Mbps100));
+    let sent = board.exchange(&arp_request(OUR_IP));
+    assert!(sent.iter().any(|f| f[12..14] == [0x08, 0x06]), "no answer");
+}
+
+#[test]
+fn a_chip_that_vanishes_ends_the_link_and_nothing_else() {
+    let mut board = Board::ready();
+    board.events();
+    board.model.set_faults(|f| f.gone = true);
+    assert!(board.run_for(1_000).is_empty());
+    assert_eq!(board.events(), [NetEvent::LinkDown]);
+    let failure = board.interface.device().status().failure;
+    assert_eq!(failure, Some(Error::DeviceGone));
+}
+
+// --- DHCP -------------------------------------------------------------------
+
+/// What the board's DHCP client has sent, if this frame is from it.
+fn dhcp_sent(frame: &[u8]) -> Option<DhcpMessage> {
+    if frame[12..14] != ETHERTYPE_IPV4.to_be_bytes() {
+        return None;
+    }
+    let (header, datagram) = Ipv4Header::parse(&frame[14..]).unwrap();
+    assert_eq!(header.protocol, PROTOCOL_UDP);
+    let (udp, payload) = UdpHeader::parse(datagram).unwrap();
+    assert_eq!((udp.src_port, udp.dst_port), (CLIENT_PORT, SERVER_PORT));
+    Some(DhcpMessage::parse(payload).unwrap())
+}
+
+fn dhcp_reply(to: &DhcpMessage, kind: u8) -> Vec<u8> {
+    let mut reply = DhcpMessage {
         op: 2,
-        xid: discover.xid,
-        yiaddr: [192, 168, 1, 100],
+        xid: to.xid,
+        yiaddr: *OUR_IP.as_bytes(),
+        chaddr: to.chaddr,
         ..DhcpMessage::default()
     };
-    offer.add_option(53, &[MSG_TYPE_OFFER]).unwrap();
-    offer.add_option(54, &[192, 168, 1, 1]).unwrap();
-    offer.add_option(1, &[255, 255, 255, 0]).unwrap();
-    offer.add_option(3, &[192, 168, 1, 1]).unwrap();
-    offer.add_option(6, &[8, 8, 8, 8]).unwrap();
-    offer.add_option(51, &[0, 0, 0x0E, 0x10]).unwrap();
-    offer.add_end_option().unwrap();
+    reply.add_option(OPT_MSG_TYPE, &[kind]).unwrap();
+    for (option, address) in [
+        (OPT_SERVER_ID, *SERVER_IP.as_bytes()),
+        (OPT_SUBNET_MASK, [255, 255, 255, 0]),
+        (OPT_ROUTER, *SERVER_IP.as_bytes()),
+        (OPT_LEASE_TIME, 3_600u32.to_be_bytes()),
+    ] {
+        reply.add_option(option, &address).unwrap();
+    }
+    reply.add_end_option().unwrap();
+    let mut bytes = [0; 576];
+    let length = reply.serialize(&mut bytes).unwrap();
+    let datagram = UdpHeader::build_datagram(SERVER_PORT, CLIENT_PORT, &bytes[..length]);
+    ipv4_frame((SERVER_IP, OUR_IP), PROTOCOL_UDP, &datagram)
+}
 
-    let request = client.handle_offer(&offer);
-    assert!(request.is_some());
+#[test]
+fn an_address_is_leased_through_the_chip() {
+    let mut board = Board::new(Ipv4Source::Dhcp);
+    assert_eq!(board.interface.status().ipv4, None);
 
-    // 3. Simulate ACK
-    let mut ack = DhcpMessage {
-        op: 2,
-        xid: discover.xid,
-        yiaddr: [192, 168, 1, 100],
-        ..DhcpMessage::default()
+    let sent = board.run_for(1_000);
+    let discover = sent.iter().find_map(|f| dhcp_sent(f)).expect("no request");
+    assert_eq!(discover.get_message_type(), Some(MSG_TYPE_DISCOVER));
+    assert_eq!(discover.chaddr[..6], MODEL_MAC);
+
+    let sent = board.exchange(&dhcp_reply(&discover, MSG_TYPE_OFFER));
+    let request = sent.iter().find_map(|f| dhcp_sent(f)).expect("no request");
+    assert_eq!(request.get_message_type(), Some(MSG_TYPE_REQUEST));
+    assert_eq!(request.get_server_id(), Some(*SERVER_IP.as_bytes()));
+
+    board.exchange(&dhcp_reply(&request, MSG_TYPE_ACK));
+    let leased = Ipv4Config {
+        addr: OUR_IP,
+        prefix_len: 24,
+        gateway: Some(SERVER_IP),
     };
-    ack.add_option(53, &[MSG_TYPE_ACK]).unwrap();
-    ack.add_option(54, &[192, 168, 1, 1]).unwrap();
-    ack.add_option(1, &[255, 255, 255, 0]).unwrap();
-    ack.add_option(3, &[192, 168, 1, 1]).unwrap();
-    ack.add_option(6, &[8, 8, 8, 8]).unwrap();
-    ack.add_option(51, &[0, 0, 0x0E, 0x10]).unwrap();
-    ack.add_end_option().unwrap();
+    assert_eq!(board.interface.status().ipv4, Some(leased));
+    assert!(board.events().contains(&NetEvent::Ipv4Ready));
+    let sent = board.exchange(&arp_request(OUR_IP));
+    assert!(sent.iter().any(|f| f[12..14] == [0x08, 0x06]), "no answer");
+}
 
-    let lease = client.handle_ack(&ack);
-    assert!(lease.is_some());
-    let lease = lease.unwrap();
-    assert_eq!(lease.ip_addr, [192, 168, 1, 100]);
-    assert_eq!(lease.subnet_mask, [255, 255, 255, 0]);
-    assert_eq!(lease.gateway, [192, 168, 1, 1]);
-    assert_eq!(lease.dns, [8, 8, 8, 8]);
-    assert_eq!(lease.lease_time_secs, 3600);
+#[test]
+fn a_fixed_address_sends_no_dhcp_request() {
+    let mut board = Board::new(Ipv4Source::Static(static_address(OUR_IP)));
+    let sent = board.run_for(5_000);
+    assert!(!sent.is_empty(), "the IPv6 address is checked");
+    assert!(sent.iter().all(|f| dhcp_sent(f).is_none()));
 }
 
 #[test]
 fn test_dhcp_message_serialize_roundtrip() {
-    let mac = [0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x02];
-    let mut client = DhcpClient::new(mac);
+    let mut client = DhcpClient::new(MODEL_MAC);
     let discover = client.start_discover();
 
     let mut buf = [0u8; 576];
     let len = discover.serialize(&mut buf).unwrap();
-    assert!(len >= 240);
+    assert!(len >= 240); // BOOTP fixed + magic cookie
 
     let parsed = DhcpMessage::parse(&buf[..len]).unwrap();
-    assert_eq!(parsed.xid, discover.xid);
     assert_eq!(parsed.op, 1);
+    assert_eq!(parsed.xid, discover.xid);
+    assert_eq!(parsed.chaddr[..6], MODEL_MAC);
 }
 
-// ─── 12.9: Static IP config ────────────────────────────────────────────────
+// --- The static address holder ----------------------------------------------
+
+fn static_config() -> StaticIpConfig {
+    StaticIpConfig::new(
+        *OUR_IP.as_bytes(),
+        [255, 255, 255, 0],
+        *SERVER_IP.as_bytes(),
+        *SERVER_IP.as_bytes(),
+    )
+}
 
 #[test]
 fn test_static_ip_config_applied() {
     let _lock = STATIC_IP_LOCK.lock().unwrap();
-    smallaios_net::static_ip::clear_config();
-
-    let cfg = StaticIpConfig::new(
-        [10, 0, 0, 50],
-        [255, 255, 255, 0],
-        [10, 0, 0, 1],
-        [1, 1, 1, 1],
-    );
-
-    smallaios_net::static_ip::apply_static_config(&cfg);
-    let applied = smallaios_net::static_ip::get_applied_config();
-    assert!(applied.is_some());
-    let applied = applied.unwrap();
-    assert_eq!(applied.ipv4_addr, [10, 0, 0, 50]);
-    assert_eq!(applied.gateway, [10, 0, 0, 1]);
-
-    smallaios_net::static_ip::clear_config();
+    static_ip::clear_config();
+    static_ip::apply_static_config(&static_config());
+    let applied = static_ip::get_applied_config().unwrap();
+    assert_eq!(applied.ipv4_addr, *OUR_IP.as_bytes());
+    assert_eq!(applied.subnet_mask, [255, 255, 255, 0]);
+    assert_eq!(applied.gateway, *SERVER_IP.as_bytes());
+    static_ip::clear_config();
 }
 
 #[test]
 fn test_static_ip_with_ipv6_dual_stack() {
     let _lock = STATIC_IP_LOCK.lock().unwrap();
-    smallaios_net::static_ip::clear_config();
-
-    let cfg = StaticIpConfig::new(
-        [10, 0, 0, 50],
-        [255, 255, 255, 0],
-        [10, 0, 0, 1],
-        [1, 1, 1, 1],
-    );
-
-    smallaios_net::static_ip::apply_static_config(&cfg);
-    let v6_addr = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    smallaios_net::static_ip::apply_static_ipv6(v6_addr);
-
-    let v6 = smallaios_net::static_ip::get_applied_ipv6();
-    assert!(v6.is_some());
-    assert_eq!(v6.unwrap(), v6_addr);
-
-    smallaios_net::static_ip::clear_config();
+    static_ip::clear_config();
+    static_ip::apply_static_config(&static_config());
+    let v6_addr = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    static_ip::apply_static_ipv6(v6_addr);
+    assert_eq!(static_ip::get_applied_ipv6(), Some(v6_addr));
+    static_ip::clear_config();
 }
-
-// ─── 12.10: DHCP fallback behavior ─────────────────────────────────────────
 
 #[test]
 fn test_static_overrides_dhcp() {
-    let cfg = StaticIpConfig::new(
-        [172, 16, 0, 10],
-        [255, 255, 0, 0],
-        [172, 16, 0, 1],
-        [8, 8, 4, 4],
-    );
-
-    let result = smallaios_net::static_ip::resolve_config(Some(cfg));
-    match result {
-        InterfaceConfig::Static(c) => {
-            assert_eq!(c.ipv4_addr, [172, 16, 0, 10]);
-        }
-        InterfaceConfig::Dhcp => panic!("Expected static config"),
+    match static_ip::resolve_config(Some(static_config())) {
+        InterfaceConfig::Static(c) => assert_eq!(c.ipv4_addr, *OUR_IP.as_bytes()),
+        InterfaceConfig::Dhcp => panic!("expected the static address"),
     }
 }
 
 #[test]
 fn test_dhcp_fallback_when_no_static() {
-    let result = smallaios_net::static_ip::resolve_config(None);
-    match result {
-        InterfaceConfig::Dhcp => {}
-        InterfaceConfig::Static(_) => panic!("Expected DHCP fallback"),
-    }
-}
-
-// ─── 12.2/12.3: TX/RX path through Ethernet framing ────────────────────────
-
-#[test]
-fn test_ethernet_frame_for_arp() {
-    let src = MacAddress::new(0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x01);
-    let dst = MacAddress::BROADCAST;
-
-    let arp_payload: Vec<u8> = alloc::vec![
-        0x00, 0x01, // HW type: Ethernet
-        0x08, 0x00, // Proto type: IPv4
-        0x06, 0x04, // HW/proto addr len
-        0x00, 0x01, // Opcode: Request
-        0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x01, // Sender MAC
-        192, 168, 1, 100, // Sender IP
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Target MAC
-        192, 168, 1, 1, // Target IP
-    ];
-
-    let frame = EthernetFrame {
-        dst_mac: dst,
-        src_mac: src,
-        ether_type: ETHERTYPE_ARP,
-        payload: arp_payload.clone(),
-    };
-    let serialized = frame.serialize();
-
-    assert_eq!(serialized.len(), 14 + arp_payload.len());
-
-    let parsed = EthernetFrame::parse(&serialized).unwrap();
-    assert_eq!(parsed.ether_type, ETHERTYPE_ARP);
-    assert_eq!(parsed.src_mac, src);
-    assert_eq!(parsed.dst_mac, dst);
-    assert_eq!(parsed.payload, arp_payload);
-}
-
-#[test]
-fn test_ethernet_frame_for_ipv4() {
-    let src = MacAddress::new(0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x01);
-    let dst = MacAddress::new(0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x02);
-
-    let ipv4_payload: Vec<u8> = alloc::vec![
-        0x45, 0x00, 0x00, 0x28, // Version, IHL, DSCP, total length
-        0x00, 0x01, 0x00, 0x00, // ID, flags, offset
-        0x40, 0x06, 0x00, 0x00, // TTL, protocol=TCP, checksum
-        192, 168, 1, 100, // Src IP
-        192, 168, 1, 1, // Dst IP
-    ];
-
-    let frame = EthernetFrame {
-        dst_mac: dst,
-        src_mac: src,
-        ether_type: ETHERTYPE_IPV4,
-        payload: ipv4_payload,
-    };
-    let serialized = frame.serialize();
-    assert!(serialized.len() <= 1536);
-
-    let parsed = EthernetFrame::parse(&serialized).unwrap();
-    assert_eq!(parsed.ether_type, ETHERTYPE_IPV4);
-}
-
-// ─── 12.5: Network config resolution at boot ───────────────────────────────
-
-#[test]
-fn test_boot_config_resolution_static() {
-    let static_cfg = Some(StaticIpConfig::new(
-        [10, 0, 0, 50],
-        [255, 255, 255, 0],
-        [10, 0, 0, 1],
-        [8, 8, 8, 8],
-    ));
-
-    match smallaios_net::static_ip::resolve_config(static_cfg) {
-        InterfaceConfig::Static(cfg) => {
-            assert_eq!(cfg.ipv4_addr, [10, 0, 0, 50]);
-            assert_eq!(cfg.subnet_mask, [255, 255, 255, 0]);
-        }
-        InterfaceConfig::Dhcp => panic!("Should use static config"),
-    }
-}
-
-#[test]
-fn test_boot_config_resolution_dhcp_fallback() {
-    match smallaios_net::static_ip::resolve_config(None) {
-        InterfaceConfig::Dhcp => {
-            let mac = [0x00, 0x04, 0x4B, 0xDE, 0xAD, 0x03];
-            let mut client = DhcpClient::new(mac);
-            let discover = client.start_discover();
-            assert_eq!(discover.op, 1);
-        }
-        InterfaceConfig::Static(_) => panic!("Should fall back to DHCP"),
-    }
+    let resolved = static_ip::resolve_config(None);
+    assert!(matches!(resolved, InterfaceConfig::Dhcp));
 }

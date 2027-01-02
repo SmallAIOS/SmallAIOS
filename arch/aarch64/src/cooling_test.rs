@@ -34,6 +34,7 @@
 //! | `llm-stack` | with `llm`: the stack for the model has reached its last page |
 //! | `gpu-…` | with `orin-gpu`: see `gpu_test.rs` |
 //! | `rate-…`, `ina-…`, `power…` and more | with `rates-test`: see `rates_test.rs` |
+//! | `pcie-…` | with `pcie-probe-test`: see `pcie_test.rs` |
 //! | `brk@P`, `panic@P`, `hvc@P` | fail that way at point P, see [`point`] |
 
 //!
@@ -333,6 +334,17 @@ impl FakeBpmp {
             (22, 0x0700_006B) => (0, 0),
             (22, 0x0200_006B) if word(4) == 19_200_000 => (0, 19_200_000),
             (22, 0x0100_006B) => (0, 19_200_000),
+            #[cfg(feature = "pcie-probe-test")]
+            (number, first) if crate::pcie_test::answer(number, first, word(3)).is_some() => {
+                match crate::pcie_test::answer(number, first, word(3)).flatten() {
+                    Some(answer) => answer,
+                    None => {
+                        // Taken, and never answered.
+                        SEND[READ_COUNT / 4].store(sent, Relaxed);
+                        return;
+                    }
+                }
+            }
             #[cfg(feature = "orin-gpu")]
             (number, first) => {
                 match crate::gpu_test::answer(number, first, word(3), word(4)) {

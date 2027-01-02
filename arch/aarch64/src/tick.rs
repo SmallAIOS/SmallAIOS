@@ -321,6 +321,8 @@ pub fn idle_loop() -> ! {
         #[cfg(all(feature = "uefi", target_os = "uefi"))]
         crate::heat::poll();
         heartbeat_if_due();
+        #[cfg(all(feature = "memory-watch", target_os = "uefi"))]
+        crate::memory_watch::poll();
         // SAFETY: `wfi` idles the core until an interrupt is pending. If a
         // tick lands between the check above and here, the next one wakes
         // the loop a millisecond later.

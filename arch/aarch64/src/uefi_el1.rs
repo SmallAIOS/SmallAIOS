@@ -608,6 +608,11 @@ unsafe fn drop_from_el2(dtb: u64, heap: Option<u64>) -> Result<(), Refusal> {
         write_reg!("cnthp_ctl_el2", interrupts::CNTV_CTL_IMASK);
         write_reg!("vttbr_el2", 0);
         write_reg!("hcr_el2", HCR_EL2_FOR_EL1);
+        #[cfg(feature = "pcie-probe-test")]
+        write_reg!(
+            "hcr_el2",
+            HCR_EL2_FOR_EL1 | crate::pcie_test::pending_abort()
+        );
         isb();
         write_reg!("cnthctl_el2", CNTHCTL_EL2_EL1_ACCESS);
         write_reg!("cntvoff_el2", 0);

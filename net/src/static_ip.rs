@@ -3,7 +3,8 @@
 
 //! Static IP configuration for SmallAIOS.
 //!
-//! Provides compile-time and runtime static IP address configuration.
+//! Provides static IP address configuration. There is no built-in address: the
+//! caller supplies one, at compile time or at run time.
 //! When the `static-ip` feature is enabled, a static configuration can
 //! be applied to the network interface, bypassing DHCP entirely.
 //!
@@ -73,37 +74,6 @@ impl StaticIpConfig {
             && self.subnet_mask != [0, 0, 0, 0]
     }
 }
-
-// ---------------------------------------------------------------------------
-// Compile-time defaults (behind feature flag)
-// ---------------------------------------------------------------------------
-
-/// Default static IPv4 address (192.168.1.100).
-///
-/// Override at compile time by providing a custom [`StaticIpConfig`].
-#[cfg(feature = "static-ip")]
-pub const DEFAULT_IPV4_ADDR: [u8; 4] = [192, 168, 1, 100];
-
-/// Default subnet mask (255.255.255.0).
-#[cfg(feature = "static-ip")]
-pub const DEFAULT_SUBNET_MASK: [u8; 4] = [255, 255, 255, 0];
-
-/// Default gateway (192.168.1.1).
-#[cfg(feature = "static-ip")]
-pub const DEFAULT_GATEWAY: [u8; 4] = [192, 168, 1, 1];
-
-/// Default DNS server (8.8.8.8).
-#[cfg(feature = "static-ip")]
-pub const DEFAULT_DNS: [u8; 4] = [8, 8, 8, 8];
-
-/// Compile-time default static IP configuration.
-#[cfg(feature = "static-ip")]
-pub const DEFAULT_STATIC_CONFIG: StaticIpConfig = StaticIpConfig::new(
-    DEFAULT_IPV4_ADDR,
-    DEFAULT_SUBNET_MASK,
-    DEFAULT_GATEWAY,
-    DEFAULT_DNS,
-);
 
 // ---------------------------------------------------------------------------
 // InterfaceConfig
@@ -234,10 +204,16 @@ impl core::fmt::Display for StaticIpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    // Reset global state between tests
-    fn reset_state() {
+    /// Clear the global state, and keep other tests away from it while the
+    /// result lives.
+    fn reset_state() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         clear_config();
+        guard
     }
 
     // -----------------------------------------------------------------------
@@ -309,17 +285,20 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Compile-time defaults
+    // No built-in address
     // -----------------------------------------------------------------------
 
-    #[cfg(feature = "static-ip")]
+    /// An address compiled into every image could end up on a network it does
+    /// not belong to. Who wants a fixed one brings it.
     #[test]
-    fn test_from_compiled_defaults() {
-        assert_eq!(DEFAULT_IPV4_ADDR, [192, 168, 1, 100]);
-        assert_eq!(DEFAULT_SUBNET_MASK, [255, 255, 255, 0]);
-        assert_eq!(DEFAULT_GATEWAY, [192, 168, 1, 1]);
-        assert_eq!(DEFAULT_DNS, [8, 8, 8, 8]);
-        assert!(DEFAULT_STATIC_CONFIG.is_valid());
+    fn the_module_has_no_address_of_its_own() {
+        let code = include_str!("static_ip.rs");
+        let code = code.split("#[cfg(test)]").next().unwrap();
+        let constants = code
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("pub const ") && !l.starts_with("pub const fn "));
+        assert_eq!(constants.count(), 0);
     }
 
     // -----------------------------------------------------------------------
@@ -363,7 +342,7 @@ mod tests {
 
     #[test]
     fn test_apply_and_get_static_config() {
-        reset_state();
+        let _guard = reset_state();
 
         assert!(get_applied_config().is_none());
 
@@ -379,12 +358,12 @@ mod tests {
         assert!(stored.is_some());
         assert_eq!(stored.unwrap(), cfg);
 
-        reset_state();
+        clear_config();
     }
 
     #[test]
     fn test_apply_and_get_ipv6() {
-        reset_state();
+        let _guard = reset_state();
 
         assert!(get_applied_ipv6().is_none());
 
@@ -395,12 +374,12 @@ mod tests {
         assert!(stored.is_some());
         assert_eq!(stored.unwrap(), ipv6);
 
-        reset_state();
+        clear_config();
     }
 
     #[test]
     fn test_clear_config() {
-        reset_state();
+        let _guard = reset_state();
 
         let cfg = StaticIpConfig::new(
             [10, 0, 0, 1],
