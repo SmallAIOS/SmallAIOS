@@ -24,7 +24,7 @@ use smallaios_security::capability::{Permissions, ResourceRef, ResourceType, MAX
 /// - args[0]: resource_type (u8 as usize)
 /// - args[1]: instance_id (u64)
 /// - args[2]: permissions (u32 bitmask)
-/// - args[3]: expires (u64 timestamp, 0 = no expiry)
+/// - args[3]: expires (time as `sys_time` tells it, in its unit; 0 = no expiry)
 ///
 /// # Returns
 /// Capability ID on success, negative error on failure.
@@ -94,7 +94,7 @@ pub fn sys_cap_revoke(args: &SyscallArgs) -> SyscallResult {
 /// - args[0]: cap_id (u64) — capability to delegate from
 /// - args[1]: to_task (u64) — target task ID
 /// - args[2]: permissions (u32 bitmask) — must be subset of parent
-/// - args[3]: expires (u64 timestamp, 0 = no expiry)
+/// - args[3]: expires (time as `sys_time` tells it, in its unit; 0 = no expiry)
 ///
 /// # Returns
 /// New capability ID on success, negative error on failure.
@@ -124,10 +124,10 @@ pub fn sys_cap_delegate(args: &SyscallArgs) -> SyscallResult {
     let permissions = Permissions::from_bits(permissions_raw);
 
     // SAFETY: Syscall handlers run with interrupts masked.
-    // now=0 means no expiry checking against current time.
+    let now = state::capability_time();
     let result = unsafe {
         state::with_cap_registry(|registry| {
-            registry.delegate(cap_id, to_task, permissions, expires, 0)
+            registry.delegate(cap_id, to_task, permissions, expires, now)
         })
     };
 
@@ -170,9 +170,10 @@ pub fn sys_cap_check(args: &SyscallArgs) -> SyscallResult {
     let resource = ResourceRef::new(resource_type, instance_id);
 
     // Look up the capability and check it
+    let now = state::capability_time();
     let result = state::with_cap_registry_ref(|registry| {
-        let cap = registry.lookup(cap_id, 0)?;
-        cap.check(&resource, permissions, 0)
+        let cap = registry.lookup(cap_id, now)?;
+        cap.check(&resource, permissions, now)
     });
 
     match result {
@@ -245,6 +246,56 @@ mod tests {
         let args = SyscallArgs::new(0x60, [0, 42, 0b0001, 0, 0, 0]);
         let result = sys_cap_create(&args);
         assert!(result > 0, "cap_create should return a positive cap ID");
+    }
+
+    #[test]
+    fn an_expired_capability_is_refused_by_every_syscall() {
+        // The clock must run, or every expiry counts as over.
+        crate::sched::timer::tick();
+        let create = |instance: usize, expires: usize| {
+            let id = sys_cap_create(&SyscallArgs::new(
+                0x60,
+                [0, instance, 0b1001, expires, 0, 0],
+            ));
+            assert!(id > 0, "cap_create: {id}");
+            id as usize
+        };
+        let check = |id: usize, instance: usize| {
+            sys_cap_check(&SyscallArgs::new(0x63, [id, 0, instance, 0b0001, 0, 0]))
+        };
+        let delegate = |id: usize, expires: usize| {
+            sys_cap_delegate(&SyscallArgs::new(0x62, [id, 7, 0b0001, expires, 0, 0]))
+        };
+        let held = |instance: u64| {
+            state::check_capability(
+                current_task_id(),
+                &ResourceRef::new(ResourceType::TensorBuffer, instance),
+                Permissions::READ,
+            )
+        };
+        let refused = SyscallError::InvalidHandle.as_i64();
+
+        // Ended long ago: 1 is the earliest time there is.
+        let past = create(0xE0_0001, 1);
+        assert_eq!(check(past, 0xE0_0001), refused);
+        assert_eq!(delegate(past, 0), refused);
+        assert_eq!(
+            held(0xE0_0001),
+            Err(SyscallError::PermissionDenied.as_i64())
+        );
+
+        // Ends far in the future, and never.
+        for (instance, expires) in [(0xE0_0002, i64::MAX as usize), (0xE0_0003, 0)] {
+            let id = create(instance, expires);
+            assert_eq!(check(id, instance), 0);
+            assert_eq!(held(instance as u64), Ok(id as u64));
+            // Handed on with an end that is over: the child is refused and
+            // the parent is not.
+            let child = delegate(id, 1);
+            assert!(child > 0, "cap_delegate: {child}");
+            assert_eq!(check(child as usize, instance), refused);
+            assert_eq!(check(id, instance), 0);
+        }
     }
 
     #[test]
