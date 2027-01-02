@@ -28,3 +28,22 @@ All safety-critical code paths SHALL achieve 100% Modified Condition/Decision Co
 #### Scenario: Claim while the gate is not yet passing
 - WHEN the scope gate reports gaps
 - THEN project documentation MUST describe 100% MC/DC as a target and MUST report the measured figure
+
+## ADDED Requirements
+
+### Requirement: Data and Control Coupling Coverage
+Requirements-based tests SHALL exercise the data couplings and control couplings between safety-critical components and between them and the components they touch. The couplings are those in the checked-in coupling list, and coverage is shown by the evidence the `structural-coverage` capability accepts.
+
+#### Scenario: Interface between two components
+- WHEN a safety-critical component calls another component or shares data with it
+- THEN the coupling MUST be in the coupling list
+- AND a requirements-based test MUST exercise it with both real components
+
+#### Scenario: Unit tests alone
+- WHEN each side of a coupling is tested only against a stand-in for the other side
+- THEN the coupling MUST be reported as not exercised, whatever condition coverage the two sides have
+
+#### Scenario: Claim is bounded
+- WHEN the project states a figure for coupling coverage
+- THEN the statement MUST name the areas under analysis and the number of cases not exercised
+- AND it MUST NOT present the figure as compliance with DO-178C

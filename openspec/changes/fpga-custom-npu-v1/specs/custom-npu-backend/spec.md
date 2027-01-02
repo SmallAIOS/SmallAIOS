@@ -170,12 +170,12 @@ The first cut of the NPU design SHALL be written in Vitis HLS (C++): the matmul 
 
 ### Requirement: 70% PL Resource Budget
 
-The custom NPU SHALL target a ceiling of 70% per resource type of the K26 PL (~256K LUT / ~144 BRAM / ~1248 DSP). The remaining 30% SHALL be reserved for AXI-DMA controllers and AXI plumbing, ILA/VIO debug instrumentation during bring-up, and headroom for future `fpga-manager-v1` partial-reconfiguration overlays. If the design exceeds the budget, tile sizes SHALL be shrunk before ops are dropped, and any budget increase SHALL be an explicit recorded decision — never a silent bust.
+The custom NPU SHALL target a ceiling of 70% per resource type of the K26 PL (117,120 LUT / 144 BRAM / 1,248 DSP). The remaining 30% SHALL be reserved for AXI-DMA controllers and AXI plumbing, ILA/VIO debug instrumentation during bring-up, and headroom for future `fpga-manager-v1` partial-reconfiguration overlays. If the design exceeds the budget, tile sizes SHALL be shrunk before ops are dropped, and any budget increase SHALL be an explicit recorded decision — never a silent bust.
 
 #### Scenario: Post-synthesis utilization within budget
 
 - **WHEN** the Vivado post-synthesis utilization report for the v1 bitstream is reviewed
-- **THEN** LUT, BRAM, and DSP utilization SHALL each be at or below 70% of the K26 PL totals
+- **THEN** LUT, BRAM, UltraRAM, and DSP utilization SHALL each be at or below 70% of the K26 PL totals: 81,984 LUT, 100 BRAM, 44 UltraRAM, 873 DSP
 
 #### Scenario: Budget overrun triggers tile shrink, then escalation
 
