@@ -22,7 +22,7 @@
 #
 # The image must be built with `--features rates-test,boot-screen,model-files`,
 # and the other one with `llm` instead of the last of these; without the
-# second there are no boots in which the tiny Granite model answers. What goes
+# second there are no boots in which the test model starry-night answers. What goes
 # wrong is chosen by flags in the device tree, see
 # arch/aarch64/src/rates_test.rs. With JUDGE_ONLY=1 in the environment no
 # boot is made and the logs already in the log directory are judged. Needs qemu-system-aarch64, the AAVMF
@@ -48,7 +48,7 @@ efi=$1
 logs=${2:-rates-logs}
 with_model=${3:-}
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
-tiny=$(dirname "$0")/../onnx-rt/tests/fixtures/granite-tiny
+tiny=$(dirname "$0")/../onnx-rt/tests/fixtures/starry-night
 for file in "$efi" ${with_model:+"$with_model" "$tiny/model.safetensors"}; do
     [ -f "$file" ] || { echo "FAIL: no $file"; exit 1; }
 done
