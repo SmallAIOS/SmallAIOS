@@ -16,7 +16,7 @@ pub const MIN_HEIGHT: u32 = 480;
 /// Anything larger is taken for a wrong value.
 pub const MAX_SIDE: u32 = 8192;
 /// More lines than this do not fit on the smallest screen.
-pub const MAX_ROWS: usize = 6;
+pub const MAX_ROWS: usize = if cfg!(feature = "orin-net") { 7 } else { 6 };
 
 /// Characters for the names of the facts, with the space after them.
 pub(super) const LABEL_COLUMNS: usize = 13;

@@ -9,10 +9,6 @@ pub struct ChipVersion {
     pub name: &'static str,
     /// The version number ("XID") under which Linux lists it.
     xid: u16,
-    /// Whether the start-up and PHY settings of this version are in the
-    /// driver. Without them [`super::Rtl8168::new`] gives a driver that
-    /// refuses the chip before writing to it.
-    pub settings_known: bool,
 }
 
 /// Bits of the version number that Linux compares. main.c:2259
@@ -21,13 +17,12 @@ const XID_COMPARED: u16 = 0x7cf;
 /// Known versions.
 ///
 /// The first is the board's: the read-only probe found `0x541` there on
-/// 2027-01-01 (`orin-ethernet-rtl8168-v1`, design D1). Which of Realtek's
-/// variants it is, is not known yet (task 1.2).
+/// 2027-01-01 (`orin-ethernet-rtl8168-v1`, design D1), and its variant is
+/// Realtek's method 30. Its settings are in [`super::settings`]. Linux uses
+/// them for every variant of this number.
 static VERSIONS: [ChipVersion; 1] = [ChipVersion {
     name: "RTL8168H", // main.c:133
     xid: 0x541,       // main.c:2259
-    // Task 3.7 adds the settings once the board's variant is known.
-    settings_known: false,
 }];
 
 /// The version number in the transmit configuration register: bits 20 to 31

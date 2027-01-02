@@ -14,6 +14,13 @@
 
 #![no_std]
 
+// What QEMU's stand-ins are let off with must not get into a board's image.
+#[cfg(all(feature = "pcie-probe-test", feature = "tegra234"))]
+compile_error!("`pcie-probe-test` is for QEMU, `tegra234` for the board");
+// A fatal error must be able to keep the chip off memory (`cooling.rs`).
+#[cfg(all(feature = "orin-net", feature = "contained"))]
+compile_error!("`orin-net` does not go with `contained`");
+
 // Bare-metal entry. References linker-defined `__bss_start` / `__bss_end` /
 // `__stack_top` symbols that come from `arch/aarch64/linker*.ld`, so it only
 // makes sense for `target_os = "none"` builds. The UEFI bin (`smallaios-uefi`,
@@ -110,6 +117,9 @@ pub(crate) mod mmio;
 /// A model from the stick the kernel was started from.
 #[cfg(all(feature = "model-files", target_os = "uefi"))]
 pub mod model;
+/// The network chip at work. For a board test only.
+#[cfg(all(feature = "orin-net", target_os = "uefi"))]
+pub mod orin_net;
 pub mod paging;
 #[cfg(all(feature = "pcie-probe", target_os = "uefi"))]
 mod pcie_firmware;
@@ -508,6 +518,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         unsafe {
             pcie_probe::after_exit(dtb_addr as *const core::ffi::c_void)
         };
+        #[cfg(all(feature = "orin-net", target_os = "uefi"))]
+        orin_net::begin();
         #[cfg(all(feature = "llm", target_os = "uefi"))]
         llm::run();
         #[cfg(all(feature = "orin-gpu", not(feature = "contained"), target_os = "uefi"))]

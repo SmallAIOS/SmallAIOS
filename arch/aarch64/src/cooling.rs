@@ -320,6 +320,8 @@ fn system_off() -> i64 {
 /// Returns whether the fan was told.
 fn full_speed_if_ready() -> bool {
     let ready = FAN_READY.load(Relaxed);
+    #[cfg(feature = "cooling-test")]
+    let ready = ready && !hardware::has("fan-lost");
     if ready {
         hardware::Fan.write(FULL_SPEED.load(Relaxed));
     }
@@ -342,6 +344,8 @@ pub fn end_fatal() -> ! {
     interrupts::irq_mask();
     crate::tick::stop();
     if !IN_CHARGE.load(Relaxed) {
+        #[cfg(feature = "orin-net")]
+        crate::orin_net::cut_off();
         #[cfg(feature = "boot-screen")]
         crate::live_panel::stopped(false);
         crate::halt_loop();
@@ -359,8 +363,14 @@ pub fn end_fatal() -> ! {
         }
         0 => {
             work_gate::refuse(Reason::PoweringOff);
-            if full_speed_if_ready() {
-                FAN_TOLD.store(true, Relaxed);
+            let fan_runs = full_speed_if_ready();
+            FAN_TOLD.store(fan_runs, Relaxed);
+            if fan_runs {
+                // It may never return (see there), so the fan comes first.
+                // Without a fan the power-off does, which also ends what the
+                // chip does to memory.
+                #[cfg(feature = "orin-net")]
+                crate::orin_net::cut_off();
                 uart::puts("\n[fan]  Full speed, and nothing else runs. Switch off by hand\n");
                 #[cfg(feature = "boot-screen")]
                 crate::live_panel::stopped(true);
@@ -380,6 +390,9 @@ pub fn end_fatal() -> ! {
         }
         _ => {}
     }
+    // Only if the first round did not get there, or the board is still on.
+    #[cfg(feature = "orin-net")]
+    crate::orin_net::cut_off();
     crate::halt_loop()
 }
 

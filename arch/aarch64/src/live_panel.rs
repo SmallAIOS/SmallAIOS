@@ -194,6 +194,8 @@ pub fn refresh(uptime_s: u64) {
         fan: readings.map_or(Fan::NotMonitored, |(_, rotation, rpm)| {
             Fan::Full(rotation, rpm)
         }),
+        #[cfg(feature = "orin-net")]
+        network: crate::orin_net::for_panel(),
     };
     let buffer = &raw mut boot_screen::TILE;
     // SAFETY: the picture is done, and `stopped` never returns to us.
@@ -256,6 +258,8 @@ pub fn stopped(cooled: bool) {
             (true, false) => Fan::Full(Rotation::NotChecked, None),
             (true, true) => Fan::Full(Rotation::Stopped, None),
         },
+        #[cfg(feature = "orin-net")]
+        network: smallaios_kernel::screen::panel::Network::Stopped,
     };
     // A new panel: the old one may have been in the middle of a change.
     let mut panel = Panel::new(display.layout);

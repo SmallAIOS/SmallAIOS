@@ -813,6 +813,7 @@ dependencies = [
  "smallaios-arch-nvidia",
  "smallaios-fs",
  "smallaios-kernel",
+ "smallaios-net",
  "smallaios-onnx-rt",
 ]
 

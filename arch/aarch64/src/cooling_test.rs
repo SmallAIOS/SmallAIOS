@@ -15,6 +15,7 @@
 //! |---|---|
 //! | `silent`, `slow`, `refuses` | the BPMP never answers, answers after 3 s, answers with an error |
 //! | `bad-readback` | the fan's register does not take the value |
+//! | `fan-lost` | once the kernel ends, the fan counts as not running |
 //! | `unmapped` | a page is checked that is not mapped |
 //! | `no-timer`, `stay-in-uefi` | pretend that step failed |
 //! | `off-returns`, `audit-stuck` | the power-off call returns; the audit record never ends |

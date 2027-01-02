@@ -50,6 +50,9 @@ orin-page-watch = []
 # The empty ACPI tables that make NVIDIA's UEFI leave its PCIe ports on. Same
 # change, design D2, way B. Only for a board test.
 orin-pcie-keep = ["orin-pcie", "orin-page-watch"]
+# The two writes to the network chip's configuration space that its driver
+# needs, and a row for the network on the live panel. Same change, design D4.
+orin-net = ["orin-pcie-keep"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

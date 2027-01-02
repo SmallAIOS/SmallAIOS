@@ -53,7 +53,7 @@ pub(crate) struct Machine {
 }
 
 #[cfg(not(feature = "pcie-probe-test"))]
-const MACHINE: Machine = Machine {
+pub(crate) const MACHINE: Machine = Machine {
     segment: pcie::SEGMENT,
     control: pcie::CONTROL,
     ecam: pcie::ECAM,
@@ -63,17 +63,21 @@ const MACHINE: Machine = Machine {
     port: pcie::PORT,
 };
 #[cfg(feature = "pcie-probe-test")]
-use crate::pcie_test::MACHINE;
+pub(crate) use crate::pcie_test::MACHINE;
 
 /// UEFI lists the chip, and the device tree agrees with this kernel.
 static MAY_READ: AtomicBool = AtomicBool::new(false);
+/// Where the chip's registers are, once the probe has found everything in
+/// order after leaving UEFI. 0 before.
+#[cfg(feature = "orin-net")]
+static CHIP: AtomicU64 = AtomicU64::new(0);
 /// How often a register was read, successfully or not.
 static READS: AtomicU32 = AtomicU32::new(0);
 /// Where the memory pattern is. 0 if there is none.
 static PATTERN: AtomicU64 = AtomicU64::new(0);
 
 /// Why the probe reads nothing more.
-enum Stop {
+pub(crate) enum Stop {
     /// An answer that forbids to go on.
     Unusable(&'static str),
     /// This kernel cannot look there. Says nothing about the port.
@@ -153,7 +157,12 @@ pub unsafe fn after_exit(dtb: *const c_void) {
             #[cfg(feature = "pcie-probe-test")]
             crate::pcie_test::after_exit();
             look_for_old_abort();
-            show_result(read_all_again());
+            let result = read_all_again();
+            #[cfg(feature = "orin-net")]
+            if !matches!(result, Ok(None)) {
+                CHIP.store(0, Relaxed);
+            }
+            show_result(result);
         }
     }
     pump();
@@ -194,6 +203,13 @@ fn show_result(result: Result<Option<&'static str>, Stop>) {
             });
         }
     }
+}
+
+/// Where the chip's registers are, if the probe found the port alive and the
+/// chip configured after leaving UEFI.
+#[cfg(feature = "orin-net")]
+pub(crate) fn chip() -> Option<u64> {
+    Some(CHIP.load(Relaxed)).filter(|&at| at != 0)
 }
 
 /// Let the temperature be looked at and the heartbeat be printed.
@@ -431,7 +447,7 @@ fn read_smmu() -> Result<(), Stop> {
 }
 
 /// Configuration space through the marked read.
-struct Registers;
+pub(crate) struct Registers;
 
 impl Ecam for Registers {
     type Error = Stop;
@@ -518,6 +534,10 @@ fn read_port_and_chip(firmware_runs: bool) -> Result<Option<Problem>, Stop> {
         Ok(registers) => {
             line("chip: it is the one this kernel knows, its regions are in the window");
             read_chip(registers, firmware_runs)?;
+            #[cfg(feature = "orin-net")]
+            if !firmware_runs {
+                CHIP.store(registers, Relaxed);
+            }
             Ok(None)
         }
         Err(problem) => {
@@ -611,7 +631,7 @@ unsafe fn reserve_pattern(system_table: *const SystemTable) {
 }
 
 /// Different in every word, and never what an idle device would write.
-const fn pattern_at(address: u64) -> u64 {
+pub(crate) const fn pattern_at(address: u64) -> u64 {
     address.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_C3C3_3C3C
 }
 

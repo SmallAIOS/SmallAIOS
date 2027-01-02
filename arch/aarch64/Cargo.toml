@@ -109,6 +109,14 @@ memory-watch = ["pcie-probe", "smallaios-kernel/orin-page-watch"]
 # For a board test only, with someone beside it: make UEFI leave the port on,
 # and with it USB and everything else it started. See `pcie_keep.rs`.
 pcie-keep = ["memory-watch", "smallaios-kernel/orin-pcie-keep"]
+# For a board test only, with someone beside it: the same, and then the driver
+# for the network chip. It listens and sends nothing: the transmitter stays off.
+# The first build that writes to the chip. See `orin_net.rs`.
+orin-net = ["pcie-keep", "dep:smallaios-net", "smallaios-kernel/orin-net"]
+# The same with the transmitter on, for one answer to one ping. Needs the file
+# `smallaios-net.txt` on the stick with the board's address; without it, it
+# only listens. `model-files` is what can read a file from the stick.
+orin-net-reply = ["orin-net", "model-files"]
 # QEMU only: the same against QEMU's PCI devices. See `pcie_test.rs`.
 pcie-probe-test = ["pcie-probe", "cooling-test"]
 # virtio-blk MMIO driver — `BlockDevice` impl over the modern (1.0+)
@@ -120,3 +128,4 @@ smallaios-kernel = { path = "../../kernel" }
 smallaios-onnx-rt = { path = "../../onnx-rt", optional = true, default-features = false, features = ["cpu"] }
 smallaios-arch-nvidia = { path = "../nvidia", optional = true, default-features = false }
 smallaios-fs = { path = "../../fs", optional = true }
+smallaios-net = { path = "../../net", optional = true, default-features = false, features = ["ipv4", "ipv6", "tegra-net"] }

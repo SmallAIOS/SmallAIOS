@@ -7,6 +7,15 @@
 //! caller hands the block in with its bus address; nothing here works a bus
 //! address out from a pointer. The chip can change this memory at any time,
 //! so every access is volatile and received bytes are copied out once.
+//!
+//! # A chip that does not see the CPU's caches
+//!
+//! Whether it does is not known for the board after UEFI, so the driver does
+//! not count on it. What it hands over is written to memory first, and what it
+//! reads back is read from memory ([`super::regs::Registers::to_memory`]).
+//! Four ring entries share a line of the cache, and only whole lines go to
+//! memory. So the CPU never changes a line in which the chip still owns an
+//! entry: its copy would wipe out what the chip has written there meanwhile.
 
 use core::mem::{offset_of, size_of};
 use core::ptr::NonNull;
@@ -17,6 +26,22 @@ use super::regs::{RingAddress, RX_BUFFER_SIZE};
 pub const RING_ENTRIES: usize = 256;
 /// Bytes per frame buffer.
 pub const BUFFER_SIZE: usize = RX_BUFFER_SIZE as usize;
+
+/// Bytes in a line of the CPU's cache. See [`cache_fits`].
+pub const LINE_BYTES: usize = 64;
+/// Ring entries in such a line.
+pub(crate) const LINE_ENTRIES: usize = LINE_BYTES / size_of::<Descriptor>();
+
+/// Whether the CPU's caches work in the lines this layout is made for, from
+/// its cache type register (`CTR_EL0`). No line may be longer, in any cache;
+/// "not said" counts as longer.
+pub const fn cache_fits(ctr_el0: u64) -> bool {
+    let smallest = 4u64 << (ctr_el0 >> 16 & 0xf);
+    let largest_written = ctr_el0 >> 24 & 0xf;
+    smallest <= LINE_BYTES as u64
+        && largest_written != 0
+        && 4 << largest_written <= LINE_BYTES as u64
+}
 
 const RING_BYTES: usize = RING_ENTRIES * size_of::<Descriptor>();
 const TX_RING: usize = 0;
@@ -94,6 +119,7 @@ pub const fn check_layout(entry_size: usize, rings: &[usize], buffer_size: usize
 
 const _: () = check_layout(size_of::<Descriptor>(), &[TX_RING, RX_RING], BUFFER_SIZE);
 const _: () = assert!(offset_of!(Descriptor, address_low) == 8);
+const _: () = assert!(LINE_ENTRIES == 4 && BUFFER_SIZE.is_multiple_of(LINE_BYTES));
 const _: () = assert!(BLOCK_ALIGN.is_multiple_of(RingAddress::ALIGN as usize));
 
 /// Why a block cannot be used.
@@ -114,12 +140,35 @@ pub(crate) enum Ring {
     Receive,
 }
 
+/// A part of the block, for [`super::regs::Registers::to_memory`]. Only the
+/// block makes them, so they lie inside it. They begin and end with a line of
+/// the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shared {
+    start: NonNull<u8>,
+    length: usize,
+}
+
+impl Shared {
+    pub const fn start(&self) -> NonNull<u8> {
+        self.start
+    }
+
+    pub const fn length(&self) -> usize {
+        self.length
+    }
+}
+
 /// Memory shared with the chip.
 pub struct DmaBlock {
     start: NonNull<u8>,
     bus: u64,
     tx_ring: RingAddress,
     rx_ring: RingAddress,
+    /// Each entry given to the chip, in order. No other look at the block
+    /// shows in which order that happens.
+    #[cfg(test)]
+    pub(crate) given: alloc::vec::Vec<(Ring, usize)>,
 }
 
 // SAFETY: the block is owned (see `new`), so it may move to another core.
@@ -133,8 +182,7 @@ impl DmaBlock {
     /// `start` must be valid for reads and writes of `length` bytes for as
     /// long as the chip may use the block, which can be longer than this
     /// value lives. Nothing but the chip and the returned value may access
-    /// it. `bus` must be the address at which the chip reaches `start`, and
-    /// the two must see each other's writes without cache maintenance.
+    /// it. `bus` must be the address at which the chip reaches `start`.
     pub unsafe fn new(start: NonNull<u8>, bus: u64, length: usize) -> Result<Self, BlockError> {
         if length < BLOCK_SIZE {
             return Err(BlockError::TooShort);
@@ -153,12 +201,57 @@ impl DmaBlock {
             bus,
             tx_ring: ring(TX_RING).ok_or(BlockError::Misaligned)?,
             rx_ring: ring(RX_RING).ok_or(BlockError::Misaligned)?,
+            #[cfg(test)]
+            given: alloc::vec::Vec::new(),
         })
     }
 
     /// Bus addresses of the transmit and the receive ring.
     pub(crate) const fn rings(&self) -> (RingAddress, RingAddress) {
         (self.tx_ring, self.rx_ring)
+    }
+
+    /// Fill the block with zeros: no entry is the chip's, and no address is
+    /// left from whoever used the memory before.
+    pub(crate) fn clear(&mut self) {
+        for offset in (0..BLOCK_SIZE).step_by(8) {
+            // SAFETY: inside the block and aligned.
+            unsafe {
+                self.start
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<u64>()
+                    .write_volatile(0)
+            };
+        }
+    }
+
+    pub(crate) const fn whole(&self) -> Shared {
+        Shared {
+            start: self.start,
+            length: BLOCK_SIZE,
+        }
+    }
+
+    /// The line of the cache that holds an entry, and three others.
+    pub(crate) fn line_of(&self, ring: Ring, index: usize) -> Shared {
+        let first = (index % RING_ENTRIES) & !(LINE_ENTRIES - 1);
+        self.part(
+            Self::ring_offset(ring) + first * size_of::<Descriptor>(),
+            LINE_BYTES,
+        )
+    }
+
+    /// The first `length` bytes of an entry's buffer, in whole lines.
+    pub(crate) fn buffer(&self, ring: Ring, index: usize, length: usize) -> Shared {
+        let length = length.min(BUFFER_SIZE).next_multiple_of(LINE_BYTES);
+        self.part(Self::buffer_offset(ring, index), length)
+    }
+
+    fn part(&self, offset: usize, length: usize) -> Shared {
+        // SAFETY: both callers stay inside the block.
+        let start = unsafe { self.start.add(offset) };
+        Shared { start, length }
     }
 
     const fn ring_offset(ring: Ring) -> usize {
@@ -192,6 +285,10 @@ impl DmaBlock {
 
     /// Write an entry's flag word, with the end mark where it belongs.
     pub(crate) fn set_flags(&mut self, ring: Ring, index: usize, flags: u32) {
+        #[cfg(test)]
+        if flags & OWN != 0 {
+            self.given.push((ring, index));
+        }
         let end = if index % RING_ENTRIES == RING_ENTRIES - 1 {
             END_OF_RING
         } else {
@@ -262,6 +359,17 @@ mod tests {
         assert_eq!(TX_RING % 256, 0);
         assert_eq!(RX_RING % 256, 0);
         assert_eq!(BLOCK_SIZE, 2 * 4096 + 512 * 2048);
+    }
+
+    #[test]
+    fn only_caches_with_short_lines_will_do() {
+        // Cortex-A72 and A78AE: 64 bytes, and never more than 64 at once.
+        assert!(cache_fits(0x8444_c004));
+        assert!(cache_fits(0x9444_c004));
+        assert!(cache_fits(0x8443_c004), "shorter steps do no harm");
+        assert!(!cache_fits(0x8445_c004), "steps of 128 bytes");
+        assert!(!cache_fits(0x8544_c004), "writes 128 bytes at once");
+        assert!(!cache_fits(0x8044_c004), "does not say");
     }
 
     #[test]

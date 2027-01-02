@@ -29,8 +29,10 @@ use smallaios_net::ipv4::{Ipv4Addr, Ipv4Header, PROTOCOL_ICMP, PROTOCOL_UDP};
 use smallaios_net::ipv6::{Ipv6Addr, Ipv6Header};
 use smallaios_net::ndp;
 use smallaios_net::netif::{Interface, Ipv4Config, Ipv4Source, Ipv6State, NetEvent, NoTcp};
+use smallaios_net::rtl8168::attach::Host;
 use smallaios_net::rtl8168::model::{Delivery, Event, Model, MODEL_MAC};
-use smallaios_net::rtl8168::{Error, Rtl8168, Step, FRAMES_PER_POLL};
+use smallaios_net::rtl8168::one_reply::OneReply;
+use smallaios_net::rtl8168::{Error, Progress, Rtl8168, Step, FRAMES_PER_POLL};
 use smallaios_net::static_ip::{self, InterfaceConfig, StaticIpConfig};
 use smallaios_net::udp::UdpHeader;
 use smallaios_net::{LinkSpeed, NetError, NetworkDevice};
@@ -151,11 +153,12 @@ fn objection(address: Ipv6Addr) -> Vec<u8> {
 // --- The driver below the interface layer -----------------------------------
 
 #[test]
-fn the_real_chip_is_refused_while_its_settings_are_missing() {
+fn an_unknown_chip_is_refused_and_gives_no_interface() {
     let model = Model::new();
-    let mut driver = model.driver_as_on_the_board();
+    model.set_version(0x6c0);
+    let mut driver = model.driver();
     for _ in 0..10 {
-        assert!(matches!(driver.poll(), Err(Error::SettingsMissing(_))));
+        assert!(matches!(driver.poll(), Err(Error::UnknownVersion(0x6c0))));
     }
     driver.upkeep();
     assert_eq!(driver.link_status(), None);
@@ -198,6 +201,56 @@ fn arp_and_ping_are_answered_through_the_rings() {
         board.poll_after(100); // stay below the limit on replies to one station
     }
     assert!(board.exchange(&arp_request(PEER_IP)).is_empty());
+}
+
+/// The surroundings of a model: nothing ever goes wrong there.
+struct Calm(Model);
+
+impl Host for Calm {
+    fn forbid_memory(&mut self) -> Result<(), &'static str> {
+        self.0.set_bus_master(false);
+        Ok(())
+    }
+    fn allow_memory(&mut self) -> Result<(), &'static str> {
+        self.0.set_bus_master(true);
+        Ok(())
+    }
+    fn look(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn cannot_forbid(&mut self) {
+        unreachable!("taking the access away always works here");
+    }
+}
+
+/// What the image for the first reply does: the whole stack runs, and one
+/// answer to a ping leaves the board, whatever else it wants to say.
+#[test]
+fn the_image_for_the_first_reply_sends_one_answer_and_a_few_arp_replies() {
+    let model = Model::left_running_by_firmware();
+    let mut chip = model.attached(Calm(model.clone()), false);
+    while chip.poll().unwrap() != Progress::Running {
+        model.advance(100);
+    }
+    let source = Ipv4Source::Static(static_address(OUR_IP));
+    let mut interface = Interface::new(OneReply::new(chip), source, 1).unwrap();
+    let mut sent = Vec::new();
+    for round in 0..50u16 {
+        model.deliver(&arp_request(OUR_IP));
+        let ping = icmp::create_echo_request(5, round, b"ping").serialize();
+        model.deliver(&ipv4_frame((PEER_IP, OUR_IP), PROTOCOL_ICMP, &ping));
+        for _ in 0..100 {
+            model.advance(10_000);
+            interface.poll(model.time() / 1000, &mut NoTcp);
+        }
+        sent.extend(core::iter::from_fn(|| model.next_sent()));
+    }
+    let is = |kind: u16| move |f: &&Vec<u8>| f[12..14] == kind.to_be_bytes();
+    assert_eq!(sent.iter().filter(is(ETHERTYPE_ARP)).count(), 4);
+    assert_eq!(sent.iter().filter(is(ETHERTYPE_IPV4)).count(), 1);
+    assert_eq!(sent.len(), 5, "and nothing else");
+    let held_back = interface.device().let_out().held_back;
+    assert!(held_back > 90, "{held_back}");
 }
 
 /// The driver hands out a fixed number of frames per poll and counts bad ones

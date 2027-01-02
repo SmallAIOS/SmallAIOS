@@ -12,7 +12,7 @@
 //! never happen, on a write it does not know, and on a memory access outside
 //! the block the driver was given. Those panics are the test failing.
 
-use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
+use alloc::alloc::{alloc, dealloc, handle_alloc_error};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -20,7 +20,8 @@ use core::alloc::Layout;
 use core::cell::RefCell;
 use core::ptr::NonNull;
 
-use super::memory::{DmaBlock, BLOCK_ALIGN, BLOCK_SIZE};
+use super::attach::{Attached, Host};
+use super::memory::{DmaBlock, Shared, BLOCK_ALIGN, BLOCK_SIZE, BUFFER_SIZE, LINE_BYTES};
 use super::regs::{Reg, Registers, Width, Write};
 use super::Rtl8168;
 use crate::LinkSpeed;
@@ -55,6 +56,13 @@ pub struct Faults {
     pub phy_takes: u64,
     /// The PHY window never says "done".
     pub phy_never_ready: bool,
+    /// The same for the extended registers and for the PCIe side's PHY.
+    pub extended_never_ready: bool,
+    pub pcie_phy_never_ready: bool,
+    /// The queues never empty and the buffer list is never ready.
+    pub controller_never_ready: bool,
+    /// The PHY never finishes a restart.
+    pub phy_restarts_forever: bool,
     /// Transmit entries stay with the chip.
     pub holds_transmit: bool,
     /// Every read returns all ones and writes go nowhere.
@@ -72,6 +80,10 @@ impl Default for Faults {
             reset_takes: 50,
             phy_takes: 20,
             phy_never_ready: false,
+            extended_never_ready: false,
+            pcie_phy_never_ready: false,
+            controller_never_ready: false,
+            phy_restarts_forever: false,
             holds_transmit: false,
             gone: false,
             flaps_every: None,
@@ -123,11 +135,31 @@ pub enum Event {
     /// A barrier, and what two entries held at that moment: the next one the
     /// chip will send, and the oldest one it has received into and not been
     /// given back. If it has been given back all, the one given back last.
+    /// Both as the CPU sees them: that much may have reached memory by then.
     Barrier { transmit: Entry, receive: Entry },
 }
 
+/// How the CPU's cache and the chip's view of memory go together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    /// The chip sees what the CPU writes, and the other way round.
+    Coherent,
+    /// Neither sees the other before the driver asks for it: a cache that
+    /// keeps everything as long as it can.
+    Kept,
+    /// The same, but at every barrier each changed line goes to memory by
+    /// itself: a cache that is always short of room.
+    Evicting,
+}
+
 struct Memory {
+    /// What the CPU sees: memory itself, or its cache.
     start: NonNull<u8>,
+    /// Without coherence, what the chip sees, and what the cache held when a
+    /// line last came from there or went there. Otherwise not used.
+    chips: NonNull<u8>,
+    unchanged: NonNull<u8>,
+    cache: Cache,
     taken: bool,
 }
 
@@ -137,33 +169,91 @@ impl Memory {
         Err(_) => panic!("the block's layout is valid"),
     };
 
+    /// Full of ones, as somebody else may have left it: entries that the chip
+    /// owns, with addresses outside the block.
     fn new() -> Self {
-        // SAFETY: the size is not zero.
-        let start = unsafe { alloc_zeroed(Self::LAYOUT) };
-        let Some(start) = NonNull::new(start) else {
-            handle_alloc_error(Self::LAYOUT)
+        let block = || {
+            // SAFETY: the size is not zero.
+            let start = unsafe { alloc(Self::LAYOUT) };
+            let Some(start) = NonNull::new(start) else {
+                handle_alloc_error(Self::LAYOUT)
+            };
+            // SAFETY: just allocated with this size.
+            unsafe { start.as_ptr().write_bytes(0xff, BLOCK_SIZE) };
+            start
         };
         Self {
-            start,
+            start: block(),
+            chips: block(),
+            unchanged: block(),
+            cache: Cache::Kept,
             taken: false,
         }
     }
 
-    /// The chip's access to `length` bytes at a bus address.
-    fn at(&self, bus: u64, length: usize) -> *mut u8 {
+    fn offset(bus: u64, length: usize) -> usize {
         let offset = bus.wrapping_sub(MODEL_BUS);
         assert!(
             offset <= BLOCK_SIZE as u64 && length as u64 <= BLOCK_SIZE as u64 - offset,
             "the chip was sent outside its memory"
         );
-        // SAFETY: just checked against the allocation's size.
-        unsafe { self.start.as_ptr().add(offset as usize) }
+        offset as usize
+    }
+
+    /// The chip's access to `length` bytes at a bus address.
+    fn at(&self, bus: u64, length: usize) -> *mut u8 {
+        let start = match self.cache {
+            Cache::Coherent => self.start,
+            Cache::Kept | Cache::Evicting => self.chips,
+        };
+        // SAFETY: `offset` checks against the allocation's size.
+        unsafe { start.as_ptr().add(Self::offset(bus, length)) }
+    }
+
+    /// What the driver asks for with [`Registers::to_memory`], and what a
+    /// cache may do by itself: changed lines go to memory, then every line
+    /// comes from there.
+    fn write_back(&mut self, offset: usize, length: usize) {
+        if self.cache == Cache::Coherent {
+            return;
+        }
+        assert!(offset.is_multiple_of(LINE_BYTES) && length.is_multiple_of(LINE_BYTES));
+        assert!(offset + length <= BLOCK_SIZE);
+        for line in (offset..offset + length).step_by(LINE_BYTES) {
+            // SAFETY: the line is inside all three allocations, which are
+            // separate, and no reference into them exists.
+            unsafe {
+                let cached = self.start.as_ptr().add(line);
+                let chips = self.chips.as_ptr().add(line);
+                let unchanged = self.unchanged.as_ptr().add(line);
+                let now = cached.cast::<[u8; LINE_BYTES]>().read_volatile();
+                if now != unchanged.cast::<[u8; LINE_BYTES]>().read() {
+                    chips.copy_from_nonoverlapping(cached, LINE_BYTES);
+                }
+                cached.copy_from_nonoverlapping(chips, LINE_BYTES);
+                unchanged.copy_from_nonoverlapping(chips, LINE_BYTES);
+            }
+        }
     }
 
     fn read_word(&self, bus: u64) -> u32 {
         assert!(bus.is_multiple_of(4));
         // SAFETY: inside the allocation (`at`) and aligned.
         u32::from_le(unsafe { self.at(bus, 4).cast::<u32>().read_volatile() })
+    }
+
+    /// The same as the CPU would see it.
+    fn read_word_as_cpu(&self, bus: u64) -> u32 {
+        assert!(bus.is_multiple_of(4));
+        let offset = Self::offset(bus, 4);
+        // SAFETY: as in `read_word`.
+        u32::from_le(unsafe {
+            self.start
+                .as_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .read_volatile()
+        })
     }
 
     fn write_word(&mut self, bus: u64, value: u32) {
@@ -187,14 +277,70 @@ impl Memory {
             unsafe { to.add(i).write_volatile(*byte) }
         }
     }
+
+    /// Spoil a buffer for everybody who still looks at it.
+    fn spoil(&mut self, bus: u64) {
+        let offset = Self::offset(bus, 64);
+        for view in [self.start, self.chips, self.unchanged] {
+            // SAFETY: inside the allocation.
+            unsafe { view.as_ptr().add(offset).write_bytes(0xa5, 64) };
+        }
+    }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout. The only other pointer
-        // is in the block inside an `Rtl8168<Model>`. That driver also owns a
-        // handle to this model and gives neither away, so it is gone too.
-        unsafe { dealloc(self.start.as_ptr(), Self::LAYOUT) }
+        for block in [self.start, self.chips, self.unchanged] {
+            // SAFETY: allocated in `new` with this layout. The only other
+            // pointer is in the block inside an `Rtl8168<Model>`. That driver
+            // also owns a handle to this model and gives neither away, so it
+            // is gone too.
+            unsafe { dealloc(block.as_ptr(), Self::LAYOUT) }
+        }
+    }
+}
+
+/// Registers that the start-up settings change and a reset puts back.
+/// The values are assumed, and chosen so that every change shows.
+#[derive(Debug, Clone)]
+struct ChipSettings {
+    saving: u8,
+    controller: u8,
+    gate: u32,
+    ocp: BTreeMap<u16, u16>,
+    extended: BTreeMap<u16, u32>,
+}
+
+impl ChipSettings {
+    fn after_reset() -> Self {
+        Self {
+            saving: 0xc3,
+            // Empty queues, buffer list ready, not in our hands.
+            controller: 0xb2,
+            gate: 0x0008_0000,
+            ocp: BTreeMap::from([
+                (0xc094, 0x1111),
+                (0xc09e, 0x2222),
+                (0xd412, 0xf123),
+                (0xd420, 0xf000),
+                (0xe052, 0x6001),
+                (0xe056, 0x0f8f),
+                (0xe0d6, 0x0200),
+                (0xe63e, 0x3333),
+                (0xe8de, 0x4001),
+            ]),
+            extended: BTreeMap::from([
+                (0x0b8, 0x1111_2222),
+                (0x0c0, 0x3333_4444),
+                (0x0c8, 0x5555_6666),
+                (0x0cc, 0x7777_8888),
+                (0x0d0, 0x9999_aaaa),
+                (0x0dc, 0xbbbb_cc03),
+                (0x0e8, 0xdddd_eeee),
+                (0x1b0, 0x0001_1000),
+                (0x5f0, 0xffff_0000),
+            ]),
+        }
     }
 }
 
@@ -231,10 +377,19 @@ struct Chip {
     /// Entries received into and not yet seen back.
     rx_filled: u64,
     mac_ocp: u32,
+    settings: ChipSettings,
+    /// Registers of the PHY on the PCIe side. A reset leaves them alone.
+    pcie_phy: BTreeMap<u16, u16>,
+    extended_value: u32,
+    /// Request in the window, and when it is done.
+    extended_window: (u32, u64),
+    pcie_phy_window: (u32, u64),
 
     phy: BTreeMap<u16, u16>,
+    phy_restarts_until: Option<u64>,
     phy_word_index: u16,
-    patch_word: u16,
+    /// Words behind the PHY's index register.
+    phy_words: BTreeMap<u16, u16>,
     phy_window: u32,
     phy_ready_at: Option<u64>,
     cable: Option<(LinkSpeed, bool)>,
@@ -265,8 +420,14 @@ impl Model {
             (0xa406, 0xc800),
             (0xa408, 0),
             (0xa412, 0),
-            (0xa430, 0x1107), // assumed; bit 2 (doze) is set
+            // Assumed, from here on.
+            (0xa42c, 0x4000),
+            (0xa430, 0x1107),
+            (0xa442, 0x0281),
             (0xa5d0, 0x0006),
+            (0xbcdc, 0x0009),
+            (0xbcde, 0x1234),
+            (0xc426, 8000),
         ]);
         Self(Rc::new(RefCell::new(Chip {
             memory: Memory::new(),
@@ -297,9 +458,22 @@ impl Model {
             tx_rewritten: BTreeMap::new(),
             rx_filled: 0,
             mac_ocp: 0,
+            settings: ChipSettings::after_reset(),
+            pcie_phy: BTreeMap::from([
+                (0x01, 0),
+                (0x04, 0),
+                (0x05, 0),
+                (0x06, 0),
+                (0x1d, 0x4000),
+                (0x1e, 0x2800),
+            ]),
+            extended_value: 0,
+            extended_window: (0, 0),
+            pcie_phy_window: (0, 0),
             phy,
+            phy_restarts_until: None,
             phy_word_index: 0,
-            patch_word: 0,
+            phy_words: BTreeMap::from([(0x801e, 0), (0x808a, 0x1035), (0x0811, 0x0001)]),
             phy_window: 0,
             phy_ready_at: None,
             cable: Some((LinkSpeed::Mbps1000, true)),
@@ -323,22 +497,29 @@ impl Model {
             chip.rx_ring = 0x8000_1000;
             chip.rx_config = 0x0000_ef0f;
             chip.negotiated_at = Some(0);
+            chip.bus_master = true;
         }
         model
     }
 
-    /// A driver for this chip that goes on without the version's settings,
-    /// which the model does not need. One driver per model.
-    pub fn driver(&self) -> Rtl8168<Self> {
-        let mut driver = self.driver_as_on_the_board();
-        driver.settings_waived = true;
-        driver
+    /// Whether the chip may use memory by itself.
+    pub fn is_bus_master(&self) -> bool {
+        self.0.borrow().bus_master
     }
 
-    /// A driver as the board builds it: it refuses a chip whose settings are
-    /// missing. One driver per model.
-    pub fn driver_as_on_the_board(&self) -> Rtl8168<Self> {
+    /// A driver for this chip. One driver per model.
+    pub fn driver(&self) -> Rtl8168<Self> {
         Rtl8168::new(self.clone(), self.dma_block())
+    }
+
+    /// A driver that keeps the transmitter off. One driver per model.
+    pub fn receive_only_driver(&self) -> Rtl8168<Self> {
+        Rtl8168::receive_only(self.clone(), self.dma_block())
+    }
+
+    /// A driver that looks after these surroundings. One driver per model.
+    pub fn attached<H: Host>(&self, host: H, receive_only: bool) -> Attached<Self, H> {
+        Attached::new(self.clone(), self.dma_block(), host, receive_only)
     }
 
     /// The memory for the driver. Not public: the block points into memory
@@ -361,6 +542,14 @@ impl Model {
         }
     }
 
+    /// How the cache behaves. Before a driver is made; a new model has
+    /// [`Cache::Kept`].
+    pub fn set_cache(&self, cache: Cache) {
+        let mut chip = self.0.borrow_mut();
+        assert!(!chip.memory.taken, "the cache changed under the driver");
+        chip.memory.cache = cache;
+    }
+
     pub fn set_faults(&self, change: impl FnOnce(&mut Faults)) {
         change(&mut self.0.borrow_mut().faults);
     }
@@ -380,7 +569,12 @@ impl Model {
 
     /// The word the PHY gives as its patch version.
     pub fn set_patch_word(&self, word: u16) {
-        self.0.borrow_mut().patch_word = word;
+        self.0.borrow_mut().phy_words.insert(0x801e, word);
+    }
+
+    /// The count from which the chip's timing is worked out.
+    pub fn set_phy_count(&self, count: u16) {
+        self.0.borrow_mut().phy.insert(0xc426, count);
     }
 
     pub fn set_phy_id(&self, id: u32) {
@@ -467,12 +661,16 @@ impl Model {
 
     /// Write over an entry of the transmit ring, at any time and with any
     /// flags, ownership and end mark included. The rest of the entry is
-    /// spoiled. The chip does not send from an entry it has written itself.
+    /// spoiled. The chip does not send from an entry it has written itself. If
+    /// it gives back the one it is at, it goes on to the next.
     pub fn rewrite_transmit_entry(&self, index: u64, flags: u32) {
         let mut chip = self.0.borrow_mut();
         let ring = chip.tx_ring;
         chip.finish(ring, index, flags);
         chip.tx_rewritten.insert(index, flags);
+        if index == chip.tx_next && flags & OWN == 0 {
+            chip.tx_next = (index + 1) % 256;
+        }
     }
 
     /// Set bits in the interrupt status, as if the chip had.
@@ -492,6 +690,11 @@ impl Model {
         chip.entry(chip.tx_ring, index)
     }
 
+    /// The whole block as the chip sees it.
+    pub fn memory(&self) -> Vec<u8> {
+        self.0.borrow().memory.read_bytes(MODEL_BUS, BLOCK_SIZE)
+    }
+
     /// What the receive buffer of an entry holds now.
     pub fn receive_buffer(&self, index: u64) -> Vec<u8> {
         let first = MODEL_BUS + 2 * 4096 + 256 * 2048;
@@ -502,6 +705,31 @@ impl Model {
     /// Value of a PHY register.
     pub fn phy_register(&self, address: u16) -> Option<u16> {
         self.0.borrow().phy.get(&address).copied()
+    }
+
+    /// Value of a word behind the PHY's index register.
+    pub fn phy_word(&self, index: u16) -> Option<u16> {
+        self.0.borrow().phy_words.get(&index).copied()
+    }
+
+    /// Every register that the start-up settings change, except the PHY's:
+    /// where it is, its number, its value.
+    pub fn settings(&self) -> Vec<(&'static str, u16, u32)> {
+        let chip = self.0.borrow();
+        let kept = &chip.settings;
+        let mut all = Vec::from([
+            ("direct", 0xd0, kept.saving.into()),
+            ("direct", 0xd3, kept.controller.into()),
+            ("direct", 0xf0, kept.gate),
+        ]);
+        all.extend(kept.ocp.iter().map(|(&at, &v)| ("ocp", at, v.into())));
+        all.extend(kept.extended.iter().map(|(&at, &v)| ("extended", at, v)));
+        all.extend(
+            chip.pcie_phy
+                .iter()
+                .map(|(&at, &v)| ("pcie phy", at, v.into())),
+        );
+        all
     }
 
     /// Whether interrupts are masked and both rings are the driver's.
@@ -540,6 +768,19 @@ impl Registers for Model {
         self.0.borrow_mut().barrier();
     }
 
+    fn to_memory(&mut self, part: Shared) {
+        let mut chip = self.0.borrow_mut();
+        let offset = part.start().addr().get() - chip.memory.start.addr().get();
+        // What the cache holds of a receive buffer is thrown away only after
+        // the CPU has seen that the chip is done with it. Thrown away before,
+        // it could come back old.
+        if let Some(into) = offset.checked_sub(Chip::RECEIVE_BUFFERS) {
+            let entry = chip.entry_as_cpu(Chip::RECEIVE_RING, (into / BUFFER_SIZE) as u64);
+            assert_eq!(entry.flags & OWN, 0, "a buffer read before its entry");
+        }
+        chip.memory.write_back(offset, part.length());
+    }
+
     fn now(&mut self) -> u64 {
         self.time()
     }
@@ -563,6 +804,15 @@ impl Chip {
         }
     }
 
+    fn entry_as_cpu(&self, ring: u64, index: u64) -> Entry {
+        let word = |i: u64| self.memory.read_word_as_cpu(ring + index * 16 + 4 * i);
+        Entry {
+            flags: word(0),
+            options: word(1),
+            address: u64::from(word(3)) << 32 | u64::from(word(2)),
+        }
+    }
+
     /// The chip is done with an entry: new flags, and the rest spoiled.
     fn finish(&mut self, ring: u64, index: u64, flags: u32) {
         let at = ring + index * 16;
@@ -573,30 +823,43 @@ impl Chip {
         self.memory.write_word(at, flags);
     }
 
-    /// The receive entry a barrier reports, after noticing those that the
-    /// driver gave back.
-    fn receive_entry_in_work(&mut self) -> Entry {
-        // Where the driver's layout puts it; the chip may not know yet.
-        let ring = MODEL_BUS + 4096;
-        loop {
-            let back = self.rx_filled.max(1);
-            let entry = self.entry(ring, (self.rx_next + 256 - back) % 256);
-            if self.rx_filled == 0 || entry.flags & OWN == 0 {
-                return entry;
+    /// Where the driver's layout puts it; the chip may not know yet.
+    const RECEIVE_RING: u64 = MODEL_BUS + 4096;
+    const RECEIVE_BUFFERS: usize = BLOCK_SIZE - 256 * BUFFER_SIZE;
+
+    /// Entry number `back` before the next one to fill.
+    const fn filled(&self, back: u64) -> u64 {
+        (self.rx_next + 256 - back) % 256
+    }
+
+    /// Forget filled entries that the chip owns again.
+    fn notice_what_came_back(&mut self) {
+        while self.rx_filled > 0 {
+            let oldest = self.entry(Self::RECEIVE_RING, self.filled(self.rx_filled));
+            if oldest.flags & OWN == 0 {
+                return;
             }
             self.rx_filled -= 1;
         }
     }
 
     fn barrier(&mut self) {
-        let transmit = self.entry(MODEL_BUS, self.tx_next);
-        let receive = self.receive_entry_in_work();
+        if self.memory.cache == Cache::Evicting {
+            self.memory.write_back(0, BLOCK_SIZE);
+        }
+        self.notice_what_came_back();
+        let transmit = self.entry_as_cpu(MODEL_BUS, self.tx_next);
+        let oldest = self.filled(self.rx_filled.max(1));
+        let receive = self.entry_as_cpu(Self::RECEIVE_RING, oldest);
         self.record(Event::Barrier { transmit, receive });
-        // The driver has made the entry ready to go back. This barrier is the
-        // last thing that holds its reads of the frame before the hand-back,
-        // so from here on the buffer may change under it.
-        if self.rx_filled > 0 && receive.address != SPOILED_ADDRESS {
-            self.memory.write_bytes(receive.address, &[0xa5; 64]);
+        // Entries that the driver has made ready to go back. This barrier is
+        // the last thing that holds its reads of the frame before the
+        // hand-back, so from here on the buffer may change under it.
+        for back in 1..=self.rx_filled {
+            let entry = self.entry_as_cpu(Self::RECEIVE_RING, self.filled(back));
+            if entry.flags & OWN == 0 && entry.address != SPOILED_ADDRESS {
+                self.memory.spoil(entry.address);
+            }
         }
     }
 
@@ -638,13 +901,78 @@ impl Chip {
                 u32::from(self.enabled) | u32::from(resetting) << 4
             }
             (0x3e, Width::Bits16) => self.events.into(),
-            (0x40, Width::Bits32) => self.version_bits | self.tx_config,
+            (0x40, Width::Bits32) => {
+                let empty = !self.faults.controller_never_ready;
+                self.version_bits | self.tx_config | u32::from(empty) << 11
+            }
             (0x6c, Width::Bits8) => self.phy_status().into(),
+            (0x70, Width::Bits32) => {
+                assert_eq!(
+                    self.extended_window.1, 0,
+                    "an answer taken before it was there"
+                );
+                self.extended_value
+            }
+            (0x74, Width::Bits32) => {
+                let (request, done_at) = self.extended_window;
+                if done_at != 0 && done_at <= self.now && !self.faults.extended_never_ready {
+                    self.extended_window = (self.extended_request(request), 0);
+                }
+                self.extended_window.0
+            }
+            (0x80, Width::Bits32) => {
+                let (request, done_at) = self.pcie_phy_window;
+                if done_at != 0 && done_at <= self.now && !self.faults.pcie_phy_never_ready {
+                    self.pcie_phy_window = (self.pcie_phy_request(request), 0);
+                }
+                self.pcie_phy_window.0
+            }
             (0xb0, Width::Bits32) => self.mac_ocp,
+            (0xd0, Width::Bits8) => self.settings.saving.into(),
+            (0xd3, Width::Bits8) if self.faults.controller_never_ready => {
+                u32::from(self.settings.controller) & !0x32
+            }
+            (0xd3, Width::Bits8) => self.settings.controller.into(),
+            (0xf0, Width::Bits32) => self.settings.gate,
             (0xb8, Width::Bits32) => self.phy_answer(),
             (0xe0, Width::Bits16) => self.c_plus.into(),
             _ => panic!("the model has no register to read at {offset:#x}, {width:?}"),
         }
+    }
+
+    /// A request to the extended registers is done: the window's new value.
+    fn extended_request(&mut self, request: u32) -> u32 {
+        let address = (request & 0xfff) as u16;
+        let register = self
+            .settings
+            .extended
+            .get_mut(&address)
+            .unwrap_or_else(|| panic!("the model has no extended register {address:#x}"));
+        if request & 1 << 31 == 0 {
+            self.extended_value = *register;
+            return request | 1 << 31;
+        }
+        for byte in 0..4 {
+            if request >> 12 & 1 << byte != 0 {
+                let mask = 0xff << (8 * byte);
+                *register = *register & !mask | self.extended_value & mask;
+            }
+        }
+        request & !(1 << 31)
+    }
+
+    /// The same for the PHY on the PCIe side.
+    fn pcie_phy_request(&mut self, request: u32) -> u32 {
+        let address = (request >> 16 & 0x1f) as u16;
+        let register = self
+            .pcie_phy
+            .get_mut(&address)
+            .unwrap_or_else(|| panic!("the model has no PCIe PHY register {address:#x}"));
+        if request & 1 << 31 == 0 {
+            return 1 << 31 | request & 0x1f_0000 | u32::from(*register);
+        }
+        *register = request as u16;
+        request & !(1 << 31)
     }
 
     fn phy_status(&self) -> u8 {
@@ -664,6 +992,13 @@ impl Chip {
         }
     }
 
+    fn phy_restarts(&self) -> bool {
+        self.faults.phy_restarts_forever && self.phy_restarts_until.is_some()
+            || self
+                .phy_restarts_until
+                .is_some_and(|until| until > self.now)
+    }
+
     fn phy_answer(&mut self) -> u32 {
         if !self.faults.phy_never_ready && self.phy_ready_at.is_some_and(|at| at <= self.now) {
             self.phy_ready_at = None;
@@ -672,8 +1007,11 @@ impl Chip {
                 self.phy_window &= !(1 << 31);
             } else {
                 let value = match address {
-                    0xa438 if self.phy_word_index == 0x801e => self.patch_word,
-                    0xa438 => panic!("a PHY word was read before it was chosen"),
+                    0xa438 => *self
+                        .phy_words
+                        .get(&self.phy_word_index)
+                        .expect("a PHY word was read before it was chosen"),
+                    0xa400 if self.phy_restarts() => 0x8000,
                     _ => *self
                         .phy
                         .get(&address)
@@ -723,11 +1061,40 @@ impl Chip {
             (0x40, Width::Bits32) => self.tx_config = value & 0x0300_ffff,
             (0x44, Width::Bits32) => self.rx_config = value,
             (0x50, Width::Bits8) => self.unlocked = value == 0xc0,
+            (0x70, Width::Bits32) => {
+                assert_eq!(self.extended_window.1, 0, "extended registers busy");
+                self.extended_value = value;
+            }
+            (0x74, Width::Bits32) => {
+                assert_eq!(self.extended_window.1, 0, "extended registers busy");
+                self.extended_window = (value, self.now + 10);
+            }
+            (0x80, Width::Bits32) => {
+                let (_, done_at) = self.pcie_phy_window;
+                assert_eq!(done_at, 0, "the PCIe side's PHY is busy");
+                self.pcie_phy_window = (value, self.now + 10);
+            }
             (0xb0, Width::Bits32) => {
                 let address = ocp_address(value);
-                assert_eq!(address, 0xd006, "unknown MAC OCP register");
-                self.mac_ocp = u32::from(self.variant) << 8;
+                let register = self.settings.ocp.get_mut(&address);
+                let known = address == 0xd006 || register.is_some();
+                assert!(known, "unknown MAC OCP register {address:#x}");
+                let held = match register {
+                    Some(register) if value & 1 << 31 != 0 => {
+                        *register = value as u16;
+                        *register
+                    }
+                    Some(register) => *register,
+                    None => u16::from(self.variant) << 8,
+                };
+                self.mac_ocp = value & 0x7fff_0000 | u32::from(held);
             }
+            (0xd0, Width::Bits8) => self.settings.saving = value as u8,
+            (0xd3, Width::Bits8) => {
+                assert_eq!(self.enabled, 0, "queues taken over while in use");
+                self.settings.controller = value as u8;
+            }
+            (0xf0, Width::Bits32) => self.settings.gate = value,
             (0xb8, Width::Bits32) => self.phy_request(value),
             _ => panic!("the model has no register to write at {offset:#x}, {width:?}"),
         }
@@ -742,7 +1109,24 @@ impl Chip {
         assert!(!touches(0x30, 0x33), "write to the flash register");
         assert!(!touches(0x51, 0x56), "write to a stored configuration byte");
         assert!(!touches(0x64, 0x6b), "write to configuration space");
-        assert!(!touches(0x70, 0x77), "write to the extended registers");
+        if touches(0x74, 0x77) {
+            let address = value & 0xfff;
+            assert!(
+                matches!(
+                    address,
+                    0xb8 | 0xc0 | 0xc8 | 0xcc | 0xd0 | 0xdc | 0xe8 | 0x1b0 | 0x5f0
+                ),
+                "extended register {address:#x}, or the second MAC copy"
+            );
+            assert_eq!(value & 0x7fff_0000, 0, "another kind of extended register");
+        }
+        if touches(0x80, 0x83) {
+            let address = value >> 16 & 0x7fff;
+            assert!(
+                matches!(address, 1 | 4 | 5 | 6 | 0x1d | 0x1e),
+                "PCIe PHY register {address:#x}"
+            );
+        }
         assert!(!touches(0xdc, 0xdf), "write to the eFuse register");
         if touches(0x50, 0x50) {
             assert!(
@@ -751,12 +1135,44 @@ impl Chip {
             );
         }
         if touches(0xb0, 0xb3) {
-            assert!(value & 1 << 31 == 0, "write to a MAC OCP register");
+            let address = ocp_address(value);
+            assert!(
+                !(0xdd00..=0xdd03).contains(&address),
+                "MAC OCP register {address:#x}, a door to the eFuse"
+            );
+            assert!(
+                value & 1 << 31 == 0
+                    || matches!(
+                        address,
+                        0xc094
+                            | 0xc09e
+                            | 0xd412
+                            | 0xd420
+                            | 0xe052
+                            | 0xe056
+                            | 0xe0d6
+                            | 0xe63e
+                            | 0xe8de
+                    ),
+                "write to MAC OCP register {address:#x}"
+            );
         }
         if touches(0xb8, 0xbb) && value & 1 << 31 != 0 {
             let address = ocp_address(value);
             assert!(
-                matches!(address, 0xa400 | 0xa408 | 0xa412 | 0xa430 | 0xa436 | 0xa5d0),
+                matches!(
+                    address,
+                    0xa400
+                        | 0xa408
+                        | 0xa412
+                        | 0xa42c
+                        | 0xa430
+                        | 0xa436
+                        | 0xa438
+                        | 0xa442
+                        | 0xa5d0
+                        | 0xbcde
+                ),
                 "write to PHY register {address:#x}"
             );
         }
@@ -773,6 +1189,11 @@ impl Chip {
             (self.tx_next, self.rx_next, self.rx_filled) = (0, 0, 0);
             self.tx_rewritten.clear();
             (self.tx_config, self.rx_config) = (0, 0);
+            self.settings = ChipSettings {
+                // Assumed: what was agreed with the chip's controller stays.
+                controller: self.settings.controller,
+                ..ChipSettings::after_reset()
+            };
             return;
         }
         assert!(self.resetting_until.is_none(), "command during a reset");
@@ -795,6 +1216,18 @@ impl Chip {
         let data = value as u16;
         match address {
             0xa436 => self.phy_word_index = data,
+            0xa438 => {
+                let index = self.phy_word_index;
+                assert!(
+                    matches!(index, 0x808a | 0x0811),
+                    "write to PHY word {index:#x}"
+                );
+                self.phy_words.insert(index, data);
+            }
+            0xa400 if data & 0x8000 != 0 => {
+                self.phy.insert(address, data & 0x7fff);
+                self.phy_restarts_until = Some(self.now + 30_000);
+            }
             _ => {
                 self.phy.insert(address, data);
             }
@@ -836,7 +1269,11 @@ impl Chip {
 
     fn can_receive(&mut self) -> bool {
         self.catch_up();
-        self.enabled & 0x08 != 0 && self.bus_master && self.link().is_some() && !self.faults.gone
+        let open = self.settings.gate & 1 << 19 == 0;
+        open && self.enabled & 0x08 != 0
+            && self.bus_master
+            && self.link().is_some()
+            && !self.faults.gone
     }
 
     fn passes_filter(&self, frame: &[u8]) -> bool {
@@ -852,7 +1289,7 @@ impl Chip {
     }
 
     fn store(&mut self, bytes: &[u8], flags: u32) -> Delivery {
-        self.receive_entry_in_work();
+        self.notice_what_came_back();
         let Entry {
             flags: entry,
             address,
@@ -912,7 +1349,15 @@ mod tests {
         assert!(refuses(0x30, Bits32, 0), "flash");
         assert!(refuses(0xdc, Bits32, 0), "eFuse");
         assert!(refuses(0x68, Bits32, 0), "configuration space");
-        assert!(refuses(0x74, Bits32, 0), "second MAC copy");
+        for copy in (0xe0..0xe8).chain(0xf0..0xf8) {
+            assert!(refuses(0x74, Bits32, 1 << 31 | 0xf000 | copy), "MAC copy");
+        }
+        assert!(
+            refuses(0x74, Bits32, 1 << 31 | 2 << 16 | 0xf0c8),
+            "other kind"
+        );
+        assert!(!refuses(0x74, Bits32, 1 << 31 | 0xf0c8));
+        assert!(refuses(0x80, Bits32, 1 << 31 | 2 << 16), "PCIe PHY");
         assert!(refuses(0x52, Bits8, 0), "stored configuration");
         // A wider write that only ends on a forbidden byte counts too.
         assert!(refuses(0x2e, Bits32, 0));
@@ -922,7 +1367,19 @@ mod tests {
         }
         let phy_write = |address: u32| 1 << 31 | address << 15;
         assert!(refuses(0xb8, Bits32, phy_write(0xa404)), "PHY ID");
-        assert!(refuses(0xb8, Bits32, phy_write(0xa438)), "PHY patch word");
+        assert!(
+            refuses(0xb8, Bits32, phy_write(0xa438)),
+            "no PHY word chosen"
+        );
+        let model = Model::new();
+        model.raw_write(0xb8, Bits32, phy_write(0xa436) | 0x801e);
+        model.advance(20);
+        model.raw_read(0xb8, Bits32);
+        let patch = AssertUnwindSafe(|| model.raw_write(0xb8, Bits32, phy_write(0xa438)));
+        assert!(catch_unwind(patch).is_err(), "PHY patch word");
+        for door in [0xdd00, 0xdd02] {
+            assert!(refuses(0xb0, Bits32, door << 15), "eFuse, reading");
+        }
         assert!(refuses(0xb0, Bits32, phy_write(0xd006)), "MAC OCP");
         assert!(!refuses(0xb8, Bits32, phy_write(0xa400)));
     }
@@ -1031,8 +1488,10 @@ mod tests {
             let mut chip = model.0.borrow_mut();
             chip.rx_ring = MODEL_BUS + 4096;
             chip.enabled = 0x08;
+            chip.settings.gate = 0;
             chip.bus_master = true;
             chip.negotiated_at = Some(0);
+            chip.memory.write_word(MODEL_BUS + 4096, 0);
         }
         assert_eq!(model.deliver_raw(&[0; 64], 0), Delivery::Lost);
         assert_eq!(model.counters().lost, 1);
@@ -1054,8 +1513,36 @@ mod tests {
     }
 
     #[test]
+    fn without_coherence_neither_side_sees_the_other_unasked() {
+        for cache in [Cache::Coherent, Cache::Kept, Cache::Evicting] {
+            let model = Model::new();
+            model.set_cache(cache);
+            let mut chip = model.0.borrow_mut();
+            let at = MODEL_BUS + 64;
+            let cached = chip.memory.start.as_ptr().wrapping_add(64).cast::<u32>();
+            // SAFETY: inside the allocation, aligned, and nobody else's.
+            unsafe { cached.write_volatile(7) };
+            let sees = |chip: &Chip| chip.memory.read_word(at) == 7;
+            assert_eq!(sees(&chip), cache == Cache::Coherent);
+            chip.barrier();
+            assert_eq!(sees(&chip), cache != Cache::Kept);
+            chip.memory.write_back(64, 64);
+            assert!(sees(&chip));
+            chip.memory.write_word(at, 8);
+            let as_cpu = chip.memory.read_word_as_cpu(at);
+            assert_eq!(as_cpu == 8, cache == Cache::Coherent);
+            // Not changed by the CPU, so not written over the chip's.
+            chip.memory.write_back(64, 64);
+            assert_eq!(chip.memory.read_word(at), 8);
+            assert_eq!(chip.memory.read_word_as_cpu(at), 8);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "bus mastering before the reset")]
     fn bus_mastering_before_the_reset_is_refused() {
-        Model::left_running_by_firmware().set_bus_master(true);
+        let model = Model::left_running_by_firmware();
+        model.set_bus_master(false);
+        model.set_bus_master(true);
     }
 }

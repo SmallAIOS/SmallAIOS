@@ -6,15 +6,19 @@
 # host bridge, and compare what it prints with what QEMU's monitor says
 # (OpenSpec orin-ethernet-rtl8168-v1, tasks 2.4 to 2.7).
 #
-# Usage: test-orin-pcie-probe.sh <probe.efi> [log directory [<keep.efi> <watch.efi>]]
+# Usage: test-orin-pcie-probe.sh <probe.efi> [log directory [<keep.efi> <watch.efi>
+#                                 [<net.efi> <reply.efi>]]]
 #
 # The images are smallaios-uefi-virt-test.efi, built with `--features
 # pcie-probe-test`. The other two have `pcie-keep` and `memory-watch` as well:
 # the ACPI entry that keeps the port on, and the comparison without it (tasks
 # 2.10 and 2.11). QEMU's UEFI has no code that looks for that entry, so this
 # shows that it is there and what the kernel says, not that a port stays on.
-# With `-` in place of the first image only those two are tested. What goes
-# wrong is
+# The last two have `orin-net` and `orin-net-reply`: the network driver (task
+# 5.1). QEMU has no such chip, only an older relative, so what shows here is
+# everything up to the driver's refusal: that the chip may not use memory, and
+# that the kernel goes on. The driver itself is tested against its model, on a
+# PC. With `-` in place of an image that one is left out. What goes wrong is
 # chosen by flags in the device tree; arch/aarch64/src/pcie_test.rs lists
 # them. Needs qemu-system-aarch64, the AAVMF firmware, mtools, dtc and
 # python3. One boot at a time.
@@ -26,6 +30,10 @@ efi=$1
 logs=${2:-pcie-probe-logs}
 keep=${3:-}
 watch=${4:-}
+net=${5:-}
+reply=${6:-}
+[ "$keep" != - ] || keep=
+[ -z "$net" ] || [ -n "$reply" ] || { echo "the image that replies is missing" >&2; exit 2; }
 [ -z "$keep" ] || [ -n "$watch" ] || { echo "the comparison image is missing" >&2; exit 2; }
 mkdir -p "$logs"
 here=$(dirname "$0")
@@ -34,13 +42,14 @@ trap 'rm -rf "$work"' EXIT
 . "$here/aavmf-boot.sh"
 aavmf_retries=$work/firmware-retries
 
-# use <image>   The boots after this start it.
+# use <image> [network file]   The boots after this start it.
 use() {
     img=$work/$(basename "$1").img
     dd if=/dev/zero of="$img" bs=1M count=64 status=none
     mformat -F -v SMALLAIOS -i "$img" ::
     mmd -i "$img" ::/EFI ::/EFI/BOOT
     mcopy -i "$img" "$1" ::/EFI/BOOT/BOOTAA64.EFI
+    [ $# -lt 2 ] || mcopy -i "$img" "$2" ::/smallaios-net.txt
 }
 
 el2="virt,gic-version=3,acpi=off,virtualization=on"
@@ -97,18 +106,18 @@ PY
         -device pcie-root-port,id=rp0,bus=pcie.0,addr=1,chassis=1 "${devices[@]}" \
         -device virtio-blk-pci,drive=hd0,bus=pcie.0,addr=2 \
         -serial "file:$log" >"$d/err" 2>&1 &
-    local qemu=$!
+    local qemu=$! stopped=
     while kill -0 "$qemu" 2>/dev/null; do
         sleep 0.2
         if grep -aqE -- "$until" "$log"; then
             sleep 1
             [ "$flags" = - ] || [ "$device" = - ] || python3 "$here/compare-pcie-probe.py" \
                 ask "$d/monitor" "$logs/$name.monitor" || true
-            kill "$qemu" 2>/dev/null
+            kill "$qemu" 2>/dev/null && stopped=1
             break
         fi
     done
-    wait "$qemu" 2>/dev/null
+    wait "$qemu" 2>/dev/null && [ -z "$stopped" ] && echo '[host] switched itself off' >> "$log"
     cat "$d/err" >> "$log"
     sed -i 's/\r$//' "$log"
 }
@@ -303,6 +312,93 @@ expect keep-not-an-orin 'not a Tegra234, nothing read' 'heartbeat 3 ' "!$port_re
 at=$(grep -aoP "TEST: writing to UEFI's old memory @ 0x\K[0-9A-F]+" "$logs/keep-spoil.log")
 said=$(grep -aoP 'CHANGED @ 0x\K[0-9A-F]+' "$logs/keep-spoil.log")
 [ -n "$at" ] && [ "$((0x$at & ~0xFFF))" = "$((0x$said))" ] || fail keep-spoil "changed $at, and said $said"
+fi
+
+if [ -n "$net" ]; then
+last='.watch. done.*'
+use "$net"
+# The driver gets its turn when the probe has checked its memory pattern,
+# after about ten seconds. Two heartbeats later is late enough.
+unused='heartbeat 1[3-9] .*net=off'
+boot net "$el2" "$rtl8139" pcie-memory,watch-soon "$last"
+boot net-el1 "$el1" "$rtl8139" pcie-memory,watch-soon "$last"
+boot net-running "$el2" "$rtl8139" pcie-memory,pcie-running,watch-soon "$last"
+boot net-no-device "$el2" - none "$unused"
+boot net-asleep "$el2" "$rtl8139" none "$unused"
+boot net-other "$el2" "$virtio" pcie-memory "$unused"
+boot net-off "$el2" "$rtl8139" pcie-memory,pcie-power-off "$unused"
+boot net-dead "$el2" "$rtl8139" pcie-memory,pcie-dead "$unused"
+boot net-not-an-orin "$el2" "$e1000e" - "$unused"
+boot net-not-known "$el2" "$rtl8139" pcie-memory,net-not-known "$unused"
+boot net-stuck "$el2" "$rtl8139" pcie-memory,net-stuck,watch-soon "$last"
+by_hand='Switch off by hand'
+boot net-panic "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
+boot net-panic-el1 "$el1" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
+boot net-brk "$el2" "$rtl8139" pcie-memory,net-unleash,brk@net "$by_hand"
+hangs='TEST: the last write never ends'
+boot net-hangs "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,net-hangs "$hangs"
+boot net-no-fan "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,net-hangs,fan-lost "$hangs"
+boot net-stays-on "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net,fan-lost,off-returns 'Nobody checks'
+printf 'address=192.0.2.10/24\n' > "$work/address"
+printf 'address=nonsense\n' > "$work/nonsense"
+use "$reply"
+boot reply-no-file "$el2" "$rtl8139" pcie-memory 'net=stopped'
+use "$reply" "$work/address"
+boot reply "$el2" "$rtl8139" pcie-memory 'net=stopped'
+use "$reply" "$work/nonsense"
+boot reply-bad-file "$el2" "$rtl8139" pcie-memory 'net=stopped'
+
+candidate='CANDIDATE IMAGE, NOT RELEASED'
+# The relative's number is unknown to the driver, so this is where it ends.
+refused='DRIVER STOPPED: unknown chip version 0x[0-9a-f]+'
+took='>> .net.  the chip.s PCI command: answer, but keep off memory'
+for name in net net-el1 net-running; do
+    expect $name "$configured" "$candidate" 'listens only' 'no power saving in port or chip' "chip's block: 1056768 bytes" \
+        '>> .net.  reading the chip version' "$took" 'PCI command took it' "$took" 'PCI command took it' "$refused" \
+        'heartbeat [0-9]+ .*unexpected=0 net=stopped rx=0 tx=0 bad=0 overruns=0 temp_c=.* fan=full.* work=accepted$' \
+        'until now: intact' "$last" "$mac" '!use memory' '!FATAL' '!CHANGED' '!PANIC'
+    "$here/check-aarch64-irq-boot.sh" tick "$logs/$name.log" > "$work/tick" || fail $name "$(cat "$work/tick")"
+done
+none='NOT STARTED: the probe did not find the port alive and the chip configured. Nothing was written'
+for name in net-no-device net-asleep net-other net-off net-dead net-not-an-orin; do
+    expect $name "$candidate" "$none" 'heartbeat [0-9]+ .*unexpected=0 net=off' "!PCI command" '!FATAL' '!PANIC'
+done
+# A chip of which it is not known whether its link stays awake gets no write.
+expect net-not-known "$configured" "$candidate" \
+    'NOT STARTED: it is not known that the PCIe link stays awake. Nothing was written' \
+    'heartbeat [0-9]+ .*unexpected=0 net=off' '!no power saving in port' '!PCI command' '!FATAL' '!PANIC'
+# The chip's command register takes nothing, and bus mastering was on.
+alarm='THE CHIP MAY STILL USE MEMORY. Switch the board off'
+expect net-stuck "$candidate" "$took" 'DRIVER STOPPED' "$alarm" 'heartbeat [0-9]+ .*unexpected=0 net=SWITCH-OFF' \
+    "$last" '!PCI command took it' '!use memory' '!FATAL' '!PANIC'
+[ "$(grep -ac "$alarm" "$logs/net-stuck.log")" = 1 ] || fail net-stuck "the alarm did not come exactly once"
+# command <name>   The low half of the chip's second word, from the monitor.
+command() { sed -n '/^== chip/,$p' "$logs/$1.monitor" | grep -m1 '^[0-9a-f]\{16\}:' | grep -oP '^\S+ \S+ 0x....\K....'; }
+[ "$(($((0x$(command net-stuck))) & 4))" = 4 ] || fail net-stuck "QEMU says that the chip may not use memory"
+# A fatal error takes the access away, once, and the end is as without a chip.
+cut='the chip was told to keep off memory. Nobody checks'
+for name in net-panic net-panic-el1 net-brk; do
+    error=PANIC
+    [ $name != net-brk ] || error='exc. FATAL'
+    expect $name "$refused" 'TEST: the chip may use memory, and now the end' "$error" \
+        "$cut" 'fan.  Full speed, and nothing else runs. Switch off by hand'
+    [ "$(grep -ac "$cut" "$logs/$name.log")" = 1 ] || fail $name "the chip was not told exactly once"
+    [ "$(grep -acE 'PANIC|exc. FATAL' "$logs/$name.log")" = 1 ] || fail $name "more than one fatal error"
+    [ "$(command $name)" = 0402 ] || fail $name "the chip's command is $(command $name)"
+done
+# On a dead port that write never ends. With the fan at full speed the board
+# then waits for somebody; without one it has switched itself off before.
+expect net-hangs PANIC "$hangs" '!SYSTEM_OFF'
+expect net-no-fan PANIC 'The fan does not run. The board switches off in 10 s' 'PSCI SYSTEM_OFF' 'host. switched itself off' \
+    "!$hangs" '!FAILED'
+expect net-stays-on PANIC 'The fan does not run' 'PSCI SYSTEM_OFF' 'FAILED: the firmware returned' "$cut" '!Full speed, and'
+[ "$(command net-stays-on)" = 0402 ] || fail net-stays-on "the chip's command is $(command net-stays-on)"
+expect reply-no-file 'no network file, opening it failed, so this boot only listens' 'Calling ExitBootServices' \
+    "$candidate" 'this build sends' "$refused" 'net=stopped' "$mac" '!FATAL'
+expect reply 'network file: a fixed address, not printed' 'Calling ExitBootServices' "$candidate" 'this build sends' \
+    "$refused" 'net=stopped' "$mac" '!192.0.2' '!FATAL'
+expect reply-bad-file 'network file refused, line 1: value not understood, so this boot only listens' "$refused" \
+    "$mac" '!nonsense' '!FATAL'
 fi
 
 aavmf_summary || echo firmware >> "$failures"

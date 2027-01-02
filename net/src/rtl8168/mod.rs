@@ -16,7 +16,8 @@
 //! - What the chip writes is checked before use, and frames are copied out
 //!   before anyone reads them. Ring positions are the driver's own.
 //! - Registers are reached only through [`regs::Write`], a list without any
-//!   operation that changes something stored in the chip.
+//!   operation that changes something stored in the chip. The start-up settings
+//!   are the rows of [`settings`].
 //!
 //! Use: poll until [`Progress::NeedsBusMaster`], switch bus mastering on,
 //! call [`Rtl8168::bus_mastering_is_on`], and go on polling. After each poll
@@ -24,26 +25,33 @@
 //! Once it is running, the driver can go into a `netif::Interface` instead: it
 //! is a [`NetworkDevice`](crate::NetworkDevice).
 //!
-//! Not finished: the start-up settings of the chip on the board (task 3.7).
-//! Until they are in, [`Rtl8168::new`] refuses every chip.
+//! [`Rtl8168::receive_only`] gives a driver that never switches the
+//! transmitter on.
+//!
+//! Not yet run on a real chip.
 
 use core::fmt;
 
+pub mod attach;
 mod device;
 pub mod memory;
 #[cfg(not(any(target_os = "none", target_os = "uefi")))]
 pub mod model;
+pub mod one_reply;
 pub mod regs;
+pub mod settings;
 pub mod status;
 #[cfg(test)]
 mod tests;
 pub mod version;
 
-use memory::{DmaBlock, Ring, BUFFER_SIZE, FIRST, LAST, LENGTH, OWN, RING_ENTRIES};
+use memory::{DmaBlock, Ring, BUFFER_SIZE, FIRST, LAST, LENGTH, LINE_ENTRIES, OWN, RING_ENTRIES};
 use regs::{
-    CPlus, Command, Lock, MacByte, PhyRead, PhyWrite, PowerSavingOff, Reg, Registers, Write,
-    COMMAND_RESET, INT_LINK_CHANGE, INT_RX_FIFO_OVERRUN, INT_RX_NO_DESCRIPTOR, PHY_OCP_FLAG,
+    CPlus, Command, Lock, MacByte, PhyRead, PhyWrite, Reg, Registers, Write, COMMAND_RESET,
+    INT_BUS_ERROR, INT_LINK_CHANGE, INT_RX_FIFO_OVERRUN, INT_RX_NO_DESCRIPTOR, LIST_READY,
+    PHY_RESTARTS, QUEUES_EMPTY, TX_EMPTY, WINDOW_FLAG,
 };
+use settings::{Direct, Ocp, Phy, Place, Setting, Store};
 use status::{Counters, Link, MacAddress, Status};
 use version::ChipVersion;
 
@@ -64,6 +72,22 @@ const CHECK_BYTES: usize = 4;
 const RESET_LIMIT_US: u64 = 100_000;
 /// Linux gives one PHY access 250 us (main.c:1025).
 const PHY_LIMIT_US: u64 = 1_000;
+/// And one access to an extended register 10 ms (main.c:963).
+const EXTENDED_LIMIT_US: u64 = 20_000;
+/// And one to the PHY on the PCIe side 1 ms (main.c:1265).
+const PCIE_PHY_LIMIT_US: u64 = 5_000;
+/// Rest after a write to that one. main.c:1268
+const PCIE_PHY_REST_US: u64 = 10;
+/// Rest after the receive gate is closed. main.c:2710
+const GATE_REST_US: u64 = 2_000;
+/// Rest after traffic is switched off. main.c:5264
+const STOP_REST_US: u64 = 1_000;
+/// The chip gets this long to empty its queues and to set up its list. Linux
+/// gives 4.2 ms and goes on regardless (main.c:2700); so do we, and count it.
+const SOFT_LIMIT_US: u64 = 5_000;
+/// The PHY's restart is looked at this often, for this long. phy_device.c
+const RESTART_REST_US: u64 = 50_000;
+const RESTART_LIMIT_US: u64 = 600_000;
 const LINK_INTERVAL_US: u64 = 1_000_000;
 const STALL_US: u64 = 1_000_000;
 
@@ -73,80 +97,73 @@ const RX_TOO_LONG: u32 = 1 << 22;
 const RX_RUNT: u32 = 1 << 20;
 const RX_CHECKSUM: u32 = 1 << 19;
 
-/// Start-up, in order. Each poll does one of them or finds it still waiting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Step {
-    Identify,
-    ReadVariant,
-    Stop,
-    Reset,
-    ReadAddress,
-    SetUpRings,
-    Program,
-    PhyIdHigh,
-    PhyIdLow,
-    PhySelectPatchWord,
-    PhyPatchWord,
-    PhyPowerSaving,
-    PhyPowerSavingOff,
-    PhyNoEee,
-    PhyOffer10And100,
-    PhyOffer1000,
-    PhyNegotiate,
+macro_rules! steps {
+    ($($(#[$note:meta])* $step:ident: $text:literal,)*) => {
+        /// Start-up, in order. Each poll works on one of them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Step {
+            $($(#[$note])* $step,)*
+        }
+
+        impl Step {
+            const ORDER: &[Step] = &[$(Step::$step,)*];
+        }
+
+        impl fmt::Display for Step {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    $(Step::$step => $text,)*
+                })
+            }
+        }
+    };
+}
+
+steps! {
+    Identify: "reading the chip version",
+    ReadVariant: "reading the chip variant",
+    Silence: "masking interrupts",
+    CloseGate: "closing the receive gate",
+    WaitForSent: "waiting for the transmitter",
+    WaitForQueues: "waiting for the queues",
+    Stop: "stopping the chip",
+    LeaveOutOfBand: "taking the queues over",
+    ListFirst: "setting up the buffer list",
+    WaitForListFirst: "waiting for the buffer list",
+    ListSecond: "setting up the buffer list, second half",
+    WaitForListSecond: "waiting for the buffer list, second half",
+    Reset: "resetting the chip",
+    ReadAddress: "reading the MAC address",
+    SetUpRings: "setting up the rings",
+    PhyIdHigh: "reading the PHY's ID",
+    PhyIdLow: "reading the PHY's ID, second half",
+    PhySelectPatchWord: "choosing the PHY's patch word",
+    PhyPatchWord: "reading the PHY's patch word",
+    PhySettings: "giving the PHY its settings",
+    PhyFilterLevel: "reading the PHY's filter level",
+    PhyFilter: "setting the PHY's filter",
+    PhySettingsRest: "giving the PHY the rest of its settings",
+    PhyRestart: "restarting the PHY",
+    PhyRestartDone: "waiting for the PHY's restart",
+    PhyNoEee: "switching EEE off",
+    PhyOffer10And100: "offering 10 and 100 Mb/s",
+    PhyOffer1000: "offering 1000 Mb/s",
+    Unlock: "opening the configuration",
+    MacSettings: "giving the chip its settings",
+    Timing: "setting the chip's timing",
+    MacSettingsRest: "giving the chip the rest of its settings",
+    Program: "telling the chip its memory",
+    PhyNegotiate: "starting negotiation",
     /// Waiting for [`Rtl8168::bus_mastering_is_on`].
-    BusMaster,
-    Enable,
-    Running,
+    BusMaster: "waiting for bus mastering",
+    Enable: "enabling traffic",
+    Running: "running",
 }
 
 impl Step {
-    const fn next(self) -> Self {
-        match self {
-            Step::Identify => Step::ReadVariant,
-            Step::ReadVariant => Step::Stop,
-            Step::Stop => Step::Reset,
-            Step::Reset => Step::ReadAddress,
-            Step::ReadAddress => Step::SetUpRings,
-            Step::SetUpRings => Step::Program,
-            // Task 3.7 puts the version's settings here.
-            Step::Program => Step::PhyIdHigh,
-            Step::PhyIdHigh => Step::PhyIdLow,
-            Step::PhyIdLow => Step::PhySelectPatchWord,
-            Step::PhySelectPatchWord => Step::PhyPatchWord,
-            // And its PHY settings here.
-            Step::PhyPatchWord => Step::PhyPowerSaving,
-            Step::PhyPowerSaving => Step::PhyPowerSavingOff,
-            Step::PhyPowerSavingOff => Step::PhyNoEee,
-            Step::PhyNoEee => Step::PhyOffer10And100,
-            Step::PhyOffer10And100 => Step::PhyOffer1000,
-            Step::PhyOffer1000 => Step::PhyNegotiate,
-            Step::PhyNegotiate => Step::BusMaster,
-            Step::BusMaster => Step::Enable,
-            Step::Enable | Step::Running => Step::Running,
-        }
-    }
-}
-
-impl fmt::Display for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Step::Identify => "reading the chip version",
-            Step::ReadVariant => "reading the chip variant",
-            Step::Stop => "stopping the chip",
-            Step::Reset => "resetting the chip",
-            Step::ReadAddress => "reading the MAC address",
-            Step::SetUpRings => "setting up the rings",
-            Step::Program => "programming the chip",
-            Step::PhyIdHigh | Step::PhyIdLow => "reading the PHY's ID",
-            Step::PhySelectPatchWord | Step::PhyPatchWord => "reading the PHY's patch word",
-            Step::PhyPowerSaving | Step::PhyPowerSavingOff => "switching PHY power saving off",
-            Step::PhyNoEee => "switching EEE off",
-            Step::PhyOffer10And100 | Step::PhyOffer1000 => "offering link speeds",
-            Step::PhyNegotiate => "starting negotiation",
-            Step::BusMaster => "waiting for bus mastering",
-            Step::Enable => "enabling traffic",
-            Step::Running => "running",
-        })
+    fn next(self) -> Self {
+        let next = Self::ORDER.get(self as usize + 1);
+        next.copied().unwrap_or(Step::Running)
     }
 }
 
@@ -157,14 +174,18 @@ pub enum Error {
     DeviceGone,
     /// The version number is in no table. Nothing was written to the chip.
     UnknownVersion(u16),
-    /// The chip is known, its settings are not. Nothing was written to it.
-    SettingsMissing(&'static str),
     /// The chip did not finish its reset. Its traffic is off.
     ResetTimeout,
     /// The address read is all zeros, all ones or a group address.
     UnusableAddress,
     /// The PHY did not answer during this step.
     PhyTimeout(Step),
+    /// The chip did not take the start-up setting from this line of Linux's.
+    SettingTimeout(&'static str),
+    /// The chip was refused when it read or wrote memory. Its traffic is off.
+    BusError,
+    /// The caller stopped the driver, see [`Rtl8168::stop`]. Its traffic is off.
+    Stopped(&'static str),
     /// The PHY's ID is not one of Realtek's internal PHYs.
     UnknownPhy(u32),
 }
@@ -174,10 +195,12 @@ impl fmt::Display for Error {
         match self {
             Error::DeviceGone => f.write_str("the chip does not answer"),
             Error::UnknownVersion(xid) => write!(f, "unknown chip version {xid:#05x}"),
-            Error::SettingsMissing(name) => write!(f, "no start-up settings for {name} yet"),
             Error::ResetTimeout => f.write_str("the chip did not finish its reset"),
             Error::UnusableAddress => f.write_str("the chip holds no usable MAC address"),
             Error::PhyTimeout(step) => write!(f, "the PHY did not answer while {step}"),
+            Error::SettingTimeout(row) => write!(f, "the chip did not take the setting of {row}"),
+            Error::BusError => f.write_str("the chip reports a failed memory access"),
+            Error::Stopped(why) => f.write_str(why),
             Error::UnknownPhy(id) => write!(f, "unknown PHY {id:#010x}"),
         }
     }
@@ -199,6 +222,8 @@ pub enum Progress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendError {
     NotRunning,
+    /// The driver was made by [`Rtl8168::receive_only`].
+    ReceiveOnly,
     LinkDown,
     /// The ring is full, or this poll's share is used up. Try after a poll.
     Busy,
@@ -214,24 +239,39 @@ pub enum ReceiveError {
     BufferTooSmall,
 }
 
+/// How far a start-up setting is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Tell the PHY which word is meant. Other places do not need this.
+    Choose,
+    Read,
+    Write,
+}
+
 /// The driver for one chip.
 pub struct Rtl8168<R: Registers> {
     regs: R,
     memory: DmaBlock,
-    /// Go on without the version's settings. Only the model's driver has this
-    /// set ([`model::Model::driver`]); nothing outside this module can.
-    settings_waived: bool,
+    receive_only: bool,
     step: Step,
     failure: Option<Error>,
     /// When the request we are waiting for was made.
     asked_at: Option<u64>,
+    /// Leave the chip alone until then.
+    rest_until: Option<u64>,
+    /// Which of a step's settings is next, and how far it is.
+    row: usize,
+    phase: Phase,
+    /// What was read for it, or for the step after.
+    current: u32,
+    restarted_at: u64,
+    waits_given_up: u8,
     bus_master: bool,
 
     version: Option<&'static ChipVersion>,
     variant: Option<u8>,
     mac: Option<MacAddress>,
     phy_id_high: u16,
-    power_saving: u16,
     patch: Option<u16>,
 
     link: Link,
@@ -244,6 +284,11 @@ pub struct Rtl8168<R: Registers> {
     /// Filled transmit entries not yet reclaimed. The oldest is this many
     /// before `tx_next`.
     tx_pending: usize,
+    /// How many of these the chip has not been given yet, because it still
+    /// owns an entry in the same line of the cache. The newest ones.
+    tx_held: usize,
+    /// Length of each frame, for when its entry is written.
+    tx_lengths: [u16; RING_ENTRIES],
     /// When the chip last took a frame, or had nothing to take.
     tx_moved_at: u64,
     rx_share: usize,
@@ -251,22 +296,30 @@ pub struct Rtl8168<R: Registers> {
 }
 
 impl<R: Registers> Rtl8168<R> {
-    /// A driver that has not touched the chip yet. It refuses chips whose
-    /// start-up settings are missing.
-    pub fn new(regs: R, memory: DmaBlock) -> Self {
+    /// A driver that has not touched the chip yet. What the memory held
+    /// before is wiped, in memory and not only in the cache: a chip that does
+    /// not see the cache must find no address of somebody else there.
+    pub fn new(mut regs: R, mut memory: DmaBlock) -> Self {
+        memory.clear();
+        regs.to_memory(memory.whole());
         Self {
             regs,
             memory,
-            settings_waived: false,
+            receive_only: false,
             step: Step::Identify,
             failure: None,
             asked_at: None,
+            rest_until: None,
+            row: 0,
+            phase: Phase::Choose,
+            current: 0,
+            restarted_at: 0,
+            waits_given_up: 0,
             bus_master: false,
             version: None,
             variant: None,
             mac: None,
             phy_id_high: 0,
-            power_saving: 0,
             patch: None,
             link: Link::Down,
             link_read_at: None,
@@ -274,9 +327,19 @@ impl<R: Registers> Rtl8168<R> {
             rx_next: 0,
             tx_next: 0,
             tx_pending: 0,
+            tx_held: 0,
+            tx_lengths: [0; RING_ENTRIES],
             tx_moved_at: 0,
             rx_share: 0,
             tx_share: 0,
+        }
+    }
+
+    /// The same, but the transmitter stays off for good.
+    pub fn receive_only(regs: R, memory: DmaBlock) -> Self {
+        Self {
+            receive_only: true,
+            ..Self::new(regs, memory)
         }
     }
 
@@ -303,6 +366,17 @@ impl<R: Registers> Rtl8168<R> {
         }
     }
 
+    /// Switch receiver and transmitter off and stay stopped, for a reason the
+    /// driver cannot see itself. An earlier failure keeps its reason.
+    pub fn stop(&mut self, why: &'static str) {
+        // Before the version is known, nothing is written to the chip.
+        if self.version.is_some() {
+            self.regs.write(Write::Command(Command::Stop));
+        }
+        self.failure.get_or_insert(Error::Stopped(why));
+        self.link = Link::Down;
+    }
+
     /// The chip's address, once read.
     pub fn mac_address(&self) -> Option<MacAddress> {
         self.mac
@@ -311,6 +385,11 @@ impl<R: Registers> Rtl8168<R> {
     /// The link as last read, at most a second before the last poll.
     pub fn link(&self) -> Link {
         self.link
+    }
+
+    /// Frames taken by [`Self::send`] that the chip has not been given yet.
+    pub fn held(&self) -> usize {
+        self.tx_held
     }
 
     pub fn counters(&self) -> Counters {
@@ -325,6 +404,8 @@ impl<R: Registers> Rtl8168<R> {
             failure: self.failure,
             link: self.link,
             patch: self.patch,
+            receive_only: self.receive_only,
+            waits_given_up: self.waits_given_up,
             mac: self.mac,
             counters: self.counters,
         }
@@ -342,6 +423,9 @@ impl<R: Registers> Rtl8168<R> {
         }
         while self.rx_share > 0 {
             let index = self.rx_next;
+            // Of this line, nothing is changed that is not in memory.
+            self.regs
+                .to_memory(self.memory.line_of(Ring::Receive, index));
             let flags = self.memory.flags(Ring::Receive, index);
             if flags & OWN != 0 {
                 break;
@@ -352,9 +436,13 @@ impl<R: Registers> Rtl8168<R> {
             self.rx_next = (index + 1) % RING_ENTRIES;
             let length = self.check_received(flags);
             if let Some(frame) = length.and_then(|length| buf.get_mut(..length)) {
+                let buffer = self.memory.buffer(Ring::Receive, index, frame.len());
+                self.regs.to_memory(buffer);
                 self.memory.copy_out(index, frame);
             }
-            self.give_to_receiver(index);
+            if self.rx_next.is_multiple_of(LINE_ENTRIES) {
+                self.give_line_to_receiver(index);
+            }
             if length.is_some() {
                 self.counters.received += 1;
                 return Ok(length);
@@ -366,6 +454,9 @@ impl<R: Registers> Rtl8168<R> {
     /// Queue one frame, starting with the receiver's address, without check
     /// bytes. Never waits.
     pub fn send(&mut self, frame: &[u8]) -> Result<(), SendError> {
+        if self.receive_only {
+            return Err(SendError::ReceiveOnly);
+        }
         if !self.is_running() {
             return Err(SendError::NotRunning);
         }
@@ -384,19 +475,62 @@ impl<R: Registers> Rtl8168<R> {
         }
         let index = self.tx_next;
         let length = frame.len().max(MIN_FRAME);
-        let flags = FIRST | LAST | length as u32;
         self.memory.copy_in(index, frame, MIN_FRAME);
-        self.memory.set_address(Ring::Transmit, index);
-        self.memory.set_flags(Ring::Transmit, index, flags);
-        // The chip may look at the entry the moment it owns it.
-        self.regs.barrier();
-        self.memory.set_flags(Ring::Transmit, index, flags | OWN);
-        self.regs.barrier();
-        self.regs.write(Write::TxPoll);
+        self.regs
+            .to_memory(self.memory.buffer(Ring::Transmit, index, length));
+        self.tx_lengths[index] = length as u16;
         self.tx_next = (index + 1) % RING_ENTRIES;
         self.tx_pending += 1;
+        self.tx_held += 1;
         self.tx_share -= 1;
+        self.hand_over();
         Ok(())
+    }
+
+    /// The entry this many before the next one to fill.
+    fn entry_before(&self, count: usize) -> usize {
+        (self.tx_next + RING_ENTRIES - count) % RING_ENTRIES
+    }
+
+    /// Give the chip the frames that wait, in order, line by line. It stops at
+    /// a line in which the chip still owns an entry; the next call goes on.
+    /// Returns whether the chip was told.
+    fn hand_over(&mut self) -> bool {
+        let mut told = false;
+        while self.tx_held > 0 {
+            let first = self.entry_before(self.tx_held);
+            let count = (LINE_ENTRIES - first % LINE_ENTRIES).min(self.tx_held);
+            let line = self.memory.line_of(Ring::Transmit, first);
+            self.regs.to_memory(line);
+            let in_line = |index: usize| index / LINE_ENTRIES == first / LINE_ENTRIES;
+            let is_in_use = (self.tx_held + 1..=self.tx_pending)
+                .map(|count| self.entry_before(count))
+                .any(|i| in_line(i) && self.memory.flags(Ring::Transmit, i) & OWN != 0);
+            if is_in_use {
+                break;
+            }
+            let flags = |length: u16| FIRST | LAST | u32::from(length);
+            for index in first..first + count {
+                self.memory.set_address(Ring::Transmit, index);
+                self.memory
+                    .set_flags(Ring::Transmit, index, flags(self.tx_lengths[index]));
+            }
+            // The chip may look at an entry the moment it owns it. The first
+            // one goes last: the chip waits there, so until then it writes
+            // nothing into this line.
+            self.regs.barrier();
+            for index in (first..first + count).rev() {
+                let flags = flags(self.tx_lengths[index]) | OWN;
+                self.memory.set_flags(Ring::Transmit, index, flags);
+            }
+            self.regs.to_memory(line);
+            self.tx_held -= count;
+            told = true;
+        }
+        if told {
+            self.regs.write(Write::TxPoll);
+        }
+        told
     }
 
     fn is_running(&self) -> bool {
@@ -417,8 +551,15 @@ impl<R: Registers> Rtl8168<R> {
             self.look_after()?;
             return Ok(Progress::Running);
         }
+        if let Some(until) = self.rest_until {
+            if self.regs.now() < until {
+                return Ok(Progress::Starting(self.step));
+            }
+            self.rest_until = None;
+        }
         if self.do_step()? {
             self.asked_at = None;
+            self.row = 0;
             self.step = self.step.next();
         }
         Ok(match self.step {
@@ -433,16 +574,34 @@ impl<R: Registers> Rtl8168<R> {
         match self.step {
             Step::Identify => self.identify()?,
             Step::ReadVariant => {
-                self.regs.write(Write::SelectVariant);
-                // The value is in the low half; the top byte of that names
-                // the variant.
-                self.variant = Some((self.read(Reg::MacOcp)? >> 8) as u8);
+                // The top byte names the variant.
+                let value = self.ask(Place::Ocp(Ocp::Variant))?;
+                self.variant = value.map(|value| (value >> 8) as u8);
             }
-            Step::Stop => {
+            Step::Silence => {
                 self.regs.write(Write::MaskInterrupts);
                 let pending = self.read(Reg::InterruptStatus)? as u16;
                 self.regs.write(Write::AcknowledgeInterrupts(pending));
+            }
+            Step::CloseGate => {
+                let done = self.apply(&settings::CLOSE_GATE)?;
+                self.rest(GATE_REST_US);
+                return Ok(done);
+            }
+            Step::WaitForSent => {
+                let waiting = self.read(Reg::TxConfig)? & TX_EMPTY == 0;
+                return Ok(self.wait_softly(waiting));
+            }
+            Step::WaitForQueues => return self.wait_for_controller(QUEUES_EMPTY),
+            Step::Stop => {
                 self.regs.write(Write::Command(Command::Stop));
+                self.rest(STOP_REST_US);
+            }
+            Step::LeaveOutOfBand => return self.apply(&settings::LEAVE_OUT_OF_BAND),
+            Step::ListFirst => return self.apply(&settings::BUFFER_LIST[0]),
+            Step::ListSecond => return self.apply(&settings::BUFFER_LIST[1]),
+            Step::WaitForListFirst | Step::WaitForListSecond => {
+                return self.wait_for_controller(LIST_READY);
             }
             Step::Reset => return self.reset(),
             Step::ReadAddress => self.read_address()?,
@@ -450,15 +609,44 @@ impl<R: Registers> Rtl8168<R> {
                 for index in 0..RING_ENTRIES {
                     self.memory.set_address(Ring::Transmit, index);
                     self.memory.set_flags(Ring::Transmit, index, 0);
-                    self.give_to_receiver(index);
+                    if (index + 1).is_multiple_of(LINE_ENTRIES) {
+                        let line = self.memory.line_of(Ring::Transmit, index);
+                        self.regs.to_memory(line);
+                        self.give_line_to_receiver(index);
+                    }
                 }
-                self.regs.barrier();
             }
-            Step::Program => self.program()?,
+            Step::Unlock => {
+                let c_plus = CPlus::from_current(self.read(Reg::CPlus)? as u16);
+                self.regs.write(Write::Lock(Lock::ConfigurationUnlocked));
+                self.regs.write(Write::CPlus(c_plus));
+                self.regs.write(Write::TxMaxSize);
+            }
+            Step::MacSettings => {
+                return self.apply_all(&settings::MAC[..settings::MAC_BEFORE_TIMING]);
+            }
+            Step::Timing => return self.set_timing(),
+            Step::MacSettingsRest => {
+                return self.apply_all(&settings::MAC[settings::MAC_BEFORE_TIMING..]);
+            }
+            Step::Program => self.program(),
             Step::BusMaster => return Ok(self.bus_master),
             Step::Enable => {
                 self.tx_moved_at = self.regs.now();
-                self.regs.write(Write::Command(Command::Run));
+                // The filter lets nothing in yet: a reset clears it. Linux
+                // sends both configurations to a chip that is switched on.
+                // main.c:3957
+                let command = if self.receive_only {
+                    Command::ReceiveOnly
+                } else {
+                    Command::Run
+                };
+                self.regs.write(Write::Command(command));
+                self.read(Reg::Command)?;
+                self.regs.write(Write::AllGroupsLow);
+                self.regs.write(Write::AllGroupsHigh);
+                self.regs.write(Write::TxConfig);
+                self.regs.write(Write::RxConfig);
             }
             Step::Running => {}
 
@@ -479,13 +667,27 @@ impl<R: Registers> Rtl8168<R> {
             Step::PhyPatchWord => {
                 return self.ask_phy(PhyRead::PatchWord, |d, v| d.patch = Some(v));
             }
-            Step::PhyPowerSaving => {
-                return self.ask_phy(PhyRead::PowerSaving, |d, v| d.power_saving = v);
+            Step::PhySettings => {
+                return self.apply_all(&settings::PHY[..settings::PHY_BEFORE_FILTER]);
             }
-            Step::PhyPowerSavingOff => {
-                let value = PowerSavingOff::from_current(self.power_saving);
-                return self.tell_phy(PhyWrite::PowerSavingOff(value));
+            Step::PhyFilterLevel => {
+                let level = self.ask(Place::Phy(Phy::FilterLevel))?;
+                self.current = level.unwrap_or(0);
+                return Ok(level.is_some());
             }
+            Step::PhyFilter => return self.store(Store::filter(self.current as u16)),
+            Step::PhySettingsRest => {
+                return self.apply_all(&settings::PHY[settings::PHY_BEFORE_FILTER..]);
+            }
+            Step::PhyRestart => {
+                let done = self.tell_phy(PhyWrite::Restart)?;
+                if done {
+                    self.restarted_at = self.regs.now();
+                    self.rest(RESTART_REST_US);
+                }
+                return Ok(done);
+            }
+            Step::PhyRestartDone => return self.wait_for_restart(),
             Step::PhyNoEee => return self.tell_phy(PhyWrite::OfferNoEee),
             Step::PhyOffer10And100 => return self.tell_phy(PhyWrite::Offer10And100),
             Step::PhyOffer1000 => return self.tell_phy(PhyWrite::Offer1000),
@@ -498,9 +700,6 @@ impl<R: Registers> Rtl8168<R> {
         let xid = version::xid(self.read(Reg::TxConfig)?);
         let version = version::lookup(xid).ok_or(Error::UnknownVersion(xid))?;
         self.version = Some(version);
-        if !version.settings_known && !self.settings_waived {
-            return Err(Error::SettingsMissing(version.name));
-        }
         Ok(())
     }
 
@@ -538,51 +737,211 @@ impl<R: Registers> Rtl8168<R> {
         Ok(())
     }
 
-    fn program(&mut self) -> Result<(), Error> {
-        let c_plus = CPlus::from_current(self.read(Reg::CPlus)? as u16);
-        self.regs.write(Write::Lock(Lock::ConfigurationUnlocked));
+    /// With the configuration lock open; closes it.
+    fn program(&mut self) {
         self.regs.write(Write::RxMaxSize);
-        self.regs.write(Write::TxMaxSize);
         let (transmit, receive) = self.memory.rings();
         self.regs.write(Write::TxRingHigh(transmit));
         self.regs.write(Write::TxRingLow(transmit));
         self.regs.write(Write::RxRingHigh(receive));
         self.regs.write(Write::RxRingLow(receive));
-        self.regs.write(Write::CPlus(c_plus));
-        self.regs.write(Write::AllGroupsLow);
-        self.regs.write(Write::AllGroupsHigh);
-        self.regs.write(Write::RxConfig);
-        self.regs.write(Write::TxConfig);
         self.regs.write(Write::Lock(Lock::Locked));
-        Ok(())
+    }
+
+    /// Leave the chip alone for this long.
+    fn rest(&mut self, microseconds: u64) {
+        self.rest_until = Some(self.regs.now().saturating_add(microseconds));
+    }
+
+    /// `true` when there is nothing to wait for, or no longer.
+    fn wait_softly(&mut self, waiting: bool) -> bool {
+        let now = self.regs.now();
+        let since = *self.asked_at.get_or_insert(now);
+        if waiting && now.saturating_sub(since) > SOFT_LIMIT_US {
+            self.waits_given_up += 1;
+            return true;
+        }
+        !waiting
+    }
+
+    fn wait_for_controller(&mut self, bits: u8) -> Result<bool, Error> {
+        let state = self.ask(Place::Direct(Direct::Controller))?;
+        let ready = state.is_some_and(|state| state as u8 & bits == bits);
+        Ok(self.wait_softly(!ready))
+    }
+
+    fn wait_for_restart(&mut self) -> Result<bool, Error> {
+        let mut control = None;
+        self.ask_phy(PhyRead::Control, |_, value| control = Some(value))?;
+        let Some(control) = control else {
+            return Ok(false);
+        };
+        if control & PHY_RESTARTS == 0 {
+            return Ok(true);
+        }
+        if self.regs.now().saturating_sub(self.restarted_at) > RESTART_LIMIT_US {
+            return Err(Error::PhyTimeout(self.step));
+        }
+        self.asked_at = None;
+        self.rest(RESTART_REST_US);
+        Ok(false)
+    }
+
+    fn set_timing(&mut self) -> Result<bool, Error> {
+        let Some(count) = self.ask(Place::Phy(Phy::Timing))? else {
+            return Ok(false);
+        };
+        let Some(current) = self.ask(Place::Ocp(Ocp::Rd412))? else {
+            return Ok(false);
+        };
+        match Store::timing(count as u16, current as u16) {
+            Some(store) => self.store(store),
+            None => Ok(true),
+        }
+    }
+
+    /// Apply these settings, one piece of one per call. `true` after the last.
+    fn apply_all(&mut self, rows: &'static [Setting]) -> Result<bool, Error> {
+        if let Some(row) = rows.get(self.row) {
+            if self.apply(row)? {
+                self.row += 1;
+            }
+        }
+        Ok(self.row >= rows.len())
+    }
+
+    /// Work on one setting. `true` when the chip has it.
+    fn apply(&mut self, row: &'static Setting) -> Result<bool, Error> {
+        self.work_on(row).map_err(|error| match error {
+            Error::PhyTimeout(_) => Error::SettingTimeout(row.source),
+            other => other,
+        })
+    }
+
+    fn work_on(&mut self, row: &Setting) -> Result<bool, Error> {
+        if self.phase == Phase::Choose {
+            if let Place::PhyWord(word) = row.place() {
+                if !self.tell_phy(PhyWrite::SelectWord(word))? {
+                    return Ok(false);
+                }
+                self.asked_at = None;
+                self.phase = Phase::Read;
+                return Ok(false);
+            }
+            self.phase = Phase::Read;
+        }
+        if self.phase == Phase::Read {
+            if row.needs_current() {
+                let Some(current) = self.ask(row.place())? else {
+                    return Ok(false);
+                };
+                self.current = current;
+                self.asked_at = None;
+            }
+            self.phase = Phase::Write;
+        }
+        if !self.store(row.store(self.current))? {
+            return Ok(false);
+        }
+        self.asked_at = None;
+        self.phase = Phase::Choose;
+        Ok(true)
+    }
+
+    /// Ask for a register of the settings; `None` until the answer is there.
+    fn ask(&mut self, place: Place) -> Result<Option<u32>, Error> {
+        let ask = Write::Ask(place);
+        let value = match place {
+            Place::Direct(register) => self.regs.read(Reg::Direct(register)),
+            Place::Ocp(_) => {
+                self.regs.write(ask);
+                self.read(Reg::MacOcp)? & 0xffff
+            }
+            Place::Extended(_) => {
+                let done = self.window(ask, Reg::Extended, WINDOW_FLAG, EXTENDED_LIMIT_US)?;
+                if done.is_none() {
+                    return Ok(None);
+                }
+                self.regs.read(Reg::ExtendedValue)
+            }
+            Place::PciePhy(_) => {
+                let limit = PCIE_PHY_LIMIT_US;
+                let answer = self.window(ask, Reg::PciePhy, WINDOW_FLAG, limit)?;
+                return Ok(answer.map(|answer| answer & 0xffff));
+            }
+            Place::Phy(_) | Place::PhyWord(_) => {
+                let answer = self.window(ask, Reg::PhyOcp, WINDOW_FLAG, PHY_LIMIT_US)?;
+                return Ok(answer.map(|answer| answer & 0xffff));
+            }
+        };
+        if let Place::Direct(_) | Place::Extended(_) = place {
+            // Nobody says that these cannot hold all ones, so look elsewhere
+            // whether the chip is still there.
+            if value == u32::MAX || value == 0xff {
+                self.read(Reg::TxConfig)?;
+            }
+        }
+        Ok(Some(value))
+    }
+
+    /// Send a value to its place. `true` when the chip has taken it.
+    fn store(&mut self, store: Store) -> Result<bool, Error> {
+        let write = Write::Store(store);
+        let (window, limit) = match store.place() {
+            Place::Direct(_) | Place::Ocp(_) => {
+                self.regs.write(write);
+                return Ok(true);
+            }
+            Place::Extended(_) => {
+                if self.asked_at.is_none() {
+                    self.regs.write(Write::ExtendedValue(store));
+                }
+                (Reg::Extended, EXTENDED_LIMIT_US)
+            }
+            Place::PciePhy(_) => (Reg::PciePhy, PCIE_PHY_LIMIT_US),
+            Place::Phy(_) | Place::PhyWord(_) => (Reg::PhyOcp, PHY_LIMIT_US),
+        };
+        let done = self.window(write, window, 0, limit)?.is_some();
+        if done && window == Reg::PciePhy {
+            self.rest(PCIE_PHY_REST_US);
+        }
+        Ok(done)
     }
 
     fn ask_phy(&mut self, reg: PhyRead, take: impl FnOnce(&mut Self, u16)) -> Result<bool, Error> {
-        let answer = self.phy_access(Write::PhyRead(reg), PHY_OCP_FLAG)?;
+        let request = Write::PhyRead(reg);
+        let answer = self.window(request, Reg::PhyOcp, WINDOW_FLAG, PHY_LIMIT_US)?;
         if let Some(value) = answer {
-            take(self, value);
+            take(self, value as u16);
         }
         Ok(answer.is_some())
     }
 
     fn tell_phy(&mut self, op: PhyWrite) -> Result<bool, Error> {
-        Ok(self.phy_access(Write::PhyWrite(op), 0)?.is_some())
+        let answer = self.window(Write::PhyWrite(op), Reg::PhyOcp, 0, PHY_LIMIT_US)?;
+        Ok(answer.is_some())
     }
 
     /// Make the request on the first call, look for the answer on later
-    /// ones. It is there when the flag bit equals `done`.
-    fn phy_access(&mut self, request: Write, done: u32) -> Result<Option<u16>, Error> {
+    /// ones. It is there when the window's flag equals `done`.
+    fn window(
+        &mut self,
+        request: Write,
+        window: Reg,
+        done: u32,
+        limit: u64,
+    ) -> Result<Option<u32>, Error> {
         let Some(asked_at) = self.asked_at else {
             self.asked_at = Some(self.regs.now());
             self.regs.write(request);
             return Ok(None);
         };
         let waited = self.regs.now().saturating_sub(asked_at);
-        let answer = self.read(Reg::PhyOcp)?;
-        if answer & PHY_OCP_FLAG == done {
-            return Ok(Some(answer as u16));
+        let answer = self.read(window)?;
+        if answer & WINDOW_FLAG == done {
+            return Ok(Some(answer));
         }
-        if waited > PHY_LIMIT_US {
+        if waited > limit {
             return Err(Error::PhyTimeout(self.step));
         }
         Ok(None)
@@ -596,6 +955,10 @@ impl<R: Registers> Rtl8168<R> {
         let events = self.read(Reg::InterruptStatus)? as u16;
         if events != 0 {
             self.regs.write(Write::AcknowledgeInterrupts(events));
+        }
+        if events & INT_BUS_ERROR != 0 {
+            self.regs.write(Write::Command(Command::Stop));
+            return Err(Error::BusError);
         }
         if events & (INT_RX_NO_DESCRIPTOR | INT_RX_FIFO_OVERRUN) != 0 {
             self.counters.overruns += 1;
@@ -629,8 +992,10 @@ impl<R: Registers> Rtl8168<R> {
     /// Take back transmit entries the chip is done with.
     fn reclaim(&mut self, now: u64) {
         let mut taken = 0;
-        while self.tx_pending > 0 && taken < FRAMES_PER_POLL {
-            let oldest = (self.tx_next + RING_ENTRIES - self.tx_pending) % RING_ENTRIES;
+        while self.tx_pending > self.tx_held && taken < FRAMES_PER_POLL {
+            let oldest = self.entry_before(self.tx_pending);
+            self.regs
+                .to_memory(self.memory.line_of(Ring::Transmit, oldest));
             if self.memory.flags(Ring::Transmit, oldest) & OWN != 0 {
                 break;
             }
@@ -649,7 +1014,7 @@ impl<R: Registers> Rtl8168<R> {
             self.counters.stalls += 1;
             self.tx_moved_at = now;
         }
-        if self.tx_pending > 0 {
+        if !self.hand_over() && self.tx_pending > self.tx_held {
             // The chip can miss a request that comes soon after another.
             // main.c:4564
             self.regs.write(Write::TxPoll);
@@ -680,13 +1045,22 @@ impl<R: Registers> Rtl8168<R> {
         None
     }
 
-    /// Hand a receive entry to the chip, rewritten in full. The buffer must
-    /// not be read any more: past the barrier it may be the chip's.
-    fn give_to_receiver(&mut self, index: usize) {
-        self.memory.set_address(Ring::Receive, index);
+    /// Hand the four receive entries of a line to the chip, rewritten in
+    /// full. All four must be ours. Their buffers must not be read any more:
+    /// past the barrier they may be the chip's. The first one changes owner
+    /// last, for the reason given in [`Self::hand_over`].
+    fn give_line_to_receiver(&mut self, index: usize) {
+        let first = index - index % LINE_ENTRIES;
+        for index in first..first + LINE_ENTRIES {
+            self.memory.set_address(Ring::Receive, index);
+        }
         self.regs.barrier();
-        self.memory
-            .set_flags(Ring::Receive, index, OWN | BUFFER_SIZE as u32);
+        for index in (first..first + LINE_ENTRIES).rev() {
+            self.memory
+                .set_flags(Ring::Receive, index, OWN | BUFFER_SIZE as u32);
+        }
+        self.regs
+            .to_memory(self.memory.line_of(Ring::Receive, first));
     }
 }
 

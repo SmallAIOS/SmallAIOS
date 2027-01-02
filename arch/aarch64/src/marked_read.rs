@@ -34,6 +34,8 @@ use crate::interrupts;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Width {
     Byte = 1,
+    #[cfg(feature = "orin-net")]
+    Half = 2,
     Word = 4,
 }
 
@@ -116,7 +118,11 @@ marked_read_\el:
     cbz     x1, marked_read_loaded_\el
     cmp     x1, #1
     b.eq    1f
+    cmp     x1, #2
+    b.eq    3f
     ldr     w0, [x0]
+    b       marked_read_loaded_\el
+3:  ldrh    w0, [x0]
     b       marked_read_loaded_\el
 1:  ldrb    w0, [x0]
 marked_read_loaded_\el:
