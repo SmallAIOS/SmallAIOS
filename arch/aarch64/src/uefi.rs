@@ -105,7 +105,9 @@ pub struct SystemTable {
     pub con_out: *mut SimpleTextOutputProtocol,
     pub standard_error_handle: Handle,
     pub std_err: *mut SimpleTextOutputProtocol,
-    pub runtime_services: *const c_void,
+    /// Not for use, and nobody outside this file can: behind it are the calls
+    /// that store firmware settings and restart the machine.
+    _runtime_services: *const c_void,
     pub boot_services: *const BootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *const ConfigurationTable,
@@ -196,7 +198,12 @@ pub struct BootServices {
     pub register_protocol_notify: usize,
     pub locate_handle: usize,
     pub locate_device_path: usize,
+    /// Callable only in the one build that uses it.
+    #[cfg(not(feature = "pcie-keep"))]
     pub install_configuration_table: usize,
+    #[cfg(feature = "pcie-keep")]
+    pub install_configuration_table:
+        unsafe extern "efiapi" fn(kind: *const Guid, table: *const c_void) -> Status,
 
     // Image Services (5 fn ptrs).
     pub load_image: usize,
@@ -252,6 +259,7 @@ const _: () = {
     assert!(offset_of!(FileInfo, file_size) == 8);
     assert!(size_of::<FileInfo>() == 80);
     assert!(offset_of!(BootServices, handle_protocol) == 152);
+    assert!(offset_of!(BootServices, install_configuration_table) == 192);
     assert!(offset_of!(BootServices, exit_boot_services) == 232);
     assert!(offset_of!(BootServices, locate_handle_buffer) == 312);
     assert!(offset_of!(BootServices, locate_protocol) == 320);
@@ -273,6 +281,9 @@ pub const ALLOCATE_ANY_PAGES: u32 = 0;
 pub const ALLOCATE_BELOW: u32 = 1;
 /// `EfiLoaderData`: memory that belongs to the program UEFI started.
 pub const EFI_LOADER_DATA: u32 = 2;
+/// `EfiACPIReclaimMemory`: where ACPI tables belong (UEFI 2.10 §2.3.6).
+#[cfg(feature = "pcie-keep")]
+pub const ACPI_RECLAIM_MEMORY: u32 = 9;
 
 /// `EFI_LOADED_IMAGE_PROTOCOL_GUID` (UEFI 2.10 §9.1).
 pub const LOADED_IMAGE_GUID: Guid = Guid {

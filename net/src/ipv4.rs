@@ -142,6 +142,19 @@ pub fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// Compute the checksum of an upper-layer message (TCP or UDP) including the
+/// IPv4 pseudo-header. Over a message whose checksum field is already filled
+/// in, the result is zero when that checksum is right.
+pub fn upper_layer_checksum(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, message: &[u8]) -> u16 {
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(src.as_bytes());
+    pseudo[4..8].copy_from_slice(dst.as_bytes());
+    pseudo[9] = protocol;
+    pseudo[10..12].copy_from_slice(&(message.len() as u16).to_be_bytes());
+    let sum = u32::from(!checksum(&pseudo)) + u32::from(!checksum(message));
+    !((sum & 0xFFFF) + (sum >> 16)) as u16
+}
+
 /// Verify the Internet checksum of a header.
 ///
 /// A valid header (with checksum included) sums to zero.
@@ -186,8 +199,10 @@ impl Ipv4Header {
     /// Parse an IPv4 header from raw bytes.
     ///
     /// Returns the parsed header and a slice referencing the payload (data
-    /// after the header). Validates minimum length, version == 4, and the
-    /// header checksum.
+    /// after the header). Validates minimum length, version == 4, the header
+    /// checksum, and that the total length covers the header and lies within
+    /// the received bytes. Bytes after the total length (Ethernet padding) are
+    /// not part of the payload.
     pub fn parse(data: &[u8]) -> Result<(Self, &[u8]), NetError> {
         if data.len() < HEADER_MIN_LEN {
             return Err(NetError::PacketTooShort);
@@ -221,17 +236,13 @@ impl Ipv4Header {
         let dst_addr = Ipv4Addr::from_bytes(&data[16..20])?;
 
         let total_len = total_length as usize;
-        let payload_end = if total_len > data.len() {
-            data.len()
-        } else {
-            total_len
-        };
-        let payload_start = header_len;
-        let payload = if payload_start <= payload_end {
-            &data[payload_start..payload_end]
-        } else {
-            &data[payload_start..payload_start]
-        };
+        if total_len < header_len {
+            return Err(NetError::InvalidHeader);
+        }
+        if total_len > data.len() {
+            return Err(NetError::PacketTooShort);
+        }
+        let payload = &data[header_len..total_len];
 
         Ok((
             Ipv4Header {
@@ -254,11 +265,13 @@ impl Ipv4Header {
 
     /// Serialize the header into a 20-byte array.
     ///
-    /// The checksum field is recomputed from the serialized bytes.
+    /// Options are not kept by [`Ipv4Header::parse`], so the header length is
+    /// always written as five words, whatever `ihl` says. The checksum field
+    /// is recomputed from the serialized bytes.
     pub fn serialize(&self) -> [u8; 20] {
         let mut buf = [0u8; 20];
 
-        buf[0] = (self.version << 4) | (self.ihl & 0x0F);
+        buf[0] = (self.version << 4) | (HEADER_MIN_LEN / 4) as u8;
         buf[1] = self.dscp;
         buf[2..4].copy_from_slice(&self.total_length.to_be_bytes());
         buf[4..6].copy_from_slice(&self.identification.to_be_bytes());
@@ -455,5 +468,45 @@ mod tests {
         assert_eq!(PROTOCOL_UDP, 17);
         assert_eq!(PROTOCOL_ICMP, 1);
         assert_eq!(HEADER_MIN_LEN, 20);
+    }
+
+    #[test]
+    fn test_parse_rejects_total_length_beyond_the_data() {
+        // total_length is 40 but only 19 payload bytes arrived
+        let mut packet = make_test_header().serialize().to_vec();
+        packet.extend_from_slice(&[0u8; 19]);
+        assert_eq!(Ipv4Header::parse(&packet), Err(NetError::PacketTooShort));
+    }
+
+    #[test]
+    fn test_parse_rejects_total_length_below_the_header() {
+        let mut header = make_test_header();
+        header.total_length = 19;
+        let mut packet = header.serialize().to_vec();
+        packet.extend_from_slice(&[0u8; 20]);
+        assert_eq!(Ipv4Header::parse(&packet), Err(NetError::InvalidHeader));
+    }
+
+    #[test]
+    fn test_serialize_never_claims_options_it_does_not_write() {
+        let mut header = make_test_header();
+        header.ihl = 7;
+        let mut packet = header.serialize().to_vec();
+        packet.extend_from_slice(&[0xABu8; 20]);
+        let (parsed, payload) = Ipv4Header::parse(&packet).unwrap();
+        assert_eq!(parsed.ihl, 5);
+        assert_eq!(payload.len(), 20);
+    }
+
+    #[test]
+    fn test_upper_layer_checksum_by_hand() {
+        // 192.0.2.1 -> 192.0.2.2, protocol 17, eight bytes. Words by hand:
+        // c000 + 0201 + c000 + 0202 + 0011 + 0008 (pseudo-header)
+        // + 0044 + 0043 + 0008 + 0000 = 184ab -> 84ac -> 7b53.
+        let (src, dst) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let mut message = [0, 0x44, 0, 0x43, 0, 8, 0, 0];
+        assert_eq!(upper_layer_checksum(src, dst, 17, &message), 0x7b53);
+        message[6..8].copy_from_slice(&0x7b53u16.to_be_bytes());
+        assert_eq!(upper_layer_checksum(src, dst, 17, &message), 0);
     }
 }

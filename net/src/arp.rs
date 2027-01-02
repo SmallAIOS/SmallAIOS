@@ -78,7 +78,9 @@ impl ArpPacket {
 
     /// Parse an ARP packet from raw bytes.
     ///
-    /// `data` must be at least [`Self::PACKET_LEN`] (28) bytes.
+    /// `data` must be at least [`Self::PACKET_LEN`] (28) bytes. The field
+    /// positions below hold only for IPv4 over Ethernet, so any other hardware
+    /// type, protocol type or address length is [`NetError::InvalidHeader`].
     pub fn parse(data: &[u8]) -> Result<Self, NetError> {
         if data.len() < Self::PACKET_LEN {
             return Err(NetError::PacketTooShort);
@@ -88,6 +90,9 @@ impl ArpPacket {
         let protocol_type = u16::from_be_bytes([data[2], data[3]]);
         let hw_len = data[4];
         let proto_len = data[5];
+        if hardware_type != 1 || protocol_type != 0x0800 || hw_len != 6 || proto_len != 4 {
+            return Err(NetError::InvalidHeader);
+        }
         let operation = ArpOperation::from_u16(u16::from_be_bytes([data[6], data[7]]))?;
 
         let sender_hw = MacAddress::from_bytes(&data[8..14])?;
@@ -207,6 +212,11 @@ impl ArpTable {
         self.entries.iter().find(|e| &e.ip == ip).map(|e| &e.mac)
     }
 
+    /// Look up the whole entry for an IPv4 address, with its timestamp.
+    pub fn entry(&self, ip: &[u8; 4]) -> Option<&ArpEntry> {
+        self.entries.iter().find(|e| &e.ip == ip)
+    }
+
     /// Insert or update an entry. If the IP already exists its MAC and
     /// timestamp are updated. Returns [`NetError::TableFull`] if the table is
     /// at capacity and the IP is not already present.
@@ -226,6 +236,18 @@ impl ArpTable {
 
         self.entries.push(ArpEntry { ip, mac, timestamp });
         Ok(())
+    }
+
+    /// Insert or update an entry, giving up the oldest one when the table is
+    /// full. For addresses learned from the network, where a stranger could
+    /// otherwise fill the table once and lock everyone else out.
+    pub fn insert_or_replace_oldest(&mut self, ip: [u8; 4], mac: MacAddress, timestamp: u64) {
+        if self.insert(ip, mac, timestamp).is_ok() {
+            return;
+        }
+        if let Some(oldest) = self.entries.iter_mut().min_by_key(|e| e.timestamp) {
+            *oldest = ArpEntry { ip, mac, timestamp };
+        }
     }
 
     /// Remove the entry for the given IP. Returns `true` if an entry was
@@ -399,7 +421,7 @@ mod tests {
     #[test]
     fn test_table_lookup_missing() {
         let table = ArpTable::new();
-        assert_eq!(table.lookup(&[10, 0, 0, 1]), None);
+        assert_eq!(table.lookup(&[198, 51, 100, 1]), None);
     }
 
     #[test]
@@ -421,5 +443,35 @@ mod tests {
     #[test]
     fn test_packet_len_constant() {
         assert_eq!(ArpPacket::PACKET_LEN, 28);
+    }
+
+    #[test]
+    fn test_parse_rejects_other_address_kinds() {
+        let good = create_request(
+            MacAddress::new(2, 0, 0, 0, 0, 1),
+            [192, 0, 2, 1],
+            [192, 0, 2, 2],
+        )
+        .serialize();
+        assert!(ArpPacket::parse(&good).is_ok());
+        for index in [1, 2, 4, 5] {
+            let mut bad = good.clone();
+            bad[index] ^= 0x10;
+            assert_eq!(ArpPacket::parse(&bad), Err(NetError::InvalidHeader));
+        }
+    }
+
+    #[test]
+    fn test_full_table_gives_up_its_oldest_entry() {
+        let mac = MacAddress::new(2, 0, 0, 0, 0, 1);
+        let mut table = ArpTable::new();
+        for i in 0..ArpTable::MAX_ENTRIES {
+            table.insert_or_replace_oldest([198, 51, 100, i as u8], mac, 5 + i as u64);
+        }
+        table.insert_or_replace_oldest([192, 0, 2, 1], mac, 9999);
+        assert_eq!(table.len(), ArpTable::MAX_ENTRIES);
+        assert!(table.lookup(&[198, 51, 100, 0]).is_none());
+        assert!(table.lookup(&[198, 51, 100, 1]).is_some());
+        assert!(table.lookup(&[192, 0, 2, 1]).is_some());
     }
 }

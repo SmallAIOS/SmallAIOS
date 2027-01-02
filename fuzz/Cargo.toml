@@ -12,7 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 smallaios-onnx-rt = { path = "../onnx-rt" }
-smallaios-net = { path = "../net", features = ["http2"] }
+smallaios-net = { path = "../net", features = ["http2", "netif", "rtl8168"] }
 smallaios-usb = { path = "../usb" }
 smallaios-ipc = { path = "../ipc" }
 smallaios-audit-export = { path = "../audit-export" }
@@ -77,4 +77,24 @@ doc = false
 [[bin]]
 name = "fuzz_tls_x509"
 path = "fuzz_targets/fuzz_tls_x509.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_net_rtl8168_rings"
+path = "fuzz_targets/fuzz_net_rtl8168_rings.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_net_interface"
+path = "fuzz_targets/fuzz_net_interface.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_net_tcp_segments"
+path = "fuzz_targets/fuzz_net_tcp_segments.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_net_http1_request"
+path = "fuzz_targets/fuzz_net_http1_request.rs"
 doc = false

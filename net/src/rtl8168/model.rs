@@ -1,0 +1,1061 @@
+// Copyright 2026 SmallAIOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A model of the chip for tests on a PC. Never built for the board.
+//!
+//! It is written from the same public facts as the driver (sources in
+//! [`super::regs`]), by the same people. So it shows that the driver agrees
+//! with our reading of those facts, not that the facts are right or complete.
+//! What is made up is marked "assumed"; the first board run corrects it.
+//!
+//! It keeps its own copy of every number, and panics on a write that must
+//! never happen, on a write it does not know, and on a memory access outside
+//! the block the driver was given. Those panics are the test failing.
+
+use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::cell::RefCell;
+use core::ptr::NonNull;
+
+use super::memory::{DmaBlock, BLOCK_ALIGN, BLOCK_SIZE};
+use super::regs::{Reg, Registers, Width, Write};
+use super::Rtl8168;
+use crate::LinkSpeed;
+
+/// The model's address: from the range RFC 7042 sets aside for documents.
+pub const MODEL_MAC: [u8; 6] = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x01];
+/// Where the chip sees the block: above 4 GiB, and not where the CPU sees it.
+pub const MODEL_BUS: u64 = 0x12_3456_7000;
+
+const OWN: u32 = 1 << 31;
+const END: u32 = 1 << 30;
+const FIRST: u32 = 1 << 29;
+const LAST: u32 = 1 << 28;
+
+/// Writes kept in the log; later ones are not recorded.
+const LOG_LIMIT: usize = 8192;
+
+/// What the chip leaves in the rest of an entry it is done with. Assumed: a
+/// real chip writes at least part of it, and nothing in it may be relied on.
+pub const SPOILED_OPTIONS: u32 = 0xbad0_bad0;
+/// Outside the block, so the model panics when it is sent there.
+pub const SPOILED_ADDRESS: u64 = 0xbad0_bad0_bad0_bad0;
+
+/// Things that go wrong on request.
+#[derive(Debug, Clone, Copy)]
+pub struct Faults {
+    /// The reset bit stays set.
+    pub reset_never_completes: bool,
+    /// How long a reset takes, in microseconds.
+    pub reset_takes: u64,
+    /// How long one PHY access takes, in microseconds.
+    pub phy_takes: u64,
+    /// The PHY window never says "done".
+    pub phy_never_ready: bool,
+    /// Transmit entries stay with the chip.
+    pub holds_transmit: bool,
+    /// Every read returns all ones and writes go nowhere.
+    pub gone: bool,
+    /// The cable comes and goes, changing after this many microseconds.
+    pub flaps_every: Option<u64>,
+    /// The PHY status byte reads as this.
+    pub phy_status: Option<u8>,
+}
+
+impl Default for Faults {
+    fn default() -> Self {
+        Self {
+            reset_never_completes: false,
+            reset_takes: 50,
+            phy_takes: 20,
+            phy_never_ready: false,
+            holds_transmit: false,
+            gone: false,
+            flaps_every: None,
+            phy_status: None,
+        }
+    }
+}
+
+/// A ring entry as it lies in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry {
+    pub flags: u32,
+    pub options: u32,
+    pub address: u64,
+}
+
+/// What became of a frame that arrived on the cable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Stored,
+    /// The receive filter did not let it in.
+    Filtered,
+    /// No descriptor was free.
+    Lost,
+    /// Receiver off, no link, or bus mastering off.
+    Deaf,
+}
+
+/// The model's own counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelCounters {
+    pub stored: u64,
+    pub filtered: u64,
+    pub lost: u64,
+    pub sent: u64,
+    pub resets: u64,
+    /// Register reads and writes.
+    pub accesses: u64,
+}
+
+/// Something the driver did, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Write {
+        offset: u16,
+        width: Width,
+        value: u32,
+    },
+    /// A barrier, and what two entries held at that moment: the next one the
+    /// chip will send, and the oldest one it has received into and not been
+    /// given back. If it has been given back all, the one given back last.
+    Barrier { transmit: Entry, receive: Entry },
+}
+
+struct Memory {
+    start: NonNull<u8>,
+    taken: bool,
+}
+
+impl Memory {
+    const LAYOUT: Layout = match Layout::from_size_align(BLOCK_SIZE, BLOCK_ALIGN) {
+        Ok(layout) => layout,
+        Err(_) => panic!("the block's layout is valid"),
+    };
+
+    fn new() -> Self {
+        // SAFETY: the size is not zero.
+        let start = unsafe { alloc_zeroed(Self::LAYOUT) };
+        let Some(start) = NonNull::new(start) else {
+            handle_alloc_error(Self::LAYOUT)
+        };
+        Self {
+            start,
+            taken: false,
+        }
+    }
+
+    /// The chip's access to `length` bytes at a bus address.
+    fn at(&self, bus: u64, length: usize) -> *mut u8 {
+        let offset = bus.wrapping_sub(MODEL_BUS);
+        assert!(
+            offset <= BLOCK_SIZE as u64 && length as u64 <= BLOCK_SIZE as u64 - offset,
+            "the chip was sent outside its memory"
+        );
+        // SAFETY: just checked against the allocation's size.
+        unsafe { self.start.as_ptr().add(offset as usize) }
+    }
+
+    fn read_word(&self, bus: u64) -> u32 {
+        assert!(bus.is_multiple_of(4));
+        // SAFETY: inside the allocation (`at`) and aligned.
+        u32::from_le(unsafe { self.at(bus, 4).cast::<u32>().read_volatile() })
+    }
+
+    fn write_word(&mut self, bus: u64, value: u32) {
+        assert!(bus.is_multiple_of(4));
+        // SAFETY: as in `read_word`.
+        unsafe { self.at(bus, 4).cast::<u32>().write_volatile(value.to_le()) }
+    }
+
+    fn read_bytes(&self, bus: u64, length: usize) -> Vec<u8> {
+        let from = self.at(bus, length);
+        (0..length)
+            // SAFETY: all `length` bytes are inside the allocation.
+            .map(|i| unsafe { from.add(i).read_volatile() })
+            .collect()
+    }
+
+    fn write_bytes(&mut self, bus: u64, bytes: &[u8]) {
+        let to = self.at(bus, bytes.len());
+        for (i, byte) in bytes.iter().enumerate() {
+            // SAFETY: all of `bytes` fits inside the allocation.
+            unsafe { to.add(i).write_volatile(*byte) }
+        }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout. The only other pointer
+        // is in the block inside an `Rtl8168<Model>`. That driver also owns a
+        // handle to this model and gives neither away, so it is gone too.
+        unsafe { dealloc(self.start.as_ptr(), Self::LAYOUT) }
+    }
+}
+
+struct Chip {
+    memory: Memory,
+    faults: Faults,
+    counters: ModelCounters,
+    log: Vec<Event>,
+    now: u64,
+    access_time: u64,
+    bus_master: bool,
+
+    version_bits: u32,
+    variant: u8,
+    mac: [u8; 6],
+    resetting_until: Option<u64>,
+    enabled: u8,
+    unlocked: bool,
+    interrupt_mask: u16,
+    events: u16,
+    tx_config: u32,
+    rx_config: u32,
+    groups: [u32; 2],
+    c_plus: u16,
+    rx_max: u16,
+    tx_max: u8,
+    tx_ring: u64,
+    rx_ring: u64,
+    tx_next: u64,
+    rx_next: u64,
+    /// Transmit entries the chip has written over on request, and the flags
+    /// it put there.
+    tx_rewritten: BTreeMap<u64, u32>,
+    /// Entries received into and not yet seen back.
+    rx_filled: u64,
+    mac_ocp: u32,
+
+    phy: BTreeMap<u16, u16>,
+    phy_word_index: u16,
+    patch_word: u16,
+    phy_window: u32,
+    phy_ready_at: Option<u64>,
+    cable: Option<(LinkSpeed, bool)>,
+    negotiation_time: u64,
+    negotiated_at: Option<u64>,
+    link_was_up: bool,
+
+    sent: VecDeque<Vec<u8>>,
+}
+
+/// The chip, its memory, and the cable. Clones are handles to the same chip,
+/// so a test keeps one and gives the other to the driver.
+#[derive(Clone)]
+pub struct Model(Rc<RefCell<Chip>>);
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Model {
+    /// A chip as after power-on, with a gigabit cable plugged in.
+    pub fn new() -> Self {
+        let phy = BTreeMap::from([
+            (0xa400, 0x1000),
+            (0xa404, 0x001c),
+            (0xa406, 0xc800),
+            (0xa408, 0),
+            (0xa412, 0),
+            (0xa430, 0x1107), // assumed; bit 2 (doze) is set
+            (0xa5d0, 0x0006),
+        ]);
+        Self(Rc::new(RefCell::new(Chip {
+            memory: Memory::new(),
+            faults: Faults::default(),
+            counters: ModelCounters::default(),
+            log: Vec::new(),
+            now: 1_000_000,
+            access_time: 1,
+            bus_master: false,
+            version_bits: 0x541 << 20,
+            variant: 0,
+            mac: MODEL_MAC,
+            resetting_until: None,
+            enabled: 0,
+            unlocked: false,
+            interrupt_mask: 0,
+            events: 0,
+            tx_config: 0,
+            rx_config: 0,
+            groups: [0; 2],
+            c_plus: 0x2060,
+            rx_max: 0,
+            tx_max: 0,
+            tx_ring: 0,
+            rx_ring: 0,
+            tx_next: 0,
+            rx_next: 0,
+            tx_rewritten: BTreeMap::new(),
+            rx_filled: 0,
+            mac_ocp: 0,
+            phy,
+            phy_word_index: 0,
+            patch_word: 0,
+            phy_window: 0,
+            phy_ready_at: None,
+            cable: Some((LinkSpeed::Mbps1000, true)),
+            negotiation_time: 2_000,
+            negotiated_at: None,
+            link_was_up: false,
+            sent: VecDeque::new(),
+        })))
+    }
+
+    /// A chip that the firmware has used and left running: interrupts on,
+    /// traffic on, rings in memory that is not the driver's.
+    pub fn left_running_by_firmware() -> Self {
+        let model = Self::new();
+        {
+            let mut chip = model.0.borrow_mut();
+            chip.enabled = 0x0c;
+            chip.interrupt_mask = 0x003f;
+            chip.events = 0x0025;
+            chip.tx_ring = 0x8000_0000;
+            chip.rx_ring = 0x8000_1000;
+            chip.rx_config = 0x0000_ef0f;
+            chip.negotiated_at = Some(0);
+        }
+        model
+    }
+
+    /// A driver for this chip that goes on without the version's settings,
+    /// which the model does not need. One driver per model.
+    pub fn driver(&self) -> Rtl8168<Self> {
+        let mut driver = self.driver_as_on_the_board();
+        driver.settings_waived = true;
+        driver
+    }
+
+    /// A driver as the board builds it: it refuses a chip whose settings are
+    /// missing. One driver per model.
+    pub fn driver_as_on_the_board(&self) -> Rtl8168<Self> {
+        Rtl8168::new(self.clone(), self.dma_block())
+    }
+
+    /// The memory for the driver. Not public: the block points into memory
+    /// that goes with the last handle, so safe code must not get it alone.
+    ///
+    /// ```compile_fail,E0624
+    /// let block = smallaios_net::rtl8168::model::Model::new().dma_block();
+    /// ```
+    fn dma_block(&self) -> DmaBlock {
+        let mut chip = self.0.borrow_mut();
+        assert!(!chip.memory.taken, "the block was handed out already");
+        chip.memory.taken = true;
+        // SAFETY: the allocation has this size and alignment. It lives as
+        // long as any handle, and the one caller puts the block into a driver
+        // together with a handle. Only the modelled chip and that driver
+        // touch it.
+        match unsafe { DmaBlock::new(chip.memory.start, MODEL_BUS, BLOCK_SIZE) } {
+            Ok(block) => block,
+            Err(error) => panic!("the model's own block is refused: {error:?}"),
+        }
+    }
+
+    pub fn set_faults(&self, change: impl FnOnce(&mut Faults)) {
+        change(&mut self.0.borrow_mut().faults);
+    }
+
+    /// The version number (bits 20 to 31 of the transmit configuration).
+    pub fn set_version(&self, xid: u16) {
+        self.0.borrow_mut().version_bits = u32::from(xid) << 20;
+    }
+
+    pub fn set_variant(&self, variant: u8) {
+        self.0.borrow_mut().variant = variant;
+    }
+
+    pub fn set_mac(&self, mac: [u8; 6]) {
+        self.0.borrow_mut().mac = mac;
+    }
+
+    /// The word the PHY gives as its patch version.
+    pub fn set_patch_word(&self, word: u16) {
+        self.0.borrow_mut().patch_word = word;
+    }
+
+    pub fn set_phy_id(&self, id: u32) {
+        let mut chip = self.0.borrow_mut();
+        chip.phy.insert(0xa404, (id >> 16) as u16);
+        chip.phy.insert(0xa406, id as u16);
+    }
+
+    /// Plug in a cable with this speed and duplex, or pull it.
+    pub fn set_cable(&self, cable: Option<(LinkSpeed, bool)>) {
+        let mut chip = self.0.borrow_mut();
+        chip.cable = cable;
+        if chip.negotiated_at.is_some() {
+            chip.negotiated_at = Some(chip.now + chip.negotiation_time);
+        }
+    }
+
+    pub fn set_negotiation_time(&self, microseconds: u64) {
+        self.0.borrow_mut().negotiation_time = microseconds;
+    }
+
+    /// Bus mastering, as the board switches it in configuration space. Must
+    /// not come before the chip was reset and given the driver's rings.
+    pub fn set_bus_master(&self, on: bool) {
+        let mut chip = self.0.borrow_mut();
+        if on {
+            assert!(chip.counters.resets > 0, "bus mastering before the reset");
+            chip.memory.at(chip.tx_ring, 4096);
+            chip.memory.at(chip.rx_ring, 4096);
+        }
+        chip.bus_master = on;
+    }
+
+    /// Let time pass.
+    pub fn advance(&self, microseconds: u64) {
+        self.0.borrow_mut().now += microseconds;
+    }
+
+    /// The model's time in microseconds. Each register access takes one.
+    pub fn time(&self) -> u64 {
+        self.0.borrow().now
+    }
+
+    pub fn counters(&self) -> ModelCounters {
+        self.0.borrow().counters
+    }
+
+    /// Everything the driver did since the last call.
+    pub fn take_log(&self) -> Vec<Event> {
+        core::mem::take(&mut self.0.borrow_mut().log)
+    }
+
+    /// The next frame the chip put on the cable.
+    pub fn next_sent(&self) -> Option<Vec<u8>> {
+        self.0.borrow_mut().sent.pop_front()
+    }
+
+    /// A frame (without check bytes) arrives on the cable.
+    pub fn deliver(&self, frame: &[u8]) -> Delivery {
+        let mut chip = self.0.borrow_mut();
+        if !chip.can_receive() {
+            return Delivery::Deaf;
+        }
+        if !chip.passes_filter(frame) {
+            chip.counters.filtered += 1;
+            return Delivery::Filtered;
+        }
+        let mut bytes = frame.to_vec();
+        bytes.resize(frame.len() + 4, 0xfc); // stands in for the check bytes
+        let flags = FIRST | LAST | bytes.len() as u32 & 0x3fff;
+        chip.store(&bytes, flags)
+    }
+
+    /// Fill the next receive entry with these bytes and these flags, whatever
+    /// they say. Bytes that do not fit the buffer are cut off: the chip
+    /// stays inside its memory, its words may still lie.
+    pub fn deliver_raw(&self, bytes: &[u8], flags: u32) -> Delivery {
+        let mut chip = self.0.borrow_mut();
+        if !chip.can_receive() {
+            return Delivery::Deaf;
+        }
+        chip.store(bytes, flags)
+    }
+
+    /// Write over an entry of the transmit ring, at any time and with any
+    /// flags, ownership and end mark included. The rest of the entry is
+    /// spoiled. The chip does not send from an entry it has written itself.
+    pub fn rewrite_transmit_entry(&self, index: u64, flags: u32) {
+        let mut chip = self.0.borrow_mut();
+        let ring = chip.tx_ring;
+        chip.finish(ring, index, flags);
+        chip.tx_rewritten.insert(index, flags);
+    }
+
+    /// Set bits in the interrupt status, as if the chip had.
+    pub fn raise_events(&self, events: u16) {
+        self.0.borrow_mut().events |= events;
+    }
+
+    /// An entry in the receive ring.
+    pub fn receive_entry(&self, index: u64) -> Entry {
+        let chip = self.0.borrow();
+        chip.entry(chip.rx_ring, index)
+    }
+
+    /// An entry in the transmit ring.
+    pub fn transmit_entry(&self, index: u64) -> Entry {
+        let chip = self.0.borrow();
+        chip.entry(chip.tx_ring, index)
+    }
+
+    /// What the receive buffer of an entry holds now.
+    pub fn receive_buffer(&self, index: u64) -> Vec<u8> {
+        let first = MODEL_BUS + 2 * 4096 + 256 * 2048;
+        let chip = self.0.borrow();
+        chip.memory.read_bytes(first + index * 2048, 2048)
+    }
+
+    /// Value of a PHY register.
+    pub fn phy_register(&self, address: u16) -> Option<u16> {
+        self.0.borrow().phy.get(&address).copied()
+    }
+
+    /// Whether interrupts are masked and both rings are the driver's.
+    pub fn belongs_to_driver(&self) -> bool {
+        let chip = self.0.borrow();
+        chip.interrupt_mask == 0 && chip.tx_ring == MODEL_BUS && chip.rx_ring == MODEL_BUS + 4096
+    }
+
+    /// Whether the receiver or the transmitter is on.
+    pub fn has_traffic_on(&self) -> bool {
+        self.0.borrow().enabled & 0x0c != 0
+    }
+
+    /// Read a register by number.
+    pub fn raw_read(&self, offset: u16, width: Width) -> u32 {
+        self.0.borrow_mut().read(offset, width)
+    }
+
+    /// Write a register by number, checks included.
+    pub fn raw_write(&self, offset: u16, width: Width, value: u32) {
+        self.0.borrow_mut().write(offset, width, value);
+    }
+}
+
+impl Registers for Model {
+    fn read(&mut self, reg: Reg) -> u32 {
+        self.raw_read(reg.offset(), reg.width())
+    }
+
+    fn write(&mut self, op: Write) {
+        let access = op.encode();
+        self.raw_write(access.offset(), access.width(), access.value());
+    }
+
+    fn barrier(&mut self) {
+        self.0.borrow_mut().barrier();
+    }
+
+    fn now(&mut self) -> u64 {
+        self.time()
+    }
+}
+
+impl Chip {
+    fn record(&mut self, event: Event) {
+        if self.log.len() < LOG_LIMIT {
+            self.log.push(event);
+        }
+    }
+
+    fn entry(&self, ring: u64, index: u64) -> Entry {
+        let at = ring + index * 16;
+        let low = u64::from(self.memory.read_word(at + 8));
+        let high = u64::from(self.memory.read_word(at + 12));
+        Entry {
+            flags: self.memory.read_word(at),
+            options: self.memory.read_word(at + 4),
+            address: high << 32 | low,
+        }
+    }
+
+    /// The chip is done with an entry: new flags, and the rest spoiled.
+    fn finish(&mut self, ring: u64, index: u64, flags: u32) {
+        let at = ring + index * 16;
+        self.memory.write_word(at + 4, SPOILED_OPTIONS);
+        self.memory.write_word(at + 8, SPOILED_ADDRESS as u32);
+        self.memory
+            .write_word(at + 12, (SPOILED_ADDRESS >> 32) as u32);
+        self.memory.write_word(at, flags);
+    }
+
+    /// The receive entry a barrier reports, after noticing those that the
+    /// driver gave back.
+    fn receive_entry_in_work(&mut self) -> Entry {
+        // Where the driver's layout puts it; the chip may not know yet.
+        let ring = MODEL_BUS + 4096;
+        loop {
+            let back = self.rx_filled.max(1);
+            let entry = self.entry(ring, (self.rx_next + 256 - back) % 256);
+            if self.rx_filled == 0 || entry.flags & OWN == 0 {
+                return entry;
+            }
+            self.rx_filled -= 1;
+        }
+    }
+
+    fn barrier(&mut self) {
+        let transmit = self.entry(MODEL_BUS, self.tx_next);
+        let receive = self.receive_entry_in_work();
+        self.record(Event::Barrier { transmit, receive });
+        // The driver has made the entry ready to go back. This barrier is the
+        // last thing that holds its reads of the frame before the hand-back,
+        // so from here on the buffer may change under it.
+        if self.rx_filled > 0 && receive.address != SPOILED_ADDRESS {
+            self.memory.write_bytes(receive.address, &[0xa5; 64]);
+        }
+    }
+
+    fn link(&self) -> Option<(LinkSpeed, bool)> {
+        let out = self
+            .faults
+            .flaps_every
+            .is_some_and(|every| self.now / every.max(1) % 2 == 1);
+        let negotiated = self.negotiated_at.is_some_and(|at| at <= self.now);
+        self.cable.filter(|_| negotiated && !out)
+    }
+
+    /// Let what is due by now happen.
+    fn catch_up(&mut self) {
+        if let Some(until) = self.resetting_until {
+            if until <= self.now && !self.faults.reset_never_completes {
+                self.resetting_until = None;
+                self.counters.resets += 1;
+            }
+        }
+        let up = self.link().is_some();
+        if up != self.link_was_up {
+            self.link_was_up = up;
+            self.events |= 1 << 5;
+        }
+    }
+
+    fn read(&mut self, offset: u16, width: Width) -> u32 {
+        self.counters.accesses += 1;
+        self.now += self.access_time;
+        if self.faults.gone {
+            return width.all_ones();
+        }
+        self.catch_up();
+        match (offset, width) {
+            (0x00..=0x05, Width::Bits8) => self.mac[usize::from(offset)].into(),
+            (0x37, Width::Bits8) => {
+                let resetting = self.resetting_until.is_some();
+                u32::from(self.enabled) | u32::from(resetting) << 4
+            }
+            (0x3e, Width::Bits16) => self.events.into(),
+            (0x40, Width::Bits32) => self.version_bits | self.tx_config,
+            (0x6c, Width::Bits8) => self.phy_status().into(),
+            (0xb0, Width::Bits32) => self.mac_ocp,
+            (0xb8, Width::Bits32) => self.phy_answer(),
+            (0xe0, Width::Bits16) => self.c_plus.into(),
+            _ => panic!("the model has no register to read at {offset:#x}, {width:?}"),
+        }
+    }
+
+    fn phy_status(&self) -> u8 {
+        if let Some(status) = self.faults.phy_status {
+            return status;
+        }
+        match self.link() {
+            None => 0,
+            Some((speed, full)) => {
+                let speed = match speed {
+                    LinkSpeed::Mbps10 => 0x04,
+                    LinkSpeed::Mbps100 => 0x08,
+                    LinkSpeed::Mbps1000 => 0x10,
+                };
+                0x02 | speed | u8::from(full)
+            }
+        }
+    }
+
+    fn phy_answer(&mut self) -> u32 {
+        if !self.faults.phy_never_ready && self.phy_ready_at.is_some_and(|at| at <= self.now) {
+            self.phy_ready_at = None;
+            let address = ocp_address(self.phy_window);
+            if self.phy_window & 1 << 31 != 0 {
+                self.phy_window &= !(1 << 31);
+            } else {
+                let value = match address {
+                    0xa438 if self.phy_word_index == 0x801e => self.patch_word,
+                    0xa438 => panic!("a PHY word was read before it was chosen"),
+                    _ => *self
+                        .phy
+                        .get(&address)
+                        .unwrap_or_else(|| panic!("the model has no PHY register {address:#x}")),
+                };
+                self.phy_window = 1 << 31 | self.phy_window & 0x7fff_0000 | u32::from(value);
+            }
+        }
+        self.phy_window
+    }
+
+    fn write(&mut self, offset: u16, width: Width, value: u32) {
+        self.counters.accesses += 1;
+        self.now += self.access_time;
+        Self::refuse_what_must_never_be_written(offset, width, value);
+        self.record(Event::Write {
+            offset,
+            width,
+            value,
+        });
+        if self.faults.gone {
+            return;
+        }
+        self.catch_up();
+        // Assumed: nothing but the command register matters during a reset.
+        assert!(
+            self.resetting_until.is_none() || offset == 0x37,
+            "register {offset:#x} was written during a reset"
+        );
+        match (offset, width) {
+            (0x08, Width::Bits32) => self.groups[0] = value,
+            (0x0c, Width::Bits32) => self.groups[1] = value,
+            (0x20, Width::Bits32) if self.unlocked => set_low(&mut self.tx_ring, value),
+            (0x24, Width::Bits32) if self.unlocked => set_high(&mut self.tx_ring, value),
+            (0xe4, Width::Bits32) if self.unlocked => set_low(&mut self.rx_ring, value),
+            (0xe8, Width::Bits32) if self.unlocked => set_high(&mut self.rx_ring, value),
+            (0xda, Width::Bits16) if self.unlocked => self.rx_max = value as u16,
+            (0xec, Width::Bits8) if self.unlocked => self.tx_max = value as u8,
+            (0xe0, Width::Bits16) if self.unlocked => self.c_plus = value as u16,
+            (0x20 | 0x24 | 0xda | 0xe0 | 0xe4 | 0xe8 | 0xec, _) => {
+                panic!("register {offset:#x} was written while locked, or in the wrong width")
+            }
+            (0x37, Width::Bits8) => self.command(value as u8),
+            (0x38, Width::Bits8) if value == 0x40 => self.transmit(),
+            (0x3c, Width::Bits16) => self.interrupt_mask = value as u16,
+            (0x3e, Width::Bits16) => self.events &= !(value as u16),
+            (0x40, Width::Bits32) => self.tx_config = value & 0x0300_ffff,
+            (0x44, Width::Bits32) => self.rx_config = value,
+            (0x50, Width::Bits8) => self.unlocked = value == 0xc0,
+            (0xb0, Width::Bits32) => {
+                let address = ocp_address(value);
+                assert_eq!(address, 0xd006, "unknown MAC OCP register");
+                self.mac_ocp = u32::from(self.variant) << 8;
+            }
+            (0xb8, Width::Bits32) => self.phy_request(value),
+            _ => panic!("the model has no register to write at {offset:#x}, {width:?}"),
+        }
+    }
+
+    /// The list of `design.md` D8, with every other register that leads to
+    /// the same places.
+    fn refuse_what_must_never_be_written(offset: u16, width: Width, value: u32) {
+        let last = offset + width.bytes() - 1;
+        let touches = |from: u16, to: u16| offset <= to && last >= from;
+        assert!(!touches(0x00, 0x07), "write to the MAC address");
+        assert!(!touches(0x30, 0x33), "write to the flash register");
+        assert!(!touches(0x51, 0x56), "write to a stored configuration byte");
+        assert!(!touches(0x64, 0x6b), "write to configuration space");
+        assert!(!touches(0x70, 0x77), "write to the extended registers");
+        assert!(!touches(0xdc, 0xdf), "write to the eFuse register");
+        if touches(0x50, 0x50) {
+            assert!(
+                width == Width::Bits8 && matches!(value, 0x00 | 0xc0),
+                "the lock register was sent a mode that reaches the EEPROM"
+            );
+        }
+        if touches(0xb0, 0xb3) {
+            assert!(value & 1 << 31 == 0, "write to a MAC OCP register");
+        }
+        if touches(0xb8, 0xbb) && value & 1 << 31 != 0 {
+            let address = ocp_address(value);
+            assert!(
+                matches!(address, 0xa400 | 0xa408 | 0xa412 | 0xa430 | 0xa436 | 0xa5d0),
+                "write to PHY register {address:#x}"
+            );
+        }
+    }
+
+    fn command(&mut self, value: u8) {
+        if value & 0x10 != 0 {
+            self.resetting_until = Some(self.now + self.faults.reset_takes);
+            self.enabled = 0;
+            self.unlocked = false;
+            self.interrupt_mask = 0;
+            self.events = 0;
+            (self.tx_ring, self.rx_ring) = (0, 0);
+            (self.tx_next, self.rx_next, self.rx_filled) = (0, 0, 0);
+            self.tx_rewritten.clear();
+            (self.tx_config, self.rx_config) = (0, 0);
+            return;
+        }
+        assert!(self.resetting_until.is_none(), "command during a reset");
+        if value & 0x0c != 0 {
+            assert!(self.bus_master, "traffic switched on without bus mastering");
+            assert!(self.rx_max >= 1522 && self.tx_max > 0, "sizes not set");
+            assert_eq!(self.rx_config & 0x01, 0, "every frame is accepted");
+        }
+        self.enabled = value & 0x0c;
+    }
+
+    fn phy_request(&mut self, value: u32) {
+        assert!(self.phy_ready_at.is_none(), "PHY asked while busy");
+        self.phy_window = value;
+        self.phy_ready_at = Some(self.now + self.faults.phy_takes);
+        if value & 1 << 31 == 0 || self.faults.phy_never_ready {
+            return;
+        }
+        let address = ocp_address(value);
+        let data = value as u16;
+        match address {
+            0xa436 => self.phy_word_index = data,
+            _ => {
+                self.phy.insert(address, data);
+            }
+        }
+        if address == 0xa400 && data & 0x0200 != 0 {
+            self.negotiated_at = Some(self.now + self.negotiation_time);
+        }
+    }
+
+    fn transmit(&mut self) {
+        if self.enabled & 0x04 == 0 || self.link().is_none() || self.faults.holds_transmit {
+            return;
+        }
+        // One turn of the ring at most.
+        for _ in 0..256 {
+            let Entry { flags, address, .. } = self.entry(self.tx_ring, self.tx_next);
+            let own_writing = self.tx_rewritten.get(&self.tx_next) == Some(&flags);
+            if flags & OWN == 0 || own_writing && address == SPOILED_ADDRESS {
+                return;
+            }
+            assert_eq!(flags & (FIRST | LAST), FIRST | LAST, "one entry per frame");
+            let frame = self.memory.read_bytes(address, (flags & 0x3fff) as usize);
+            self.sent.push_back(frame);
+            self.counters.sent += 1;
+            self.finish(self.tx_ring, self.tx_next, flags & !OWN);
+            self.tx_next = Self::after(self.tx_next, flags);
+            self.events |= 1 << 2;
+        }
+    }
+
+    /// The chip knows a ring's end only by the mark.
+    fn after(index: u64, flags: u32) -> u64 {
+        if flags & END != 0 {
+            0
+        } else {
+            index + 1
+        }
+    }
+
+    fn can_receive(&mut self) -> bool {
+        self.catch_up();
+        self.enabled & 0x08 != 0 && self.bus_master && self.link().is_some() && !self.faults.gone
+    }
+
+    fn passes_filter(&self, frame: &[u8]) -> bool {
+        let accepts = |bit: u32| self.rx_config & 1 << bit != 0;
+        match frame.get(..6) {
+            _ if accepts(0) => true,
+            None => false,
+            Some([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) => accepts(3),
+            // Only "all groups" is modelled, not the hash.
+            Some(to) if to[0] & 1 != 0 => accepts(2) && self.groups == [u32::MAX; 2],
+            Some(to) => accepts(1) && to == self.mac,
+        }
+    }
+
+    fn store(&mut self, bytes: &[u8], flags: u32) -> Delivery {
+        self.receive_entry_in_work();
+        let Entry {
+            flags: entry,
+            address,
+            ..
+        } = self.entry(self.rx_ring, self.rx_next);
+        if entry & OWN == 0 {
+            self.counters.lost += 1;
+            self.events |= 1 << 4;
+            return Delivery::Lost;
+        }
+        let room = (entry & 0x3fff) as usize;
+        let bytes = &bytes[..bytes.len().min(room)];
+        self.memory.write_bytes(address, bytes);
+        let flags = flags & !(OWN | END) | entry & END;
+        self.finish(self.rx_ring, self.rx_next, flags);
+        self.rx_next = Self::after(self.rx_next, entry);
+        self.rx_filled += 1;
+        self.counters.stored += 1;
+        self.events |= 1;
+        Delivery::Stored
+    }
+}
+
+/// The register an OCP window request names. Bits 16 to 30 hold half its
+/// address; data bit 15 sits just below.
+fn ocp_address(request: u32) -> u16 {
+    (request >> 15) as u16 & !1
+}
+
+fn set_low(address: &mut u64, value: u32) {
+    *address = *address & !0xffff_ffff | u64::from(value);
+}
+
+fn set_high(address: &mut u64, value: u32) {
+    *address = *address & 0xffff_ffff | u64::from(value) << 32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn refuses(offset: u16, width: Width, value: u32) -> bool {
+        let model = Model::new();
+        catch_unwind(AssertUnwindSafe(|| model.raw_write(offset, width, value))).is_err()
+    }
+
+    #[test]
+    fn panics_on_the_never_written_list() {
+        use Width::{Bits16, Bits32, Bits8};
+        for byte in 0x00..0x06 {
+            assert!(refuses(byte, Bits8, 0), "MAC byte {byte}");
+        }
+        assert!(refuses(0x00, Bits32, 0));
+        assert!(refuses(0x04, Bits16, 0));
+        assert!(refuses(0x30, Bits32, 0), "flash");
+        assert!(refuses(0xdc, Bits32, 0), "eFuse");
+        assert!(refuses(0x68, Bits32, 0), "configuration space");
+        assert!(refuses(0x74, Bits32, 0), "second MAC copy");
+        assert!(refuses(0x52, Bits8, 0), "stored configuration");
+        // A wider write that only ends on a forbidden byte counts too.
+        assert!(refuses(0x2e, Bits32, 0));
+        for value in 0..=0xff {
+            let allowed = matches!(value, 0x00 | 0xc0);
+            assert_eq!(refuses(0x50, Bits8, value), !allowed, "lock {value:#x}");
+        }
+        let phy_write = |address: u32| 1 << 31 | address << 15;
+        assert!(refuses(0xb8, Bits32, phy_write(0xa404)), "PHY ID");
+        assert!(refuses(0xb8, Bits32, phy_write(0xa438)), "PHY patch word");
+        assert!(refuses(0xb0, Bits32, phy_write(0xd006)), "MAC OCP");
+        assert!(!refuses(0xb8, Bits32, phy_write(0xa400)));
+    }
+
+    #[test]
+    fn panics_on_registers_it_does_not_know() {
+        assert!(refuses(0x90, Width::Bits32, 0));
+        assert!(refuses(0x3c, Width::Bits8, 0));
+        let model = Model::new();
+        let read = catch_unwind(AssertUnwindSafe(|| model.raw_read(0xdc, Width::Bits32)));
+        assert!(read.is_err());
+    }
+
+    #[test]
+    fn rings_need_the_lock_open_and_a_reset_forgets_them() {
+        assert!(refuses(0x20, Width::Bits32, 0));
+        let model = Model::new();
+        model.raw_write(0x50, Width::Bits8, 0xc0);
+        model.raw_write(0x24, Width::Bits32, 0x12);
+        model.raw_write(0x20, Width::Bits32, 0x3456_7000);
+        assert_eq!(model.0.borrow().tx_ring, 0x12_3456_7000);
+        model.raw_write(0x37, Width::Bits8, 0x10);
+        assert_eq!(model.raw_read(0x37, Width::Bits8), 0x10);
+        model.advance(50);
+        assert_eq!(model.raw_read(0x37, Width::Bits8), 0);
+        assert_eq!(model.0.borrow().tx_ring, 0);
+        assert!(!model.0.borrow().unlocked);
+        assert_eq!(model.counters().resets, 1);
+    }
+
+    #[test]
+    fn phy_answers_after_a_while() {
+        let model = Model::new();
+        model.raw_write(0xb8, Width::Bits32, 0xa404 << 15);
+        assert_eq!(model.raw_read(0xb8, Width::Bits32) >> 31, 0);
+        model.advance(20);
+        let answer = model.raw_read(0xb8, Width::Bits32);
+        assert_eq!((answer >> 31, answer & 0xffff), (1, 0x001c));
+
+        model.raw_write(0xb8, Width::Bits32, 1 << 31 | 0xa408 << 15 | 0x01e1);
+        assert_eq!(model.raw_read(0xb8, Width::Bits32) >> 31, 1);
+        model.advance(20);
+        assert_eq!(model.raw_read(0xb8, Width::Bits32) >> 31, 0);
+        assert_eq!(model.phy_register(0xa408), Some(0x01e1));
+    }
+
+    #[test]
+    fn faults_do_what_they_say() {
+        let model = Model::new();
+        model.set_faults(|f| f.reset_never_completes = true);
+        model.raw_write(0x37, Width::Bits8, 0x10);
+        model.advance(10_000_000);
+        assert_eq!(model.raw_read(0x37, Width::Bits8), 0x10);
+
+        let model = Model::new();
+        model.set_faults(|f| f.phy_never_ready = true);
+        model.raw_write(0xb8, Width::Bits32, 0xa404 << 15);
+        model.advance(10_000_000);
+        assert_eq!(model.raw_read(0xb8, Width::Bits32) >> 31, 0);
+
+        model.set_faults(|f| f.gone = true);
+        assert_eq!(model.raw_read(0x40, Width::Bits32), u32::MAX);
+        assert_eq!(model.raw_read(0x6c, Width::Bits8), 0xff);
+
+        let model = Model::new();
+        model.0.borrow_mut().negotiated_at = Some(0);
+        model.set_faults(|f| f.flaps_every = Some(1000));
+        let mut seen = [false; 2];
+        for _ in 0..4 {
+            seen[(model.raw_read(0x6c, Width::Bits8) >> 1 & 1) as usize] = true;
+            model.advance(999);
+        }
+        assert_eq!(seen, [true; 2]);
+    }
+
+    #[test]
+    fn the_receive_filter_looks_at_the_destination() {
+        let model = Model::new();
+        let accepts = |config: u32, to: [u8; 6]| {
+            let mut chip = model.0.borrow_mut();
+            chip.rx_config = config;
+            chip.groups = [u32::MAX; 2];
+            chip.passes_filter(&to)
+        };
+        let other = [0x00, 0x00, 0x5e, 0x00, 0x53, 0x02];
+        let group = [0x33, 0x33, 0, 0, 0, 1];
+        assert!(accepts(0x02, MODEL_MAC) && !accepts(0x0c, MODEL_MAC));
+        assert!(accepts(0x04, group) && !accepts(0x0a, group));
+        assert!(accepts(0x08, [0xff; 6]) && !accepts(0x06, [0xff; 6]));
+        assert!(accepts(0x01, other) && !accepts(0x0e, other));
+        assert!(!model.0.borrow().passes_filter(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn interrupt_status_is_cleared_by_writing_ones() {
+        let model = Model::left_running_by_firmware();
+        let before = model.raw_read(0x3e, Width::Bits16);
+        model.raw_write(0x3e, Width::Bits16, 0x0001);
+        assert_eq!(model.raw_read(0x3e, Width::Bits16), before & !1);
+    }
+
+    #[test]
+    fn a_frame_without_a_free_entry_is_lost_and_counted() {
+        let model = Model::new();
+        {
+            let mut chip = model.0.borrow_mut();
+            chip.rx_ring = MODEL_BUS + 4096;
+            chip.enabled = 0x08;
+            chip.bus_master = true;
+            chip.negotiated_at = Some(0);
+        }
+        assert_eq!(model.deliver_raw(&[0; 64], 0), Delivery::Lost);
+        assert_eq!(model.counters().lost, 1);
+        assert_ne!(model.raw_read(0x3e, Width::Bits16) & 1 << 4, 0);
+    }
+
+    #[test]
+    fn memory_outside_the_block_is_out_of_reach() {
+        let model = Model::new();
+        let chip = model.0.borrow();
+        let reach = |bus, length| {
+            catch_unwind(AssertUnwindSafe(|| chip.memory.at(bus, length).is_null())).is_ok()
+        };
+        assert!(reach(MODEL_BUS, BLOCK_SIZE));
+        assert!(!reach(MODEL_BUS, BLOCK_SIZE + 1));
+        assert!(!reach(MODEL_BUS - 1, 1));
+        assert!(!reach(0, 4));
+        assert!(!reach(u64::MAX, 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "bus mastering before the reset")]
+    fn bus_mastering_before_the_reset_is_refused() {
+        Model::left_running_by_firmware().set_bus_master(true);
+    }
+}

@@ -16,10 +16,16 @@ quic = []
 # `net`; enabled transitively when the `audit-export` crate
 # pulls `net` with `features = ["http2"]`.
 http2 = []
-rtl8169 = []
+# Driver for Realtek's RTL8168 gigabit chips, and on a PC a model of the chip.
+rtl8168 = []
 dhcp = []
 static-ip = []
-tegra-net = ["rtl8169", "dhcp", "static-ip"]
+# Interface layer over one device: ARP, ping, IPv6 link-local, DHCP, filter,
+# hand-off of TCP segments.
+netif = ["dhcp"]
+tegra-net = ["rtl8168", "dhcp", "static-ip", "netif"]
 
 [dependencies]
 smallaios-kernel = { path = "../kernel" }
+# The random generator and the hash behind TCP's initial sequence numbers.
+smallaios-security = { path = "../security" }

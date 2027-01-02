@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use crate::ethernet::MacAddress;
-use crate::ipv6::Ipv6Addr;
+use crate::ipv6::{upper_layer_checksum, Ipv6Addr, Ipv6Header};
 use crate::NetError;
 
 // ---------------------------------------------------------------------------
@@ -137,6 +137,11 @@ impl NeighborTable {
         self.entries.iter().find(|e| e.ip == *ip).map(|e| &e.mac)
     }
 
+    /// Look up the whole entry for an IPv6 address, with its timestamp.
+    pub fn entry(&self, ip: &Ipv6Addr) -> Option<&NeighborEntry> {
+        self.entries.iter().find(|e| e.ip == *ip)
+    }
+
     /// Insert or update a neighbor entry.
     ///
     /// If an entry with the same `ip` already exists it is updated in place.
@@ -193,49 +198,14 @@ impl NeighborTable {
 // NDP message construction stubs
 // ---------------------------------------------------------------------------
 
-/// Compute the ICMPv6 checksum per RFC 2460 / RFC 4443.
-///
-/// The pseudo-header includes source/destination IPv6 addresses, the ICMPv6
-/// payload length, and next-header value 58 (ICMPv6).
+/// Compute the ICMPv6 checksum (RFC 4443 section 2.3), pseudo-header included.
 fn icmpv6_checksum(src_ip: &Ipv6Addr, dst_ip: &Ipv6Addr, icmpv6_payload: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-
-    // Pseudo-header: source address (16 bytes as 8 u16 words)
-    let src = src_ip.as_bytes();
-    for i in (0..16).step_by(2) {
-        sum += u16::from_be_bytes([src[i], src[i + 1]]) as u32;
-    }
-
-    // Pseudo-header: destination address
-    let dst = dst_ip.as_bytes();
-    for i in (0..16).step_by(2) {
-        sum += u16::from_be_bytes([dst[i], dst[i + 1]]) as u32;
-    }
-
-    // Pseudo-header: upper-layer packet length (u32 BE)
-    let len = icmpv6_payload.len() as u32;
-    sum += len >> 16;
-    sum += len & 0xFFFF;
-
-    // Pseudo-header: next header = 58 (ICMPv6)
-    sum += 58u32;
-
-    // ICMPv6 payload
-    let mut i = 0;
-    while i + 1 < icmpv6_payload.len() {
-        sum += u16::from_be_bytes([icmpv6_payload[i], icmpv6_payload[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < icmpv6_payload.len() {
-        sum += (icmpv6_payload[i] as u32) << 8;
-    }
-
-    // Fold carries
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    !(sum as u16)
+    upper_layer_checksum(
+        src_ip,
+        dst_ip,
+        Ipv6Header::NEXT_HEADER_ICMPV6,
+        icmpv6_payload,
+    )
 }
 
 /// Build a Neighbor Solicitation message (ICMPv6 type 135).
@@ -247,6 +217,10 @@ fn icmpv6_checksum(src_ip: &Ipv6Addr, dst_ip: &Ipv6Addr, icmpv6_payload: &[u8]) 
 /// Target Address(16)
 /// [Option: Source Link-Layer Address (type=1, len=1, mac=6)]
 /// ```
+///
+/// The option is left out when `src_ip` is the unspecified address, as in a
+/// duplicate address check: RFC 4861 section 4.3 forbids it there, and
+/// receivers drop such a message.
 ///
 /// Returns the raw ICMPv6 message bytes with a valid checksum.
 pub fn create_neighbor_solicitation(
@@ -270,9 +244,11 @@ pub fn create_neighbor_solicitation(
     msg.extend_from_slice(target_ip.as_bytes());
     // Option: Source Link-Layer Address
     // Type = 1, Length = 1 (in units of 8 octets), followed by 6-byte MAC
-    msg.push(1); // option type
-    msg.push(1); // option length (8 bytes total)
-    msg.extend_from_slice(src_mac.as_bytes());
+    if !src_ip.is_unspecified() {
+        msg.push(1); // option type
+        msg.push(1); // option length (8 bytes total)
+        msg.extend_from_slice(src_mac.as_bytes());
+    }
 
     // Compute ICMPv6 checksum
     let cksum = icmpv6_checksum(src_ip, &Ipv6Addr::solicited_node_multicast(target_ip), &msg);
@@ -291,6 +267,9 @@ pub fn create_neighbor_solicitation(
 /// Target Address(16)
 /// [Option: Target Link-Layer Address (type=2, len=1, mac=6)]
 /// ```
+///
+/// `src_ip` is both the sender and the address advertised (the message's target
+/// field); `target_ip` is where the packet is going, which the checksum covers.
 ///
 /// Flags set:
 /// - `solicited`: sets the S (Solicited) and O (Override) flags
@@ -334,6 +313,79 @@ pub fn create_neighbor_advertisement(
     msg[3] = cksum as u8;
 
     Ok(msg)
+}
+
+// ---------------------------------------------------------------------------
+// Neighbor Solicitation / Advertisement parsing
+// ---------------------------------------------------------------------------
+
+/// A received Neighbor Solicitation or Advertisement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeighborMessage {
+    /// The address asked for (solicitation) or advertised (advertisement).
+    pub target: Ipv6Addr,
+    /// Link-layer address option of the kind that belongs to the message:
+    /// source for a solicitation, target for an advertisement.
+    pub link_layer: Option<MacAddress>,
+    /// The S flag of an advertisement; always `false` for a solicitation.
+    pub solicited: bool,
+}
+
+/// Parse a Neighbor Solicitation, starting at the ICMPv6 type byte.
+///
+/// Checks the message itself (RFC 4861 section 7.1.1): type, code, length,
+/// target, options. Hop limit, checksum and the addresses of the IPv6 header
+/// are not visible here; the caller checks them.
+pub fn parse_neighbor_solicitation(data: &[u8]) -> Result<NeighborMessage, NetError> {
+    parse_neighbor_message(data, NdpType::NeighborSolicitation, 1)
+}
+
+/// Parse a Neighbor Advertisement, starting at the ICMPv6 type byte. Same
+/// division of checks as [`parse_neighbor_solicitation`] (section 7.1.2).
+pub fn parse_neighbor_advertisement(data: &[u8]) -> Result<NeighborMessage, NetError> {
+    parse_neighbor_message(data, NdpType::NeighborAdvertisement, 2)
+}
+
+fn parse_neighbor_message(
+    data: &[u8],
+    kind: NdpType,
+    option_type: u8,
+) -> Result<NeighborMessage, NetError> {
+    const FIXED_LEN: usize = 24;
+    if data.len() < FIXED_LEN {
+        return Err(NetError::PacketTooShort);
+    }
+    if data[0] != kind as u8 || data[1] != 0 {
+        return Err(NetError::InvalidHeader);
+    }
+    let mut target = [0u8; 16];
+    target.copy_from_slice(&data[8..FIXED_LEN]);
+    let target = Ipv6Addr::from_bytes(target);
+    if target.is_multicast() {
+        return Err(NetError::InvalidAddress);
+    }
+
+    let mut link_layer = None;
+    let mut rest = &data[FIXED_LEN..];
+    while !rest.is_empty() {
+        let len = rest.get(1).map_or(0, |units| usize::from(*units) * 8);
+        if len == 0 {
+            return Err(NetError::InvalidHeader);
+        }
+        if len > rest.len() {
+            return Err(NetError::PacketTooShort);
+        }
+        if rest[0] == option_type && link_layer.is_none() {
+            link_layer = parse_link_layer_address(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+
+    Ok(NeighborMessage {
+        target,
+        link_layer,
+        solicited: kind == NdpType::NeighborAdvertisement && data[4] & 0x40 != 0,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,5 +1108,59 @@ mod tests {
         let cksum = u16::from_be_bytes([msg[2], msg[3]]);
         // Checksum should be non-zero for non-trivial data
         assert_ne!(cksum, 0);
+    }
+
+    // -- Neighbor Solicitation / Advertisement parsing --
+
+    #[test]
+    fn test_duplicate_check_solicitation_has_no_source_option() {
+        let msg = create_neighbor_solicitation(&Ipv6Addr::UNSPECIFIED, &ip(2), &mac(0xaa)).unwrap();
+        assert_eq!(msg.len(), 24);
+        let group = Ipv6Addr::solicited_node_multicast(&ip(2));
+        assert_eq!(icmpv6_checksum(&Ipv6Addr::UNSPECIFIED, &group, &msg), 0);
+        assert_eq!(parse_neighbor_solicitation(&msg).unwrap().link_layer, None);
+    }
+
+    #[test]
+    fn test_parse_neighbor_messages() {
+        let ns = create_neighbor_solicitation(&ip(1), &ip(2), &mac(0xaa)).unwrap();
+        let parsed = parse_neighbor_solicitation(&ns).unwrap();
+        assert_eq!(parsed.target, ip(2));
+        assert_eq!(parsed.link_layer, Some(mac(0xaa)));
+        assert!(!parsed.solicited);
+
+        let na = create_neighbor_advertisement(&ip(2), &ip(1), &mac(0xbb), true).unwrap();
+        let parsed = parse_neighbor_advertisement(&na).unwrap();
+        assert_eq!(parsed.target, ip(2));
+        assert_eq!(parsed.link_layer, Some(mac(0xbb)));
+        assert!(parsed.solicited);
+
+        assert!(parse_neighbor_advertisement(&ns).is_err());
+        assert!(parse_neighbor_solicitation(&na).is_err());
+    }
+
+    #[test]
+    fn test_parse_neighbor_message_rejects_bad_input() {
+        let good = create_neighbor_solicitation(&ip(1), &ip(2), &mac(0xaa)).unwrap();
+        for len in 0..good.len() {
+            // 24 bytes is a whole message without options
+            assert_eq!(
+                parse_neighbor_solicitation(&good[..len]).is_ok(),
+                len == 24,
+                "length {len}"
+            );
+        }
+        let mut code = good.clone();
+        code[1] = 1;
+        assert!(parse_neighbor_solicitation(&code).is_err());
+        let mut zero_option = good.clone();
+        zero_option[25] = 0;
+        assert!(parse_neighbor_solicitation(&zero_option).is_err());
+        let mut long_option = good.clone();
+        long_option[25] = 2;
+        assert!(parse_neighbor_solicitation(&long_option).is_err());
+        let mut multicast = good;
+        multicast[8] = 0xff;
+        assert!(parse_neighbor_solicitation(&multicast).is_err());
     }
 }

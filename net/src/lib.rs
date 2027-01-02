@@ -7,13 +7,16 @@
 //! - Ethernet frame handling
 //! - IPv4 with ARP, static routing
 //! - IPv6 with NDP, SLAAC, static routing
-//! - TCP with CUBIC congestion control, SACK, window scaling
+//! - TCP that carries data: in-order delivery, resending, a listener with fixed
+//!   slots; no congestion control, SACK or window scaling (see [`tcp`])
+//! - A small HTTP/1.1 server on that TCP (see [`http1`])
 //! - UDP for DNS/NTP
 //! - ICMPv4/ICMPv6 (echo, neighbor discovery)
 //! - Built-in packet filter / firewall
 //! - QUIC and HTTP/3 framing (library only; without cryptography, so it
 //!   refuses to connect; see the `quic` module)
-//! - Network device drivers: virtio-net, Broadcom GENET (RPi), Intel I210
+//! - An interface layer that joins one device to all this (feature `netif`)
+//! - Network device drivers: virtio-net, Realtek RTL8168 (feature `rtl8168`)
 
 #![no_std]
 
@@ -22,6 +25,7 @@ extern crate alloc;
 pub mod arp;
 pub mod ethernet;
 pub mod firewall;
+pub mod http1;
 pub mod icmp;
 pub mod ipv4;
 pub mod ipv6;
@@ -36,14 +40,17 @@ pub mod quic;
 #[cfg(feature = "http2")]
 pub mod http2;
 
-#[cfg(feature = "rtl8169")]
-pub mod rtl8169;
+#[cfg(feature = "rtl8168")]
+pub mod rtl8168;
 
 #[cfg(feature = "dhcp")]
 pub mod dhcp;
 
 #[cfg(feature = "static-ip")]
 pub mod static_ip;
+
+#[cfg(feature = "netif")]
+pub mod netif;
 
 use core::fmt;
 
@@ -55,15 +62,33 @@ pub enum LinkSpeed {
     Mbps1000,
 }
 
+/// Longest frame a [`NetworkDevice`] hands out, without its check bytes:
+/// 1500 bytes of content, the header, and one VLAN tag. A receive buffer of
+/// this size is never too small.
+pub const MAX_DEVICE_FRAME: usize = 1518;
+
 /// Trait for network device drivers.
 ///
-/// Implementations provide raw Ethernet frame send/receive.
+/// Implementations provide raw Ethernet frame send/receive. None of the
+/// methods waits.
 pub trait NetworkDevice {
+    /// The driver's own housekeeping: take back sent frames, look at the link.
+    /// Called once per round, before the other methods. What goes wrong here
+    /// shows as a link that is down.
+    fn upkeep(&mut self) {}
+
     /// Send an Ethernet frame.
+    ///
+    /// [`NetError::RingFull`] means "not now": the same frame may be offered
+    /// again in the next round. After any other error it is lost.
     fn send(&mut self, frame: &[u8]) -> Result<(), NetError>;
 
     /// Receive an Ethernet frame into the provided buffer.
     /// Returns the number of bytes received.
+    ///
+    /// [`NetError::NoData`] means that no frame is waiting. A device that
+    /// stops earlier, because it hands out only so many per round, returns
+    /// [`NetError::DeviceNotReady`]: the caller may rely on the difference.
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, NetError>;
 
     /// Get the device MAC address.

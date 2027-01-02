@@ -19,6 +19,7 @@ compile_error!("Platform features are mutually exclusive — pick exactly one of
     feature = "contained",
     any(
         feature = "thermal-probe",
+        feature = "pcie-probe",
         feature = "cooling-test",
         feature = "fan-board-test",
         feature = "fan-silent-test",
