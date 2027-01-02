@@ -122,7 +122,7 @@ const SETS_GPU: bool = IMAGE.holds(Stage::T4) || IMAGE.holds(Stage::T5);
 // only when its gate is open (task 10.4 for T2). One that is named only in
 // `Image::BOARD`, or only here, does not build.
 #[cfg(not(feature = "rates-test"))]
-const _: () = assert!(IMAGE.offers_exactly(&[Stage::T0, Stage::T1]));
+const _: () = assert!(IMAGE.offers_exactly(&[Stage::T0, Stage::T1, Stage::T2]));
 
 /// An SError is masked in this kernel and cannot be taken, so one that an
 /// access raised only stays pending at the CPU. Where the board's firmware

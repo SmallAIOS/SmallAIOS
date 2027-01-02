@@ -12,7 +12,7 @@
 //!   message, one id, one value, and none of the three is a parameter;
 //! - the memory's floor and its taking back, for the one client, unit and
 //!   figure of [`Floor::CHOSEN`], which task 8.6 of that change set from a
-//!   public source. No kernel for the board holds a stage that sends either;
+//!   public source. A kernel for the board sends both in stage T2, and only there;
 //! - the GPU's core clock at 306 MHz, and at 408 or 612 MHz only while the
 //!   caller states that the GPU shows two units.
 //!

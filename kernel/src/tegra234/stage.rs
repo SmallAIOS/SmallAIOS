@@ -305,8 +305,8 @@ pub struct Image<'a> {
 }
 
 impl Image<'_> {
-    /// What this change has built so far: the two stages that read. No list
-    /// holds a rate, so no line can make this image ask for one.
+    /// The two stages that read. No list holds a rate, so no line can make
+    /// this image ask for one.
     pub const READS: Image<'static> = Image {
         stages: &[(Stage::T0, &[]), (Stage::T1, &[])],
     };
@@ -315,7 +315,13 @@ impl Image<'_> {
     /// gate is open, and only together with the list of names in
     /// `arch/aarch64/src/rates.rs` that [`Image::offers_exactly`] is checked
     /// against when a board kernel is built.
-    pub const BOARD: Image<'static> = Image::READS;
+    ///
+    /// T2, the memory's floor, is in it since 2027-01-01, for a candidate of
+    /// visit V3 (owner decision 24 of `orin-llm-speed-v1`). The visit itself
+    /// needs the second review and the owner's go (tasks 10.3 and 10.4).
+    pub const BOARD: Image<'static> = Image {
+        stages: &[(Stage::T0, &[]), (Stage::T1, &[]), (Stage::T2, &[])],
+    };
 
     /// Whether the image holds these stages and no other, in this order, and
     /// no stage has a list of rates.
@@ -2387,7 +2393,7 @@ mod tests {
     /// through the check beside it.
     #[test]
     fn the_board_image_offers_exactly_these_stages() {
-        const WANTED: &[Stage] = &[Stage::T0, Stage::T1];
+        const WANTED: &[Stage] = &[Stage::T0, Stage::T1, Stage::T2];
         assert!(Image::BOARD.offers_exactly(WANTED));
         for stage in Stage::ALL {
             assert_eq!(Image::BOARD.holds(stage), WANTED.contains(&stage));

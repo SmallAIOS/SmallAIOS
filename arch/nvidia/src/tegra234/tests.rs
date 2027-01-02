@@ -962,13 +962,16 @@ fn the_reading_stage_also_reads_the_units_in_force_and_changes_nothing_else() {
 
 /// This crate's tests link the kernel as a kernel for the board is built:
 /// not as its own tests are, and without QEMU's stand-in. Such a kernel knows
-/// the one memory floor, and its image offers no stage that sends it.
+/// the one memory floor, and its image offers one stage that changes a rate:
+/// T2, which sends that floor.
 #[cfg(feature = "orin-rates")]
 #[test]
-fn a_kernel_for_the_board_knows_one_floor_and_offers_no_stage_with_it() {
+fn a_kernel_for_the_board_knows_one_floor_and_offers_only_t2_with_it() {
     use smallaios_kernel::tegra234::raise::Floor;
-    use smallaios_kernel::tegra234::stage::Image;
+    use smallaios_kernel::tegra234::stage::{Image, Stage};
     assert!(Floor::chosen().is_some());
-    let mut stages = Image::BOARD.stages.iter();
-    assert!(!stages.any(|(stage, _)| stage.changes_a_rate()));
+    for (stage, rates) in Image::BOARD.stages {
+        assert_eq!(stage.changes_a_rate(), *stage == Stage::T2);
+        assert!(rates.is_empty());
+    }
 }

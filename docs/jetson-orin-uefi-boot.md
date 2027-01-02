@@ -2475,8 +2475,9 @@ stages in one file mean that neither runs.
 | `t0` | Asks the power controller for rates, tables, limits, alarms and the cut-off temperature, reads the working core's rate number and its two counters, and reads the two pin registers of the power sensor's bus. With step 2 or more in `step.txt` the GPU's step 2 also reads the two masks of units that are switched off. It changes nothing | always |
 | `t1` | Reads the module's power sensor (INA3221 at address 0x40 behind the I2C controller at 0x0c240000) from then on, at least four times a second, and prints `VDD_IN` once a second and beside each answer. To reach it, it asks for clock 49 to be switched on and resets the bus controller as Linux's driver does. It writes no register of the sensor and no pin register, and it ends by itself if the pins are not set for the bus, if the clock would give a bus faster than 360 kHz, or if the sensor does not answer | since the repository records that `t0` passed on the board (`RECORDED` in `arch/aarch64/src/rates.rs`). A kernel built before that refuses it |
 
-No other line is taken by this kernel: it holds no stage that changes a rate,
-and no rate is on any of its lists. Every line that the kernel prints for a
+One more line is in this kernel, `t2`, which changes a rate. **It is a candidate
+and not released: do not use it on the board before its visit V3 is released**
+(next section). No other line is taken, and no rate is on any of its lists. Every line that the kernel prints for a
 stage begins with `[rate]`, and each access that could stop the chip is
 announced first on a line that begins with `>> [rate]`.
 
@@ -2516,15 +2517,17 @@ What to know when reading serial in these two stages:
 - At "STOP" the board switches itself off if a GPU step is running that has
   changed the GPU. If it has not done so, cut the power.
 
-### The stages that change a rate: built, but in no kernel for the board
+### The stages that change a rate: `t2` as a candidate, the others in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
 (`scripts/test-orin-rates.sh`, 165 boots, and for `t2` with the GPU's own
-launches `STAGES=1 scripts/test-orin-gpu.sh`, 16 of its 27). **No kernel for the board
-takes them yet**: a board kernel answers each of them with "this image does
-not hold that stage", and asks for nothing; the code that changes a rate is
-not in its image at all. What is missing before they may
-be offered is listed after the table.
+launches `STAGES=1 scripts/test-orin-gpu.sh`, 16 of its 27). **Of these a kernel for
+the board takes `t2` only**, since 2027-01-01. It answers the others with "this
+image does not hold that stage", and asks for nothing; the code that writes the
+CPU's rate, sends the strap or raises the GPU's clock is not in its image, and
+the build fails if a stage gets in that is not named in the check
+(`arch/aarch64/src/rates.rs`). What is missing before each may be used is
+listed after the table.
 
 | Line | What the test image does |
 |---|---|
@@ -2576,7 +2579,7 @@ Rules that hold for each of these lines:
   performance: four units, the rates of Linux's 25W mode) are refused: they
   wait for a reading of Linux in that mode on this board.
 
-What is missing before a board kernel may hold these lines:
+What is missing before these lines may be used on the board:
 
 - For `t2` the gate of its visit: the second reading of the code and the visit
   sheet by an independent reviewer, and the owner's go for the visit (tasks 10.3

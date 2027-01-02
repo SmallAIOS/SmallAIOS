@@ -9,8 +9,8 @@
 # floor), T3 (the CPU's rate number), T4 (the one strap for two of the GPU's
 # units, then its core clock in steps) and T5 (all three). The requests that
 # reach the power controller are compared word for word, and one thing goes
-# wrong per boot. The stages T2 to T5 exist in this test image only: no
-# kernel for the board holds them yet.
+# wrong per boot. The stages T3 to T5 exist in this test image only. A kernel
+# for the board holds T2 and none of those.
 #
 # Usage: test-orin-rates.sh <smallaios-uefi-virt-test.efi> [log directory] [the same with a language model]
 #        test-orin-rates.sh --self-test
@@ -293,7 +293,7 @@ run comment-only    '# t0\n\n' none   rate-trace "$beat"
 run no-such-stage   'full\n'   none   rate-trace "$beat"
 run board-t0        't0\n'     none   $board "$t0_done"
 run board-t1        't1\n'     none   $board "$t1_looks"
-run board-t2        't2\n'     none   $board,rate-recorded-all "$beat"
+run board-t2        't2\n'     none   $board "$verdict"
 run board-t3        't3\n'     none   $board,rate-recorded-all "$beat"
 run board-t4        't4\n'     none   $board,rate-recorded-all "$beat"
 run board-t4-408    't4 408\n' none   $board,rate-recorded-all "$beat"
@@ -631,7 +631,7 @@ expect t0-gpu "$t0_done" 'units in force, TPCs of GPC 0 off: mask 0x0, so 0 off'
 waits='the full-performance stages wait for a reading of Linux in its 25W mode on this board, which is not recorded'
 unlisted='the rate is not on the stage.s list'
 unrecorded='the stage before it is not recorded as passed on the board'
-# What a kernel for the board says of every stage that changes a rate, even if
+# What a kernel for the board says of T3 to T5, even if
 # the repository recorded all of them.
 not_held='this image does not hold that stage: no stage runs, and nothing is asked for'
 for case in two-stages:'two stages are named, so neither is run' \
@@ -650,7 +650,6 @@ for case in two-stages:'two stages are named, so neither is run' \
             line-f2-918:"stage f2: $waits" \
             line-f4:'1173 MHz is never asked for' \
             line-f5:"stage f5: $waits" \
-            board-t2:"stage t2: $not_held" \
             board-t3:"stage t3: $not_held" \
             board-t4:"stage t4: $not_held" \
             board-t4-408:"stage t4: $not_held" \
@@ -829,6 +828,13 @@ requests t2-good "$first
 $hold
 $release"
 writes t2-good ''
+# As a kernel for the board judges the file: offered by the repository's own
+# record, with the same requests and no others.
+expect board-t2 "${t2_begins[@]}" "${m_up[@]}" "$m_held" "$m_at" "$m_kept" "$m_free" "$m_back" "$m_given" \
+    "$(passed t2)" "${quiet[@]}" "$no_set" "$no_strap" "$no_write"
+requests board-t2 "$first
+$hold
+$release"
 floor_is_watched t2-good
 floor_is_watched t2-gpu
 # The same with nothing but the repository's own record.

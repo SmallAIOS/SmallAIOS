@@ -33,9 +33,9 @@
 //! failed, that is a wrong result to the stage. In QEMU a boot without step 10
 //! raises at once, with a load that only takes time.
 //!
-//! **No kernel for the board holds these stages yet.** `t2` waits for its gate
-//! (task 10.4: an independent review and the owner's answers). For the others
-//! something is missing as well:
+//! **A kernel for the board holds `t2` and no other of these stages**, and it
+//! is a candidate: the visit needs the second review and the owner's go (tasks
+//! 10.3 and 10.4). For the others something is missing as well:
 //!
 //! - `t3` has only the stand-in's load. On the board it must be the CPU's
 //!   answer, and a wrong token of it must reach the stage;
