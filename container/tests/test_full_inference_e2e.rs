@@ -15,11 +15,12 @@
 //! graph executor, operator dispatch, model manager, HTTP server,
 //! JSON parser, or the inference handler.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
 /// Real ONNX Relu model bytes — copied verbatim from
 /// `onnx-rt/tests/test_real_model.rs::RELU_MODEL`.
@@ -77,25 +78,50 @@ fn start_container(model_dir: &Path, port: u16) -> Child {
         .expect("failed to start smallaios-container")
 }
 
-/// Poll `/healthz` until it returns 200 OK or the timeout expires.
-fn wait_for_healthz(addr: &str, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if let Ok(mut stream) = TcpStream::connect(addr) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-            let req = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-            if stream.write_all(req.as_bytes()).is_ok() {
-                let _ = stream.shutdown(std::net::Shutdown::Write);
-                let mut buf = String::new();
-                if stream.read_to_string(&mut buf).is_ok() && buf.contains("200 OK") {
-                    return true;
+/// Start the container on a free port and wait until it says that it
+/// listens there. Returns the guard that stops it and its address.
+///
+/// An answer on the port would be no proof: the tests run side by side,
+/// and `pick_free_port` can give two of them the same port. The server
+/// that comes second ends with "failed to bind", and its test would then
+/// talk to the other test's server until that one is stopped. So the next
+/// port is tried instead.
+fn start_ready_container(model_dir: &Path) -> (ChildGuard, String) {
+    for _ in 0..10 {
+        let port = pick_free_port();
+        let mut guard = ChildGuard(start_container(model_dir, port));
+        let ready = wait_for_ready_line(&mut guard.0, Duration::from_secs(30));
+        if ready == Ok(()) {
+            return (guard, format!("127.0.0.1:{port}"));
+        }
+        let _ = guard.0.kill();
+        let mut stderr = String::new();
+        let _ = guard.0.stderr.take().unwrap().read_to_string(&mut stderr);
+        assert!(
+            ready == Err(RecvTimeoutError::Disconnected) && stderr.contains("failed to bind"),
+            "container did not start ({ready:?})\nstderr:\n{stderr}"
+        );
+    }
+    panic!("ten ports in a row were taken by other programs");
+}
+
+/// Wait for the line that the server prints once the port is its own.
+/// `Disconnected` means that it ended before that.
+fn wait_for_ready_line(child: &mut Child, timeout: Duration) -> Result<(), RecvTimeoutError> {
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (ready, wait) = channel();
+    std::thread::spawn(move || {
+        let mut ready = Some(ready);
+        // Reads to the end, so that the server can always print.
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.starts_with("Ready. Listening on ") {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
+    });
+    wait.recv_timeout(timeout)
 }
 
 /// Send a raw HTTP request string and return the full response.
@@ -241,17 +267,11 @@ fn test_full_inference_pipeline_relu() {
     std::fs::write(&model_path, RELU_MODEL).expect("write model failed");
 
     // 2. Start container
-    let port = pick_free_port();
-    let child = start_container(tmp.path(), port);
-    let _guard = ChildGuard(child);
+    let (_guard, addr) = start_ready_container(tmp.path());
 
-    let addr = format!("127.0.0.1:{}", port);
-
-    // 3. Wait for server to become healthy
-    assert!(
-        wait_for_healthz(&addr, Duration::from_secs(30)),
-        "container did not become healthy within 30s"
-    );
+    // 3. The server answers its health probe
+    let health = http_get(&addr, "/healthz");
+    assert!(health.contains("200 OK"), "healthz: {health}");
 
     // 4. Verify model is listed
     let models_response = http_get(&addr, "/v1/models");
@@ -316,14 +336,7 @@ fn test_inference_unknown_model_returns_404() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("relu.onnx"), RELU_MODEL).unwrap();
 
-    let port = pick_free_port();
-    let child = start_container(tmp.path(), port);
-    let _guard = ChildGuard(child);
-    let addr = format!("127.0.0.1:{}", port);
-    assert!(
-        wait_for_healthz(&addr, Duration::from_secs(30)),
-        "container did not become healthy"
-    );
+    let (_guard, addr) = start_ready_container(tmp.path());
 
     let body = build_inference_request("nonexistent", "x", &[3, 4, 5], &[0.0; 60]);
     let response = http_post(&addr, "/v1/inference", &body);
@@ -335,14 +348,7 @@ fn test_inference_malformed_json_returns_400() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("relu.onnx"), RELU_MODEL).unwrap();
 
-    let port = pick_free_port();
-    let child = start_container(tmp.path(), port);
-    let _guard = ChildGuard(child);
-    let addr = format!("127.0.0.1:{}", port);
-    assert!(
-        wait_for_healthz(&addr, Duration::from_secs(30)),
-        "container did not become healthy"
-    );
+    let (_guard, addr) = start_ready_container(tmp.path());
 
     let response = http_post(&addr, "/v1/inference", "not json {{{");
     assert!(response.contains("400"), "expected 400, got: {}", response);
@@ -353,14 +359,7 @@ fn test_inference_invalid_input_shape_returns_400() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("relu.onnx"), RELU_MODEL).unwrap();
 
-    let port = pick_free_port();
-    let child = start_container(tmp.path(), port);
-    let _guard = ChildGuard(child);
-    let addr = format!("127.0.0.1:{}", port);
-    assert!(
-        wait_for_healthz(&addr, Duration::from_secs(30)),
-        "container did not become healthy"
-    );
+    let (_guard, addr) = start_ready_container(tmp.path());
 
     // Shape [2, 2] = 4 elements but we send 10 — should be rejected as 400.
     let body = build_inference_request("relu", "x", &[2, 2], &[0.0; 10]);
