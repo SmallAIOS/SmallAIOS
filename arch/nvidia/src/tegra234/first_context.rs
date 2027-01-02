@@ -20,7 +20,7 @@
 //! hangs, is told with the list and the entry.
 
 use alloc::boxed::Box;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use super::access::{answered, FecsMethod, GivenPage, Window, BIND, MIRRORED, SAVE};
 use super::channel::Contents;
@@ -475,13 +475,23 @@ impl<B: Board> Step<'_, '_, B> {
 
     /// Have the GPU do this flush. An error answer means "not yet".
     pub(super) fn flush(&mut self, register: Register) -> Result<(), Failure> {
+        self.flush_counted(register).map(drop)
+    }
+
+    /// The same. Returns how many looks with an answer it took: 1 if it was done
+    /// at the first.
+    pub(super) fn flush_counted(&mut self, register: Register) -> Result<u32, Failure> {
         self.put(register, regs::FLUSH_GO)?;
-        let done = |value| value & regs::FLUSH_BUSY == 0;
+        let looks = Cell::new(0);
+        let done = |value| {
+            looks.set(looks.get() + 1);
+            value & regs::FLUSH_BUSY == 0
+        };
         let (took, late) = self.until(register, regs::FE_POWER_MS, done)?;
         if late {
             return Err(Failure::Late(register, took, regs::FE_POWER_MS));
         }
-        Ok(())
+        Ok(looks.get())
     }
 
     /// Bring all that the GPU wrote to memory.

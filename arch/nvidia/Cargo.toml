@@ -22,6 +22,9 @@ tegra234 = ["smallaios-kernel/orin-gpu"]
 # read which of the GPU's units are in force. Off by default, so the image
 # that passed step 10 does not hold it.
 orin-rates = ["tegra234", "smallaios-kernel/orin-rates"]
+# Stage S0 of `orin-llm-speed-v1`: step 10 also measures each part of a launch.
+# Off by default; without it no counter is read for that.
+launch-times = ["tegra234"]
 # `tegra-orin` is the container-side (CUDA via NGC L4T) target for the
 # Orin family — Nano Super 8 GB, NX 8 / 16 GB, AGX 32 / 64 GB. It does
 # NOT pull in the X1 bare-metal HAL — the Jetson container path uses

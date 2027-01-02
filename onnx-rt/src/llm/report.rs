@@ -4,6 +4,8 @@
 //! How fast an answer was, from measured times, and how near another one's
 //! logits are.
 
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::fmt;
 
 /// Counts and times of one answer. Times are in ticks of a counter that runs
@@ -119,6 +121,97 @@ impl fmt::Display for Unlike {
     }
 }
 
+/// How long a decoder was at each kind of work, in ticks of the caller's counter:
+/// stage S0 of OpenSpec `orin-llm-speed-v1`. A kind begins where the one before
+/// it ends, so nothing of a pass is left out.
+#[derive(Debug, Clone, Default)]
+pub struct WorkTimes {
+    /// Each kind, with its ticks for the prompt and for the steps after it.
+    kinds: Vec<(String, [u64; 2])>,
+    /// The kind at work and since when. None: between two passes.
+    now: Option<(usize, u64)>,
+    is_step: bool,
+}
+
+impl WorkTimes {
+    /// What comes now belongs to a step, or to the prompt.
+    pub fn belongs_to(&mut self, is_step: bool) {
+        self.is_step = is_step;
+    }
+
+    /// From `now` on it is at this kind of work. None: a pass has ended.
+    pub fn at(&mut self, kind: Option<&str>, now: u64) {
+        self.ends(now);
+        self.now = kind.map(|kind| {
+            let known = self.kinds.iter().position(|(name, _)| name == kind);
+            let place = known.unwrap_or_else(|| {
+                self.kinds.push((kind.to_string(), [0; 2]));
+                self.kinds.len() - 1
+            });
+            (place, now)
+        });
+    }
+
+    /// As [`Self::at`]. Returns what it was at before, for [`Self::back_to`].
+    pub fn goes_to(&mut self, kind: &str, now: u64) -> Option<usize> {
+        let before = self.now.map(|(place, _)| place);
+        self.at(Some(kind), now);
+        before
+    }
+
+    pub fn back_to(&mut self, before: Option<usize>, now: u64) {
+        self.ends(now);
+        self.now = before.map(|place| (place, now));
+    }
+
+    fn ends(&mut self, now: u64) {
+        if let Some((place, since)) = self.now {
+            self.kinds[place].1[usize::from(self.is_step)] += now.wrapping_sub(since);
+        }
+    }
+
+    /// Ticks of all kinds together.
+    pub fn sum(&self) -> u64 {
+        self.kinds.iter().flat_map(|(_, ticks)| ticks).sum()
+    }
+
+    /// Whether all kinds together are within 5 % of a time measured around the
+    /// passes.
+    pub fn adds_up(&self, whole: u64) -> bool {
+        u128::from(self.sum().abs_diff(whole)) * 20 <= u128::from(whole)
+    }
+
+    /// Each kind with its milliseconds for the prompt and for the steps, in tenths,
+    /// the longest first.
+    pub fn each(&self, ticks_per_second: u64) -> impl Iterator<Item = WorkTime<'_>> {
+        let mut all: Vec<_> = self.kinds.iter().collect();
+        all.sort_by_key(|(_, [prompt, steps])| core::cmp::Reverse(prompt + steps));
+        let tenths = move |ticks: u64| {
+            let all = u128::from(ticks) * 10_000 / u128::from(ticks_per_second.max(1));
+            u64::try_from(all).unwrap_or(u64::MAX)
+        };
+        all.into_iter().map(move |(name, ticks)| WorkTime {
+            name,
+            tenths: ticks.map(tenths),
+        })
+    }
+}
+
+/// One kind of work: `name 12.3+4.5`, in milliseconds for the prompt and for the steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkTime<'a> {
+    pub name: &'a str,
+    pub tenths: [u64; 2],
+}
+
+impl fmt::Display for WorkTime<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [prompt, steps] = self.tenths;
+        write!(f, "{} {}.{}", self.name, prompt / 10, prompt % 10)?;
+        write!(f, "+{}.{}", steps / 10, steps % 10)
+    }
+}
+
 /// Text of unknown origin in one short line: at most [`Self::MOST`]
 /// characters, and `?` for each that is not printable ASCII.
 pub struct Foreign<'a>(pub &'a str);
@@ -172,6 +265,37 @@ mod tests {
         let most = "x".repeat(Foreign::MOST);
         assert_eq!(show(&most), most);
         assert_eq!(show(&(most.clone() + "y")), most + "...");
+    }
+
+    #[test]
+    fn each_kind_of_work_gets_its_time_and_nothing_is_left_out() {
+        let mut times = WorkTimes::default();
+        // Before the first pass nothing is counted.
+        times.at(None, 5);
+        times.at(Some("bookkeeping"), 100);
+        times.at(Some("Gemm"), 110);
+        let before = times.goes_to("the GPU", 130);
+        times.back_to(before, 1130);
+        times.at(Some("bookkeeping"), 1140);
+        times.at(None, 1150);
+        // Nor is what lies between two passes.
+        times.belongs_to(true);
+        times.at(Some("Gemm"), 9000);
+        times.at(Some("Add"), 9500);
+        times.at(None, 9501);
+        assert_eq!(times.sum(), (1150 - 100) + 501);
+        let told: Vec<_> = times.each(1000).map(|kind| kind.to_string()).collect();
+        assert_eq!(
+            told,
+            [
+                "the GPU 1000.0+0.0",
+                "Gemm 30.0+500.0",
+                "bookkeeping 20.0+0.0",
+                "Add 0.0+1.0"
+            ]
+        );
+        assert!(times.adds_up(1551) && times.adds_up(1478) && times.adds_up(1632));
+        assert!(!times.adds_up(1477) && !times.adds_up(1633) && !times.adds_up(0));
     }
 
     #[test]

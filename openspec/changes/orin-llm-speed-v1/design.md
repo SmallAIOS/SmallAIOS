@@ -218,7 +218,7 @@ S0 lands alone and changes nothing else. Without it S1 and S2 would be judged by
 S0 prints, for the timed answer and for the second pass:
 - for each launch part, the sum of microseconds: preparing, waiting for the mark, each of the three flushes, reading results back, looking beside them, looks after the PMU and error registers;
 - how many flushes were busy at the first look;
-- for each kind of CPU operator, the sum of ticks around it;
+- for each kind of CPU operator, the sum of ticks around it (for the timed answer only: in the second pass the CPU also computes every product to compare it);
 - the mean time of a launch for each of the five shapes;
 - the CPU core's rate, from a loop of dependent additions against the counter;
 - the memory's rate at each answer, on the CPU path as well.

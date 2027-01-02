@@ -331,11 +331,11 @@ fn numbers_are_only_where_they_are_compared() {
         }
     }
     assert_eq!(
-        looked_at, 54,
+        looked_at, 55,
         "access, acr, acr_files, acr_image, acr_walk, answer, answer_run, buffers, channel, channel_run, channel_walk, commands, \
          compute, context, context_lists, context_report, context_walk, copy, copy_ask, copy_report, copy_stop, devices, falcons, \
          finish, firmware, first_context, floorsweep, image, instance, launch, \
-         launch_commands, launch_walk, lines, matrix, matrix_run, mod, netlist, node, \
+         launch_commands, launch_times, launch_walk, lines, matrix, matrix_run, mod, netlist, node, \
          page_tables, page_walk, pmu, pmu_log, pmu_memory, pmu_walk, prepare, probe, \
          programs, region, report, steps, vector, vector_run, weights, window"
     );

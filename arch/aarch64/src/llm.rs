@@ -399,6 +399,8 @@ fn answer() -> Result<(), Failure> {
             true
         },
     )?;
+    #[cfg(all(feature = "launch-times", not(feature = "contained")))]
+    let rates = crate::launch_times::Rates::now();
     let speed = measured.speed;
     #[cfg(all(feature = "orin-gpu", not(feature = "contained")))]
     let logits = measured.logits.take();
@@ -427,6 +429,8 @@ fn answer() -> Result<(), Failure> {
         speed.step_ms(),
         Rate(speed.step_rate())
     );
+    #[cfg(all(feature = "launch-times", not(feature = "contained")))]
+    say!("{}", rates.line("the CPU's"));
     say!(
         "Longest time between two checks: {} ms while loading, {} ms while answering",
         speed.milliseconds(loading),

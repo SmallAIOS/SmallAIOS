@@ -2596,6 +2596,30 @@ What is missing before these lines may be used on the board:
   Until that is built no strap is sent on the board, and so no GPU clock above
   306 MHz is asked for.
 
+### The measuring kernel: where the time of an answer goes
+
+Stage S0 of `orin-llm-speed-v1`. **Not yet run on the board**; tested on the PC
+and in QEMU. `just build-kernel-uefi-times-llm` builds
+`build/smallaios-times-llm.efi`: the kernel of the section above with the feature
+`launch-times`. It reads the same files, sends the GPU the same launches in the
+same order and judges the same results. It reads the counter at more places, asks
+the power controller for the memory's rate once after each answer, and prints more
+lines. The other kernels take and print none of these times. Use it for
+measuring only.
+
+| Line | What it says |
+|---|---|
+| `[llm]  Rates right after the CPU's answer: memory ... Hz, this CPU core ... kHz by a loop of additions` | The same comes after the GPU's answer. The core's rate assumes one dependent addition a cycle. In QEMU it means nothing |
+| `[gpu]  the answer, us beside each launch: prepare ..., flushes ... ... ..., drop the CPU's copies ..., read the results ..., look beside them ..., look for errors .... Together ... of ...` | The mean of each part of a launch outside the kernel. The last number is the time beside a launch as it was measured before, by two readings of its own |
+| `[gpu]  the answer: flushes not done at the first look: ..., ... and ... of ... each. ...` | A flush that is not done at its first look costs a pause before the next one |
+| `[gpu]  the answer, from doorbell to mark in the mean: 256x1024 ... times ... us, ...` | One entry for each shape of matrix |
+| `[llm]  the answer's work, ms for the prompt + for the steps: ...` | Each kind of CPU operator. `products on the GPU` are the launches with all that the CPU does beside them |
+| `[llm]  All of that work together: ... ms of ... ms ...` | Checked against the time of the whole answer |
+
+The three `[gpu]` lines also come for the compared token and for the second pass.
+If a line begins with `NOTE: THE PARTS DO NOT ADD UP` or `NOTE: THE KINDS OF WORK
+DO NOT ADD UP`, more than 5 % is missing, and that split must not be used.
+
 ## What this does NOT do
 
 - No recovery from a hang. See the warning at the top.

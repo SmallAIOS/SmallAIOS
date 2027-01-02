@@ -29,6 +29,7 @@ use super::compute::Step;
 use super::context_report::Reached;
 use super::finish::finish;
 use super::launch::{entry_of, place_of};
+use super::launch_times::Lap;
 use super::launch_walk::CheckedLaunch;
 use super::matrix::{Case, Detail, Shape, Source, Task, COPIES};
 use super::matrix::{EACH, LARGEST, PRODUCTS, SHAPES, VECTORS};
@@ -671,6 +672,7 @@ impl<B: Board> Step<'_, '_, B> {
     ) -> Result<u64, Failure> {
         self.going.check()?;
         self.going.board.may_begin().map_err(Failure::NotAccepted)?;
+        self.lap(Lap::Prepare);
         // Before the doorbell, so that no kernel looks faster than it is.
         let rung = self.going.board.now();
         self.start(submitted, &checked)?;
@@ -681,11 +683,13 @@ impl<B: Board> Step<'_, '_, B> {
             rung,
             round: ROUND_US,
             took: 0,
+            flushed: 0,
         };
         let finished = finish(&mut hands, checked)?;
         let took = hands.took;
         let vector = self.own.vector.as_mut().ok_or(NO_MEMORY)?;
         vector.ended(finished.into_idle());
+        self.lap(Lap::Drop);
         Ok(took)
     }
 

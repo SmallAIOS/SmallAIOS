@@ -81,6 +81,7 @@ pub mod image;
 mod instance;
 pub mod launch;
 mod launch_commands;
+mod launch_times;
 pub mod launch_walk;
 pub mod lines;
 pub mod matrix;

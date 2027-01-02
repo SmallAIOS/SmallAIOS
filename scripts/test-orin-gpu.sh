@@ -21,7 +21,9 @@
 #
 # With STAGES=1 in the environment only 27 boots are made, of steps 1 to 10
 # beside the stages of `\gpu\stage.txt` (OpenSpec orin-llm-speed-v1). Both
-# images must then be built with `rates-test` instead of `cooling-test,orin-gpu`.
+# images must then be built with `rates-test` instead of `cooling-test,orin-gpu`,
+# and the one with `llm` also with `launch-times`: it must tell where the time of
+# the answer goes.
 
 set -uo pipefail
 
@@ -459,6 +461,22 @@ if [ -n "${STAGES:-}" ]; then
     expect stage-answer "$looks" 'power: VDD_IN at most 5.064 V' "^.llm.  GPU answer tokens: $tokens" \
         'power: VDD_IN at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks of which 0 failed' \
         'GPU step 10 of 10 done' "$cut_now" '!two looks in a row failed' "$well"
+    # Stage S0: where the time of the answer goes. The parts must add up.
+    number='[0-9]+\.[0-9]'
+    split() { # <name of the part> <launches>
+        echo "$1, us beside each launch: prepare $number, flushes $number $number $number, drop the CPU's copies $number, read the results $number, look beside them $number, look for errors $number\. Together $number of $number"
+        echo "$1: flushes not done at the first look: [0-9]+, [0-9]+ and [0-9]+ of $2 each\. Between the launches [0-9]+ ms of looks after the PMU and [0-9]+ ms of looks at all memory"
+        echo "$1, from doorbell to mark in the mean: [0-9]+x[0-9]+ [0-9]+ times [0-9]+ us"
+    }
+    mapfile -t one < <(split 'one token, compared' 15)
+    mapfile -t all < <(split 'the answer' 750)
+    mapfile -t again < <(split 'the second pass, compared' 750)
+    rates='memory 204000000 Hz, this CPU core [1-9][0-9]* kHz by a loop of additions'
+    expect stage-answer "Rates right after the CPU's answer: $rates" "${one[@]}" \
+        "Rates right after the GPU's answer: $rates" \
+        "the answer's work, ms for the prompt . for the steps:.* products on the GPU $number.$number" \
+        'All of that work together: [0-9]+ ms of [0-9]+ ms for the prompt and the steps' \
+        "${all[@]}" "${again[@]}" '!DO NOT ADD UP'
     # The sensor dies while the GPU works: said once, given up after ten looks
     # in a row, and the answer is the same.
     expect stage-dies "$looks" 'GPU step 8 of 10 done' \

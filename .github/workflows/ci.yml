@@ -1093,7 +1093,7 @@ jobs:
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates.efi
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi-virt-test \
-            --no-default-features --features rates-test,boot-screen,llm \
+            --no-default-features --features rates-test,boot-screen,llm,launch-times \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
           cp target/aarch64-unknown-uefi/release/smallaios-uefi-virt-test.efi build/rates-llm.efi
         env:
@@ -1180,6 +1180,11 @@ jobs:
           cargo build --release --target aarch64-unknown-uefi \
             -p smallaios-arch-aarch64 --bin smallaios-uefi \
             --no-default-features --features tegra234,boot-screen,orin-rates,llm \
+            --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
+          # And its measuring build, stage S0.
+          cargo build --release --target aarch64-unknown-uefi \
+            -p smallaios-arch-aarch64 --bin smallaios-uefi \
+            --no-default-features --features tegra234,boot-screen,orin-rates,llm,launch-times \
             --config 'profile.release.package.smallaios-onnx-rt.opt-level=3' $BUILD_STD
         env:
           RUSTFLAGS: "-D warnings"

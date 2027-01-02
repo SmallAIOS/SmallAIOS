@@ -134,8 +134,8 @@ min_tests = 1378
 # table and the rules for raising a rate (orin-llm-speed-v1). Off by default.
 name = "orin-rates"
 crates = ["smallaios-kernel", "smallaios-arch-nvidia"]
-features = ["smallaios-arch-nvidia/orin-rates"]
-min_tests = 1465
+features = ["smallaios-arch-nvidia/orin-rates", "smallaios-arch-nvidia/launch-times"]
+min_tests = 1490
 
 [[group]]
 # Metal-backed modules are cfg(target_os = "macos"); the tests only exist

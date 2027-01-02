@@ -62,7 +62,7 @@ use super::granite::{
     present_value_name, FINAL_NORM, INPUT_IDS, LOGITS,
 };
 use super::panels::{PanelError, PanelLayout};
-use super::products::MatrixProduct;
+use super::products::{MatrixProduct, BOOKKEEPING, LOOKS};
 use super::{
     BuiltGraph, GraniteConfig, LoaderError, ModelArchitecture, Safetensors, ShardedSafetensors,
     TensorView, WeightSource,
@@ -384,6 +384,7 @@ impl CpuDecoderSession {
         head: Head,
     ) -> Result<Vec<f32>, DecoderError> {
         self.check_tokens(self.position, tokens)?;
+        products.at_work(Some(BOOKKEEPING));
         let (logits, next_cache) = self.walk(products, tokens, head)?;
         let rows = match head {
             Head::All => tokens.len(),
@@ -400,11 +401,13 @@ impl CpuDecoderSession {
         }
         self.cache = next_cache;
         self.position += tokens.len();
-        Ok(logits
+        let logits = logits
             .raw_data
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect())
+            .collect();
+        products.at_work(None);
+        Ok(logits)
     }
 
     /// Run the graph on `tokens` against the current cache, returning
@@ -447,8 +450,10 @@ impl CpuDecoderSession {
         values.insert(INPUT_IDS.to_string(), ids);
 
         for (step, &index) in graph.topological_order.iter().enumerate() {
+            products.at_work(Some(LOOKS));
             work.boundary().map_err(DecoderError::Stopped)?;
             products.between()?;
+            products.at_work(Some(BOOKKEEPING));
             let node = &graph.nodes[index.index()];
             let failed =
                 |e: String| DecoderError::Backend(format!("{} ({}): {e}", node.name, node.op_type));
@@ -476,6 +481,7 @@ impl CpuDecoderSession {
                 let last = last_position(hidden).map_err(failed)?;
                 values.insert(name.clone(), last);
             }
+            products.at_work(Some(&node.op_type));
             let outputs = self
                 .run_node(products, node, &values)
                 .map_err(|error| match error {
@@ -483,6 +489,7 @@ impl CpuDecoderSession {
                     // From the work gate, which `products` may ask as well.
                     other => other,
                 })?;
+            products.at_work(Some(BOOKKEEPING));
             for name in &node.inputs {
                 let name = name.as_str();
                 if last_use.get(name) == Some(&step)
@@ -1747,6 +1754,41 @@ mod tests {
                 _ => assert!(asked == 20 && done < 15),
             }
         }
+    }
+
+    /// Somebody who measures hears of every operator, in the graph's order, and
+    /// of what lies around them, and of the end of each pass.
+    #[test]
+    fn every_operator_says_that_it_begins() {
+        struct Listening<'a>(CpuProducts, &'a mut Vec<Option<String>>);
+        impl MatrixProduct for Listening<'_> {
+            fn multiply(
+                &mut self,
+                name: &str,
+                weight: &TensorView<'_>,
+                input: &[f32],
+                output: &mut [f32],
+            ) -> Result<(), DecoderError> {
+                self.0.multiply(name, weight, input, output)
+            }
+            fn at_work(&mut self, kind: Option<&str>) {
+                self.1.push(kind.map(str::to_string));
+            }
+        }
+        let mut s = session();
+        let mut heard = Vec::new();
+        let cpu = s.cpu();
+        let logits = s.through(&mut Listening(cpu, &mut heard)).prefill(&[3, 4]);
+        assert_eq!(logits, session().prefill(&[3, 4]));
+        let some = |kind: &str| Some(kind.to_string());
+        let mut wanted = vec![some(BOOKKEEPING)];
+        let graph = &s.graph.graph;
+        for &index in &graph.topological_order {
+            let operator = graph.nodes[index.index()].op_type.as_str();
+            wanted.extend([LOOKS, BOOKKEEPING, operator, BOOKKEEPING].map(some));
+        }
+        wanted.push(None);
+        assert_eq!(heard, wanted);
     }
 
     #[test]

@@ -96,6 +96,13 @@ pub mod interrupts;
 /// Boot-time checks of the exception entry code. Test builds only.
 #[cfg(all(feature = "irq-selftest", any(target_os = "none", target_os = "uefi")))]
 pub mod irq_selftest;
+/// Where the time of an answer goes.
+#[cfg(all(
+    feature = "launch-times",
+    not(feature = "contained"),
+    target_os = "uefi"
+))]
+mod launch_times;
 /// An answer from that model.
 #[cfg(all(feature = "llm", target_os = "uefi"))]
 pub mod llm;

@@ -42,6 +42,8 @@ use core::fmt::{self, Write};
 use smallaios_arch_nvidia::tegra234::answer::{Count, Ended, Gpu, Model, Part, Product, Said};
 use smallaios_kernel::sched::timer::read_cntfrq;
 use smallaios_kernel::screen::talk::Voice;
+#[cfg(feature = "launch-times")]
+use smallaios_onnx_rt::llm::report::WorkTimes;
 use smallaios_onnx_rt::llm::report::{farthest, unlike, Rate, Speed, USUAL_DISTANCE};
 use smallaios_onnx_rt::llm::{DecoderError, DecoderStep, FinishReason, GenerationLoop};
 use smallaios_onnx_rt::model_loader::panels::{Launch, Launcher, PanelLayout, PanelProducts};
@@ -50,8 +52,15 @@ use smallaios_onnx_rt::model_loader::TensorView;
 
 use crate::gpu::say;
 use crate::interrupts::vcounter;
+#[cfg(feature = "launch-times")]
+use crate::launch_times::{self, Phases, Rates};
 use crate::llm::{self, say_llm, Kept, Measured};
 use crate::uart;
+
+/// The kind of work that is the GPU's: all launches of a product, with what the CPU
+/// does for them.
+#[cfg(feature = "launch-times")]
+const PRODUCTS: &str = "products on the GPU";
 
 /// What Granite 4.0 350M answers to the usual question, without the token that
 /// ends it: `onnx-rt/tests/fixtures/granite-4.0-350m/reference.json`, and what
@@ -186,6 +195,9 @@ impl Launcher for OnTheGpu<'_, '_> {
 struct Named<'a, P> {
     products: P,
     name: &'a mut String,
+    /// Stage S0: how long the decoder is at each kind of work.
+    #[cfg(feature = "launch-times")]
+    times: &'a RefCell<WorkTimes>,
 }
 
 impl<P: MatrixProduct> MatrixProduct for Named<'_, P> {
@@ -200,11 +212,22 @@ impl<P: MatrixProduct> MatrixProduct for Named<'_, P> {
         self.name.push_str(name);
         #[cfg(feature = "cooling-test")]
         crate::gpu_test_launch::cpu_fails()?;
-        self.products.multiply(name, weight, input, output)
+        // Apart from what the operator does around it.
+        #[cfg(feature = "launch-times")]
+        let before = self.times.borrow_mut().goes_to(PRODUCTS, vcounter());
+        self.products.multiply(name, weight, input, output)?;
+        #[cfg(feature = "launch-times")]
+        self.times.borrow_mut().back_to(before, vcounter());
+        Ok(())
     }
 
     fn between(&mut self) -> Result<(), DecoderError> {
         self.products.between()
+    }
+
+    #[cfg(feature = "launch-times")]
+    fn at_work(&mut self, kind: Option<&str>) {
+        self.times.borrow_mut().at(kind, vcounter());
     }
 }
 
@@ -308,9 +331,13 @@ impl Answering {
     ) -> Result<Compared, Failed> {
         let start = vcounter();
         let mut products = PanelProducts::new(&self.layout, OnTheGpu(gpu));
+        #[cfg(feature = "launch-times")]
+        let times = RefCell::new(WorkTimes::default());
         let named = Named {
             products: &mut products,
             name,
+            #[cfg(feature = "launch-times")]
+            times: &times,
         };
         let mut checked = Checked::new(named, || gpu.borrow_mut().between().map_err(to_decoder));
         let result = work(&mut self.kept.session.through(&mut checked));
@@ -478,11 +505,20 @@ impl Answering {
         );
         uart::answer_begins();
         let mut products = PanelProducts::new(&self.layout, OnTheGpu(gpu));
+        #[cfg(feature = "launch-times")]
+        let times = RefCell::new(WorkTimes::default());
         let mut named = Named {
             products: &mut products,
             name,
+            #[cfg(feature = "launch-times")]
+            times: &times,
         };
         let mut through = self.kept.session.through(&mut named);
+        #[cfg(feature = "launch-times")]
+        let mut through = Phases {
+            decoder: &mut through,
+            times: &times,
+        };
         let mut measured = Measured {
             decoder: &mut through,
             speed: Speed {
@@ -502,6 +538,8 @@ impl Answering {
             },
         );
         let output = result.map_err(on_the_cpu)?;
+        #[cfg(feature = "launch-times")]
+        let rates = Rates::now();
         #[cfg(feature = "cooling-test")]
         if crate::gpu_test_launch::few_logits() {
             measured.logits.as_mut().and_then(Vec::pop);
@@ -532,6 +570,16 @@ impl Answering {
             Rate(self.kept.speed.prompt_rate()),
             Rate(self.kept.speed.step_rate())
         );
+        #[cfg(feature = "launch-times")]
+        {
+            look(&mut **gpu.borrow_mut());
+            say_llm!("{}", rates.line("the GPU's"));
+            look(&mut **gpu.borrow_mut());
+            launch_times::tell(&times.borrow(), &speed, &mut |line| {
+                say_llm!("{line}");
+                look(&mut **gpu.borrow_mut());
+            });
+        }
         let far = self.tell_distances(&logits, gpu);
         look(&mut **gpu.borrow_mut());
         llm::show(

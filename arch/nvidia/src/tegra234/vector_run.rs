@@ -25,6 +25,7 @@ use super::context_walk::Outside;
 use super::copy_report::Explained;
 use super::finish::{finish, Hands};
 use super::launch::place_of;
+use super::launch_times::Lap;
 use super::launch_walk::{time_of, CheckedLaunch, Notes};
 use super::region::Ours;
 use super::regs::{self, Register};
@@ -120,6 +121,8 @@ pub(super) struct OnTheWindow<'x, 'a, 'b, B: Board> {
     /// Microseconds between two looks for the mark.
     pub round: u64,
     pub took: u64,
+    /// Flushes of this launch so far.
+    pub flushed: usize,
 }
 
 impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
@@ -165,13 +168,19 @@ impl<B: Board> Hands for OnTheWindow<'_, '_, '_, B> {
             } => Err(wrong(Wrong::LateMark(took))),
             Ended { .. } => {
                 self.took = self.step.going.since(self.rung);
+                self.step.lap(Lap::Mark);
                 Ok(())
             }
         }
     }
 
     fn flush(&mut self, register: Register) -> Result<(), Failure> {
-        self.step.flush(register)
+        if self.step.flush_counted(register)? > 1 {
+            self.step.flush_was_busy(self.flushed);
+        }
+        self.step.lap(Lap::Flush(self.flushed));
+        self.flushed += 1;
+        Ok(())
     }
 
     fn invalidate(&mut self, memory: Ours) {
@@ -310,6 +319,7 @@ impl<B: Board> Step<'_, '_, B> {
             rung,
             round: MARK_ROUND_US,
             took: 0,
+            flushed: 0,
         };
         let finished = finish(&mut hands, ready.launch)?;
         let took = hands.took;

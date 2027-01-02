@@ -511,6 +511,67 @@ fn a_model_answers_with_the_gpu() {
     assert!(!events[..at].iter().any(touched));
 }
 
+/// Stage S0: each part of step 10 has its split, the parts of a launch add up, and
+/// each shape is counted.
+#[cfg(feature = "launch-times")]
+#[test]
+fn each_part_of_a_launch_is_measured() {
+    // Here each flush is busy at its first look, and done at the next one.
+    let (result, _) = go(None, |_| {});
+    passed(&result);
+    let board = &result.0;
+    let all = text(board);
+    for (name, launches) in [
+        ("one token, compared", 3),
+        ("the answer", 300),
+        ("the second pass, compared", 300),
+    ] {
+        let of = launches / 3;
+        let start = format!("\n{name}, us beside each launch: prepare ");
+        assert_eq!(all.matches(&start).count(), 1, "{all}");
+        has(
+            board,
+            format_args!(
+                "\n{name}: flushes not done at the first look: {launches}, {launches} and {launches} of {launches} each. "
+            ),
+        );
+        has(
+            board,
+            format_args!("\n{name}, from doorbell to mark in the mean: 128x1024 {of} times "),
+        );
+        for shape in ["256x1024", "128x2048"] {
+            has(board, format_args!(", {shape} {of} times "));
+        }
+    }
+    // The whole beside a launch is the one that is told without the split, too.
+    for line in all
+        .lines()
+        .filter(|line| line.contains(" us beside each launch: "))
+    {
+        let (_, ends) = line.rsplit_once(". Together ").unwrap();
+        let (parts, whole) = ends.split_once(" of ").unwrap();
+        let [parts, whole] = [parts, whole].map(|us| us.parse::<f64>().unwrap());
+        assert!((parts - whole).abs() <= whole * 0.05, "{line}");
+    }
+    assert!(!all.contains("DO NOT ADD UP"), "{all}");
+}
+
+/// In an image that does not measure nothing of it is told.
+#[cfg(not(feature = "launch-times"))]
+#[test]
+fn nothing_of_a_launch_is_split_without_the_feature() {
+    let (result, _) = go(None, |_| {});
+    passed(&result);
+    let all = text(&result.0);
+    for line in [
+        "beside each launch: ",
+        "at the first look",
+        "to mark in the mean",
+    ] {
+        assert!(!all.contains(line), "{all}");
+    }
+}
+
 /// A stage that raises the memory's rate gets the launches of a token as its
 /// load, between case 1 and step 10, each with its own vector and compared.
 #[cfg(feature = "orin-rates")]
