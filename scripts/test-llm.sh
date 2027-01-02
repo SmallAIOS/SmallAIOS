@@ -9,7 +9,7 @@
 # Usage: test-llm.sh tiny <smallaios-uefi-virt-test.efi> <model directory> [log directory]
 #        test-llm.sh real <smallaios-uefi-virt-test.efi> <model directory> [log directory]
 #
-# `tiny` takes the model of onnx-rt/tests/fixtures/granite-tiny, with a
+# `tiny` takes the model of onnx-rt/tests/fixtures/starry-night, with a
 # SHA256SUMS, and an image built with `--features cooling-test,llm`. It also
 # makes a pretend chip too hot before and during the answer, and gives the
 # kernel models it cannot run. `real` takes Granite 4.0 350M, made by
@@ -228,7 +228,7 @@ boot odd   "$work/from-odd" 60 "$end" &
 boot long  "$work/from-long" 60 "$end" &
 wait
 
-tiny=$fixtures/granite-tiny/reference.json
+tiny=$fixtures/starry-night/reference.json
 # The recorded prompt is "hi there", so all of these must give its answer.
 has own 'prompt.txt: 8 bytes used$' 'Prompt: hi there$' 'End of answer' && same own "$tiny" 1000
 has empty 'prompt.txt: empty; the usual question is asked' 'End of answer' && same empty "$tiny" 1000
