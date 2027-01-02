@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::memory::END_OF_RING;
 use super::model::{
-    Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
+    Cache, Delivery, Entry, Event, Model, MODEL_BUS, MODEL_MAC, SPOILED_ADDRESS, SPOILED_OPTIONS,
 };
 use super::regs::Width;
 use super::*;
@@ -313,14 +313,35 @@ fn rings_are_complete_before_the_chip_is_told_about_them() {
     model.take_log();
     driver.poll().unwrap();
     let log = model.take_log();
-    // One barrier before each entry is given away, and one after the last.
-    assert_eq!(log.len(), RING_ENTRIES + 1);
-    let last = RING_ENTRIES - 1;
-    let flags = OWN | memory::END_OF_RING | 2048;
-    let expected = fresh(flags, RX_BUFFERS + 2048 * last as u64);
-    assert!(matches!(log[last], Event::Barrier { receive, .. }
-        if receive.address == expected.address && receive.flags & OWN == 0));
-    assert!(matches!(log[last + 1], Event::Barrier { receive, .. } if receive == expected));
+    // One barrier before the entries of each line are given away.
+    assert_eq!(log.len(), RING_ENTRIES / 4);
+    let last = RX_BUFFERS + 2048 * 255;
+    assert!(matches!(log[63], Event::Barrier { receive, .. }
+        if receive.address == last && receive.flags & OWN == 0));
+    // And all of it is where the chip looks, before it may look.
+    while driver.step != Step::BusMaster {
+        driver.poll().unwrap();
+        model.advance(100);
+    }
+    for i in 0..256 {
+        let end = if i == 255 { END_OF_RING } else { 0 };
+        let receive = fresh(OWN | end | 2048, RX_BUFFERS + 2048 * i);
+        assert_eq!(model.receive_entry(i), receive);
+        assert_eq!(model.transmit_entry(i), fresh(end, TX_BUFFERS + 2048 * i));
+    }
+}
+
+/// The memory comes full of entries that the chip owns and that lead out of
+/// the block. A chip that reads it early must find none of them.
+#[test]
+fn nothing_of_the_memorys_last_user_is_left_for_the_chip() {
+    for cache in [Cache::Coherent, Cache::Kept, Cache::Evicting] {
+        let model = Model::new();
+        model.set_cache(cache);
+        assert!(model.memory().iter().all(|byte| *byte == 0xff));
+        let _driver = driver(&model);
+        assert!(model.memory().iter().all(|byte| *byte == 0), "{cache:?}");
+    }
 }
 
 // ---- register programming ----
@@ -788,11 +809,13 @@ fn bad_descriptors_are_dropped_counted_and_handed_back() {
     for (i, (flags, count)) in cases.into_iter().enumerate() {
         let (model, mut driver) = running();
         model.deliver_raw(&[0xee; 2048], flags);
-        let good = frame(MODEL_MAC, 80, 9);
-        model.deliver(&good);
-        assert_eq!(receive(&mut driver), Some(good), "case {i}");
+        for seed in 0..3 {
+            let good = frame(MODEL_MAC, 80, seed);
+            model.deliver(&good);
+            assert_eq!(receive(&mut driver), Some(good), "case {i}");
+        }
         let c = driver.counters();
-        assert_eq!((count(&c), c.dropped(), c.received), (1, 1, 1), "case {i}");
+        assert_eq!((count(&c), c.dropped(), c.received), (1, 1, 3), "case {i}");
         let back = fresh(OWN | 2048, RX_BUFFERS);
         assert_eq!(model.receive_entry(0), back, "case {i}");
     }
@@ -866,11 +889,18 @@ fn a_ring_refilled_while_it_is_drained_keeps_its_order() {
 #[test]
 fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
     let (model, mut driver) = running();
-    let sent = frame(MODEL_MAC, 500, 3);
-    model.deliver(&sent);
+    let sent = |seed| frame(MODEL_MAC, 500, seed);
+    for seed in 0..4 {
+        model.deliver(&sent(seed));
+    }
+    // Entries go back four at a time.
+    for seed in 0..3 {
+        assert_eq!(receive(&mut driver), Some(sent(seed)));
+        assert_eq!(model.receive_entry(0).address, SPOILED_ADDRESS);
+    }
     model.take_log();
-    // The model overwrites the buffer at the barrier before the hand-back.
-    assert_eq!(receive(&mut driver), Some(sent));
+    // The model overwrites the buffers at the barrier before the hand-back.
+    assert_eq!(receive(&mut driver), Some(sent(3)));
     let flags = FIRST | LAST | 504;
     let as_received = Entry {
         flags,
@@ -888,7 +918,10 @@ fn a_received_frame_is_copied_out_before_its_entry_goes_back() {
     // One between the look at the flags and the copy, one between the
     // rewritten entry and the change of owner.
     assert_eq!(seen, [as_received, fresh(flags, RX_BUFFERS)]);
-    assert_eq!(model.receive_entry(0), fresh(OWN | 2048, RX_BUFFERS));
+    for i in 0..3 {
+        let back = fresh(OWN | 2048, RX_BUFFERS + 2048 * i);
+        assert_eq!(model.receive_entry(i), back);
+    }
 }
 
 #[test]
@@ -970,7 +1003,6 @@ fn a_transmit_entry_is_complete_before_the_chip_owns_it() {
         model.take_log(),
         [
             barrier(flags),
-            barrier(flags | OWN),
             Event::Write {
                 offset: 0x38,
                 width: Width::Bits8,
@@ -978,6 +1010,81 @@ fn a_transmit_entry_is_complete_before_the_chip_owns_it() {
             },
         ]
     );
+    // What the chip is told to look at is there.
+    assert_eq!(model.transmit_entry(0), fresh(flags | OWN, TX_BUFFERS));
+}
+
+/// Four entries share a line of the cache, and the CPU can only write all
+/// four. While the chip owns one, it may write to it at any time.
+#[test]
+fn a_line_in_which_the_chip_owns_an_entry_is_left_alone() {
+    let (model, mut driver) = running();
+    model.set_faults(|f| f.holds_transmit = true);
+    for i in 0..6 {
+        driver.send(&frame(PEER, 60, i)).unwrap();
+        assert_eq!(driver.held(), i as usize);
+        assert_ne!(model.transmit_entry(0).flags & OWN, 0);
+        assert_eq!(model.transmit_entry(1).flags & OWN, 0);
+    }
+    // The chip is done with the first one and says so.
+    model.set_faults(|f| f.holds_transmit = false);
+    driver.poll().unwrap();
+    for _ in 0..3 {
+        driver.poll().unwrap();
+    }
+    assert_eq!((driver.held(), driver.counters().sent), (0, 6));
+    for i in 0..6 {
+        assert_eq!(model.next_sent(), Some(frame(PEER, 60, i)));
+    }
+}
+
+/// The same traffic whatever the cache does.
+#[test]
+fn traffic_does_not_rest_on_what_the_cache_does() {
+    for cache in [Cache::Coherent, Cache::Kept, Cache::Evicting] {
+        let model = Model::new();
+        model.set_cache(cache);
+        let mut driver = driver(&model);
+        start(&model, &mut driver).unwrap();
+        model.advance(10_000);
+        driver.poll().unwrap();
+        let (mut came, mut went) = (0u32, 0u32);
+        let (mut received, mut sent) = (0, 0);
+        let rounds = if cfg!(miri) { 20 } else { 400 };
+        for round in 0..rounds {
+            model.set_faults(|f| f.holds_transmit = round % 5 == 0);
+            for _ in 0..round % 7 {
+                let length = 60 + (came * 37 % 1450) as usize;
+                let arriving = frame(MODEL_MAC, length, came as u8);
+                assert_eq!(model.deliver(&arriving), Delivery::Stored);
+                came += 1;
+                let leaving = frame(PEER, length, went as u8);
+                driver.send(&leaving).unwrap();
+                went += 1;
+            }
+            while let Some(got) = receive(&mut driver) {
+                let length = 60 + (received * 37 % 1450) as usize;
+                assert_eq!(got, frame(MODEL_MAC, length, received as u8), "{cache:?}");
+                received += 1;
+            }
+            driver.poll().unwrap();
+            while let Some(got) = model.next_sent() {
+                let length = 60 + (sent * 37 % 1450) as usize;
+                assert_eq!(got, frame(PEER, length, sent as u8), "{cache:?}");
+                sent += 1;
+            }
+        }
+        model.set_faults(|f| f.holds_transmit = false);
+        for _ in 0..3 {
+            driver.poll().unwrap();
+        }
+        while model.next_sent().is_some() {
+            sent += 1;
+        }
+        assert_eq!((received, sent), (came, went), "{cache:?}");
+        assert_eq!(driver.counters().dropped(), 0);
+        assert_eq!(driver.counters().sent, u64::from(went));
+    }
 }
 
 #[test]
@@ -1033,10 +1140,14 @@ fn a_chip_that_keeps_every_entry_makes_sending_busy() {
     // When the chip wakes up, everything goes out in order.
     model.set_faults(|f| f.holds_transmit = false);
     driver.poll().unwrap();
+    // The first frame went to the chip alone, so the others waited for it.
+    driver.poll().unwrap();
+    assert_eq!((driver.counters().sent, driver.held()), (1, 0));
     for polls in 1..=4 {
         driver.poll().unwrap();
         let share = FRAMES_PER_POLL as u64;
-        assert_eq!(driver.counters().sent, polls * share, "one share a poll");
+        let expected = (1 + polls * share).min(256);
+        assert_eq!(driver.counters().sent, expected, "one share a poll");
     }
     for i in 0..256 {
         assert_eq!(model.next_sent(), Some(frame(PEER, 60, i as u8)));
@@ -1069,9 +1180,9 @@ fn what_the_chip_writes_over_a_transmit_entry_does_no_harm() {
         }
         assert_eq!(model.counters().sent, 256);
         assert_eq!(model.transmit_entry(0).flags & END_OF_RING, 0);
-        // Entry 0 was filled last but is the first the chip looks at.
-        assert_eq!(model.next_sent(), Some(frame(PEER, 60, 255)));
-        assert_eq!(model.next_sent(), Some(frame(PEER, 60, 0)));
+        for i in 0..256 {
+            assert_eq!(model.next_sent(), Some(frame(PEER, 60, i as u8)));
+        }
     }
 }
 

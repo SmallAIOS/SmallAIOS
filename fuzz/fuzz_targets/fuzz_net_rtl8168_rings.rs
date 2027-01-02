@@ -27,6 +27,8 @@ const END: u32 = 1 << 30;
 const WHOLE: u32 = 3 << 28;
 /// The four error bits of a received frame.
 const ERRORS: u32 = 0xf << 19;
+/// Event bit: an access of the chip to memory was refused.
+const BUS_ERROR: u16 = 1 << 15;
 const RECEIVE_BUFFERS: u64 = MODEL_BUS + 2 * 4096 + RING * 2048;
 
 /// More register accesses in one call than this would be a wait.
@@ -125,12 +127,15 @@ impl Bench {
     fn poll(&mut self) -> bool {
         // Worked out first: the poll makes the chip look at its ring again.
         let mut taken = 0;
+        let given = self.accepted - self.driver.held() as u64;
         while taken < FRAMES_PER_POLL as u64
-            && self.reclaimed + taken < self.accepted
+            && self.reclaimed + taken < given
             && self.transmit_flags(self.reclaimed + taken) & OWN == 0
         {
             taken += 1;
         }
+        let may_wait = self.the_next_line_is_in_use(given);
+        let held_before = self.driver.held();
         let accesses = self.model.counters().accesses;
         let result = self.driver.poll();
         assert!(self.model.counters().accesses - accesses <= MOST_ACCESSES);
@@ -138,15 +143,32 @@ impl Bench {
         // A register with every bit set means that nobody answers.
         let looks_gone = self.gone || self.events == u16::MAX || self.odd_phy_status == Some(0xff);
         match result {
-            Ok(Progress::Running) => assert!(!self.gone, "a missing chip was not noticed"),
+            Ok(Progress::Running) => {
+                assert!(!self.gone, "a missing chip was not noticed");
+                assert!(
+                    self.events & BUS_ERROR == 0,
+                    "a failed access was not noticed"
+                );
+            }
             Err(Error::DeviceGone) => {
                 assert!(looks_gone, "the chip is there");
-                self.after_the_end();
+                self.after_the_end(Error::DeviceGone);
+                return false;
+            }
+            Err(Error::BusError) => {
+                assert!(self.events & BUS_ERROR != 0, "no access failed");
+                assert!(!self.model.has_traffic_on());
+                self.after_the_end(Error::BusError);
                 return false;
             }
             other => panic!("{other:?} while running"),
         }
         self.reclaimed += taken;
+        let held = self.driver.held();
+        assert!(
+            may_wait || held == 0 || held < held_before,
+            "frames wait for nothing"
+        );
         assert_eq!(self.driver.counters().sent, self.reclaimed);
         self.receive_share = FRAMES_PER_POLL;
         self.send_share = FRAMES_PER_POLL;
@@ -155,10 +177,24 @@ impl Bench {
         true
     }
 
+    /// Whether the chip owns an entry in the four that hold the first frame
+    /// it has not been given yet.
+    fn the_next_line_is_in_use(&self, first: u64) -> bool {
+        (first / 4 * 4..first / 4 * 4 + 4)
+            .filter_map(|n| {
+                if n < first {
+                    Some(n)
+                } else {
+                    n.checked_sub(RING)
+                }
+            })
+            .any(|n| n >= self.reclaimed && self.transmit_flags(n) & OWN != 0)
+    }
+
     /// A driver that has given up touches the chip no more.
-    fn after_the_end(&mut self) {
+    fn after_the_end(&mut self, error: Error) {
         let accesses = self.model.counters().accesses;
-        assert_eq!(self.driver.poll(), Err(Error::DeviceGone));
+        assert_eq!(self.driver.poll(), Err(error));
         let received = self.driver.receive(&mut [0; MAX_FRAME]);
         assert!(received.is_err());
         assert_eq!(self.driver.send(&[0; 60]), Err(SendError::NotRunning));
@@ -283,7 +319,8 @@ impl Bench {
         );
         assert_eq!(self.model.counters().accesses, accesses);
         // Every entry went back to the chip, with nothing of what it wrote.
-        for entry in first..self.looked_at {
+        // Four at a time, so up to three wait.
+        for entry in first / 4 * 4..self.looked_at / 4 * 4 {
             let index = entry % RING;
             let back = self.model.receive_entry(index);
             let end = if index == RING - 1 { END } else { 0 };

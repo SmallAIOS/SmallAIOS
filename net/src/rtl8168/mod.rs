@@ -45,7 +45,7 @@ pub mod status;
 mod tests;
 pub mod version;
 
-use memory::{DmaBlock, Ring, BUFFER_SIZE, FIRST, LAST, LENGTH, OWN, RING_ENTRIES};
+use memory::{DmaBlock, Ring, BUFFER_SIZE, FIRST, LAST, LENGTH, LINE_ENTRIES, OWN, RING_ENTRIES};
 use regs::{
     CPlus, Command, Lock, MacByte, PhyRead, PhyWrite, Reg, Registers, Write, COMMAND_RESET,
     INT_BUS_ERROR, INT_LINK_CHANGE, INT_RX_FIFO_OVERRUN, INT_RX_NO_DESCRIPTOR, LIST_READY,
@@ -284,6 +284,11 @@ pub struct Rtl8168<R: Registers> {
     /// Filled transmit entries not yet reclaimed. The oldest is this many
     /// before `tx_next`.
     tx_pending: usize,
+    /// How many of these the chip has not been given yet, because it still
+    /// owns an entry in the same line of the cache. The newest ones.
+    tx_held: usize,
+    /// Length of each frame, for when its entry is written.
+    tx_lengths: [u16; RING_ENTRIES],
     /// When the chip last took a frame, or had nothing to take.
     tx_moved_at: u64,
     rx_share: usize,
@@ -291,8 +296,12 @@ pub struct Rtl8168<R: Registers> {
 }
 
 impl<R: Registers> Rtl8168<R> {
-    /// A driver that has not touched the chip yet.
-    pub fn new(regs: R, memory: DmaBlock) -> Self {
+    /// A driver that has not touched the chip yet. What the memory held
+    /// before is wiped, in memory and not only in the cache: a chip that does
+    /// not see the cache must find no address of somebody else there.
+    pub fn new(mut regs: R, mut memory: DmaBlock) -> Self {
+        memory.clear();
+        regs.to_memory(memory.whole());
         Self {
             regs,
             memory,
@@ -318,6 +327,8 @@ impl<R: Registers> Rtl8168<R> {
             rx_next: 0,
             tx_next: 0,
             tx_pending: 0,
+            tx_held: 0,
+            tx_lengths: [0; RING_ENTRIES],
             tx_moved_at: 0,
             rx_share: 0,
             tx_share: 0,
@@ -376,6 +387,11 @@ impl<R: Registers> Rtl8168<R> {
         self.link
     }
 
+    /// Frames taken by [`Self::send`] that the chip has not been given yet.
+    pub fn held(&self) -> usize {
+        self.tx_held
+    }
+
     pub fn counters(&self) -> Counters {
         self.counters
     }
@@ -407,6 +423,9 @@ impl<R: Registers> Rtl8168<R> {
         }
         while self.rx_share > 0 {
             let index = self.rx_next;
+            // Of this line, nothing is changed that is not in memory.
+            self.regs
+                .to_memory(self.memory.line_of(Ring::Receive, index));
             let flags = self.memory.flags(Ring::Receive, index);
             if flags & OWN != 0 {
                 break;
@@ -417,9 +436,13 @@ impl<R: Registers> Rtl8168<R> {
             self.rx_next = (index + 1) % RING_ENTRIES;
             let length = self.check_received(flags);
             if let Some(frame) = length.and_then(|length| buf.get_mut(..length)) {
+                let buffer = self.memory.buffer(Ring::Receive, index, frame.len());
+                self.regs.to_memory(buffer);
                 self.memory.copy_out(index, frame);
             }
-            self.give_to_receiver(index);
+            if self.rx_next.is_multiple_of(LINE_ENTRIES) {
+                self.give_line_to_receiver(index);
+            }
             if length.is_some() {
                 self.counters.received += 1;
                 return Ok(length);
@@ -452,19 +475,62 @@ impl<R: Registers> Rtl8168<R> {
         }
         let index = self.tx_next;
         let length = frame.len().max(MIN_FRAME);
-        let flags = FIRST | LAST | length as u32;
         self.memory.copy_in(index, frame, MIN_FRAME);
-        self.memory.set_address(Ring::Transmit, index);
-        self.memory.set_flags(Ring::Transmit, index, flags);
-        // The chip may look at the entry the moment it owns it.
-        self.regs.barrier();
-        self.memory.set_flags(Ring::Transmit, index, flags | OWN);
-        self.regs.barrier();
-        self.regs.write(Write::TxPoll);
+        self.regs
+            .to_memory(self.memory.buffer(Ring::Transmit, index, length));
+        self.tx_lengths[index] = length as u16;
         self.tx_next = (index + 1) % RING_ENTRIES;
         self.tx_pending += 1;
+        self.tx_held += 1;
         self.tx_share -= 1;
+        self.hand_over();
         Ok(())
+    }
+
+    /// The entry this many before the next one to fill.
+    fn entry_before(&self, count: usize) -> usize {
+        (self.tx_next + RING_ENTRIES - count) % RING_ENTRIES
+    }
+
+    /// Give the chip the frames that wait, in order, line by line. It stops at
+    /// a line in which the chip still owns an entry; the next call goes on.
+    /// Returns whether the chip was told.
+    fn hand_over(&mut self) -> bool {
+        let mut told = false;
+        while self.tx_held > 0 {
+            let first = self.entry_before(self.tx_held);
+            let count = (LINE_ENTRIES - first % LINE_ENTRIES).min(self.tx_held);
+            let line = self.memory.line_of(Ring::Transmit, first);
+            self.regs.to_memory(line);
+            let in_line = |index: usize| index / LINE_ENTRIES == first / LINE_ENTRIES;
+            let is_in_use = (self.tx_held + 1..=self.tx_pending)
+                .map(|count| self.entry_before(count))
+                .any(|i| in_line(i) && self.memory.flags(Ring::Transmit, i) & OWN != 0);
+            if is_in_use {
+                break;
+            }
+            let flags = |length: u16| FIRST | LAST | u32::from(length);
+            for index in first..first + count {
+                self.memory.set_address(Ring::Transmit, index);
+                self.memory
+                    .set_flags(Ring::Transmit, index, flags(self.tx_lengths[index]));
+            }
+            // The chip may look at an entry the moment it owns it. The first
+            // one goes last: the chip waits there, so until then it writes
+            // nothing into this line.
+            self.regs.barrier();
+            for index in (first..first + count).rev() {
+                let flags = flags(self.tx_lengths[index]) | OWN;
+                self.memory.set_flags(Ring::Transmit, index, flags);
+            }
+            self.regs.to_memory(line);
+            self.tx_held -= count;
+            told = true;
+        }
+        if told {
+            self.regs.write(Write::TxPoll);
+        }
+        told
     }
 
     fn is_running(&self) -> bool {
@@ -543,9 +609,12 @@ impl<R: Registers> Rtl8168<R> {
                 for index in 0..RING_ENTRIES {
                     self.memory.set_address(Ring::Transmit, index);
                     self.memory.set_flags(Ring::Transmit, index, 0);
-                    self.give_to_receiver(index);
+                    if (index + 1).is_multiple_of(LINE_ENTRIES) {
+                        let line = self.memory.line_of(Ring::Transmit, index);
+                        self.regs.to_memory(line);
+                        self.give_line_to_receiver(index);
+                    }
                 }
-                self.regs.barrier();
             }
             Step::Unlock => {
                 let c_plus = CPlus::from_current(self.read(Reg::CPlus)? as u16);
@@ -923,8 +992,10 @@ impl<R: Registers> Rtl8168<R> {
     /// Take back transmit entries the chip is done with.
     fn reclaim(&mut self, now: u64) {
         let mut taken = 0;
-        while self.tx_pending > 0 && taken < FRAMES_PER_POLL {
-            let oldest = (self.tx_next + RING_ENTRIES - self.tx_pending) % RING_ENTRIES;
+        while self.tx_pending > self.tx_held && taken < FRAMES_PER_POLL {
+            let oldest = self.entry_before(self.tx_pending);
+            self.regs
+                .to_memory(self.memory.line_of(Ring::Transmit, oldest));
             if self.memory.flags(Ring::Transmit, oldest) & OWN != 0 {
                 break;
             }
@@ -943,7 +1014,7 @@ impl<R: Registers> Rtl8168<R> {
             self.counters.stalls += 1;
             self.tx_moved_at = now;
         }
-        if self.tx_pending > 0 {
+        if !self.hand_over() && self.tx_pending > self.tx_held {
             // The chip can miss a request that comes soon after another.
             // main.c:4564
             self.regs.write(Write::TxPoll);
@@ -974,13 +1045,22 @@ impl<R: Registers> Rtl8168<R> {
         None
     }
 
-    /// Hand a receive entry to the chip, rewritten in full. The buffer must
-    /// not be read any more: past the barrier it may be the chip's.
-    fn give_to_receiver(&mut self, index: usize) {
-        self.memory.set_address(Ring::Receive, index);
+    /// Hand the four receive entries of a line to the chip, rewritten in
+    /// full. All four must be ours. Their buffers must not be read any more:
+    /// past the barrier they may be the chip's. The first one changes owner
+    /// last, for the reason given in [`Self::hand_over`].
+    fn give_line_to_receiver(&mut self, index: usize) {
+        let first = index - index % LINE_ENTRIES;
+        for index in first..first + LINE_ENTRIES {
+            self.memory.set_address(Ring::Receive, index);
+        }
         self.regs.barrier();
-        self.memory
-            .set_flags(Ring::Receive, index, OWN | BUFFER_SIZE as u32);
+        for index in (first..first + LINE_ENTRIES).rev() {
+            self.memory
+                .set_flags(Ring::Receive, index, OWN | BUFFER_SIZE as u32);
+        }
+        self.regs
+            .to_memory(self.memory.line_of(Ring::Receive, first));
     }
 }
 

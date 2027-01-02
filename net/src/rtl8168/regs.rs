@@ -20,6 +20,7 @@
 //! - `r8168_n.c:N`: Realtek's GPL driver, as mirrored in `mtorromeo/r8168`
 //!   on 2027-01-01
 
+use super::memory::Shared;
 use super::settings::{Direct, PhyWord, Place, Store};
 
 /// What the driver needs from the hardware. The board implements it with
@@ -32,6 +33,11 @@ pub trait Registers {
     /// Order every memory and register access before this against every one
     /// after it, as seen by the chip.
     fn barrier(&mut self);
+    /// Write what the CPU has changed in this part of the block to memory, and
+    /// forget its copy, so that the next read is from memory. A line that the
+    /// CPU has not changed must not be written. Done, and seen by the chip,
+    /// when this returns; it is a barrier, too.
+    fn to_memory(&mut self, part: Shared);
     /// Microseconds from a counter that always runs, interrupts or not.
     fn now(&mut self) -> u64;
 }

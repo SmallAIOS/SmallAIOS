@@ -26,7 +26,17 @@ pub trait Host {
     /// Look around: has something happened that the driver cannot see?
     /// Called once a second while the chip may use memory.
     fn look(&mut self) -> Result<(), &'static str>;
+
+    /// Forbidding has failed again and again, and nobody will try any more.
+    /// Tell the people beside the board, as loudly as it can be done: the chip
+    /// may still use memory. Called once at most.
+    fn cannot_forbid(&mut self);
 }
+
+/// How often it is tried to take the chip's access to memory away, and how
+/// long after the last time. A link that fails for a moment may be back.
+pub const TRIES: u32 = 10;
+pub const TRY_AGAIN_US: u64 = 10_000;
 
 const LOOK_INTERVAL_US: u64 = 1_000_000;
 
@@ -38,6 +48,9 @@ pub struct Attached<R: Registers, H: Host> {
     /// When somebody last looked around. `Some` while the chip may use
     /// memory.
     looked_at: Option<u64>,
+    /// It failed, and the chip may still use memory: how many tries are left,
+    /// and when the next one is due.
+    still_open: Option<(u32, u64)>,
 }
 
 impl<R: Registers, H: Host> Attached<R, H> {
@@ -54,22 +67,48 @@ impl<R: Registers, H: Host> Attached<R, H> {
             host,
             begun: false,
             looked_at: None,
+            still_open: None,
         }
     }
 
-    /// As [`Rtl8168::poll`], with everything done that it asks for.
+    /// As [`Rtl8168::poll`], with everything done that it asks for. Go on
+    /// calling it after a failure: it may not have been possible at once to
+    /// take the chip's access to memory away.
     pub fn poll(&mut self) -> Result<Progress, Error> {
         if let Some(error) = self.driver.failure {
+            self.try_again();
             return Err(error);
         }
         let outcome = self.advance();
         if outcome.is_err() {
-            // Whatever the chip still does, it does not do it to memory. If
-            // even this fails, there is nobody left to ask.
-            let _ = self.host.forbid_memory();
+            // Whatever the chip still does, it does not do it to memory.
             self.looked_at = None;
+            self.close(TRIES);
         }
         outcome
+    }
+
+    /// Take the access away, with this many tries left.
+    fn close(&mut self, tries: u32) {
+        self.still_open = match self.host.forbid_memory() {
+            Ok(()) => None,
+            Err(_) if tries <= 1 => {
+                self.host.cannot_forbid();
+                None
+            }
+            Err(_) => Some((tries - 1, self.driver.regs.now() + TRY_AGAIN_US)),
+        };
+    }
+
+    fn try_again(&mut self) {
+        let Some((tries, due)) = self.still_open else {
+            return;
+        };
+        if self.driver.regs.now() >= due {
+            // A chip that did not answer was not told to stop either.
+            self.driver.stop("it failed before");
+            self.close(tries);
+        }
     }
 
     fn advance(&mut self) -> Result<Progress, Error> {
@@ -111,9 +150,14 @@ impl<R: Registers, H: Host> Attached<R, H> {
 /// The block stays the chip's after this, so its access has to end here.
 impl<R: Registers, H: Host> Drop for Attached<R, H> {
     fn drop(&mut self) {
-        if self.looked_at.is_some() {
+        if self.looked_at.is_some() || self.still_open.is_some() {
             self.driver.stop("its driver was dropped");
-            let _ = self.host.forbid_memory();
+            for tries in (1..=TRIES).rev() {
+                self.close(tries);
+                if self.still_open.is_none() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -155,6 +199,8 @@ mod tests {
         Forbid,
         Allow,
         Look,
+        /// Told the people beside it.
+        Alarm,
         /// A write to the chip: where, and what.
         Wrote(u16, u32),
     }
@@ -208,6 +254,9 @@ mod tests {
         }
         fn look(&mut self) -> Result<(), &'static str> {
             self.note(Did::Look)
+        }
+        fn cannot_forbid(&mut self) {
+            let _ = self.note(Did::Alarm);
         }
     }
 
@@ -276,6 +325,60 @@ mod tests {
         assert_eq!(run(&model, &mut chip), stopped);
         board.take_writes();
         assert_eq!(*board.did.borrow(), [Did::Forbid, Did::Forbid]);
+        // It goes on trying for a while, then says so once.
+        for _ in 0..1_000 {
+            model.advance(1_000);
+            assert_eq!(chip.poll(), stopped.map(|()| Progress::Running));
+        }
+        board.take_writes();
+        let did = board.did.borrow();
+        let tries = did.iter().filter(|d| **d == Did::Forbid).count();
+        assert_eq!(tries, 1 + TRIES as usize);
+        assert_eq!(did.iter().filter(|d| **d == Did::Alarm).count(), 1);
+        assert_eq!(did.last(), Some(&Did::Alarm));
+    }
+
+    /// The link fails while the chip runs, and comes back a little later.
+    #[test]
+    fn access_that_could_not_be_taken_away_at_once_is_taken_away_later() {
+        let model = Model::new();
+        let board = Board::new(&model);
+        let mut chip = model.attached(board.clone(), false);
+        run(&model, &mut chip).unwrap();
+        model.set_faults(|f| f.gone = true);
+        chip.host.refuses = Some(Did::Forbid);
+        assert_eq!(chip.poll(), Err(Error::DeviceGone));
+        assert!(model.is_bus_master() && model.has_traffic_on());
+        model.advance(TRY_AGAIN_US);
+        assert_eq!(chip.poll(), Err(Error::DeviceGone));
+        assert!(model.is_bus_master());
+
+        model.set_faults(|f| f.gone = false);
+        chip.host.refuses = None;
+        assert_eq!(chip.poll(), Err(Error::DeviceGone), "not due yet");
+        assert!(model.is_bus_master());
+        model.advance(TRY_AGAIN_US);
+        assert_eq!(chip.poll(), Err(Error::DeviceGone));
+        assert!(!model.is_bus_master() && !model.has_traffic_on());
+        assert!(!board.did.borrow().contains(&Did::Alarm));
+        board.did.borrow_mut().clear();
+        model.advance(1_000_000);
+        let _ = chip.poll();
+        assert!(board.did.borrow().is_empty(), "nothing is left to do");
+    }
+
+    #[test]
+    fn a_driver_dropped_on_a_board_that_cannot_forbid_memory_says_so() {
+        let model = Model::new();
+        let board = Board::new(&model);
+        let mut chip = model.attached(board.clone(), false);
+        run(&model, &mut chip).unwrap();
+        chip.host.refuses = Some(Did::Forbid);
+        board.did.borrow_mut().clear();
+        drop(chip);
+        let did = board.did.borrow();
+        let tries = did.iter().filter(|d| **d == Did::Forbid).count();
+        assert_eq!((tries, did.last()), (TRIES as usize, Some(&Did::Alarm)));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! never happen, on a write it does not know, and on a memory access outside
 //! the block the driver was given. Those panics are the test failing.
 
-use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error};
+use alloc::alloc::{alloc, dealloc, handle_alloc_error};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -21,7 +21,7 @@ use core::cell::RefCell;
 use core::ptr::NonNull;
 
 use super::attach::{Attached, Host};
-use super::memory::{DmaBlock, BLOCK_ALIGN, BLOCK_SIZE};
+use super::memory::{DmaBlock, Shared, BLOCK_ALIGN, BLOCK_SIZE, LINE_BYTES};
 use super::regs::{Reg, Registers, Width, Write};
 use super::Rtl8168;
 use crate::LinkSpeed;
@@ -135,11 +135,31 @@ pub enum Event {
     /// A barrier, and what two entries held at that moment: the next one the
     /// chip will send, and the oldest one it has received into and not been
     /// given back. If it has been given back all, the one given back last.
+    /// Both as the CPU sees them: that much may have reached memory by then.
     Barrier { transmit: Entry, receive: Entry },
 }
 
+/// How the CPU's cache and the chip's view of memory go together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    /// The chip sees what the CPU writes, and the other way round.
+    Coherent,
+    /// Neither sees the other before the driver asks for it: a cache that
+    /// keeps everything as long as it can.
+    Kept,
+    /// The same, but at every barrier each changed line goes to memory by
+    /// itself: a cache that is always short of room.
+    Evicting,
+}
+
 struct Memory {
+    /// What the CPU sees: memory itself, or its cache.
     start: NonNull<u8>,
+    /// Without coherence, what the chip sees, and what the cache held when a
+    /// line last came from there or went there. Otherwise not used.
+    chips: NonNull<u8>,
+    unchanged: NonNull<u8>,
+    cache: Cache,
     taken: bool,
 }
 
@@ -149,33 +169,91 @@ impl Memory {
         Err(_) => panic!("the block's layout is valid"),
     };
 
+    /// Full of ones, as somebody else may have left it: entries that the chip
+    /// owns, with addresses outside the block.
     fn new() -> Self {
-        // SAFETY: the size is not zero.
-        let start = unsafe { alloc_zeroed(Self::LAYOUT) };
-        let Some(start) = NonNull::new(start) else {
-            handle_alloc_error(Self::LAYOUT)
+        let block = || {
+            // SAFETY: the size is not zero.
+            let start = unsafe { alloc(Self::LAYOUT) };
+            let Some(start) = NonNull::new(start) else {
+                handle_alloc_error(Self::LAYOUT)
+            };
+            // SAFETY: just allocated with this size.
+            unsafe { start.as_ptr().write_bytes(0xff, BLOCK_SIZE) };
+            start
         };
         Self {
-            start,
+            start: block(),
+            chips: block(),
+            unchanged: block(),
+            cache: Cache::Kept,
             taken: false,
         }
     }
 
-    /// The chip's access to `length` bytes at a bus address.
-    fn at(&self, bus: u64, length: usize) -> *mut u8 {
+    fn offset(bus: u64, length: usize) -> usize {
         let offset = bus.wrapping_sub(MODEL_BUS);
         assert!(
             offset <= BLOCK_SIZE as u64 && length as u64 <= BLOCK_SIZE as u64 - offset,
             "the chip was sent outside its memory"
         );
-        // SAFETY: just checked against the allocation's size.
-        unsafe { self.start.as_ptr().add(offset as usize) }
+        offset as usize
+    }
+
+    /// The chip's access to `length` bytes at a bus address.
+    fn at(&self, bus: u64, length: usize) -> *mut u8 {
+        let start = match self.cache {
+            Cache::Coherent => self.start,
+            Cache::Kept | Cache::Evicting => self.chips,
+        };
+        // SAFETY: `offset` checks against the allocation's size.
+        unsafe { start.as_ptr().add(Self::offset(bus, length)) }
+    }
+
+    /// What the driver asks for with [`Registers::to_memory`], and what a
+    /// cache may do by itself: changed lines go to memory, then every line
+    /// comes from there.
+    fn to_memory(&mut self, offset: usize, length: usize) {
+        if self.cache == Cache::Coherent {
+            return;
+        }
+        assert!(offset.is_multiple_of(LINE_BYTES) && length.is_multiple_of(LINE_BYTES));
+        assert!(offset + length <= BLOCK_SIZE);
+        for line in (offset..offset + length).step_by(LINE_BYTES) {
+            // SAFETY: the line is inside all three allocations, which are
+            // separate, and no reference into them exists.
+            unsafe {
+                let cached = self.start.as_ptr().add(line);
+                let chips = self.chips.as_ptr().add(line);
+                let unchanged = self.unchanged.as_ptr().add(line);
+                let now = cached.cast::<[u8; LINE_BYTES]>().read_volatile();
+                if now != unchanged.cast::<[u8; LINE_BYTES]>().read() {
+                    chips.copy_from_nonoverlapping(cached, LINE_BYTES);
+                }
+                cached.copy_from_nonoverlapping(chips, LINE_BYTES);
+                unchanged.copy_from_nonoverlapping(chips, LINE_BYTES);
+            }
+        }
     }
 
     fn read_word(&self, bus: u64) -> u32 {
         assert!(bus.is_multiple_of(4));
         // SAFETY: inside the allocation (`at`) and aligned.
         u32::from_le(unsafe { self.at(bus, 4).cast::<u32>().read_volatile() })
+    }
+
+    /// The same as the CPU would see it.
+    fn read_word_as_cpu(&self, bus: u64) -> u32 {
+        assert!(bus.is_multiple_of(4));
+        let offset = Self::offset(bus, 4);
+        // SAFETY: as in `read_word`.
+        u32::from_le(unsafe {
+            self.start
+                .as_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .read_volatile()
+        })
     }
 
     fn write_word(&mut self, bus: u64, value: u32) {
@@ -199,14 +277,26 @@ impl Memory {
             unsafe { to.add(i).write_volatile(*byte) }
         }
     }
+
+    /// Spoil a buffer for everybody who still looks at it.
+    fn spoil(&mut self, bus: u64) {
+        let offset = Self::offset(bus, 64);
+        for view in [self.start, self.chips, self.unchanged] {
+            // SAFETY: inside the allocation.
+            unsafe { view.as_ptr().add(offset).write_bytes(0xa5, 64) };
+        }
+    }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout. The only other pointer
-        // is in the block inside an `Rtl8168<Model>`. That driver also owns a
-        // handle to this model and gives neither away, so it is gone too.
-        unsafe { dealloc(self.start.as_ptr(), Self::LAYOUT) }
+        for block in [self.start, self.chips, self.unchanged] {
+            // SAFETY: allocated in `new` with this layout. The only other
+            // pointer is in the block inside an `Rtl8168<Model>`. That driver
+            // also owns a handle to this model and gives neither away, so it
+            // is gone too.
+            unsafe { dealloc(block.as_ptr(), Self::LAYOUT) }
+        }
     }
 }
 
@@ -452,6 +542,14 @@ impl Model {
         }
     }
 
+    /// How the cache behaves. Before a driver is made; a new model has
+    /// [`Cache::Kept`].
+    pub fn set_cache(&self, cache: Cache) {
+        let mut chip = self.0.borrow_mut();
+        assert!(!chip.memory.taken, "the cache changed under the driver");
+        chip.memory.cache = cache;
+    }
+
     pub fn set_faults(&self, change: impl FnOnce(&mut Faults)) {
         change(&mut self.0.borrow_mut().faults);
     }
@@ -563,12 +661,16 @@ impl Model {
 
     /// Write over an entry of the transmit ring, at any time and with any
     /// flags, ownership and end mark included. The rest of the entry is
-    /// spoiled. The chip does not send from an entry it has written itself.
+    /// spoiled. The chip does not send from an entry it has written itself. If
+    /// it gives back the one it is at, it goes on to the next.
     pub fn rewrite_transmit_entry(&self, index: u64, flags: u32) {
         let mut chip = self.0.borrow_mut();
         let ring = chip.tx_ring;
         chip.finish(ring, index, flags);
         chip.tx_rewritten.insert(index, flags);
+        if index == chip.tx_next && flags & OWN == 0 {
+            chip.tx_next = (index + 1) % 256;
+        }
     }
 
     /// Set bits in the interrupt status, as if the chip had.
@@ -586,6 +688,11 @@ impl Model {
     pub fn transmit_entry(&self, index: u64) -> Entry {
         let chip = self.0.borrow();
         chip.entry(chip.tx_ring, index)
+    }
+
+    /// The whole block as the chip sees it.
+    pub fn memory(&self) -> Vec<u8> {
+        self.0.borrow().memory.read_bytes(MODEL_BUS, BLOCK_SIZE)
     }
 
     /// What the receive buffer of an entry holds now.
@@ -661,6 +768,12 @@ impl Registers for Model {
         self.0.borrow_mut().barrier();
     }
 
+    fn to_memory(&mut self, part: Shared) {
+        let memory = &mut self.0.borrow_mut().memory;
+        let offset = part.start().addr().get() - memory.start.addr().get();
+        memory.to_memory(offset, part.length());
+    }
+
     fn now(&mut self) -> u64 {
         self.time()
     }
@@ -684,6 +797,15 @@ impl Chip {
         }
     }
 
+    fn entry_as_cpu(&self, ring: u64, index: u64) -> Entry {
+        let word = |i: u64| self.memory.read_word_as_cpu(ring + index * 16 + 4 * i);
+        Entry {
+            flags: word(0),
+            options: word(1),
+            address: u64::from(word(3)) << 32 | u64::from(word(2)),
+        }
+    }
+
     /// The chip is done with an entry: new flags, and the rest spoiled.
     fn finish(&mut self, ring: u64, index: u64, flags: u32) {
         let at = ring + index * 16;
@@ -694,30 +816,42 @@ impl Chip {
         self.memory.write_word(at, flags);
     }
 
-    /// The receive entry a barrier reports, after noticing those that the
-    /// driver gave back.
-    fn receive_entry_in_work(&mut self) -> Entry {
-        // Where the driver's layout puts it; the chip may not know yet.
-        let ring = MODEL_BUS + 4096;
-        loop {
-            let back = self.rx_filled.max(1);
-            let entry = self.entry(ring, (self.rx_next + 256 - back) % 256);
-            if self.rx_filled == 0 || entry.flags & OWN == 0 {
-                return entry;
+    /// Where the driver's layout puts it; the chip may not know yet.
+    const RECEIVE_RING: u64 = MODEL_BUS + 4096;
+
+    /// Entry number `back` before the next one to fill.
+    const fn filled(&self, back: u64) -> u64 {
+        (self.rx_next + 256 - back) % 256
+    }
+
+    /// Forget filled entries that the chip owns again.
+    fn notice_what_came_back(&mut self) {
+        while self.rx_filled > 0 {
+            let oldest = self.entry(Self::RECEIVE_RING, self.filled(self.rx_filled));
+            if oldest.flags & OWN == 0 {
+                return;
             }
             self.rx_filled -= 1;
         }
     }
 
     fn barrier(&mut self) {
-        let transmit = self.entry(MODEL_BUS, self.tx_next);
-        let receive = self.receive_entry_in_work();
+        if self.memory.cache == Cache::Evicting {
+            self.memory.to_memory(0, BLOCK_SIZE);
+        }
+        self.notice_what_came_back();
+        let transmit = self.entry_as_cpu(MODEL_BUS, self.tx_next);
+        let oldest = self.filled(self.rx_filled.max(1));
+        let receive = self.entry_as_cpu(Self::RECEIVE_RING, oldest);
         self.record(Event::Barrier { transmit, receive });
-        // The driver has made the entry ready to go back. This barrier is the
-        // last thing that holds its reads of the frame before the hand-back,
-        // so from here on the buffer may change under it.
-        if self.rx_filled > 0 && receive.address != SPOILED_ADDRESS {
-            self.memory.write_bytes(receive.address, &[0xa5; 64]);
+        // Entries that the driver has made ready to go back. This barrier is
+        // the last thing that holds its reads of the frame before the
+        // hand-back, so from here on the buffer may change under it.
+        for back in 1..=self.rx_filled {
+            let entry = self.entry_as_cpu(Self::RECEIVE_RING, self.filled(back));
+            if entry.flags & OWN == 0 && entry.address != SPOILED_ADDRESS {
+                self.memory.spoil(entry.address);
+            }
         }
     }
 
@@ -1147,7 +1281,7 @@ impl Chip {
     }
 
     fn store(&mut self, bytes: &[u8], flags: u32) -> Delivery {
-        self.receive_entry_in_work();
+        self.notice_what_came_back();
         let Entry {
             flags: entry,
             address,
@@ -1349,6 +1483,7 @@ mod tests {
             chip.settings.gate = 0;
             chip.bus_master = true;
             chip.negotiated_at = Some(0);
+            chip.memory.write_word(MODEL_BUS + 4096, 0);
         }
         assert_eq!(model.deliver_raw(&[0; 64], 0), Delivery::Lost);
         assert_eq!(model.counters().lost, 1);
@@ -1367,6 +1502,32 @@ mod tests {
         assert!(!reach(MODEL_BUS - 1, 1));
         assert!(!reach(0, 4));
         assert!(!reach(u64::MAX, 4));
+    }
+
+    #[test]
+    fn without_coherence_neither_side_sees_the_other_unasked() {
+        for cache in [Cache::Coherent, Cache::Kept, Cache::Evicting] {
+            let model = Model::new();
+            model.set_cache(cache);
+            let mut chip = model.0.borrow_mut();
+            let at = MODEL_BUS + 64;
+            let cached = chip.memory.start.as_ptr().wrapping_add(64).cast::<u32>();
+            // SAFETY: inside the allocation, aligned, and nobody else's.
+            unsafe { cached.write_volatile(7) };
+            let sees = |chip: &Chip| chip.memory.read_word(at) == 7;
+            assert_eq!(sees(&chip), cache == Cache::Coherent);
+            chip.barrier();
+            assert_eq!(sees(&chip), cache != Cache::Kept);
+            chip.memory.to_memory(64, 64);
+            assert!(sees(&chip));
+            chip.memory.write_word(at, 8);
+            let as_cpu = chip.memory.read_word_as_cpu(at);
+            assert_eq!(as_cpu == 8, cache == Cache::Coherent);
+            // Not changed by the CPU, so not written over the chip's.
+            chip.memory.to_memory(64, 64);
+            assert_eq!(chip.memory.read_word(at), 8);
+            assert_eq!(chip.memory.read_word_as_cpu(at), 8);
+        }
     }
 
     #[test]

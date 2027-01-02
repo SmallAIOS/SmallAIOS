@@ -21,6 +21,7 @@ Design decisions and open board work are in
 | Frames | 60 to 1518 bytes without the check bytes: 1500 bytes of content and one VLAN tag. Shorter ones are filled up with zeros before sending |
 | Receive filter | Our address, broadcast and multicast. Never every frame |
 | Memory | One block of about 1 MiB that the caller hands over: two rings of 256 entries, one 2 KiB buffer per entry. It may lie above 4 GiB |
+| CPU caches | The chip need not see them: every hand-over goes through memory. Lines of the cache may be 64 bytes at most (`memory::cache_fits`) |
 | Work per poll | One start-up step, or 64 frames each way. No call waits |
 
 Left out: interrupts (they stay masked), jumbo frames, checksum and
@@ -38,7 +39,8 @@ What that means for the link, only the board can show.
 ## How to use it
 
 1. Hand `Rtl8168::new` an implementation of the `Registers` trait and a
-   `DmaBlock`. `Rtl8168::receive_only` takes the same and never switches the
+   `DmaBlock`. The trait's `to_memory` has to write a part of the block from the
+   CPU's cache to memory, drop the cached copy, and end with a barrier. `Rtl8168::receive_only` takes the same and never switches the
    transmitter on.
 2. Call `poll` until it returns `NeedsBusMaster`. The chip is now reset and
    knows only the driver's memory.
