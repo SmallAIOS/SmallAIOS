@@ -462,7 +462,7 @@ from the visit's sheet: the logs carry neither.
 | Equal bits in the compared passes | 169 of 169 for the first token, 7,400 of 7,400 in the second pass | yes |
 | Nothing read above 2133 MHz | none of the 152 readings, and none of the 20 `clocks:` lines made meanwhile | yes, so the memory was at the target |
 | `GIVEN BACK` came, by a later reading | `seen at 204000000 Hz 1021 ms after the request` | yes |
-| The power controller answers after the stage | That reading, and the temperature in the 13 heartbeats after it | yes |
+| The power controller answers after the stage | That reading, and the temperature in the 12 heartbeats after it | yes |
 | No `FALL BACK`, `STOP,`, `NOT CONFIRMED` or `outside the limits table` | none in either log | yes |
 | `DONE` came | in both | yes |
 
@@ -496,8 +496,11 @@ the highest of all looks.
 | 10 s of launches, no floor; the memory went to 2133 MHz by itself | 10 | 10.24 W | 7.97 W | 13.064 W, 2.584 A * |
 | 10 s of launches with the floor | 10 | 10.66 W | 9.81 W | 13.063 W, 2.592 A * |
 | Step 10, with the floor | 22 | 9.63 W | 8.66 W | 11.953 W, 2.368 A * |
-| The watch: GPU on, no work, floor held | 119 | 8.46 W | 8.09 W | 8.49 W |
+| The watch: GPU on, no work, floor held | 118 | 8.46 W | 8.37 W | 8.49 W |
 | After the floor | 12 | 7.81 W | 7.77 W | 7.85 W |
+
+One line of 8.09 W lies between the last two rows: it came after the request that takes
+the floor back and before the reading that showed it gone.
 
 **What the floor costs at rest is about 0.65 W**, the difference of the last two rows.
 Under load it cost nothing that shows, because the memory goes there by itself.

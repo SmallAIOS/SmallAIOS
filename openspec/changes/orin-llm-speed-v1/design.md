@@ -153,12 +153,12 @@ Calculated on 2027-01-01 from one boot with the memory held at 2133 MHz (V3, `do
 | S1 | beside the launches | 1662 if all of it went; **910** at the goal of 100 us | 17.7 and 13.9 at the goal | 7,520 x 121 us |
 | S2 | beside, and the fixed cost | 739 | 16.5 and 13.6 | 2,584 submits fewer x 286 us, as if a product in a group cost the CPU nothing, which it does |
 | S3 | the prompt's launches | **1973** | 42.5, answer unchanged | 5,376 launches fewer x 286 us, and the weights read 5 times and not 37, as if memory alone limited the kernel |
-| S4 | the rest | 733 | 16.2 and 14.5 | as if the CPU's operators cost nothing |
+| S4 | the rest | 733 | 16.2 and 14.5 | as if the CPU's operators cost nothing. Too high: the rest also holds the looks after the PMU between launches, which S4 does not touch. S0 prints their share |
 | S5 | the CPU-alone answer | 0 for the GPU's answer | | one core works beside the GPU (point 13) |
 | S6 | the rest, and with S6e everything beside | 733 for S6a to S6d; with S6e 2395 | | the moved operators then cost time on the GPU; how much was never measured |
 | T3 | the CPU's rate | **a loss of up to 965** | 10.3 and 8.3 | 1984 to 1420.8 MHz: 1.40 times the time for the 2435 ms that are the CPU's |
 | T4 | the launches | 553 at 612 MHz | 15.5 and 12.5 | two units at twice the clock do as much arithmetic as four; at most the part that goes with the clock alone halves |
-| T5 | T2 to T4 together | a loss of 412, if both bounds above came true | 9.7 and 9.5 | for the like-for-like table, not for speed |
+| T5 | T2 to T4 together | a loss of 412, if both bounds above came true | 11.7 and 9.4 | for the like-for-like table, not for speed |
 
 What follows from it:
 
@@ -228,7 +228,7 @@ The last two are also planned in `llm-host-comparison-v1`. Whichever change land
 *Alternative:* thin first and compare whole-pass times. Rejected: one figure cannot say which removed check paid.
 
 ### 2. Speed is counted as the comparison counts it
-Prompt rate is prompt tokens divided by the time until the first answer token is known. Answer rate is the answer tokens after the first, the end included, divided by the time between first and last. These are the definitions of `llm-host-comparison-v1`, and B-gpu-prompt and B-gpu-answer already follow them. Each stage's figure is the median of at least 3 boots, with lowest and highest. Seven steps are few; once that change's longer question exists, each stage runs it as well, and the 7-step figure is called provisional.
+Prompt rate is prompt tokens divided by the time until the first answer token is known. Answer rate is the answer tokens after the first, the end included, divided by the time between first and last. These are the definitions of `llm-host-comparison-v1`, and B-gpu-prompt and B-gpu-answer already follow them. Each stage's figure is the median of at least 3 boots, with lowest and highest. S0 is the exception, with one boot (changed from three on 2027-01-02, after its review): it claims no speed, and its split is a mean over 7,520 launches within the boot. Two boots without it already show how little the totals move: prompt 10.75 and 10.71, answer 8.38 and 8.41 tokens/s, 228 and 231 us beside a launch. Its figures are marked as a single run, as the spec's "One boot only" asks, and how much the single parts differ between boots is not known. Two more boots follow only if the parts do not add up, a rate is more than 2 % from those two boots, or the time beside a launch more than 5 % (margins chosen by the reviewer). Seven steps are few; once that change's longer question exists, each stage runs it as well, and the 7-step figure is called provisional.
 
 Each result carries GPC, memory and CPU rates, the number of cores, the highest temperature, and the power: from T1 on the module's input as its own sensor reads it, and the meter's reading as well in every run made once a meter exists, each named by where it was read. A value not measured is written as "not measured".
 
@@ -780,7 +780,7 @@ Still open, each with a recommendation:
 
     What the yes does not hold: any other rate, client or unit, a cap, a rate set on clock 31, the stages T3 to T5, and **the go for visit V3, which is still open**. It is asked separately, after the second review of task 10.3 has said GO.
 25. **May T4, the GPU with two units and a higher clock, go before T3, the slower CPU?** New on 2027-01-01, from V3. The plan and the code ask for T3 first. V3's time split says that T3 makes our answers slower (by 27 % at most, calculated), because two thirds of the time are the CPU's; its use is the like-for-like table and nothing else. Recommended: yes, T4 first and T3 directly before T5. Nothing in T4 rests on T3: another clock, another limit row, the same looks. What changes is the power before the step: the CPU then still runs at 1984 MHz, above Linux's 1420.8 MHz, so the module starts from a higher figure. It is measured in the same boot, and the limits of decision 15 hold.
-26. **May a speed stage's visit also hold the memory at 2133 MHz?** New on 2027-01-01. S0 to S4 are planned at the rates that the board chooses, and T2's yes was for one visit. Recommended: yes, as one boot more with `t2` in the stage file at each such visit, beside the three without it, under T2's rules and limits. Without it every speed figure stays at 665.6 MHz, where the GPU's part looks larger than it will be.
+26. **May a speed stage's visit also hold the memory at 2133 MHz?** New on 2027-01-01. S0 to S4 are planned at the rates that the board chooses, and T2's yes was for one visit. Recommended: yes, as one boot more with `t2` in the stage file at each such visit, beside those without it, under T2's rules and limits. Without it every speed figure stays at 665.6 MHz, where the GPU's part looks larger than it will be.
 
 ## Risks / Trade-offs
 
