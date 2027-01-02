@@ -342,6 +342,8 @@ pub fn end_fatal() -> ! {
     interrupts::irq_mask();
     crate::tick::stop();
     if !IN_CHARGE.load(Relaxed) {
+        #[cfg(feature = "orin-net")]
+        crate::orin_net::cut_off();
         #[cfg(feature = "boot-screen")]
         crate::live_panel::stopped(false);
         crate::halt_loop();
@@ -359,8 +361,12 @@ pub fn end_fatal() -> ! {
         }
         0 => {
             work_gate::refuse(Reason::PoweringOff);
-            if full_speed_if_ready() {
-                FAN_TOLD.store(true, Relaxed);
+            let fan_runs = full_speed_if_ready();
+            FAN_TOLD.store(fan_runs, Relaxed);
+            // The fan comes first. Should this fail, it is not tried again.
+            #[cfg(feature = "orin-net")]
+            crate::orin_net::cut_off();
+            if fan_runs {
                 uart::puts("\n[fan]  Full speed, and nothing else runs. Switch off by hand\n");
                 #[cfg(feature = "boot-screen")]
                 crate::live_panel::stopped(true);
@@ -380,6 +386,9 @@ pub fn end_fatal() -> ! {
         }
         _ => {}
     }
+    // Only if the first round did not get there.
+    #[cfg(feature = "orin-net")]
+    crate::orin_net::cut_off();
     crate::halt_loop()
 }
 

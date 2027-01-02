@@ -75,6 +75,16 @@ if [ $# -eq 10 ]; then
         echo "FAIL: the model of the chip is in the board's image"
         failed=1
     fi
+    # The exception that QEMU's stand-in chip gets comes with this flag.
+    if ! grep -q '"net-not-known"' "$here/../arch/aarch64/src/orin_net.rs"; then
+        echo "FAIL: no flag net-not-known in the source, so looking for it shows nothing"
+        failed=1
+    elif lines "$net" | grep -cE 'net-not-known|pcie-memory|TEST: ' >/dev/null; then
+        echo "FAIL: an exception for QEMU's devices is in the board's image"
+        failed=1
+    else
+        echo "ok    no exception for QEMU's devices in $(basename "$net")"
+    fi
 fi
 
 # The calls that store a firmware setting or restart the machine are behind

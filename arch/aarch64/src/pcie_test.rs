@@ -28,6 +28,9 @@
 //! | `watch-soon` | the last look comes after 15 seconds |
 //! | `keep-there` | with `pcie-keep`: somebody else has installed an ACPI entry |
 //! | `keep-refused` | UEFI refuses to install ours |
+//! | `net-not-known` | with `orin-net`: no exception for a chip without a PCI Express capability |
+//! | `net-stuck` | writes to the chip's PCI command go nowhere |
+//! | `net-unleash` | when the driver has stopped, the chip may use memory again; then `panic@net` or `brk@net` |
 //! | `exit-twice` | UEFI refuses the first try to leave it |
 
 #![cfg(all(feature = "pcie-probe-test", target_os = "uefi"))]
@@ -132,6 +135,10 @@ pub(crate) fn before_exit() {
         let command = (MACHINE.ecam + (1 << 20) + 4) as *mut u32;
         // SAFETY: the command register of QEMU's device.
         unsafe { command.write_volatile(command.read_volatile() & 0xFFFF | 0b10) };
+        if has("net-stuck") {
+            // SAFETY: as above. Bus mastering too, as on the board.
+            unsafe { command.write_volatile(command.read_volatile() & 0xFFFF | 0b100) };
+        }
         if has("pcie-running") {
             // SAFETY: as above. Its second address register, whose bus
             // addresses are the CPU's, and the command register there.

@@ -14,6 +14,13 @@
 
 #![no_std]
 
+// What QEMU's stand-ins are let off with must not get into a board's image.
+#[cfg(all(feature = "pcie-probe-test", feature = "tegra234"))]
+compile_error!("`pcie-probe-test` is for QEMU, `tegra234` for the board");
+// A fatal error must be able to keep the chip off memory (`cooling.rs`).
+#[cfg(all(feature = "orin-net", feature = "contained"))]
+compile_error!("`orin-net` does not go with `contained`");
+
 // Bare-metal entry. References linker-defined `__bss_start` / `__bss_end` /
 // `__stack_top` symbols that come from `arch/aarch64/linker*.ld`, so it only
 // makes sense for `target_os = "none"` builds. The UEFI bin (`smallaios-uefi`,

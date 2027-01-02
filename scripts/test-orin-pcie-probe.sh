@@ -329,6 +329,12 @@ boot net-other "$el2" "$virtio" pcie-memory "$unused"
 boot net-off "$el2" "$rtl8139" pcie-memory,pcie-power-off "$unused"
 boot net-dead "$el2" "$rtl8139" pcie-memory,pcie-dead "$unused"
 boot net-not-an-orin "$el2" "$e1000e" - "$unused"
+boot net-not-known "$el2" "$rtl8139" pcie-memory,net-not-known "$unused"
+boot net-stuck "$el2" "$rtl8139" pcie-memory,net-stuck,watch-soon "$last"
+by_hand='Switch off by hand'
+boot net-panic "$el2" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
+boot net-panic-el1 "$el1" "$rtl8139" pcie-memory,net-unleash,panic@net "$by_hand"
+boot net-brk "$el2" "$rtl8139" pcie-memory,net-unleash,brk@net "$by_hand"
 printf 'address=192.0.2.10/24\n' > "$work/address"
 printf 'address=nonsense\n' > "$work/nonsense"
 use "$reply"
@@ -352,6 +358,29 @@ done
 none='NOT STARTED: the probe did not find the port alive and the chip configured. Nothing was written'
 for name in net-no-device net-asleep net-other net-off net-dead net-not-an-orin; do
     expect $name "$candidate" "$none" 'heartbeat [0-9]+ .*unexpected=0 net=off' "!PCI command" '!FATAL' '!PANIC'
+done
+# A chip of which it is not known whether its link stays awake gets no write.
+expect net-not-known "$configured" "$candidate" \
+    'NOT STARTED: it is not known that the PCIe link stays awake. Nothing was written' \
+    'heartbeat [0-9]+ .*unexpected=0 net=off' '!no power saving in port' '!PCI command' '!FATAL' '!PANIC'
+# The chip's command register takes nothing, and bus mastering was on.
+alarm='THE CHIP MAY STILL USE MEMORY. Switch the board off'
+expect net-stuck "$candidate" "$took" 'DRIVER STOPPED' "$alarm" 'heartbeat [0-9]+ .*unexpected=0 net=SWITCH-OFF' \
+    "$last" '!PCI command took it' '!use memory' '!FATAL' '!PANIC'
+[ "$(grep -ac "$alarm" "$logs/net-stuck.log")" = 1 ] || fail net-stuck "the alarm did not come exactly once"
+# command <name>   The low half of the chip's second word, from the monitor.
+command() { sed -n '/^== chip/,$p' "$logs/$1.monitor" | grep -m1 '^[0-9a-f]\{16\}:' | grep -oP '^\S+ \S+ 0x....\K....'; }
+[ "$(($((0x$(command net-stuck))) & 4))" = 4 ] || fail net-stuck "QEMU says that the chip may not use memory"
+# A fatal error takes the access away, once, and the end is as without a chip.
+cut='the chip was told to keep off memory. Nobody checks'
+for name in net-panic net-panic-el1 net-brk; do
+    error=PANIC
+    [ $name != net-brk ] || error='exc. FATAL'
+    expect $name "$refused" 'TEST: the chip may use memory, and now the end' "$error" \
+        "$cut" 'fan.  Full speed, and nothing else runs. Switch off by hand'
+    [ "$(grep -ac "$cut" "$logs/$name.log")" = 1 ] || fail $name "the chip was not told exactly once"
+    [ "$(grep -acE 'PANIC|exc. FATAL' "$logs/$name.log")" = 1 ] || fail $name "more than one fatal error"
+    [ "$(command $name)" = 0402 ] || fail $name "the chip's command is $(command $name)"
 done
 expect reply-no-file 'no network file, opening it failed, so this boot only listens' 'Calling ExitBootServices' \
     "$candidate" 'this build sends' "$refused" 'net=stopped' "$mac" '!FATAL'

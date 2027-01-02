@@ -18,6 +18,9 @@
 //! - `r8169_main.c` of Linux v6.12: the few registers of the chip.
 //! - `arm-smmu.h` of Linux v6.12: the SMMU's global control register.
 
+#[cfg(feature = "orin-net")]
+use core::sync::atomic::{AtomicU64, Ordering};
+
 // ─── The port ────────────────────────────────────────────────────────────────
 
 /// `TEGRA234_CLK_PEX2_C8_CORE`.
@@ -540,9 +543,11 @@ pub struct State {
 
 #[cfg(feature = "orin-net")]
 impl State {
+    /// Whether the chip's command is this one. An answer of all ones is none:
+    /// that is how the bus says that nobody is there.
     pub const fn is(self, grant: Grant) -> bool {
         const BOTH: u16 = COMMAND_MEMORY | COMMAND_MASTER;
-        self.command & BOTH == grant.value() as u16 & BOTH
+        self.command != u16::MAX && self.command & BOTH == grant.value() as u16 & BOTH
     }
 
     /// Whether an access was refused since `before`.
@@ -564,6 +569,57 @@ impl<A: EcamWrite> Space<A> {
             command: both as u16,
             status: (both >> 16) as u16,
         })
+    }
+}
+
+/// Whether the driver may start with what [`Space::link_may_sleep`] found.
+/// Linux switches the link's energy saving off before it touches the PCIe side
+/// of the chip. This kernel has no write for it, so it must be off, and "not
+/// known" is not "off". `has_none` is for QEMU's stand-in alone, a chip older
+/// than PCI Express: it has no such thing to switch.
+#[cfg(feature = "orin-net")]
+pub const fn stays_awake(may_sleep: Option<bool>, has_none: bool) -> Result<(), &'static str> {
+    match may_sleep {
+        Some(false) => Ok(()),
+        None if has_none => Ok(()),
+        Some(true) => Err("the PCIe link may go to sleep by itself"),
+        None => Err("it is not known that the PCIe link stays awake"),
+    }
+}
+
+/// The last thing a kernel does to the chip when it ends by a fatal error:
+/// one write, [`Grant::Registers`], without a lock and without asking whether
+/// it helped. Whoever takes it first does it; there is no second time, so an
+/// error in it cannot come back here.
+#[cfg(feature = "orin-net")]
+pub struct LastWrite(AtomicU64);
+
+#[cfg(feature = "orin-net")]
+impl LastWrite {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// From now on there is something to do. `ecam` is where the CPU finds
+    /// configuration space.
+    pub fn arm(&self, ecam: u64) {
+        self.0
+            .store(ecam + COMMAND_OF_CHIP as u64, Ordering::Release);
+    }
+
+    /// Where to write what, once.
+    pub fn take(&self) -> Option<(u64, u32)> {
+        match self.0.swap(0, Ordering::AcqRel) {
+            0 => None,
+            at => Some((at, Grant::Registers.value())),
+        }
+    }
+}
+
+#[cfg(feature = "orin-net")]
+impl Default for LastWrite {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

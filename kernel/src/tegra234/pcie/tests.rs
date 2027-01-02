@@ -571,6 +571,9 @@ mod writes {
         // Memory access off is neither.
         space.0.chip[1] = 0x0010_0400;
         assert!(!space.state().unwrap().is(Grant::Registers));
+        // Nobody there.
+        space.0.chip[1] = u32::MAX;
+        assert!(!space.state().is_ok_and(|s| s.is(Grant::RegistersAndMemory)));
         space.0.dead = Some(WHERE_CHIP + 4);
         assert_eq!(space.grant(Grant::Registers), Err("fault"));
         assert_eq!(space.state(), Err(ReadError::Failed("fault")));
@@ -591,6 +594,34 @@ mod writes {
             let now = space.state().unwrap();
             assert_eq!(now.was_refused_since(before), counts, "bit {bit}");
         }
+    }
+
+    #[test]
+    fn a_link_of_which_nothing_is_known_does_not_count_as_awake() {
+        assert_eq!(stays_awake(Some(false), false), Ok(()));
+        let asleep = Err("the PCIe link may go to sleep by itself");
+        assert_eq!(stays_awake(Some(true), false), asleep);
+        assert_eq!(stays_awake(Some(true), true), asleep, "no exception");
+        let unknown = Err("it is not known that the PCIe link stays awake");
+        assert_eq!(stays_awake(None, false), unknown);
+        assert_eq!(stays_awake(None, true), Ok(()), "QEMU's stand-in");
+        // One odd entry makes the whole list worthless.
+        let mut space = board();
+        space.0.chip[0x34 / 4] = 0x0C;
+        let header = space.header(CHIP).unwrap().unwrap();
+        let list = space.capabilities(CHIP, &header).unwrap();
+        assert!(list.malformed.is_some());
+        let found = space.link_may_sleep(CHIP, &list).unwrap();
+        assert_eq!(stays_awake(found, false), unknown);
+    }
+
+    #[test]
+    fn the_last_write_is_made_once_and_forbids_memory() {
+        let last = LastWrite::new();
+        assert_eq!(last.take(), None, "nothing was begun");
+        last.arm(0x28_0000_0000);
+        assert_eq!(last.take(), Some((0x28_0010_0004, 0x0402)));
+        assert_eq!(last.take(), None, "an error in it does not repeat it");
     }
 
     #[test]

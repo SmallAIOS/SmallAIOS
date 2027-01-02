@@ -18,6 +18,12 @@
 //! show it. Nobody has set up the SMMU for it; if the SMMU blocks it, the
 //! chip reports a failed access, and the driver stops.
 //!
+//! Nobody knows whether the chip sees the CPU's caches here. The driver does
+//! not count on it: what it hands over goes to memory first, line by line.
+//!
+//! The chip is kept off memory again whenever the driver stops, and on a fatal
+//! error of the kernel ([`cut_off`]). If that fails, it is said loudly.
+//!
 //! `orin-net` listens only. `orin-net-reply` also answers one ping, if the
 //! stick has the board's address in `smallaios-net.txt`.
 
@@ -33,12 +39,14 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use smallaios_kernel::screen::panel::Network;
-use smallaios_kernel::tegra234::pcie::{EcamWrite, Grant, ReadError, Space, State, CHIP, PORT};
+use smallaios_kernel::tegra234::pcie::{
+    stays_awake, EcamWrite, Grant, LastWrite, ReadError, Space, State, CHIP, PORT,
+};
 use smallaios_kernel::work_gate;
 #[cfg(feature = "orin-net-reply")]
 use smallaios_net::netif::{parse_network_file, Interface, Ipv4Source, NoTcp, MAX_FILE_LEN};
 use smallaios_net::rtl8168::attach::{Attached, Host};
-use smallaios_net::rtl8168::memory::{DmaBlock, BLOCK_ALIGN, BLOCK_SIZE};
+use smallaios_net::rtl8168::memory::{cache_fits, DmaBlock, Shared, BLOCK_ALIGN, BLOCK_SIZE};
 #[cfg(feature = "orin-net-reply")]
 use smallaios_net::rtl8168::one_reply::OneReply;
 use smallaios_net::rtl8168::regs::{Reg, Registers, Width, Write};
@@ -118,6 +126,13 @@ impl Registers for Chip {
         unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
     }
 
+    fn to_memory(&mut self, part: Shared) {
+        // SAFETY: a part of the block, which is the heap's and mapped. Lines
+        // that the CPU has not changed are not written; the driver changes
+        // none in which the chip owns something. Ends with a barrier.
+        unsafe { to_memory(part.start().as_ptr() as u64, part.length() as u64) };
+    }
+
     fn now(&mut self) -> u64 {
         now_us()
     }
@@ -129,6 +144,10 @@ impl EcamWrite for pcie_probe::Registers {
     fn write(&mut self, offset: u32, value: u32) -> Result<(), Stop> {
         let at = MACHINE.ecam + offset as u64;
         check_device_page(at).map_err(Stop::Blind)?;
+        #[cfg(feature = "pcie-probe-test")]
+        if crate::cooling_test::has("net-stuck") {
+            return Ok(());
+        }
         // SAFETY: device memory, as just checked. `Space::grant` is the only
         // caller, and names the chip's command register.
         unsafe { (at as *mut u32).write_volatile(value) };
@@ -208,6 +227,42 @@ impl Host for Surroundings {
         }
         Ok(())
     }
+
+    fn cannot_forbid(&mut self) {
+        STILL_OPEN.store(true, Ordering::Relaxed);
+        say(format_args!(""));
+        say(format_args!(
+            "THE CHIP MAY STILL USE MEMORY. Switch the board off"
+        ));
+        say(format_args!(""));
+        uart::flush();
+    }
+}
+
+/// It was not possible to take the chip's access to memory away.
+static STILL_OPEN: AtomicBool = AtomicBool::new(false);
+static LAST_WRITE: LastWrite = LastWrite::new();
+
+/// At the end of the kernel by a panic or a fatal exception: keep the chip off
+/// memory, with one write, whatever state the driver is in. Takes no lock and
+/// waits for nothing. Does nothing before [`begin`] and the second time.
+///
+/// Without a look whether it worked: a read could fault. Errors that the bus
+/// reports later stay pending, because they are masked first.
+pub fn cut_off() {
+    let Some((at, value)) = LAST_WRITE.take() else {
+        return;
+    };
+    // SAFETY: the chip's command register, device memory as `prepare` has
+    // checked. Masking aborts is for the better: nothing runs after this.
+    unsafe {
+        asm!("msr daifset, #4", options(nomem, nostack, preserves_flags));
+        (at as *mut u32).write_volatile(value);
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    uart::puts(
+        "\n[net]  the chip was told to keep off memory. Nobody checks. Switch the board off\n",
+    );
 }
 
 // ─── The driver's life ───────────────────────────────────────────────────────
@@ -308,14 +363,24 @@ fn prepare() -> Result<Driver, &'static str> {
     for function in [PORT, CHIP] {
         let header = readable(space.header(function))?.ok_or(UNREADABLE)?;
         let list = readable(space.capabilities(function, &header))?;
-        // Linux switches this off before it touches the PCIe side of the
-        // chip. This kernel has no write for it.
-        if readable(space.link_may_sleep(function, &list))? == Some(true) {
-            return Err("the PCIe link may go to sleep by itself");
-        }
+        #[cfg(not(feature = "pcie-probe-test"))]
+        let has_none = false;
+        #[cfg(feature = "pcie-probe-test")]
+        let has_none = (header.vendor, header.device) == (0x10EC, 0x8139)
+            && list.malformed.is_none()
+            && !crate::cooling_test::has("net-not-known");
+        stays_awake(readable(space.link_may_sleep(function, &list))?, has_none)?;
     }
     say(format_args!("PCIe link: no power saving in port or chip"));
     let before = readable(space.state())?;
+    let caches: u64;
+    // SAFETY: reading this register has no side effects.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) caches, options(nomem, nostack, preserves_flags)) };
+    if !cache_fits(caches) {
+        return Err("the CPU's caches may work in longer lines than the driver is made for");
+    }
+    let command = MACHINE.ecam + ((CHIP.0 as u64) << 20);
+    check_device_page(command)?;
 
     // SAFETY: the layout has a size.
     let start = unsafe { alloc(LAYOUT) };
@@ -357,6 +422,7 @@ fn prepare() -> Result<Driver, &'static str> {
         silent: false,
     };
     let receive_only = !wants_to_answer();
+    LAST_WRITE.arm(MACHINE.ecam);
     Ok(Attached::new(chip, block, surroundings, receive_only))
 }
 
@@ -382,6 +448,15 @@ impl Net {
     fn poll(&mut self) {
         let Some(before) = self.status() else { return };
         if self.shown_failure {
+            // It may still be trying to keep the chip off memory.
+            match self.work.as_mut() {
+                Some(Work::Listening(driver)) => driver.upkeep(),
+                #[cfg(feature = "orin-net-reply")]
+                Some(Work::Answering(interface)) => {
+                    interface.poll(now_us() / 1000, &mut NoTcp);
+                }
+                None => {}
+            }
             return;
         }
         // Should a step never end, this is the last line on serial.
@@ -419,6 +494,8 @@ impl Net {
             self.shown_failure = true;
             say(format_args!("DRIVER STOPPED: {error}"));
             say(format_args!("{status}"));
+            #[cfg(feature = "pcie-probe-test")]
+            fail_if_asked();
         } else if status.step == Step::Running
             && (linked || now.saturating_sub(self.status_at) >= STATUS_INTERVAL_US)
         {
@@ -451,6 +528,18 @@ impl Net {
             // has taken the chip's access to memory away.
             Err(_) => say(format_args!("NO INTERFACE, driver ended")),
         }
+    }
+}
+
+/// Let the chip use memory once more, and end the kernel by a fatal error.
+#[cfg(feature = "pcie-probe-test")]
+fn fail_if_asked() {
+    if crate::cooling_test::has("net-unleash") {
+        let _ = Space(pcie_probe::Registers).grant(Grant::RegistersAndMemory);
+        say(format_args!(
+            "TEST: the chip may use memory, and now the end"
+        ));
+        crate::cooling_test::point("net");
     }
 }
 
@@ -567,6 +656,7 @@ pub fn heartbeat_fields() {
     };
     let c = status.counters;
     let _ = match (status.failure, status.step, status.link) {
+        _ if STILL_OPEN.load(Ordering::Relaxed) => write!(Console, " net=SWITCH-OFF"),
         (Some(Error::DeviceGone), ..) => write!(Console, " net=gone"),
         (Some(_), ..) => write!(Console, " net=stopped"),
         (None, Step::Running, Link::Down) => write!(Console, " net=no-link"),
