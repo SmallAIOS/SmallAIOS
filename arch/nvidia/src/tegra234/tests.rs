@@ -969,6 +969,6 @@ fn a_kernel_for_the_board_knows_one_floor_and_offers_no_stage_with_it() {
     use smallaios_kernel::tegra234::raise::Floor;
     use smallaios_kernel::tegra234::stage::Image;
     assert!(Floor::chosen().is_some());
-    let mut stages = Image::READS.stages.iter();
+    let mut stages = Image::BOARD.stages.iter();
     assert!(!stages.any(|(stage, _)| stage.changes_a_rate()));
 }

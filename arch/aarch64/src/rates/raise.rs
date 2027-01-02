@@ -26,7 +26,10 @@
 //! first. The GPU's step 9 calls [`raise_with`] once its case 1 has passed, and
 //! gives its own launches as the load: 10 s at the memory's own rate, the
 //! floor, and 10 s with it. Step 10 then answers with the floor held, and
-//! [`after_gpu_steps`] takes it back, whatever the steps' end was. If they
+//! [`after_gpu_steps`] takes it back, whatever the steps' end was. While it is
+//! held the memory's rate is read once a second, and another one is a fall
+//! back. That it is given back is said only when a later reading, one to ten
+//! seconds after the request, is lower. If the steps
 //! failed, that is a wrong result to the stage. In QEMU a boot without step 10
 //! raises at once, with a load that only takes time.
 //!
@@ -98,6 +101,9 @@ impl Rate for Memory {
     fn is_at_rest(&self, hz: u64, _: u64) -> bool {
         hz != 0 && hz <= MEMORY_TARGET_HZ
     }
+    fn moves_by_itself(&self) -> bool {
+        true
+    }
 }
 
 /// The working core's rate, and that of every core started after it.
@@ -150,6 +156,9 @@ impl Cpu {
     }
 
     fn write(&mut self, core: u32, value: u32) -> Result<(), Error> {
+        if !SETS_CPU {
+            return Err(Error::NotPermitted);
+        }
         let address = self.register(core).ok_or(Error::BadReply)?;
         say_next(format_args!(
             "writing N = {value} to the rate register of core {core} at {address:#x}"
@@ -226,6 +235,9 @@ impl Rate for Gpc {
         hz(heat::read_rates(Read::Round(CLK_GPC0, rate)))
     }
     fn set(&mut self, hz_asked: u64) -> Result<u64, Error> {
+        if !SETS_GPU {
+            return Err(Error::NotPermitted);
+        }
         hz(heat::change(Change::Gpc {
             hz: hz_asked,
             units: self.units,
@@ -265,6 +277,7 @@ impl fmt::Display for Why {
                 "the rate reported is {reported} Hz, and {promised} Hz was promised"
             ),
             Cause::WrongResult(what) => write!(f, "a wrong result: {what}"),
+            Cause::Trouble(what) => f.write_str(what),
             Cause::BackNotAnswered => {
                 f.write_str("the request for the rate before was not answered or not held")
             }
@@ -277,11 +290,13 @@ struct Table {
     sensor: Sensor,
     /// The rate that is being changed, for serial.
     what: &'static str,
-    /// The rate read before the stage, while the load at it runs.
-    before: Option<u64>,
     /// A rate fell back, or the stage stopped.
     fell: bool,
     stopped: bool,
+    /// The rate before was asked for, and no reading shows that it is back.
+    unconfirmed: bool,
+    /// The sensor is not read again in this boot.
+    given_up: bool,
 }
 
 /// The table with its load: the GPU's launches, or the stand-in's.
@@ -311,6 +326,12 @@ impl Bench for Loaded<'_, '_> {
             None => self.table.load(),
         }
     }
+    fn rest(&mut self) {
+        self.table.rest();
+    }
+    fn trouble(&mut self) -> Option<&'static str> {
+        self.table.trouble()
+    }
     fn fan_full(&mut self) {
         self.table.fan_full();
     }
@@ -326,13 +347,30 @@ impl Bench for Table {
     fn frequency(&self) -> u64 {
         frequency()
     }
+    /// The temperature is asked for anew with each look. An answer that does
+    /// not come makes the look one that failed.
     fn look(&mut self) -> Look {
-        self.sensor.look()
+        Look {
+            millidegrees: heat::millidegrees_now(),
+            ..self.sensor.look()
+        }
     }
     fn load(&mut self) -> Result<(), &'static str> {
+        self.rest();
+        hardware::load()
+    }
+    fn rest(&mut self) {
         crate::cooling::wait(frequency() / 25);
         breathe();
-        hardware::load()
+    }
+    fn trouble(&mut self) -> Option<&'static str> {
+        if hardware::bus_error() {
+            Some(BUS_ERROR)
+        } else if self.sensor.silence.is_final() {
+            Some("10 looks at the sensor in a row failed")
+        } else {
+            None
+        }
     }
     fn fan_full(&mut self) {
         say(format_args!(
@@ -342,10 +380,7 @@ impl Bench for Table {
     fn tell(&mut self, event: Event) {
         let what = self.what;
         match event {
-            Event::Before(rate) => {
-                self.before = rate.ok();
-                say(format_args!("{what}: rate before: {}", Told(rate)));
-            }
+            Event::Before(rate) => say(format_args!("{what}: rate before: {}", Told(rate))),
             Event::Baseline => say(format_args!("{what}: load at the rate before, with looks")),
             Event::Rounded(step, answer) => say(format_args!(
                 "{what}: what a request for {step} Hz would give: {}",
@@ -369,15 +404,14 @@ impl Bench for Table {
                 Shown(look.power),
                 Degrees(look.millidegrees)
             )),
-            // The first load is the one at the rate before, whatever the
-            // plan calls it: the memory has no one rate before.
-            Event::Held(step, highest, looks, gap) => {
-                let hz = self.before.take().unwrap_or(step);
-                say(format_args!(
-                    "{what}: held {hz} Hz: at most {}, in {looks} looks, the longest gap {gap} ms",
-                    Shown(highest)
-                ));
-            }
+            Event::Held(rate, highest, looks, gap) => say(format_args!(
+                "{what}: held {}: at most {}, in {looks} looks, the longest gap {gap} ms",
+                Told(rate),
+                Shown(highest)
+            )),
+            Event::Kept(hz, reads) => say(format_args!(
+                "{what}: the last rate read while it was held: {hz} Hz, as in all {reads} readings"
+            )),
             Event::FallBack(cause) => {
                 self.fell = true;
                 say(format_args!("{what}: FALL BACK, {}", Why(cause)));
@@ -386,6 +420,23 @@ impl Bench for Table {
                 "{what}: asked for the rate before; seen after it: {}",
                 Told(rate)
             )),
+            Event::GivenBack(hz, ms) => say(format_args!(
+                "{what}: GIVEN BACK, seen at {hz} Hz {ms} ms after the request"
+            )),
+            Event::NotConfirmed(last) => {
+                self.unconfirmed = true;
+                match last {
+                    Some(rate) => say(format_args!(
+                        "{what}: NOT CONFIRMED that it is given back. The last later reading: {}. \
+                         Only a power cut ends it for certain",
+                        Told(rate)
+                    )),
+                    None => say(format_args!(
+                        "{what}: NOT CONFIRMED that it is given back: a reading right after the \
+                         request proves nothing. Only a power cut ends it for certain"
+                    )),
+                }
+            }
             Event::Stop(cause) => {
                 self.stopped = true;
                 say(format_args!("{what}: STOP, {}", Why(cause)));
@@ -511,6 +562,9 @@ impl Active {
     /// GPU's power is off: the question is asked again here, right before it,
     /// and the client refuses the strap after any other answer.
     fn send_strap(&mut self) {
+        if !SETS_GPU {
+            return;
+        }
         if !gpu_power_reads_off() {
             say(format_args!(
                 "strap: not sent. It may go only before the GPU's power is on, and the power \
@@ -670,8 +724,8 @@ impl Active {
                 run.look_if_due(&mut Memory, table, boot)
             }
             _ => {
-                look_and_tell(&mut table.sensor);
-                None
+                self.look_without_a_rate();
+                return;
             }
         };
         if end.is_some() {
@@ -682,6 +736,28 @@ impl Active {
                 self.name()
             ));
         }
+    }
+
+    /// A look while this stage holds no rate: before its first request, or after
+    /// it went back. As in stage T1, but a sensor that is given up ends the work
+    /// as well: this stage may not go on to raise a rate without it.
+    fn look_without_a_rate(&mut self) {
+        if self.table.given_up {
+            return;
+        }
+        look_and_tell(&mut self.table.sensor);
+        let Some(why) = self.table.trouble() else {
+            return;
+        };
+        self.table.given_up = true;
+        self.failed = true;
+        say(format_args!(
+            "stage {} ends: {why}. The sensor is not read again in this boot. Resets of its bus \
+             controller after a message that went wrong: {}",
+            self.name(),
+            BUS_RESETS.load(Relaxed)
+        ));
+        no_more_work();
     }
 
     /// The last look before the rates go back, due or not: work that was
@@ -782,6 +858,7 @@ impl Active {
         if !boot.may_work() {
             no_more_work();
         }
+        self.failed |= wrong.is_some();
         let name = self.name();
         let gpu = matches!(self.stage, Stage::T4 | Stage::T5);
         let wanted = match self.stage {
@@ -795,6 +872,8 @@ impl Active {
                     "it stopped"
                 } else if self.table.fell {
                     "it fell back"
+                } else if self.table.unconfirmed {
+                    "nothing shows that the rate before is back. Cut the power"
                 } else {
                     "it did not get to what the line asks for"
                 }
@@ -862,7 +941,7 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
     ));
     let block = read_first();
     let sensor = begin_sensor(stage);
-    let cpu = cpu_of(&block);
+    let cpu = if SETS_CPU { cpu_of(&block) } else { None };
     let mut readings = Readings {
         asked: true,
         sensor: false,
@@ -947,9 +1026,10 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
         table: Table {
             sensor,
             what: "",
-            before: None,
             fell: false,
             stopped: false,
+            unconfirmed: false,
+            given_up: false,
         },
         memory: None,
         cpu: None,
@@ -973,7 +1053,7 @@ pub(super) fn begin(stage: Stage, gpc_mhz: u32) {
     if matches!(stage, Stage::T2 | Stage::T5) {
         goes_on = active.raise_memory(None);
     }
-    if let (true, Stage::T3 | Stage::T5, Some(cpu)) = (goes_on, stage, cpu) {
+    if let (true, true, Stage::T3 | Stage::T5, Some(cpu)) = (SETS_CPU, goes_on, stage, cpu) {
         goes_on = active.raise_cpu(cpu);
     }
     if goes_on && matches!(stage, Stage::T4 | Stage::T5) {
@@ -1058,7 +1138,11 @@ pub(super) fn poll() -> bool {
 
 /// The sensor of a stage that has begun.
 pub(super) fn with_sensor<R>(use_it: impl FnOnce(&mut Sensor) -> R) -> Option<R> {
-    with_active(|slot| slot.as_mut().map(|active| use_it(&mut active.table.sensor))).flatten()
+    with_active(|slot| {
+        let active = slot.as_mut().filter(|active| !active.table.given_up);
+        active.map(|active| use_it(&mut active.table.sensor))
+    })
+    .flatten()
 }
 
 /// How many of the GPU's steps may run in this boot.
@@ -1102,7 +1186,9 @@ pub fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
         let Some(active) = slot else {
             return;
         };
-        if !core::mem::take(&mut active.waits_for_gpu) {
+        // After a stop or a lost sensor nothing is raised. The gate for work is
+        // closed then, so the steps should not have got here.
+        if active.failed || !may_work() || !core::mem::take(&mut active.waits_for_gpu) {
             return;
         }
         active.raise_memory(Some(launch));
@@ -1115,10 +1201,11 @@ pub fn raise_with(launch: &mut dyn FnMut() -> Result<(), &'static str>) {
 }
 
 /// After the GPU's steps: its clock, if the stage has one to raise, and then
-/// the end of the stage. `wrong` says that they failed.
+/// the end of the stage. `wrong` says that they failed: then no clock is
+/// raised on top of that.
 pub fn after_gpu_steps(wrong: Option<&'static str>) {
     let _ = with_active(|slot| {
-        if let Some(active) = slot {
+        if let (Some(active), true, None) = (slot, SETS_GPU, wrong) {
             active.after_gpu();
         }
     });
@@ -1137,6 +1224,9 @@ fn end(wrong: Option<&'static str>) {
     };
     active.finish(wrong);
     // The looks go on, as after stage T1, and begin anew.
+    if active.table.given_up {
+        return;
+    }
     let now = counter();
     let mut sensor = active.table.sensor;
     sensor.watch = Watch::new(sensor.watch.limits());

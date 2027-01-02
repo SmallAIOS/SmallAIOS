@@ -155,6 +155,10 @@ The kernel SHALL send only rates from a list in the image, each with a recorded 
 - **WHEN** the image is built
 - **THEN** its list holds, up to the target, the steps from 306 to 612 MHz that the power controller offers, 2133 MHz for the memory and the one CPU setting that gives 1420.8 MHz
 
+#### Scenario: Stages that an image offers
+- **WHEN** a kernel for the board is built
+- **THEN** the build fails unless the stages it holds are exactly those named in the check, in their order and without a list of rates that goes with them
+
 #### Scenario: Rates above the target before Linux was read there
 - **WHEN** an image is built and the repository records no Linux run in the full-performance mode
 - **THEN** its list holds no rate above the target, and no line of the stage file can make it send one
@@ -248,6 +252,18 @@ The kernel SHALL ask for the rate before the stage, by itself, as soon as a look
 #### Scenario: Fall-back limit of a full-performance stage
 - **WHEN** a stage above the target is built
 - **THEN** its limit for falling back is no higher than one and a half times the highest look of the recorded Linux run in that mode, and no higher than four fifths of the module's documented average power
+
+#### Scenario: A rate that the power controller moves by itself is given back
+- **WHEN** the floor under the memory's rate is taken back at a stage's end
+- **THEN** serial says that it is given back only after a reading at least one second later shows a lower rate than the one held; without such a reading it says that this is not confirmed, and the stage has not passed
+
+#### Scenario: The held memory rate changes
+- **WHEN** a reading of the memory's rate, made about once a second while the floor is held, is another rate than the one asked for, higher or lower, or does not come
+- **THEN** the floor is taken back, and the stage ends as not passed
+
+#### Scenario: Bus error or lost sensor before a rate is raised
+- **WHEN** a bus error is pending at the CPU, or ten looks in a row have failed, in a boot whose stage has not raised its rate yet
+- **THEN** the stage ends, nothing is asked for, no answer and no further step of the GPU starts in that boot, and serial says why
 
 ### Requirement: GPU units are switched off only as Linux does it
 To run the GPU with fewer units, the kernel SHALL send only the one request that the recorded source says Linux sends, with the recorded Linux run's value, before the GPU's power is switched on, and only with a dated owner decision that names it. It SHALL ask for no GPU clock above 306 MHz unless the GPU shows the number of units that a recorded Linux run had at that clock. A stage that runs all units SHALL send no such request.

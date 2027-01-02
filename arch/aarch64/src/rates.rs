@@ -84,7 +84,7 @@ const RECORDED: &[stage::Line] = &[
 
 /// What this image holds.
 #[cfg(not(feature = "rates-test"))]
-const IMAGE: Image<'static> = Image::READS;
+const IMAGE: Image<'static> = Image::BOARD;
 #[cfg(feature = "rates-test")]
 const IMAGE: Image<'static> = crate::rates_test::IMAGE;
 
@@ -93,7 +93,7 @@ const IMAGE: Image<'static> = crate::rates_test::IMAGE;
 fn offered_image() -> &'static Image<'static> {
     #[cfg(feature = "rates-test")]
     if crate::rates_test::judges_as_the_board() {
-        return &Image::READS;
+        return &Image::BOARD;
     }
     &IMAGE
 }
@@ -111,11 +111,18 @@ const RAISES: bool = {
     raises
 };
 
-// A kernel for the board offers no such stage, so nothing in it sends the
-// memory's floor. Whoever adds one must take this away in the same commit, on
-// purpose, and only when the gate of that stage is open (task 10.4 for T2).
+/// Whether this image holds a stage that writes the CPU's rate register, and
+/// one that sends the strap and raises the GPU's core clock. In an image
+/// without them neither is done, and the compiler leaves their code out.
+const SETS_CPU: bool = IMAGE.holds(Stage::T3) || IMAGE.holds(Stage::T5);
+const SETS_GPU: bool = IMAGE.holds(Stage::T4) || IMAGE.holds(Stage::T5);
+
+// The stages that a kernel for the board offers, by name, and with no list of
+// rates. Whoever adds one must name it here in the same commit, on purpose, and
+// only when its gate is open (task 10.4 for T2). One that is named only in
+// `Image::BOARD`, or only here, does not build.
 #[cfg(not(feature = "rates-test"))]
-const _: () = assert!(!RAISES);
+const _: () = assert!(IMAGE.offers_exactly(&[Stage::T0, Stage::T1]));
 
 /// An SError is masked in this kernel and cannot be taken, so one that an
 /// access raised only stays pending at the CPU. Where the board's firmware
@@ -344,9 +351,9 @@ pub fn run() {
             }
         }
         T2 if RAISES => raise::begin(Stage::T2, 0),
-        T3 if RAISES => raise::begin(Stage::T3, 0),
-        T4 if RAISES => raise::begin(Stage::T4, MHZ.load(Relaxed)),
-        T5 if RAISES => raise::begin(Stage::T5, 0),
+        T3 if SETS_CPU => raise::begin(Stage::T3, 0),
+        T4 if SETS_GPU => raise::begin(Stage::T4, MHZ.load(Relaxed)),
+        T5 if SETS_CPU && SETS_GPU => raise::begin(Stage::T5, 0),
         _ => return,
     }
     // Something on the chip's buses went wrong, and nobody knows what. The
@@ -1183,7 +1190,7 @@ fn tell_power(sensor: &mut Sensor, with_gap: bool) {
 mod board {
     use smallaios_kernel::tegra234::i2c::{Registers, I2C2_BASE};
 
-    use super::{BUS_ERROR, RAISES};
+    use super::{BUS_ERROR, SETS_CPU};
     use crate::cooling::counter;
     use crate::{interrupts, one_page, platform};
 
@@ -1240,10 +1247,10 @@ mod board {
     }
 
     /// Write a core's rate register. Only `raise::Cpu` calls, with a value
-    /// of `CpuPlan`. In an image without a stage that changes a rate there
-    /// is no such write at all.
+    /// of `CpuPlan`. In an image without a stage that sets the CPU's rate
+    /// there is no such write at all.
     pub fn write32(address: u64, value: u32) -> Result<(), &'static str> {
-        if !RAISES {
+        if !SETS_CPU {
             return Err("this kernel holds no stage that writes it");
         }
         reach(address)?;

@@ -34,6 +34,11 @@ pub const LOAD_SECONDS: u64 = 10;
 /// Looks while a rate is raised come this often: one more than the plan's
 /// four a second, so that a slow look is not at once a late one.
 pub const LOOKS_PER_SECOND: u64 = 5;
+/// How often, once a second, a rate that moves by itself is read after it was
+/// given back, before the stage says that nobody confirmed it. In the one
+/// source there is the memory took 3.8 s to come down; this is more than twice
+/// as long.
+pub const BACK_READS: u32 = 10;
 
 /// Nothing above these is asked for by any image of this change, whatever
 /// the file says: the rates Linux ran at in its 15W mode.
@@ -306,8 +311,43 @@ impl Image<'_> {
         stages: &[(Stage::T0, &[]), (Stage::T1, &[])],
     };
 
+    /// What a kernel for the board holds. A stage gets in here only when its
+    /// gate is open, and only together with the list of names in
+    /// `arch/aarch64/src/rates.rs` that [`Image::offers_exactly`] is checked
+    /// against when a board kernel is built.
+    pub const BOARD: Image<'static> = Image::READS;
+
+    /// Whether the image holds these stages and no other, in this order, and
+    /// no stage has a list of rates.
+    pub const fn offers_exactly(&self, stages: &[Stage]) -> bool {
+        if self.stages.len() != stages.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < stages.len() {
+            let (stage, rates) = self.stages[i];
+            if stage as u8 != stages[i] as u8 || !rates.is_empty() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Whether the image holds this stage.
+    pub const fn holds(&self, stage: Stage) -> bool {
+        let mut i = 0;
+        while i < self.stages.len() {
+            if self.stages[i].0 as u8 == stage as u8 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// The target stages as far as they are built. Only the tests and QEMU's
-    /// test image hold it: a kernel for the board holds [`Image::READS`]
+    /// test image hold it: a kernel for the board holds [`Image::BOARD`]
     /// until the loads of the real board are wired to these stages and the
     /// stages before are recorded. Stage T4 has three lines: without a rate
     /// (two units at 306 MHz), to 408 MHz, and to 612 MHz.
@@ -439,6 +479,13 @@ pub trait Rate {
     fn is_at_rest(&self, hz: u64, from: u64) -> bool {
         hz == from
     }
+    /// The power controller moves this rate by itself, as it does the
+    /// memory's. Then one reading shows little: it is read again once a second
+    /// while it is held, and given back is only what a later reading shows
+    /// below the rate that was held.
+    fn moves_by_itself(&self) -> bool {
+        false
+    }
 }
 
 /// The rest of the board.
@@ -452,6 +499,13 @@ pub trait Bench {
     /// looks between pieces come at least four times a second. The error
     /// names a wrong result.
     fn load(&mut self) -> Result<(), &'static str>;
+    /// A short wait without load, a twentieth of a second at most.
+    fn rest(&mut self);
+    /// Whether the sensor or the chip's buses are in a state in which nothing
+    /// may be held or started: asked after each look.
+    fn trouble(&mut self) -> Option<&'static str> {
+        None
+    }
     /// The fan to full speed.
     fn fan_full(&mut self);
     /// Something for serial. Each is printed, word for word.
@@ -469,6 +523,8 @@ pub enum Cause {
     OtherRate { promised: u64, reported: u64 },
     /// A token or a compared result was wrong.
     WrongResult(&'static str),
+    /// See [`Bench::trouble`].
+    Trouble(&'static str),
     /// The request for the rate before was not answered, or not held.
     BackNotAnswered,
 }
@@ -494,11 +550,20 @@ pub enum Event {
     /// A look, once a second while a rate is raised.
     Looked(Look),
     /// A step's load is over: its highest look, how many looks, and the
-    /// longest time between two in milliseconds.
-    Held(u64, Option<Power>, u32, u64),
+    /// longest time between two in milliseconds. The rate is the step's; for one
+    /// that moves by itself it is what was read at the end of the load.
+    Held(Result<u64, Error>, Option<Power>, u32, u64),
+    /// A rate that moves by itself was held until now: the last reading, and
+    /// how many there were.
+    Kept(u64, u32),
     FallBack(Cause),
     /// The rate before was asked for, and what is read after it.
     Back(Result<u64, Error>),
+    /// A later reading, this many milliseconds after the request, is below the
+    /// rate that was held: it is given back.
+    GivenBack(u64, u64),
+    /// No later reading has shown that. With the last one, if there was any.
+    NotConfirmed(Option<Result<u64, Error>>),
     Stop(Cause),
     /// No further answer or launch in this boot; the fan is at full speed.
     CutThePower,
@@ -519,6 +584,9 @@ pub enum End {
     Stopped,
     /// The rate before is back after a stage that passed.
     Passed(u64),
+    /// The stage held its rate and asked for the one before, and no reading
+    /// shows that it is back. Not passed.
+    NotConfirmed,
 }
 
 /// What a boot remembers of its stages.
@@ -549,6 +617,9 @@ pub struct Run<'a> {
     reached: u64,
     last_look: Option<u64>,
     last_told: Option<u64>,
+    /// Of a rate that moves by itself, while it is held.
+    last_read: Option<u64>,
+    reads: u32,
     over: bool,
 }
 
@@ -565,6 +636,8 @@ impl<'a> Run<'a> {
             reached: plan.from,
             last_look: None,
             last_told: None,
+            last_read: None,
+            reads: 0,
             over: false,
         })
     }
@@ -581,6 +654,8 @@ impl<'a> Run<'a> {
             reached: plan.from,
             last_look: None,
             last_told: None,
+            last_read: None,
+            reads: 0,
             over: false,
         })
     }
@@ -609,7 +684,7 @@ impl<'a> Run<'a> {
         }
         self.over = true;
         boot.no_more_work = true;
-        if self.ask_back(rate, bench).is_err() {
+        if self.ask_back_now(rate, bench).is_err() {
             return self.stop_now(Cause::BackNotAnswered, bench, boot);
         }
         End::FellBack
@@ -643,7 +718,10 @@ impl<'a> Run<'a> {
                 break;
             }
             let rounded = rate.round(step);
-            bench.tell(Event::Rounded(step, rounded));
+            // A rate that moves by itself has no "round rate": nobody was asked.
+            if !rate.moves_by_itself() {
+                bench.tell(Event::Rounded(step, rounded));
+            }
             match rounded {
                 Ok(answer) if answer == step => {}
                 Ok(_) => {
@@ -711,13 +789,54 @@ impl<'a> Run<'a> {
             }
         }
         let gap = self.watch.longest_gap() * 1000 / bench.frequency().max(1);
+        let read = if rate.moves_by_itself() {
+            rate.read()
+        } else {
+            Ok(step)
+        };
         bench.tell(Event::Held(
-            step,
+            read,
             self.watch.highest(),
             self.watch.looks(),
             gap,
         ));
+        if self.is_raised() {
+            return self.judge_rate(read, rate, bench, boot);
+        }
+        // The load at the rate before: it may have moved, but not above what a
+        // stage starts from.
+        if !matches!(read, Ok(hz) if rate.is_at_rest(hz, self.plan.from)) {
+            self.over = true;
+            return Some(End::NotRaised);
+        }
         None
+    }
+
+    /// Whether a held rate still reads what was asked for. Any other rate, and
+    /// no answer, is a fall back.
+    fn judge_rate<R: Rate, B: Bench>(
+        &mut self,
+        read: Result<u64, Error>,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> Option<End> {
+        let cause = match read {
+            Ok(hz) if hz == self.reached => {
+                // Of another rate nothing was read: the figure is the step's.
+                if rate.moves_by_itself() {
+                    self.last_read = Some(hz);
+                    self.reads = self.reads.saturating_add(1);
+                }
+                return None;
+            }
+            Ok(reported) => Cause::OtherRate {
+                promised: self.reached,
+                reported,
+            },
+            Err(error) => Cause::Refused(error),
+        };
+        Some(self.fall_back(cause, rate, bench, boot))
     }
 
     /// Look if a fifth of a second has passed, and act on it. For the load,
@@ -756,7 +875,35 @@ impl<'a> Run<'a> {
             return Some(End::FellBack);
         }
         let now = bench.now();
-        self.look_at(now, rate, bench, boot)
+        self.look_at(now, rate, bench, boot).or_else(|| {
+            // The last reading of a held rate, whether due or not.
+            (self.is_raised() && rate.moves_by_itself())
+                .then(|| rate.read())
+                .and_then(|read| self.judge_rate(read, rate, bench, boot))
+        })
+    }
+
+    /// One look, judged by the limits. True beside it if it was told, which is
+    /// once a second. The cause, if there is one, and whether it is a stop.
+    fn judge_look<B: Bench>(&mut self, now: u64, bench: &mut B) -> (bool, Option<(Cause, bool)>) {
+        self.last_look = Some(now);
+        let look = bench.look();
+        let told = self
+            .last_told
+            .is_none_or(|last| now.wrapping_sub(last) >= bench.frequency());
+        if told {
+            self.last_told = Some(now);
+            bench.tell(Event::Looked(look));
+        }
+        let verdict = self.watch.look(look, now, bench.frequency());
+        let cause = match (verdict, bench.trouble()) {
+            (Verdict::Stop(sign), _) => Some((Cause::Limit(sign, look), true)),
+            // It explains why a look failed, so it is what serial says.
+            (_, Some(what)) => Some((Cause::Trouble(what), false)),
+            (Verdict::FallBack(sign), None) => Some((Cause::Limit(sign, look), false)),
+            (Verdict::Within, None) => None,
+        };
+        (told, cause)
     }
 
     fn look_at<R: Rate, B: Bench>(
@@ -766,21 +913,15 @@ impl<'a> Run<'a> {
         bench: &mut B,
         boot: &mut Boot,
     ) -> Option<End> {
-        self.last_look = Some(now);
-        let look = bench.look();
-        if self
-            .last_told
-            .is_none_or(|last| now.wrapping_sub(last) >= bench.frequency())
-        {
-            self.last_told = Some(now);
-            bench.tell(Event::Looked(look));
-        }
-        match self.watch.look(look, now, bench.frequency()) {
-            Verdict::Within => None,
-            Verdict::FallBack(sign) => {
-                Some(self.fall_back(Cause::Limit(sign, look), rate, bench, boot))
+        let (told, cause) = self.judge_look(now, bench);
+        match cause {
+            Some((cause, true)) => Some(self.stop(cause, rate, bench, boot)),
+            Some((cause, false)) => Some(self.fall_back(cause, rate, bench, boot)),
+            None if told && self.is_raised() && rate.moves_by_itself() => {
+                let read = rate.read();
+                self.judge_rate(read, rate, bench, boot)
             }
-            Verdict::Stop(sign) => Some(self.stop(Cause::Limit(sign, look), rate, bench, boot)),
+            None => None,
         }
     }
 
@@ -799,11 +940,88 @@ impl<'a> Run<'a> {
         if let Some(wrong) = wrong {
             return self.fall_back(Cause::WrongResult(wrong), rate, bench, boot);
         }
+        if let Some(last) = self.last_read {
+            bench.tell(Event::Kept(last, self.reads));
+        }
         self.over = true;
+        let asked = bench.now();
         match self.ask_back(rate, bench) {
+            Ok(_) if rate.moves_by_itself() => self.confirm_back(asked, rate, bench, boot),
             Ok(hz) => End::Passed(hz),
             Err(()) => self.stop_now(Cause::BackNotAnswered, bench, boot),
         }
+    }
+
+    /// After the request for the rate before, for a rate that moves by itself:
+    /// read it once a second, with looks, until it is below the one that was
+    /// held. The reading right after the request counts for nothing: the rate
+    /// may still be on its way, or may still be held.
+    fn confirm_back<R: Rate, B: Bench>(
+        &mut self,
+        asked: u64,
+        rate: &mut R,
+        bench: &mut B,
+        boot: &mut Boot,
+    ) -> End {
+        let second = bench.frequency();
+        let (mut last, mut reads) = (None, 0);
+        // Where three rates were raised, another one had the looks until now:
+        // the time since this one's own last look says nothing.
+        self.watch.next_step(asked);
+        while reads < BACK_READS {
+            bench.rest();
+            let now = bench.now();
+            let due = |since: Option<u64>| {
+                since.is_none_or(|last| now.wrapping_sub(last) >= second / LOOKS_PER_SECOND)
+            };
+            if due(self.last_look) {
+                match self.judge_look(now, bench).1 {
+                    Some((cause, true)) => return self.stop_now(cause, bench, boot),
+                    // The rate before was asked for already, and is not asked
+                    // for twice.
+                    Some((cause, false)) => {
+                        boot.no_more_work = true;
+                        bench.tell(Event::FallBack(cause));
+                        bench.fan_full();
+                        bench.tell(Event::NotConfirmed(last));
+                        bench.tell(Event::CutThePower);
+                        return End::FellBack;
+                    }
+                    None => {}
+                }
+            }
+            if now.wrapping_sub(asked) < second * u64::from(reads + 1) {
+                continue;
+            }
+            reads += 1;
+            let read = rate.read();
+            last = Some(read);
+            match read {
+                // Above what a stage may hold: not at rest.
+                Ok(hz) if !rate.is_at_rest(hz, self.plan.from) => {
+                    bench.tell(Event::NotConfirmed(last));
+                    return self.stop_now(Cause::BackNotAnswered, bench, boot);
+                }
+                Ok(hz) if hz < self.reached => {
+                    let ms = now.wrapping_sub(asked) * 1000 / second.max(1);
+                    bench.tell(Event::GivenBack(hz, ms));
+                    return End::Passed(hz);
+                }
+                _ => {}
+            }
+        }
+        bench.tell(Event::NotConfirmed(last));
+        End::NotConfirmed
+    }
+
+    /// As [`Self::ask_back`], where nobody waits for later readings: the stage
+    /// fell back or stopped. It says so if that leaves the question open.
+    fn ask_back_now<R: Rate, B: Bench>(&mut self, rate: &mut R, bench: &mut B) -> Result<u64, ()> {
+        let result = self.ask_back(rate, bench);
+        if rate.moves_by_itself() && self.reached != self.plan.from {
+            bench.tell(Event::NotConfirmed(None));
+        }
+        result
     }
 
     /// Ask for the rate before and read it. `Err` if it is not there.
@@ -827,7 +1045,7 @@ impl<'a> Run<'a> {
         boot.no_more_work = true;
         bench.tell(Event::FallBack(cause));
         bench.fan_full();
-        if self.ask_back(rate, bench).is_err() {
+        if self.ask_back_now(rate, bench).is_err() {
             return self.stop_now(Cause::BackNotAnswered, bench, boot);
         }
         bench.tell(Event::CutThePower);
@@ -842,7 +1060,7 @@ impl<'a> Run<'a> {
         boot: &mut Boot,
     ) -> End {
         // Lower is safer, so the rate before is asked for all the same.
-        let _ = self.ask_back(rate, bench);
+        let _ = self.ask_back_now(rate, bench);
         self.stop_now(cause, bench, boot)
     }
 
@@ -1248,6 +1466,8 @@ mod tests {
         /// A wrong result, or 600 ms, in this piece of this phase.
         wrong_at: Option<(usize, usize)>,
         slow_at: Option<(usize, usize)>,
+        /// Trouble from this look of this phase on.
+        trouble_at: Option<(usize, usize)>,
         fan: u32,
         events: Vec<Event>,
     }
@@ -1277,6 +1497,7 @@ mod tests {
                 always: None,
                 wrong_at: None,
                 slow_at: None,
+                trouble_at: None,
                 fan: 0,
                 events: Vec::new(),
             }
@@ -1314,6 +1535,15 @@ mod tests {
                 return Err("a result of the load is wrong");
             }
             Ok(())
+        }
+        fn rest(&mut self) {
+            self.time += 40;
+        }
+        fn trouble(&mut self) -> Option<&'static str> {
+            (self
+                .trouble_at
+                .is_some_and(|(p, n)| self.phase == p && self.looked > n))
+            .then_some("trouble, as the test asked")
         }
         fn fan_full(&mut self) {
             self.fan += 1;
@@ -1365,7 +1595,9 @@ mod tests {
             .events
             .iter()
             .filter_map(|event| match event {
-                Event::Held(step, highest, looks, gap) => Some((*step, *highest, *looks, *gap)),
+                Event::Held(step, highest, looks, gap) => {
+                    Some((step.unwrap(), *highest, *looks, *gap))
+                }
                 _ => None,
             })
             .collect();
@@ -1543,6 +1775,9 @@ mod tests {
             }
             fn load(&mut self) -> Result<(), &'static str> {
                 self.0.load()
+            }
+            fn rest(&mut self) {
+                self.0.rest()
             }
             fn fan_full(&mut self) {
                 self.0.fan_full()
@@ -1830,56 +2065,348 @@ mod tests {
 
     /// The memory: the power controller moves it by itself, so "the rate
     /// before" is any rate up to the floor's.
-    struct Memory(Clock);
+    struct Memory {
+        held: bool,
+        /// What it reads without a floor, one reading after the other. The last
+        /// one stays.
+        free: Vec<Result<u64, Error>>,
+        /// The reading with this number under the floor, from 1, is this one.
+        odd: Option<(u32, Result<u64, Error>)>,
+        /// The firmware answers a floor of nothing, and keeps the floor.
+        keeps: bool,
+        /// What it reads in the load before the floor.
+        under_load: Option<u64>,
+        reads: u32,
+        log: Vec<&'static str>,
+    }
+
+    const FLOOR: u64 = 2133 * MHZ;
+
+    impl Memory {
+        fn new() -> Self {
+            Self {
+                held: false,
+                free: vec![Ok(204 * MHZ)],
+                odd: None,
+                keeps: false,
+                under_load: None,
+                reads: 0,
+                log: Vec::new(),
+            }
+        }
+        /// After the floor was given back.
+        fn then_reads(free: &[u64]) -> Self {
+            let mut memory = Self::new();
+            // The readings before and after the first load, and the one right
+            // after the request.
+            memory.free = vec![Ok(204 * MHZ), Ok(204 * MHZ), Ok(FLOOR)];
+            memory.free.extend(free.iter().map(|hz| Ok(*hz)));
+            memory
+        }
+    }
 
     impl Rate for Memory {
         fn read(&mut self) -> Result<u64, Error> {
-            self.0.read()
+            if self.held {
+                self.reads += 1;
+                return match self.odd {
+                    Some((number, read)) if number == self.reads => read,
+                    _ => Ok(FLOOR),
+                };
+            }
+            if let (Some(hz), true) = (self.under_load, self.log.is_empty()) {
+                // The first reading is before the load.
+                self.under_load = Some(hz);
+                self.reads += 1;
+                return Ok(if self.reads == 1 { 204 * MHZ } else { hz });
+            }
+            if self.free.len() > 1 {
+                self.free.remove(0)
+            } else {
+                self.free[0]
+            }
         }
         fn round(&mut self, hz: u64) -> Result<u64, Error> {
-            self.0.round(hz)
+            Ok(hz)
         }
         fn set(&mut self, hz: u64) -> Result<u64, Error> {
-            self.0.set(hz)
+            self.log.push("set");
+            (self.held, self.reads) = (true, 0);
+            Ok(hz)
         }
         fn back(&mut self) -> Result<u64, Error> {
-            self.0.log.push(("back", 0));
-            // The floor is gone, and the rate is the power controller's.
-            self.0.hz = 665_600 * HZ;
-            Ok(self.0.hz)
+            self.log.push("back");
+            self.held = self.keeps;
+            Ok(0)
         }
         fn is_at_rest(&self, hz: u64, _: u64) -> bool {
-            hz <= 2133 * MHZ
+            hz != 0 && hz <= FLOOR
+        }
+        fn moves_by_itself(&self) -> bool {
+            true
+        }
+    }
+
+    fn hold_memory(memory: &mut Memory, table: &mut Table) -> (End, Run<'static>, Boot) {
+        const STEP: [u64; 1] = [FLOOR];
+        let plan = Plan::new(0, &STEP, &STEP, FLOOR).unwrap();
+        let mut boot = Boot::new();
+        let mut run = Run::begin(plan, Limits::TARGET, &mut boot).unwrap();
+        (run.raise(memory, table, &mut boot), run, boot)
+    }
+
+    #[test]
+    fn a_rate_that_moves_by_itself_starts_at_any_rate_at_rest() {
+        for (hz, end) in [
+            (665_600 * HZ, End::Held(FLOOR)),
+            (FLOOR, End::Held(FLOOR)),
+            (3199 * MHZ, End::NotRaised),
+            (0, End::NotRaised),
+        ] {
+            let (mut memory, mut table) = (Memory::new(), Table::new());
+            memory.free = vec![Ok(hz)];
+            assert_eq!(hold_memory(&mut memory, &mut table).0, end, "{hz}");
+            assert_eq!(memory.log.is_empty(), end == End::NotRaised);
+        }
+    }
+
+    /// The first load is told with the rate that it really ended at, and above
+    /// the target nothing is asked for on top of it.
+    #[test]
+    fn the_rate_told_for_a_load_is_the_one_read_at_its_end() {
+        let (mut memory, mut table) = (Memory::new(), Table::new());
+        memory.under_load = Some(FLOOR);
+        assert_eq!(hold_memory(&mut memory, &mut table).0, End::Held(FLOOR));
+        assert!(table.has(|e| *e == Event::Before(Ok(204 * MHZ))));
+        let held = |e: &&Event| matches!(e, Event::Held(..));
+        for event in table.events.iter().filter(held) {
+            assert!(matches!(event, Event::Held(Ok(FLOOR), ..)), "{event:?}");
+        }
+        assert_eq!(table.events.iter().filter(held).count(), 2);
+        let (mut memory, mut table) = (Memory::new(), Table::new());
+        memory.under_load = Some(3199 * MHZ);
+        assert_eq!(hold_memory(&mut memory, &mut table).0, End::NotRaised);
+        assert!(memory.log.is_empty());
+    }
+
+    /// In the stage that sets all three rates another one has the looks for
+    /// minutes. That is no gap when this one goes back. And only a rate that
+    /// was read is told as read.
+    #[test]
+    fn a_floor_goes_back_well_after_another_rate_had_the_looks() {
+        let (mut memory, mut table) = (Memory::new(), Table::new());
+        let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+        table.time += 120_000;
+        let end = run.finish(None, &mut memory, &mut table, &mut boot);
+        assert_eq!(end, End::Passed(204 * MHZ));
+        assert!(table.has(|e| matches!(e, Event::Kept(FLOOR, _))));
+        assert!(!table.has(|e| matches!(e, Event::FallBack(_))));
+        assert!(boot.may_work());
+
+        let (mut clock, mut table, mut boot) = (Clock::new(), Table::new(), Boot::new());
+        let mut run = Run::begin(plan(), Limits::TARGET, &mut boot).unwrap();
+        let end = run.raise(&mut clock, &mut table, &mut boot);
+        assert!(matches!(end, End::Held(_)));
+        run.finish(None, &mut clock, &mut table, &mut boot);
+        assert!(!table.has(|e| matches!(e, Event::Kept(..))));
+    }
+
+    /// "Given back" is what a later reading shows, from the first one a second
+    /// after the request to the tenth, and never the one right after it.
+    #[test]
+    fn a_floor_is_given_back_only_if_a_later_reading_is_lower() {
+        let slow = |n: usize| {
+            let mut reads = vec![FLOOR; n - 1];
+            reads.push(FLOOR - 1);
+            reads
+        };
+        for (reads, seconds) in [(slow(1), 1), (slow(4), 4), (slow(10), 10)] {
+            let (mut memory, mut table) = (Memory::then_reads(&reads), Table::new());
+            let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+            let end = run.finish(None, &mut memory, &mut table, &mut boot);
+            assert_eq!(end, End::Passed(FLOOR - 1), "{seconds}");
+            let Some(Event::GivenBack(hz, ms)) = table.events.last() else {
+                panic!("{:?}", table.events.last());
+            };
+            assert_eq!(*hz, FLOOR - 1);
+            assert!((seconds * 1000..seconds * 1000 + 50).contains(ms), "{ms}");
+            assert!(boot.may_work() && !table.has(|e| matches!(e, Event::NotConfirmed(_))));
+        }
+        // Too late by one reading; still held; lower at once and not later.
+        let mut keeps = Memory::new();
+        keeps.keeps = true;
+        let mut flicker = Memory::then_reads(&[FLOOR]);
+        flicker.free[2] = Ok(204 * MHZ);
+        for mut memory in [Memory::then_reads(&slow(11)), keeps, flicker] {
+            let mut table = Table::new();
+            let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+            let end = run.finish(None, &mut memory, &mut table, &mut boot);
+            assert_eq!(end, End::NotConfirmed);
+            assert_eq!(
+                table.events.last(),
+                Some(&Event::NotConfirmed(Some(Ok(FLOOR))))
+            );
+            // Asked for once, whatever the readings say.
+            assert_eq!(memory.log, ["set", "back"]);
+            // With looks all the time.
+            let n = table
+                .events
+                .iter()
+                .rposition(|e| matches!(e, Event::Back(_)));
+            let told = table.events[n.unwrap()..]
+                .iter()
+                .filter(|e| matches!(e, Event::Looked(_)));
+            assert!((9..=11).contains(&told.count()));
+        }
+        // No answer, or nothing, is not lower; above the target it is a stop.
+        let (mut memory, mut table) = (Memory::then_reads(&[]), Table::new());
+        memory.free.push(Err(Error::Timeout));
+        let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+        let end = run.finish(None, &mut memory, &mut table, &mut boot);
+        assert_eq!(end, End::NotConfirmed);
+        for hz in [3199 * MHZ, 0] {
+            let (mut memory, mut table) = (Memory::then_reads(&[hz]), Table::new());
+            let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+            let end = run.finish(None, &mut memory, &mut table, &mut boot);
+            assert_eq!(end, End::Stopped);
+            assert!(!boot.may_work());
         }
     }
 
     #[test]
-    fn a_rate_that_moves_by_itself_starts_and_ends_at_any_rate_at_rest() {
-        let steps = [2133 * MHZ];
-        let plan = Plan::new(204 * MHZ, &steps, &steps, 2133 * MHZ).unwrap();
-        let mut clock = Clock::new();
-        clock.hz = 665_600 * HZ;
-        clock.offered = vec![204 * MHZ, 665_600 * HZ, 2133 * MHZ, 3199 * MHZ];
-        let (mut memory, mut table, mut boot) = (Memory(clock), Table::new(), Boot::new());
-        let mut run = Run::begin(plan, Limits::TARGET, &mut boot).unwrap();
+    fn the_looks_are_judged_while_a_floor_is_going_back() {
+        for (bad, end) in [
+            (look(5_000, 3_300, 40_000), End::FellBack),
+            (look(5_000, 4_800, 40_000), End::Stopped),
+        ] {
+            let (mut memory, mut table) = (Memory::new(), Table::new());
+            memory.keeps = true;
+            let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+            table.always = Some(bad);
+            let ended = run.finish(None, &mut memory, &mut table, &mut boot);
+            assert_eq!(ended, end);
+            assert_eq!(memory.log, ["set", "back"], "not asked for twice");
+            assert!(!boot.may_work() && table.fan == 1);
+            assert_eq!(table.events.last(), Some(&Event::CutThePower));
+        }
+    }
+
+    /// A fall back does not wait, and does not say more than it knows.
+    #[test]
+    fn a_fall_back_says_that_the_floor_is_not_confirmed_as_given_back() {
+        let (mut memory, mut table) = (Memory::new(), Table::then(7, look(5_000, 3_300, 40_000)));
+        let (end, _, boot) = hold_memory(&mut memory, &mut table);
+        assert_eq!(end, End::FellBack);
+        assert!(!boot.may_work());
+        let n = table.events.len();
         assert_eq!(
-            run.raise(&mut memory, &mut table, &mut boot),
-            End::Held(2133 * MHZ)
+            table.events[n - 3..],
+            [
+                Event::Back(Ok(204 * MHZ)),
+                Event::NotConfirmed(None),
+                Event::CutThePower
+            ]
         );
-        assert_eq!(
-            run.finish(None, &mut memory, &mut table, &mut boot),
-            End::Passed(665_600 * HZ)
-        );
-        assert!(boot.may_work());
-        // Above the floor's rate it is not at rest: nothing is asked for.
-        let mut clock = Clock::new();
-        clock.hz = 3199 * MHZ;
-        let (mut memory, mut table, mut boot) = (Memory(clock), Table::new(), Boot::new());
-        let mut run = Run::begin(plan, Limits::TARGET, &mut boot).unwrap();
-        assert_eq!(
-            run.raise(&mut memory, &mut table, &mut boot),
-            End::NotRaised
-        );
-        assert!(memory.0.log.is_empty());
+        // Before the floor was asked for there is nothing to confirm.
+        let (mut memory, mut table) = (Memory::new(), Table::new());
+        table.always = Some(look(5_000, 3_300, 40_000));
+        assert_eq!(hold_memory(&mut memory, &mut table).0, End::FellBack);
+        assert!(!table.has(|e| matches!(e, Event::NotConfirmed(_))));
+    }
+
+    /// Under the floor the rate is read once a second, in the load and after
+    /// it: another rate, higher or lower, or no answer, is a fall back.
+    #[test]
+    fn a_held_rate_that_reads_otherwise_later_falls_back() {
+        // Reading 1 is the one right after the request.
+        for odd in [
+            Ok(3199 * MHZ),
+            Ok(665_600 * HZ),
+            Ok(FLOOR - 1),
+            Err(Error::Timeout),
+        ] {
+            for number in [2, 6, 11, 12] {
+                let (mut memory, mut table) = (Memory::new(), Table::new());
+                memory.odd = Some((number, odd));
+                let (end, _, boot) = hold_memory(&mut memory, &mut table);
+                assert_eq!(end, End::FellBack, "{number} {odd:?}");
+                assert!(!boot.may_work());
+                assert_eq!(memory.log, ["set", "back"]);
+                let cause = match odd {
+                    Ok(reported) => Cause::OtherRate {
+                        promised: FLOOR,
+                        reported,
+                    },
+                    Err(error) => Cause::Refused(error),
+                };
+                assert!(table.has(|e| *e == Event::FallBack(cause)));
+            }
+        }
+        // In the work after the load: a second later, and at the last look.
+        for due in [true, false] {
+            let (mut memory, mut table) = (Memory::new(), Table::new());
+            let (end, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+            assert_eq!(end, End::Held(FLOOR));
+            // Once a second in 10 s, one at its end and the one before it.
+            assert!((11..=12).contains(&memory.reads), "{}", memory.reads);
+            memory.odd = Some((memory.reads + 1, Ok(3199 * MHZ)));
+            let end = if due {
+                table.time += 1000;
+                run.look_if_due(&mut memory, &mut table, &mut boot)
+            } else {
+                run.look_now(&mut memory, &mut table, &mut boot)
+            };
+            assert_eq!(end, Some(End::FellBack));
+        }
+        // The last reading is told before the floor goes back.
+        let (mut memory, mut table) = (Memory::new(), Table::new());
+        let (_, mut run, mut boot) = hold_memory(&mut memory, &mut table);
+        assert_eq!(run.look_now(&mut memory, &mut table, &mut boot), None);
+        let reads = memory.reads - 1;
+        run.finish(None, &mut memory, &mut table, &mut boot);
+        assert!(table.has(|e| *e == Event::Kept(FLOOR, reads)));
+    }
+
+    /// A bus error, or a sensor that is given up, seen after a look.
+    #[test]
+    fn trouble_gives_back_what_is_raised_and_ends_the_work() {
+        for phase in [1, 2] {
+            let (mut clock, mut table) = (Clock::new(), Table::new());
+            table.trouble_at = Some((phase, 3));
+            let (end, boot) = go(&mut clock, &mut table);
+            assert_eq!(end, End::FellBack);
+            assert_eq!((table.phase, table.looked), (phase, 4));
+            let cause = Cause::Trouble("trouble, as the test asked");
+            assert!(table.has(|e| *e == Event::FallBack(cause)));
+            assert!(!boot.may_work() && table.fan == 1);
+            assert_eq!(clock.hz, 306 * MHZ);
+        }
+    }
+
+    /// What a kernel for the board offers, by name, and that nothing else gets
+    /// through the check beside it.
+    #[test]
+    fn the_board_image_offers_exactly_these_stages() {
+        const WANTED: &[Stage] = &[Stage::T0, Stage::T1];
+        assert!(Image::BOARD.offers_exactly(WANTED));
+        for stage in Stage::ALL {
+            assert_eq!(Image::BOARD.holds(stage), WANTED.contains(&stage));
+            if WANTED.contains(&stage) {
+                continue;
+            }
+            // One stage more, and one in the place of another.
+            let mut more = Image::BOARD.stages.to_vec();
+            more.push((stage, &[]));
+            assert!(!Image { stages: &more }.offers_exactly(WANTED), "{stage:?}");
+            more.remove(0);
+            assert!(!Image { stages: &more }.offers_exactly(WANTED), "{stage:?}");
+        }
+        // One less, and a list of rates.
+        let less = &Image::BOARD.stages[1..];
+        assert!(!Image { stages: less }.offers_exactly(WANTED));
+        let mut rates = Image::BOARD.stages.to_vec();
+        rates.last_mut().unwrap().1 = &[2133];
+        assert!(!Image { stages: &rates }.offers_exactly(WANTED));
+        assert!(!Image::TARGET.offers_exactly(WANTED));
     }
 }

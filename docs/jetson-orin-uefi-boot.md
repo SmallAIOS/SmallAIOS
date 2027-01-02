@@ -2519,8 +2519,8 @@ What to know when reading serial in these two stages:
 ### The stages that change a rate: built, but in no kernel for the board
 
 The lines below are written and tested against stand-ins in QEMU
-(`scripts/test-orin-rates.sh`, 157 boots, and for `t2` with the GPU's own
-launches `STAGES=1 scripts/test-orin-gpu.sh`, 10 of its 21). **No kernel for the board
+(`scripts/test-orin-rates.sh`, 165 boots, and for `t2` with the GPU's own
+launches `STAGES=1 scripts/test-orin-gpu.sh`, 16 of its 27). **No kernel for the board
 takes them yet**: a board kernel answers each of them with "this image does
 not hold that stage", and asks for nothing; the code that changes a rate is
 not in its image at all. What is missing before they may
@@ -2528,7 +2528,7 @@ be offered is listed after the table.
 
 | Line | What the test image does |
 |---|---|
-| `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0. With `10` in `step.txt` nothing is asked for before the GPU's step 9 has passed its case 1; then the GPU's launches are the load, 10 s before the floor and 10 s with it, step 10 runs with the floor held, and it is taken back before serial says DONE |
+| `t2` | Holds the memory at 2133 MHz with one request (message 83, command 2: a floor), reads the memory's rate before and after, and takes the floor back with the same request and a floor of 0. With `10` in `step.txt` nothing is asked for before the GPU's step 9 has passed its case 1; then the GPU's launches are the load, 10 s before the floor and 10 s with it, step 10 runs with the floor held, and it is taken back before serial says DONE. While it is held the memory's rate is read once a second, and another one than 2133 MHz is a fall back. "GIVEN BACK" comes only from a later reading of a lower rate, one to ten seconds after the request; "NOT CONFIRMED" means that only a power cut ends the floor for certain, and the stage has not passed |
 | `t3` | Computes the rate number for 1420.8 MHz from the power controller's answer (111 if the step is 12.8 MHz), writes it to the working core's rate register, measures the rate with the core's two counters, and writes the number read before back |
 | `t4` | Asks the power controller for the state of the GPU's power domain. Only if the answer is "off": sends the one strap (message 68, command 1, id 3, value 0xC: units 2 and 3 of the GPU off), and reads in the GPU's step 2 which units it shows. No clock is raised. Needs step 2 in `step.txt`; without it the stage ends before anything is sent |
 | `t4 408`, `t4 612` | The same, and then the GPU's core clock from 306 MHz to that rate, through 408 MHz, and back to 306 MHz |
@@ -2555,6 +2555,8 @@ Rules that hold for each of these lines:
   rate before is asked for and read, and no further answer or launch runs
   in the boot. At 25 W, 4.8 A or 85 °C, or if the request for the rate
   before is not answered: **STOP**, and serial asks for the power to be cut.
+- A bus error, or a sensor that failed ten looks in a row, ends the stage
+  whether or not it has raised a rate yet, and no further answer or launch runs.
 - A refusal is not asked twice. A rate that the power controller reports, or
   that is read afterwards, and that is not the one asked for, is a fall back.
   A "round rate" answer that is not the step means the step is not asked for.
@@ -2576,9 +2578,10 @@ Rules that hold for each of these lines:
 
 What is missing before a board kernel may hold these lines:
 
-- For `t2` the gate of its visit: an independent review of the code and the
-  visit sheet, and the owner's answers (tasks 10.3 and 10.4 of
-  `orin-llm-speed-v1`). The memory request itself is chosen: client 2 (the
+- For `t2` the gate of its visit: the second reading of the code and the visit
+  sheet by an independent reviewer, and the owner's go for the visit (tasks 10.3
+  and 10.4 of `orin-llm-speed-v1`; the limits and the request were agreed on
+  2027-01-01). The memory request itself is chosen: client 2 (the
   CPU's cluster 0), in kHz, 2133000, from a public source and not from our
   board.
 - The load of `t3` and `t5`. On the board it must be the CPU's answer between

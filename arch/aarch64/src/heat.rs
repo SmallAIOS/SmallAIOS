@@ -299,6 +299,14 @@ pub fn read_rates(
         .unwrap_or(Err(Error::NotPermitted))
 }
 
+/// The temperature as the sensor shows it now, for a look while a stage holds a
+/// rate: [`millidegrees`] may be a second old and more. The monitor goes on
+/// asking for itself, and judges nothing of this.
+#[cfg(feature = "orin-rates")]
+pub fn millidegrees_now() -> Option<i32> {
+    SENSOR.with(|sensor| sensor.client.temperature(ZONE_TJ_MAX).ok())?
+}
+
 /// One of the few requests of a stage that change something, through the one
 /// client there is.
 #[cfg(feature = "orin-rates")]

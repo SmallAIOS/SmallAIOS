@@ -11,7 +11,7 @@
 //! | `rate-trace` | every request that reaches the power controller is printed word for word, the temperature's apart |
 //! | `rate-old-firmware` | the firmware knows neither message 68 nor 83, and has no memory table |
 //! | `rate-no-floor` | message 83 has no command 2 |
-//! | `image-reads` | the stage file is judged as a kernel for the board judges it: by the two stages that read (`Image::READS`) |
+//! | `image-reads` | the stage file is judged as a kernel for the board judges it: by what it holds (`Image::BOARD`) |
 //! | `rate-recorded-t2` … `-t4`, `-t4-408`, `-t4-612`, `rate-recorded-all` | as if the repository recorded that line of the stage file, or every line, as passed on the board. `t0` and `t1` need none: the repository does record them (`RECORDED` in `rates.rs`) |
 //! | `rate-forget-t1` | as if it did not record `t1` |
 //! | `pins-unset` | the data line's pin has its output off |
@@ -53,6 +53,11 @@
 //! | `memory-no-target` | the table has no 2133 MHz |
 //! | `memory-moves` | the memory is at 665.6 MHz before the stage, by the power controller's own choice |
 //! | `floor-refuse`, `floor-other`, `floor-not-held` | the floor is refused; it is answered with 665.6 MHz; it is answered with 2133 MHz and the memory then reads 665.6 MHz |
+//! | `floor-later=KHZ` | from 1.5 s after the floor was taken on, the memory reads this |
+//! | `floor-at-work=KHZ` | the same, from the moment the boot goes on with its work |
+//! | `floor-kept` | a floor of nothing is answered as it should be, and the floor stays |
+//! | `floor-slow` | the memory still reads 2133 MHz for 2.5 s after the floor is gone |
+//! | `memory-climbs` | in the load before the floor the memory goes to 2133 MHz by itself |
 //! | `floor-back-silent` | the request that takes the floor back is never answered |
 //! | `floor-silent` | the floor is held, and its request is never answered |
 //! | `floor-late` | the floor is held, and the power controller does nothing else for half as long again as the kernel waits for an answer |
@@ -228,8 +233,64 @@ pub fn is_staged() -> bool {
 /// A boot without the GPU's steps has this load, which takes only time.
 pub const HAS_STAND_IN_LOAD: bool = true;
 
+/// When the floor was taken and when it went, for what the memory then reads.
+static FLOOR_AT: AtomicU64 = AtomicU64::new(0);
+static FLOOR_GONE_AT: AtomicU64 = AtomicU64::new(0);
+/// How often the temperature was asked for while the floor was held.
+static HEAT_ASKED: AtomicU32 = AtomicU32::new(0);
+/// A load has begun.
+static LOADED: AtomicBool = AtomicBool::new(false);
+
+fn khz_of(flag: &str) -> Option<u64> {
+    Some(value_of(flag)?.parse::<u64>().ok()? * 1000)
+}
+
+/// Milliseconds since this moment.
+fn since(moment: &AtomicU64) -> u64 {
+    interrupts::vcounter().wrapping_sub(moment.load(Relaxed)) * 1000 / read_cntfrq()
+}
+
+/// The memory's rate, where a stage has something to do with it.
+fn memory_hz() -> Option<u64> {
+    if FLOOR.load(Relaxed) {
+        let later = khz_of("floor-later=").filter(|_| since(&FLOOR_AT) >= 1500);
+        let at_work = khz_of("floor-at-work=").filter(|_| WORK.load(Relaxed));
+        let other = has("floor-not-held").then_some(MEMORY_OTHER_HZ);
+        return Some(later.or(at_work).or(other).unwrap_or(MEMORY_HZ));
+    }
+    let gone = FLOOR_GONE_AT.load(Relaxed) != 0;
+    let on_its_way = gone && has("floor-slow") && since(&FLOOR_GONE_AT) < 2500;
+    let climbs = !gone && has("memory-climbs") && LOADED.load(Relaxed);
+    if on_its_way || climbs {
+        Some(MEMORY_HZ)
+    } else if has("memory-moves") {
+        Some(MEMORY_OTHER_HZ)
+    } else {
+        None
+    }
+}
+
+/// The floor is taken, or given back. Says how closely the temperature was
+/// looked at in between.
+fn floor_changes(held: bool) {
+    let was = FLOOR.swap(held, Relaxed);
+    let now = interrupts::vcounter();
+    if held && !was {
+        FLOOR_AT.store(now, Relaxed);
+        HEAT_ASKED.store(0, Relaxed);
+    } else if was && !held {
+        FLOOR_GONE_AT.store(now, Relaxed);
+        uart::puts("[test] under the floor the temperature was asked for ");
+        uart::put_dec(u64::from(HEAT_ASKED.load(Relaxed)));
+        uart::puts(" times in ");
+        uart::put_dec(since(&FLOOR_AT));
+        uart::puts(" ms\n");
+    }
+}
+
 /// A piece of load. Its result is wrong if a flag says so.
 pub fn load() -> Result<(), &'static str> {
+    LOADED.store(true, Relaxed);
     if raised() && has("load-wrong") {
         return Err("a compared result differs, as the test asked");
     }
@@ -522,7 +583,7 @@ fn set_hz(data: &mut [u32; REPLY_WORDS], hz: u64) {
 static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn floor_without_an_answer() {
-    FLOOR.store(true, Relaxed);
+    floor_changes(true);
     uart::puts("[test] memory floor now held, and nobody is told\n");
 }
 
@@ -552,6 +613,9 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
     let (number, first, second) = (word(0), word(2), word(3));
     let (command, clock) = (first >> 24, first & 0xFF_FFFF);
     let temperature = number == 27 && first == 1;
+    if temperature {
+        HEAT_ASKED.fetch_add(1, Relaxed);
+    }
     if has("rate-trace") && number != 0 && !temperature {
         trace(number, word);
     }
@@ -668,13 +732,8 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
             }
             0
         }
-        (22, 1, 31) if FLOOR.load(Relaxed) => {
-            let held = !has("floor-not-held");
-            set_hz(&mut data, if held { MEMORY_HZ } else { MEMORY_OTHER_HZ });
-            0
-        }
-        (22, 1, 31) if has("memory-moves") => {
-            set_hz(&mut data, MEMORY_OTHER_HZ);
+        (22, 1, 31) if memory_hz().is_some() => {
+            set_hz(&mut data, memory_hz()?);
             0
         }
         (83, ..) if first == 1 => {
@@ -701,11 +760,16 @@ pub fn answer(word: &dyn Fn(usize) -> u32) -> Option<Option<Answer>> {
             } else if figure == 0 && has("floor-back-silent") {
                 return Some(None);
             } else {
+                let kept = figure == 0 && has("floor-kept") && FLOOR.load(Relaxed);
                 let held = figure != 0 && !has("floor-other");
-                FLOOR.store(held, Relaxed);
-                uart::puts("[test] memory floor now ");
-                uart::put_dec(u64::from(if held { figure } else { 0 }));
-                uart::puts(" kHz\n");
+                if kept {
+                    uart::puts("[test] memory floor kept, and nobody is told\n");
+                } else {
+                    floor_changes(held);
+                    uart::puts("[test] memory floor now ");
+                    uart::put_dec(u64::from(if held { figure } else { 0 }));
+                    uart::puts(" kHz\n");
+                }
                 let moves = has("floor-other") || has("memory-moves");
                 set_hz(
                     &mut data,

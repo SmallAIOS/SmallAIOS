@@ -161,11 +161,34 @@ requests() {
     local name=$1 got wanted=$fan
     [ -z "$2" ] || wanted+=$'\n'$2
     got=$(grep -a '^\[test\] bpmp <- ' "$logs/$name.log" | sed 's/^\[test\] bpmp <- //' | tr A-F a-f)
+    # While the memory's floor is held, and after it, the memory's rate is read
+    # once a second, so how often depends on the clock. Where the floor is in
+    # the log those reads are left out on both sides; `floor_is_watched`
+    # checks that they come. Every other request is compared as it is.
+    if grep -q '^83: 0x2 0x2 0x0 0x0 0x208c08 0x1$' <<< "$got"; then
+        got=$(grep -vx '22: 0x100001f' <<< "$got")
+        wanted=$(grep -vx '22: 0x100001f' <<< "$wanted")
+    fi
     if [ "$got" = "$wanted" ]; then
         echo "PASS $name: requests, word for word"
     else
         fail "$name" "requests differ"
         diff <(echo "$wanted") <(echo "$got") | head -20
+    fi
+}
+
+# floor_is_watched <name>   While the floor was held: the memory's rate was read
+# about once a second, and the temperature at least four times a second, as
+# the stand-in counted them.
+floor_is_watched() {
+    local name=$1 reads asked ms
+    reads=$(sed -n 's/.*the last rate read while it was held: .* in all \([0-9]*\) readings.*/\1/p' "$logs/$name.log")
+    read -r asked ms < <(sed -n 's/.*under the floor the temperature was asked for \([0-9]*\) times in \([0-9]*\) ms.*/\1 \2/p' "$logs/$name.log")
+    if [ "${reads:-0}" -ge 1 ] && [ "${ms:-0}" -ge 1000 ] &&
+        [ $((reads * 1000)) -ge $((ms - 1500)) ] && [ $((asked * 1000)) -ge $((ms * 4 - 1000)) ]; then
+        echo "PASS $name: $reads readings of the rate and $asked of the temperature in $ms ms"
+    else
+        fail "$name" "the held floor is not watched: ${reads:-no} readings, ${asked:-no} temperatures, ${ms:-no} ms"
     fi
 }
 
@@ -215,6 +238,18 @@ if [ -n "$self_test" ]; then
     check reject 'a request with another word' "${good/0x2 0x23 0x0/0x1 0x23 0x1}" requests case "$state"
     check reject 'a request that is missing' "${good/\[test\] bpmp <- 66: 0x2 0x23 0x0/}" requests case "$state"
     check reject 'no request at all' '' requests case "$state"
+    held=$'[test] bpmp <- 83: 0x2 0x2 0x0 0x0 0x208C08 0x1\n'
+    often=$'[test] bpmp <- 22: 0x100001F\n'
+    floored=$state$'\n83: 0x2 0x2 0x0 0x0 0x208c08 0x1'
+    check accept 'reads of the rate while the floor is held' "$good$held$often$often" requests case "$floored"
+    check reject 'such reads without the floor' "$good$often" requests case "$state"
+    check reject 'another request beside them' "$good$held$often"$'[test] bpmp <- 22: 0x1000029\n' requests case "$floored"
+    kept=$'memory: the last rate read while it was held: 2133000000 Hz, as in all 9 readings\n'
+    count='[test] under the floor the temperature was asked for'
+    check accept 'a floor that is watched' "$kept$count 50 times in 10000 ms"$'\n' floor_is_watched case
+    check reject 'a rate read too seldom' "${kept/9 read/3 read}$count 50 times in 10000 ms"$'\n' floor_is_watched case
+    check reject 'a temperature asked for too seldom' "$kept$count 12 times in 10000 ms"$'\n' floor_is_watched case
+    check reject 'a floor of which nothing is counted' "$good" floor_is_watched case
     check accept 'the writes to the rate registers' "$good" writes case $'0 111\n0 75'
     check reject 'a write too many' "$good"$'[test] CPU core 1 rate register <- 111\n' writes case $'0 111\n0 75'
     check reject 'a write of another number' "${good/<- 111/<- 117}" writes case $'0 111\n0 75'
@@ -328,6 +363,16 @@ run t5-not-recorded 't5\n'       none $to_t3,rate-recorded-t4,rate-recorded-t4-4
 # Stage T2: the memory's floor.
 run t2-good         't2\n'     none   $all "$verdict"
 run t2-moves        't2\n'     none   $all,memory-moves "$verdict"
+# The rate moves while the floor is held, or nothing shows that it went back.
+run t2-kept         't2\n'     none   $all,floor-kept "$verdict"
+run t2-slow         't2\n'     none   $all,floor-slow "$verdict"
+run t2-later-low    't2\n'     none   $all,floor-later=665600 "$verdict"
+run t2-later-high   't2\n'     none   $all,floor-later=3199000 "$verdict"
+run t2-work-low     't2\n'     none   $all,floor-at-work=665600 "$verdict"
+run t2-climbs       't2\n'     none   $all,memory-climbs "$verdict"
+# A bus error, and the sensor gone for good, in the load before the floor.
+run t2-bus-before   't2\n'     '2'    $all,bus-error-looks 'the GPU stays untouched|GPU step'
+run t2-lost-before  't2\n'     '2'    $all,ina-absent-looks 'the GPU stays untouched|GPU step'
 run t2-gpu          't2\n'     '2'    $all "$verdict"
 run t2-power        't2\n'     none   $all,power-raised=5064/3200 "$verdict"
 run t2-at-edge      't2\n'     none   $all,power=5000/2600,power-raised=5000/3200 "$verdict"
@@ -756,48 +801,55 @@ passed() { echo "stage $1: passed, and every rate before is back"; }
 fell() { echo "stage $1: not passed: it fell back"; }
 stopped() { echo "stage $1: not passed: it stopped"; }
 short() { echo "stage $1: not passed: it did not get to what the line asks for"; }
-quiet=('!FALL BACK' '!STOP,' '!No further answer or launch' "$no_error" '!outside the limits')
+# It gave a floor back that nothing confirms: that comes before "short".
+unsure() { echo "stage $1: not passed: nothing shows that the rate before is back. Cut the power"; }
+quiet=('!(CPU|clock): the last rate read' '!FALL BACK' '!STOP,' '!No further answer or launch' "$no_error" '!outside the limits')
 
 # Stage T2: the memory is held at 2133 MHz by a floor, and the floor is taken
 # back. The memory's rate before may be any that the power controller chose.
 m_before='memory: rate before: 204000000 Hz'
 m_base='memory: held 204000000 Hz: at most 5.064 V, 1.016 A, 5.145 W, in [0-9]+ looks'
-m_round='memory: what a request for 2133000000 Hz would give: 2133000000 Hz'
 m_floor='\[test\] memory floor now 2133000 kHz'
 m_asked='memory: asked for 2133000000 Hz: 2133000000 Hz'
 m_seen='memory: rate seen after it: 2133000000 Hz'
 m_held='memory: held 2133000000 Hz: at most 5.064 V, 1.016 A, 5.145 W'
 m_at='memory: held at 2133000000 Hz, within the limits'
 m_free='\[test\] memory floor now 0 kHz'
+m_back_held='memory: asked for the rate before; seen after it: 2133000000 Hz'
 m_back='memory: asked for the rate before; seen after it: 204000000 Hz'
-m_up=("$m_before" 'memory: load at the rate before, with looks' "$m_base" "$m_round" "$m_floor" "$m_asked" "$m_seen")
+m_given='memory: GIVEN BACK, seen at 204000000 Hz [1-9][0-9]{3} ms after the request'
+m_unsure='memory: NOT CONFIRMED that it is given back: a reading right after the request proves nothing. Only a power cut ends it for certain'
+m_kept='memory: the last rate read while it was held: 2133000000 Hz, as in all [0-9]+ readings'
+m_up=("$m_before" 'memory: load at the rate before, with looks' "$m_base" "$m_floor" "$m_asked" "$m_seen")
 mapfile -t t2_begins < <(begins t2)
 expect t2-good "${t2_begins[@]}" "${m_up[@]}" 'VDD_IN: 5.064 V, 1.016 A, 5.145 W; 40.2 C' \
-    "$m_held" "$m_at" "stage t2: $goes_on" "$unwritten" "$m_free" "$m_back" "$(passed t2)" \
+    "$m_held" "$m_at" "stage t2: $goes_on" "$unwritten" "$m_kept" "$m_free" "$m_back" "$m_given" "$(passed t2)" \
     "${quiet[@]}" "$no_set" "$no_strap" "$no_write" '!the strap'
 requests t2-good "$first
 $hold
 $release"
 writes t2-good ''
+floor_is_watched t2-good
+floor_is_watched t2-gpu
 # The same with nothing but the repository's own record.
-expect t2-recorded "$m_at" "$m_back" "$(passed t2)" "${quiet[@]}"
+expect t2-recorded "$m_at" "$m_back" "$m_given" "$(passed t2)" "${quiet[@]}"
 expect t2-moves 'memory: rate before: 665600000 Hz' 'memory: held 665600000 Hz: at most' \
     "$m_asked" "$m_seen" "$m_at" 'memory: asked for the rate before; seen after it: 665600000 Hz' \
-    "$(passed t2)" "${quiet[@]}"
+    'memory: GIVEN BACK, seen at 665600000 Hz' "$(passed t2)" "${quiet[@]}"
 requests t2-moves "$first
 $hold
 $release"
 # The GPU's step 2 runs while the memory is held, and sees its rate.
 expect t2-gpu "$m_at" "stage t2: $goes_on" 'clock memory: 2133000000 Hz' 'GPU step 2 of 2 done' \
-    "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}" "$no_strap" "$no_raise" '!units in force'
+    "$m_free" "$m_back" "$m_given" "$(passed t2)" "${quiet[@]}" "$no_strap" "$no_raise" '!units in force'
 requests t2-gpu "$first
 $hold
 $gpu_steps
 $release"
 # Each row of the table, with the floor taken back and the rate read.
 row2() { # <name> <what serial says of the cause> [requests of the looks]
-    expect "$1" "${m_up[@]}" "memory: FALL BACK, $2" "$fan_full" "$m_free" "$m_back" "$cut" \
-        "$(fell t2)" '!STOP,' '!memory: held 2133000000' "$no_error"
+    expect "$1" "${m_up[@]}" "memory: FALL BACK, $2" "$fan_full" "$m_free" "$m_back" "$m_unsure" "$cut" \
+        "$(fell t2)" '!GIVEN BACK' '!STOP,' '!memory: held 2133000000' "$no_error"
     requests "$1" "$first
 $hold
 ${3:+$3
@@ -826,20 +878,20 @@ expect t2-work-gpu "$m_at" "stage t2: $goes_on" 'memory: FALL BACK, power at the
     "$m_free" "$m_back" "$cut" "$(fell t2)" "$no_power" '!GPU step 2'
 # The power controller refuses the floor: not asked twice. Or it reports
 # another rate, or the memory does not show the rate afterwards.
-expect t2-refuse "$m_round" 'memory: asked for 2133000000 Hz: refused, error -22' \
+expect t2-refuse "$m_base" 'memory: asked for 2133000000 Hz: refused, error -22' \
     'memory: FALL BACK, the request was not done: refused, error -22' "$m_back" "$cut" "$(fell t2)" \
     '!rate seen after it'
 requests t2-refuse "$first
 $memory_rate
 $floor
 $release"
-expect t2-other "$m_round" 'memory: asked for 2133000000 Hz: 665600000 Hz' \
+expect t2-other "$m_base" 'memory: asked for 2133000000 Hz: 665600000 Hz' \
     'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
     "$m_free" "$m_back" "$cut" "$(fell t2)"
 # The request is done and its answer does not come, or too late: nobody knows
 # that the floor is held, and it is taken back all the same.
 for name in t2-silent t2-late; do
-    expect $name "$m_round" 'memory floor now held, and nobody is told' \
+    expect $name "$m_base" 'memory floor now held, and nobody is told' \
         'memory: asked for 2133000000 Hz: no answer' \
         'memory: FALL BACK, the request was not done: ' "$m_free" "$m_back" "$cut" "$(fell t2)" '!STOP,'
 done
@@ -856,6 +908,31 @@ unanswered='memory: STOP, the request for the rate before was not answered or no
 expect t2-back-silent "$m_at" "$silent" "$unanswered" "$cut" "$(stopped t2)"
 expect t2-fall-silent "$m_seen" 'memory: FALL BACK, power at the module.s input' "$silent" "$unanswered" \
     "$cut" "$(stopped t2)"
+# "Given back" comes from a later reading and never from the one right after
+# the request. If the floor stays, the stage has not passed.
+expect t2-kept "$m_at" "$m_kept" 'memory floor kept, and nobody is told' "$m_back_held" \
+    'memory: NOT CONFIRMED that it is given back. The last later reading: 2133000000 Hz. Only a power cut ends it for certain' \
+    "$(unsure t2)" \
+    "!$m_free" '!GIVEN BACK' '!stage t2: passed' "$no_error"
+expect t2-slow "$m_at" "$m_free" "$m_back_held" \
+    'memory: GIVEN BACK, seen at 204000000 Hz [3-4][0-9]{3} ms after the request' "$(passed t2)" "${quiet[@]}"
+# The rate moves after the first look at it: back within about a second.
+for case in t2-later-low:665600000 t2-later-high:3199000000; do
+    expect ${case%%:*} "$m_seen" \
+        "memory: FALL BACK, the rate reported is ${case#*:} Hz, and 2133000000 Hz was promised" \
+        "$fan_full" "$m_free" "$m_back" "$m_unsure" "$cut" "$(fell t2)" "!$m_held" "!$m_at" "$no_error"
+done
+expect t2-work-low "$m_at" "stage t2: $goes_on" \
+    'memory: FALL BACK, the rate reported is 665600000 Hz, and 2133000000 Hz was promised' \
+    "$m_free" "$m_back" "$m_unsure" "$cut" "$(fell t2)" "$no_error"
+# The load before the floor is told with the rate that it ended at.
+expect t2-climbs "$m_before" 'memory: held 2133000000 Hz: at most' "$m_asked" "$m_held" "$m_back" "$m_given" \
+    "$(passed t2)" '!memory: held 204000000' "${quiet[@]}"
+# Trouble before the floor: it is not asked for, and no work follows.
+for case in t2-bus-before:"$pending" t2-lost-before:'two looks in a row failed'; do
+    expect ${case%%:*} 'memory: load at the rate before, with looks' "memory: FALL BACK, ${case#*:}" "$cut" \
+        "$untouched" '!memory floor now 2133000' "!$m_asked" '!GPU step [0-9]' "$no_power"
+done
 # What this boot read does not permit the stage: nothing is asked for.
 unchanged=("$no_floor_sent" "$no_strap" "$no_write" "$no_set" '!rate before')
 expect t2-no-target 'memory table \(message 31\): 2 rates' \
@@ -1162,7 +1239,7 @@ mapfile -t t5_begins < <(begins t5)
 all_back=("$g_back" "$c_old" "$c_back" "$m_free" "$m_back")
 expect t5-good "${t5_begins[@]}" "${m_up[@]}" "$m_held" "$m_at" "${c_up[@]}" "$c_held" "$c_at" \
     "${taken[@]}" "stage t5: $goes_on" "${shows[@]}" "${g_408[@]}" "$g_held" "${g_612[@]}" \
-    "${all_back[@]}" "$(passed t5)" "$stays" "${quiet[@]}"
+    "${all_back[@]}" "$m_given" "$(passed t5)" "$stays" "${quiet[@]}"
 requests t5-good "$first
 $state
 $hold
@@ -1188,10 +1265,10 @@ expect t5-cpu-stuck "$m_at" 'CPU: FALL BACK, the rate reported is 960000000 Hz' 
     "$m_free" "$m_back" 'the GPU stays untouched' "$(fell t5)" "$no_strap" "$no_power" "$no_set"
 writes t5-cpu-stuck "$one_core"
 expect t5-strap-refuse "$m_at" "$c_at" "${asks[@]}" 'strap: refused, error -13. The GPU is not started in this boot' \
-    "$c_old" "$c_back" "$m_free" "$m_back" 'the GPU stays untouched|The GPU is not started' "$(short t5)" \
+    "$c_old" "$c_back" "$m_free" "$m_back" "$m_unsure" 'the GPU stays untouched|The GPU is not started' "$(unsure t5)" \
     "$no_power" "$no_set" '!the strap is not taken back'
 expect t5-ignored "${taken[@]}" 'the GPU shows 4 TPCs \(mask 0x0 off\), not the two that were asked for' \
-    "$c_old" "$c_back" "$m_free" "$m_back" "$(short t5)" "$stays" "$no_raise"
+    "$c_old" "$c_back" "$m_free" "$m_back" "$m_unsure" "$(unsure t5)" "$stays" "$no_raise"
 expect t5-refuse-612 "$g_held" 'GPU core clock: asked for 612000000 Hz: refused, error -22' "$refused" \
     "${all_back[@]}" "$(fell t5)" "$stays"
 requests t5-refuse-612 "$first
@@ -1234,7 +1311,7 @@ if [ -n "$with_model" ]; then
         '!Answer tokens'
     # The answer runs at the raised rate, and the rate goes back after it.
     expect answer-t2 "$m_at" "stage t2: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
-        'Highest temperature' "$measured" "$m_free" "$m_back" "$(passed t2)" "${quiet[@]}"
+        'Highest temperature' "$measured" "$m_free" "$m_back" "$m_given" "$(passed t2)" "${quiet[@]}"
     expect answer-t3 "$c_at" "stage t3: $goes_on" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
         "$measured" "$c_old" "$c_back" "$(passed t3)" "${quiet[@]}"
     expect answer-t5 "$m_at" "$c_at" "${taken[@]}" 'Answer tokens: \[5, 58, 28, 27, 27, 27, 27, 27\]' \
