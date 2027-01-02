@@ -98,9 +98,25 @@ With a port that the firmware left configured, the kernel SHALL write nothing to
 - **WHEN** the driver stops for any reason after it was started
 - **THEN** the kernel switches bus mastering off again
 
+#### Scenario: Bus mastering cannot be switched off
+- **WHEN** the device's command register does not read back with bus mastering off
+- **THEN** the kernel tries again a limited number of times, and if that fails prints once that the device may still use memory and that the board must be switched off, and shows it on every heartbeat
+
+#### Scenario: The kernel ends by a panic or a fatal exception
+- **WHEN** the kernel panics or takes a fatal exception after the driver was prepared
+- **THEN** after the fan was told to run at full speed, bus mastering is switched off with one write that takes no lock, waits for no answer and is not repeated
+
 #### Scenario: Link may go to sleep by itself
 - **WHEN** the energy saving of the PCIe link is switched on in the port or the device
 - **THEN** the driver is not started, and the kernel says why
+
+#### Scenario: It is not known whether the link may go to sleep
+- **WHEN** the port or the device has no PCI Express capability, or its capability list is malformed
+- **THEN** the driver is not started, nothing is written to the device, and the kernel says why
+
+#### Scenario: Exception for the test machine
+- **WHEN** an image for the board is built with the feature that holds the exceptions for QEMU's devices
+- **THEN** the build fails
 
 ### Requirement: A device that nothing confines is watched
 As long as no hardware limits which memory the device can reach, the kernel SHALL give it addresses of one block of memory only, SHALL keep a known pattern directly before and behind this block and check it whenever it is called and a second has passed since the last check, for as long as the device may use memory, and SHALL print at every start that only the driver keeps the device inside.
@@ -112,6 +128,21 @@ As long as no hardware limits which memory the device can reach, the kernel SHAL
 #### Scenario: Memory access refused
 - **WHEN** the device or its configuration space reports that an access to memory was refused
 - **THEN** the driver stops, bus mastering is switched off, and the kernel prints which of the two reported it
+
+### Requirement: No reliance on the device seeing the CPU's caches
+Unless it is proven for the state the firmware leaves, the kernel SHALL NOT rely on the device seeing the CPU's caches. Memory for the device SHALL be cleared and written to memory before the device gets an address of it. What is handed to the device SHALL be written to memory before, and what it hands back SHALL be read from memory. The CPU SHALL NOT change a line of its cache in which the device still owns something.
+
+#### Scenario: Old content of the memory
+- **WHEN** the memory for the rings held other data before, and the device does not see the CPU's caches
+- **THEN** the device finds no entry that is its own until the driver has handed one over, and never an address the driver did not write
+
+#### Scenario: Neighbours in one cache line
+- **WHEN** the device still owns an entry that shares a cache line with one the driver wants to hand over
+- **THEN** the driver waits until the whole line is its own
+
+#### Scenario: Longer cache lines
+- **WHEN** the CPU reports cache lines longer than the layout allows for, or does not report them
+- **THEN** the driver is not started
 
 ### Requirement: Only listed requests to the power controller
 For a PCIe port the kernel SHALL send the power controller only requests on a fixed list. In builds that use a port as the firmware left it, the list SHALL hold read-only questions about that port's clock and power domain and nothing else.
