@@ -11,6 +11,9 @@
 //! - `task_set_class(id, class)` — set scheduling class
 //! - `task_current() -> TaskId`
 
+#[cfg(test)]
+extern crate std;
+
 use super::{SyscallArgs, SyscallError, SyscallResult};
 use crate::sched::task::TaskId;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -21,16 +24,31 @@ const MAX_SCHEDULING_CLASS: usize = 2;
 /// Current task ID per-CPU placeholder.
 /// In production this would be per-CPU storage; for now a single atomic
 /// suffices for the unikernel's cooperative scheduler.
+#[cfg(not(test))]
 static CURRENT_TASK: AtomicU64 = AtomicU64::new(0);
+
+// Host tests run side by side, each in a thread of its own. With one
+// current task for all of them, a test that switches it would change the
+// caller of every system call that another test is making.
+#[cfg(test)]
+std::thread_local! {
+    static CURRENT_TASK: AtomicU64 = const { AtomicU64::new(0) };
+}
 
 /// Set the current task ID (called by the scheduler when switching tasks).
 pub fn set_current_task(id: u64) {
+    #[cfg(not(test))]
     CURRENT_TASK.store(id, Ordering::Release);
+    #[cfg(test)]
+    CURRENT_TASK.with(|current| current.store(id, Ordering::Release));
 }
 
 /// Get the current task ID (used by other syscall modules, e.g., capability).
 pub fn current_task_id() -> u64 {
-    CURRENT_TASK.load(Ordering::Acquire)
+    #[cfg(not(test))]
+    return CURRENT_TASK.load(Ordering::Acquire);
+    #[cfg(test)]
+    CURRENT_TASK.with(|current| current.load(Ordering::Acquire))
 }
 
 /// Spawn a new task.
@@ -147,7 +165,7 @@ pub fn sys_task_set_class(args: &SyscallArgs) -> SyscallResult {
 /// Args: [0, 0, 0, 0, 0, 0]
 /// Returns: current task ID on success.
 pub fn sys_task_current(_args: &SyscallArgs) -> SyscallResult {
-    let id = CURRENT_TASK.load(Ordering::Acquire);
+    let id = current_task_id();
     id as i64
 }
 
@@ -264,5 +282,12 @@ mod tests {
         set_current_task(42);
         let args = SyscallArgs::zero(0x16);
         assert_eq!(sys_task_current(&args), 42);
+    }
+
+    #[test]
+    fn another_tests_current_task_is_not_ours() {
+        set_current_task(7);
+        std::thread::spawn(|| set_current_task(42)).join().unwrap();
+        assert_eq!(current_task_id(), 7);
     }
 }

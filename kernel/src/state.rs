@@ -12,6 +12,9 @@
 //! enabled. Syscall handlers access subsystems through the accessor
 //! functions here.
 
+#[cfg(test)]
+extern crate std;
+
 #[cfg(feature = "verified-boot")]
 use crate::boot_integrity::{BootMeasurementLog, BootVerifyConfig};
 use crate::mem::buddy::BuddyAllocator;
@@ -119,6 +122,11 @@ where
     f(pool)
 }
 
+/// Host tests run side by side, and nothing masks interrupts for them: this
+/// gives them the exclusive access that a system call has on the board.
+#[cfg(test)]
+static CAP_REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Access the capability registry.
 ///
 /// # Safety
@@ -127,6 +135,8 @@ pub unsafe fn with_cap_registry<F, R>(f: F) -> R
 where
     F: FnOnce(&mut CapRegistry) -> R,
 {
+    #[cfg(test)]
+    let _exclusive = CAP_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: Syscall handlers run with interrupts masked, guaranteeing
     // exclusive access per core. The caller asserts this precondition.
     let registry = unsafe { &mut *KERNEL_STATE.cap_registry.get() };
@@ -138,6 +148,8 @@ pub fn with_cap_registry_ref<F, R>(f: F) -> R
 where
     F: FnOnce(&CapRegistry) -> R,
 {
+    #[cfg(test)]
+    let _exclusive = CAP_REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: Read-only shared reference to CapRegistry. Multiple readers are
     // safe because CapRegistry's read methods (&self) do not mutate state.
     let registry = unsafe { &*KERNEL_STATE.cap_registry.get() };
