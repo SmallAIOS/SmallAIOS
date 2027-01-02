@@ -66,7 +66,7 @@ Consequence: all `attention` calls of a session bind to one back end. Binding en
 
 `onnx-rt::llm` gains a `DecoderPlan`: a flat list of `KernelCall`s per layer built from `GraniteConfig`, plus the weight names each needs. `DecoderSession<'w>` binds a plan to an ordered back-end list and a `&dyn WeightSource`, and implements `DecoderStep`. It is `no_std + alloc`. `CpuDecoderSession` becomes a thin `std` wrapper that opens the directory and constructs `DecoderSession` with the CPU back end, so the container and its tests are untouched.
 
-The Granite ONNX graph builder stays: it is still used by graph-level tests and remains the bridge to the GPU-resident Gemma-style path. Equivalence between the old graph walk and the plan is proven once on `granite-tiny` and the pinned checkpoint before the graph walk is removed from the session.
+The Granite ONNX graph builder stays: it is still used by graph-level tests and remains the bridge to the GPU-resident Gemma-style path. Equivalence between the old graph walk and the plan is proven once on `starry-night` and the pinned checkpoint before the graph walk is removed from the session.
 
 ### D5: CPU back end and kernels live in `compute`
 

@@ -26,7 +26,7 @@ efi=$1
 logs=${2:-gpu-logs}
 with_model=${3:-}
 jobs=${JOBS:-$(( ($(nproc) + 1) / 2 ))}
-tiny=$(dirname "$0")/../onnx-rt/tests/fixtures/granite-tiny
+tiny=$(dirname "$0")/../onnx-rt/tests/fixtures/starry-night
 for file in "$efi" ${with_model:+"$with_model" "$tiny/model.safetensors"}; do
     [ -f "$file" ] || { echo "FAIL: no $file"; exit 1; }
 done

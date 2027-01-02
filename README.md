@@ -223,3 +223,6 @@ The Lean 4 proofs in `formal/lean4/` are experimental; CI does not check them.
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).
+
+Product names such as IBM Granite and NVIDIA Jetson belong to their owners. This project uses them
+only to say what it works with. It is not affiliated with these companies or endorsed by them.

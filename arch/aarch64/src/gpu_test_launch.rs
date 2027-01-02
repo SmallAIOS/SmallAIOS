@@ -44,7 +44,7 @@ pub fn most_rows(case: Case) -> u32 {
         Case::Products | Case::Window => 512,
     }
 }
-/// What the tiny model of `onnx-rt/tests/fixtures/granite-tiny` answers, and how it
+/// What the tiny model of `onnx-rt/tests/fixtures/starry-night` answers, and how it
 /// ends.
 #[cfg(feature = "llm")]
 pub const TINY_ANSWER: (&[u32], smallaios_onnx_rt::llm::FinishReason) = (
