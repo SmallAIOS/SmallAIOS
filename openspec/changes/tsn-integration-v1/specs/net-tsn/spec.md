@@ -7,7 +7,7 @@ When the `net` crate is built with the `tsn` Cargo feature and the host has a TS
 #### Scenario: Hardware-timestamped gPTP slave to an upstream grandmaster
 
 - **GIVEN** the unikernel is built with `--features tsn`
-- **GIVEN** the host has an Intel i210 (or equivalent supported NIC) with hardware timestamping enabled
+- **GIVEN** the host has an Intel i226 (or equivalent supported NIC) with hardware timestamping enabled
 - **GIVEN** the host is connected to a TSN-capable switch acting as a gPTP grandmaster (or forwarding from one)
 - **WHEN** the unikernel boots and the gPTP daemon initializes
 - **THEN** the daemon SHALL exchange `PDelay_Req` / `PDelay_Resp` / `PDelay_Resp_Follow_Up` messages with the upstream peer to measure mean path delay
@@ -22,7 +22,7 @@ When the `net` crate is built with the `tsn` Cargo feature and the host has a TS
 - **WHEN** the gPTP daemon initializes
 - **THEN** the daemon SHALL fall back to software timestamping
 - **AND** the daemon SHALL emit a `warn!` log at boot stating that software-only mode cannot achieve sub-microsecond accuracy and is suitable for development / testing only
-- **AND** production deployments SHALL be expected to use a NIC from the supported set (Intel i210 / i225 / i226 / E810, or equivalents documented in `docs/tsn-integration.md`)
+- **AND** production deployments SHALL be expected to use a NIC from the supported set (Intel i226, or others documented in `docs/tsn-integration.md`)
 
 ### Requirement: IEEE 802.1Qbv scheduled-traffic gate enforcement
 
@@ -31,7 +31,7 @@ When the `tsn` feature is enabled and the host's NIC supports 802.1Qbv hardware 
 #### Scenario: GCL programmed at boot from TOML configuration
 
 - **GIVEN** the operator provides a TOML schedule via `SMALLAIOS_TSN_SCHEDULE` (container path) or boot argument (unikernel path) describing a `cycle_time_ns`, a sequence of `gate_control_list` entries, and an interface binding
-- **GIVEN** the bound NIC supports 802.1Qbv (e.g., Intel i210)
+- **GIVEN** the bound NIC supports 802.1Qbv (e.g., Intel i226)
 - **WHEN** the unikernel boots and the TSN subsystem initializes
 - **THEN** the kernel SHALL parse and validate the TOML schedule (total entry duration matches `cycle_time_ns`; all gate-state bitmasks well-formed)
 - **AND** the kernel SHALL translate the GCL into the NIC's vendor-specific register format
@@ -81,7 +81,7 @@ The cooperative inference scheduler SHALL accept per-op deadlines tied to TSN sc
 
 ### Requirement: NIC driver shim is abstracted for future NIC support
 
-The `TsnNicDriver` trait SHALL abstract NIC-specific TSN feature programming so that new NICs (Intel i225/i226, Intel E810, Marvell Prestera, NXP S32G built-in switch) can be added without changes to the gPTP daemon, scheduler, or configuration parser.
+The `TsnNicDriver` trait SHALL abstract NIC-specific TSN feature programming so that new NICs (Intel i225, Marvell Prestera, NXP S32G built-in switch) can be added without changes to the gPTP daemon, scheduler, or configuration parser.
 
 #### Scenario: Adding a new NIC requires only implementing the trait
 
@@ -94,13 +94,13 @@ The `TsnNicDriver` trait SHALL abstract NIC-specific TSN feature programming so 
 
 The kernel SHALL NOT advertise full TSN endpoint capability on Jetson Orin and SHALL document the limitation prominently.
 
-#### Scenario: Jetson Orin can run gPTP-slave only
+#### Scenario: Orin NX port has neither timestamps nor gates
 
-- **GIVEN** a Jetson Orin NX or AGX host with the Tegra234 EQOS Ethernet controller
+- **GIVEN** a Jetson Orin NX whose Ethernet port is the Realtek RTL8168H on PCIe
 - **WHEN** the unikernel is built with `--features tsn` (research / experimental case)
-- **THEN** the gPTP daemon SHALL function (Tegra234 EQOS supports gPTP hardware timestamping)
-- **AND** the Qbv subsystem SHALL detect at boot that the EQOS controller does NOT support 802.1Qbv gate enforcement and SHALL emit a clear error
-- **AND** the error message SHALL state that Jetson can be a gPTP slave but cannot be a scheduled-traffic endpoint, and point at `docs/tsn-integration.md` for the supported NIC matrix
+- **THEN** the gPTP daemon SHALL use software timestamps with the warning required above
+- **AND** the Qbv subsystem SHALL report at boot that the port has no 802.1Qbv gates and SHALL NOT start
+- **AND** the message SHALL state that the board is not a TSN endpoint, and point at `docs/tsn-integration.md` for the supported NIC matrix
 
 #### Scenario: Production Jetson AI workflows are unaffected
 
@@ -110,19 +110,19 @@ The kernel SHALL NOT advertise full TSN endpoint capability on Jetson Orin and S
 
 ### Requirement: Single-NIC initial support, extensible
 
-The v1 implementation SHALL ship with Intel i210 support as the canonical reference NIC; additional NICs SHALL be added in follow-up changes.
+The v1 implementation SHALL ship with Intel i226 support as the canonical reference NIC; additional NICs SHALL be added in follow-up changes.
 
-#### Scenario: Intel i210 is the v1 reference
+#### Scenario: Intel i226 is the v1 reference
 
 - **GIVEN** the v1 implementation
-- **WHEN** a deployment uses an Intel i210
+- **WHEN** a deployment uses an Intel i226
 - **THEN** gPTP synchronization SHALL meet the < 500 ns mean offset target
-- **AND** Qbv GCL programming SHALL succeed with up to 16 GCL entries
-- **AND** the i210-specific gate-granularity (1 µs rounding) SHALL be documented in `docs/tsn-integration.md`
+- **AND** Qbv GCL programming SHALL succeed for a schedule that opens each queue at most once per cycle, and SHALL refuse any other
+- **AND** the gate granularity of the i226, from its data sheet, SHALL be documented in `docs/tsn-integration.md`
 
 #### Scenario: Other NICs report unsupported in v1
 
-- **GIVEN** a host with a non-i210 TSN-capable NIC (e.g., i225, E810) in v1
+- **GIVEN** a host with a TSN-capable NIC other than the i226 (e.g., i225) in v1
 - **WHEN** the unikernel boots with `--features tsn` and the TOML schedule references that NIC
 - **THEN** the kernel SHALL emit a clear error stating the NIC is not supported in v1 and pointing at the supported-NIC matrix
 - **AND** the error SHALL include a link to the GitHub issue tracker for requesting / contributing additional NIC support

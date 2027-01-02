@@ -4,7 +4,7 @@
 
 ## Why
 
-The DPU (driven via `fpga-dpu-backend-v1`) is CNN-biased: it does conv/gemm well, but transformer ops (LayerNorm, RoPE, GQA, SwiGLU, custom attention variants) fall back to ARM, and the K26's ~256K LUTs aren't huge. SmallAIOS's ONNX runtime targets transformer workloads (Gemma/Llama/Qwen kernels), so the DPU is unlikely to be the long-term answer. This change introduces a custom NPU — designed in HLS or hand-written RTL — informed by measured DPU shortfalls on our target models.
+The DPU (driven via `fpga-dpu-backend-v1`) is CNN-biased: it does conv/gemm well, but transformer ops (LayerNorm, RoPE, GQA, SwiGLU, custom attention variants) fall back to ARM, and the K26's 117,120 LUTs are few. SmallAIOS's ONNX runtime targets transformer workloads (Gemma/Llama/Qwen kernels), so the DPU is unlikely to be the long-term answer. This change introduces a custom NPU — designed in HLS or hand-written RTL — informed by measured DPU shortfalls on our target models.
 
 This change is the project's clean-room answer: no Vitis AI compiler dependency, no `.xmodel` format, runtime stays the source of truth. It is also philosophically aligned with SmallAIOS's "no external C deps, from-scratch" ONNX runtime stance.
 
@@ -52,7 +52,7 @@ This change cannot start until the following are resolved:
 
 1. **DPU perf data exists** — `fpga-dpu-backend-v1` must have produced honest measurements on representative target models, identifying which ops/shapes/dtype combinations the DPU does badly.
 2. **NPU specification** — derived from item 1: which ops to accelerate, what tile sizes, what numeric formats (INT8 only? INT8+BF16? mixed?), what scratchpad sizes.
-3. **Resource budget** — how many LUTs/BRAMs/DSPs of the K26's PL we can spend, after reserving headroom for AXI-DMA, debug, etc.
+3. **Resource budget** — how many LUTs/BRAMs/DSPs of the K26's PL we can spend (at the 70% ceiling of design.md: 81,984 LUTs, 100 BRAMs, 44 UltraRAMs, 873 DSPs), after reserving headroom for AXI-DMA, debug, etc.
 4. **Verification strategy** — golden-vs-RTL co-sim plan; HLS test bench; bit-accuracy targets.
 5. **Whether we co-exist with the DPU** (one bitstream with both, or separate bitstreams swapped via `fpga-manager-v1`).
 

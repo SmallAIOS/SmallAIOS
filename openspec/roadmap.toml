@@ -16,7 +16,7 @@
 owner = "SmallAIOS"
 title = "SmallAIOS Roadmap"
 repository = "SmallAIOS/SmallAIOS"
-# number = 1   # set after the first sync, so that no second project is created
+number = 2   # set after the first sync, so that no second project is created
 
 # The dates after v0.4.0 are estimates.
 [[release]]
@@ -59,9 +59,11 @@ fpga-dpu-backend-v1 = { release = "later", blocked_by = ["fpga-accelerator-hal-v
 fpga-manager-v1 = { release = "unassigned" }
 gpu-mig-partitioning-v1 = { release = "unassigned" }
 granite-cpu-inference-v1 = { release = "unassigned" }
+kr260-riscv-vector-v1 = { release = "v0.6.0", needs_board = true, blocked_by = ["riscv-granite-vector-v1"] }
 llm-api-translation-v1 = { release = "v0.4.0" }
 llm-host-comparison-v1 = { release = "v0.5.0", needs_board = true }
 llm-operator-contract-v1 = { release = "v0.5.0" }
+net-time-sync-v1 = { release = "v0.5.0", needs_board = true }
 network-management-v1 = { release = "later" }
 numa-aware-tensor-alloc-v1 = { release = "unassigned" }
 onnx-full-coverage-roadmap-v1 = { release = "unassigned" }
@@ -80,8 +82,10 @@ project-usage-telemetry-v1 = { release = "unassigned" }
 release-v0-3-0-readiness-v1 = { release = "unassigned" }
 remote-attestation-v1 = { release = "later", needs_board = true, blocked_by = ["boot-root-of-trust-v1", "op-tee-bridge-v1"] }
 remote-update-v1 = { release = "later", needs_board = true, blocked_by = ["pqc-cnsa2-migration-v1"] }
+riscv-granite-vector-v1 = { release = "v0.5.0", blocked_by = ["llm-operator-contract-v1"] }
 security-honest-refusal-v1 = { release = "unassigned" }
 structural-coverage-v1 = { release = "v0.6.0" }
+structured-logging-v1 = { release = "v0.5.0", needs_board = true }
 system-power-control-v1 = { release = "later", needs_board = true }
 tegra-smmu-isolation-v1 = { release = "v0.6.0", needs_board = true }
 telemetry-otel-export-v1 = { release = "later", blocked_by = ["console-monitor-v1"] }

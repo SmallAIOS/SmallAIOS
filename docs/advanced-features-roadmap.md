@@ -283,7 +283,7 @@ Items that **can** parallelize Q3:
 | **x86-64 host w/ TPM 2.0 + SEV-SNP** (AMD EPYC 9004 series Genoa/Bergamo or 9005 Turin) | $4,000–$8,000 server + $300 TPM module if not soldered | 2–4 weeks (Dell/Supermicro standard SKU) | `boot-root-of-trust-v1` x86, `confidential-compute-v1` x86 (SEV-SNP), `remote-attestation-v1` x86 path | **Q3 2026** — order now |
 | **Intel Xeon TDX-capable host** (Sapphire Rapids 4th gen Xeon Scalable w/ TDX BIOS enabled) | $4,000–$10,000 | 2–4 weeks; TDX BIOS enablement varies by OEM — confirm before purchase | `confidential-compute-v1` x86 alternate path (TDX) | **Q4 2026** — order after SEV-SNP path lands |
 | **ARM Neoverse N3 or V4 (CCA)** — Ampere AmpereOne MX (announced) or AWS Graviton4 (TBD CCA enablement) | $unknown — possibly cloud-only until 2027 | **TBD — H2 2026 / H1 2027** | `confidential-compute-v1` ARM path | **Q1 2027 reassess** — see Open Questions |
-| **Zynq UltraScale+ MPSoC** — KR260 Robotics Starter Kit (preferred; quad A53 + Cortex-R5F lockstep pair + ~256K LUTs) | $349 (Mouser/Digi-Key) | 2 weeks | `fpga-accelerator-hal-v1`, `fpga-dpu-backend-v1`, `fpga-manager-v1`, `fpga-custom-npu-v1`, plus a **secondary lockstep platform for `watchdog-lockstep-v1`** | **Q3 2026** — already on order per FPGA proposal track |
+| **Zynq UltraScale+ MPSoC** — KR260 Robotics Starter Kit (preferred; quad A53 + Cortex-R5F lockstep pair + 117,120 LUTs) | $349 (Mouser/Digi-Key) | 2 weeks | `fpga-accelerator-hal-v1`, `fpga-dpu-backend-v1`, `fpga-manager-v1`, `fpga-custom-npu-v1`, plus a **secondary lockstep platform for `watchdog-lockstep-v1`** | A KR260 is available for tests |
 | **TSN-capable NIC** — Intel i225-IT (PCIe card) or NXP LS1028A (eval board) | $50 (i225-IT) – $500 (LS1028A devkit) | 1–2 weeks | `tsn-integration-v1`, ties into `network-management-v1` interface bonding | **Q1 2027** |
 | **CXL.mem expander OR Optane DCPMM** | CXL: $unknown, vendor preview only as of 2026-05; Optane: end-of-life, secondary-market $300–$800/module | TBD | `persistent-memory-v1` | **Q2 2027 reassess** — likely defer to CXL availability |
 | **NVIDIA H100 80GB or B200 (MIG-capable datacenter GPU)** | $25,000–$45,000 (H100 80GB SXM), B200 not on open market 2026-05 | 12+ weeks (allocation-constrained) | `gpu-mig-partitioning-v1` | **Q2 2027** — likely cloud-rent rather than buy; A100 PCIe at $10k is the fallback |
@@ -541,7 +541,7 @@ lockstep path** which is fully open-source but a different SKU.
   access to the R52F manual under NDA, which is fine for engineering
   but the resulting Rust driver code is unencumbered.
 - Maintain the Zynq UltraScale+ R5F lockstep path as a parallel demo
-  (uses the KR260 already on order for FPGA work). DAL A claim works
+  (uses the KR260 available for the FPGA work). DAL A claim works
   on either platform — the claim is "fault detection coverage", not
   "fault detection coverage on Orin specifically".
 - Document scope clearly: v1 of this proposal lands on whichever

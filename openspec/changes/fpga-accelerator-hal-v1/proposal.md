@@ -1,6 +1,6 @@
 ## Why
 
-SmallAIOS targets AI inference workloads but currently has no path to FPGA acceleration. AMD/Xilinx Zynq UltraScale+ MPSoC boards (KV260, KR260) are an attractive prototype target — quad Cortex-A53 + ~256K LUTs of FPGA fabric — and we want to run SmallAIOS (not Linux) on the A53 cores while offloading ONNX matmul/conv to the PL. Doing this without a clean accelerator HAL would couple `onnx-rt` to AMD's `.xmodel`/Vitis AI semantics and block a future custom NPU. This change defines the boundary first, on QEMU, before any hardware-specific backend lands.
+SmallAIOS targets AI inference workloads but currently has no path to FPGA acceleration. AMD/Xilinx Zynq UltraScale+ MPSoC boards (KV260, KR260) are an attractive prototype target — quad Cortex-A53 + 117,120 LUTs of FPGA fabric (AMD DS987; the often quoted 256K are "system logic cells") — and we want to run SmallAIOS (not Linux) on the A53 cores while offloading ONNX matmul/conv to the PL. Doing this without a clean accelerator HAL would couple `onnx-rt` to AMD's `.xmodel`/Vitis AI semantics and block a future custom NPU. This change defines the boundary first, on QEMU, before any hardware-specific backend lands.
 
 ## What Changes
 
