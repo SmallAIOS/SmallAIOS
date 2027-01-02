@@ -23,7 +23,9 @@ impl<R: Registers> NetworkDevice for Rtl8168<R> {
     fn send(&mut self, frame: &[u8]) -> Result<(), NetError> {
         Rtl8168::send(self, frame).map_err(|error| match error {
             SendError::Busy => NetError::RingFull,
-            SendError::NotRunning | SendError::LinkDown => NetError::DeviceNotReady,
+            SendError::NotRunning | SendError::ReceiveOnly | SendError::LinkDown => {
+                NetError::DeviceNotReady
+            }
             SendError::BadLength => NetError::InvalidHeader,
         })
     }

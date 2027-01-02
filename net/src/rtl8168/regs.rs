@@ -20,6 +20,8 @@
 //! - `r8168_n.c:N`: Realtek's GPL driver, as mirrored in `mtorromeo/r8168`
 //!   on 2027-01-01
 
+use super::settings::{Direct, PhyWord, Place, Store};
+
 /// What the driver needs from the hardware. The board implements it with
 /// real register access, [`super::model::Model`] with a model of the chip.
 pub trait Registers {
@@ -80,6 +82,14 @@ pub enum Reg {
     PhyOcp,
     /// main.c:217
     CPlus,
+    /// See [`Direct`].
+    Direct(Direct),
+    /// Value of an extended register that was asked for. main.c:296
+    ExtendedValue,
+    /// Window to the extended registers. main.c:297
+    Extended,
+    /// Window to the PHY on the PCIe side. main.c:260
+    PciePhy,
 }
 
 /// Which byte of the MAC address.
@@ -109,21 +119,35 @@ impl Reg {
             Reg::MacOcp => 0xb0,
             Reg::PhyOcp => 0xb8,
             Reg::CPlus => 0xe0,
+            Reg::Direct(register) => register.offset(),
+            Reg::ExtendedValue => 0x70,
+            Reg::Extended => 0x74,
+            Reg::PciePhy => 0x80,
         }
     }
 
     pub const fn width(self) -> Width {
         match self {
-            Reg::Mac(_) | Reg::Command | Reg::PhyStatus => Width::Bits8,
+            Reg::Mac(_)
+            | Reg::Command
+            | Reg::PhyStatus
+            | Reg::Direct(Direct::Saving | Direct::Controller) => Width::Bits8,
             Reg::InterruptStatus | Reg::CPlus => Width::Bits16,
-            Reg::TxConfig | Reg::MacOcp | Reg::PhyOcp => Width::Bits32,
+            Reg::TxConfig
+            | Reg::MacOcp
+            | Reg::PhyOcp
+            | Reg::Direct(Direct::Gate)
+            | Reg::ExtendedValue
+            | Reg::Extended
+            | Reg::PciePhy => Width::Bits32,
         }
     }
 
     /// Whether all ones can only mean "nobody answered". A byte of the MAC
-    /// address may be 0xff; no other register here has every bit set in use.
+    /// address may be 0xff, and nobody says what an extended register may
+    /// hold; no other register here has every bit set in use.
     pub const fn all_ones_means_gone(self) -> bool {
-        !matches!(self, Reg::Mac(_))
+        !matches!(self, Reg::Mac(_) | Reg::ExtendedValue)
     }
 }
 
@@ -157,9 +181,17 @@ pub enum Write {
     TxConfig,
     /// Tell the chip to look at the transmit ring. main.c:185, main.c:387
     TxPoll,
-    /// Point the MAC OCP window at the register that names the variant.
-    /// The window's write flag is never set. main.c:1061, r8168_n.c:8624
-    SelectVariant,
+    /// Ask a window for a register. The answer comes in the window, or in
+    /// [`Reg::ExtendedValue`]. main.c:1061, main.c:977, main.c:1273,
+    /// main.c:1028. Not for [`Place::Direct`], which has no window: that
+    /// writes nothing but the command register's "no change".
+    Ask(Place),
+    /// The first half of changing an extended register: its new value.
+    /// main.c:962
+    ExtendedValue(Store),
+    /// Change a register of the start-up settings. For an extended register
+    /// the second half, which names it. main.c:957, main.c:1044, main.c:1263
+    Store(Store),
     /// Ask for a PHY register; the answer is read from [`Reg::PhyOcp`].
     PhyRead(PhyRead),
     PhyWrite(PhyWrite),
@@ -174,6 +206,8 @@ pub enum Command {
     Reset,
     /// Receiver and transmitter on.
     Run,
+    /// Only the receiver on: nothing can leave the board.
+    ReceiveOnly,
 }
 
 /// Values for the lock register. main.c:391. Its other values drive the
@@ -227,9 +261,8 @@ pub enum PhyRead {
     /// The word chosen by [`PhyWrite::SelectPatchWord`]: page 0xa43,
     /// register 0x14. r8168_n.c:11381
     PatchWord,
-    /// Page 0xa43, register 0x10; bit 2 lets the PHY doze while the cable is
-    /// out. phy_config.c:725
-    PowerSaving,
+    /// Register 0: bit 15 is set while a restart runs.
+    Control,
 }
 
 impl PhyRead {
@@ -238,7 +271,7 @@ impl PhyRead {
             PhyRead::IdHigh => 0xa404,
             PhyRead::IdLow => 0xa406,
             PhyRead::PatchWord => 0xa438,
-            PhyRead::PowerSaving => 0xa430,
+            PhyRead::Control => 0xa400,
         }
     }
 }
@@ -249,7 +282,11 @@ pub enum PhyWrite {
     /// Choose the word holding the patch version: page 0xa43, register 0x13,
     /// value 0x801e. An index register; it changes nothing. r8168_n.c:11380
     SelectPatchWord,
-    PowerSavingOff(PowerSavingOff),
+    /// The same for a word that a start-up setting changes.
+    SelectWord(PhyWord),
+    /// Restart the PHY with what it has been given. Linux does so after the
+    /// settings. Register 0, `BMCR_*` in mii.h; main.c:2452
+    Restart,
     /// Offer no Energy-Efficient Ethernet: page 0xa5d, register 0x10.
     /// phy/realtek.c:738
     OfferNoEee,
@@ -262,24 +299,12 @@ pub enum PhyWrite {
     Negotiate,
 }
 
-/// The power-saving register's value with the cable-out doze switched off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PowerSavingOff(u16);
-
-impl PowerSavingOff {
-    /// phy_config.c:725
-    const DOZE: u16 = 1 << 2;
-
-    pub const fn from_current(current: u16) -> Self {
-        Self(current & !Self::DOZE)
-    }
-}
-
 impl PhyWrite {
     const fn encode(self) -> (u16, u16) {
         match self {
             PhyWrite::SelectPatchWord => (0xa436, 0x801e),
-            PhyWrite::PowerSavingOff(value) => (0xa430, value.0),
+            PhyWrite::SelectWord(word) => (0xa436, word.index()),
+            PhyWrite::Restart => (0xa400, 0x9200),
             PhyWrite::OfferNoEee => (0xa5d0, 0),
             PhyWrite::Offer10And100 => (0xa408, 0x01e1),
             PhyWrite::Offer1000 => (0xa412, 0x0200),
@@ -290,12 +315,26 @@ impl PhyWrite {
 
 /// Bit 31 of the PHY window: in a request "this is a write", afterwards
 /// "read done" when set and "write done" when clear. main.c:321, main.c:1013
-pub const PHY_OCP_FLAG: u32 = 1 << 31;
+///
+/// The windows to the extended registers and to the PCIe side's PHY use the
+/// same bit in the same way. main.c:949, main.c:1256
+pub const WINDOW_FLAG: u32 = 1 << 31;
+
+/// Restart bit of the PHY's register 0.
+pub const PHY_RESTARTS: u16 = 1 << 15;
+/// Nothing waits to be sent. main.c:191
+pub const TX_EMPTY: u32 = 1 << 11;
+/// Both queues are empty, and the buffer list is ready: bits of
+/// [`Direct::Controller`]. main.c:275, main.c:280
+pub const QUEUES_EMPTY: u8 = 1 << 5 | 1 << 4;
+pub const LIST_READY: u8 = 1 << 1;
 
 /// Reset bit of the command register: set while the reset runs. main.c:380
 pub const COMMAND_RESET: u8 = 1 << 4;
 
 /// Interrupt status bits. main.c:359
+/// The chip was refused when it read or wrote memory.
+pub const INT_BUS_ERROR: u16 = 1 << 15;
 pub const INT_RX_FIFO_OVERRUN: u16 = 1 << 6;
 pub const INT_LINK_CHANGE: u16 = 1 << 5;
 /// A frame came and no receive descriptor was free.
@@ -356,6 +395,7 @@ impl Write {
                     Command::Stop => 0,
                     Command::Reset => COMMAND_RESET as u32,
                     Command::Run => 0x0c,
+                    Command::ReceiveOnly => 0x08,
                 },
             ),
             Write::Lock(lock) => Access::new(
@@ -379,19 +419,66 @@ impl Write {
             Write::RxConfig => Access::new(0x44, Bits32, RX_CONFIG_FIXED | RX_ACCEPT),
             Write::TxConfig => Access::new(0x40, Bits32, TX_CONFIG),
             Write::TxPoll => Access::new(0x38, Bits8, 0x40),
-            Write::SelectVariant => Access::new(0xb0, Bits32, 0xd006 << 15),
+            Write::Ask(place) => match place {
+                Place::Direct(_) => Access::new(0x3e, Bits16, 0),
+                Place::Ocp(ocp) => Access::new(0xb0, Bits32, (ocp.address() as u32) << 15),
+                Place::Extended(extended) => {
+                    Access::new(0x74, Bits32, extended_request(extended.address(), 0b1111))
+                }
+                Place::PciePhy(phy) => Access::new(0x80, Bits32, (phy.address() as u32) << 16),
+                Place::Phy(phy) => Access::new(0xb8, Bits32, (phy.address() as u32) << 15),
+                Place::PhyWord(_) => Access::new(0xb8, Bits32, (PHY_WORD as u32) << 15),
+            },
+            Write::ExtendedValue(store) => Access::new(0x70, Bits32, store.value()),
+            Write::Store(store) => {
+                let value = store.value();
+                let half = value & 0xffff;
+                match store.place() {
+                    Place::Direct(direct) => {
+                        let width = Reg::Direct(direct).width();
+                        Access::new(direct.offset(), width, value & width.all_ones())
+                    }
+                    Place::Ocp(ocp) => {
+                        let request = WINDOW_FLAG | (ocp.address() as u32) << 15 | half;
+                        Access::new(0xb0, Bits32, request)
+                    }
+                    Place::Extended(extended) => {
+                        let request = extended_request(extended.address(), store.bytes());
+                        Access::new(0x74, Bits32, WINDOW_FLAG | request)
+                    }
+                    Place::PciePhy(phy) => {
+                        let request = WINDOW_FLAG | (phy.address() as u32) << 16 | half;
+                        Access::new(0x80, Bits32, request)
+                    }
+                    Place::Phy(phy) => Access::new(0xb8, Bits32, phy_store(phy.address(), half)),
+                    Place::PhyWord(_) => Access::new(0xb8, Bits32, phy_store(PHY_WORD, half)),
+                }
+            }
             Write::PhyRead(read) => Access::new(0xb8, Bits32, (read.address() as u32) << 15),
             Write::PhyWrite(write) => {
                 let (address, value) = write.encode();
-                let request = PHY_OCP_FLAG | (address as u32) << 15 | value as u32;
-                Access::new(0xb8, Bits32, request)
+                Access::new(0xb8, Bits32, phy_store(address, value as u32))
             }
         }
     }
 }
 
+/// Where the PHY shows the word its index register names.
+const PHY_WORD: u16 = 0xa438;
+
+const fn phy_store(address: u16, value: u32) -> u32 {
+    WINDOW_FLAG | (address as u32) << 15 | value
+}
+
+/// Bits 12 to 15 name the bytes. Bits 16 to 18 would name another kind of
+/// register (main.c:303) and stay 0. main.c:957
+const fn extended_request(address: u16, bytes: u8) -> u32 {
+    (bytes as u32 & 0xf) << 12 | address as u32 & 0xfff
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::settings::{self, Extended, Ocp, PciePhy, Phy};
     use super::*;
     use alloc::vec::Vec;
 
@@ -426,20 +513,36 @@ mod tests {
             Write::RxConfig => 16,
             Write::TxConfig => 17,
             Write::TxPoll => 18,
-            Write::SelectVariant => 19,
+            Write::Ask(Place::Direct(_)) => 19,
             Write::PhyRead(PhyRead::IdHigh) => 20,
             Write::PhyRead(PhyRead::IdLow) => 21,
             Write::PhyRead(PhyRead::PatchWord) => 22,
-            Write::PhyRead(PhyRead::PowerSaving) => 23,
+            Write::PhyRead(PhyRead::Control) => 23,
             Write::PhyWrite(PhyWrite::SelectPatchWord) => 24,
-            Write::PhyWrite(PhyWrite::PowerSavingOff(_)) => 25,
+            Write::PhyWrite(PhyWrite::SelectWord(_)) => 25,
             Write::PhyWrite(PhyWrite::OfferNoEee) => 26,
             Write::PhyWrite(PhyWrite::Offer10And100) => 27,
             Write::PhyWrite(PhyWrite::Offer1000) => 28,
             Write::PhyWrite(PhyWrite::Negotiate) => 29,
+            Write::PhyWrite(PhyWrite::Restart) => 30,
+            Write::Command(Command::ReceiveOnly) => 31,
+            Write::ExtendedValue(_) => 32,
+            Write::Ask(Place::Ocp(_)) => 33,
+            Write::Ask(Place::Extended(_)) => 34,
+            Write::Ask(Place::PciePhy(_)) => 35,
+            Write::Ask(Place::Phy(_)) => 36,
+            Write::Ask(Place::PhyWord(_)) => 37,
+            Write::Store(store) => match store.place() {
+                Place::Direct(_) => 38,
+                Place::Ocp(_) => 39,
+                Place::Extended(_) => 40,
+                Place::PciePhy(_) => 41,
+                Place::Phy(_) => 42,
+                Place::PhyWord(_) => 43,
+            },
         }
     }
-    const OPERATIONS: usize = 30;
+    const OPERATIONS: usize = 44;
 
     /// Every operation; those that carry a 16-bit value with all its values,
     /// ring addresses with every single bit and the extremes.
@@ -458,11 +561,17 @@ mod tests {
             Write::RxConfig,
             Write::TxConfig,
             Write::TxPoll,
-            Write::SelectVariant,
+            Write::Command(Command::ReceiveOnly),
+            Write::PhyWrite(PhyWrite::Restart),
+            Write::PhyWrite(PhyWrite::SelectWord(PhyWord::W0811)),
+            Write::PhyWrite(PhyWrite::SelectWord(PhyWord::W808a)),
+            Write::Ask(Place::Ocp(Ocp::Variant)),
+            Write::Ask(Place::Phy(Phy::FilterLevel)),
+            Write::Ask(Place::Phy(Phy::Timing)),
             Write::PhyRead(PhyRead::IdHigh),
             Write::PhyRead(PhyRead::IdLow),
             Write::PhyRead(PhyRead::PatchWord),
-            Write::PhyRead(PhyRead::PowerSaving),
+            Write::PhyRead(PhyRead::Control),
             Write::PhyWrite(PhyWrite::SelectPatchWord),
             Write::PhyWrite(PhyWrite::OfferNoEee),
             Write::PhyWrite(PhyWrite::Offer10And100),
@@ -472,9 +581,17 @@ mod tests {
         for value in 0..=u16::MAX {
             all.push(Write::AcknowledgeInterrupts(value));
             all.push(Write::CPlus(CPlus::from_current(value)));
-            all.push(Write::PhyWrite(PhyWrite::PowerSavingOff(
-                PowerSavingOff::from_current(value),
-            )));
+            all.push(Write::Store(Store::filter(value)));
+            all.extend(Store::timing(value, !value).map(Write::Store));
+        }
+        for row in settings::all() {
+            all.push(Write::Ask(row.place()));
+            let bits = (0..32).map(|bit| 1u32 << bit);
+            for current in bits.chain([0, u32::MAX, 0x5555_5555, 0xaaaa_aaaa]) {
+                let store = row.store(current);
+                all.push(Write::Store(store));
+                all.push(Write::ExtendedValue(store));
+            }
         }
         for bus in (8..64).map(|bit| 1u64 << bit).chain([0, !255]) {
             let ring = RingAddress::new(bus).unwrap();
@@ -489,15 +606,54 @@ mod tests {
     }
 
     /// Registers that must never be written, as (first byte, last byte).
-    const NEVER_WRITTEN: [(u16, u16); 7] = [
+    const NEVER_WRITTEN: [(u16, u16); 6] = [
         (0x00, 0x07), // MAC address (six bytes, in two 32-bit registers)
         (0x30, 0x33), // flash
         (0x51, 0x56), // stored configuration bytes
         (0x60, 0x63), // old PHY window, which this chip does not use
         (0x64, 0x6b), // configuration space, and so the vital product data
-        (0x70, 0x77), // extended registers, with the second copy of the MAC
         (0xdc, 0xdf), // eFuse
     ];
+
+    const OCP_WRITTEN: [u32; 9] = [
+        0xc094, 0xc09e, 0xd412, 0xd420, 0xe052, 0xe056, 0xe0d6, 0xe63e, 0xe8de,
+    ];
+    const EXTENDED_WRITTEN: [u32; 9] = [0xb8, 0xc0, 0xc8, 0xcc, 0xd0, 0xdc, 0xe8, 0x1b0, 0x5f0];
+    const PHY_WRITTEN: [u32; 10] = [
+        0xa400, 0xa408, 0xa412, 0xa42c, 0xa430, 0xa436, 0xa438, 0xa442, 0xa5d0, 0xbcde,
+    ];
+
+    /// The registers in the chip's own block that anything may write: the
+    /// write table of the design, and nothing else.
+    const WRITTEN: [u16; 24] = [
+        0x08, 0x0c, 0x20, 0x24, 0x37, 0x38, 0x3c, 0x3e, 0x40, 0x44, 0x50, 0x70, 0x74, 0x80, 0xb0,
+        0xb8, 0xd0, 0xd3, 0xda, 0xe0, 0xe4, 0xe8, 0xec, 0xf0,
+    ];
+
+    #[test]
+    fn requests_look_as_linux_builds_them() {
+        let value = |write: Write| {
+            let access = write.encode();
+            (access.offset(), access.value())
+        };
+        let ask = |place| value(Write::Ask(place));
+        assert_eq!(ask(Place::Extended(Extended::R1b0)), (0x74, 0xf1b0));
+        assert_eq!(ask(Place::PciePhy(PciePhy::R1e)), (0x80, 0x1e << 16));
+        assert_eq!(ask(Place::Ocp(Ocp::Re8de)), (0xb0, 0xe8de << 15));
+        assert_eq!(ask(Place::PhyWord(PhyWord::W0811)), (0xb8, 0xa438 << 15));
+        let row = |source: &str| {
+            let mut rows = settings::all();
+            let row = rows.find(|row| row.source.contains(source)).unwrap();
+            value(Write::Store(row.store(0)))
+        };
+        // One byte, two bytes, four bytes of an extended register.
+        assert_eq!(row("main.c:3034"), (0x74, 0x8000_10cc));
+        assert_eq!(row("main.c:3416"), (0x74, 0x8000_35f0));
+        assert_eq!(row("main.c:3026"), (0x74, 0x8000_f0c8));
+        assert_eq!(row("main.c:3398"), (0x80, 0x8005_2089));
+        assert_eq!(row("main.c:3448"), (0xb0, 1 << 31 | 0xe63e << 15 | 1));
+        assert_eq!(row("phy_config.c:805"), (0xb8, 1 << 31 | 0xa438 << 15 | 10));
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "walks 200,000 values; no unsafe code involved")]
@@ -513,21 +669,51 @@ mod tests {
             for (from, to) in NEVER_WRITTEN {
                 assert!(last < from || first > to, "{op:?} writes {first:#x}");
             }
+            assert!(WRITTEN.contains(&first), "{op:?}");
             assert!(access.value() <= access.width().all_ones(), "{op:?}");
             match first {
                 0x50 => assert!(matches!(access.value(), 0x00 | 0xc0), "{op:?}"),
-                // The write flag of this window is never set.
-                0xb0 => assert_eq!(access.value() & 1 << 31, 0, "{op:?}"),
-                0xb8 if access.value() & 1 << 31 != 0 => {
+                0xb0 => {
+                    let address = access.value() >> 15 & 0xfffe;
+                    // The way to the eFuse, for reading and writing.
+                    assert!(!(0xdd00..=0xdd03).contains(&address), "{op:?}");
+                    let listed = OCP_WRITTEN.contains(&address);
+                    let asks = access.value() & WINDOW_FLAG == 0;
+                    assert!(listed || asks && address == 0xd006, "{op:?}");
+                }
+                0x74 => {
+                    // 0xe0 to 0xe7 and 0xf0 to 0xf7 hold the second copy of
+                    // the MAC address. The kind (bits 16 to 18) is always the
+                    // plain one.
+                    let address = access.value() & 0xfff;
+                    assert!(EXTENDED_WRITTEN.contains(&address), "{op:?}");
+                    assert_eq!(access.value() & 0x7fff_0000, 0, "{op:?}");
+                }
+                0x80 => {
+                    let address = access.value() >> 16 & 0x7fff;
+                    assert!(matches!(address, 1 | 4 | 5 | 6 | 0x1d | 0x1e), "{op:?}");
+                }
+                // The value half of that window; 0x74 to 0x77 are above.
+                0x70 => assert_eq!(access.width(), Width::Bits32),
+                0xb8 if access.value() & WINDOW_FLAG != 0 => {
                     // Bits 16 to 30 hold half the address.
                     let address = access.value() >> 15 & 0xfffe;
                     assert!(
-                        [0xa400, 0xa408, 0xa412, 0xa430, 0xa436, 0xa5d0].contains(&address),
+                        PHY_WRITTEN.contains(&address),
                         "{op:?} writes PHY register {address:#x}"
                     );
-                    if address == 0xa436 {
-                        assert_eq!(access.value() & 0xffff, 0x801e);
+                    let value = access.value() & 0xffff;
+                    match address {
+                        0xa436 => assert!(matches!(value, 0x801e | 0x0811 | 0x808a)),
+                        // Only for a word of the list, so never for a patch's.
+                        0xa438 => assert!(
+                            matches!(op, Write::Store(s) if matches!(s.place(), Place::PhyWord(_)))
+                        ),
+                        _ => {}
                     }
+                }
+                0xd0 | 0xd3 | 0xf0 => {
+                    assert!(matches!(op, Write::Store(_)), "{op:?}");
                 }
                 // Never "accept every frame", nor damaged ones.
                 0x44 => assert_eq!(access.value() & 0x3f, 0x0e, "{op:?}"),
@@ -551,6 +737,12 @@ mod tests {
             Reg::MacOcp,
             Reg::PhyOcp,
             Reg::CPlus,
+            Reg::Direct(Direct::Saving),
+            Reg::Direct(Direct::Controller),
+            Reg::Direct(Direct::Gate),
+            Reg::ExtendedValue,
+            Reg::Extended,
+            Reg::PciePhy,
         ];
         for reg in others.into_iter().chain(MacByte::ALL.map(Reg::Mac)) {
             assert!(!(0x30..=0x33).contains(&reg.offset()), "{reg:?}");

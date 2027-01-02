@@ -135,6 +135,10 @@ pub struct Status {
     pub failure: Option<Error>,
     pub link: Link,
     pub patch: Option<u16>,
+    /// The transmitter is off for good.
+    pub receive_only: bool,
+    /// Waits during start-up that ended without the chip being ready.
+    pub waits_given_up: u8,
     pub mac: Option<MacAddress>,
     pub counters: Counters,
 }
@@ -150,6 +154,12 @@ impl fmt::Display for Status {
             (Some(error), _) => write!(f, ", stopped: {error}")?,
             (None, Step::Running) => write!(f, ", {}", self.link)?,
             (None, step) => write!(f, ", starting: {step}")?,
+        }
+        if self.receive_only {
+            f.write_str(", receive only")?;
+        }
+        if self.waits_given_up > 0 {
+            write!(f, ", {} start-up waits given up", self.waits_given_up)?;
         }
         let c = &self.counters;
         write!(

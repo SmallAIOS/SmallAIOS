@@ -5,9 +5,9 @@ written for the one on NVIDIA's Orin NX module, in Rust, from public facts
 about the chip, and loads no vendor code.
 
 **State:** the driver runs against a model of the chip on a PC. It has not met
-hardware; only a read-only probe has. On a real chip it stops before its first
-write, because the start-up settings of that chip version are not in the driver
-yet (see "Add a chip version" at the end of this page).
+hardware; only a read-only probe and a look under Linux have. Its start-up
+settings are in, so on a real chip of the right version it will write. No image
+with it is released.
 
 Design decisions and open board work are in
 `openspec/changes/orin-ethernet-rtl8168-v1/`.
@@ -30,10 +30,16 @@ and other power saving, wake-on-LAN.
 **The chip is not confined.** It can write to any memory address it is given.
 The driver gives it only its own block, but no hardware enforces that.
 
+**The link may be worse than under Linux.** Linux loads a patch from Realtek
+into the PHY; this driver does not. It also leaves out one calibration of the
+receiver, because the way to its value looks like the way to the chip's fuses.
+What that means for the link, only the board can show.
+
 ## How to use it
 
 1. Hand `Rtl8168::new` an implementation of the `Registers` trait and a
-   `DmaBlock`.
+   `DmaBlock`. `Rtl8168::receive_only` takes the same and never switches the
+   transmitter on.
 2. Call `poll` until it returns `NeedsBusMaster`. The chip is now reset and
    knows only the driver's memory.
 3. Switch bus mastering on, call `bus_mastering_is_on`, and go on polling until
@@ -41,7 +47,9 @@ The driver gives it only its own block, but no hardware enforces that.
 4. Give the driver to `netif::Interface`, which polls it from then on.
 
 Every wait has a time limit: 100 ms for the reset, 1 ms for one access to the
-cable-side circuit (the PHY). After an error the driver stays stopped, and
+cable-side circuit (the PHY), 600 ms for its restart, 20 ms for an extended
+register. Four waits for the chip's own controller end after 5 ms each without
+an error, as in Linux; the status line then counts them. After an error the driver stays stopped, and
 `status()` says why. The status line shows the chip, the link, the counters and
 the first half of the MAC address.
 
@@ -60,9 +68,11 @@ every write it can ask for, and none of them reaches:
 - the MAC address, in either of its two places;
 - the EEPROM, the eFuse, the flash, or the configuration bytes stored there;
 - the chip's own view of PCI configuration space, and so its vital product data;
-- the PHY's ID, or any PHY register outside a list of six;
-- a "MAC OCP" register (an inner register set; the driver only reads one of
-  them, to name the chip variant).
+- the PHY's ID or the place of its patch, or any PHY register outside a list of
+  ten and two words behind one of them;
+- an extended register or a "MAC OCP" register (two inner register sets) outside
+  a list of nine each. The second copy of the MAC address is among the extended
+  ones, and the way to the fuses among the OCP ones; neither is on the list.
 
 The lock register can take only the values "locked" and "configuration
 unlocked". Its other values drive the EEPROM's pins.
@@ -71,9 +81,12 @@ Two checks hold this in place. A test walks through every operation and
 compares it with the list. The chip model also panics on such a write, so every
 driver test checks it again.
 
+A start-up setting is a row in `settings.rs`. Its value can be made only from
+that row, so no other value can go to its register, nor this value elsewhere.
+
 The driver also loads no patch into the PHY and holds none as a table. It reads
-the PHY's patch word and prints it, so the log shows whether Linux or the
-firmware has left a patch behind.
+the PHY's patch word and prints it, so the log shows whether a patch is there.
+(Under Linux it was there, and the log of Linux does not say who loaded it.)
 
 ## Where the facts come from
 
@@ -111,23 +124,17 @@ right. Only the board can show that.
    version" and the number. Under Linux it is the "XID" in the kernel log.
 2. **Find the version in Linux's `r8169_main.c`.** If Linux does not know it,
    stop: there is no clean source for its settings yet.
-3. **Add an entry to `VERSIONS`** in `net/src/rtl8168/version.rs`, with name,
-   number, source lines and `settings_known: false`. The driver then names the
-   chip and still refuses it.
-4. **Add the version's settings**, each with its source line and what it is for.
-   Leave out rows that only save power. Take no row from a patch file or from a
-   vendor driver's patch routine.
-   - The driver has no step for such settings yet; the places are marked in
-     `Step::next` in `mod.rs`. The first version to get its settings adds it
-     (task 3.7 of the change).
-   - Each register they need becomes a named operation in `regs::Write`. The
-     test there does not compile until the new operation is on its list, and it
-     fails if the operation reaches a forbidden register. Some settings lie in
-     the extended registers, which also hold the second copy of the MAC address:
-     name the one register, never a range.
+3. **Add an entry to `VERSIONS`** in `net/src/rtl8168/version.rs`. From here on
+   the driver writes to a real chip of this version, with the settings of
+   RTL8168H. So do this together with step 4.
+4. **Add the version's settings** to `settings.rs`, each with its source line and
+   what it is for. Leave out rows that only save power. Take no row from a patch
+   file or from a vendor driver's patch routine. With a second version, the
+   steps in `mod.rs` have to choose between two sets; today there is one.
+   - A register that is not on the lists of `settings::Place` has to be added
+     there, by name and never as a range. The test in `regs.rs` has its own copy
+     of the lists and fails until it knows the register too.
 5. **Teach the model the new registers**, and add a test that compares the
    values after start-up with the expected list.
-6. **Set `settings_known: true`.** From here on the driver writes to a real chip
-   of this version.
-7. **Check that the ring layout and the receive settings hold for it.** They are
+6. **Check that the ring layout and the receive settings hold for it.** They are
    those of RTL8168H (Linux versions 40 to 53).
